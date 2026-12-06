@@ -1,18 +1,129 @@
-# `@sendatz/vega`
+# `@sendatz/vega` (`svega`)
 
 [日本語](README.ja.md)
 
-`svega` checks AI-assisted changes from outside the target repository. Run it from the CLI, use it through your coding agent, or run an isolated Builder/Verifier workflow.
+**Keep AI coding agents fast without letting them break your codebase, weaken your guardrails, or burn frontier-model tokens on lint errors.**
+
+`@sendatz/vega` (`svega`) is an external, zero-touch verification gate, safety guard, and Builder/Verifier workflow for AI-assisted software engineering. It runs **outside** your target repositories, leaves zero config files behind, and works with any coding agent or plain terminal.
+
+---
+
+## Why Vega?
+
+AI coding agents write code fast, and they fail in predictable ways:
+
+- **They quietly cheat around checks** by adding `eslint-disable`, `@ts-ignore`, or `any` instead of fixing the root cause.
+- **They ignore prose rules** buried in long `AGENTS.md` or `CLAUDE.md` files once context fills up.
+- **They run unsafe commands** (`git push --force`, `terraform apply`, raw DB resets) or edit human-owned files like `db/migrations`.
+- **They burn expensive tokens on cheap bugs**, using high-reasoning models to discover type errors or missing imports that a deterministic check catches in two seconds for $0.
+- **They pollute brownfield repos** when you try to add agent-specific configs, caches, or harnesses inside the repo itself.
+
+Vega solves this by moving verification, guardrails, and policy **outside the repository** and enforcing them deterministically before an expensive model ever reviews the code.
+
+---
+
+## Four Core Ideas
+
+### 1. Zero-touch, outside the worktree
+
+Vega never writes configs, caches, lockfiles, or evidence into your target repository. All state lives under `~/.cache/svega` (or `SVEGA_CACHE_DIR`) and `~/.config/svega`.
+
+- Adopt it in any brownfield repository today without opening a tooling PR.
+- Keep your working tree clean (`git status` stays untouched).
+- Prevent agents from weakening or deleting their own guardrails.
+
+### 2. The Inverted Pyramid (deterministic first, reasoning last)
+
+Spend zero tokens on what compilers, linters, and contract checks can decide deterministically. Save expensive reasoning models for verifying live, observable behavior.
+
+```text
+  ┌──────────────────────────────────────────────────────────┐
+  │  1. Deterministic Gate & Safety Guards   (0 LLM tokens)  │
+  │     diff ratchet · suppression audit · path/cmd blocks   │
+  │     unit/isolated tests · OpenAPI contracts · Quint      │
+  └────────────────────────────┬─────────────────────────────┘
+                               │ only when the gate is green
+                               ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │  2. Independent Verifier               (high reasoning)  │
+  │     exercises real behavior · records signed verdict     │
+  └────────────────────────────┬─────────────────────────────┘
+                               │ verdict carries across clean rebase
+                               ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │  3. Safe Landing & Self-Evolution                        │
+  │     trunk impact check · fleet brief · mistake -> policy │
+  └──────────────────────────────────────────────────────────┘
+```
+
+### 3. Prose → Locked Policy Packs
+
+Markdown instructions are polite suggestions. Vega lets you layer enforceable **Policy Packs** on top of built-in defaults:
+
+```text
+personal → org → team → product → project → repo
+```
+
+- Mark non-negotiable org or team rules `enforce: "locked"` so downstream repos cannot override or disable them.
+- Distribute packs from local paths, Git, npm, HTTPS, S3, GCS, or a custom scheme—pinned by SHA-256 and gated by explicit [Repository Trust](SECURITY.md#repository-trust-model).
+- When a mistake keeps recurring, promote it from prose into a rule with `svega evolve`, prove it catches the old failure, and **delete** the redundant lines from `AGENTS.md`.
+
+### 4. Zero-MCP, Harness-Agnostic
+
+Always-on MCP servers bloat every agent's context window from turn 1. Vega ships lightweight skills, native safety hooks, and an on-demand CLI instead—zero MCP servers required.
+
+- Works with **Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode, Grok Build, T3**, or plain terminals.
+- Works with **Node.js ≥ 22 and Git alone**; orchestrators (Git worktrees, Orca, T3, Conductor, Superset, Vibe Kanban) and `pstack` are strictly optional.
+
+---
+
+## Adopt at Your Own Pace
+
+You do not need every feature on day one. Each level stands on its own:
+
+### Level 1 — Diff-scoped verification in 1 minute (zero config)
+
+Run `svega check` in any existing Git repository. Vega detects the stack, scopes checks to your current Git diff (ratcheting only *new* issues while leaving legacy debt untouched), and flags any newly added lint or TypeScript suppression directives.
+
+```sh
+svega context   # inspect detected stack, Git base, and changed scope
+svega check     # fail only on new issues or new suppressions in your diff
+```
+
+### Level 2 — Team guardrails, safety hooks, and Policy Packs
+
+Install native safety hooks and attach a Policy Pack so agents are stopped *before* running blocked commands or editing protected paths (such as `db/migrations` or `ops/production`):
+
+```sh
+svega init                            # install skills & safety hooks for detected agents
+svega pack add ~/.config/svega/packs/my-team --scope team
+svega pack explain                    # see every active rule and which pack owns it
+svega test --mode unit                # run named test modes (add --isolated when configured)
+svega contract --spec openapi.json    # verify client calls against OpenAPI or live backend routes
+svega verify                          # run pack-bundled Playwright checks with external artifacts
+svega formal                          # verify Quint models and detect drift against covered files
+```
+
+Use the `/svega-pack` skill to scaffold and validate a new pack, and `svega pack test-guard` to test path and command guards before rollout. See [Policy Pack templates](skills/svega-pack/references/pack-templates.md).
+
+### Level 3 — Autonomous Builder / Verifier loop & self-evolution
+
+When running parallel agents or unattended work, separate low-cost implementation from independent verification:
+
+- **Isolated missions (`svega mission`)**: Give each task its own external worktree, pass repository skills and conventions to the right role, and gate before independent verification.
+- **Verdict ledger (`svega verdict`) & safe landing (`svega land`)**: Record independent live verdicts. If trunk moves and a rebase preserves the exact patch ID and policy hash, the verdict carries over without wasting another verification pass. Any gate loosening requires a Root countersign.
+- **Operator visibility (`svega fleet ketchup`)**: Read a 30-second brief of active/stalled workers, verdicts, revert rate, and first-pass yield across linked worktrees.
+- **Self-evolution (`svega evolve`)**: Mine recurring mistakes from reverts, fix commits, and failed runs; turn them into Policy Pack rules; audit and delete redundant prose.
+
+See the [Inverted Pyramid Autopilot playbook](skills/svega-autopilot/SKILL.md) and [Self-evolution playbook](skills/svega-evolve/SKILL.md).
+
+---
 
 ## Quickstart
 
-Install Node.js 22 or later and Git on Linux or macOS (native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6)). Once the package is published to npm, install it globally.
+**Requirements:** Linux or macOS, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega pack bundle` and archive packs. Native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6).)
 
-```sh
-npm install -g @sendatz/vega
-```
-
-To install from source:
+Install from source:
 
 ```sh
 git clone https://github.com/Sendatz/vega.git vega
@@ -22,95 +133,54 @@ npm run build
 npm link
 ```
 
-In the Git worktree you want to verify, run `svega init` to install skills for detected coding agents. Run `svega context` to inspect the detected stack, Git base, and changed scope. Run `svega check` to verify the change. Run `svega doctor` to inspect available tools and integrations.
+*(Once published to npm, you will also be able to run `npm install -g @sendatz/vega`.)*
 
-## Zero-touch external deterministic gate
+Verify your setup inside any Git worktree:
 
-`svega check` uses the Git diff to identify changed files and lines. Depending on the check, the ratchet flags diagnostics in changed code or compares diagnostic fingerprints with a baseline. The suppression audit flags suppression directives added or changed in the diff.
+```sh
+svega doctor    # check Node, Git, detected agents, and baseline status
+svega init      # install skills and safety hooks into detected coding agents
+svega check     # verify your current Git diff without modifying the repo
+```
 
-The gate keeps generated config, caches, locks, and evidence outside the target worktree. The default cache is `~/.cache/svega`, or `$XDG_CACHE_HOME/svega` when set. Use `SVEGA_CACHE_DIR` to select another external directory. User settings live in `~/.config/svega` or `$XDG_CONFIG_HOME/svega`.
+### Copy-paste prompts for your coding agent
 
-## Hierarchical, pluggable Policy Packs
+Once `svega init` installs the skills, use them directly in your agent chat:
 
-`svega` layers Policy Packs in this order after its built-in defaults.
+```text
+/svega Check my current diff against the base branch and separate new findings or suppressions from pre-existing debt.
+```
 
-`personal` → `org` → `team` → `product` → `project` → `repo`
+```text
+/svega-pack Create an external team Policy Pack under ~/.config/svega/packs/my-team that locks .github/workflows and db/migrations against edits and blocks destructive deploy commands.
+```
 
-Each `svega-pack.json` manifest can define guards, checks, named test modes, UI verification, API contracts, and Quint models. Packs can also supply workflow hooks, skills, conventions, and review criteria. The `repo` layer is the repository overlay. In a governance pack, `enforce: "locked"` keeps project and repository overlays from overriding or disabling a protected rule. A plain `guard.protectedPaths` pattern such as `ops/production` also protects nested files with the default `matchMode: "auto"`.
+---
 
-Load packs from an in-repo path, an external local path (`file:`), Git (`git+https://` or `git+ssh://`), npm (`npm:`), HTTPS, Amazon S3 (`s3://`), Google Cloud Storage (`gs://`), or a custom resolver configured by scheme. Use `/svega-pack` to scaffold a pack and `svega pack explain` to inspect the resolved policy. [Policy Pack templates](skills/svega-pack/references/pack-templates.md)
+## Command Map
 
-Bundling with `svega pack bundle` or extracting a pack archive requires `tar` on `PATH`.
+Run `svega --help` (or `svega <command> --help`) for the full list of commands and flags.
 
-### Run pack capabilities
+| Area | Key commands | What they do |
+| --- | --- | --- |
+| **Daily verification** | `check`, `context`, `baseline`, `test`, `verify`, `contract`, `formal` | Diff-scoped static checks, suppression audits, isolated tests, UI verification, OpenAPI/route contracts, and Quint models. |
+| **Policy Packs & safety** | `pack`, `trust`, `install`, `scope`, `extend`, `config` | Layer locked org/team/project rules, validate pack assets, approve executable configs, install agent hooks/skills, and toggle optional integrations (`pstack` via `SVEGA_PSTACK=0` or `--no-pstack` on `context`/`doctor`/`init`/`mission`). |
+| **Autonomous loop** | `scout`, `mission`, `verdict`, `land`, `fleet`, `agents`, `schedule`, `digest` | Isolate Builder/Verifier worktrees, carry verdicts across clean rebases, check trunk impact and merge-queue landing, monitor fleet health, and schedule recurring audits. |
+| **Self-evolution & diagnostics** | `evolve`, `doctor`, `orchestrators`, `log` | Promote recurring mistakes into enforceable rules, prune redundant prose, inspect environment readiness, and read the external audit log. |
 
-- `svega check` parses custom findings from formats such as SARIF (`sarif`), ESLint JSON (`eslint-json`), and Vega JSON (`vega-json`). Each check's `ratchetMode` selects findings by changed lines, changed files, or baseline fingerprints.
-- Set `mode` to a name in `tests`, such as `unit`, `integration`, or `migration-check`, and run `svega test --mode "$mode"`. Add `--isolated` when the mode defines an `isolatedCommand`. `requireEnvFile` checks exact values before launch, `scrubEnv` removes listed inherited variables, and `readOnlyWorktree` denies worktree writes for host commands on macOS. Direct Docker commands and other platforms need their own filesystem isolation. [Test execution controls](SECURITY.md#test-execution-controls)
-- `svega verify` uses the pack's Playwright configuration and environment. A pack can supply `verify.command` to run its own UI verification command.
-- Set `openapi_spec` to the spec path and run `svega contract --spec "$openapi_spec"` to check client methods and paths. To scan backend routes, set `api_dir` to the backend source directory and run `svega contract --api-cwd "$api_dir"`. A pack can provide `contract.routeExtractor` for other route sources. If a spec is present with backend routes, the runner reports drift.
-- `svega formal` verifies the Quint models in `formalDir` and reports drift when covered files change after the model's synced commit.
+---
 
-Repository Trust applies to executable settings, including custom checks, `tests` commands, `verify.command`, and `contract.routeExtractor`. [Repository Trust Model](SECURITY.md#repository-trust-model)
+## Security & Trust Model
 
-## Zero-MCP workflow for coding agents
+Vega never executes repository-local executable configs, custom check commands, test runners, or route extractors from an untrusted repository without explicit approval via `svega trust approve` (pinned by SHA-256). Read [SECURITY.md](SECURITY.md) for full details on Repository Trust, test isolation limits, opt-in signed receipts, and private vulnerability reporting.
 
-Use `/svega` to start with the current change and load the relevant skills and conventions as needed. Safety hooks check commands and edits at supported agent events. The agent calls the CLI on demand and can delegate to host-native or orchestrator-native subagents. Skills, hooks, and the CLI require zero MCP servers.
+## Further Reading
 
-`svega` detects `pstack` automatically. Set `SVEGA_PSTACK=0` to disable it for all invocations in that environment. To disable it for one invocation, pass `--no-pstack` to `context`, `doctor`, `init`, or `mission`. Set the global preference with `svega config set pstack off`. The environment takes precedence over CLI flags, repository settings, and the global preference.
-
-## Inverted Pyramid Autopilot
-
-Put codebase structure and deterministic Policy Pack checks first. Give each small PR a low-cost owner who can repair gate failures. Deterministic checks use zero model tokens.
-
-1. Use `svega scout` to find candidates. Reproduce each bug or write an observable finish contract before dispatch. Stop work that lacks a reproducible failure or a safe verification path.
-2. Give each independent PR an isolated worktree. For headless execution, set `jobs` to the manifest and run `svega mission run --jobs "$jobs"`. Detect stalled owners with `svega fleet audit`. Set the fleet item ID and replacement assignment in `item`, `new_owner`, and `new_model`, then run `svega fleet update --id "$item" --owner "$new_owner" --model "$new_model"`.
-3. After the gate passes, have an independent Verifier exercise the change and record live evidence. Set `pr` to the PR number. After a rebase onto trunk, run `svega verdict check --pr "$pr"` from the candidate worktree. A verdict can carry when the stable patch ID, exact delta fingerprint, and effective policy match. The policy owner must countersign gate loosening.
-4. Fetch current trunk and run `svega land check --mode full --pr "$pr"`. For a stacked PR, set `stack_base` to the parent ref and run `svega land check --mode stack --pr "$pr" --base "$stack_base"`. Hand off a verified stack with `svega land merge --mode stack --pr "$pr" --base "$stack_base"`. If full landing is authorized and trunk uses a merge queue, run `svega land merge --mode full --pr "$pr" --merge-queue`. Track the item as merged after GitHub confirms the merge.
-5. Read the 30-second operator brief with `svega fleet ketchup`. Use `svega fleet metrics` to compare merged PRs, revert rate, first-pass yield, and cost per merged PR.
-
-Open `/svega-autopilot` in a supported host or follow the CLI playbook. Generate a nightly cron audit at 02:00 with `svega schedule --target cron --mode nightly-audit --hour 2 --minute 0`. Review mission outcomes with `svega digest`. [Inverted Pyramid Autopilot playbook](skills/svega-autopilot/SKILL.md)
-
-## Turn recurring mistakes into policy
-
-Run `svega evolve mine --json` to find repeated mistakes in reverts, fix commits, and rejected work. Set `pack` to the external pack path and `class_id` to the reviewed mistake class. Apply it with `svega evolve apply --pack "$pack" --ids "$class_id"` and prove that the rule catches a past failure. If the pack is registered, review the diff and confirm the registered sources before running `svega pack sync --force` to refresh their pins. Use `svega evolve audit-prose` to find instructions the rule makes redundant. [Self-evolution playbook](skills/svega-evolve/SKILL.md)
-
-## CLI reference
-
-The table lists the primary CLI commands. Run `svega --help` for the complete list.
-
-| Command | Purpose |
-| --- | --- |
-| `svega init` | Initialize `svega` for your environment. |
-| `svega context` | Show the detected stack, Git base, and changed scope. |
-| `svega check` | Run deterministic checks and compare findings with the baseline. |
-| `svega test --help` | Show options for named test modes and isolated execution. |
-| `svega verify` | Run Playwright verification and collect evidence. |
-| `svega contract --help` | Show options for checking client paths and methods against OpenAPI or backend routes. |
-| `svega formal` | Run Quint formal verification. |
-| `svega pack` | Manage Policy Packs and explain the resolved policy. |
-| `svega config` | Inspect or update user settings, including `pstack`. |
-| `svega trust` | Inspect, approve, or revoke repository trust and manage trusted pack sources. |
-| `svega scout` | Identify candidate jobs for a mission. |
-| `svega mission --help` | Show options to prepare, gate, finalize, or run a Builder/Verifier mission. |
-| `svega verdict` | Record and check independent live verdicts and countersign gate loosening. |
-| `svega fleet` | Track PR owners, audit progress, and report delivery metrics. |
-| `svega land --help` | Show options to check trunk impact and merge or hand off a verified PR. |
-| `svega evolve` | Mine repeated mistakes, apply Policy Pack rules, and audit redundant prose. |
-| `svega digest` | Summarize mission outcomes from the outcome trail. |
-| `svega schedule --help` | Show the targets and modes for recurring runs. |
-| `svega agents` | Inspect agent capabilities and select Builder and Verifier routes. |
-| `svega scope` | Manage which repositories and directories `svega` covers. |
-| `svega extend` | Inspect extensions supplied by Policy Packs. |
-| `svega install` | Install skills and safety hooks for supported coding agents. |
-| `svega doctor` | Check prerequisites and integration availability. |
-| `svega orchestrators` | List detected worktree and agent orchestrators. |
-| `svega baseline` | Inspect or manage cached baselines. |
-| `svega log` | Read the audit log. |
-
-## Project policies
-
-- [Security policy and private vulnerability reporting](SECURITY.md)
+- [Security policy & vulnerability reporting](SECURITY.md)
 - [Contributing guide](CONTRIBUTING.md)
-- [Release notes](CHANGELOG.md)
+- [Changelog](CHANGELOG.md)
+- [Policy Pack authoring & templates](skills/svega-pack/references/pack-templates.md)
+- [Inverted Pyramid Autopilot playbook](skills/svega-autopilot/SKILL.md)
+- [Self-evolution playbook](skills/svega-evolve/SKILL.md)
 
-`@sendatz/vega` is licensed under the Apache License, Version 2.0 (Apache-2.0). [License text](LICENSE)
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).
