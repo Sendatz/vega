@@ -6,13 +6,13 @@
 
 ## Quickstart
 
-Install Node.js 22 or later and Git. Once the package is published to npm, install it globally.
+Install Node.js 22 or later and Git on Linux or macOS (native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6)). Once the package is published to npm, install it globally.
 
 ```sh
 npm install -g @sendatz/vega
 ```
 
-To install from source, replace `<repository-url>` with a clone URL you can access or a local path to the repository.
+To install from source:
 
 ```sh
 git clone https://github.com/Sendatz/vega.git vega

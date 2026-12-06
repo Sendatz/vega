@@ -6,13 +6,13 @@
 
 ## クイックスタート
 
-Node.js 22 以上と Git を用意します。npm での公開後は、次のコマンドでグローバルにインストールできます。
+Linux または macOS 環境に Node.js 22 以上と Git を用意します（ネイティブ Windows 対応は [#6](https://github.com/Sendatz/vega/issues/6) で追跡しています）。npm での公開後は、次のコマンドでグローバルにインストールできます。
 
 ```sh
 npm install -g @sendatz/vega
 ```
 
-ソースからインストールするには、`<repository-url>` をアクセス可能なクローン URL またはローカルのリポジトリへのパスに置き換えます。
+ソースからインストールする場合は次を実行します。
 
 ```sh
 git clone https://github.com/Sendatz/vega.git vega

@@ -16,4 +16,4 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 - Fleet activity audits and KPIs, with shared repository state across linked worktrees.
 - `svega evolve` mines recurring mistakes and audits prose for instructions covered by enforceable rules.
 - `svega pack validate` checks pack assets and path containment without executing pack commands.
-- English and Japanese guides, contribution and security policies, and a CI workflow for Linux, macOS, and Windows.
+- English and Japanese guides, contribution and security policies, and a CI workflow for Linux and macOS (native Windows support tracked in [#6](https://github.com/Sendatz/vega/issues/6)).
