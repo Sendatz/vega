@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - name: Smoke-test installed tarball
+        run: |
+          node -e '
+            const { execFileSync, execSync } = require("node:child_process");
+            const { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } = require("node:fs");
+            const { tmpdir } = require("node:os");
+            const { join } = require("node:path");
+            const temp = mkdtempSync(join(tmpdir(), "svega-smoke-"));
+            try {
+              const [pack] = JSON.parse(execSync("npm pack --json", {
+                encoding: "utf8", env: { ...process.env, npm_config_pack_destination: temp }
+              }));
+              renameSync(join(temp, pack.filename), join(temp, "package.tgz"));
+              execSync("npm install --prefix installed --no-audit --no-fund ./package.tgz", { cwd: temp, stdio: "inherit" });
+              const installed = join(temp, "installed");
+              const cli = join(installed, "node_modules", "@sendatz", "vega", "bin", "svega");
+              const sample = join(temp, "sample");
+              const cache = join(temp, "cache");
+              const home = join(temp, "home");
+              mkdirSync(sample, { recursive: true });
+              execFileSync("git", ["init", "-q"], { cwd: sample });
+              execFileSync("git", ["config", "user.name", "CI"], { cwd: sample });
+              execFileSync("git", ["config", "user.email", "ci@example.test"], { cwd: sample });
+              writeFileSync(join(sample, "package.json"), JSON.stringify({ name: "smoke", version: "1.0.0" }));
+              writeFileSync(join(sample, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }));
+              writeFileSync(join(sample, "index.ts"), "export const ok: number = 1;\n");
+              execFileSync("git", ["add", "."], { cwd: sample });
+              execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: sample });
+              const env = { ...process.env, SVEGA_CACHE_DIR: cache };
+              execFileSync(process.execPath, [cli, "--version"], { cwd: installed, env, stdio: "inherit" });
+              execFileSync(process.execPath, [cli, "--help"], { cwd: installed, env, stdio: "inherit" });
+              execFileSync(process.execPath, [cli, "check", "--full", "--cwd", sample, "--home", home, "--json"], { cwd: installed, env, stdio: "inherit" });
+            } finally {
+              rmSync(temp, { recursive: true, force: true });
+            }
+          '
+      - run: npm audit --audit-level=high

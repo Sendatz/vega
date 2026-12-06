@@ -1,0 +1,1137 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { runCli } from './cli.js';
+import { acquireLock, releaseLock } from './core/lock.js';
+import type { PreparedMissionRun } from './runners/mission.js';
+
+async function invoke(...args: string[]) {
+  let stdout = '';
+  let stderr = '';
+  const code = await runCli(args, {
+    env: { PATH: process.env.PATH },
+    stdout: (data) => { stdout += data; },
+    stderr: (data) => { stderr += data; },
+  });
+  return { code, stdout, stderr };
+}
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'svega-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'repo');
+  const home = join(root, 'home');
+  mkdirSync(cwd);
+  mkdirSync(home);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git('init', '-q');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Initial commit');
+  return { cwd, home, root, git };
+}
+
+test('doctor reports readiness through the installed entrypoint', (t) => {
+  const { cwd, home } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  const result = spawnSync(process.execPath, ['bin/svega', 'doctor', '--cwd', cwd, '--home', home, '--json'], {
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /"id": "baseline"/);
+  assert.match(result.stdout, /"id": "harnesses"/);
+  assert.match(result.stdout, /"id": "orchestrators"/);
+  assert.match(result.stdout, /"id": "locks"/);
+  assert.match(result.stdout, /"id": "trust"/);
+  assert.match(result.stdout, /"id": "pstack"/);
+  assert.match(result.stdout, /"id": "packs"/);
+  assert.match(result.stdout, /"harness": "claude"/);
+});
+
+test('init dry-run plans onboarding without modifying home or repository', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const result = await invoke('init', '--cwd', cwd, '--home', home, '--dry-run', '--json');
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /"dryRun": true/);
+  assert.match(result.stdout, /"implement": "claude"/);
+  assert.match(result.stdout, /"review": "codex"/);
+  assert.deepEqual(readdirSync(home).sort(), ['.claude', '.codex']);
+  assert.equal(git('status', '--porcelain').toString(), '');
+});
+
+test('init writes routing, preferences, baseline and Zero-MCP harness settings', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const result = await invoke('init', '--cwd', cwd, '--home', home, '--no-pstack', '--preset', 'strict', '--yes', '--json');
+  assert.equal(result.code, 0, result.stderr);
+  const config = readFileSync(join(home, '.config/svega/config.json'), 'utf8');
+  assert.match(config, /"mode": "off"/);
+  assert.match(config, /"policyPreset": "strict"/);
+  const agents = readFileSync(join(home, '.config/svega/agents.json'), 'utf8');
+  assert.match(agents, /"implement": "claude"/);
+  assert.match(agents, /"review": "codex"/);
+  assert.match(readFileSync(join(home, '.claude/settings.json'), 'utf8'), /svega hook claude/);
+  assert.ok(readdirSync(join(home, '.claude/skills')).includes('svega'));
+  assert.match(result.stdout, /"message": "0 baseline fingerprints"/);
+  assert.equal(git('status', '--porcelain').toString(), '');
+});
+
+test('config set pstack off persists the mode under the selected home', async (t) => {
+  const { cwd, home } = fixture(t);
+  const args = ['--cwd', cwd, '--home', home, '--json'];
+  const result = await invoke('config', 'set', 'pstack', 'off', ...args);
+  assert.equal(result.code, 0, result.stderr);
+  const shown = await invoke('config', 'show', ...args);
+  assert.equal(shown.code, 0, shown.stderr);
+  assert.match(shown.stdout, /"mode": "off"/);
+});
+
+test('trust approval follows the exact repository config hash', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const path = join(cwd, '.svega.json');
+  writeFileSync(path, JSON.stringify({ tests: { unit: { command: 'exit 0' } } }));
+  const before = await invoke('trust', 'status', ...options);
+  assert.equal(before.code, 0, before.stderr);
+  assert.match(before.stdout, /"status": "untrusted"/);
+  const approved = await invoke('trust', 'approve', ...options);
+  assert.equal(approved.code, 0, approved.stderr);
+  assert.match(approved.stdout, /"status": "trusted"/);
+  writeFileSync(path, JSON.stringify({ tests: { unit: { command: 'exit 1' } } }));
+  const changed = await invoke('trust', 'status', ...options);
+  assert.equal(changed.code, 0, changed.stderr);
+  assert.match(changed.stdout, /"status": "changed"/);
+});
+
+test('check blocks unapproved dependency-cruiser settings and still runs the TypeScript policy audit', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const config = join(cwd, '.dependency-cruiser.cjs');
+  writeFileSync(config, 'module.exports = { forbidden: [] };');
+  writeFileSync(join(cwd, 'index.ts'), 'export const value = (input: any) => input;');
+  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
+
+  const blocked = await invoke('check', '--full', '--preset', 'strict', ...options);
+  assert.equal(blocked.code, 1, blocked.stderr);
+  assert.match(blocked.stdout, /\.dependency-cruiser\.cjs.*svega trust approve/);
+  assert.match(blocked.stdout, /ts\/no-explicit-any/);
+  assert.match(blocked.stdout, /"tool": "suppression"/);
+
+  const approved = await invoke('trust', 'approve', ...options);
+  assert.equal(approved.code, 0, approved.stderr);
+  assert.match(approved.stdout, /"status": "trusted"/);
+  const doctor = await invoke('doctor', ...options);
+  assert.match(doctor.stdout, /"id": "trust",\s+"status": "ok",\s+"message": "trusted"/);
+  const checked = await invoke('check', '--full', ...options);
+  assert.equal(checked.code, 0, checked.stderr || checked.stdout);
+  assert.match(checked.stdout, /--config \.dependency-cruiser\.cjs/);
+
+  writeFileSync(config, 'module.exports = {};');
+  const changed = await invoke('trust', 'status', ...options);
+  assert.match(changed.stdout, /"status": "changed"/);
+});
+
+test('an installed check runs the hoisted TypeScript compiler outside the target repository', (t) => {
+  const { cwd, home, root } = fixture(t);
+  const modules = join(root, 'install', 'node_modules');
+  const installation = join(modules, '@sendatz', 'vega');
+  mkdirSync(installation, { recursive: true });
+  cpSync('package.json', join(installation, 'package.json'));
+  cpSync('dist', join(installation, 'dist'), { recursive: true });
+  cpSync(join('node_modules', 'typescript'), join(modules, 'typescript'), { recursive: true });
+  writeFileSync(join(cwd, 'index.ts'), 'export const answer: number = 42;');
+  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
+  const result = spawnSync(process.execPath, [join(installation, 'dist', 'cli.js'),
+    'check', '--full', '--cwd', cwd, '--home', home, '--json'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /typescript(?:\\\\|\/)bin(?:\\\\|\/)tsc/);
+});
+
+test('nightly-audit reports committed TypeScript errors in a clean checkout', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  writeFileSync(join(cwd, 'index.ts'), 'export const answer: string = 42;');
+  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
+  git('add', 'index.ts', 'tsconfig.json');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add TypeScript project');
+  assert.equal(git('status', '--porcelain').toString(), '');
+  const report = await invoke('nightly-audit', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(report.code, 1, report.stderr || report.stdout);
+  assert.match(report.stdout, /"ruleId": "TS2322"/);
+  assert.equal(git('status', '--porcelain').toString(), '');
+});
+
+test('pack scaffold can be validated, registered, explained, and evaluated', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const directory = join(root, 'pack');
+  const scaffold = await invoke('pack', 'init', 'team-rules', '--scope', 'team', '--out', directory, ...options);
+  assert.equal(scaffold.code, 0, scaffold.stderr);
+  const manifest = join(directory, 'svega-pack.json');
+  assert.match(readFileSync(manifest, 'utf8'), /"scope": "team"/);
+  writeFileSync(manifest, JSON.stringify({
+    version: 1, id: 'team-rules', name: 'Team rules', scope: 'team',
+    guard: { protectedPaths: [{ id: 'generated', pattern: '**/generated/**', reason: 'Generated files', suggestedCommand: 'generate' }] },
+  }));
+  const valid = await invoke('pack', 'validate', directory, ...options);
+  assert.equal(valid.code, 0, valid.stderr);
+  const added = await invoke('pack', 'add', directory, ...options);
+  assert.equal(added.code, 0, added.stderr);
+  const explained = await invoke('pack', 'explain', ...options);
+  assert.equal(explained.code, 0, explained.stderr);
+  assert.match(explained.stdout, /"packId": "team-rules"/);
+  const guard = await invoke('pack', 'test-guard', directory, '--write', 'src/generated/file.ts', ...options);
+  assert.equal(guard.code, 2, guard.stderr);
+  assert.match(guard.stdout, /"ruleId": "generated"/);
+});
+
+test('pack validate requires a declared OpenAPI asset and accepts a bundle containing it', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const directory = join(root, 'pack');
+  const spec = 'api/openapi.json';
+  mkdirSync(join(directory, 'api'), { recursive: true });
+  writeFileSync(join(directory, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'api-rules', name: 'API rules', scope: 'team', contract: { openApiSpec: spec },
+  }));
+
+  const missing = await invoke('pack', 'validate', directory, ...options);
+  assert.equal(missing.code, 1, missing.stdout);
+  for (const detail of ['api-rules', 'contract.openApiSpec', spec, directory]) {
+    assert.ok(missing.stderr.includes(detail), missing.stderr);
+  }
+
+  writeFileSync(join(directory, spec), '{}');
+  const archive = join(root, 'pack.tgz');
+  const bundled = await invoke('pack', 'bundle', directory, '--out', archive, ...options);
+  assert.equal(bundled.code, 0, bundled.stderr);
+  const valid = await invoke('pack', 'validate', archive, ...options);
+  assert.equal(valid.code, 0, valid.stderr);
+});
+
+test('pack validate checks pack-relative verify configs and defers external absolute paths', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const directory = join(root, 'pack');
+  const config = 'playwright.config.mjs';
+  mkdirSync(directory);
+  const setConfig = (value: string) => writeFileSync(join(directory, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'ui-rules', name: 'UI rules', scope: 'team', verify: { config: value },
+  }));
+
+  setConfig(config);
+  const missing = await invoke('pack', 'validate', directory, ...options);
+  assert.equal(missing.code, 1, missing.stdout);
+  for (const detail of ['ui-rules', 'verify.config', config, directory]) {
+    assert.ok(missing.stderr.includes(detail), missing.stderr);
+  }
+
+  writeFileSync(join(directory, config), 'export default {};');
+  const valid = await invoke('pack', 'validate', directory, ...options);
+  assert.equal(valid.code, 0, valid.stderr);
+
+  setConfig(join(root, 'external.config.mjs'));
+  const external = await invoke('pack', 'validate', directory, ...options);
+  assert.equal(external.code, 0, external.stderr);
+});
+
+test('pack validate treats a standalone manifest as a distribution without assets', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const directory = join(root, 'pack');
+  const manifest = join(directory, 'svega-pack.json');
+  mkdirSync(directory);
+  writeFileSync(join(directory, 'asset.json'), '{}');
+  const base = { version: 1, id: 'asset-rules', name: 'Asset rules', scope: 'team' };
+  for (const asset of ['svega-pack.json', 'asset.json']) {
+    for (const [field, capability] of [
+      ['contract.openApiSpec', { contract: { openApiSpec: asset } }],
+      ['verify.config', { verify: { config: asset } }],
+    ] as const) {
+      writeFileSync(manifest, JSON.stringify({ ...base, ...capability }));
+      const bundled = await invoke('pack', 'validate', directory, ...options);
+      assert.equal(bundled.code, 0, bundled.stderr);
+
+      const standalone = await invoke('pack', 'validate', manifest, ...options);
+      assert.equal(standalone.code, 1, standalone.stdout);
+      assert.match(standalone.stderr, /standalone manifest/);
+      for (const detail of [base.id, field, asset, manifest]) {
+        assert.ok(standalone.stderr.includes(detail), standalone.stderr);
+      }
+    }
+  }
+});
+
+test('pack validate resolves both asset fields within the pack regardless of caller cwd', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const caller = join(cwd, 'nested');
+  const directory = join(root, 'pack');
+  const outside = join(root, 'outside.json');
+  const manifest = join(directory, 'svega-pack.json');
+  mkdirSync(caller);
+  mkdirSync(join(directory, 'folder'), { recursive: true });
+  writeFileSync(outside, '{}');
+  writeFileSync(join(caller, 'caller-only.json'), '{}');
+
+  for (const [value, reason] of [
+    ['link.json', /inside/],
+    ['../outside.json', /inside/],
+    ['caller-only.json', /no such file/i],
+    ['folder', /regular file/],
+    [outside, /inside/],
+  ] as const) {
+    for (const [field, capability] of [
+      ['contract.openApiSpec', { contract: { openApiSpec: value } }],
+      ['verify.config', { verify: { config: value } }],
+    ] as const) {
+      if (field === 'verify.config' && value === outside) continue;
+      writeFileSync(manifest, JSON.stringify({
+        version: 1, id: 'boundary-rules', name: 'Boundary rules', scope: 'team', ...capability,
+      }));
+      const link = join(directory, 'link.json');
+      if (value === 'link.json') symlinkSync(outside, link);
+      const result = await invoke('pack', 'validate', '../../pack', '--cwd', caller, '--home', home);
+      if (value === 'link.json') rmSync(link);
+      assert.equal(result.code, 1, result.stdout);
+      assert.match(result.stderr, reason);
+      for (const detail of ['boundary-rules', field, value, directory]) {
+        assert.ok(result.stderr.includes(detail), result.stderr);
+      }
+    }
+  }
+});
+
+test('pack validate inspects a verify config without loading it', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const directory = join(root, 'pack');
+  const config = 'playwright.config.mjs';
+  const sentinel = join(root, 'config-loaded');
+  mkdirSync(directory);
+  writeFileSync(join(directory, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'ui-rules', name: 'UI rules', scope: 'team', verify: { config: `${'${packDir}'}/${config}` },
+  }));
+  writeFileSync(join(directory, config), `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync(${JSON.stringify(sentinel)}, 'loaded');
+    export default {};
+  `);
+  const valid = await invoke('pack', 'validate', directory, '--cwd', cwd, '--home', home);
+  assert.equal(valid.code, 0, valid.stderr);
+  assert.equal(existsSync(sentinel), false);
+});
+
+test('pack sync honors TTL for a pinned pack from a counting resolver', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home];
+  const manifest = join(root, 'source.json');
+  const fetches = join(root, 'fetches');
+  const resolver = join(root, 'resolver.cjs');
+  const pack = { version: 1, id: 'release', name: 'Release pack', scope: 'team' };
+  writeFileSync(manifest, JSON.stringify(pack));
+  writeFileSync(resolver, `
+    const { appendFileSync, copyFileSync } = require('node:fs');
+    const { join } = require('node:path');
+    const [dest, source, counter] = process.argv.slice(2);
+    appendFileSync(counter, 'fetch\\n');
+    copyFileSync(source, join(dest, 'svega-pack.json'));
+  `);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const config = await invoke('config', 'add-resolver', 'fixture', ...options,
+    '--command', process.execPath, resolver, '${dest}', manifest, fetches);
+  assert.equal(config.code, 0, config.stderr);
+  const added = await invoke('pack', 'add', 'fixture:release', '--id', 'release', ...options, '--json');
+  assert.equal(added.code, 0, added.stderr);
+  const { sha256 } = JSON.parse(added.stdout);
+  assert.equal(readFileSync(fetches, 'utf8'), 'fetch\n');
+
+  now++;
+  const fresh = await invoke('pack', 'sync', '--ttl-seconds', '3600', ...options, '--json');
+  assert.equal(fresh.code, 0, fresh.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(fresh.stdout), [{ id: 'release', sha256, fromCache: true }]);
+  const freshText = await invoke('pack', 'sync', '--ttl-seconds', '3600', ...options);
+  assert.equal(freshText.code, 0, freshText.stderr);
+  assert.match(freshText.stdout, /release — cache hit/);
+  assert.equal(readFileSync(fetches, 'utf8'), 'fetch\n');
+
+  const stale = await invoke('pack', 'sync', '--ttl-seconds', '0', ...options, '--json');
+  assert.equal(stale.code, 0, stale.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(stale.stdout), [{ id: 'release', sha256, fromCache: false }]);
+  assert.equal(readFileSync(fetches, 'utf8'), 'fetch\nfetch\n');
+
+  const invalid = await invoke('pack', 'sync', '--ttl-seconds=-1', ...options);
+  assert.equal(invalid.code, 1, invalid.stdout);
+  assert.match(invalid.stderr, /--ttl-seconds must be an integer of at least 0/);
+  assert.match((await invoke('pack', 'sync', '--help')).stdout, /--ttl-seconds <n>/);
+
+  writeFileSync(manifest, JSON.stringify({ ...pack, name: 'Changed release' }));
+  now++;
+  const mismatched = await invoke('pack', 'sync', '--ttl-seconds', '0', ...options);
+  assert.equal(mismatched.code, 1, mismatched.stdout);
+  assert.match(mismatched.stderr, /SHA-256 mismatch/);
+  const forced = await invoke('pack', 'sync', '--ttl-seconds', '3600', '--force', ...options);
+  assert.equal(forced.code, 0, forced.stderr);
+  assert.match(forced.stdout, /release — refreshed/);
+  const repinned = await invoke('pack', 'sync', '--ttl-seconds', '3600', ...options, '--json');
+  assert.equal(repinned.code, 0, repinned.stderr);
+  assert.notEqual(JSON.parse(repinned.stdout)[0]?.sha256, sha256);
+  assert.equal(readFileSync(fetches, 'utf8'), 'fetch\nfetch\nfetch\nfetch\n');
+});
+
+test('pack test-guard resolves a write from a subdirectory against the Git root', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const src = join(cwd, 'src');
+  mkdirSync(src);
+  const manifest = join(root, 'svega-pack.json');
+  writeFileSync(manifest, JSON.stringify({
+    version: 1, id: 'team-rules', name: 'Team rules', scope: 'team',
+    guard: { protectedPaths: [{ id: 'exact-file', pattern: 'src/generated.ts', matchMode: 'exact', enforce: 'locked',
+      reason: 'Generated file', suggestedCommand: 'generate' }] },
+  }));
+  const preview = (path: string) => invoke('pack', 'test-guard', manifest, '--write', path, '--cwd', src, '--home', home, '--json');
+  for (const path of ['generated.ts', join(src, 'generated.ts')]) {
+    const result = await preview(path);
+    assert.equal(result.code, 2, result.stderr || result.stdout);
+    assert.match(result.stdout, /"ruleId": "exact-file"/);
+  }
+  assert.equal((await preview(join(root, 'outside', 'src', 'generated.ts'))).code, 0);
+});
+
+test('context JSON reports the repository, active policy, and discovered ecosystem', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  mkdirSync(join(home, '.agents/skills/poteto-mode'), { recursive: true });
+  writeFileSync(join(home, '.agents/skills/poteto-mode/SKILL.md'), '# Pstack');
+  writeFileSync(join(cwd, 'AGENTS.md'), '# Repository conventions');
+  const result = await invoke('context', '--cwd', cwd, '--home', home, '--no-pstack', '--json');
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /"enabled": false/);
+  assert.match(result.stdout, /"detected": true/);
+  assert.match(result.stdout, /"lockedRuleIds": \[/);
+  assert.match(result.stdout, /Repository conventions/);
+  assert.match(result.stdout, /"baseRef": "HEAD"/);
+  assert.match(result.stdout, new RegExp(`"baseSha": "${git('rev-parse', 'HEAD').toString().trim()}"`));
+  assert.match(result.stdout, /"changedFiles":\s*\[\s*"AGENTS.md"\s*\]/);
+  for (const key of ['repo', 'pstack', 'policy', 'conventions', 'repoSkills', 'extensions', 'skills', 'harnesses', 'routing', 'orchestrators', 'outcomes']) {
+    assert.match(result.stdout, new RegExp(`"${key}":`));
+  }
+});
+
+test('check blocks unapproved overlay checks and reports newly added suppressions', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ checks: [{ id: 'fixture', command: 'printf "fixture ran"' }] }));
+  const blocked = await invoke('check', ...options);
+  assert.equal(blocked.code, 1, blocked.stderr);
+  assert.doesNotMatch(blocked.stdout, /"stdout": "fixture ran"/);
+  assert.match(blocked.stdout, /require.*trust/i);
+  assert.equal((await invoke('trust', 'approve', ...options)).code, 0);
+  const passed = await invoke('check', ...options);
+  assert.equal(passed.code, 0, passed.stderr);
+  assert.match(passed.stdout, /"tool": "custom"/);
+  writeFileSync(join(cwd, 'added.ts'), '// @ts-ignore\nexport {};\n');
+  const rejected = await invoke('check', '--files', 'added.ts', ...options);
+  assert.equal(rejected.code, 1, rejected.stderr);
+  assert.match(rejected.stdout, /"tool": "suppression"/);
+  assert.match(rejected.stdout, /"file": "added.ts"/);
+});
+
+test('strict mission preparation and headless execution reject identical runner targets', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  const options = ['--cwd', cwd, '--home', home, '--prompt', 'Review the project', '--builder', 'claude', '--verifier', 'claude'];
+  for (const action of ['prepare', 'run']) {
+    const result = await invoke('mission', action, '--require-distinct-verifier', ...options);
+    assert.equal(result.code, 1, result.stdout);
+    assert.match(result.stderr, /requires an independent verifier distinct from the builder/);
+  }
+  assert.equal(git('worktree', 'list', '--porcelain').toString().match(/^worktree /gm)?.length, 1);
+  assert.match((await invoke('mission', '--help')).stdout, /--require-distinct-verifier/);
+});
+
+test('mission prepare, gate, and finalize share persistent worktree state', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const policy = {
+    tests: { unit: { command: 'printf "configured unit test"' } },
+    workflows: [{ id: 'post-check', stage: 'post-build', command: 'cat "${packDir}/workflow.txt"', required: true }],
+  };
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify(policy));
+  writeFileSync(join(cwd, 'workflow.txt'), 'approved workflow ran');
+  git('add', '.svega.json', 'workflow.txt');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Configure unit test');
+  const prepared = await invoke('mission', 'prepare', '--prompt', 'Review the project', '--job-id', 'job-one', ...options);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const runId = /"runId": "([^"]+)"/.exec(prepared.stdout)?.[1];
+  assert.ok(runId);
+  assert.match(prepared.stdout, /"jobId": "job-one"/);
+  const blocked = await invoke('mission', 'gate', runId, 'job-one', ...options);
+  assert.equal(blocked.code, 1, blocked.stderr);
+  assert.match(blocked.stdout, /require approval/);
+  assert.doesNotMatch(blocked.stdout, /"stdout": "approved workflow ran"/);
+  assert.equal((await invoke('trust', 'approve', ...options)).code, 0);
+  const checked = await invoke('mission', 'gate', runId, 'job-one', ...options);
+  assert.equal(checked.code, 0, checked.stderr || checked.stdout);
+  assert.match(checked.stdout, /"status": "pass"/);
+  assert.match(checked.stdout, /"stdout": "configured unit test"/);
+  assert.match(checked.stdout, /"stdout": "approved workflow ran"/);
+  const finalized = await invoke('mission', 'finalize', runId, 'job-one', '--verdict', 'reject', '--summary', 'Fixture complete', ...options);
+  assert.equal(finalized.code, 0, finalized.stderr);
+  assert.match(finalized.stdout, /"verdict": "reject"/);
+  assert.equal(git('worktree', 'list', '--porcelain').toString().match(/^worktree /gm)?.length, 1);
+});
+
+test('mission gate fails a missing planned policy test without invoking the generic runner', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ tests: { unit: { command: 'printf "configured unit test"' } } }));
+  git('add', '.svega.json');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Configure unit test');
+  const args = ['--cwd', cwd, '--home', home, '--json'];
+  const approved = await invoke('trust', 'approve', ...args);
+  assert.equal(approved.code, 0, approved.stderr);
+  const prepared = await invoke('mission', 'prepare', '--prompt', 'Verify the project', ...args);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const plan: PreparedMissionRun = JSON.parse(prepared.stdout);
+  const { runId, jobs: [job] } = plan;
+  assert.ok(job);
+  const fallback = join(root, 'fallback');
+  writeFileSync(fallback, '#!/bin/sh\nprintf "Generic fallback ran\\n"\nexit 7\n', { mode: 0o700 });
+  const gate = () => invoke('mission', 'gate', runId, job.jobId, '--svega-bin', fallback, ...args);
+  const configured = await gate();
+  assert.equal(configured.code, 0, configured.stderr || configured.stdout);
+  assert.match(configured.stdout, /"stdout": "configured unit test"/);
+
+  rmSync(join(job.worktreePath, '.svega.json'));
+  const missing = await gate();
+  assert.equal(missing.code, 1, missing.stderr || missing.stdout);
+  assert.doesNotMatch(missing.stdout, /Generic fallback ran/);
+  assert.match(missing.stdout, /No test command for mode/);
+
+  await t.test('a legacy persisted policy test also fails without the generic runner', async () => {
+    const gateCommands = job.gateCommands.map((command) => command.kind === 'test'
+      ? { kind: command.kind, mode: command.mode } : command);
+    writeFileSync(join(home, '.cache/svega/runs', `${runId}.json`), JSON.stringify({
+      ...plan, jobs: [{ ...job, gateCommands }],
+    }));
+    const legacy = await gate();
+    assert.equal(legacy.code, 1, legacy.stderr || legacy.stdout);
+    assert.doesNotMatch(legacy.stdout, /Generic fallback ran/);
+    assert.match(legacy.stdout, /No test command for mode/);
+  });
+});
+
+test('mission gate keeps a planned built-in test when the source later configures the same mode', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const args = ['--cwd', cwd, '--home', home, '--json'];
+  const prepared = await invoke('mission', 'prepare', '--prompt', 'Verify the project', '--test-mode', 'unit', ...args);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const { runId, jobs: [job] }: PreparedMissionRun = JSON.parse(prepared.stdout);
+  assert.ok(job);
+
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ tests: { unit: { command: 'printf "source unit test"' } } }));
+  const fallback = join(root, 'fallback');
+  writeFileSync(fallback, '#!/bin/sh\nprintf "Built-in test ran\\n"\n', { mode: 0o700 });
+  const gate = await invoke('mission', 'gate', runId, job.jobId, '--svega-bin', fallback, ...args);
+  assert.equal(gate.code, 0, gate.stderr || gate.stdout);
+  assert.match(gate.stdout, /Built-in test ran/);
+  assert.deepEqual(job.gateCommands.find(({ kind }) => kind === 'test'), { kind: 'test', mode: 'unit', requireConfigured: false });
+});
+
+test('mission prepare delivers discovered repository conventions from the job worktree', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const convention = '.claude/rules/comments.md';
+  mkdirSync(join(cwd, '.claude/rules'), { recursive: true });
+  writeFileSync(join(cwd, convention), 'Explain public invariants in comments.\n');
+  git('add', convention);
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add comment conventions');
+  writeFileSync(join(cwd, convention), 'Only present in the source checkout.\n');
+
+  const prepared = await invoke('mission', 'prepare', '--prompt', 'Review the project', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const { jobs: [job] }: PreparedMissionRun = JSON.parse(prepared.stdout);
+  assert.ok(job);
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Explain public invariants in comments/);
+    assert.match(prompt, /Follow explicit user instructions and locked governance rules/);
+    assert.match(prompt, /Among instructions of equal authority, target repository conventions take precedence over generic external style advice/);
+    assert.ok(prompt.includes(join(job.worktreePath, convention)));
+    assert.ok(!prompt.includes(join(cwd, convention)));
+    assert.doesNotMatch(prompt, /Only present in the source checkout/);
+  }
+});
+
+test('mission prepare discovers procedures at the selected base', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const build = '.claude/skills/cleanup/SKILL.md';
+  const review = '.claude/skills/code-review/SKILL.md';
+  const convention = 'CONTRIBUTING.md';
+  mkdirSync(join(cwd, '.claude/skills/cleanup'), { recursive: true });
+  mkdirSync(join(cwd, '.claude/skills/code-review'), { recursive: true });
+  writeFileSync(join(cwd, build), 'Clean up the build artifacts.\n');
+  writeFileSync(join(cwd, review), 'Review the interface changes.\n');
+  writeFileSync(join(cwd, convention), 'Document public invariants.\n');
+  git('add', '.claude', convention);
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add procedures');
+  const base = git('rev-parse', 'HEAD').toString().trim();
+  git('rm', '-r', '.claude', convention);
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Remove procedures');
+
+  const prepared = await invoke('mission', 'prepare', '--base', base, '--prompt', 'Review the project', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const { jobs: [job] }: PreparedMissionRun = JSON.parse(prepared.stdout);
+  assert.ok(job);
+  assert.equal(job.baseSha, base);
+  assert.match(job.builderPrompt, /Clean up the build artifacts/);
+  assert.match(job.verifierPrompt, /Review the interface changes/);
+  assert.ok(job.builderPrompt.includes(join(job.worktreePath, build)));
+  assert.ok(job.verifierPrompt.includes(join(job.worktreePath, review)));
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Document public invariants/);
+    assert.ok(prompt.includes(join(job.worktreePath, convention)));
+  }
+});
+
+test('mission prepare reads repository-local pack procedures from the job worktree', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const checkoutPack = join(cwd, 'policy');
+  const outsidePack = join(root, 'outside');
+  mkdirSync(outsidePack);
+  writeFileSync(join(outsidePack, 'STYLE.md'), 'External file content.\n');
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ packs: ['./policy'] }));
+  symlinkSync(outsidePack, checkoutPack, 'dir');
+  git('add', '.svega.json', 'policy');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Link the policy folder');
+  const redirectedBase = git('rev-parse', 'HEAD').toString().trim();
+
+  rmSync(checkoutPack);
+  mkdirSync(checkoutPack);
+  writeFileSync(join(checkoutPack, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'local-procedures', name: 'Local procedures', scope: 'project',
+    conventions: [{ id: 'local-style', path: '${packDir}/STYLE.md', stage: 'any' }],
+  }));
+  writeFileSync(join(checkoutPack, 'STYLE.md'), 'Document changes to the interface.\n');
+  git('add', 'policy');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add the policy pack');
+  writeFileSync(join(checkoutPack, 'STYLE.md'), 'Uncommitted source convention.\n');
+
+  const args = ['mission', 'prepare', '--prompt', 'Review the project', '--cwd', cwd, '--home', home, '--json'];
+  const prepared = await invoke(...args);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const { jobs: [job] }: PreparedMissionRun = JSON.parse(prepared.stdout);
+  assert.ok(job);
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Document changes to the interface/);
+    assert.ok(prompt.includes(join(job.worktreePath, 'policy/STYLE.md')));
+    assert.doesNotMatch(prompt, /Uncommitted source convention/);
+  }
+
+  const redirected = await invoke(...args, '--base', redirectedBase);
+  assert.equal(redirected.code, 1);
+  assert.match(redirected.stderr, /In-repo pack source must stay inside the worktree/);
+  assert.doesNotMatch(redirected.stdout, /External file content|Uncommitted source convention/);
+});
+
+function missionPackFixture(t: TestContext) {
+  const { cwd, home, root, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const commit = () => {
+    git('add', '-A');
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+      '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Update mission pack');
+    return git('rev-parse', 'HEAD').toString().trim();
+  };
+  const prepare = async (...args: string[]) => {
+    const result = await invoke('mission', 'prepare', '--prompt', 'Review the project', '--cwd', cwd, '--home', home, '--json', ...args);
+    assert.equal(result.code, 0, result.stderr);
+    const { jobs: [job] }: PreparedMissionRun = JSON.parse(result.stdout);
+    assert.ok(job);
+    return job;
+  };
+  return { cwd, root, commit, prepare };
+}
+
+function writeMissionPack(directory: string, convention: string) {
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'local-procedures', name: 'Local procedures', scope: 'project',
+    conventions: [{ id: 'local-style', path: convention, stage: 'any' }],
+  }));
+}
+
+test('mission prepare selects procedures from the committed pack manifest', async (t) => {
+  const { cwd, commit, prepare } = missionPackFixture(t);
+  const pack = join(cwd, 'policy');
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ packs: ['./policy'] }));
+  writeMissionPack(pack, 'STYLE.md');
+  writeFileSync(join(pack, 'STYLE.md'), 'Document changes to the interface.\n');
+  writeFileSync(join(pack, 'OTHER.md'), 'Apply the alternate convention.\n');
+  const base = commit();
+  writeMissionPack(pack, 'OTHER.md');
+
+  const job = await prepare('--base', base);
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Document changes to the interface/);
+    assert.ok(prompt.includes(join(job.worktreePath, 'policy/STYLE.md')));
+    assert.doesNotMatch(prompt, /Apply the alternate convention/);
+  }
+});
+
+test('mission prepare uses packs registered only at the selected base', async (t) => {
+  const { cwd, commit, prepare } = missionPackFixture(t);
+  const overlay = join(cwd, '.svega.json');
+  const pack = join(cwd, 'policy');
+  writeFileSync(overlay, JSON.stringify({ packs: ['./policy'] }));
+  writeMissionPack(pack, 'STYLE.md');
+  writeFileSync(join(pack, 'STYLE.md'), 'Check the selected base convention.\n');
+  const base = commit();
+  rmSync(overlay);
+  commit();
+
+  const job = await prepare('--base', base);
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Check the selected base convention/);
+  }
+});
+
+test('mission prepare reads procedures from a repository-local pack bundle', async (t) => {
+  const { cwd, root, commit, prepare } = missionPackFixture(t);
+  const pack = join(root, 'bundle-source');
+  writeMissionPack(pack, 'STYLE.md');
+  writeFileSync(join(pack, 'STYLE.md'), 'Follow the archived convention.\n');
+  execFileSync('tar', ['-czf', join(cwd, 'policy.tgz'), '-C', pack, 'svega-pack.json', 'STYLE.md']);
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ packs: ['./policy.tgz'] }));
+  commit();
+
+  const job = await prepare();
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Follow the archived convention/);
+  }
+});
+
+test('mission prepare delivers stage-specific procedures from the pack and job worktree', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const pack = join(root, 'pack');
+  mkdirSync(pack);
+  writeFileSync(join(pack, 'STYLE.md'), 'Document backward compatibility.\n');
+  writeFileSync(join(pack, 'PLAN.md'), 'Identify the required pre-build inputs.\n');
+  writeFileSync(join(pack, 'VERIFY.md'), 'Check each integration boundary.\n');
+  writeFileSync(join(pack, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'procedures', name: 'Procedures', scope: 'team',
+    conventions: [
+      { id: 'pack-style', path: '${packDir}/STYLE.md', stage: 'any', repoMatch: 'repo' },
+      { id: 'other-style', path: 'STYLE.md', stage: 'any', repoMatch: 'different-repo' },
+    ],
+    skills: [
+      { id: 'plan', path: 'PLAN.md', stage: 'pre-build', required: true },
+      { id: 'verify', path: 'VERIFY.md', stage: 'post-build', required: true, repoMatch: 'repo' },
+      { id: 'other-skill', path: 'VERIFY.md', stage: 'any', required: true, repoMatch: 'different-repo' },
+    ],
+  }));
+  const added = await invoke('pack', 'add', pack, ...options);
+  assert.equal(added.code, 0, added.stderr);
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({
+    conventions: [{ id: 'checkout-style', path: 'CHECKOUT.md', stage: 'pre-build' }],
+  }));
+  writeFileSync(join(cwd, 'CHECKOUT.md'), 'Record the reason for each retry.\n');
+  const skills = {
+    codereview: 'Validate the integration contracts.',
+    cleanup: 'Remove artifacts after the build.',
+    translations: 'Update the localization glossary.',
+  };
+  for (const [name, content] of Object.entries(skills)) {
+    const folder = join(cwd, '.claude/skills', name);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'SKILL.md'), `${content}\n`);
+  }
+  git('add', '.svega.json', 'CHECKOUT.md', '.claude');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add checkout convention');
+
+  const prepared = await invoke('mission', 'prepare', '--prompt', 'Review the project', ...options);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const { jobs: [job] }: PreparedMissionRun = JSON.parse(prepared.stdout);
+  assert.ok(job);
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Document backward compatibility/);
+    assert.match(prompt, /Record the reason for each retry/);
+    assert.ok(prompt.includes(join(job.worktreePath, 'CHECKOUT.md')));
+    assert.ok(!prompt.includes(join(realpathSync(cwd), 'CHECKOUT.md')));
+    assert.match(prompt, /Skill .*translations.*optional/);
+    assert.doesNotMatch(prompt, /Update the localization glossary/);
+    assert.doesNotMatch(prompt, /Convention other-style|Skill other-skill/);
+  }
+  assert.match(job.builderPrompt, /Skill plan.*pre-build.*required/);
+  assert.match(job.builderPrompt, /Identify the required pre-build inputs/);
+  assert.match(job.builderPrompt, /Remove artifacts after the build/);
+  assert.ok(job.builderPrompt.includes(join(job.worktreePath, '.claude/skills/cleanup/SKILL.md')));
+  assert.doesNotMatch(job.builderPrompt, /Skill verify|Skill .*codereview/);
+  assert.match(job.verifierPrompt, /Skill verify.*post-build.*required/);
+  assert.match(job.verifierPrompt, /Check each integration boundary/);
+  assert.match(job.verifierPrompt, /Validate the integration contracts/);
+  assert.ok(job.verifierPrompt.includes(join(job.worktreePath, '.claude/skills/codereview/SKILL.md')));
+  assert.doesNotMatch(job.verifierPrompt, /Skill plan|Skill .*cleanup/);
+});
+
+test('isolated unit tests require an isolated command before running or previewing a fallback', async (t) => {
+  const { cwd, home } = fixture(t);
+  const marker = join(cwd, 'test-ran');
+  writeFileSync(join(cwd, 'index.ts'), 'export {};');
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    scripts: { test: 'node -e "require(\'node:fs\').writeFileSync(\'test-ran\', \'\')"' },
+  }));
+  for (const flags of [[], ['--dry-run']]) {
+    const result = await invoke('test', '--mode', 'unit', '--isolated', '--cwd', cwd, '--home', home, '--json', ...flags);
+    assert.equal(existsSync(marker), false);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /isolated command/i);
+    assert.equal(result.stdout, '');
+  }
+});
+
+test('runner commands select repository tests, Playwright plans, and OpenAPI contracts', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'exit 19' } }));
+  writeFileSync(join(cwd, 'playwright.config.js'), 'throw new Error("dry-run must not load config");');
+  writeFileSync(join(cwd, 'openapi.json'), JSON.stringify({ openapi: '3.0.0', paths: { '/api/health': { get: {} } } }));
+  writeFileSync(join(cwd, 'client.js'), 'fetch("/api/health");');
+  const tests = await invoke('test', '--mode', 'unit', '--dry-run', ...options);
+  assert.equal(tests.code, 0, tests.stderr);
+  assert.match(tests.stdout, /npm test/);
+  const unsupported = await invoke('test', '--mode', 'smoke', ...options);
+  assert.equal(unsupported.code, 1);
+  assert.match(unsupported.stderr, /Define tests\.smoke in a Policy Pack or \.svega\.json/);
+  const playwright = await invoke('verify', '--dry-run', ...options);
+  assert.equal(playwright.code, 0, playwright.stderr);
+  assert.match(playwright.stdout, /"status": "dry-run"/);
+  const contract = await invoke('contract', '--spec', 'openapi.json', ...options);
+  assert.equal(contract.code, 0, contract.stderr);
+  assert.match(contract.stdout, /"checkedCalls": 1/);
+});
+
+test('verify blocks an unapproved auto-detected Playwright config before creating evidence', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  for (const extension of ['js', 'cjs']) {
+    const config = `playwright.config.${extension}`;
+    writeFileSync(join(cwd, config), 'module.exports = {};');
+    const result = await invoke('verify', ...options);
+    assert.equal(result.code, 1);
+    assert.match(result.stdout, /Playwright.*svega trust approve/);
+    assert.deepEqual(readdirSync(home), []);
+    const preview = await invoke('verify', '--dry-run', ...options);
+    assert.equal(preview.code, 0, preview.stdout);
+    assert.ok(preview.stdout.includes(config));
+    rmSync(join(cwd, config));
+  }
+});
+
+test('scout candidates appear in the digest and schedules call a supported mode', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  writeFileSync(join(cwd, 'candidate.ts'), '// @ts-ignore\nexport {};\n');
+  const scouted = await invoke('scout', '--lens', 'bugs', ...options);
+  assert.equal(scouted.code, 0, scouted.stderr);
+  assert.match(scouted.stdout, /candidate\.ts/);
+  const digest = await invoke('digest', ...options);
+  assert.equal(digest.code, 0, digest.stderr);
+  assert.match(digest.stdout, /"nextCandidates": \[\s+\{/);
+  const scheduled = await invoke('schedule', '--target', 'cron', '--mode', 'nightly-audit', ...options);
+  assert.equal(scheduled.code, 0, scheduled.stderr);
+  assert.match(scheduled.stdout, /svega nightly-audit/);
+  assert.equal((await invoke('nightly-audit', '--help')).code, 0);
+});
+
+test('routing commands persist role assignments and plan single and batch dispatch', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const agents = await invoke('agents', 'set-role', 'review', 'claude', ...options);
+  assert.equal(agents.code, 0, agents.stderr);
+  const route = await invoke('route', '--role', 'review', ...options);
+  assert.equal(route.code, 0, route.stderr);
+  assert.match(route.stdout, /"harness": "claude"/);
+  const manifest = join(root, 'jobs.json');
+  writeFileSync(manifest, JSON.stringify([{ id: 'sample', role: 'implement', prompt: 'Inspect the project' }]));
+  const batch = await invoke('batch', manifest, '--dry-run', ...options);
+  assert.equal(batch.code, 0, batch.stderr);
+  assert.match(batch.stdout, /"id": "sample"/);
+  const single = await invoke('run', 'Inspect the project', '--target', 'codex', '--dry-run', ...options);
+  assert.equal(single.code, 0, single.stderr);
+  assert.match(single.stdout, /"harness": "codex"/);
+});
+
+test('scope and extension commands store project configuration outside the worktree', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const scoped = await invoke('scope', 'add-dir', cwd, ...options);
+  assert.equal(scoped.code, 0, scoped.stderr);
+  assert.match(scoped.stdout, /"includeDirs": \[/);
+  const extended = await invoke('extend', 'add-workflow', 'verify-local', '--command', 'printf ok', '--stage', 'pre-pr', ...options);
+  assert.equal(extended.code, 0, extended.stderr);
+  const listed = await invoke('extend', 'list', ...options);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.match(listed.stdout, /"id": "verify-local"/);
+  assert.equal(git('status', '--porcelain').toString(), '');
+});
+
+test('install can preview, install, and remove a native safety hook', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const preview = await invoke('install', '--harness', 'claude', '--dry-run', ...options);
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.deepEqual(readdirSync(home), []);
+  const installed = await invoke('install', '--harness', 'claude', ...options);
+  assert.equal(installed.code, 0, installed.stderr);
+  assert.match(installed.stdout, /"hookInstalled": true/);
+  const command = spawnSync(process.execPath, ['bin/svega', 'hook', 'claude', ...options], {
+    encoding: 'utf8', input: JSON.stringify({ cwd, tool_name: 'Bash', tool_input: { command: 'git push --force' } }),
+  });
+  assert.equal(command.status, 2, command.stderr);
+  assert.match(command.stdout, /"action": "block"/);
+  const removed = await invoke('install', '--harness', 'claude', '--uninstall', ...options);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.match(removed.stdout, /"hookInstalled": false/);
+  const orchestration = await invoke('orchestrators', 'snippet', 'git-worktree', ...options);
+  assert.equal(orchestration.code, 0, orchestration.stderr);
+  assert.match(orchestration.stdout, /svega check/);
+});
+
+test('baseline and log expose gate state from the external cache', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const preview = await invoke('baseline', '--update', '--dry-run', ...options);
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.match(preview.stdout, /"dryRun": true/);
+  assert.deepEqual(readdirSync(home), []);
+  const updated = await invoke('baseline', '--update', ...options);
+  assert.equal(updated.code, 0, updated.stderr);
+  assert.match(updated.stdout, /"fingerprints": \[\]/);
+  const checked = await invoke('check', ...options);
+  assert.equal(checked.code, 0, checked.stderr);
+  const logged = await invoke('log', '--limit', '1', ...options);
+  assert.equal(logged.code, 0, logged.stderr);
+  assert.match(logged.stdout, /"status": "pass"/);
+  assert.equal(git('status', '--porcelain').toString(), '');
+});
+
+test('repository-local packs cannot override locked organization policy', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const policy = join(root, 'organization.json');
+  const rule = { id: 'protected-schema', pattern: 'schema.sql', reason: 'Organization policy', suggestedCommand: 'generate', enforce: 'locked' };
+  writeFileSync(policy, JSON.stringify({
+    version: 1, id: 'org-rules', name: 'Organization rules', scope: 'org', guard: { protectedPaths: [rule] },
+  }));
+  assert.equal((await invoke('pack', 'add', policy, ...options)).code, 0);
+  writeFileSync(join(cwd, 'local-pack.json'), JSON.stringify({
+    version: 1, id: 'local-rules', name: 'Local rules', scope: 'org',
+    guard: { protectedPaths: [{ ...rule, pattern: 'unrelated.sql' }] },
+  }));
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ packs: ['local-pack.json'] }));
+  const explained = await invoke('pack', 'explain', ...options);
+  assert.equal(explained.code, 0, explained.stderr);
+  assert.match(explained.stdout, /"pattern": "schema\.sql"/);
+  assert.doesNotMatch(explained.stdout, /"pattern": "unrelated\.sql"/);
+});
+
+test('onboarding also works before a Git worktree exists', async (t) => {
+  const { root, home } = fixture(t);
+  const result = await invoke('init', '--cwd', root, '--home', home, '--yes', '--json');
+  assert.equal(result.code, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /"id": "baseline",\s+"status": "warn"/);
+  assert.match(readFileSync(join(home, '.config/svega/config.json'), 'utf8'), /"mode": "auto"/);
+});
+
+test('an external pack check requires both a registered digest and a trusted source', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const source = join(root, 'checks.json');
+  writeFileSync(source, JSON.stringify({
+    version: 1, id: 'team-checks', name: 'Team checks', scope: 'team', checks: [{ id: 'smoke', command: 'exit 0' }],
+  }));
+  assert.equal((await invoke('pack', 'add', source, ...options)).code, 0);
+  const blocked = await invoke('check', ...options);
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stdout, /requires trust approval for team-checks/);
+  assert.equal((await invoke('trust', 'add-source', source, ...options)).code, 0);
+  const accepted = await invoke('check', ...options);
+  assert.equal(accepted.code, 0, accepted.stderr || accepted.stdout);
+  writeFileSync(source, JSON.stringify({ version: 1, id: 'team-checks', name: 'Changed', scope: 'team' }));
+  const changed = await invoke('check', ...options);
+  assert.equal(changed.code, 1);
+  assert.match(changed.stderr, /SHA-256 mismatch/);
+});
+
+test('pack add checks a supplied release checksum before saving a registration', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const source = join(root, 'policy.json');
+  const manifest = JSON.stringify({ version: 1, id: 'team-policy', name: 'Team policy', scope: 'team' });
+  writeFileSync(source, manifest);
+  const rejected = await invoke('pack', 'add', source, '--sha256', '0'.repeat(64), ...options);
+  assert.equal(rejected.code, 1);
+  assert.match(rejected.stderr, /SHA-256 mismatch/);
+  assert.deepEqual(JSON.parse((await invoke('pack', 'list', ...options)).stdout), []);
+
+  const sha256 = createHash('sha256').update(manifest).digest('hex');
+  const accepted = await invoke('pack', 'add', source, '--sha256', sha256, ...options);
+  assert.equal(accepted.code, 0, accepted.stderr);
+  assert.match(accepted.stdout, new RegExp(sha256));
+  assert.match((await invoke('pack', '--help')).stdout, /--sha256/);
+});
+
+test('check rejects a cache path inside another linked worktree', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  const linked = join(root, 'linked');
+  git('worktree', 'add', '--detach', linked, 'HEAD');
+  const cache = join(linked, 'cache');
+  const attempted = spawnSync(process.execPath, ['bin/svega', 'check', '--cwd', cwd, '--home', home], {
+    encoding: 'utf8', env: { ...process.env, SVEGA_CACHE_DIR: cache },
+  });
+  assert.equal(attempted.status, 1, attempted.stdout);
+  assert.match(attempted.stderr, /outside.*worktree/);
+  assert.deepEqual(readdirSync(linked), ['.git']);
+});
+
+test('global options and help work for a resolver with its own flags', async (t) => {
+  const { cwd, home } = fixture(t);
+  const help = await invoke('--json', 'config', '--help');
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /add-resolver/);
+  const result = await invoke('config', 'add-resolver', 'example', '--command', 'node', '--version', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(result.code, 0, result.stderr);
+  const values: unknown = JSON.parse(readFileSync(join(home, '.config/svega/config.json'), 'utf8'));
+  assert.deepEqual(values, {
+    version: 1, pstack: { mode: 'auto' }, policyPreset: 'standard',
+    packResolvers: [{ scheme: 'example', command: ['node', '--version'] }],
+  });
+});
+
+test('headless mission runs the Builder, gate, and Verifier without forwarding signing keys', (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@example.test');
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const binaries = join(root, 'bin');
+  mkdirSync(binaries);
+  const signingEnv = {
+    SVEGA_SIGNING_KEY: 'fixture-signing', SVEGA_VERIFIER_SIGNING_KEY: 'fixture-verifier', SVEGA_ROOT_SIGNING_KEY: 'fixture-root',
+  };
+  const env = { ...process.env, ...signingEnv, PATH: [binaries, process.env.PATH ?? ''].join(delimiter), SVEGA_FIXTURE_NODE: process.execPath };
+  const checkEnv = `if (${JSON.stringify(Object.keys(signingEnv))}.some((key) => key in process.env)) {
+  process.stderr.write('Unexpected signing key in subprocess environment');
+  process.exit(3);
+}`;
+  const scripts = {
+    claude: 'require("node:fs").writeFileSync("result.txt", "verified\\n");',
+    codex: `if (!require('node:fs').existsSync('result.txt')) process.exit(2);
+process.stdout.write(JSON.stringify({ verdict: 'approve', summary: 'Verified' }));`,
+  };
+  if (process.platform === 'win32') {
+    const source = join(root, 'fixture.cs');
+    const launcher = join(binaries, 'claude.exe');
+    writeFileSync(source, `using System;
+using System.Diagnostics;
+using System.IO;
+public class Fixture {
+  public static int Main() {
+    var script = Path.ChangeExtension(Environment.GetCommandLineArgs()[0], ".cjs");
+    var options = new ProcessStartInfo(Environment.GetEnvironmentVariable("SVEGA_FIXTURE_NODE"), "\\\"" + script + "\\\"");
+    options.UseShellExecute = false;
+    using (var process = Process.Start(options)) {
+      process.WaitForExit();
+      return process.ExitCode;
+    }
+  }
+}`);
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      'Add-Type -Path $env:SVEGA_FIXTURE_SOURCE -OutputAssembly $env:SVEGA_FIXTURE_EXE -OutputType ConsoleApplication'], {
+      env: { ...env, SVEGA_FIXTURE_SOURCE: source, SVEGA_FIXTURE_EXE: launcher },
+    });
+    cpSync(launcher, join(binaries, 'codex.exe'));
+  }
+  for (const [name, script] of Object.entries(scripts)) {
+    if (process.platform === 'win32') writeFileSync(join(binaries, `${name}.cjs`), `${checkEnv}\n${script}`);
+    else writeFileSync(join(binaries, name), `#!/usr/bin/env node\n${checkEnv}\n${script}\n`, { mode: 0o700 });
+  }
+  const result = spawnSync(process.execPath, [
+    'bin/svega', 'mission', 'run', '--cwd', cwd, '--home', home, '--prompt', 'Write a result', '--max-fix-rounds', '0',
+    '--keep-branches', 'none', '--json',
+  ], { encoding: 'utf8', env });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /"verdict": "approve"/);
+  assert.match(result.stdout, /"finalized": true/);
+  assert.equal(git('status', '--porcelain').toString(), '');
+});
+
+test('concurrent config writers receive a retryable lock error', async (t) => {
+  const { cwd, home } = fixture(t);
+  const dir = join(home, '.config/svega');
+  const lock = await acquireLock(join(dir, 'locks'), 'cli-config');
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  try {
+    const blocked = await invoke('config', 'set', 'pstack', 'off', ...options);
+    assert.equal(blocked.code, 1, blocked.stdout);
+    assert.match(blocked.stderr, /lock/i);
+    assert.deepEqual(readdirSync(dir), ['locks']);
+  } finally {
+    await releaseLock(lock);
+  }
+  assert.equal((await invoke('config', 'set', 'pstack', 'off', ...options)).code, 0);
+});
+
+test('re-running init routes only to currently detected harnesses', async (t) => {
+  const { cwd, home } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  assert.equal((await invoke('init', ...options)).code, 0);
+  rmSync(join(home, '.codex'), { recursive: true });
+  const refreshed = await invoke('init', ...options);
+  assert.equal(refreshed.code, 0, refreshed.stderr);
+  const agents = readFileSync(join(home, '.config/svega/agents.json'), 'utf8');
+  assert.match(agents, /"harness": "claude"/);
+  assert.doesNotMatch(agents, /"harness": "codex"/);
+});
+
+test('verdict record requires live evidence for a failing decision too', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const rejected = await invoke('verdict', 'record', '--pr', '42', '--owner', 'builder', '--verifier', 'reviewer',
+    '--decision', 'fail', '--summary', 'Unverified', '--base', 'HEAD', ...options);
+  assert.equal(rejected.code, 1, rejected.stdout);
+  assert.match(rejected.stderr, /live evidence/i);
+  assert.deepEqual(JSON.parse((await invoke('verdict', 'list', ...options)).stdout), []);
+});

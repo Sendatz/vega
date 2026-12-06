@@ -1,0 +1,749 @@
+import { execFile } from 'node:child_process';
+import { createHash, type Hash } from 'node:crypto';
+import { constants, createWriteStream, realpathSync, statSync } from 'node:fs';
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
+import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
+import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
+
+const manifestFile = 'svega-pack.json';
+const exec = promisify(execFile);
+const tarOptions = { env: { ...process.env, TAR_OPTIONS: undefined }, maxBuffer: 16 * 1024 * 1024 };
+
+export type ParsedPackSource =
+  | { readonly kind: 'in-repo'; readonly path: string }
+  | { readonly kind: 'file'; readonly path: string }
+  | { readonly kind: 'git'; readonly uri: string; readonly ref?: string; readonly path?: string }
+  | { readonly kind: 'npm'; readonly spec: string }
+  | { readonly kind: 'https'; readonly uri: string }
+  | { readonly kind: 's3'; readonly uri: string }
+  | { readonly kind: 'gs'; readonly uri: string }
+  | { readonly kind: 'custom'; readonly scheme: string; readonly uri: string };
+
+function parseGitSource(raw: string): Extract<ParsedPackSource, { kind: 'git' }> {
+  const url = new URL(raw.slice(4));
+  if (!url.hostname) throw new Error('Git pack source must have a host');
+  const params = new URLSearchParams(url.hash.slice(1));
+  const ref = params.get('ref');
+  const path = params.get('path');
+  if (ref !== null && (!ref || ref.startsWith('-') || /[\x00-\x20]/.test(ref))) throw new Error('Invalid git pack ref');
+  if (path !== null && (!path || posix.isAbsolute(path) || /[\\\0]/.test(path) || path.split('/').includes('..'))) {
+    throw new Error('Git pack path must stay inside the clone');
+  }
+  url.hash = '';
+  return { kind: 'git', uri: url.href, ...(ref === null ? {} : { ref }), ...(path === null ? {} : { path }) };
+}
+
+export function parsePackSource(raw: string, baseDir = process.cwd()): ParsedPackSource {
+  if (!raw.trim() || raw.includes('\0')) throw new Error('Pack source must be non-empty');
+  if (isAbsolute(raw)) return { kind: 'file', path: resolve(raw) };
+  if (raw.startsWith('file:')) {
+    const path = raw.startsWith('file://') ? fileURLToPath(raw) : raw.slice(5);
+    if (!path) throw new Error('File pack source must have a path');
+    return { kind: 'file', path: resolve(baseDir, path) };
+  }
+  if (/^git\+(?:https|ssh):\/\//.test(raw)) return parseGitSource(raw);
+  if (raw.startsWith('npm:')) {
+    const spec = raw.slice(4);
+    if (!/^(?:@[\w-][\w.-]*\/)?[\w-][\w.-]*(?:@[\w~^*][\w.~^*+-]*)?$/u.test(spec) || spec.startsWith('-')) {
+      throw new Error('Invalid npm pack specifier');
+    }
+    return { kind: 'npm', spec };
+  }
+  const remote = /^(https|s3|gs):\/\//.exec(raw)?.[1];
+  if (remote === 'https' || remote === 's3' || remote === 'gs') {
+    if (!new URL(raw).hostname) throw new Error('Pack source must have a host');
+    return { kind: remote, uri: raw };
+  }
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1];
+  if (scheme) return { kind: 'custom', scheme: scheme.toLowerCase(), uri: raw };
+  return { kind: 'in-repo', path: resolve(baseDir, raw) };
+}
+
+export function expandEnvHeaders(
+  headers: Readonly<Record<string, string>> = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).map(([name, value]) => {
+    const variable = /^env:([A-Za-z_]\w*)$/.exec(value)?.[1];
+    if (!variable) return [name, value];
+    const expanded = Object.hasOwn(env, variable) ? env[variable] : undefined;
+    if (expanded === undefined) throw new Error(`Missing environment variable ${variable} for pack header ${name}`);
+    return [name, expanded];
+  }));
+}
+
+export function defaultPackRegistryPath(homeDir = homedir(), env: NodeJS.ProcessEnv = process.env): string {
+  return join(env.XDG_CONFIG_HOME || join(homeDir, '.config'), 'svega', 'packs.json');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
+  return isRecord(error) && error.code === code;
+}
+
+function isRegistration(value: unknown): value is PackRegistration {
+  return isRecord(value) && typeof value.id === 'string' && Boolean(value.id.trim())
+    && typeof value.source === 'string' && Boolean(value.source.trim())
+    && typeof value.addedAt === 'string'
+    && (!('scope' in value) || value.scope === 'personal' || value.scope === 'org'
+      || value.scope === 'team' || value.scope === 'product' || value.scope === 'project')
+    && (!('sha256' in value) || (typeof value.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(value.sha256)))
+    && (!('headers' in value) || (isRecord(value.headers) && Object.values(value.headers).every((header) => typeof header === 'string')))
+    && (!('lastSyncedAt' in value) || typeof value.lastSyncedAt === 'string');
+}
+
+export async function loadPackRegistry(path = defaultPackRegistryPath()): Promise<readonly PackRegistration[]> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(path, 'utf8'));
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) return [];
+    throw error;
+  }
+  if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.packs)) throw new Error('Invalid pack registry');
+  if (!raw.packs.every(isRegistration)) throw new Error('Invalid pack registration in registry');
+  return raw.packs;
+}
+
+async function atomicWrite(path: string, content: string): Promise<void> {
+  const parent = dirname(path);
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  const stage = await mkdtemp(join(parent, '.write-'));
+  try {
+    const temp = join(stage, 'data');
+    await writeFile(temp, content, { mode: 0o600 });
+    await rename(temp, path);
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
+export async function savePackRegistry(
+  registrations: readonly PackRegistration[],
+  path = defaultPackRegistryPath(),
+): Promise<void> {
+  if (!registrations.every(isRegistration)) throw new Error('Invalid pack registration in registry');
+  await atomicWrite(path, JSON.stringify({ version: 1, packs: registrations }, null, 2) + '\n');
+}
+
+async function openRegularFile(path: string) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error(`Unsupported pack entry: ${path}`);
+    return { handle, executable: stat.mode & 0o111 };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+export async function computeFileSha256(file: string): Promise<string> {
+  const { handle } = await openRegularFile(file);
+  try {
+    const hash = createHash('sha256');
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      if (Buffer.isBuffer(chunk)) hash.update(chunk);
+    }
+    return hash.digest('hex');
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readRegularFile(path: string): Promise<{ bytes: Buffer; executable: number }> {
+  const { handle, executable } = await openRegularFile(path);
+  try {
+    return { bytes: await handle.readFile(), executable };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function hashDirectory(hash: Hash, dir: string, prefix = '', destination?: string): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    const name = prefix + entry.name;
+    const target = destination === undefined ? undefined : join(destination, entry.name);
+    if (entry.isDirectory()) {
+      hash.update(JSON.stringify(['directory', name]) + '\n');
+      if (target !== undefined) await mkdir(target, { mode: 0o700 });
+      await hashDirectory(hash, path, name + '/', target);
+    } else if (entry.isFile()) {
+      const { bytes, executable } = await readRegularFile(path);
+      hash.update(JSON.stringify(['file', name, executable, bytes.length]) + '\n').update(bytes);
+      if (target !== undefined) {
+        await writeFile(target, bytes, { flag: 'wx', mode: 0o600 });
+        if (executable) await chmod(target, 0o600 | executable);
+      }
+    } else {
+      throw new Error(`Unsupported pack entry: ${path}`);
+    }
+  }
+}
+
+async function captureDirectory(dir: string, destination?: string): Promise<string> {
+  if (!(await lstat(dir)).isDirectory()) throw new Error(`Pack path must be a directory: ${dir}`);
+  if (destination !== undefined) await mkdir(destination, { mode: 0o700 });
+  const hash = createHash('sha256');
+  await hashDirectory(hash, dir, '', destination);
+  return hash.digest('hex');
+}
+
+export async function computeDirectorySha256(dir: string): Promise<string> {
+  return captureDirectory(dir);
+}
+
+async function readPackManifest(dir: string): Promise<PolicyPackManifest> {
+  const { bytes } = await readRegularFile(join(dir, manifestFile));
+  return validatePolicyPack(JSON.parse(bytes.toString('utf8')));
+}
+
+function isInside(root: string, path: string): boolean {
+  const fromRoot = relative(root, path);
+  return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep);
+}
+
+export function resolvePolicyAsset(base: string, value: string): string {
+  const root = realpathSync(base);
+  const path = realpathSync(resolve(root, value));
+  if (!isInside(root, path)) throw new Error(`Policy asset must be inside its policy directory: ${value}`);
+  return path;
+}
+
+function inspectPackAssets(manifest: PolicyPackManifest, base: string, source: string, manifestOnly = false): void {
+  const config = manifest.verify?.config;
+  const assets = [
+    ['contract.openApiSpec', manifest.contract?.openApiSpec],
+    ['verify.config', config !== undefined && !isAbsolute(config) ? config : undefined],
+  ] as const;
+  for (const [field, value] of assets) {
+    if (value === undefined) continue;
+    try {
+      if (manifestOnly) throw new Error('A standalone manifest cannot include assets. Validate the pack directory or archive.');
+      const path = resolve(base, resolvePackPath(value, base));
+      if (!isInside(base, path)) throw new Error('Expected a path inside the policy directory');
+      if (!statSync(resolvePolicyAsset(base, path)).isFile()) throw new Error('Expected a regular file');
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Policy pack ${manifest.id} ${field} ${JSON.stringify(value)} (base ${base}, source ${source}): ${reason}`);
+    }
+  }
+}
+
+async function resolveProspectivePath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    const parent = dirname(path);
+    if (!hasErrorCode(error, 'ENOENT') || parent === path) throw error;
+    return join(await resolveProspectivePath(parent), basename(path));
+  }
+}
+
+async function acquireBundleLock(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      await mkdir(path, { mode: 0o700 });
+      return;
+    } catch (error) {
+      if (!hasErrorCode(error, 'EEXIST')) throw error;
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for bundle lock: ${path}`);
+      await setTimeout(25);
+    }
+  }
+}
+
+async function publishBundle(output: string, stage: string): Promise<void> {
+  const lock = output + '.lock';
+  const backup = join(stage, 'previous');
+  await acquireBundleLock(lock);
+  try {
+    let hasBackup = true;
+    try {
+      await link(output, backup);
+    } catch (error) {
+      if (!hasErrorCode(error, 'ENOENT')) throw error;
+      hasBackup = false;
+    }
+    await rename(join(stage, 'bundle'), output);
+    try {
+      await rename(join(stage, 'checksum'), output + '.sha256');
+    } catch (error) {
+      if (hasBackup) await rename(backup, output);
+      else await rm(output, { force: true });
+      throw error;
+    }
+  } finally {
+    await rm(lock, { recursive: true, force: true });
+  }
+}
+
+export async function bundlePolicyPack(
+  packDir: string,
+  outTgzPath: string,
+): Promise<{ readonly tgzPath: string; readonly checksumPath: string; readonly sha256: string }> {
+  const output = resolve(outTgzPath);
+  const parent = dirname(output);
+  const source = await realpath(packDir);
+  if (isInside(source, await resolveProspectivePath(parent))) throw new Error('Bundle output must be outside the policy pack directory');
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  const stage = await mkdtemp(join(parent, '.bundle-'));
+  try {
+    const pack = join(stage, 'pack');
+    const tarball = join(stage, 'bundle');
+    await captureDirectory(source, pack);
+    await readPackManifest(pack);
+    await exec('tar', ['-czf', tarball, '-C', pack, '.'], tarOptions);
+    const sha256 = await computeFileSha256(tarball);
+    await writeFile(join(stage, 'checksum'), sha256 + '\n', { mode: 0o600 });
+    await publishBundle(output, stage);
+    return { tgzPath: output, checksumPath: output + '.sha256', sha256 };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
+export interface ResolvePackSourceOptions {
+  readonly cachePacksDir: string;
+  readonly customResolvers?: readonly CustomResolverConfig[];
+  readonly env?: NodeJS.ProcessEnv;
+  readonly offline?: boolean;
+  readonly forceRefresh?: boolean;
+  readonly ttlSeconds?: number;
+  readonly nowMs?: number;
+  readonly worktreeRoot?: string;
+  readonly executor?: PackSourceExecutor;
+  readonly inspectAssets?: boolean;
+}
+
+export type PackSourceExecutor = (
+  command: string,
+  args: readonly string[],
+  options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
+) => Promise<{ readonly stdout?: string | Buffer } | void>;
+
+export interface ResolvedPackSource {
+  readonly packDir: string;
+  readonly manifest: PolicyPackManifest;
+  readonly sha256: string;
+  readonly cached: boolean;
+  readonly fromCache?: boolean;
+}
+
+function verifyPin(registration: PackRegistration, actual: string): void {
+  const expected = registration.sha256?.toLowerCase();
+  if (expected !== undefined && expected !== actual) {
+    throw new Error(`SHA-256 mismatch for pack ${registration.id}: expected ${expected}, got ${actual}`);
+  }
+}
+
+async function localPackPath(source: LocalPackSource, root: string): Promise<string> {
+  if (source.kind === 'file') return realpath(source.path);
+  if (!isInside(root, source.path)) throw new Error('In-repo pack source must stay inside the worktree');
+  const path = await realpath(source.path);
+  if (!isInside(await realpath(root), path)) throw new Error('In-repo pack source must stay inside the worktree');
+  return path;
+}
+
+export async function readWorktreeDirectoryPack(source: string, worktreeRoot: string): Promise<Pick<ResolvedPackSource, 'packDir' | 'manifest'> | undefined> {
+  const parsed = parsePackSource(source, worktreeRoot);
+  if (parsed.kind !== 'in-repo') return undefined;
+  const packDir = await localPackPath(parsed, worktreeRoot);
+  return (await lstat(packDir)).isDirectory() ? { packDir, manifest: await readPackManifest(packDir) } : undefined;
+}
+
+async function publishSnapshot(cache: string, folder: string, sha256: string): Promise<string> {
+  const parent = join(cache, 'snapshots');
+  const destination = join(parent, sha256);
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  try {
+    await rename(folder, destination);
+  } catch (error) {
+    if (!hasErrorCode(error, 'EEXIST') && !hasErrorCode(error, 'ENOTEMPTY')) throw error;
+    if (await computeDirectorySha256(destination) !== sha256) throw new Error('Cached pack snapshot has changed');
+  }
+  return destination;
+}
+
+type PackPayload = { readonly kind: 'directory' | 'artifact'; readonly path: string };
+type LocalPackSource = Extract<ParsedPackSource, { kind: 'in-repo' | 'file' }>;
+type RemotePackSource = Exclude<ParsedPackSource, LocalPackSource>;
+
+interface PreparedPack {
+  readonly folder: string;
+  readonly manifest: PolicyPackManifest;
+  readonly sha256: string;
+  readonly treeSha256: string;
+  readonly artifact?: string;
+  readonly manifestOnly?: true;
+}
+
+async function copyRegularFile(from: string, to: string): Promise<void> {
+  const { handle } = await openRegularFile(from);
+  try {
+    await pipeline(handle.createReadStream({ autoClose: false }), createWriteStream(to, { flags: 'wx', mode: 0o600 }));
+  } finally {
+    await handle.close();
+  }
+}
+
+async function hasManifest(dir: string): Promise<boolean> {
+  try {
+    return (await lstat(join(dir, manifestFile))).isFile();
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) return false;
+    throw error;
+  }
+}
+
+async function unpackTar(path: string, stage: string): Promise<string> {
+  const { stdout } = await exec('tar', ['-tvzf', path], tarOptions);
+  if (stdout.split('\n').some((line) => line && !/^[-d]/.test(line))) {
+    throw new Error('Unsupported archive entry; policy packs may contain only regular files and directories');
+  }
+  const { stdout: names } = await exec('tar', ['-tzf', path], tarOptions);
+  if (names.split('\n').some((name) => posix.isAbsolute(name) || name.split('/').includes('..'))) {
+    throw new Error('Archive entry escapes the policy pack directory');
+  }
+  const extracted = join(stage, 'extracted');
+  await mkdir(extracted, { mode: 0o700 });
+  await exec('tar', ['-xzf', path, '-C', extracted, '--no-same-owner', '--no-same-permissions'], tarOptions);
+  if (await hasManifest(extracted)) return extracted;
+  const roots: string[] = [];
+  for (const entry of await readdir(extracted, { withFileTypes: true })) {
+    if (entry.isDirectory() && await hasManifest(join(extracted, entry.name))) roots.push(join(extracted, entry.name));
+  }
+  const [root] = roots;
+  if (root === undefined || roots.length !== 1) throw new Error(`Archive must contain one pack with ${manifestFile}`);
+  return root;
+}
+
+async function openPackArtifact(path: string, stage: string): Promise<{ directory: string; manifestOnly?: true }> {
+  const { handle } = await openRegularFile(path);
+  let gzip: boolean;
+  try {
+    const prefix = Buffer.alloc(2);
+    await handle.read(prefix);
+    gzip = prefix[0] === 0x1f && prefix[1] === 0x8b;
+  } finally {
+    await handle.close();
+  }
+  if (gzip) return { directory: await unpackTar(path, stage) };
+  const json = join(stage, 'json');
+  await mkdir(json, { mode: 0o700 });
+  await copyRegularFile(path, join(json, manifestFile));
+  return { directory: json, manifestOnly: true };
+}
+
+async function preparePack(
+  payload: PackPayload, stage: string, registration: PackRegistration, inspectAssets?: boolean,
+): Promise<PreparedPack> {
+  const folder = join(stage, 'pack');
+  if (payload.kind === 'directory') {
+    const sha256 = await captureDirectory(payload.path, folder).catch(async (error: unknown) => {
+      if (inspectAssets) {
+        const manifest = await readPackManifest(payload.path).catch(() => undefined);
+        if (manifest !== undefined) inspectPackAssets(manifest, payload.path, registration.source);
+      }
+      throw error;
+    });
+    verifyPin(registration, sha256);
+    return { folder, manifest: await readPackManifest(folder), sha256, treeSha256: sha256 };
+  }
+  const artifact = join(stage, 'artifact');
+  await copyRegularFile(payload.path, artifact);
+  const sha256 = await computeFileSha256(artifact);
+  verifyPin(registration, sha256);
+  const { directory, ...distribution } = await openPackArtifact(artifact, stage);
+  const treeSha256 = await captureDirectory(directory, folder);
+  return { folder, manifest: await readPackManifest(folder), sha256, treeSha256, artifact, ...distribution };
+}
+
+const defaultExecutor: PackSourceExecutor = (command, args, options) => {
+  const launch = resolveCommandLaunch(command, args, options.env, options.cwd);
+  return exec(launch.command, launch.args, { ...options, windowsVerbatimArguments: launch.windowsVerbatimArguments ?? false });
+};
+
+const defaultNpmExecutor: PackSourceExecutor = (command, args, options) => {
+  const launcher = process.platform === 'win32' ? resolveExecutable(command, options.env) : undefined;
+  if (launcher !== undefined && /\.(?:cmd|bat)$/i.test(launcher)) {
+    const directory = dirname(launcher);
+    const entry = join(directory, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (statSync(entry, { throwIfNoEntry: false })?.isFile()) {
+      const node = resolveExecutable(join(directory, 'node.exe'), options.env) ?? process.execPath;
+      return exec(node, [entry, ...args], options);
+    }
+  }
+  return defaultExecutor(launcher ?? command, args, options);
+};
+
+async function fetchCustomPack(
+  source: Extract<ParsedPackSource, { kind: 'custom' }>,
+  stage: string,
+  options: ResolvePackSourceOptions,
+): Promise<PackPayload> {
+  const resolver = options.customResolvers?.find(({ scheme }) => scheme.toLowerCase() === source.scheme);
+  if (!resolver) throw new Error(`No custom resolver configured for ${source.scheme}`);
+  const [command, ...args] = resolver.command;
+  if (!command?.trim() || /\$\{(?:uri|dest)\}/.test(command)) throw new Error('Invalid custom pack resolver executable');
+  const dest = join(stage, 'custom');
+  await mkdir(dest, { mode: 0o700 });
+  const expanded = args.map((arg) => arg.replace(/\$\{(uri|dest)\}/g, (_match: string, key: string) =>
+    key === 'uri' ? source.uri : dest));
+  await (options.executor ?? defaultExecutor)(command, expanded, { cwd: stage, env: options.env ?? process.env });
+  return { kind: 'directory', path: dest };
+}
+
+function sourceIndexPath(cache: string, registration: PackRegistration): string {
+  const key = [registration.id, registration.source, Object.entries(registration.headers ?? {}).sort()];
+  const id = createHash('sha256').update(JSON.stringify(key)).digest('hex');
+  return join(cache, 'sources', id + '.json');
+}
+
+async function cachedPayload(cache: string, index: string): Promise<{
+  payload: PackPayload; sha256: string; fetchedAtMs: number;
+} | undefined> {
+  let entry: unknown;
+  try {
+    entry = JSON.parse(await readFile(index, 'utf8'));
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) return undefined;
+    throw error;
+  }
+  if (!isRecord(entry) || (entry.kind !== 'directory' && entry.kind !== 'artifact')
+    || typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) throw new Error('Invalid pack cache entry');
+  const parent = entry.kind === 'directory' ? 'snapshots' : 'artifacts';
+  return {
+    payload: { kind: entry.kind, path: join(cache, parent, entry.sha256) }, sha256: entry.sha256,
+    fetchedAtMs: typeof entry.fetchedAt === 'string' ? Date.parse(entry.fetchedAt) : NaN,
+  };
+}
+
+async function storeSource(prepared: PreparedPack, cache: string, index: string, nowMs = Date.now()): Promise<void> {
+  const kind = prepared.artifact === undefined ? 'directory' : 'artifact';
+  if (prepared.artifact !== undefined) {
+    const dir = join(cache, 'artifacts');
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await rename(prepared.artifact, join(dir, prepared.sha256));
+  }
+  await atomicWrite(index, JSON.stringify({ kind, sha256: prepared.sha256, fetchedAt: new Date(nowMs).toISOString() }) + '\n');
+}
+
+async function fetchHttpsPack(
+  uri: string,
+  stage: string,
+  headers: Readonly<Record<string, string>>,
+): Promise<PackPayload> {
+  let url = new URL(uri);
+  let requestHeaders = headers;
+  const signal = AbortSignal.timeout(30_000);
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    const response = await fetch(url, { headers: requestHeaders, redirect: 'manual', signal });
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      await response.body?.cancel();
+      const location = response.headers.get('location');
+      if (!location) throw new Error('HTTPS pack redirect has no destination');
+      const next = new URL(location, url);
+      if (next.protocol !== 'https:') throw new Error('Pack redirect must use HTTPS');
+      if (next.origin !== url.origin) requestHeaders = {};
+      url = next;
+    } else {
+      if (!response.ok || !response.body) {
+        await response.body?.cancel();
+        throw new Error(`HTTPS pack request failed with status ${response.status}`);
+      }
+      const path = join(stage, 'download');
+      await pipeline(response.body, createWriteStream(path, { flags: 'wx', mode: 0o600 }));
+      return { kind: 'artifact', path };
+    }
+  }
+  throw new Error('Too many HTTPS pack redirects');
+}
+
+async function fetchGitPack(
+  source: Extract<ParsedPackSource, { kind: 'git' }>,
+  stage: string,
+  options: ResolvePackSourceOptions,
+): Promise<PackPayload> {
+  const dest = join(stage, 'git');
+  const executor = options.executor ?? defaultExecutor;
+  const env = { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: '0' };
+  const git = (...args: readonly string[]) => executor('git', ['-c', 'core.hooksPath=' + join(stage, 'no-hooks'), ...args],
+    { cwd: stage, env });
+  await git('clone', '--no-checkout', '--no-recurse-submodules', '--', source.uri, dest);
+  const ref = source.ref ?? 'HEAD';
+  const revParse = (value: string) => git('-C', dest, 'rev-parse', '--verify', '--end-of-options', value + '^{commit}');
+  let revision;
+  try {
+    revision = await revParse(ref);
+  } catch (error) {
+    if (source.ref === undefined || (ref.startsWith('refs/') && !ref.startsWith('refs/heads/'))) throw error;
+    revision = await revParse('refs/remotes/origin/' + ref.replace(/^refs\/heads\//, ''));
+  }
+  const commit = revision?.stdout?.toString().trim();
+  if (!commit || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error('Invalid git pack commit');
+  await git('-C', dest, 'checkout', '--detach', '--no-recurse-submodules', commit, '--');
+  await rm(join(dest, '.git'), { recursive: true, force: true });
+  const path = await realpath(join(dest, source.path ?? '.'));
+  if (!isInside(await realpath(dest), path)) throw new Error('Git pack path must stay inside the clone');
+  return { kind: 'directory', path };
+}
+
+async function fetchNpmPack(spec: string, stage: string, options: ResolvePackSourceOptions): Promise<PackPayload> {
+  const dest = join(stage, 'npm');
+  await mkdir(dest, { mode: 0o700 });
+  await (options.executor ?? defaultNpmExecutor)('npm', ['pack', '--ignore-scripts', '--pack-destination', dest, '--', spec],
+    { cwd: dest, env: options.env ?? process.env });
+  const archives = (await readdir(dest, { withFileTypes: true }))
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.tgz'));
+  const [archive] = archives;
+  if (!archive || archives.length !== 1) throw new Error('npm pack must produce exactly one tarball');
+  return { kind: 'artifact', path: join(dest, archive.name) };
+}
+
+async function fetchCloudPack(
+  source: Extract<ParsedPackSource, { kind: 's3' | 'gs' }>,
+  stage: string,
+  options: ResolvePackSourceOptions,
+): Promise<PackPayload> {
+  const path = join(stage, 'cloud-object');
+  const executor = options.executor ?? defaultExecutor;
+  const settings = { cwd: stage, env: options.env ?? process.env };
+  if (source.kind === 's3') {
+    await executor('aws', ['s3', 'cp', source.uri, path], settings);
+  } else {
+    try {
+      await executor('gcloud', ['storage', 'cp', source.uri, path], settings);
+    } catch (error) {
+      if (!hasErrorCode(error, 'ENOENT')) throw error;
+      await executor('gsutil', ['cp', source.uri, path], settings);
+    }
+  }
+  return { kind: 'artifact', path };
+}
+
+async function fetchRemotePack(
+  source: RemotePackSource,
+  stage: string,
+  options: ResolvePackSourceOptions,
+  registration: PackRegistration,
+): Promise<PackPayload> {
+  switch (source.kind) {
+    case 'custom': return fetchCustomPack(source, stage, options);
+    case 'git': return fetchGitPack(source, stage, options);
+    case 'npm': return fetchNpmPack(source.spec, stage, options);
+    case 'https': return fetchHttpsPack(source.uri, stage, expandEnvHeaders(registration.headers, options.env));
+    case 's3':
+    case 'gs': return fetchCloudPack(source, stage, options);
+  }
+}
+
+async function locateRemotePack(
+  source: RemotePackSource,
+  stage: string,
+  cache: string,
+  index: string,
+  options: ResolvePackSourceOptions,
+  registration: PackRegistration,
+): Promise<{ payload: PackPayload; cachedSha256?: string }> {
+  if (!options.offline) {
+    try {
+      return { payload: await fetchRemotePack(source, stage, options, registration) };
+    } catch (error) {
+      if (options.forceRefresh || options.ttlSeconds !== undefined) throw error;
+      const cached = await cachedPayload(cache, index);
+      if (!cached) throw error;
+      return { payload: cached.payload, cachedSha256: cached.sha256 };
+    }
+  }
+  const cached = await cachedPayload(cache, index);
+  if (!cached) throw new Error('Offline resolution requires an existing pack cache entry');
+  return { payload: cached.payload, cachedSha256: cached.sha256 };
+}
+
+async function prepareFreshPack(
+  cache: string,
+  index: string,
+  stage: string,
+  options: ResolvePackSourceOptions,
+  registration: PackRegistration,
+): Promise<PreparedPack | undefined> {
+  const { offline, forceRefresh, ttlSeconds, nowMs = Date.now() } = options;
+  if (offline || forceRefresh || ttlSeconds === undefined) return undefined;
+  try {
+    const cached = await cachedPayload(cache, index);
+    if (cached === undefined) return undefined;
+    const ageMs = nowMs - cached.fetchedAtMs;
+    if (!Number.isFinite(ageMs) || ageMs > ttlSeconds * 1000) return undefined;
+    const cachedStage = join(stage, 'cache-hit');
+    await mkdir(cachedStage, { mode: 0o700 });
+    const prepared = await preparePack(cached.payload, cachedStage, registration, options.inspectAssets);
+    return prepared.sha256 === cached.sha256 ? prepared : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function resolvePackSource(
+  registration: PackRegistration,
+  options: ResolvePackSourceOptions,
+): Promise<ResolvedPackSource> {
+  const { offline, forceRefresh, ttlSeconds, inspectAssets } = options;
+  if (!offline && !forceRefresh && ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds < 0)) {
+    throw new Error('Pack ttlSeconds must be finite and non-negative');
+  }
+  const root = resolve(options.worktreeRoot ?? process.cwd());
+  const cache = await resolveProspectivePath(resolve(options.cachePacksDir));
+  if (isInside(await realpath(root), cache)) throw new Error('Pack cache must be outside the target worktree');
+  const source = parsePackSource(registration.source, root);
+  const location: { local: string } | { remote: RemotePackSource } = source.kind === 'file' || source.kind === 'in-repo'
+    ? { local: await localPackPath(source, root) }
+    : { remote: source };
+  if ('local' in location && isInside(location.local, cache)) {
+    throw new Error('Pack cache must be outside the policy pack directory');
+  }
+  await mkdir(cache, { recursive: true, mode: 0o700 });
+  const stage = await mkdtemp(join(cache, '.resolve-'));
+  try {
+    let payload: PackPayload;
+    let cachedSha256: string | undefined;
+    let index: string | undefined;
+    if ('local' in location) {
+      const kind = (await lstat(location.local)).isDirectory() ? 'directory' : 'artifact';
+      payload = { kind, path: location.local };
+    } else {
+      index = sourceIndexPath(cache, registration);
+      const fresh = await prepareFreshPack(cache, index, stage, options, registration);
+      if (fresh !== undefined) {
+        const packDir = await publishSnapshot(cache, fresh.folder, fresh.treeSha256);
+        if (inspectAssets) inspectPackAssets(fresh.manifest, packDir, registration.source, fresh.manifestOnly);
+        return { packDir, manifest: fresh.manifest, sha256: fresh.sha256, cached: true, fromCache: true };
+      }
+      ({ payload, cachedSha256 } = await locateRemotePack(location.remote, stage, cache, index, options, registration));
+    }
+    const prepared = await preparePack(payload, stage, registration, inspectAssets);
+    if (cachedSha256 !== undefined && prepared.sha256 !== cachedSha256) throw new Error('Cached pack SHA-256 mismatch');
+    const packDir = await publishSnapshot(cache, prepared.folder, prepared.treeSha256);
+    if (inspectAssets) inspectPackAssets(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
+    if (index !== undefined && cachedSha256 === undefined) await storeSource(prepared, cache, index, options.nowMs);
+    const cached = cachedSha256 !== undefined;
+    return { packDir, manifest: prepared.manifest, sha256: prepared.sha256, cached,
+      ...(ttlSeconds === undefined && forceRefresh === undefined ? {} : { fromCache: cached }) };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}

@@ -1,0 +1,300 @@
+import { execFile } from 'node:child_process';
+import { basename, dirname } from 'node:path';
+import { promisify } from 'node:util';
+import type { GateLooseningFinding, TrunkImpactVerdict, VerdictAuthPolicy, VerdictRecord } from '../types.js';
+import { execGit } from './git.js';
+import {
+  changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
+} from './verdict-ledger.js';
+
+export interface TrunkImpactInput {
+  readonly worktreeRoot: string;
+  readonly baseRef: string;
+  readonly headRef: string;
+  readonly trunkRef: string;
+  readonly rebasedCount: number;
+  readonly verdictRecord?: VerdictRecord | undefined;
+  readonly currentHeadSha: string;
+  readonly currentPatchId: string;
+  readonly currentBaseSha?: string;
+  readonly currentDeltaFingerprint?: string;
+  readonly currentPolicyHash?: string;
+  readonly authPolicy?: VerdictAuthPolicy;
+  readonly stackMode?: boolean;
+  readonly gateLoosening?: readonly GateLooseningFinding[];
+}
+
+export interface EvaluatedTrunkImpact extends TrunkImpactVerdict {
+  readonly evaluatedRefs?: { readonly head: string; readonly trunk: string };
+}
+
+const lockfiles = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']);
+
+function moduleStem(path: string): string {
+  return basename(path).replace(/(?:\.d)?\.[^.]+$/, '');
+}
+
+function referencesModule(source: string, stems: ReadonlySet<string>): boolean {
+  if (source.includes('\0')) return false;
+  for (const [, reference] of source.matchAll(/['"\x60]([^'"\x60\r\n]+)['"\x60]/g)) {
+    if (reference === undefined || /\s/.test(reference)) continue;
+    const path = reference.split(/[?#]/, 1)[0] ?? '';
+    if (stems.has(basename(path)) || stems.has(moduleStem(path))) return true;
+  }
+  for (const [, reference] of source.matchAll(/^[\t ]*(?:from|import)\s+([\w.]+)/gm)) {
+    if (reference?.split('.').some((name) => stems.has(name))) return true;
+  }
+  return false;
+}
+
+export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<EvaluatedTrunkImpact> {
+  const { worktreeRoot, baseRef, headRef, trunkRef, verdictRecord, currentHeadSha, currentPatchId } = input;
+  const noImpact = { overlappingFiles: [], lockfileChangedOnBoth: false, callerFilesChanged: [], carriedByPatchId: false };
+  const requireCountersign = (input.gateLoosening?.length ?? 0) > 0 || (verdictRecord?.gateLoosening.length ?? 0) > 0;
+  if (requireCountersign
+    && (verdictRecord === undefined || verdictRecord.patchId !== currentPatchId
+      || !hasMatchingCountersign(verdictRecord, verdictRecord.countersign))) {
+    return {
+      ...noImpact, action: 'blocked-unverified-loosening',
+      reasons: ['Gate loosening requires a matching countersign for the current patch.'],
+    };
+  }
+  if (verdictRecord === undefined) {
+    return { ...noImpact, action: 'blocked-no-verdict', reasons: ['No independent verdict was recorded.'] };
+  }
+
+  const [base, head, trunk] = await Promise.all([
+    resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef), resolveCommit(worktreeRoot, trunkRef),
+  ]);
+  if (head !== currentHeadSha) {
+    return {
+      ...noImpact, action: 'blocked-no-verdict',
+      reasons: ['The PR head moved during impact evaluation.'],
+    };
+  }
+  const currentDeltaFingerprint = input.currentDeltaFingerprint ?? (verdictRecord.deltaFingerprint === undefined
+    ? undefined : await computeDeltaFingerprint(worktreeRoot, base, head));
+  const validity = checkVerdictValidity({
+    record: verdictRecord, currentHeadSha, currentPatchId, currentBaseSha: input.currentBaseSha ?? base, requireCountersign,
+    ...(currentDeltaFingerprint === undefined ? {} : { currentDeltaFingerprint }),
+    ...(input.currentPolicyHash === undefined ? {} : { currentPolicyHash: input.currentPolicyHash }),
+    ...(input.authPolicy === undefined ? {} : { authPolicy: input.authPolicy }),
+  });
+  const impact = { ...noImpact, reasons: [validity.reason], carriedByPatchId: validity.carriedByPatchId };
+  if (!validity.valid) return { ...impact, action: 'blocked-no-verdict' };
+
+  const trunkBase = input.stackMode ? (await execGit(worktreeRoot, ['merge-base', head, trunk])).trim() : base;
+  const [prChanges, trunkChanges] = await Promise.all([
+    changedPaths(worktreeRoot, `${base}..${head}`),
+    changedPaths(worktreeRoot, `${trunkBase}..${trunk}`),
+  ]);
+  const prFiles = new Set(prChanges.flatMap(({ before, after }) => [before, after]).filter((path) => path !== undefined));
+  const trunkFiles = new Set(trunkChanges.flatMap(({ before, after }) => [before, after]).filter((path) => path !== undefined));
+  const overlappingFiles = [...trunkFiles].filter((path) => prFiles.has(path)).sort();
+  const lockfileChangedOnBoth = overlappingFiles.some((path) => lockfiles.has(basename(path)));
+  const stems = new Set([...prFiles].flatMap((file) => {
+    if (lockfiles.has(basename(file))) return [];
+    const stem = moduleStem(file);
+    return stem === 'index' && dirname(file) !== '.' ? [stem, basename(dirname(file))] : [stem];
+  }));
+  const callerFilesChanged: string[] = [];
+  for (const { after, afterIsGitlink } of trunkChanges) {
+    if (stems.size > 0 && after !== undefined && !afterIsGitlink
+      && referencesModule(await readRevisionFile(worktreeRoot, trunk, after), stems)) {
+      callerFilesChanged.push(after);
+    }
+  }
+  const changes = { ...impact, overlappingFiles, lockfileChangedOnBoth, callerFilesChanged: callerFilesChanged.sort() };
+  const nonLockfileOverlap = overlappingFiles.filter((path) => !lockfiles.has(basename(path)));
+  const changedGateConfig = [...trunkFiles].filter(isGateConfigPath).sort();
+  if (nonLockfileOverlap.length > 0 || changedGateConfig.length > 0) {
+    const reasons = [...impact.reasons];
+    if (nonLockfileOverlap.length > 0) reasons.push(`Trunk and PR both changed: ${nonLockfileOverlap.join(', ')}.`);
+    if (changedGateConfig.length > 0) reasons.push(`Trunk changed check/CI configuration: ${changedGateConfig.join(', ')}.`);
+    if (input.rebasedCount >= 2) {
+      return {
+        ...changes, action: 'hold-third-rebase',
+        reasons: [...reasons, 'Two rebases already attempted. Escalate to Root.'],
+      };
+    }
+    return {
+      ...changes, action: 'rebase-required',
+      reasons,
+    };
+  }
+  if (lockfileChangedOnBoth || callerFilesChanged.length > 0) {
+    const reasons = [...impact.reasons];
+    if (lockfileChangedOnBoth) reasons.push('Trunk and PR both changed a lockfile.');
+    if (callerFilesChanged.length > 0) reasons.push(`Trunk changed callers: ${callerFilesChanged.join(', ')}.`);
+    return { ...changes, action: 'check-merge-result', reasons };
+  }
+  return { ...changes, action: 'merge', evaluatedRefs: { head, trunk } };
+}
+
+export type LandingExecutor = (
+  command: string, args: readonly string[], options: { readonly cwd: string },
+) => Promise<{ readonly stdout: string }>;
+
+export interface SafeLandingInput {
+  readonly repoRoot: string;
+  readonly prNumber: number;
+  readonly mode: 'full' | 'stack';
+  readonly impact: EvaluatedTrunkImpact;
+  readonly executor?: LandingExecutor;
+  readonly dryRun?: boolean;
+  readonly mergeQueue?: boolean;
+}
+
+export type SafeLandingResult = {
+  readonly status: 'blocked' | 'verified' | 'unconfirmed' | 'dry-run';
+  readonly reason: string;
+} | {
+  readonly status: 'merged';
+  readonly reason: string;
+  readonly mergedAt: string;
+  readonly baseRefName: string;
+} | {
+  readonly status: 'queued' | 'pending-auto-merge';
+  readonly reason: string;
+  readonly baseRefName: string;
+  readonly headRefOid: string;
+};
+
+const execute = promisify(execFile);
+
+async function githubJson(root: string, executor: LandingExecutor, args: readonly string[]): Promise<Record<string, unknown>> {
+  const { stdout } = await executor('gh', args, { cwd: root });
+  const result: unknown = JSON.parse(stdout);
+  if (!isGitHubObject(result)) throw new Error('GitHub CLI returned invalid JSON data.');
+  return result;
+}
+
+function isGitHubObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const activeMergeQueueStates = new Set(['QUEUED', 'AWAITING_CHECKS', 'MERGEABLE', 'LOCKED']);
+const mergeQueueQuery = 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)'
+  + '{pullRequest(number:$number){state baseRefName headRefOid mergeQueueEntry{state headCommit{oid}}}}}';
+
+async function hasActiveMergeQueueEntry(repoRoot: string, executor: LandingExecutor, {
+  nameWithOwner, url, pr, trunk, head,
+}: { nameWithOwner: unknown; url: unknown; pr: string; trunk: string; head: string }): Promise<boolean> {
+  if (typeof nameWithOwner !== 'string') return false;
+  const [owner, name, extra] = nameWithOwner.split('/');
+  if (!owner || !name || extra !== undefined) return false;
+  const args = ['api', 'graphql', '-f', `query=${mergeQueueQuery}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${pr}`];
+  if (typeof url === 'string') args.push('--hostname', new URL(url).host);
+  const { data, errors } = await githubJson(repoRoot, executor, args);
+  if (Array.isArray(errors) && errors.length > 0) return false;
+  if (!isGitHubObject(data) || !isGitHubObject(data.repository) || !isGitHubObject(data.repository.pullRequest)) return false;
+  const { state, baseRefName, headRefOid, mergeQueueEntry } = data.repository.pullRequest;
+  if (state !== 'OPEN' || baseRefName !== trunk || headRefOid !== head || !isGitHubObject(mergeQueueEntry)) return false;
+  const { state: queueState, headCommit } = mergeQueueEntry;
+  return typeof queueState === 'string' && activeMergeQueueStates.has(queueState)
+    && isGitHubObject(headCommit) && headCommit.oid === head;
+}
+
+export async function executeSafeLanding({
+  repoRoot, prNumber, mode, impact, executor = execute, dryRun = false, mergeQueue = false,
+}: SafeLandingInput): Promise<SafeLandingResult> {
+  if (impact.action === 'blocked-no-verdict' || impact.action === 'blocked-unverified-loosening') {
+    return { status: 'blocked', reason: impact.reasons.join(' ') };
+  }
+  if (mode === 'stack') {
+    return { status: 'verified', reason: `PR #${prNumber} is verified and ready for stack handoff.` };
+  }
+  if (impact.action !== 'merge') {
+    return { status: 'blocked', reason: `Landing requires merge impact. Current action: ${impact.action}.` };
+  }
+  const refs = impact.evaluatedRefs;
+  if (refs === undefined || !isCommitSha(refs.head) || !isCommitSha(refs.trunk)) {
+    return { status: 'blocked', reason: 'Full landing requires evaluated head and trunk commit SHAs.' };
+  }
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return { status: 'blocked', reason: 'A positive PR number is required.' };
+  if (dryRun) {
+    const action = mergeQueue ? 'request an automatic squash merge for' : 'squash merge';
+    return { status: 'dry-run', reason: `Would ${action} PR #${prNumber} and verify GitHub's response.` };
+  }
+
+  const pr = String(prNumber);
+  const viewFields = 'state,mergedAt,baseRefName,headRefOid,mergeCommit' + (mergeQueue ? ',autoMergeRequest' : '');
+  try {
+    const { defaultBranchRef, nameWithOwner, url } = await githubJson(
+      repoRoot, executor, ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'],
+    );
+    if (!isGitHubObject(defaultBranchRef) || typeof defaultBranchRef.name !== 'string' || !defaultBranchRef.name.trim()) {
+      return { status: 'blocked', reason: 'GitHub did not identify the repository default branch.' };
+    }
+    const trunk = defaultBranchRef.name;
+    const before = await githubJson(repoRoot, executor, ['pr', 'view', pr, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid']);
+    if (before.baseRefName !== trunk) return { status: 'blocked', reason: `PR #${pr} must target ${trunk}.` };
+    if (before.headRefOid !== refs.head) return { status: 'blocked', reason: 'PR head changed. Evaluate trunk impact again.' };
+    const targetOid = isGitHubObject(defaultBranchRef.target) ? defaultBranchRef.target.oid : undefined;
+    let liveTrunk = typeof targetOid === 'string' ? targetOid : before.baseRefOid;
+    if (typeof targetOid !== 'string' && typeof nameWithOwner === 'string') {
+      const branch = trunk.split('/').map(encodeURIComponent).join('/');
+      const args = ['api', `repos/${nameWithOwner}/git/ref/heads/${branch}`];
+      if (typeof url === 'string') args.push('--hostname', new URL(url).host);
+      const { object } = await githubJson(repoRoot, executor, args);
+      liveTrunk = isGitHubObject(object) ? object.sha : undefined;
+      if (!isCommitSha(liveTrunk)) return { status: 'blocked', reason: 'GitHub did not identify the live trunk commit.' };
+    }
+    if (before.baseRefOid !== refs.trunk || liveTrunk !== refs.trunk) {
+      return { status: 'blocked', reason: 'Trunk advanced since impact evaluation. Evaluate trunk impact again.' };
+    }
+    if (before.state !== 'OPEN') return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
+    const merge = ['pr', 'merge', pr, '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', refs.head];
+    await executor('gh', merge, { cwd: repoRoot });
+    const { state, mergedAt, baseRefName, headRefOid, mergeCommit, autoMergeRequest } = await githubJson(
+      repoRoot, executor, ['pr', 'view', pr, '--json', viewFields],
+    );
+    if (state === 'MERGED' && baseRefName === trunk && headRefOid === refs.head
+      && isMergeTimestamp(mergedAt) && isGitHubObject(mergeCommit) && isCommitSha(mergeCommit.oid)) {
+      return { status: 'merged', reason: `GitHub confirmed that PR #${pr} merged into ${trunk}.`, mergedAt, baseRefName };
+    }
+    if (mergeQueue && state === 'OPEN' && baseRefName === trunk && headRefOid === refs.head) {
+      const queued = await hasActiveMergeQueueEntry(repoRoot, executor, {
+        nameWithOwner, url, pr, trunk, head: refs.head,
+      }).catch(() => false);
+      if (queued) {
+        return { status: 'queued', reason: `PR #${pr} is queued for merge into ${trunk}.`, baseRefName, headRefOid };
+      }
+      if (isGitHubObject(autoMergeRequest)) {
+        return {
+          status: 'pending-auto-merge',
+          reason: `PR #${pr} has auto-merge enabled for ${trunk} and is awaiting queue admission or checks.`,
+          baseRefName,
+          headRefOid,
+        };
+      }
+    }
+    const confirmation = mergeQueue ? 'queued or merged' : 'merged';
+    return { status: 'unconfirmed', reason: `GitHub has yet to confirm that PR #${pr} ${confirmation} into ${trunk}.` };
+  } catch (error) {
+    return { status: 'unconfirmed', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function isCommitSha(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value);
+}
+
+function isMergeTimestamp(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
+    && Number.isFinite(Date.parse(value));
+}
+
+export function formatLandingReportText(impact: TrunkImpactVerdict, result?: SafeLandingResult): string {
+  const lines = [`Trunk impact: ${impact.action}`, ...impact.reasons.map((reason) => `- ${reason}`)];
+  if (impact.carriedByPatchId) lines.push('Verdict carried by stable patch ID.');
+  if (impact.overlappingFiles.length > 0) lines.push(`Overlapping files: ${impact.overlappingFiles.join(', ')}`);
+  if (impact.lockfileChangedOnBoth) lines.push('Lockfile changes on both sides.');
+  if (impact.callerFilesChanged.length > 0) lines.push(`Changed callers: ${impact.callerFilesChanged.join(', ')}`);
+  if (result !== undefined) lines.push(`Landing ${result.status}. ${result.reason}`);
+  if (result?.status === 'merged') lines.push(`Merged at ${result.mergedAt}`);
+  if (result?.status === 'queued') lines.push(`Queued head ${result.headRefOid}`);
+  if (result?.status === 'pending-auto-merge') lines.push(`Auto-merge head ${result.headRefOid}`);
+  return lines.join('\n');
+}

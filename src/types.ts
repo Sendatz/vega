@@ -1,0 +1,589 @@
+export type StackId =
+  | 'node-ts'
+  | 'nextjs'
+  | 'nestjs'
+  | 'vue'
+  | 'flutter'
+  | 'mcp'
+  | 'infra'
+  | 'generic';
+
+export type PackageManager = 'pnpm' | 'yarn' | 'bun' | 'npm';
+
+export type PolicyPreset = 'strict' | 'standard' | 'off';
+
+export type OrchestratorKind =
+  | 'git-worktree'
+  | 't3'
+  | 'orca'
+  | 'conductor'
+  | 'superset'
+  | 'vibe-kanban';
+
+export type PstackMode = 'auto' | 'on' | 'off';
+
+export interface PstackState {
+  readonly detected: boolean;
+  readonly enabled: boolean;
+  readonly mode: PstackMode;
+  readonly source: 'env' | 'cli' | 'repo' | 'global' | 'default';
+  readonly skillPath?: string;
+  readonly adapterPath?: string;
+}
+
+export interface CustomResolverConfig {
+  readonly scheme: string;
+  readonly command: readonly string[];
+  readonly description?: string;
+}
+
+export interface SvegaGlobalConfig {
+  readonly version: 1;
+  readonly pstack: {
+    readonly mode: PstackMode;
+  };
+  readonly policyPreset: PolicyPreset;
+  readonly packResolvers: readonly CustomResolverConfig[];
+}
+
+export interface LineRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface ChangedScope {
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly changedFiles: readonly string[];
+  readonly changedLines: ReadonlyMap<string, readonly LineRange[]>;
+}
+
+export interface TargetProfile {
+  readonly stack: StackId;
+  readonly worktreeRoot: string;
+  readonly worktreeId: string;
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly scope: ChangedScope;
+  readonly projectName: string;
+  readonly packageManager?: PackageManager;
+  readonly workspaceRoots: readonly string[];
+  readonly policyPreset: PolicyPreset;
+}
+
+export type PackScope = 'personal' | 'org' | 'team' | 'product' | 'project';
+
+export type PackLayer = 'core' | PackScope | 'repo';
+
+export type EnforcementLevel = 'default' | 'locked';
+
+export interface PackOrigin {
+  readonly packId: string;
+  readonly scope: PackLayer;
+  readonly source?: string;
+  readonly packDir?: string;
+}
+
+export interface PackMatch {
+  readonly orgs?: readonly string[];
+  readonly repos?: readonly string[];
+  readonly paths?: readonly string[];
+  readonly stacks?: readonly StackId[];
+  readonly dependencies?: readonly string[];
+  readonly files?: readonly string[];
+}
+
+export type PathMatchMode = 'auto' | 'prefix' | 'glob' | 'exact' | 'segment';
+
+export interface ProtectedPathRule {
+  readonly id: string;
+  readonly pattern: string;
+  readonly matchMode?: PathMatchMode;
+  readonly reason: string;
+  readonly suggestedCommand: string;
+  readonly enforce?: EnforcementLevel;
+  readonly disabled?: boolean;
+}
+
+export interface BlockedCommandRule {
+  readonly id: string;
+  readonly match: string;
+  readonly isRegex?: boolean;
+  readonly reason: string;
+  readonly suggestedCommand: string;
+  readonly enforce?: EnforcementLevel;
+  readonly disabled?: boolean;
+}
+
+export type FindingParserId =
+  | 'exit-code'
+  | 'vega-json'
+  | 'eslint-json'
+  | 'tsc'
+  | 'depcruise-json'
+  | 'sarif';
+
+export interface CustomCheckDefinition {
+  readonly id: string;
+  readonly command: string;
+  readonly tool?: GateTool;
+  readonly parser?: FindingParserId;
+  readonly ratchetMode?: RatchetMode;
+  readonly cwd?: string;
+  readonly description?: string;
+  readonly required?: boolean;
+  readonly timeoutMs?: number;
+  readonly enforce?: EnforcementLevel;
+  readonly disabled?: boolean;
+}
+
+export interface EnvFileAssertion {
+  readonly path: string;
+  readonly equals: Readonly<Record<string, string>>;
+}
+
+export interface TestModeSpec {
+  readonly command: string;
+  readonly isolatedCommand?: string;
+  readonly scrubEnv?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly requireEnvFile?: EnvFileAssertion;
+  readonly readOnlyWorktree?: boolean;
+  readonly description?: string;
+  readonly enforce?: EnforcementLevel;
+  readonly disabled?: boolean;
+}
+
+export interface VerifyPackConfig {
+  readonly config?: string;
+  readonly command?: string;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface ContractPackConfig {
+  readonly openApiSpec?: string;
+  readonly routeExtractor?: string;
+}
+
+export type WorkflowStage = 'pre-build' | 'post-build' | 'pre-pr' | 'scout' | 'any';
+
+export interface WorkflowHookDefinition {
+  readonly id: string;
+  readonly command: string;
+  readonly stage: 'pre-build' | 'post-build' | 'pre-pr';
+  readonly description?: string;
+  readonly required: boolean;
+  readonly repoMatch?: string;
+}
+
+export interface SkillExtensionDefinition {
+  readonly id: string;
+  readonly path: string;
+  readonly stage: WorkflowStage;
+  readonly description?: string;
+  readonly required?: boolean;
+  readonly repoMatch?: string;
+}
+
+export interface ConventionDefinition {
+  readonly id: string;
+  readonly path: string;
+  readonly stage: 'pre-build' | 'pre-pr' | 'any';
+  readonly description?: string;
+  readonly repoMatch?: string;
+}
+
+export interface ReviewCriterion {
+  readonly id: string;
+  readonly title: string;
+  readonly description: string;
+  readonly severity: 'blocking' | 'advisory';
+  readonly enforce?: EnforcementLevel;
+}
+
+export interface PolicyPackManifest {
+  readonly version: 1;
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly scope: PackScope;
+  readonly extends?: readonly string[];
+  readonly match?: PackMatch;
+  readonly policyPreset?: PolicyPreset;
+  readonly guard?: {
+    readonly protectedPaths?: readonly ProtectedPathRule[];
+    readonly blockedCommands?: readonly BlockedCommandRule[];
+  };
+  readonly checks?: readonly CustomCheckDefinition[];
+  readonly tests?: Readonly<Record<string, TestModeSpec>>;
+  readonly verify?: VerifyPackConfig;
+  readonly contract?: ContractPackConfig;
+  readonly workflows?: readonly WorkflowHookDefinition[];
+  readonly skills?: readonly SkillExtensionDefinition[];
+  readonly conventions?: readonly ConventionDefinition[];
+  readonly reviewCriteria?: readonly ReviewCriterion[];
+  readonly formalDir?: string;
+}
+
+export interface PackRegistration {
+  readonly id: string;
+  readonly source: string;
+  readonly scope?: PackScope;
+  readonly sha256?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly addedAt: string;
+  readonly lastSyncedAt?: string;
+}
+
+export type WithOrigin<T> = T & { readonly origin: PackOrigin };
+
+export interface ResolvedPolicySet {
+  readonly packs: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly scope: PackLayer;
+    readonly source: string;
+    readonly packDir?: string;
+    readonly sha256?: string;
+  }[];
+  readonly policyPreset: PolicyPreset;
+  readonly protectedPaths: readonly WithOrigin<ProtectedPathRule>[];
+  readonly blockedCommands: readonly WithOrigin<BlockedCommandRule>[];
+  readonly checks: readonly WithOrigin<CustomCheckDefinition>[];
+  readonly tests: Readonly<Record<string, WithOrigin<TestModeSpec>>>;
+  readonly verify?: WithOrigin<VerifyPackConfig>;
+  readonly contract?: WithOrigin<ContractPackConfig>;
+  readonly workflows: readonly WithOrigin<WorkflowHookDefinition>[];
+  readonly skills: readonly WithOrigin<SkillExtensionDefinition>[];
+  readonly conventions: readonly WithOrigin<ConventionDefinition>[];
+  readonly reviewCriteria: readonly WithOrigin<ReviewCriterion>[];
+  readonly lockedRuleIds: readonly string[];
+  readonly formalDirs: readonly WithOrigin<{ readonly dir: string }>[];
+}
+
+export interface TrustRecord {
+  readonly repoRoot: string;
+  readonly configHash: string;
+  readonly approvedAt: string;
+}
+
+export interface TrustStore {
+  readonly version: 1;
+  readonly repos: Readonly<Record<string, TrustRecord>>;
+  readonly trustedSources: readonly string[];
+}
+
+export type TrustStatus = 'trusted' | 'untrusted' | 'changed' | 'not-needed';
+
+export type GateTool =
+  | 'tsc'
+  | 'vue-tsc'
+  | 'eslint'
+  | 'policy'
+  | 'suppression'
+  | 'depcruise'
+  | 'flutter'
+  | 'terraform'
+  | 'custom'
+  | 'jest'
+  | 'vitest'
+  | 'node-test'
+  | 'generic-test';
+
+export type GateSeverity = 'error' | 'warn';
+
+export interface GateFinding {
+  readonly tool: GateTool;
+  readonly ruleId: string;
+  readonly file: string;
+  readonly line: number;
+  readonly column?: number;
+  readonly severity: GateSeverity;
+  readonly message: string;
+  readonly fixHint?: string;
+}
+
+export type RatchetMode = 'diff-lines' | 'diff-files' | 'baseline-fingerprint';
+
+export interface RawCheckOutput {
+  readonly tool: GateTool;
+  readonly mode: RatchetMode;
+  readonly durationMs: number;
+  readonly findings: readonly GateFinding[];
+  readonly command: string;
+  readonly error?: string;
+}
+
+export interface RatchetedCheckResult {
+  readonly tool: GateTool;
+  readonly mode: RatchetMode;
+  readonly status: 'pass' | 'fail' | 'error';
+  readonly durationMs: number;
+  readonly blocking: readonly GateFinding[];
+  readonly suppressedBaselineCount: number;
+  readonly command: string;
+  readonly error?: string;
+}
+
+export interface GateReport {
+  readonly stack: StackId;
+  readonly worktreeRoot: string;
+  readonly baseSha: string;
+  readonly status: 'pass' | 'fail' | 'error';
+  readonly checks: readonly RatchetedCheckResult[];
+  readonly totalDurationMs: number;
+}
+
+export type TestRunMode = string;
+
+export interface TestRunOptions {
+  readonly worktreeRoot: string;
+  readonly mode: TestRunMode;
+  readonly file?: string;
+  readonly isolated?: boolean;
+  readonly cacheRoot?: string;
+  readonly packageManager?: PackageManager;
+  readonly spec?: TestModeSpec;
+  readonly packDir?: string;
+}
+
+export interface TestRunResult {
+  readonly tool: 'jest' | 'vitest' | 'node-test' | 'generic-test';
+  readonly mode: TestRunMode;
+  readonly status: 'pass' | 'fail' | 'error';
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly command: string;
+  readonly scrubbedEnvKeys?: readonly string[];
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export type GuardVerdict =
+  | { readonly action: 'allow' }
+  | {
+      readonly action: 'block';
+      readonly reason: string;
+      readonly suggestedCommand: string;
+      readonly ruleId?: string;
+      readonly origin?: PackOrigin;
+      readonly locked?: boolean;
+    };
+
+export interface CachePaths {
+  readonly rootDir: string;
+  readonly worktreeDir: string;
+  readonly baselineDir: string;
+  readonly lockDir: string;
+  readonly evidenceDir: string;
+  readonly packsDir: string;
+}
+
+export interface StaticCheckOptions {
+  readonly profile: TargetProfile;
+  readonly cachePaths: CachePaths;
+  readonly svegaRoot: string;
+  readonly targetFiles?: readonly string[];
+  readonly policy?: ResolvedPolicySet;
+}
+
+export type VerdictDecision = 'pass' | 'pass-notes' | 'fail';
+
+export type GateLooseningKind =
+  | 'deleted-test'
+  | 'new-suppression'
+  | 'policy-weakened'
+  | 'check-disabled'
+  | 'gate-config-modified';
+
+export interface GateLooseningFinding {
+  readonly kind: GateLooseningKind;
+  readonly file: string;
+  readonly detail: string;
+}
+
+export interface CountersignRecord {
+  readonly signedBy: string;
+  readonly signedAt: string;
+  readonly reason: string;
+  readonly verifierProofRef: string;
+  readonly patchId: string;
+  readonly deltaFingerprint?: string;
+  readonly prRef?: string;
+  readonly headSha?: string;
+  readonly baseSha?: string;
+  readonly receiptDigest?: string;
+  readonly signature?: string;
+}
+
+export interface ExecutionCostMetrics {
+  readonly durationMs: number;
+  readonly attempts: number;
+  readonly model?: string;
+  readonly estimatedCostUsd?: number;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly runId?: string;
+  readonly missionJobKey?: string;
+  readonly role?: 'owner' | 'verifier';
+  readonly decision?: VerdictDecision;
+  readonly recordedAt?: string;
+}
+
+export interface VerdictAuthPolicy {
+  readonly signingKey?: string;
+  readonly verifierSigningKey?: string;
+  readonly rootSigningKey?: string;
+  readonly authorizedVerifiers?: readonly string[];
+  readonly authorizedRoots?: readonly string[];
+  readonly requireSignedReceipts?: boolean;
+}
+
+export interface VerdictRecord {
+  readonly prRef: string;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly patchId: string;
+  readonly deltaFingerprint?: string;
+  readonly policyHash?: string;
+  readonly runId?: string;
+  readonly ownerId: string;
+  readonly verifierId: string;
+  readonly decision: VerdictDecision;
+  readonly summary: string;
+  readonly liveEvidence: readonly string[];
+  readonly gateSummary: string;
+  readonly gateLoosening: readonly GateLooseningFinding[];
+  readonly countersign?: CountersignRecord;
+  readonly metrics?: ExecutionCostMetrics;
+  readonly attemptsHistory?: readonly ExecutionCostMetrics[];
+  readonly receiptDigest?: string;
+  readonly signature?: string;
+  readonly recordedAt: string;
+}
+
+export type FleetStage =
+  | 'triage'
+  | 'repro'
+  | 'build'
+  | 'verify'
+  | 'land'
+  | 'merged'
+  | 'stopped'
+  | 'failed';
+
+export type StopTheLineReason =
+  | 'not-reproduced'
+  | 'expected-behavior'
+  | 'high-risk'
+  | 'operator-hold'
+  | 'max-retries';
+
+export interface FleetItem {
+  readonly id: string;
+  readonly title: string;
+  readonly branch: string;
+  readonly prNumber?: number;
+  readonly ownerId: string;
+  readonly ownerModel?: string;
+  readonly stage: FleetStage;
+  readonly stopReason?: StopTheLineReason;
+  readonly reproEvidence?: string;
+  readonly lastPushedSha?: string;
+  readonly lastPushedAt?: string;
+  readonly lastTrailAt?: string;
+  readonly firstObservedAt?: string;
+  readonly startedAt: string;
+  readonly stuckAfterMs: number;
+  readonly attempts: number;
+  readonly rebasedCount: number;
+  readonly estimatedCostUsd?: number;
+  readonly durationMs?: number;
+  readonly costHistory?: readonly ExecutionCostMetrics[];
+  readonly mergedAt?: string;
+  readonly reverted?: boolean;
+}
+
+export interface ModelYieldMetrics {
+  readonly runs: number;
+  readonly passes: number;
+  readonly firstPassCount: number;
+  readonly firstPassRate: number;
+  readonly totalCostUsd: number;
+  readonly hasMeasuredCost?: boolean;
+}
+
+export interface FleetMetrics {
+  readonly totalItems: number;
+  readonly mergedCount: number;
+  readonly revertedCount: number;
+  readonly revertRate: number;
+  readonly firstPassCount: number;
+  readonly firstPassYield: number;
+  readonly totalEstimatedCostUsd: number;
+  readonly measuredCostItems?: number;
+  readonly measuredVerdictCount?: number;
+  readonly measuredDurationItems?: number;
+  readonly avgCostPerMergedUsd: number;
+  readonly avgDurationMs: number;
+  readonly byModel: Readonly<Record<string, ModelYieldMetrics>>;
+}
+
+export type LandingAction =
+  | 'merge'
+  | 'rebase-required'
+  | 'check-merge-result'
+  | 'hold-third-rebase'
+  | 'blocked-no-verdict'
+  | 'blocked-unverified-loosening';
+
+export interface TrunkImpactVerdict {
+  readonly action: LandingAction;
+  readonly reasons: readonly string[];
+  readonly overlappingFiles: readonly string[];
+  readonly lockfileChangedOnBoth: boolean;
+  readonly callerFilesChanged: readonly string[];
+  readonly carriedByPatchId: boolean;
+}
+
+export type MistakeEvidenceSource =
+  | 'git-revert'
+  | 'git-fix'
+  | 'trail-reject'
+  | 'gate-fail';
+
+export interface MistakeEvidence {
+  readonly source: MistakeEvidenceSource;
+  readonly ref: string;
+  readonly summary: string;
+  readonly files: readonly string[];
+}
+
+export type EnforcementTargetLevel =
+  | 'architecture'
+  | 'type'
+  | 'lint-or-check'
+  | 'guard'
+  | 'test'
+  | 'prose';
+
+export interface MistakeClass {
+  readonly id: string;
+  readonly count: number;
+  readonly title: string;
+  readonly recommendedLevel: EnforcementTargetLevel;
+  readonly evidence: readonly MistakeEvidence[];
+  readonly suggestedRule: {
+    readonly kind: 'blocked-command' | 'protected-path' | 'structured-check' | 'review-criterion';
+    readonly id: string;
+    readonly summary: string;
+    readonly snippet: Readonly<Record<string, unknown>>;
+  };
+}
+
+export interface ProseAuditFinding {
+  readonly file: string;
+  readonly line: number;
+  readonly text: string;
+  readonly alreadyEnforcedBy: string;
+}

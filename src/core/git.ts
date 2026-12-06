@@ -1,0 +1,114 @@
+import { execFile } from 'node:child_process';
+import { lstat, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import type { ChangedScope, LineRange } from '../types.js';
+
+const execFileAsync = promisify(execFile);
+
+export async function execGit(cwd: string, args: readonly string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 64 * 1024 * 1024 });
+  return stdout;
+}
+
+export async function gitWorktreeRoot(cwd: string): Promise<string> {
+  return (await execGit(cwd, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '');
+}
+
+const gitPathEscapes: Readonly<Record<string, string>> = {
+  a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\',
+};
+
+function decodeGitPath(path: string): string {
+  if (!path.startsWith('"') || !path.endsWith('"')) return path;
+  return path.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\(.)/g, (escape: string, character?: string) => {
+    if (character !== undefined) return gitPathEscapes[character] ?? escape;
+    const bytes = [...escape.matchAll(/\\([0-7]{3})/g)].map(([, octal]) => Number.parseInt(octal ?? '', 8));
+    return Buffer.from(bytes).toString('utf8');
+  });
+}
+
+export function parseUnifiedDiff(diffText: string): Map<string, LineRange[]> {
+  const files = new Map<string, LineRange[]>();
+  let header = '';
+  let path: string | undefined;
+  let targetLine: number | undefined;
+  let renamedPath: string | undefined;
+
+  for (const line of diffText.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      header = line.slice('diff --git '.length);
+      path = undefined;
+      targetLine = undefined;
+      renamedPath = undefined;
+    } else if (line.startsWith('rename to ') || line.startsWith('copy to ')) {
+      renamedPath = decodeGitPath(line.slice(line.indexOf(' to ') + 4));
+    } else if (targetLine === undefined && line.startsWith('+++ ')) {
+      const destination = line.slice(4).split('\t', 1)[0];
+      if (destination !== undefined && destination !== '/dev/null') {
+        const decoded = decodeGitPath(destination);
+        const source = destination.replace(/^("?)b\//, '$1a/');
+        const prefixed = renamedPath === undefined
+          ? header === `${source} ${destination}`
+          : decoded.slice(2) === renamedPath;
+        path = decoded.startsWith('b/') && prefixed ? decoded.slice(2) : decoded;
+      }
+    } else if (path !== undefined) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (hunk?.[1] !== undefined) {
+        targetLine = Number(hunk[1]);
+      } else if (targetLine !== undefined && line.startsWith('+')) {
+        const ranges = files.get(path) ?? [];
+        const previous = ranges.at(-1);
+        if (previous?.end === targetLine - 1) {
+          ranges[ranges.length - 1] = { start: previous.start, end: targetLine };
+        } else {
+          ranges.push({ start: targetLine, end: targetLine });
+          files.set(path, ranges);
+        }
+        targetLine++;
+      } else if (targetLine !== undefined && line.startsWith(' ')) {
+        targetLine++;
+      }
+    }
+  }
+
+  return files;
+}
+
+export async function computeChangedScope(worktreeRoot: string, baseRef = 'HEAD'): Promise<ChangedScope> {
+  const baseSha = (await execGit(worktreeRoot, [
+    'rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`,
+  ])).trim();
+  const diffArgs = [
+    '-c', 'diff.autoRefreshIndex=false',
+    'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+    '--src-prefix=a/', '--dst-prefix=b/',
+  ];
+  const [numstat, diff, untrackedNames] = await Promise.all([
+    execGit(worktreeRoot, [...diffArgs, '--numstat', '-z', baseSha, '--']),
+    execGit(worktreeRoot, [...diffArgs, '--unified=0', '--inter-hunk-context=0', baseSha, '--']),
+    execGit(worktreeRoot, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+
+  const untracked = untrackedNames.split('\0').filter(Boolean);
+  const tracked = numstat.split('\0').filter(Boolean).map((row) => row.replace(/^[\d-]+\t[\d-]+\t/, ''));
+  const changedFiles = [...new Set([...tracked, ...untracked])].sort();
+  const changedLines = parseUnifiedDiff(diff);
+  for (const file of untracked) {
+    const path = join(worktreeRoot, file);
+    if (!(await lstat(path)).isFile()) continue;
+    const bytes = await readFile(path);
+    if (bytes.length === 0 || bytes.includes(0)) continue;
+    const lines = bytes.toString('utf8').split('\n');
+    const count = lines.length - (lines.at(-1) === '' ? 1 : 0);
+    changedLines.set(file, [{ start: 1, end: count }]);
+  }
+
+  return {
+    baseRef,
+    baseSha,
+    changedFiles,
+    changedLines,
+  };
+}

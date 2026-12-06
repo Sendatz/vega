@@ -1,0 +1,150 @@
+import { accessSync, constants, statSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { OrchestratorKind } from '../types.js';
+import { ensureDir } from '../core/cache.js';
+import { execGit, gitWorktreeRoot } from '../core/git.js';
+
+export const ALL_ORCHESTRATORS = [
+  'git-worktree', 'orca', 't3', 'conductor', 'superset', 'vibe-kanban',
+] as const satisfies readonly OrchestratorKind[];
+
+export type OrchestratorStatus = { readonly kind: OrchestratorKind } & (
+  | { readonly available: true; readonly path: string }
+  | { readonly available: false }
+);
+
+export interface OrchestratorDetectionOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly homeDir?: string;
+  readonly platform?: NodeJS.Platform;
+}
+
+const programs: Readonly<Record<OrchestratorKind, string>> = {
+  'git-worktree': 'git', orca: 'orca', t3: 't3', conductor: 'conductor', superset: 'superset', 'vibe-kanban': 'vibe-kanban',
+};
+const applications: Partial<Record<OrchestratorKind, string>> = {
+  orca: 'Orca', t3: 'T3 Code', conductor: 'Conductor', superset: 'Superset', 'vibe-kanban': 'Vibe Kanban',
+};
+
+function isExecutable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function detectOrchestrators(options: OrchestratorDetectionOptions = {}): readonly OrchestratorStatus[] {
+  const { env = process.env, platform = process.platform } = options;
+  const home = resolve(options.homeDir ?? (env.HOME || homedir()));
+  const separator = platform === 'win32' ? ';' : delimiter;
+  const paths = (env.PATH ?? '').split(separator).filter(Boolean);
+  const extensions = platform === 'win32' ? (env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
+  return ALL_ORCHESTRATORS.map((kind): OrchestratorStatus => {
+    const program = programs[kind];
+    const candidates = kind === 'orca' && env.ORCA_CLI_COMMAND ? [resolve(env.ORCA_CLI_COMMAND)] : [];
+    candidates.push(...paths.flatMap((directory) => extensions.map((extension) => resolve(directory, program + extension))));
+    const cli = candidates.find(isExecutable);
+    if (cli !== undefined) return { kind, available: true, path: cli };
+    const appName = applications[kind];
+    const app = platform === 'darwin' && appName !== undefined
+      ? [join(home, 'Applications'), '/Applications'].map((directory) => join(directory, appName + '.app'))
+        .find((path) => statSync(path, { throwIfNoEntry: false })?.isDirectory())
+      : undefined;
+    return app === undefined ? { kind, available: false } : { kind, available: true, path: app };
+  });
+}
+
+export function formatOrchestratorStatusText(statuses: readonly OrchestratorStatus[]): string {
+  return statuses.map((status) =>
+    `${status.kind} — ${status.available ? status.path : 'unavailable'}`).join('\n');
+}
+
+const integration: Readonly<Record<OrchestratorKind, string>> = {
+  'git-worktree': 'Run in the isolated Git worktree.',
+  orca: 'Run in the terminal for the Orca worktree.',
+  t3: 'Run in the terminal for the T3 thread worktree.',
+  conductor: 'Run as a Conductor workspace script.',
+  superset: 'Run in the terminal for the Superset workspace.',
+  'vibe-kanban': 'Run in the terminal for the Vibe Kanban task worktree.',
+};
+
+export function renderOrchestratorIntegration(kind: OrchestratorKind, bin = 'svega'): string {
+  const command = /^[\w./-]+$/.test(bin) ? bin : "'" + bin.replaceAll("'", "'\"'\"'") + "'";
+  return `# ${kind}\n# ${integration[kind]}\n${command} check`;
+}
+
+export interface CreateIsolatedWorktreeOptions {
+  readonly repoRoot: string;
+  readonly cacheRoot: string;
+  readonly jobId: string;
+  readonly baseRef?: string;
+}
+
+export interface IsolatedWorktree {
+  readonly repoRoot: string;
+  readonly worktreeRoot: string;
+  readonly jobId: string;
+  readonly branch: string;
+  readonly baseSha: string;
+}
+
+function containsPath(root: string, path: string): boolean {
+  const child = relative(root, path);
+  return child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+}
+
+async function canonicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    return join(await canonicalPath(dirname(path)), basename(path));
+  }
+}
+
+async function worktrees(repoRoot: string): Promise<readonly (readonly string[])[]> {
+  const result = await execGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
+  return result.trimEnd().split('\0\0').filter(Boolean).map((record) => record.split('\0'));
+}
+
+export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOptions): Promise<IsolatedWorktree> {
+  const { jobId, baseRef = 'HEAD' } = options;
+  if (!/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(jobId)) throw new Error(`Invalid worktree job ID: ${jobId}`);
+  const repoRoot = await realpath(await gitWorktreeRoot(options.repoRoot));
+  const cacheRoot = await canonicalPath(resolve(options.cacheRoot));
+  const directory = await canonicalPath(join(cacheRoot, 'worktrees'));
+  const existing = await worktrees(repoRoot);
+  if (!containsPath(cacheRoot, directory) || existing.some(([entry]) =>
+    entry?.startsWith('worktree ') && containsPath(entry.slice('worktree '.length), directory))) {
+    throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
+  }
+
+  const worktreeRoot = join(directory, jobId);
+  const branch = `svega/${jobId}`;
+  const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
+  await ensureDir(directory);
+  await execGit(repoRoot, [
+    '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+    'worktree', 'add', '--no-track', '-b', branch, '--', worktreeRoot, baseSha,
+  ]);
+  return { repoRoot, worktreeRoot, jobId, branch, baseSha };
+}
+
+export async function removeIsolatedWorktree(
+  handle: IsolatedWorktree, { deleteBranch = false }: { readonly deleteBranch?: boolean } = {},
+): Promise<void> {
+  const { repoRoot, worktreeRoot, branch } = handle;
+  const registered = (await worktrees(repoRoot)).find(([entry]) => entry === `worktree ${worktreeRoot}`);
+  const ref = `refs/heads/${branch}`;
+  if (registered !== undefined) {
+    if (!registered.includes(`branch ${ref}`)) throw new Error(`Git worktree ${worktreeRoot} no longer uses ${branch}`);
+    await execGit(repoRoot, ['worktree', 'remove', '--', worktreeRoot]);
+  }
+  if (!deleteBranch) return;
+  const refs = await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
+  if (refs.split('\n').includes(ref)) await execGit(repoRoot, ['branch', '-d', '--', branch]);
+}

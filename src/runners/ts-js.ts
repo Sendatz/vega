@@ -1,0 +1,419 @@
+import { execFile } from 'node:child_process';
+import { globSync, realpathSync, statSync } from 'node:fs';
+import { lstat, readFile, realpath, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import ts from 'typescript';
+import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
+import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
+import { detectPackageManager } from '../core/stack-detector.js';
+import type { GateFinding, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
+import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
+
+const runFile = promisify(execFile);
+const requireSvega = createRequire(import.meta.url);
+export const dependencyCruiserConfigs = ['.dependency-cruiser.cjs', '.dependency-cruiser.js'] as const;
+type TsJsCheckOptions = StaticCheckOptions & { readonly trustStatus?: TrustStatus };
+
+function resolveEntrypoint(require: NodeJS.Require, entrypoint: string): string | undefined {
+  try {
+    return require.resolve(entrypoint);
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error
+      && (error.code === 'MODULE_NOT_FOUND' || error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED'))) throw error;
+    if (error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+      for (const directory of require.resolve.paths(entrypoint) ?? []) {
+        const path = join(directory, entrypoint);
+        if (statSync(path, { throwIfNoEntry: false })?.isFile()) return require.resolve(path);
+      }
+    }
+    return undefined;
+  }
+}
+
+function isIgnoredPath(path: string): boolean {
+  return path.split(sep).some((name) => name === '.git' || name === 'node_modules');
+}
+
+function expandWorkspace(root: string, pattern: string): string[] {
+  if (!pattern || !isInside(root, resolve(root, pattern))) return [];
+  const fromRoot = findingPath(root, pattern);
+  if (fromRoot === '') return [root];
+  return globSync(fromRoot, { cwd: root, exclude: isIgnoredPath })
+    .filter((path) => !isIgnoredPath(path)).map((path) => resolve(root, path));
+}
+
+function workspaceDirectories(root: string, patterns: readonly string[]): string[] {
+  const canonicalRoot = realpathSync(root);
+  const excluded = patterns.filter((pattern) => pattern.startsWith('!'))
+    .flatMap((pattern) => expandWorkspace(root, pattern.slice(1)));
+  const candidates = patterns.filter((pattern) => !pattern.startsWith('!')).flatMap((pattern) => expandWorkspace(root, pattern));
+  return [...new Set(candidates)].filter((path) => !excluded.some((directory) => isInside(directory, path))
+    && statSync(path, { throwIfNoEntry: false })?.isDirectory() && isInside(canonicalRoot, realpathSync(path))).sort();
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function displayCommand(executable: string, args: readonly string[]): string {
+  return [executable, ...args].map((part) => /^[\w./:-]+$/.test(part)
+    ? part : "'" + part.replaceAll("'", "'\\''") + "'").join(' ');
+}
+
+interface CommandOutput {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+  readonly error?: string;
+}
+
+async function executeFile(
+  executable: string, args: readonly string[], cwd: string, env?: NodeJS.ProcessEnv, windowsVerbatimArguments = false,
+): Promise<CommandOutput> {
+  try {
+    const output = await runFile(executable, [...args], {
+      cwd, env: withoutReceiptSigningKeys(env ?? process.env), windowsVerbatimArguments, maxBuffer: 16 * 1024 * 1024,
+    });
+    return { ...output, exitCode: 0 };
+  } catch (error) {
+    if (isRecord(error)) {
+      const { stdout, stderr, code } = error;
+      const output = {
+        stdout: typeof stdout === 'string' ? stdout : '',
+        stderr: typeof stderr === 'string' ? stderr : '',
+      };
+      if (typeof code === 'number') return { ...output, exitCode: code };
+      return { ...output, exitCode: 1, error: messageOf(error) };
+    }
+    return { stdout: '', stderr: '', exitCode: 1, error: messageOf(error) };
+  }
+}
+
+function executePackageManager(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
+  if (process.platform !== 'win32') return executeFile(executable, args, cwd, env);
+  const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(delimiter)
+    .filter((extension) => ['.com', '.exe', '.bat', '.cmd'].includes(extension));
+  const launcher = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+    .flatMap((directory) => extensions.map((extension) => resolve(cwd, directory.replace(/^"|"$/g, ''), executable + extension)))
+    .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile()) ?? executable;
+  if (!/\.(cmd|bat)$/i.test(launcher)) return executeFile(launcher, args, cwd, env);
+
+  const values = [launcher, ...args];
+  if (values.some((value) => /["\r\n\0]/.test(value))) throw new Error('Invalid Windows package manager path or argument.');
+  const names = values.map((_, index) => `SVEGA_PACKAGE_MANAGER_ARG_${index}`);
+  // Expand quoted values once in cmd.exe, with delayed expansion disabled.
+  const command = '"' + names.map((name) => `"%${name}%"`).join(' ') + '"';
+  const batchEnv = { ...env, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
+  return executeFile(process.env.ComSpec ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true);
+}
+
+function findingPath(root: string, file: string): string {
+  return relative(root, resolve(root, file)).split(sep).join('/');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasDepcruiseReport(output: string): boolean {
+  try {
+    const report: unknown = JSON.parse(output);
+    return isRecord(report) && (Array.isArray(report.modules)
+      || (isRecord(report.summary) && Array.isArray(report.summary.violations)));
+  } catch {
+    return false;
+  }
+}
+
+const vueExtensions: readonly ts.FileExtensionInfo[] = [
+  { extension: '.vue', isMixedContent: true, scriptKind: ts.ScriptKind.Deferred },
+];
+
+function readTsConfig(config: string, extensions?: readonly ts.FileExtensionInfo[]): ts.ParsedCommandLine {
+  let readError: ts.Diagnostic | undefined;
+  const parsed = ts.getParsedCommandLineOfConfigFile(config, undefined, {
+    ...ts.sys,
+    onUnRecoverableConfigFileDiagnostic: (diagnostic) => { readError = diagnostic; },
+  }, undefined, undefined, extensions);
+  if (parsed !== undefined) return parsed;
+  throw new Error(readError === undefined ? `Unable to read ${config}.`
+    : ts.flattenDiagnosticMessageText(readError.messageText, '\n'));
+}
+
+function typecheckProjects(root: string, workspaces: readonly string[], vue: boolean) {
+  const directories = [root, ...workspaceDirectories(root, workspaces)];
+  const configNames = vue ? ['tsconfig.app.json', 'tsconfig.json', 'jsconfig.json'] : ['tsconfig.json', 'jsconfig.json'];
+  const configurations = new Set(directories.flatMap((directory) => {
+    const config = configNames.map((name) => join(directory, name))
+      .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile());
+    return config === undefined ? [] : [config];
+  }));
+  const projects: { config: string; parsed: ts.ParsedCommandLine }[] = [];
+  const canonicalRoot = realpathSync(root);
+  for (const config of configurations) {
+    if (!isInside(canonicalRoot, realpathSync(config))) throw new Error(`TypeScript config must be inside the target: ${config}`);
+    const parsed = readTsConfig(config, vue ? vueExtensions : undefined);
+    for (const reference of parsed.projectReferences ?? []) {
+      configurations.add(ts.resolveProjectReferencePath(reference));
+    }
+    if (parsed.fileNames.length > 0 || !parsed.projectReferences?.length || parsed.errors.length > 0) {
+      projects.push({ config, parsed });
+    }
+  }
+  return projects;
+}
+
+async function writeTypecheckConfig(config: string, parsed: ts.ParsedCommandLine, scratch: string): Promise<string> {
+  const temporary = join(scratch, 'tsconfig.json');
+  const typeRoots = ts.getEffectiveTypeRoots(parsed.options, { getCurrentDirectory: () => dirname(config) });
+  await writeJsonAtomic(temporary, {
+    extends: config,
+    files: parsed.fileNames,
+    include: [],
+    exclude: [],
+    references: parsed.projectReferences?.map((reference) => ({ path: ts.resolveProjectReferencePath(reference) })),
+    compilerOptions: {
+      noEmit: true,
+      ...(parsed.options.generateTrace ? { generateTrace: null } : {}),
+      typeRoots,
+      ...(parsed.options.incremental || parsed.options.composite || parsed.options.tsBuildInfoFile !== undefined
+        ? { tsBuildInfoFile: join(scratch, 'tsconfig.tsbuildinfo') } : {}),
+    },
+  });
+  return temporary;
+}
+
+export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCheckOutput> {
+  const start = performance.now();
+  const findings: GateFinding[] = [];
+  const commands: string[] = [];
+  const errors: string[] = [];
+  let tool: 'tsc' | 'vue-tsc' = 'tsc';
+  try {
+    const root = await realpath(options.profile.worktreeRoot);
+    const vueCompiler = options.profile.stack === 'vue'
+      ? resolveEntrypoint(createRequire(join(root, 'package.json')), 'vue-tsc/bin/vue-tsc.js') : undefined;
+    if (vueCompiler !== undefined) {
+      tool = 'vue-tsc';
+      if (options.trustStatus !== 'trusted') {
+        throw new Error('vue-tsc requires repository trust. Review the repository and run svega trust approve.');
+      }
+    }
+    const projects = typecheckProjects(root, options.profile.workspaceRoots, vueCompiler !== undefined);
+    if (projects.length > 0) {
+      const scratch = await scratchDirectory(root, options.cachePaths.worktreeDir, 'typecheck-');
+      try {
+        for (const [index, { config, parsed }] of projects.entries()) {
+          const targetCompiler = vueCompiler === undefined && options.trustStatus === 'trusted'
+            ? resolveEntrypoint(createRequire(join(dirname(config), 'package.json')), 'typescript/bin/tsc') : undefined;
+          const compiler = vueCompiler ?? targetCompiler ?? requireSvega.resolve('typescript/bin/tsc');
+          const temporary = await writeTypecheckConfig(config, parsed, join(scratch, String(index)));
+          const args = [compiler, '--project', temporary, '--pretty', 'false'];
+          commands.push(displayCommand(process.execPath, args));
+          const output = await executeFile(process.execPath, args, root);
+          const diagnostics = parseTscOutput([output.stdout, output.stderr].join('\n'), root, tool);
+          findings.push(...diagnostics);
+          if (output.error !== undefined) {
+            errors.push(output.error);
+          } else if (output.exitCode !== 0 && diagnostics.length === 0) {
+            errors.push(`${tool} exited with code ${output.exitCode}. ${(output.stderr || output.stdout).trim()}`.trim());
+          }
+        }
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
+      }
+    }
+  } catch (cause) {
+    errors.push(messageOf(cause));
+  }
+  return {
+    tool, mode: 'diff-files', durationMs: performance.now() - start, findings,
+    command: commands.join(' && ') || `${tool} --noEmit`,
+    ...(errors.length === 0 ? {} : { error: errors.join('\n') }),
+  };
+}
+
+export async function runTsJsDepcruise(options: TsJsCheckOptions): Promise<RawCheckOutput | undefined> {
+  const start = performance.now();
+  const root = resolve(options.profile.worktreeRoot);
+  let command = 'depcruise';
+  let findings: GateFinding[] = [];
+  let error: string | undefined;
+  try {
+    const config = dependencyCruiserConfigs.find((name) =>
+      statSync(join(root, name), { throwIfNoEntry: false })?.isFile());
+    if (config === undefined) return undefined;
+    if (options.trustStatus !== 'trusted') {
+      throw new Error(`${config} requires repository trust. Review the repository and run svega trust approve.`);
+    }
+    const entrypoint = 'dependency-cruiser/bin/dependency-cruise.mjs';
+    const depcruise = resolveEntrypoint(createRequire(join(root, 'package.json')), entrypoint)
+      ?? resolveEntrypoint(requireSvega, entrypoint);
+    if (depcruise === undefined) throw new Error('dependency-cruiser was not found.');
+    const targets = workspaceDirectories(root, [...options.profile.workspaceRoots, 'src']);
+    const args = [depcruise, '--config', config, '--output-type', 'json', '--no-cache', '--',
+      ...(targets.length === 0 ? ['.'] : targets.map((target) => findingPath(root, target) || '.'))];
+    command = displayCommand(process.execPath, args);
+    const output = await executeFile(process.execPath, args, root);
+    findings = parseDepcruiseJson(output.stdout, root);
+    error = output.error;
+    if (error === undefined && findings.length === 0 && (output.exitCode !== 0 || !hasDepcruiseReport(output.stdout))) {
+      error = `dependency-cruiser did not produce a usable report (exit ${output.exitCode}). ${output.stderr.trim()}`.trim();
+    }
+  } catch (cause) {
+    error = messageOf(cause);
+  }
+  return {
+    tool: 'depcruise', mode: 'baseline-fingerprint', durationMs: performance.now() - start, findings, command,
+    ...(error === undefined ? {} : { error }),
+  };
+}
+
+function policyFiles(root: string, workspaceRoots: readonly string[], files?: readonly string[]): string[] {
+  const candidates = files ?? (workspaceRoots.length === 0 ? [root] : workspaceDirectories(root, workspaceRoots))
+    .flatMap((directory) => globSync('**/*', {
+      cwd: directory, exclude: isIgnoredPath,
+    }).filter((entry) => !isIgnoredPath(entry)).map((entry) => join(directory, entry)));
+  const paths = candidates.map((entry) => resolve(root, entry))
+    .filter((path) => isInside(root, path) && /\.(?:ts|tsx|mts|cts)$/.test(path));
+  return [...new Set(paths)].sort();
+}
+
+function auditTypeScript(file: string, source: string, strict: boolean): GateFinding[] {
+  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest);
+  const findings: GateFinding[] = [];
+  function visit(node: ts.Node): void {
+    const rule = strict && node.kind === ts.SyntaxKind.AnyKeyword ? {
+      ruleId: 'ts/no-explicit-any', message: 'Use a specific type or narrow unknown.',
+    } : ts.isNonNullExpression(node) ? {
+      ruleId: 'ts/no-non-null-assertion', message: 'Check for null or undefined before using this value.',
+    } : undefined;
+    if (rule !== undefined) {
+      const { line, character } = parsed.getLineAndCharacterOfPosition(node.getStart(parsed));
+      findings.push({ tool: 'policy', ...rule, file, line: line + 1, column: character + 1, severity: 'error' });
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(parsed);
+  return findings;
+}
+
+export async function runTsJsPolicyAudit(options: StaticCheckOptions): Promise<RawCheckOutput> {
+  const start = performance.now();
+  const preset = options.policy?.policyPreset ?? options.profile.policyPreset;
+  const command = 'svega TypeScript policy audit';
+  if (preset === 'off') return { tool: 'policy', mode: 'baseline-fingerprint', durationMs: 0, findings: [], command };
+  const strict = preset === 'strict';
+  const root = resolve(options.profile.worktreeRoot);
+  const findings: GateFinding[] = [];
+  let error: string | undefined;
+  try {
+    const canonicalRoot = await realpath(root);
+    for (const path of policyFiles(root, options.profile.workspaceRoots, options.targetFiles)) {
+      try {
+        if (!(await lstat(path)).isFile() || !isInside(canonicalRoot, await realpath(path))) continue;
+        findings.push(...auditTypeScript(findingPath(root, path), await readFile(path, 'utf8'), strict));
+      } catch (cause) {
+        if (!isMissing(cause)) throw cause;
+      }
+    }
+  } catch (cause) {
+    error = messageOf(cause);
+  }
+  return {
+    tool: 'policy', mode: strict ? 'diff-lines' : 'baseline-fingerprint',
+    durationMs: performance.now() - start, findings, command,
+    ...(error === undefined ? {} : { error }),
+  };
+}
+
+export async function runTsJsStaticChecks(options: TsJsCheckOptions): Promise<readonly RawCheckOutput[]> {
+  const [typecheck, policy, dependencies] = await Promise.all([
+    runTsJsTypecheck(options),
+    runTsJsPolicyAudit(options),
+    runTsJsDepcruise(options),
+  ]);
+  return dependencies === undefined ? [typecheck, policy] : [typecheck, policy, dependencies];
+}
+
+interface TestCommand {
+  readonly tool: TestRunResult['tool'];
+  readonly executable: string;
+  readonly args: readonly string[];
+}
+
+async function tsJsTestCommand(options: TestRunOptions, root: string): Promise<TestCommand> {
+  if (options.isolated) throw new Error(`No isolated command for mode "${options.mode}".`);
+  const file = options.file === undefined ? [] : [resolve(root, options.file)];
+  const requireTarget = createRequire(join(root, 'package.json'));
+  const vitest = resolveEntrypoint(requireTarget, 'vitest/vitest.mjs');
+  if (vitest !== undefined) return { tool: 'vitest', executable: process.execPath, args: [vitest, 'run', '--no-cache', ...file] };
+  const jest = resolveEntrypoint(requireTarget, 'jest/bin/jest.js');
+  if (jest !== undefined) {
+    const args = file.length === 0 ? ['--no-cache'] : ['--no-cache', '--runTestsByPath', ...file];
+    return { tool: 'jest', executable: process.execPath, args: [jest, ...args] };
+  }
+  const manifest = await readJsonIfExists(join(root, 'package.json'));
+  if (isRecord(manifest) && isRecord(manifest.scripts) && typeof manifest.scripts.test === 'string'
+    && manifest.scripts.test.trim()) {
+    const manager = options.packageManager ?? detectPackageManager(root) ?? 'npm';
+    const args = ['test', ...(manager === 'npm' && file.length > 0 ? ['--'] : []), ...file];
+    return { tool: 'generic-test', executable: manager, args };
+  }
+  return { tool: 'node-test', executable: process.execPath, args: ['--test', ...file] };
+}
+
+export async function previewTsJsTestCommand(options: TestRunOptions): Promise<string> {
+  const { executable, args } = await tsJsTestCommand(options, resolve(options.worktreeRoot));
+  return displayCommand(executable, args);
+}
+
+export async function runTsJsTest(options: TestRunOptions): Promise<TestRunResult> {
+  const { mode } = options;
+  const start = performance.now();
+  const root = resolve(options.worktreeRoot);
+  let tool: TestRunResult['tool'] = 'generic-test';
+  let command = '';
+  try {
+    const resolved = await tsJsTestCommand(options, root);
+    tool = resolved.tool;
+    command = displayCommand(resolved.executable, resolved.args);
+    const scratch = await scratchDirectory(root, options.cacheRoot ?? resolveCacheRoot(), 'test-');
+    try {
+      const temporary = join(scratch, 'tmp');
+      const cache = join(scratch, 'cache');
+      await Promise.all([ensureDir(temporary), ensureDir(cache)]);
+      const env = {
+        ...process.env,
+        NODE_TEST_CONTEXT: undefined,
+        TMPDIR: temporary,
+        TMP: temporary,
+        TEMP: temporary,
+        XDG_CACHE_HOME: cache,
+        npm_config_cache: cache,
+        YARN_CACHE_FOLDER: cache,
+        BUN_INSTALL_CACHE_DIR: cache,
+      };
+      const execute = tool === 'generic-test' ? executePackageManager : executeFile;
+      const output = await execute(resolved.executable, resolved.args, root, env);
+      return {
+        tool, mode, command, durationMs: performance.now() - start, exitCode: output.exitCode,
+        status: output.error !== undefined ? 'error' : output.exitCode === 0 ? 'pass' : 'fail',
+        stdout: output.stdout, stderr: output.error === undefined ? output.stderr : output.error,
+      };
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  } catch (cause) {
+    return {
+      tool, mode, command, durationMs: performance.now() - start, exitCode: 1,
+      status: 'error', stdout: '', stderr: messageOf(cause),
+    };
+  }
+}

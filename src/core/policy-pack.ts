@@ -1,0 +1,504 @@
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
+import type {
+  BlockedCommandRule, EnforcementLevel, PackLayer, PackOrigin, PolicyPackManifest, ProtectedPathRule,
+  ResolvedPolicySet, StackId, TestModeSpec, WithOrigin,
+} from '../types.js';
+
+export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
+
+type Validator = (value: unknown, field: string) => void;
+
+const string: Validator = (value, field) => {
+  if (typeof value !== 'string') throw new Error(`${field} must be a string`);
+};
+
+const nonEmpty: Validator = (value, field) => {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${field} must be a non-empty string`);
+};
+
+const boolean: Validator = (value, field) => {
+  if (typeof value !== 'boolean') throw new Error(`${field} must be a boolean`);
+};
+
+const positiveInteger: Validator = (value, field) => {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${field} must be a positive integer`);
+  }
+};
+
+function oneOf(...choices: readonly (string | number)[]): Validator {
+  return (value, field) => {
+    if (!choices.some((choice) => choice === value)) throw new Error(`${field} must be one of ${choices.join(', ')}`);
+  };
+}
+
+function arrayOf(validate: Validator): Validator {
+  return (value, field) => {
+    if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
+    for (const [index, item] of value.entries()) validate(item, `${field}[${index}]`);
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function object(
+  required: Record<string, Validator>,
+  optional: Record<string, Validator> = {},
+) {
+  return (value: unknown, field: string, additionalFields?: readonly string[]) => {
+    if (!isRecord(value)) throw new Error(`${field} must be an object`);
+    if (additionalFields !== undefined) {
+      for (const key of Object.keys(value)) {
+        if (!Object.hasOwn(required, key) && !Object.hasOwn(optional, key) && !additionalFields.includes(key)) {
+          throw new Error(`${field}.${key} is not supported`);
+        }
+      }
+    }
+    for (const [key, validate] of Object.entries(required)) validate(value[key], `${field}.${key}`);
+    for (const [key, validate] of Object.entries(optional)) {
+      if (key in value) validate(value[key], `${field}.${key}`);
+    }
+  };
+}
+
+function recordOf(validate: Validator, validateKey?: Validator): Validator {
+  return (value, field) => {
+    if (!isRecord(value)) throw new Error(`${field} must be an object`);
+    for (const [key, item] of Object.entries(value)) {
+      validateKey?.(key, `${field} key`);
+      validate(item, `${field}.${key}`);
+    }
+  };
+}
+
+const enforcement = oneOf('default', 'locked');
+const guardFields = { id: nonEmpty, reason: nonEmpty, suggestedCommand: nonEmpty };
+const enforceable = { enforce: enforcement, disabled: boolean };
+const envVars = recordOf(string);
+const capabilityFields = {
+  policyPreset: oneOf('strict', 'standard', 'off'),
+  guard: object({}, {
+    protectedPaths: arrayOf(object({ ...guardFields, pattern: nonEmpty }, {
+      ...enforceable, matchMode: oneOf('auto', 'prefix', 'glob', 'exact', 'segment'),
+    })),
+    blockedCommands: arrayOf(object({ ...guardFields, match: nonEmpty }, { ...enforceable, isRegex: boolean })),
+  }),
+  checks: arrayOf(object({ id: nonEmpty, command: nonEmpty }, {
+    ...enforceable,
+    tool: oneOf('tsc', 'vue-tsc', 'eslint', 'policy', 'suppression', 'depcruise', 'flutter', 'terraform',
+      'custom', 'jest', 'vitest', 'node-test', 'generic-test'),
+    parser: oneOf('exit-code', 'vega-json', 'eslint-json', 'tsc', 'depcruise-json', 'sarif'),
+    ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
+    cwd: nonEmpty, description: string, required: boolean, timeoutMs: positiveInteger,
+  })),
+  tests: recordOf(object({ command: nonEmpty }, {
+    ...enforceable, isolatedCommand: nonEmpty, scrubEnv: arrayOf(nonEmpty), env: envVars,
+    requireEnvFile: object({ path: nonEmpty, equals: envVars }),
+    readOnlyWorktree: boolean, description: string,
+  }), nonEmpty),
+  verify: object({}, { config: nonEmpty, command: nonEmpty, env: envVars }),
+  contract: object({}, { openApiSpec: nonEmpty, routeExtractor: nonEmpty }),
+  workflows: arrayOf(object({
+    id: nonEmpty, command: nonEmpty, stage: oneOf('pre-build', 'post-build', 'pre-pr'), required: boolean,
+  }, { description: string, repoMatch: nonEmpty })),
+  skills: arrayOf(object({
+    id: nonEmpty, path: nonEmpty, stage: oneOf('pre-build', 'post-build', 'pre-pr', 'scout', 'any'),
+  }, { description: string, required: boolean, repoMatch: nonEmpty })),
+  conventions: arrayOf(object({
+    id: nonEmpty, path: nonEmpty, stage: oneOf('pre-build', 'pre-pr', 'any'),
+  }, { description: string, repoMatch: nonEmpty })),
+  reviewCriteria: arrayOf(object({
+    id: nonEmpty, title: nonEmpty, description: string, severity: oneOf('blocking', 'advisory'),
+  }, { enforce: enforcement })),
+  formalDir: nonEmpty,
+};
+
+export type PolicyPackCapabilities = Pick<PolicyPackManifest, keyof typeof capabilityFields>;
+
+export const assertPolicyPackCapabilities: (
+  raw: unknown, field: string, additionalFields: readonly string[],
+) => asserts raw is PolicyPackCapabilities = object({}, capabilityFields);
+
+const matchFields = arrayOf(nonEmpty);
+const manifestRequired = {
+  version: oneOf(1), id: nonEmpty, name: nonEmpty, scope: oneOf('personal', 'org', 'team', 'product', 'project'),
+};
+const manifestOptional = {
+  ...capabilityFields,
+  description: string,
+  extends: arrayOf(nonEmpty),
+  match: object({}, {
+    orgs: matchFields, repos: matchFields, paths: matchFields, dependencies: matchFields, files: matchFields,
+    stacks: arrayOf(oneOf('node-ts', 'nextjs', 'nestjs', 'vue', 'flutter', 'mcp', 'infra', 'generic')),
+  }),
+};
+const validateManifest = object(manifestRequired, manifestOptional);
+
+const commandRegexes = new WeakMap<BlockedCommandRule, RegExp>();
+
+function validateRegex(rule: BlockedCommandRule): void {
+  if (!rule.isRegex) return;
+  try {
+    commandRegexes.set(rule, new RegExp(rule.match));
+  } catch (cause) {
+    throw new Error(`Invalid blocked command regex for ${rule.id}`, { cause });
+  }
+}
+
+export function matchesBlockedCommand(rule: BlockedCommandRule, command: string): boolean {
+  return rule.isRegex ? commandRegexes.get(rule)?.test(command) === true : command.includes(rule.match);
+}
+
+function assertPolicyPack(raw: unknown): asserts raw is PolicyPackManifest {
+  validateManifest(raw, 'pack', []);
+}
+
+export function validatePolicyPack(raw: unknown): PolicyPackManifest {
+  assertPolicyPack(raw);
+  for (const rule of raw.guard?.blockedCommands ?? []) validateRegex(rule);
+  return raw;
+}
+
+export interface PackMatchContext {
+  readonly org?: string;
+  readonly repoName?: string;
+  readonly cwd: string;
+  readonly stack: StackId;
+  readonly dependencies?: readonly string[];
+  readonly files?: readonly string[];
+}
+
+function normalizePatternPath(value: string): string {
+  return value.replaceAll('\\', '/').replace(/^\.\//, '');
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function globTokenSource(token: string): string {
+  switch (token) {
+    case '**/': return '(?:.*/)?';
+    case '**': return '.*';
+    case '*': return '[^/]*';
+    case '?': return '[^/]';
+  }
+  if (token.startsWith('[') && token.length > 1) {
+    const characterSet = token.slice(1, -1).replace(/^[!^]/, '^');
+    try {
+      return `(?!/)${new RegExp(`[${characterSet}]`, 'u').source}`;
+    } catch {
+      return escapeRegex(token);
+    }
+  }
+  return escapeRegex(token);
+}
+
+const selectorTokens = /\*\*\/|\*\*|\*|\?|[.+^${}()|[\]]/g;
+const pathGlobTokens = /\*\*\/|\*\*|\*|\?|\[[^\]/]+\]|[.+^${}()|[\]]/g;
+
+function matchesGlob(pattern: string, value: string, tokens: RegExp): boolean {
+  const source = pattern.replace(tokens, globTokenSource);
+  return new RegExp(`^(?:${source})$`, 's').test(value);
+}
+
+export function matchesPolicyPattern(pattern: string, value: string): boolean {
+  return matchesGlob(normalizePatternPath(pattern), normalizePatternPath(value), selectorTokens);
+}
+
+const absolutePatternPath = /^(?:[a-z]:)?\//i;
+const windowsAbsolutePath = /^(?:[a-z]:\/|\/\/)/i;
+const globSyntax = /[*?\[]/;
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalPath(parent), basename(path));
+  }
+}
+
+export function matchesProtectedPath(
+  rule: Pick<ProtectedPathRule, 'pattern' | 'matchMode'>,
+  filePath: string,
+  repoRoot?: string,
+): boolean {
+  const pattern = normalizePatternPath(rule.pattern);
+  const normalizedPath = normalizePatternPath(filePath);
+  const pathApi = windowsAbsolutePath.test(normalizedPath) ? win32 : posix;
+  const path = normalizePatternPath(pathApi.normalize(normalizedPath));
+  const absolutePattern = absolutePatternPath.test(pattern);
+  const mode = rule.matchMode ?? 'auto';
+  const matches = (candidate: string): boolean => {
+    if (mode === 'exact') return candidate === pattern;
+    if (mode === 'segment') return candidate.split('/').includes(pattern);
+    if (mode === 'glob' || (mode === 'auto' && globSyntax.test(pattern))) {
+      return matchesGlob(pattern, candidate, pathGlobTokens)
+        || (repoRoot === undefined && absolutePatternPath.test(candidate) && !absolutePattern
+          && matchesGlob(`**/${pattern}`, candidate, pathGlobTokens));
+    }
+    const directory = pattern.endsWith('/') ? pattern : `${pattern}/`;
+    return mode === 'prefix' || absolutePattern
+      ? `${candidate}/`.startsWith(directory)
+      : `/${candidate}/`.includes(`/${directory}`);
+  };
+  if (repoRoot === undefined || absolutePattern || !pathApi.isAbsolute(path)) return matches(path);
+  const root = normalizePatternPath(repoRoot);
+  if (windowsAbsolutePath.test(root) !== (pathApi === win32)) return false;
+  const matchesRelative = (base: string, candidate: string): boolean => {
+    const relative = normalizePatternPath(pathApi.relative(base, candidate));
+    return relative !== '..' && !relative.startsWith('../') && !pathApi.isAbsolute(relative) && matches(relative);
+  };
+  if (matchesRelative(root, path)) return true;
+  if (pathApi === posix || process.platform === 'win32') {
+    return matchesRelative(canonicalPath(resolve(root)), canonicalPath(path));
+  }
+  return false;
+}
+
+function matchesValues(patterns: readonly string[] | undefined, ...values: readonly string[]): boolean {
+  return !patterns?.length || patterns.some((pattern) => values.some((value) => matchesPolicyPattern(pattern, value)));
+}
+
+export function matchesPack(pack: PolicyPackManifest, context: PackMatchContext): boolean {
+  const selector = pack.match;
+  if (!selector) return true;
+  const orgs = context.org === undefined ? [] : [context.org];
+  const repos = context.repoName === undefined ? [] : [context.repoName];
+  if (context.org !== undefined && context.repoName !== undefined) repos.push(`${context.org}/${context.repoName}`);
+  return matchesValues(selector.orgs, ...orgs)
+    && matchesValues(selector.repos, ...repos)
+    && matchesValues(selector.paths, context.cwd)
+    && matchesValues(selector.stacks, context.stack)
+    && matchesValues(selector.dependencies, ...(context.dependencies ?? []))
+    && matchesValues(selector.files, ...(context.files ?? []));
+}
+
+export function createCoreDefaultRules(): readonly BlockedCommandRule[] {
+  return [
+    {
+      id: 'core/no-force-push',
+      match: String.raw`\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*\s(?:--force(?:-with-lease)?(?:=\S+)?|-f|\+\S+)(?=$|\s|[;&|])`,
+      isRegex: true,
+      enforce: 'locked',
+      reason: 'Force-pushing can overwrite remote history.',
+      suggestedCommand: 'git push',
+    },
+    {
+      id: 'core/no-destructive-terraform',
+      match: String.raw`\bterraform\b(?:\s+-chdir=\S+)?\s+(?:apply|destroy|import|state|taint)\b`,
+      isRegex: true,
+      enforce: 'locked',
+      reason: 'This Terraform operation can modify infrastructure or state.',
+      suggestedCommand: 'terraform plan',
+    },
+  ];
+}
+
+export interface PolicyPackEntry {
+  readonly manifest: PolicyPackManifest;
+  readonly source: string;
+  readonly layer?: Exclude<PackLayer, 'core'>;
+  readonly packDir?: string;
+  readonly sha256?: string;
+}
+
+export function expandPackVars(value: string, packDir?: string): string {
+  return packDir === undefined ? value : value.replaceAll('${packDir}', () => packDir);
+}
+
+export function resolvePackPath(value: string, packDir?: string): string {
+  if (packDir === undefined) return value;
+  const directory = resolve(packDir);
+  const expanded = expandPackVars(value, directory);
+  return isAbsolute(expanded) || win32.isAbsolute(expanded) ? expanded : resolve(directory, expanded);
+}
+
+export interface MergePolicyPackOptions {
+  readonly context?: PackMatchContext;
+  readonly policyPreset?: ResolvedPolicySet['policyPreset'];
+  readonly overlay?: Partial<Omit<PolicyPackManifest, 'version' | 'scope'>> & { readonly source?: string };
+}
+
+const coreOrigin: PackOrigin = { packId: 'core', scope: 'core', source: 'builtin:core' };
+
+type Enforceable = { readonly enforce?: EnforcementLevel; readonly disabled?: boolean };
+type PolicyItem = Enforceable & { readonly id: string };
+
+const governanceLayers: ReadonlySet<PackLayer> = new Set(['core', 'org', 'team', 'product']);
+
+function canReplace(
+  previous: WithOrigin<Enforceable> | undefined,
+  incoming: Enforceable,
+  origin: PackOrigin,
+): boolean {
+  if (previous?.enforce !== 'locked' || !governanceLayers.has(previous.origin.scope)) return true;
+  return previous.origin.scope !== 'core' && governanceLayers.has(origin.scope)
+    && incoming.enforce === 'locked' && !incoming.disabled;
+}
+
+function mergeItems<T extends PolicyItem>(
+  before: readonly WithOrigin<T>[],
+  items: readonly T[] | undefined,
+  origin: PackOrigin,
+): readonly WithOrigin<T>[] {
+  if (!items?.length) return before;
+  const merged = new Map(before.map((item) => [item.id, item]));
+  for (const item of items) {
+    if (canReplace(merged.get(item.id), item, origin)) merged.set(item.id, { ...item, origin });
+  }
+  return [...merged.values()].filter((item) => !item.disabled);
+}
+
+function mergeTestModes(
+  before: ResolvedPolicySet['tests'],
+  modes: Readonly<Record<string, TestModeSpec>> | undefined,
+  origin: PackOrigin,
+): ResolvedPolicySet['tests'] {
+  if (modes === undefined) return before;
+  const merged = new Map(Object.entries(before));
+  for (const [name, mode] of Object.entries(modes)) {
+    if (!canReplace(merged.get(name), mode, origin)) continue;
+    if (mode.disabled) merged.delete(name);
+    else merged.set(name, {
+      ...mode, origin, command: expandPackVars(mode.command, origin.packDir),
+      ...(mode.isolatedCommand === undefined ? {} : { isolatedCommand: expandPackVars(mode.isolatedCommand, origin.packDir) }),
+    });
+  }
+  return Object.fromEntries(merged);
+}
+
+export function mergePolicyPacks(
+  entries: readonly PolicyPackEntry[],
+  options: MergePolicyPackOptions = {},
+): ResolvedPolicySet {
+  const defaults = createCoreDefaultRules().map((rule) => ({ ...rule, origin: coreOrigin }));
+  const base: ResolvedPolicySet = {
+    packs: [{ id: coreOrigin.packId, name: 'Core defaults', scope: coreOrigin.scope, source: 'builtin:core' }],
+    policyPreset: options.policyPreset ?? 'standard',
+    protectedPaths: [],
+    blockedCommands: defaults,
+    checks: [],
+    tests: {},
+    workflows: [],
+    skills: [],
+    conventions: [],
+    reviewCriteria: [],
+    lockedRuleIds: [],
+    formalDirs: [],
+  };
+  const ordered = entries.map((entry) => ({
+    ...entry, manifest: validatePolicyPack(entry.manifest), layer: entry.layer ?? entry.manifest.scope,
+  }))
+    .filter(({ manifest }) => options.context === undefined || matchesPack(manifest, options.context))
+    .sort((a, b) => PACK_LAYER_ORDER.indexOf(a.layer) - PACK_LAYER_ORDER.indexOf(b.layer));
+  if (options.overlay) {
+    const { source = 'repo:overlay', ...overlay } = options.overlay;
+    const fields = Object.entries(overlay)
+      .filter(([key]) => Object.hasOwn(manifestRequired, key) || Object.hasOwn(manifestOptional, key));
+    const manifest = validatePolicyPack({
+      id: 'repo', name: 'Repository overlay', ...Object.fromEntries(fields), version: 1, scope: 'project',
+    });
+    ordered.push({ manifest, source, layer: 'repo' });
+  }
+  const merged = ordered.reduce((resolved, { manifest, layer, source, packDir, sha256 }): ResolvedPolicySet => {
+    const directory = packDir === undefined ? {} : { packDir };
+    const origin: PackOrigin = { packId: manifest.id, scope: layer, source, ...directory };
+    const pack = { id: manifest.id, name: manifest.name, scope: layer, source, ...directory,
+      ...(sha256 === undefined ? {} : { sha256 }) };
+    const expand = (value: string) => expandPackVars(value, packDir);
+    const asset = (value: string) => resolvePackPath(value, packDir);
+    const { verify, contract } = manifest;
+    return {
+      ...resolved,
+      packs: [...resolved.packs, pack],
+      policyPreset: manifest.policyPreset ?? resolved.policyPreset,
+      protectedPaths: mergeItems(resolved.protectedPaths, manifest.guard?.protectedPaths, origin),
+      blockedCommands: mergeItems(resolved.blockedCommands, manifest.guard?.blockedCommands, origin),
+      checks: mergeItems(resolved.checks, manifest.checks?.map((check) => ({
+        ...check, command: expand(check.command),
+        ...(check.cwd === undefined ? {} : { cwd: expand(check.cwd) }),
+      })), origin),
+      tests: mergeTestModes(resolved.tests, manifest.tests, origin),
+      ...(verify === undefined ? {} : { verify: {
+        ...resolved.verify, ...verify, origin,
+        ...(verify.config === undefined ? {} : { config: asset(verify.config) }),
+        ...(verify.command === undefined ? {} : { command: expand(verify.command) }),
+      } }),
+      ...(contract === undefined ? {} : { contract: {
+        ...resolved.contract, ...contract, origin,
+        ...(contract.openApiSpec === undefined ? {} : { openApiSpec: asset(contract.openApiSpec) }),
+        ...(contract.routeExtractor === undefined ? {} : { routeExtractor: expand(contract.routeExtractor) }),
+      } }),
+      workflows: mergeItems(resolved.workflows, manifest.workflows, origin),
+      skills: mergeItems(resolved.skills, manifest.skills?.map((skill) => ({ ...skill, path: asset(skill.path) })), origin),
+      conventions: mergeItems(resolved.conventions, manifest.conventions?.map((item) => ({ ...item, path: asset(item.path) })), origin),
+      reviewCriteria: mergeItems(resolved.reviewCriteria, manifest.reviewCriteria, origin),
+      formalDirs: manifest.formalDir === undefined ? resolved.formalDirs : [...resolved.formalDirs, { dir: asset(manifest.formalDir), origin }],
+    };
+  }, base);
+  for (const rule of merged.blockedCommands) validateRegex(rule);
+  const rules = [...merged.blockedCommands, ...merged.protectedPaths, ...merged.reviewCriteria, ...merged.checks];
+  const lockedRules = rules.filter((rule) => rule.enforce === 'locked').map((rule) => rule.id);
+  const lockedModes = Object.entries(merged.tests)
+    .filter(([, mode]) => mode.enforce === 'locked')
+    .map(([name]) => `test:${name}`);
+  return { ...merged, lockedRuleIds: [...new Set([...lockedRules, ...lockedModes])] };
+}
+
+export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
+  const lines = [`Policy preset: ${resolved.policyPreset}`, 'Packs:'];
+  for (const pack of resolved.packs) lines.push(`  ${pack.scope} ${pack.id} (${pack.source})`);
+  const describe = (label: string, { origin, enforce }: WithOrigin<{ readonly enforce?: EnforcementLevel }>) =>
+    `  ${label} (${origin.scope}/${origin.packId}${enforce === 'locked' ? ', locked' : ''})`;
+  const checks = resolved.checks.map((check) => {
+    const tags = [
+      check.parser && `parser=${check.parser}`,
+      check.ratchetMode && `ratchetMode=${check.ratchetMode}`,
+    ];
+    return describe([check.id, check.command, ...tags.filter(Boolean)].join(' '), check);
+  });
+  const tests = Object.entries(resolved.tests).map(([name, mode]) => {
+    const tags = [
+      mode.scrubEnv?.length ? `scrubEnv=${mode.scrubEnv.join(',')}` : undefined,
+      mode.isolatedCommand && 'isolated',
+      mode.readOnlyWorktree && 'read-only',
+    ];
+    return describe([name, mode.command, ...tags.filter(Boolean)].join(' '), mode);
+  });
+  const { verify, contract } = resolved;
+  const verifyFields = verify === undefined ? [] : [
+    verify.config && describe(`config ${verify.config}`, verify),
+    verify.command && describe(`command ${verify.command}`, verify),
+    verify.env && describe(`env ${Object.keys(verify.env).join(', ')}`, verify),
+  ].filter((line) => line !== undefined);
+  const contractFields = contract === undefined ? [] : [
+    contract.openApiSpec && describe(`openApiSpec ${contract.openApiSpec}`, contract),
+    contract.routeExtractor && describe(`routeExtractor ${contract.routeExtractor}`, contract),
+  ].filter((line) => line !== undefined);
+  const sections = [
+    ['Blocked commands:', resolved.blockedCommands.map((rule) => describe(`${rule.id} ${rule.match}`, rule))],
+    ['Protected paths:', resolved.protectedPaths.map((rule) => describe(`${rule.id} ${rule.pattern}`, rule))],
+    ['Checks:', checks],
+    ['Tests:', tests],
+    ['Verify:', verifyFields],
+    ['Contract:', contractFields],
+    ['Workflows:', resolved.workflows.map((hook) => describe(`${hook.id} ${hook.command}`, hook))],
+    ['Skills:', resolved.skills.map((skill) => describe(`${skill.id} ${skill.path}`, skill))],
+    ['Conventions:', resolved.conventions.map((item) => describe(`${item.id} ${item.path}`, item))],
+    ['Review criteria:', resolved.reviewCriteria.map((criterion) => describe(`${criterion.id} ${criterion.title}`, criterion))],
+    ['Formal directories:', resolved.formalDirs.map((dir) => describe(dir.dir, dir))],
+  ] satisfies readonly (readonly [string, readonly string[]])[];
+  for (const [heading, items] of sections) if (items.length) lines.push(heading, ...items);
+  return lines.join('\n');
+}
+
+export function scaffoldPolicyPack(
+  options: Pick<PolicyPackManifest, 'id' | 'name' | 'scope' | 'description' | 'extends'>,
+): PolicyPackManifest {
+  return validatePolicyPack({ version: 1, ...options });
+}

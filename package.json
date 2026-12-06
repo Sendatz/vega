@@ -1,0 +1,54 @@
+{
+  "name": "@sendatz/vega",
+  "version": "0.1.0",
+  "description": "Zero-touch external deterministic verification gate, hierarchical Policy Pack engine, multi-harness safety guard, and autonomous Builder/Verifier loop for AI-assisted software engineering.",
+  "license": "Apache-2.0",
+  "author": "Sendatz",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sendatz/vega.git"
+  },
+  "homepage": "https://github.com/Sendatz/vega#readme",
+  "bugs": {
+    "url": "https://github.com/Sendatz/vega/issues"
+  },
+  "keywords": ["ai-agents", "verification", "policy-as-code", "policy-pack", "cli", "typescript", "code-review", "autonomous"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "type": "module",
+  "bin": {
+    "svega": "./bin/svega"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "!dist/**/*.test.*",
+    "!dist/**/*.map",
+    "skills/",
+    "LICENSE",
+    "README.md",
+    "README.ja.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint:self": "node scripts/self-gate.mjs",
+    "build": "tsc",
+    "prepack": "npm run build",
+    "test": "node --test \"dist/**/*.test.js\"",
+    "check": "npm run typecheck && npm run lint:self && npm run build && npm test"
+  },
+  "dependencies": {
+    "typescript": "^5.8.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "dependency-cruiser": "^17.3.0"
+  }
+}

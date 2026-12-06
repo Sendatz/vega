@@ -1,0 +1,544 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import type { AgentRoutingConfig } from '../core/agent-router.js';
+import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
+import { execGit } from '../core/git.js';
+import { readOutcomeTrail } from '../core/outcome-trail.js';
+import { mergePolicyPacks } from '../core/policy-pack.js';
+import { dispatchAgentJobs, parseJobsManifest } from './agent-dispatch.js';
+import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate } from './mission.js';
+import { formatScoutReportText, runScout } from './scout.js';
+
+test('parses a jobs manifest and rejects malformed or duplicate jobs', () => {
+  const job = { id: 'fix', role: 'implement', prompt: 'Fix the regression' };
+  assert.deepEqual(parseJobsManifest(JSON.stringify({ jobs: [job] })), [job]);
+  assert.deepEqual(parseJobsManifest(JSON.stringify([job])), [job]);
+  assert.throws(() => parseJobsManifest('{'), /JSON/);
+  assert.throws(() => parseJobsManifest('{"jobs":[{"id":"fix"}]}'), /role/);
+  assert.throws(() => parseJobsManifest(JSON.stringify([job, job])), /Duplicate job ID/);
+});
+
+const routing: AgentRoutingConfig = {
+  version: 1,
+  targets: [{ id: 'builder', harness: 'codex' }, { id: 'reviewer', harness: 'claude' }],
+  strategy: { kind: 'by-role', roles: { implement: 'builder', review: 'reviewer' }, fallback: 'builder' },
+};
+
+async function fixture(t: TestContext) {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'svega-loop-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const repoRoot = join(directory, 'repo');
+  const cacheRoot = join(directory, 'cache');
+  await execGit(directory, ['init', '-q', repoRoot]);
+  await execGit(repoRoot, ['config', 'user.name', 'Loop Test']);
+  await execGit(repoRoot, ['config', 'user.email', 'loop@example.test']);
+  await writeFile(join(repoRoot, 'tracked.txt'), 'base\n');
+  await execGit(repoRoot, ['add', '.']);
+  await execGit(repoRoot, ['commit', '-qm', 'Base']);
+  return { repoRoot, cacheRoot };
+}
+
+test('dispatches in parallel cache worktrees and escalates a gate failure', { timeout: 5000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const initialWorktrees = new Set<string>();
+  let release: (() => void) | undefined;
+  const bothStarted = new Promise<void>((resolve) => { release = resolve; });
+  const report = await dispatchAgentJobs({
+    repoRoot, cacheRoot, parallel: 2, isolateWorktrees: true,
+    jobs: [{ id: 'repair', role: 'implement' }, { id: 'other', role: 'implement' }],
+    routing: { ...routing, escalation: { afterFailures: 1, target: 'reviewer' } },
+    executor: async ({ command, cwd }) => {
+      if (command === 'codex') {
+        initialWorktrees.add(cwd);
+        if (initialWorktrees.size === 2) release?.();
+        await bothStarted;
+      }
+      await writeFile(join(cwd, 'tracked.txt'), `${command}\n`);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+    gateVerifier: async ({ jobId, worktreePath }) => ({
+      passed: jobId !== 'repair' || (await readFile(join(worktreePath, 'tracked.txt'), 'utf8')) === 'claude\n',
+    }),
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+  assert.deepEqual(report.jobs.map(({ jobId, attempts }) => [jobId, attempts.map(({ targetId }) => targetId)]), [
+    ['repair', ['builder', 'reviewer']], ['other', ['builder']],
+  ]);
+  assert.equal(initialWorktrees.size, 2);
+  for (const cwd of initialWorktrees) {
+    assert.ok(cwd.startsWith(`${cacheRoot}/worktrees/dispatch/`));
+    await assert.rejects(readFile(join(cwd, 'tracked.txt')), { code: 'ENOENT' });
+  }
+  assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');
+});
+
+test('discovers candidates across four read-only lenses and flags Policy Pack risks', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  await writeFile(join(repoRoot, 'large.ts'), `${'export const value = 0;\n'.repeat(410)}// @ts-ignore\n`);
+  await execGit(repoRoot, ['add', 'large.ts']);
+  await execGit(repoRoot, ['commit', '-qm', 'Add a large module']);
+  const backlogPath = join(repoRoot, 'backlog.json');
+  await writeFile(backlogPath, JSON.stringify({ tickets: [{ id: 'T-1', title: 'Fix retry path', command: 'reset queue' }] }));
+  const policy = mergePolicyPacks([], { overlay: { guard: {
+    protectedPaths: [{ id: 'guard-file', pattern: 'large.ts', reason: 'Sensitive', suggestedCommand: 'review' }],
+    blockedCommands: [{ id: 'guard-command', match: '^reset ', isRegex: true, reason: 'Sensitive', suggestedCommand: 'review' }],
+  } } });
+  const report = await runScout({
+    repoRoot, backlogPath, policy, businessContext: 'Reduce retry failures',
+    staticFindings: [{ tool: 'tsc', ruleId: 'TS1', file: 'tracked.txt', line: 1, severity: 'error', message: 'Static failure' }],
+    impactAnalyzer: async ({ businessContext }) => [{ id: 'impact', title: businessContext ?? '' }],
+  });
+  assert.deepEqual(new Set(report.candidates.map(({ lens }) => lens)), new Set(['bugs', 'tickets', 'tech-debt', 'impact']));
+  assert.ok(report.candidates.some(({ lens, title }) => lens === 'bugs' && title.includes('Static failure')));
+  assert.ok(report.candidates.some(({ lens, risk, title }) => lens === 'bugs' && risk === 'high' && title.includes('directive')));
+  assert.ok(report.candidates.some(({ lens, requiresHumanApproval }) => lens === 'tickets' && requiresHumanApproval));
+  assert.ok(report.candidates.some(({ lens, evidence }) => lens === 'tech-debt' && evidence.some((item) => item.includes('commit'))));
+  assert.match(formatScoutReportText(report), /Reduce retry failures/);
+  assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '?? backlog.json\n');
+  await assert.rejects(realpath(cacheRoot), { code: 'ENOENT' });
+  const fetched = await runScout({ repoRoot, lenses: ['tickets'], ticketFetcher: async () => [{ id: 'T-2', title: 'Fetched ticket' }] });
+  assert.deepEqual(fetched.candidates.map(({ id }) => id), ['tickets:T-2']);
+});
+
+const missionJobs = [{ id: 'repair/api', role: 'implement', prompt: 'Fix retry behavior' }];
+
+test('prepares a persistent native plan with isolated jobs and policy-aware prompts', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  await writeFile(join(repoRoot, 'CONVENTIONS.md'), 'Use explicit retry limits.\n');
+  await execGit(repoRoot, ['add', 'CONVENTIONS.md']);
+  await execGit(repoRoot, ['commit', '-qm', 'Add conventions']);
+  const policy = mergePolicyPacks([], { overlay: {
+    conventions: [{ id: 'style', path: 'CONVENTIONS.md', stage: 'pre-build' }],
+    reviewCriteria: [{ id: 'retry', title: 'Retry bounds', description: 'Prove retries are bounded.', severity: 'blocking' }],
+  } });
+  const prepared = await prepareMission({
+    repoRoot, cacheRoot, jobs: missionJobs, routing, policy, executionMode: 'harness-native',
+    pstackState: { enabled: true, detected: true, mode: 'on', source: 'cli' },
+  });
+  assert.deepEqual(await loadPreparedMissionRun(cacheRoot, prepared.runId), prepared);
+  assert.equal(prepared.executionMode, 'harness-native');
+  assert.equal(prepared.keepBranches, 'verified-only');
+  const job = prepared.jobs[0];
+  assert.ok(job);
+  assert.equal(job.jobId, 'repair/api');
+  assert.equal(job.branchName, (await execGit(job.worktreePath, ['branch', '--show-current'])).trim());
+  assert.equal(job.baseSha, (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim());
+  assert.ok(job.worktreePath.startsWith(`${cacheRoot}/worktrees/mission/`));
+  assert.match(job.builderPrompt, /pstack is enabled/);
+  assert.match(job.builderPrompt, /Use explicit retry limits/);
+  assert.match(job.verifierPrompt, /blocking.*Retry bounds.*Prove retries are bounded/);
+  assert.match(job.verifierPrompt, /Cite concrete evidence.*repo.*procedures.*convention compliance/);
+  assert.equal(job.builderTarget.id, 'builder');
+  assert.equal(job.verifierTarget.id, 'reviewer');
+  const disabled = await prepareMission({
+    repoRoot, cacheRoot, jobs: missionJobs, routing, executionMode: 'orchestrator-native',
+    pstackState: { enabled: false, detected: true, mode: 'off', source: 'cli' },
+  });
+  assert.match(disabled.jobs[0]?.builderPrompt ?? '', /pstack is disabled/);
+  assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');
+});
+
+test('reports required mission procedures missing when their files are unavailable or escape their roots', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const packDir = join(cacheRoot, 'pack');
+  const outside = join(cacheRoot, 'outside.md');
+  await mkdir(packDir, { recursive: true });
+  await writeFile(outside, 'Content outside both procedure roots.\n');
+  await symlink(outside, join(repoRoot, 'BUILD.md'));
+  await symlink('..', join(packDir, 'redirect'));
+  await execGit(repoRoot, ['add', 'BUILD.md']);
+  await execGit(repoRoot, ['commit', '-qm', 'Link a procedure']);
+  const policy = mergePolicyPacks([{
+    source: 'fixture:procedures', packDir,
+    manifest: {
+      version: 1, id: 'procedures', name: 'Procedures', scope: 'team',
+      skills: [
+        { id: 'verify', path: 'redirect/outside.md', stage: 'pre-pr', required: true },
+        { id: 'absent', path: 'ABSENT.md', stage: 'any', required: true },
+      ],
+      conventions: [{ id: 'style', path: 'redirect/outside.md', stage: 'any' }],
+    },
+  }]);
+  const extensionsFile = join(cacheRoot, 'extensions.json');
+  await writeFile(extensionsFile, JSON.stringify({
+    version: 1, workflows: [], conventions: [],
+    skills: [
+      { id: 'build', path: join(repoRoot, 'BUILD.md'), stage: 'pre-build', required: true },
+      { id: 'configured', path: outside, stage: 'pre-build', required: true,
+        origin: { packId: 'procedures', scope: 'team', packDir: cacheRoot } },
+    ],
+  }));
+  const extensions = resolveRepoExtensions(repoRoot, loadExtensionsConfig(extensionsFile));
+  const { jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, jobs: missionJobs, routing, policy, extensions });
+  assert.ok(job);
+  assert.match(job.builderPrompt, /Skill build \[pre-build, required\]: missing or unreadable/);
+  assert.match(job.builderPrompt, /Skill configured \[pre-build, required\]: missing or unreadable/);
+  assert.match(job.verifierPrompt, /Skill verify \[pre-pr, required\]: missing or unreadable/);
+  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
+    assert.match(prompt, /Skill absent \[any, required\]: missing or unreadable/);
+    assert.match(prompt, /Convention style \[any\]: missing or unreadable/);
+    assert.doesNotMatch(prompt, /Content outside both procedure roots/);
+    assert.match(prompt, /Report any missing or unreadable required procedure as missing and leave it incomplete/);
+  }
+});
+
+test('chooses a configured verify target when review would fall back to the builder', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const options = { repoRoot, cacheRoot, jobs: missionJobs };
+  const configured: AgentRoutingConfig = {
+    ...routing,
+    targets: [...routing.targets, { id: 'verifier', harness: 'gemini' }],
+    strategy: { kind: 'by-role', roles: { verify: 'verifier' }, fallback: 'builder' },
+  };
+  const plan = await prepareMission({ ...options, routing: configured });
+  assert.equal(plan.jobs[0]?.builderTarget.id, 'builder');
+  assert.equal(plan.jobs[0]?.verifierTarget.id, 'verifier');
+  const fixed = await prepareMission({ ...options, routing: { ...routing, strategy: { kind: 'fixed', target: 'builder' } } });
+  assert.equal(fixed.jobs[0]?.verifierTarget.id, 'reviewer');
+});
+
+test('requires a distinct mission verifier in strict mode and preserves explicit routing otherwise', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const explicitReview: AgentRoutingConfig = {
+    ...routing, strategy: { kind: 'by-role', roles: { review: 'builder' }, fallback: 'builder' },
+  };
+  const [builder] = routing.targets;
+  assert.ok(builder);
+  const options = { repoRoot, cacheRoot, routing: explicitReview, jobs: missionJobs };
+  const oneTarget = { ...explicitReview, targets: [builder] };
+  const strict = { ...options, requireDistinctVerifier: true };
+  await assert.rejects(prepareMission({ ...strict, routing: oneTarget }), /independent verifier distinct from the builder/);
+  await assert.rejects(prepareMission({ ...strict, verifierTarget: builder }), /independent verifier distinct from the builder/);
+  assert.equal((await prepareMission(strict)).jobs[0]?.verifierTarget.id, 'reviewer');
+  assert.equal((await prepareMission(options)).jobs[0]?.verifierTarget.id, 'builder');
+  assert.equal((await prepareMission({ ...options, routing: oneTarget })).jobs[0]?.verifierTarget.id, 'builder');
+  assert.equal((await prepareMission({ ...options, routing, verifierTarget: builder })).jobs[0]?.verifierTarget.id, 'builder');
+});
+
+test('gates a prepared job and reports diff evidence while enforcing workflow trust and order', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const policy = mergePolicyPacks([], { overlay: { tests: {
+    unit: { command: 'unit test' }, 'migration-check': { command: 'private test' },
+  } } });
+  const { runId, jobs: [job] } = await prepareMission({
+    repoRoot, cacheRoot, jobs: missionJobs, routing, policy, testMode: 'migration-check',
+  });
+  assert.ok(job);
+  await writeFile(join(job.worktreePath, 'tracked.txt'), 'updated\n');
+  await writeFile(join(job.worktreePath, 'new.txt'), 'new\n');
+  const commands: string[] = [];
+  const inputs: Parameters<typeof runMissionGate>[0] = {
+    runId, jobId: job.jobId, cacheRoot, svegaBin: 'test-svega',
+    executor: async ({ command, args, cwd }) => {
+      assert.equal(cwd, job.worktreePath);
+      commands.push(`${command} ${args.join(' ')}`);
+      return { exitCode: 0, stdout: 'evidence', stderr: '' };
+    },
+    postCheckWorkflows: [
+      { id: 'pr', stage: 'pre-pr', command: 'verify pr', required: true },
+      { id: 'optional', stage: 'post-build', command: 'skip optional', required: false },
+      { id: 'before', stage: 'pre-build', command: 'skip pre-build', required: true },
+      { id: 'build', stage: 'post-build', command: 'verify build', required: true },
+    ],
+  };
+  const untrusted = await runMissionGate({ ...inputs, trustStatus: 'changed' });
+  assert.equal(untrusted.status, 'fail');
+  assert.deepEqual(commands, [`test-svega check --base ${job.baseSha}`, 'test-svega test --mode migration-check']);
+  commands.length = 0;
+  const trusted = await runMissionGate({ ...inputs, trustStatus: 'trusted' });
+  assert.equal(trusted.status, 'pass');
+  assert.deepEqual(commands, [
+    `test-svega check --base ${job.baseSha}`, 'test-svega test --mode migration-check', 'sh -c verify build', 'sh -c verify pr',
+  ]);
+  assert.deepEqual(trusted.diff.changedFiles, ['new.txt', 'tracked.txt']);
+  assert.ok(trusted.checks.some(({ stdout }) => stdout === 'evidence'));
+});
+
+test('finalizes verified changes, rejects stale gate evidence, and cleans rejected branches', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const { runId, jobs: [accepted, rejected] } = await prepareMission({
+    repoRoot, cacheRoot, routing, jobs: [...missionJobs, { id: 'reject', role: 'implement' }],
+  });
+  assert.ok(accepted && rejected);
+  const approval = { runId, cacheRoot, jobId: accepted.jobId, verdict: 'approve', summary: 'Reviewed' } as const;
+  await writeFile(join(accepted.worktreePath, 'new.txt'), 'verified\n');
+  await assert.rejects(finalizeMissionJob(approval), /passing mission gate/);
+  const verify = () => runMissionGate({ ...approval, gateVerifier: async () => ({ passed: true }) });
+  await verify();
+  await writeFile(join(accepted.worktreePath, 'new.txt'), 'edited after gate\n');
+  await assert.rejects(finalizeMissionJob(approval), /changed since the gate/);
+  await verify();
+  const draftRequests: string[] = [];
+  const result = await finalizeMissionJob({
+    ...approval, openDraftPr: true,
+    prOpener: async ({ branchName }) => { draftRequests.push(branchName); return 'https://example.test/pull/1'; },
+  });
+  assert.equal(result.branchRetained, true);
+  assert.equal(result.prUrl, 'https://example.test/pull/1');
+  assert.deepEqual(draftRequests, [accepted.branchName]);
+  assert.equal(await execGit(repoRoot, ['show', `${accepted.branchName}:new.txt`]), 'edited after gate\n');
+  assert.deepEqual(await finalizeMissionJob(approval), result);
+  await assert.rejects(verify(), /finalization already started/);
+  const gateEvidence = await readFile(join(cacheRoot, 'runs', runId, 'job-1', 'gate.json'), 'utf8');
+  assert.match(gateEvidence, /"status": "pass"/);
+  await assert.rejects(realpath(accepted.worktreePath), { code: 'ENOENT' });
+  await writeFile(join(rejected.worktreePath, 'tracked.txt'), 'rejected change\n');
+  const rejection = await finalizeMissionJob({
+    ...approval, jobId: rejected.jobId, verdict: 'reject', summary: 'Blocked', blockingReasons: ['Unexpected behavior'],
+    openDraftPr: true, prOpener: async () => assert.fail('Rejected job opened a pull request'),
+  });
+  assert.equal(rejection.branchRetained, false);
+  assert.deepEqual(rejection.blockingReasons, ['Unexpected behavior']);
+  await assert.rejects(execGit(repoRoot, ['show-ref', '--verify', `refs/heads/${rejected.branchName}`]));
+  await assert.rejects(realpath(rejected.worktreePath), { code: 'ENOENT' });
+  assert.deepEqual((await readOutcomeTrail(join(cacheRoot, 'runs', runId, 'outcomes'))).map(({ jobId, status }) => [jobId, status]), [
+    [accepted.jobId, 'succeeded'], [rejected.jobId, 'failed'],
+  ]);
+});
+
+test('requires distinct supplied identities for mission approval', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
+  assert.ok(job);
+  const key = { runId, cacheRoot, jobId: job.jobId };
+  await runMissionGate({ ...key, gateVerifier: async () => ({ passed: true }) });
+  const approval = { ...key, verdict: 'approve', summary: 'Reviewed', ownerId: 'builder' } as const;
+  const selfApproval = { ...approval, verifierId: ' builder ' };
+  const independentApproval = { ...approval, verifierId: 'reviewer' };
+  await assert.rejects(finalizeMissionJob(selfApproval),
+    /Mission approval requires an independent verifier distinct from the builder/);
+  const outcome = await finalizeMissionJob(independentApproval);
+  assert.equal(outcome.verdict, 'approve');
+  await assert.rejects(finalizeMissionJob(selfApproval), /independent verifier/);
+});
+
+test('records the base and committed head with gate evidence in the mission outcome', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
+  assert.ok(job);
+  await writeFile(join(job.worktreePath, 'tracked.txt'), 'reviewed change\n');
+  const key = { runId, cacheRoot, jobId: job.jobId };
+  await runMissionGate({ ...key, gateVerifier: async () => ({ passed: true, summary: 'Policy checks passed' }) });
+  const approval = { ...key, verdict: 'approve', summary: 'Reviewed' } as const;
+  const outcome = await finalizeMissionJob(approval);
+  const headSha = (await execGit(repoRoot, ['rev-parse', job.branchName])).trim();
+  assert.notEqual(headSha, job.baseSha);
+  assert.equal(outcome.baseSha, job.baseSha);
+  assert.equal(outcome.headSha, headSha);
+  assert.match(outcome.gateSummary, /Policy checks passed/);
+  const persisted: unknown = JSON.parse(await readFile(join(cacheRoot, 'runs', runId, 'job-1', 'finalize.json'), 'utf8'));
+  assert.deepEqual(persisted, outcome);
+});
+
+test('runs the headless stages, feeds failures into retries, and escalates exhausted jobs', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const calls: string[] = [];
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, maxFixRounds: 2,
+    jobs: [...missionJobs, { id: 'unfixable', role: 'implement', prompt: 'Unfixable' }],
+    executor: async ({ command, args, stdin, cwd }) => {
+      const prompt = stdin ?? '';
+      const content = await readFile(join(cwd, 'tracked.txt'), 'utf8');
+      if (command === 'codex') {
+        calls.push('builder');
+        const change = prompt.includes('Unfixable') ? 'broken' : prompt.includes('Need proof') ? 'fixed-with-proof'
+          : prompt.includes('gate failure evidence') ? 'fixed' : 'broken';
+        await writeFile(join(cwd, 'tracked.txt'), change);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      if (command === 'svega') {
+        calls.push(args[0] ?? 'missing');
+        return { exitCode: content === 'broken' ? 1 : 0, stdout: '', stderr: 'gate failure evidence' };
+      }
+      assert.equal(command, 'claude');
+      assert.match(prompt, /Independently review/);
+      calls.push('verifier');
+      const approved = content === 'fixed-with-proof';
+      return {
+        exitCode: 0, stderr: '', stdout: JSON.stringify({
+          verdict: approved ? 'approve' : 'reject',
+          summary: approved ? 'Confirmed' : 'Need proof',
+          blockingReasons: approved ? [] : ['Need proof of the fix'],
+        }),
+      };
+    },
+  });
+  assert.equal(report.status, 'fail');
+  assert.deepEqual(report.jobs.map(({ verdict, attempts }) => [verdict, attempts.map(({ stage }) => stage)]), [
+    ['approve', ['gate', 'verifier', 'verifier']], ['escalate', ['gate', 'gate', 'gate']],
+  ], JSON.stringify(report.jobs));
+  assert.deepEqual(calls.slice(0, 8), ['builder', 'check', 'builder', 'check', 'verifier', 'builder', 'check', 'verifier']);
+  const [accepted, exhausted] = report.jobs;
+  assert.ok(accepted && exhausted);
+  assert.equal(await execGit(repoRoot, ['show', `${accepted.branchName}:tracked.txt`]), 'fixed-with-proof');
+  await assert.rejects(execGit(repoRoot, ['show-ref', '--verify', `refs/heads/${exhausted.branchName}`]));
+  assert.match(formatMissionReportText(report), /unfixable.*escalate/);
+});
+
+test('strict headless retries keep the prepared verifier out of the builder role', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const calls: string[] = [];
+  const report = await runMission({
+    repoRoot, cacheRoot, jobs: missionJobs, maxFixRounds: 1, requireDistinctVerifier: true,
+    routing: { ...routing, escalation: { afterFailures: 1, target: 'reviewer' } },
+    gateVerifier: async () => ({ passed: true }),
+    executor: async ({ command, stdin, cwd }) => {
+      const building = stdin?.startsWith('Implement job');
+      calls.push(`${command} ${building ? 'build' : 'review'}`);
+      if (command === 'codex') return { exitCode: 1, stdout: '', stderr: 'Build failed' };
+      if (building) await writeFile(join(cwd, 'tracked.txt'), 'reviewer built the change\n');
+      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
+    },
+  });
+  const [outcome] = report.jobs;
+  assert.ok(outcome);
+  assert.equal(outcome.verdict, 'escalate');
+  assert.equal(outcome.finalized, true);
+  assert.equal(outcome.headSha, undefined);
+  assert.deepEqual(calls, ['codex build', 'codex build']);
+});
+
+test('runs required Policy Pack workflows directly from a persisted native plan', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const policy = mergePolicyPacks([], { overlay: { workflows: [
+    { id: 'ready', stage: 'pre-pr', command: 'check readiness', required: true, repoMatch: 'repo' },
+    { id: 'wrong-repo', stage: 'pre-pr', command: 'wrong command', required: true, repoMatch: 'elsewhere' },
+  ] } });
+  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs, policy, executionMode: 'harness-native' });
+  assert.ok(job);
+  const commands: string[] = [];
+  const gate = await runMissionGate({
+    runId, cacheRoot, jobId: job.jobId, trustStatus: 'trusted',
+    gateVerifier: async () => ({ passed: true }),
+    executor: async ({ args }) => {
+      commands.push(args.at(-1) ?? '');
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.deepEqual(commands, ['check readiness']);
+  assert.equal(gate.status, 'pass');
+});
+
+test('refuses to create cache files inside a linked checkout of the target repository', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const linkedCheckout = join(cacheRoot, 'checkout');
+  await execGit(repoRoot, ['worktree', 'add', '-b', 'linked', linkedCheckout, 'HEAD']);
+  const options = { repoRoot, cacheRoot: join(linkedCheckout, 'cache'), routing, jobs: missionJobs };
+  const outcomes = await Promise.allSettled([prepareMission(options), dispatchAgentJobs({
+    ...options, executor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+  })]);
+  assert.deepEqual(outcomes.map(({ status }) => status), ['rejected', 'rejected']);
+  assert.equal(await execGit(linkedCheckout, ['status', '--porcelain']), '');
+  await assert.rejects(realpath(options.cacheRoot), { code: 'ENOENT' });
+});
+
+test('gates and commits same-size changes even when Git stat metadata matches the index', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
+  assert.ok(job);
+  await execGit(repoRoot, ['config', 'core.trustctime', 'false']);
+  const file = join(job.worktreePath, 'tracked.txt');
+  const timestamp = new Date(Math.floor(Date.now() / 1000 - 10) * 1000);
+  await utimes(file, timestamp, timestamp);
+  await execGit(job.worktreePath, ['update-index', '--refresh']);
+  const before = await stat(file);
+  await writeFile(file, 'edit\n');
+  await utimes(file, before.atime, before.mtime);
+  const key = { runId, cacheRoot, jobId: job.jobId };
+  const gate = await runMissionGate({
+    ...key,
+    executor: async ({ cwd, env }) => {
+      const git = spawnSync('git', ['diff', '--cached', '--name-only', job.baseSha, '--'], {
+        cwd, env: { ...process.env, ...env }, encoding: 'utf8',
+      });
+      assert.ifError(git.error);
+      return { exitCode: git.status ?? 1, stdout: git.stdout, stderr: git.stderr };
+    },
+  });
+  assert.equal(gate.checks[0]?.stdout, 'tracked.txt\n');
+  assert.deepEqual(gate.diff.changedFiles, ['tracked.txt']);
+  const outcome = await finalizeMissionJob({ ...key, verdict: 'approve', summary: 'Reviewed' });
+  assert.equal(await execGit(repoRoot, ['show', `${outcome.branchName}:tracked.txt`]), 'edit\n');
+});
+
+test('cleans up a wide parallel dispatch after its gates finish together', { timeout: 5000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const jobs = Array.from({ length: 12 }, (_, index) => ({ id: `parallel-${index}`, role: 'implement' }));
+  let gateCount = 0;
+  let release: (() => void) | undefined;
+  const allGates = new Promise<void>((resolve) => { release = resolve; });
+  const fallback = setTimeout(() => release?.(), 1000);
+  t.after(() => clearTimeout(fallback));
+  const report = await dispatchAgentJobs({
+    repoRoot, cacheRoot, routing, jobs, parallel: true,
+    executor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    gateVerifier: async () => {
+      gateCount++;
+      if (gateCount === jobs.length) release?.();
+      await allGates;
+      return { passed: true };
+    },
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs.filter(({ status }) => status !== 'pass')));
+  assert.equal(await execGit(repoRoot, ['branch', '--list', 'svega/dispatch/*']), '');
+});
+
+test('allows independent native sessions to finalize jobs concurrently', { timeout: 10000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const jobs = Array.from({ length: 12 }, (_, index) => ({ id: `native-${index}`, role: 'implement' }));
+  const run = await prepareMission({ repoRoot, cacheRoot, routing, jobs, executionMode: 'orchestrator-native' });
+  const results = await Promise.allSettled(run.jobs.map(({ jobId }) => finalizeMissionJob({
+    runId: run.runId, cacheRoot, jobId, verdict: 'reject', summary: 'Reviewed',
+  })));
+  const failures = results.flatMap((result) => result.status === 'rejected' ? [String(result.reason)] : []);
+  assert.deepEqual(failures, []);
+  assert.equal(await execGit(repoRoot, ['branch', '--list', 'svega/mission/*']), '');
+  assert.equal((await readOutcomeTrail(join(cacheRoot, 'runs', run.runId, 'outcomes'))).length, jobs.length);
+});
+
+test('default agent dispatcher strips receipt signing keys from child environments', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const binDir = join(cacheRoot, 'fake-bin');
+  await mkdir(binDir, { recursive: true });
+  const scriptPath = join(binDir, 'codex-probe.mjs');
+  await writeFile(scriptPath, `process.stdout.write(JSON.stringify([
+  'SVEGA_SIGNING_KEY' in process.env,
+  'SVEGA_VERIFIER_SIGNING_KEY' in process.env,
+  'SVEGA_ROOT_SIGNING_KEY' in process.env,
+]));\n`);
+  if (process.platform === 'win32') {
+    await writeFile(join(binDir, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+  } else {
+    const shim = join(binDir, 'codex');
+    await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+    await chmod(shim, 0o755);
+  }
+  const previous = {
+    PATH: process.env.PATH,
+    SVEGA_SIGNING_KEY: process.env.SVEGA_SIGNING_KEY,
+    SVEGA_VERIFIER_SIGNING_KEY: process.env.SVEGA_VERIFIER_SIGNING_KEY,
+    SVEGA_ROOT_SIGNING_KEY: process.env.SVEGA_ROOT_SIGNING_KEY,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.PATH = `${binDir}${delimiter}${previous.PATH ?? ''}`;
+  process.env.SVEGA_SIGNING_KEY = 'secret-a';
+  process.env.SVEGA_VERIFIER_SIGNING_KEY = 'secret-b';
+  process.env.SVEGA_ROOT_SIGNING_KEY = 'secret-c';
+
+  const report = await dispatchAgentJobs({
+    repoRoot, cacheRoot, routing, jobs: [{ id: 'scrub', role: 'implement', prompt: 'Check env' }],
+    gateVerifier: async () => ({ passed: true }),
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+  assert.equal(report.jobs[0]?.attempts[0]?.execution.stdout.trim(), '[false,false,false]');
+});

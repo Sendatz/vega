@@ -1,0 +1,2204 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
+import type { ParseArgsOptionsConfig } from 'node:util';
+import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
+import { evaluateHookEvent, parseHookPayload } from './adapters/hook-bridge.js';
+import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './adapters/schedules.js';
+import { ALL_ORCHESTRATORS, detectOrchestrators, formatOrchestratorStatusText, renderOrchestratorIntegration } from './adapters/orchestrators.js';
+import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
+import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
+import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
+import { appendGateLog, readGateLog } from './core/audit-log.js';
+import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
+import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
+import type { DoctorReport } from './core/doctor.js';
+import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
+  formatEvolveReportText, mineMistakeClasses } from './core/evolve.js';
+import { applyWorkflowSuggestion, buildConventionSummary, discoverRepoSkills, formatExtensionsText, formatWorkflowSuggestionText,
+  loadExtensionsConfig, resolveRepoExtensions, saveExtensionsConfig, suggestRepoExtensions } from './core/extensions.js';
+import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaultFleetStorePath, formatFleetKetchupMarkdown, loadFleetStore,
+  saveFleetStore, transitionFleetStage, upsertFleetItem } from './core/fleet.js';
+import type { FleetStore, SideEffectObservation } from './core/fleet.js';
+import { computeChangedScope, execGit, gitWorktreeRoot } from './core/git.js';
+import { evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
+import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import { acquireLock, releaseLock } from './core/lock.js';
+import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, formatMorningDigestText,
+  loadCandidates, readOutcomeTrail, resolveOutcomeDir, saveCandidates } from './core/outcome-trail.js';
+import { bundlePolicyPack, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
+  resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
+import { expandPackVars, formatPolicyExplainText, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
+import type { PolicyPackEntry } from './core/policy-pack.js';
+import { loadProjectScopeConfig, matchWorkspaceScope, parseGitRemoteOrgRepo, readRepoOverlayConfig, saveProjectScopeConfig } from './core/project-config.js';
+import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
+import type { BaselineSnapshot } from './core/ratchet.js';
+import { formatGateReportText } from './core/report.js';
+import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
+import { computeWorktreeId, detectPackageManager, detectStack, detectWorkspaceRoots } from './core/stack-detector.js';
+import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
+import { formatContractReportText, runContractCheck } from './runners/contract.js';
+import { runFlutterStaticChecks } from './runners/flutter.js';
+import { formatFormalReportText, runFormalChecks } from './runners/formal.js';
+import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
+import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate } from './runners/mission.js';
+import type { MissionGateOptions } from './runners/mission.js';
+import { formatScoutReportText, runScout } from './runners/scout.js';
+import type { ScoutLens } from './runners/scout.js';
+import { runTerraformStaticChecks } from './runners/terraform.js';
+import { dependencyCruiserConfigs, previewTsJsTestCommand, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
+import { formatVerifyReportText, playwrightConfigs, runUiVerify } from './runners/verify.js';
+import { runSuppressionAudit } from './core/suppression-audit.js';
+import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
+  removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
+import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
+  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
+import type { ChangedScope, PackOrigin, PackRegistration, PackScope, PolicyPreset, PstackMode,
+  RawCheckOutput, StackId, TestRunMode, VerdictAuthPolicy, VerdictRecord } from './types.js';
+
+export function cliVersion(): string {
+  const manifest: unknown = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  if (!isRecord(manifest) || typeof manifest.version !== 'string') throw new Error('Missing package version');
+  return manifest.version;
+}
+
+type Output = ((data: string) => void) | { readonly write: (data: string) => unknown };
+
+export interface CliIO {
+  readonly stdout?: Output;
+  readonly stderr?: Output;
+  readonly stdin?: AsyncIterable<string | Uint8Array>;
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+const svegaRoot = fileURLToPath(new URL('../', import.meta.url));
+
+function write(output: Output, data: string): void {
+  if (typeof output === 'function') output(data + '\n');
+  else output.write(data + '\n');
+}
+
+const flag = { type: 'boolean' } as const;
+const option = { type: 'string' } as const;
+const globalOptions = {
+  cwd: option, home: option, json: flag, help: { ...flag, short: 'h' },
+};
+const pstackOptions = { pstack: flag, 'no-pstack': flag };
+const repeated = { ...option, multiple: true } as const;
+const jobOptions = { jobs: option, prompt: option, 'job-id': option, role: option, target: option };
+const scoutOptions = { lens: repeated, base: option, backlog: option, 'business-context': option, 'dry-run': flag };
+const scoutUsage = '[--lens <bugs|tickets|tech-debt|impact>] [--base <ref>] [--backlog <path>] [--business-context <text>] [--dry-run]';
+const dispatchOptions = { ...jobOptions, 'dry-run': flag, base: option, parallel: flag, concurrency: option, 'keep-branches': option };
+const prOptions = { pr: option, base: option, head: option };
+const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
+const commands = {
+  verdict: {
+    usage: 'record --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>] [--fleet-id <id>]\n'
+      + '       svega verdict record --from-mission <runId> --job-id <jobId> --pr <ref> [record options]\n'
+      + '       svega verdict check --pr <ref> [--base <ref>] [--head <ref>]\n'
+      + '       svega verdict countersign --pr <ref> --by <rootId> --reason <text> --proof <ref> [--signature <hex>]\n'
+      + '       svega verdict list\n'
+      + 'For gate loosening, record a failing verdict, obtain a countersign, then record the passing verdict for the same patch.',
+    options: {
+      ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
+      'from-mission': option, 'job-id': option, 'fleet-id': option,
+      evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option, by: option, reason: option, proof: option,
+    },
+  },
+  land: {
+    usage: 'check --pr <ref> [--mode <full|stack>] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
+      + '       svega land merge --pr <n> [--mode <full|stack>] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--merge-queue] [--dry-run]\n'
+      + 'Checks default to full mode. Merges default to stack handoff. In full mode, --merge-queue requests automatic merge and verifies it on GitHub.',
+    options: { ...prOptions, trunk: option, rebased: option, mode: option, 'merge-queue': flag, 'dry-run': flag },
+  },
+  fleet: {
+    usage: 'list | metrics\n'
+      + '       svega fleet add --id <id> --title <text> --branch <branch> --owner <id> [--model <m>] [--pr <n>] [--stage <stage>] [--stuck-after-ms <ms>]\n'
+      + '       svega fleet update --id <id> [--owner <id>] [--model <name>] [--stage <stage>] [--stop-reason <reason>] [--repro <text>] [--non-bug] [--pushed-sha <sha>] [--trail-at <iso>] [--pr <n>] [--attempts <n>] [--rebased <n>] [--cost <usd>] [--duration-ms <ms>] [--reverted]\n'
+      + '       svega fleet audit [--observations <file.json>] [--now <iso>]\n'
+      + '       svega fleet ketchup [--observations <file.json>]\n'
+      + 'Observations map fleet IDs to optional pushedSha, trailAt, ciState, waitingOnHuman, and error fields.',
+    options: {
+      ...measurementOptions, id: option, title: option, branch: option, owner: option, model: option,
+      pr: option, stage: option, 'stuck-after-ms': option, 'stop-reason': option, repro: option, 'non-bug': flag,
+      'pushed-sha': option, 'trail-at': option, rebased: option, reverted: flag, observations: option, now: option,
+    },
+  },
+  evolve: {
+    usage: 'mine [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
+      + '       svega evolve apply --pack <dir-or-file> [--ids <id1,id2>] [--lookback <n>] [--min-occurrences <n>] [--dry-run]\n'
+      + '       svega evolve audit-prose',
+    options: { lookback: option, 'min-occurrences': option, format: option, pack: option, ids: option, 'dry-run': flag },
+  },
+  baseline: { usage: '[--update] [--dry-run] [--base <ref>]', options: { update: flag, 'dry-run': flag, base: option } },
+  log: { usage: '[--limit <n>]', options: { limit: option } },
+  install: {
+    usage: '[--harness <name|all>] [--uninstall] [--svega-bin <path>] [--dry-run]',
+    options: { harness: repeated, uninstall: flag, 'svega-bin': option, 'dry-run': flag },
+  },
+  hook: { usage: '<claude|codex|cursor|build|gemini>', options: {} },
+  orchestrators: { usage: 'list | snippet <kind> [--svega-bin <path>]', options: { 'svega-bin': option } },
+  scope: { usage: 'show | init | add-org <org> | add-dir <dir> | exclude-dir <dir>', options: {} },
+  extend: {
+    usage: 'list | suggest [--apply | --emit-overlay] | init | add-skill <id> <path> | add-workflow <id> --command <cmd> | add-convention <id> <path> | remove <id>',
+    options: { apply: flag, 'emit-overlay': flag, command: option, path: option, stage: option, description: option, 'repo-match': option, required: flag },
+  },
+  agents: { usage: 'list | init | use <target> | set-role <role> <target> | set-ratio <spec>', options: {} },
+  route: { usage: '[--jobs <manifest>] [--role <role>] [--target <id>]', options: jobOptions },
+  run: { usage: '[<prompt> | --prompt <text>] [--role <role>] [--target <id>] [--dry-run]', options: dispatchOptions },
+  batch: { usage: '[<manifest> | --jobs <manifest>] [--parallel | --concurrency <n>] [--dry-run]', options: dispatchOptions },
+  scout: { usage: scoutUsage, options: scoutOptions },
+  digest: { usage: '[--since <date>] [--markdown]', options: { since: option, markdown: flag } },
+  schedule: {
+    usage: '--target <github-actions|launchd|cron|systemd|docker> --mode <nightly-audit|nightly-fix|impact-scout|ticket-harvester> [--hour <n>] [--minute <n>]',
+    options: { target: option, mode: option, slug: option, hour: option, minute: option, 'svega-bin': option, 'cache-root': option },
+  },
+  'nightly-audit': { usage: '[--base <ref>] [--full]', options: { base: option, full: flag } },
+  'nightly-fix': { usage: '[--base <ref>]', options: { base: option } },
+  'ticket-harvester': { usage: scoutUsage, options: scoutOptions },
+  'impact-scout': { usage: scoutUsage, options: scoutOptions },
+  test: { usage: '--mode <name> [--isolated] [--file <file>] [--dry-run]', options: { mode: option, isolated: flag, file: option, 'dry-run': flag } },
+  verify: { usage: '[--config <path>] [--spec <filter>] [--dry-run]', options: { config: option, spec: option, 'dry-run': flag } },
+  contract: {
+    usage: '[--spec <path>] [--api-cwd <dir>] [--route-extractor <cmd>] [--client-root <dir>] [--base <ref>] [--changed]',
+    options: { spec: option, 'api-cwd': option, 'route-extractor': option, 'client-root': option, base: option, changed: flag },
+  },
+  formal: {
+    usage: '[--dir <path>] [--spec <id> | --all] [--verify-mutants]',
+    options: { dir: repeated, spec: option, all: flag, 'verify-mutants': flag },
+  },
+  mission: {
+    usage: 'prepare | gate <run-id> <job-id> | finalize <run-id> <job-id> --verdict <approve|reject|escalate> --summary <text> [--owner <id>] [--verifier <id>] | run\n'
+      + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --keep-branches <verified-only|all|none>, --test-mode <name>, --require-distinct-verifier',
+    options: {
+      ...pstackOptions, ...jobOptions, base: option, mode: option, 'run-id': option, 'keep-branches': option,
+      'test-mode': option, summary: option, verdict: option, 'blocking-reason': repeated, 'open-draft-pr': flag,
+      'max-fix-rounds': option, 'svega-bin': option, builder: option, owner: option, verifier: option,
+      'require-distinct-verifier': flag,
+    },
+  },
+  check: {
+    usage: '[--base <ref>] [--files <file...>] [--full] [--preset <strict|standard|off>]',
+    options: { base: option, files: repeated, full: flag, preset: option },
+  },
+  context: { usage: '[--pstack | --no-pstack]', options: pstackOptions },
+  pack: {
+    usage: 'list | init <id> --scope <scope> [--extends <id>] [--out <dir>] | add <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] | remove <id> | validate <path> | sync [--force] [--ttl-seconds <n>] | bundle <dir> --out <file.tgz> | explain | test-guard <path> (--command <cmd> | --write <file>)',
+    options: {
+      scope: option, extends: repeated, out: option, id: option, sha256: option, header: repeated,
+      force: flag, 'ttl-seconds': option, command: option, write: option,
+    },
+  },
+  trust: { usage: 'status | approve | revoke | add-source <pattern> | remove-source <pattern>', options: {} },
+  config: {
+    usage: 'show | set pstack <auto|on|off> | set policy-preset <strict|standard|off> | add-resolver <scheme> --command <cmd...> | remove-resolver <scheme>',
+    options: {},
+  },
+  doctor: { usage: '[--pstack | --no-pstack] [--svega-bin <path>]', options: { ...pstackOptions, 'svega-bin': option } },
+  init: {
+    usage: '[--pstack | --no-pstack] [--preset <strict|standard|off>] [--dry-run] [--yes]',
+    options: { ...pstackOptions, preset: option, 'dry-run': flag, yes: flag },
+  },
+};
+
+function isCommand(command: string): command is keyof typeof commands {
+  return Object.hasOwn(commands, command);
+}
+
+function choose<const T extends string>(value: string, choices: readonly T[], label: string): T {
+  const selected = choices.find((choice) => choice === value);
+  if (selected === undefined) throw new Error(`${label} must be one of ${choices.join(', ')}`);
+  return selected;
+}
+
+interface Invocation {
+  readonly cwd: string;
+  readonly home: string;
+  readonly homeOverride?: string;
+  readonly configDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly positionals: readonly string[];
+  readonly io: CliIO;
+  readonly commandArgs: readonly string[];
+  readonly value: (name: string) => string | undefined;
+  readonly flag: (name: string) => boolean;
+  readonly list: (name: string) => readonly string[];
+  readonly print: (data: unknown, text?: string) => void;
+}
+
+function pstackOverride(args: Invocation): PstackMode | undefined {
+  if (args.flag('pstack') && args.flag('no-pstack')) throw new Error('Choose either --pstack or --no-pstack');
+  return args.flag('pstack') ? 'on' : args.flag('no-pstack') ? 'off' : undefined;
+}
+
+function preset(value: string): PolicyPreset {
+  return choose(value, ['strict', 'standard', 'off'], 'Policy preset');
+}
+
+function doctorOptions(args: Invocation) {
+  const mode = pstackOverride(args);
+  const svegaBin = args.value('svega-bin');
+  return {
+    cwd: args.cwd, env: args.env, svegaRoot,
+    ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
+    ...(mode === undefined ? {} : { pstackMode: mode }),
+    ...(svegaBin === undefined ? {} : { svegaBin }),
+  };
+}
+
+async function repoRoot(cwd: string): Promise<string> {
+  return realpath(await gitWorktreeRoot(cwd));
+}
+
+async function assertStatePaths(args: Invocation, paths: readonly string[]): Promise<void> {
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  if (root !== undefined) await assertOutsideWorktree(root, ...paths);
+}
+
+function detectedRouting(args: Invocation) {
+  return createAutoAgentRoutingConfig(detectInstalledHarnesses(args.home, args.env).filter(isAgentHarness), {
+    resolveBinary: () => undefined,
+  });
+}
+
+function staticOptions(root: string, stack: StackId, scope: ChangedScope,
+  policyPreset: PolicyPreset, env: NodeJS.ProcessEnv) {
+  const worktreeId = computeWorktreeId(root);
+  const packageManager = detectPackageManager(root);
+  return {
+    profile: {
+      stack, worktreeRoot: root, worktreeId, baseRef: scope.baseRef, baseSha: scope.baseSha, scope,
+      projectName: basename(root), workspaceRoots: detectWorkspaceRoots(root), policyPreset,
+      ...(packageManager === undefined ? {} : { packageManager }),
+    },
+    cachePaths: resolveCachePaths(stack, worktreeId, env),
+    svegaRoot,
+  };
+}
+
+const jsStacks: ReadonlySet<StackId> = new Set(['node-ts', 'nextjs', 'nestjs', 'vue', 'mcp']);
+
+async function onboardBaseline(args: Invocation, policyPreset: PolicyPreset) {
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  if (root === undefined) return undefined;
+  const sha = await execGit(root, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim()).catch(() => undefined);
+  if (sha === undefined) return undefined;
+  const { stack } = await repository(args, root);
+  const options = staticOptions(root, stack, { baseRef: 'HEAD', baseSha: sha, changedFiles: [], changedLines: new Map() },
+    policyPreset, args.env);
+  const path = join(options.cachePaths.baselineDir, `${sha}.json`);
+  await assertOutsideWorktree(root, path);
+  if (await loadBaseline(path) !== undefined) return path;
+  const findings = jsStacks.has(stack) ? (await runTsJsPolicyAudit(options)).findings : [];
+  await saveBaseline(path, buildBaselineSnapshot(findings));
+  return path;
+}
+
+async function init(args: Invocation): Promise<number> {
+  const configPath = join(args.configDir, 'config.json');
+  const { config } = await loadSvegaConfig(configPath);
+  const selectedPreset = args.value('preset');
+  const updated = {
+    ...config,
+    pstack: { mode: pstackOverride(args) ?? config.pstack.mode },
+    policyPreset: selectedPreset === undefined ? config.policyPreset : preset(selectedPreset),
+  };
+  const harnesses = detectInstalledHarnesses(args.home, args.env);
+  const agentsPath = join(args.configDir, 'agents.json');
+  const routing = detectedRouting(args);
+  if (args.flag('dry-run')) {
+    args.print({ dryRun: true, config: updated, configPath, harnesses, routing },
+      `Svega init dry-run
+  Config ${configPath}
+  Harnesses ${harnesses.join(', ') || 'none detected'}`);
+    return 0;
+  }
+  await assertStatePaths(args, [configPath, agentsPath]);
+  await assertHarnessPaths(args);
+  const baseline = await onboardBaseline(args, updated.policyPreset);
+  await saveSvegaConfig(updated, configPath);
+  await saveAgentRoutingConfig(routing, agentsPath);
+  const installed = await installHarnesses({ harnesses, homeDir: args.home, env: args.env, svegaRoot });
+  const doctor = await inspectDoctor(args);
+  args.print({ dryRun: false, config: updated, configPath, agentsPath, harnesses: installed, routing, baseline, doctor },
+    `Svega initialized
+  Config ${configPath}
+  Routing ${agentsPath}
+${formatDoctorReportText(doctor)}`);
+  return doctor.status === 'error' ? 1 : 0;
+}
+
+function required(value: string | undefined, label: string): string {
+  if (!value?.trim()) throw new Error(`${label} is required`);
+  return value;
+}
+
+async function configure(args: Invocation): Promise<number> {
+  const [action = 'show', key, value] = args.positionals;
+  const path = join(args.configDir, 'config.json');
+  const { config } = await loadSvegaConfig(path);
+  let updated = config;
+  switch (action) {
+    case 'show':
+      args.print(config);
+      return 0;
+    case 'set':
+      if (key === 'pstack') updated = {
+        ...config, pstack: { mode: choose(required(value, 'pstack mode'), ['auto', 'on', 'off'], 'pstack mode') },
+      };
+      else if (key === 'policy-preset') updated = { ...config, policyPreset: preset(required(value, 'Policy preset')) };
+      else throw new Error('Choose pstack or policy-preset');
+      break;
+    case 'add-resolver':
+    case 'remove-resolver': {
+      const scheme = required(key, 'Resolver scheme').toLowerCase();
+      if (!/^[a-z][a-z0-9+.-]*$/.test(scheme)) throw new Error('Invalid resolver scheme');
+      const packResolvers = config.packResolvers.filter((resolver) => resolver.scheme !== scheme);
+      if (action === 'add-resolver') {
+        required(args.commandArgs[0], '--command');
+        packResolvers.push({ scheme, command: args.commandArgs });
+      }
+      updated = { ...config, packResolvers };
+      break;
+    }
+    default: throw new Error(`Unknown config action: ${action}`);
+  }
+  await assertStatePaths(args, [path]);
+  await saveSvegaConfig(updated, path);
+  args.print(updated);
+  return 0;
+}
+
+async function repositoryConfigHash(root: string, raw: string | undefined) {
+  const configs = [];
+  for (const name of [...dependencyCruiserConfigs, ...playwrightConfigs]) {
+    const path = join(root, name);
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+    const canonical = await realpath(path);
+    configs.push([name, isInside(root, canonical) ? computeConfigHash(await readFile(canonical, 'utf8')) : canonical]);
+  }
+  return {
+    configHash: computeConfigHash(configs.length === 0 ? raw ?? '' : [raw ?? null, configs]),
+    hasExecutableConfig: raw !== undefined || configs.length > 0,
+  };
+}
+
+function repositoryTrust(root: string, inputs: Awaited<ReturnType<typeof repositoryConfigHash>>,
+  store: Awaited<ReturnType<typeof loadTrustStore>>) {
+  return evaluateRepoTrust({ repoRoot: root, store, ...inputs,
+    hasExecutableConfig: inputs.hasExecutableConfig || Object.hasOwn(store.repos, root) });
+}
+
+async function inspectDoctor(args: Invocation): Promise<DoctorReport> {
+  const report = await runDoctor(doctorOptions(args));
+  const root = report.worktreeRoot;
+  const checks = await Promise.all(report.checks.map(async (check): Promise<DoctorReport['checks'][number]> => {
+    if (check.id !== 'trust' || check.status === 'error') return check;
+    try {
+      const [store, raw] = await Promise.all([loadTrustStore(join(args.configDir, 'trust.json')), readRepoConfigText(root)]);
+      const details = repositoryTrust(root, await repositoryConfigHash(root, raw), store);
+      const status = details.status === 'untrusted' || details.status === 'changed' ? 'warn' : 'ok';
+      return { ...check, status, message: details.status, details };
+    } catch (error) {
+      return { id: check.id, status: 'error', message: error instanceof Error ? error.message : String(error) };
+    }
+  }));
+  const status = checks.some((check) => check.status === 'error') ? 'error'
+    : checks.some((check) => check.status === 'warn') ? 'warn' : 'ok';
+  return { ...report, status, checks };
+}
+
+async function trust(args: Invocation): Promise<number> {
+  const [action = 'status', pattern] = args.positionals;
+  const path = join(args.configDir, 'trust.json');
+  let store = await loadTrustStore(path);
+  if (action === 'add-source' || action === 'remove-source') {
+    const source = required(pattern, 'Source pattern');
+    store = action === 'add-source' ? addTrustedSource(store, source) : removeTrustedSource(store, source);
+    await assertStatePaths(args, [path]);
+    await saveTrustStore(store, path);
+    args.print({ trustedSources: store.trustedSources });
+    return 0;
+  }
+  const root = await repoRoot(args.cwd);
+  const inputs = await repositoryConfigHash(root, await readRepoConfigText(root));
+  if (action === 'approve') {
+    store = approveRepoTrust(store, root, inputs.configHash);
+  } else if (action === 'revoke') {
+    store = revokeRepoTrust(store, root);
+  } else if (action !== 'status') {
+    throw new Error(`Unknown trust action: ${action}`);
+  }
+  if (action !== 'status') {
+    await assertOutsideWorktree(root, path);
+    await saveTrustStore(store, path);
+  }
+  const result = { repoRoot: root, ...repositoryTrust(root, inputs, store), trustedSources: store.trustedSources };
+  args.print(result, `Repository trust — ${result.status} (${root})`);
+  return 0;
+}
+
+function packScope(value: string): PackScope {
+  return choose(value, ['personal', 'org', 'team', 'product', 'project'], 'Pack scope');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function packResolverOptions(args: Invocation, worktreeRoot: string) {
+  return { cachePacksDir: join(resolveCacheRoot(args.env), 'packs'), worktreeRoot, env: args.env };
+}
+
+async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string) {
+  const root = await repoRoot(cwd);
+  await assertOutsideWorktree(root, ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json']
+    .map((file) => join(args.configDir, file)));
+  const [global, raw, overlay, store, projects, manifest, remote] = await Promise.all([
+    loadSvegaConfig(join(args.configDir, 'config.json')),
+    readRepoConfigText(root),
+    readRepoOverlayConfig(root),
+    loadTrustStore(join(args.configDir, 'trust.json')),
+    loadProjectScopeConfig(join(args.configDir, 'projects.json')),
+    readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
+    execGit(root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
+  ]);
+  const snapshot: unknown = raw === undefined ? undefined : JSON.parse(raw);
+  if (!isDeepStrictEqual(snapshot, overlay)) throw new Error('.svega.json changed while being read. Retry the command.');
+  const remoteRepo = parseGitRemoteOrgRepo(remote);
+  const packageName = isRecord(manifest) && typeof manifest.name === 'string' ? manifest.name : undefined;
+  const scope = matchWorkspaceScope({
+    cwd: root, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
+    ...(packageName === undefined ? {} : { packageName }),
+  });
+  const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(root);
+  const dependencies = isRecord(manifest)
+    ? ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
+      .flatMap((key) => isRecord(manifest[key]) ? Object.keys(manifest[key]) : [])
+    : [];
+  const inputs = await repositoryConfigHash(root, raw);
+  return { root, global, overlay, trust: repositoryTrust(approvalRoot ?? root, inputs, store), store, projects, scope,
+    stack, name: remoteRepo?.repo ?? packageName ?? basename(root), org: remoteRepo?.org, dependencies };
+}
+
+async function missionPackRegistration(registration: PackRegistration, repoRoot: string): Promise<PackRegistration> {
+  const parsed = parsePackSource(registration.source, repoRoot);
+  if (parsed.kind !== 'file') return registration;
+  const canonical = await prospectivePath(parsed.path);
+  if (!isInside(repoRoot, canonical)) return registration;
+  const path = isInside(repoRoot, parsed.path) ? parsed.path : canonical;
+  return { ...registration, source: `./${relative(repoRoot, path)}` };
+}
+
+async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof repository>>, files?: readonly string[],
+  mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean }) {
+  const { root, global, overlay, stack, name, org, dependencies } = repo;
+  const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
+  const sourceOptions = { ...packResolverOptions(args, root), offline: true };
+  const requested = new Set(overlay?.packs);
+  const registeredIds = new Set(registrations.map(({ id }) => id));
+  const local = [...requested].filter((id) => !registeredIds.has(id)).map((source): PackRegistration => {
+    if (parsePackSource(source, root).kind !== 'in-repo') {
+      throw new Error(`Repository overlays may reference registered packs or repository-relative paths: ${source}`);
+    }
+    return { id: source, source, addedAt: '' };
+  });
+  if (registrations.length || local.length) await assertOutsideWorktree(root, sourceOptions.cachePacksDir);
+  const resolved = await Promise.all([...registrations, ...local].map(async (registration) => {
+    const repoLocal = !registeredIds.has(registration.id);
+    if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run svega pack sync.`);
+    const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
+    const directory = mission?.forPreparation && repoLocal ? await readWorktreeDirectoryPack(source.source, root) : undefined;
+    const resolved = directory ?? await resolvePackSource(source, sourceOptions);
+    return { ...resolved, registration, repoLocal };
+  }));
+  const matchFiles = files ?? (resolved.some(({ manifest }) => manifest.match?.files?.length)
+    ? (await execGit(root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean) : []);
+  const identity = mission?.source ?? { root, name, org };
+  const context = { cwd: identity.root, stack, repoName: identity.name, dependencies, files: matchFiles,
+    ...(identity.org === undefined ? {} : { org: identity.org }) };
+  const byId = new Map(resolved.map((entry) => [entry.registration.id, entry]));
+  const ordered = new Map<string, typeof resolved[number]>();
+  const visiting = new Set<string>();
+  function include(entry: typeof resolved[number]): void {
+    const id = entry.registration.id;
+    if (ordered.has(id)) return;
+    if (visiting.has(id)) throw new Error(`Circular policy pack inheritance at ${id}`);
+    visiting.add(id);
+    for (const parent of entry.manifest.extends ?? []) {
+      if (parent === 'core') continue;
+      const parentEntry = byId.get(parent) ?? resolved.find(({ manifest }) => manifest.id === parent);
+      if (parentEntry === undefined) throw new Error(`Policy pack ${id} extends an unknown pack: ${parent}`);
+      include(parentEntry);
+    }
+    visiting.delete(id);
+    ordered.set(id, entry);
+  }
+  for (const entry of resolved) {
+    if (entry.repoLocal || matchesPack(entry.manifest, context)
+      || (repo.trust.status === 'trusted' && requested.has(entry.registration.id))) include(entry);
+  }
+  const entries = [...ordered.values()].map((pack): PolicyPackEntry => ({
+    manifest: pack.manifest, source: pack.registration.source, packDir: pack.packDir,
+    layer: pack.repoLocal ? 'repo' : (pack.registration.scope ?? pack.manifest.scope),
+    ...('sha256' in pack && typeof pack.sha256 === 'string' ? { sha256: pack.sha256 } : {}),
+  }));
+  if (overlay !== undefined) {
+    const { stack: _stack, pstack: _pstack, packs: _packs, ...capabilities } = overlay;
+    entries.push({
+      manifest: { ...capabilities, version: 1, id: 'repo', name: 'Repository overlay', scope: 'project' },
+      source: 'repo:overlay', layer: 'repo', packDir: root,
+    });
+  }
+  const policy = mergeResolvedPolicy(entries, global.config.policyPreset);
+  return { policy, entries, packs: [...ordered.values()] };
+}
+
+function mergeResolvedPolicy(entries: readonly PolicyPackEntry[], policyPreset: PolicyPreset) {
+  const merged = mergePolicyPacks(entries, { policyPreset });
+  return {
+    ...merged,
+    workflows: merged.workflows.map((workflow) => ({
+      ...workflow, command: expandPackVars(workflow.command, workflow.origin.packDir),
+    })),
+  };
+}
+
+async function pack(args: Invocation): Promise<number> {
+  const [action = 'list', operand] = args.positionals;
+  const registryPath = join(args.configDir, 'packs.json');
+  const registries = () => loadPackRegistry(registryPath);
+  if (action === 'list') {
+    const entries = await registries();
+    args.print(entries, entries.map(({ id, scope, source }) => `${id} (${scope ?? 'manifest'}) — ${source}`).join('\n') || 'No registered policy packs');
+    return 0;
+  }
+  if (action === 'init') {
+    const id = required(operand, 'Pack ID');
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) throw new Error('Invalid pack ID');
+    const scope = packScope(required(args.value('scope'), '--scope'));
+    const output = args.value('out');
+    const path = join(output === undefined ? join(args.configDir, 'policy', id) : resolve(args.cwd, output), 'svega-pack.json');
+    const parents = args.list('extends');
+    const manifest = scaffoldPolicyPack({ id, name: id, scope, ...(parents.length ? { extends: parents } : {}) });
+    await assertStatePaths(args, [path]);
+    await ensureDir(dirname(path));
+    await writeFile(path, JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    args.print({ path, manifest }, `Created ${path}`);
+    return 0;
+  }
+  if (action === 'bundle') {
+    const dir = resolve(args.cwd, required(operand, 'Pack directory'));
+    const output = resolve(args.cwd, required(args.value('out'), '--out'));
+    await assertStatePaths(args, [output, output + '.sha256']);
+    const bundle = await bundlePolicyPack(dir, output);
+    args.print(bundle, `Bundled ${bundle.tgzPath}`);
+    return 0;
+  }
+  if (action === 'explain') {
+    const { policy } = await resolvePolicy(args, await repository(args));
+    args.print(policy, formatPolicyExplainText(policy));
+    return 0;
+  }
+  if (action === 'validate' || action === 'test-guard') {
+    const source = resolve(args.cwd, required(operand, 'Pack path'));
+    const root = await repoRoot(args.cwd).catch(() => undefined);
+    const options = packResolverOptions(args, root ?? args.cwd);
+    await assertOutsideWorktree(root ?? args.cwd, options.cachePacksDir);
+    const { manifest, packDir } = await resolvePackSource({ id: 'preview', source, addedAt: '' }, {
+      ...options, inspectAssets: action === 'validate',
+    });
+    if (action === 'validate') {
+      args.print({ valid: true, manifest }, `Valid policy pack ${manifest.id}`);
+      return 0;
+    }
+    const command = args.value('command');
+    const write = args.value('write');
+    if ((command === undefined) === (write === undefined)) throw new Error('Choose either --command or --write');
+    const policy = mergePolicyPacks([{ manifest, source, packDir }]);
+    const verdict = command === undefined
+      ? evaluateWritePath(resolve(args.cwd, required(write, '--write')), policy, root)
+      : evaluateBashCommand(command, policy);
+    args.print(verdict, verdict.action === 'allow' ? 'Allowed' : `Blocked — ${verdict.reason}. Try ${verdict.suggestedCommand}`);
+    return verdict.action === 'allow' ? 0 : 2;
+  }
+  if (action === 'remove') {
+    const id = required(operand, 'Pack ID');
+    const entries = (await registries()).filter((entry) => entry.id !== id);
+    await assertStatePaths(args, [registryPath]);
+    await savePackRegistry(entries, registryPath);
+    args.print(entries, `Removed registration for ${id}`);
+    return 0;
+  }
+  if (action !== 'add' && action !== 'sync') throw new Error(`Unknown pack action: ${action}`);
+  const root = await repoRoot(args.cwd).catch(() => args.cwd);
+  const { config } = await loadSvegaConfig(join(args.configDir, 'config.json'));
+  const options = { ...packResolverOptions(args, root), customResolvers: config.packResolvers };
+  await assertStatePaths(args, [registryPath, options.cachePacksDir]);
+  const entries = await registries();
+  const now = new Date().toISOString();
+  if (action === 'sync') {
+    const force = args.flag('force');
+    const ttl = args.value('ttl-seconds');
+    const ttlSeconds = ttl === undefined ? undefined : integer(ttl, '--ttl-seconds');
+    const syncOptions = force || ttlSeconds === undefined ? options : { ...options, ttlSeconds };
+    const synced: { registration: PackRegistration; fromCache: boolean }[] = [];
+    for (const entry of entries) {
+      const { sha256: pin, ...unpinned } = entry;
+      const { sha256, cached, fromCache = cached } = await resolvePackSource(force ? unpinned : entry, syncOptions);
+      synced.push({ registration: { ...entry, sha256, lastSyncedAt: now }, fromCache });
+    }
+    await savePackRegistry(synced.map(({ registration }) => registration), registryPath);
+    args.print(synced.map(({ registration, fromCache }) => ({ ...registration, fromCache })), [
+      `Synced ${synced.length} policy packs`,
+      ...synced.map(({ registration, fromCache }) => `  ${registration.id} — ${fromCache ? 'cache hit' : 'refreshed'}`),
+    ].join('\n'));
+    return 0;
+  }
+  const raw = required(operand, 'Pack source');
+  const parsed = parsePackSource(raw, args.cwd);
+  const source = parsed.kind === 'in-repo' || parsed.kind === 'file' ? parsed.path : raw;
+  const explicitScope = args.value('scope');
+  const id = args.value('id');
+  const pin = args.value('sha256');
+  if (pin !== undefined && !/^[a-f0-9]{64}$/i.test(pin)) throw new Error('--sha256 must be a 64-digit hexadecimal checksum');
+  const headers = Object.fromEntries(args.list('header').map((header) => {
+    const match = /^([A-Za-z0-9!#$%&'*+.^_`|~-]+)=(env:[A-Za-z_]\w*)$/.exec(header);
+    if (match?.[1] === undefined || match[2] === undefined) throw new Error('Use --header <name=env:VARIABLE>');
+    return [match[1], match[2]];
+  }));
+  const proposed = { id: id ?? 'preview', source, addedAt: now,
+    ...(pin === undefined ? {} : { sha256: pin }), ...(Object.keys(headers).length ? { headers } : {}) };
+  const { manifest, sha256 } = await resolvePackSource(proposed, options);
+  const registration = { ...proposed, id: id ?? manifest.id, sha256, lastSyncedAt: now,
+    scope: explicitScope === undefined ? manifest.scope : packScope(explicitScope) };
+  if (registration.id === 'core' || entries.some((entry) => entry.id === registration.id)) {
+    throw new Error(`Pack ID is already registered: ${registration.id}`);
+  }
+  if (registration.id !== proposed.id && parsed.kind !== 'file' && parsed.kind !== 'in-repo') {
+    await resolvePackSource(registration, options);
+  }
+  await savePackRegistry([...entries, registration], registryPath);
+  args.print(registration, `Registered ${registration.id} (${registration.scope})`);
+  return 0;
+}
+
+function skillContext(args: Invocation, repo: Awaited<ReturnType<typeof repository>>) {
+  const skills = discoverSkillEcosystem({ homeDir: args.home, env: args.env, svegaRoot });
+  const mode = pstackOverride(args);
+  const pstack = resolvePstackConfig({
+    detected: skills.hasPstack, env: args.env,
+    ...(mode === undefined ? {} : { cliMode: mode }),
+    ...(repo.overlay?.pstack === undefined ? {} : { repoEnabled: repo.overlay.pstack.enabled }),
+    ...(repo.global.source === 'file' ? { globalMode: repo.global.config.pstack.mode } : {}),
+    ...(skills.pstackSkillPath === undefined ? {} : { skillPath: skills.pstackSkillPath }),
+    ...(skills.pstackAdapterPath === undefined ? {} : { adapterPath: skills.pstackAdapterPath }),
+  });
+  return { skills, pstack };
+}
+
+function outcomeDir(args: Invocation, repo: { readonly root: string; readonly stack: StackId }): string {
+  return resolveOutcomeDir(resolveCachePaths(repo.stack, computeWorktreeId(repo.root), args.env));
+}
+
+async function agentRouting(args: Invocation) {
+  return (await loadAgentRoutingConfig(join(args.configDir, 'agents.json'))) ?? detectedRouting(args);
+}
+
+async function context(args: Invocation): Promise<number> {
+  const repo = await repository(args);
+  const { root, name, stack, org, scope, trust } = repo;
+  const dir = outcomeDir(args, repo);
+  const hasBase = await execGit(root, ['rev-parse', '--verify', 'HEAD^{commit}']).then(() => true, () => false);
+  const [{ policy }, routing, entries, candidates, changed] = await Promise.all([
+    resolvePolicy(args, repo), agentRouting(args), readOutcomeTrail(dir), loadCandidates(dir),
+    hasBase ? computeChangedScope(root) : undefined,
+  ]);
+  const extensions = resolveRepoExtensions(root, loadExtensionsConfig(join(args.configDir, 'extensions.json')));
+  const result = {
+    repo: {
+      root, name, stack, org, scope, trust, worktreeId: computeWorktreeId(root),
+      packageManager: detectPackageManager(root), workspaceRoots: detectWorkspaceRoots(root),
+      ...(changed === undefined ? {} : { baseRef: changed.baseRef, baseSha: changed.baseSha, changedFiles: changed.changedFiles }),
+    },
+    ...skillContext(args, repo),
+    policy,
+    conventions: { files: extensions.conventions, summary: buildConventionSummary(root, extensions.conventions) },
+    repoSkills: discoverRepoSkills(root),
+    extensions,
+    harnesses: inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot }),
+    routing,
+    orchestrators: detectOrchestrators({ homeDir: args.home, env: args.env }),
+    outcomes: { entries, candidates },
+  };
+  args.print(result);
+  return 0;
+}
+
+type Repository = Awaited<ReturnType<typeof repository>>;
+type PolicyResolution = Awaited<ReturnType<typeof resolvePolicy>>;
+
+function isInside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function isExecutableOriginTrusted(origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root): boolean {
+  if (origin.source === 'repo:overlay') return repo.trust.status === 'trusted';
+  if (origin.source === undefined) return false;
+  const entry = resolved.packs.find(({ manifest, registration }) => manifest.id === origin.packId && registration.source === origin.source);
+  if (entry?.registration.sha256 === undefined) return false;
+  const parsed = parsePackSource(entry.registration.source, sourceRoot);
+  const sources = parsed.kind === 'file' ? [origin.source, parsed.path, pathToFileURL(parsed.path).href] : [origin.source];
+  if (!sources.some((source) => isTrustedSource(source, repo.store))) return false;
+  if (parsed.kind === 'in-repo') return repo.trust.status === 'trusted';
+  if (parsed.kind !== 'file') return true;
+  return !isInside(sourceRoot, realpathSync(parsed.path)) || repo.trust.status === 'trusted';
+}
+
+function policyFieldOrigin(resolved: PolicyResolution, definesField: (manifest: PolicyPackEntry['manifest']) => boolean): PackOrigin | undefined {
+  const pack = resolved.policy.packs.findLast(({ id, source, packDir }) => resolved.entries.some((entry) =>
+    entry.manifest.id === id && entry.source === source && entry.packDir === packDir && definesField(entry.manifest)));
+  return pack === undefined ? undefined : { ...pack, packId: pack.id };
+}
+
+const allLines = [{ start: 1, end: Number.MAX_SAFE_INTEGER }];
+
+async function checkScope(root: string, base: string, files: readonly string[], full: boolean): Promise<ChangedScope> {
+  const scope = await computeChangedScope(root, base);
+  if (files.length) {
+    const paths = [...new Set(await Promise.all(files.map(async (file) => {
+      const path = await prospectivePath(resolve(root, file));
+      if (!isInside(root, path) || path === root) throw new Error(`File must be inside the target worktree: ${file}`);
+      return relative(root, path);
+    })))];
+    return { ...scope, changedFiles: paths, changedLines: new Map(paths.map((path) =>
+      [path, (full ? undefined : scope.changedLines.get(path)) ?? allLines])) };
+  }
+  if (!full) return scope;
+  const names = await execGit(root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+  const paths = [...new Set(names.split('\0').filter(Boolean))].sort();
+  return { ...scope, changedFiles: paths, changedLines: new Map(paths.map((path) => [path, allLines])) };
+}
+
+type CheckOutput = RawCheckOutput & { readonly baselineKey?: string };
+
+function scopedFingerprint(fingerprint: string, baselineKey?: string): string {
+  return baselineKey === undefined ? fingerprint : computeConfigHash([baselineKey, fingerprint]);
+}
+
+function checkBaseline({ baselineKey, mode, findings }: CheckOutput, baseline: BaselineSnapshot | undefined) {
+  if (baseline === undefined || baselineKey === undefined || mode !== 'baseline-fingerprint') return baseline;
+  const fingerprints = new Map(findings.map((finding) => {
+    const fingerprint = findingFingerprint(finding);
+    return [scopedFingerprint(fingerprint, baselineKey), fingerprint];
+  }));
+  return { ...baseline, fingerprints: baseline.fingerprints.flatMap((key) => fingerprints.get(key) ?? []) };
+}
+
+function snapshotCheckFindings({ baselineKey, mode, findings }: CheckOutput): readonly string[] {
+  if (mode !== 'baseline-fingerprint') return [];
+  return findings.map((finding) => scopedFingerprint(findingFingerprint(finding), baselineKey));
+}
+
+async function inspectChecks(args: Invocation, cwd: string, base: string, full: boolean, files: readonly string[] = [],
+  policyPreset?: PolicyPreset, approvalRoot?: string) {
+  const repo = await repository(args, cwd, approvalRoot);
+  const { root, stack } = repo;
+  const [scope, resolved] = await Promise.all([checkScope(root, base, files, full), resolvePolicy(args, repo)]);
+  const { policy } = resolved;
+  const options = {
+    ...staticOptions(root, stack, scope, policyPreset ?? policy.policyPreset, args.env),
+    policy: { ...policy, policyPreset: policyPreset ?? policy.policyPreset },
+    ...(files.length || !full ? { targetFiles: scope.changedFiles } : {}),
+  };
+  const { cachePaths } = options;
+  await assertOutsideWorktree(root, cachePaths.worktreeDir, cachePaths.baselineDir, join(cachePaths.evidenceDir, 'gate-log.tsv'));
+  const permitted = policy.checks.filter(({ origin }) => isExecutableOriginTrusted(origin, repo, resolved));
+  const blocked: RawCheckOutput[] = policy.checks.filter((check) => !permitted.includes(check)).map((check) => ({
+    tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, command: check.command,
+    findings: [], error: `Custom check ${check.id} requires trust approval for ${check.origin.scope === 'repo' ? '.svega.json' : check.origin.packId}`,
+  }));
+  const staticChecks = jsStacks.has(stack) ? runTsJsStaticChecks({ ...options, trustStatus: repo.trust.status })
+    : stack === 'flutter' ? runFlutterStaticChecks(options)
+    : stack === 'infra' ? runTerraformStaticChecks(options)
+    : Promise.resolve([]);
+  const [standard, custom, suppressions] = await Promise.all([
+    staticChecks,
+    runGenericCustomChecks({ ...options, policy: { ...options.policy, checks: permitted }, trustStatus: 'trusted' }),
+    runSuppressionAudit({ worktreeRoot: root, scope }),
+  ]);
+  const customOutputs = custom.map((output, index): CheckOutput => {
+    const check = permitted[index];
+    if (check === undefined) throw new Error('Custom check returned an unexpected result.');
+    const { id, origin } = check;
+    return { ...output, baselineKey: JSON.stringify([output.tool, id, origin.packId, origin.source]) };
+  });
+  const outputs: CheckOutput[] = [...standard, ...customOutputs, ...blocked, suppressions];
+  return { ...options, outputs };
+}
+
+async function gate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
+  const { profile, cachePaths, outputs } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
+  const baselinePath = join(cachePaths.baselineDir, `${profile.baseSha}.json`);
+  const baseline = full ? undefined : await loadBaseline(baselinePath);
+  const scope = profile.scope;
+  const selected = new Set(scope.changedFiles);
+  const checks = outputs.map((output) => {
+    const findings = files.length ? output.findings.filter(({ file }) => selected.has(file)) : output.findings;
+    if (!full || files.length) return applyRatchet({ ...output, findings }, scope, checkBaseline({ ...output, findings }, baseline));
+    const allPaths = [...new Set([...scope.changedFiles, ...findings.map(({ file }) => file)])];
+    return applyRatchet({ ...output, findings }, {
+      ...scope, changedFiles: allPaths, changedLines: new Map(allPaths.map((file) => [file, allLines])),
+    });
+  });
+  const report = buildGateReport(profile, checks);
+  await appendGateLog(cachePaths.evidenceDir, { ...report, timestamp: new Date().toISOString() });
+  return report;
+}
+
+async function check(args: Invocation, full = args.flag('full')): Promise<number> {
+  const explicitPreset = args.value('preset');
+  const report = await gate(args, args.cwd, args.value('base') ?? 'HEAD', full, args.list('files').map((file) => resolve(args.cwd, file)),
+    explicitPreset === undefined ? undefined : preset(explicitPreset));
+  args.print({ tool: 'svega', ...report }, formatGateReportText(report));
+  return report.status === 'pass' ? 0 : 1;
+}
+
+function expandFileOptions(args: readonly string[]): string[] {
+  const expanded: string[] = [];
+  let collecting = false;
+  let count = 0;
+  for (const value of args) {
+    if (value === '--files') {
+      if (collecting && !count) throw new Error('--files requires a path');
+      collecting = true;
+      count = 0;
+    } else if (collecting && !value.startsWith('-')) {
+      expanded.push(`--files=${value}`);
+      count++;
+    } else {
+      if (collecting && !count) throw new Error('--files requires a path');
+      collecting = false;
+      expanded.push(value);
+    }
+  }
+  if (collecting && !count) throw new Error('--files requires a path');
+  return expanded;
+}
+
+function integer(value: string, label: string, minimum = 0): number {
+  const number = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < minimum) {
+    throw new Error(`${label} must be an integer of at least ${minimum}`);
+  }
+  return number;
+}
+
+function amount(value: string, label: string): number {
+  const number = Number(value);
+  if (!value.trim() || !Number.isFinite(number) || number < 0) throw new Error(`${label} must be a nonnegative number`);
+  return number;
+}
+
+async function autopilotState(args: Invocation) {
+  const root = await repoRoot(args.cwd);
+  const [repoCommonDir, registered] = await Promise.all([gitCommonDir(root), execGit(root, ['worktree', 'list', '--porcelain', '-z'])]);
+  const checkouts = registered.split('\0').filter((field) => field.startsWith('worktree ')).map((field) => field.slice(9));
+  const roots = [...new Set(await Promise.all([root, ...checkouts].map(prospectivePath)))].sort();
+  const legacy = roots.map((root) => {
+    const paths = resolveCachePaths('generic', computeWorktreeId(root), args.env);
+    return { root, fleet: defaultFleetStorePath(paths), ledger: defaultVerdictLedgerPath(paths) };
+  });
+  const evidenceDir = resolveRepoStateDir(repoCommonDir, args.env);
+  const ledger = defaultVerdictLedgerPath({ evidenceDir });
+  await assertOutsideWorktree(root, resolveCacheRoot(args.env), evidenceDir, ledger, `${ledger}.lock`, legacyVerdictRootsPath(ledger),
+    ...legacy.flatMap(({ fleet, ledger }) => [fleet, ledger]));
+  return { root, repoCommonDir, evidenceDir, ledger, legacy };
+}
+
+async function gitCommonDir(root: string): Promise<string> {
+  const path = await execGit(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  return realpath(path.replace(/\r?\n$/, ''));
+}
+
+async function trunkSha(root: string, ref: string | undefined): Promise<string> {
+  if (ref !== undefined) return resolveCommit(root, ref);
+  for (const candidate of ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/heads/main',
+    'refs/remotes/origin/master', 'refs/heads/master', 'refs/heads/trunk']) {
+    const sha = await resolveCommit(root, candidate).catch(() => undefined);
+    if (sha !== undefined) return sha;
+  }
+  throw new Error('Could not resolve trunk. Specify an explicit ref.');
+}
+
+async function assertCheckoutMatchesPolicyHead(root: string, headSha: string): Promise<void> {
+  const checkedOutHead = await resolveCommit(root, 'HEAD');
+  const dirty = (await execGit(root, ['status', '--porcelain', '--untracked-files=all'])).trim();
+  if (dirty.length > 0) {
+    throw new Error('Uncommitted or untracked changes exist in the worktree. Commit or discard them before evaluating verdicts.');
+  }
+  if (headSha !== checkedOutHead) {
+    const [checkedOutTree, headTree] = await Promise.all([
+      execGit(root, ['rev-parse', `${checkedOutHead}^{tree}`]),
+      execGit(root, ['rev-parse', `${headSha}^{tree}`]),
+    ]);
+    if (checkedOutTree.trim() !== headTree.trim()) {
+      throw new Error(`Checked-out worktree differs from ${headSha}. Check out ${headSha} before evaluating verdicts so repository policy is resolved from that commit.`);
+    }
+  }
+}
+
+async function verdictPatch(
+  args: Invocation,
+  { root, repoCommonDir, legacy }: Awaited<ReturnType<typeof autopilotState>>,
+  { trunk, mission, recordedPolicyHash, legacyRoots = [] }: {
+    trunk?: string;
+    mission?: { headSha: string; baseSha: string; treeSha: string } | undefined;
+    recordedPolicyHash?: string | undefined;
+    legacyRoots?: readonly string[];
+  } = {},
+) {
+  const headSha = await resolveCommit(root, args.value('head') ?? mission?.headSha ?? 'HEAD');
+  if (mission !== undefined && headSha !== mission.headSha) throw new Error('--head does not match the finalized mission commit');
+  await assertCheckoutMatchesPolicyHead(root, headSha);
+  const base = args.value('base') ?? mission?.baseSha;
+  const baseSha = base === undefined
+    ? (await execGit(root, ['merge-base', trunk ?? await trunkSha(root, undefined), headSha])).trim()
+    : await resolveCommit(root, base);
+  if (mission !== undefined) {
+    if (baseSha !== mission.baseSha) throw new Error('--base does not match the gated mission base');
+    const treeSha = (await execGit(root, ['rev-parse', `${headSha}^{tree}`])).trim();
+    if (treeSha !== mission.treeSha) throw new Error('The finalized mission commit does not match the gated mission tree');
+  }
+  const [patchId, gateLoosening, deltaFingerprint, { policy, entries }] = await Promise.all([
+    computeGitPatchId(root, baseSha, headSha), detectGateLoosening(root, baseSha, headSha),
+    computeDeltaFingerprint(root, baseSha, headSha), repository(args, root).then((repo) => resolvePolicy(args, repo)),
+  ]);
+  const checkoutPolicy = entries.some(({ packDir }) => packDir === root);
+  const hashAt = (packDir: string) => computeConfigHash(packDir === root ? policy
+    : mergeResolvedPolicy(entries.map((entry) => entry.packDir === root ? { ...entry, packDir } : entry), policy.policyPreset));
+  const normalizedHash = hashAt(checkoutPolicy ? join(repoCommonDir, '.svega-worktree') : root);
+  const policyHash = checkoutPolicy && recordedPolicyHash !== undefined && recordedPolicyHash !== normalizedHash
+    && [...legacy.map(({ root }) => root), ...legacyRoots].some((root) => hashAt(root) === recordedPolicyHash)
+    ? recordedPolicyHash : normalizedHash;
+  return { headSha, baseSha, patchId, gateLoosening, deltaFingerprint, policyHash };
+}
+
+function verdictMeasurements(args: Invocation, missionJobKey?: string) {
+  const model = args.value('model');
+  const cost = args.value('cost');
+  const attempts = args.value('attempts');
+  const duration = args.value('duration-ms');
+  if (model === undefined && cost === undefined && attempts === undefined && duration === undefined) return {};
+  return { metrics: {
+    attempts: integer(attempts ?? '1', '--attempts', 1),
+    durationMs: amount(duration ?? '0', '--duration-ms'),
+    ...(model === undefined ? {} : { model: required(model, '--model') }),
+    ...(cost === undefined ? {} : { estimatedCostUsd: amount(cost, '--cost') }),
+    ...(missionJobKey === undefined ? {} : { missionJobKey }),
+  } };
+}
+
+function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictRecord | undefined {
+  const alias = verdictPrKey(prRef);
+  return records.find((record) => record.prRef === prRef)
+    ?? records.find((record) => verdictPrKey(record.prRef) === alias);
+}
+
+function verdictAuthPolicy(env: NodeJS.ProcessEnv): VerdictAuthPolicy {
+  const signingKey = env.SVEGA_SIGNING_KEY;
+  const verifierSigningKey = env.SVEGA_VERIFIER_SIGNING_KEY;
+  const rootSigningKey = env.SVEGA_ROOT_SIGNING_KEY;
+  const requireSigned = env.SVEGA_REQUIRE_SIGNED_RECEIPTS;
+  const verifiers = env.SVEGA_AUTHORIZED_VERIFIERS;
+  const roots = env.SVEGA_AUTHORIZED_ROOTS;
+  return {
+    ...(signingKey === undefined ? {} : { signingKey: required(signingKey, 'SVEGA_SIGNING_KEY') }),
+    ...(verifierSigningKey === undefined ? {} : { verifierSigningKey: required(verifierSigningKey, 'SVEGA_VERIFIER_SIGNING_KEY') }),
+    ...(rootSigningKey === undefined ? {} : { rootSigningKey: required(rootSigningKey, 'SVEGA_ROOT_SIGNING_KEY') }),
+    ...(verifiers === undefined ? {} : { authorizedVerifiers: verifiers.split(',').map((id) => id.trim()).filter(Boolean) }),
+    ...(roots === undefined ? {} : { authorizedRoots: roots.split(',').map((id) => id.trim()).filter(Boolean) }),
+    ...(requireSigned === '1' || requireSigned === 'true' ? { requireSignedReceipts: true } : {}),
+  };
+}
+
+async function missionVerdictDefaults(args: Invocation, root: string, repoCommonDir: string, runId: string) {
+  const jobId = required(args.value('job-id'), '--job-id');
+  const cacheRoot = await prospectivePath(resolve(resolveCacheRoot(args.env)));
+  const run = await loadPreparedMissionRun(cacheRoot, runId);
+  if (await gitCommonDir(run.repoRoot) !== repoCommonDir) throw new Error('Mission run belongs to a different repository');
+  const index = run.jobs.findIndex((job) => job.jobId === jobId);
+  const job = run.jobs[index];
+  if (job === undefined) throw new Error(`Mission job not found: ${jobId}`);
+
+  const directory = join(cacheRoot, 'runs', runId, `job-${index + 1}`);
+  const finalizationPath = join(directory, 'finalization.json');
+  const gatePath = join(directory, 'gate.json');
+  await assertOutsideWorktree(root, finalizationPath, gatePath);
+  const finalized = await readJsonIfExists(finalizationPath);
+  const sha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+  if (!isRecord(finalized) || finalized.phase !== 'complete' || !isRecord(finalized.outcome)) {
+    throw new Error(`Mission job is not finalized: ${runId}/${jobId}`);
+  }
+  const { outcome } = finalized;
+  if (outcome.verdict !== 'approve') throw new Error(`Mission job was not approved: ${runId}/${jobId}`);
+  if (outcome.runId !== runId || outcome.jobId !== jobId || outcome.branchName !== job.branchName
+    || typeof outcome.summary !== 'string' || !outcome.summary.trim()
+    || typeof outcome.commitSha !== 'string' || !sha.test(outcome.commitSha)) {
+    throw new Error(`Invalid mission finalization record: ${finalizationPath}`);
+  }
+
+  const gate = await readJsonIfExists(gatePath);
+  if (!isRecord(gate) || gate.runId !== runId || gate.jobId !== jobId || gate.status !== 'pass'
+    || !isRecord(gate.diff) || gate.diff.baseSha !== job.baseSha || typeof gate.treeSha !== 'string' || !sha.test(gate.treeSha)
+    || !Array.isArray(gate.checks) || gate.checks.length === 0) {
+    throw new Error(`A passing mission gate is required: ${runId}/${jobId}`);
+  }
+  const checks = gate.checks.map((check: unknown) => {
+    if (!isRecord(check) || check.status !== 'pass' || typeof check.id !== 'string' || !check.id.trim()) {
+      throw new Error(`Invalid mission gate check: ${gatePath}`);
+    }
+    return check.id;
+  });
+  return {
+    ownerId: job.builderTarget.id, verifierId: job.verifierTarget.id,
+    runId: `mission:${runId}:${jobId}`,
+    baseSha: job.baseSha, headSha: outcome.commitSha, decision: 'pass', summary: outcome.summary, treeSha: gate.treeSha,
+    gateSummary: `Passed checks: ${checks.join(', ')}`,
+    evidence: [`mission:${runId}/${jobId}`, `tree:${gate.treeSha}`, ...checks.map((id) => `gate:${id}`)],
+  };
+}
+
+async function verdict(args: Invocation): Promise<number> {
+  const [action = 'list'] = args.positionals;
+  const state = await autopilotState(args);
+  const { root, repoCommonDir, ledger, legacy } = state;
+  const { records, legacyRoots } = await loadSharedVerdictLedger(ledger, legacy);
+  if (action === 'list') {
+    args.print(records, records.map(({ prRef, decision, summary }) => `${prRef} ${decision} — ${summary}`).join('\n') || 'No verdicts recorded.');
+    return 0;
+  }
+  const prRef = required(args.value('pr'), '--pr');
+  const previous = findVerdict(records, prRef);
+  const authPolicy = verdictAuthPolicy(args.env);
+  const signature = args.value('signature');
+  const signatureField = signature === undefined ? {} : { signature: required(signature, '--signature') };
+  switch (action) {
+    case 'record': {
+      const missionId = args.value('from-mission');
+      const mission = missionId === undefined ? undefined : await missionVerdictDefaults(args, root, repoCommonDir, missionId);
+      const ownerId = required(args.value('owner') ?? mission?.ownerId, '--owner');
+      const verifierId = required(args.value('verifier') ?? mission?.verifierId, '--verifier');
+      const decision = choose(required(args.value('decision') ?? mission?.decision, '--decision'), ['pass', 'pass-notes', 'fail'], '--decision');
+      const summary = required(args.value('summary') ?? mission?.summary, '--summary');
+      const evidence = args.list('evidence');
+      const liveEvidence = mission !== undefined && evidence.length === 0 ? mission.evidence : evidence.map((entry) => entry.trim()).filter(Boolean);
+      if (liveEvidence.length === 0) throw new Error('A verdict requires live evidence');
+      const patch = await verdictPatch(args, state, { mission });
+      const countersign = previous?.countersign;
+      const runId = args.value('run-id') ?? mission?.runId;
+      const input = {
+        prRef: previous?.prRef ?? prRef, ownerId, verifierId, decision, summary, liveEvidence, ...patch,
+        ...verdictMeasurements(args, mission?.runId),
+        gateSummary: args.value('gate-summary') ?? mission?.gateSummary ?? '',
+        ...(runId === undefined ? {} : { runId: required(runId, '--run-id') }), ...signatureField,
+      };
+      const writeVerdict = () => recordVerdict(ledger, {
+        ...input, ...(countersign !== undefined && hasMatchingCountersign(input, countersign) ? { countersign } : {}),
+      }, authPolicy);
+      const fleetId = args.value('fleet-id');
+      const record = fleetId === undefined ? await writeVerdict() : await withFleetStore(state, true, async (path, store) => {
+        const item = store.items.find(({ id }) => id === fleetId);
+        if (item === undefined) throw new Error(`Unknown fleet item: ${fleetId}`);
+        const prNumber = integer(prRef.replace(/^#/, ''), '--pr', 1);
+        if (item.prNumber !== undefined && item.prNumber !== prNumber) {
+          throw new Error(`Fleet item ${fleetId} already tracks PR #${item.prNumber}`);
+        }
+        const canAdvance = item.stage === 'triage' || item.stage === 'repro' || item.stage === 'build';
+        const stage = canAdvance && decision !== 'fail' ? 'verify' : item.stage;
+        const next = transitionFleetStage(store, fleetId, { stage, prNumber });
+        const stored = await writeVerdict();
+        if (next !== store) await saveFleetStore(path, next);
+        return stored;
+      });
+      args.print(record, `Recorded ${decision} verdict for ${prRef}`);
+      return 0;
+    }
+    case 'check': {
+      if (previous === undefined) {
+        const reason = `No verdict for ${prRef}`;
+        args.print({ valid: false, carriedByPatchId: false, reason }, reason);
+        return 1;
+      }
+      const patch = await verdictPatch(args, state, { recordedPolicyHash: previous.policyHash, legacyRoots });
+      const result = checkVerdictValidity({
+        record: previous, currentHeadSha: patch.headSha, currentPatchId: patch.patchId, currentBaseSha: patch.baseSha,
+        currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
+        requireCountersign: patch.gateLoosening.length > 0, authPolicy,
+      });
+      args.print(result, result.reason);
+      return result.valid ? 0 : 1;
+    }
+    case 'countersign': {
+      if (previous === undefined) throw new Error(`No verdict for ${prRef}`);
+      const record = await attachCountersign(ledger, previous.prRef, {
+        signedBy: required(args.value('by'), '--by'), reason: required(args.value('reason'), '--reason'),
+        verifierProofRef: required(args.value('proof'), '--proof'), patchId: previous.patchId,
+        prRef: previous.prRef, headSha: previous.headSha, baseSha: previous.baseSha,
+        ...(previous.deltaFingerprint === undefined ? {} : { deltaFingerprint: previous.deltaFingerprint }), ...signatureField,
+      }, authPolicy);
+      args.print(record, `Countersigned ${prRef} for patch ${record.patchId}`);
+      return 0;
+    }
+    default: throw new Error(`Unknown verdict action: ${action}`);
+  }
+}
+
+async function land(args: Invocation): Promise<number> {
+  const action = choose(required(args.positionals[0], 'Land action'), ['check', 'merge'], 'Land action');
+  const mode = choose(args.value('mode') ?? (action === 'check' ? 'full' : 'stack'), ['full', 'stack'], '--mode');
+  const prRef = required(args.value('pr'), '--pr');
+  const rebasedCount = integer(args.value('rebased') ?? '0', '--rebased');
+  const state = await autopilotState(args);
+  const { root, ledger, legacy } = state;
+  const [trunk, { records, legacyRoots }] = await Promise.all([trunkSha(root, args.value('trunk')), loadSharedVerdictLedger(ledger, legacy)]);
+  const previous = findVerdict(records, prRef);
+  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots });
+  if (mode !== 'stack' && args.value('base') !== undefined) {
+    const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
+    if (patch.baseSha !== mergeBase) throw new Error('--base must match the merge base of the PR head and trunk');
+  }
+  const impact = await evaluateTrunkImpact({
+    worktreeRoot: root, baseRef: patch.baseSha, headRef: patch.headSha, trunkRef: trunk, rebasedCount,
+    verdictRecord: previous, gateLoosening: patch.gateLoosening,
+    currentHeadSha: patch.headSha, currentPatchId: patch.patchId, currentBaseSha: patch.baseSha,
+    currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
+    authPolicy: verdictAuthPolicy(args.env), stackMode: mode === 'stack',
+  });
+  if (action === 'check') {
+    args.print(impact, formatLandingReportText(impact));
+    return impact.action === 'merge' ? 0 : 1;
+  }
+  const result = await executeSafeLanding({
+    repoRoot: root, prNumber: integer(prRef, '--pr', 1), impact, mode,
+    dryRun: args.flag('dry-run'), mergeQueue: args.flag('merge-queue'),
+  });
+  args.print({ impact, result }, formatLandingReportText(impact, result));
+  return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
+}
+
+const fleetStages = ['triage', 'repro', 'build', 'verify', 'land', 'merged', 'stopped', 'failed'] as const;
+const stopReasons = ['not-reproduced', 'expected-behavior', 'high-risk', 'operator-hold', 'max-retries'] as const;
+
+function timestamp(value: string, label: string): number {
+  const date = Date.parse(value);
+  if (!Number.isFinite(date)) throw new Error(`${label} must be a timestamp`);
+  return date;
+}
+
+async function readFleetObservations(args: Invocation): Promise<Readonly<Record<string, SideEffectObservation>>> {
+  const file = args.value('observations');
+  if (file === undefined) return {};
+  const data: unknown = JSON.parse(await readFile(resolve(args.cwd, file), 'utf8'));
+  if (!isRecord(data)) throw new Error('Fleet observations must be an object keyed by fleet item ID');
+  return Object.fromEntries(Object.entries(data).map(([id, value]): [string, SideEffectObservation] => {
+    if (!isRecord(value)) throw new Error(`Invalid observation for ${id}`);
+    const { pushedSha, trailAt, ciState, waitingOnHuman, error } = value;
+    if ((pushedSha !== undefined && (typeof pushedSha !== 'string' || !pushedSha.trim()))
+      || (trailAt !== undefined && (typeof trailAt !== 'string' || !Number.isFinite(Date.parse(trailAt))))
+      || (ciState !== undefined && ciState !== 'pending' && ciState !== 'pass' && ciState !== 'fail')
+      || (waitingOnHuman !== undefined && typeof waitingOnHuman !== 'boolean')
+      || (error !== undefined && typeof error !== 'string')) throw new Error(`Invalid observation for ${id}`);
+    return [id, {
+      ...(pushedSha === undefined ? {} : { pushedSha }),
+      ...(trailAt === undefined ? {} : { trailAt }),
+      ...(ciState === undefined ? {} : { ciState }),
+      ...(waitingOnHuman === undefined ? {} : { waitingOnHuman }),
+      ...(error === undefined ? {} : { error }),
+    }];
+  }));
+}
+
+function editFleetItem(store: FleetStore, action: 'add' | 'update', args: Invocation): FleetStore {
+  const id = required(args.value('id'), '--id');
+  const previous = store.items.find((item) => item.id === id);
+  const selectedStage = args.value('stage') ?? previous?.stage ?? 'triage';
+  const stage = choose(selectedStage, fleetStages, '--stage');
+  const pr = args.value('pr');
+  const prFields = pr === undefined ? {} : { prNumber: integer(pr, '--pr', 1) };
+  const stop = args.value('stop-reason');
+  const stopFields = stop === undefined ? {} : { stopReason: choose(stop, stopReasons, '--stop-reason') };
+  const now = new Date().toISOString();
+  const mergeFields = stage === 'merged' ? { mergedAt: previous?.mergedAt ?? now } : {};
+  const owner = args.value('owner');
+  const model = args.value('model');
+  const modelField = model === undefined ? {} : { ownerModel: required(model, '--model') };
+  if (action === 'add') {
+    if (previous !== undefined) throw new Error(`Fleet item already exists: ${id}`);
+    if (stage === 'merged') throw new Error('Cannot add a new fleet item directly in the merged stage');
+    return upsertFleetItem(store, {
+      id, title: required(args.value('title'), '--title'), branch: required(args.value('branch'), '--branch'),
+      ownerId: required(owner, '--owner'), stage, startedAt: now, attempts: 1, rebasedCount: 0,
+      stuckAfterMs: amount(args.value('stuck-after-ms') ?? '900000', '--stuck-after-ms'),
+      ...modelField, ...prFields, ...stopFields, ...mergeFields,
+    });
+  }
+  const repro = args.value('repro');
+  const pushed = args.value('pushed-sha');
+  const trail = args.value('trail-at');
+  if (trail !== undefined) timestamp(trail, '--trail-at');
+  const attempts = args.value('attempts');
+  const rebased = args.value('rebased');
+  const cost = args.value('cost');
+  const duration = args.value('duration-ms');
+  return transitionFleetStage(store, id, {
+    stage, ...prFields, ...stopFields, ...mergeFields, ...modelField, nonBugWork: args.flag('non-bug'),
+    ...(owner === undefined ? {} : { ownerId: required(owner, '--owner') }),
+    ...(repro === undefined ? {} : { reproEvidence: required(repro, '--repro') }),
+    ...(pushed === undefined ? {} : { lastPushedSha: required(pushed, '--pushed-sha') }),
+    ...(trail === undefined ? {} : { lastTrailAt: trail }),
+    ...(attempts === undefined ? {} : { attempts: integer(attempts, '--attempts') }),
+    ...(rebased === undefined ? {} : { rebasedCount: integer(rebased, '--rebased') }),
+    ...(cost === undefined ? {} : { estimatedCostUsd: amount(cost, '--cost') }),
+    ...(duration === undefined ? {} : { durationMs: amount(duration, '--duration-ms') }),
+    ...(args.flag('reverted') ? { reverted: true } : {}),
+  });
+}
+
+async function withFleetStore<T>(
+  { root, repoCommonDir, evidenceDir, legacy }: Awaited<ReturnType<typeof autopilotState>>,
+  mutates: boolean,
+  operation: (path: string, store: FleetStore) => Promise<T>,
+): Promise<T> {
+  const path = defaultFleetStorePath({ evidenceDir });
+  const lockName = 'cli-fleet';
+  await assertOutsideWorktree(root, path, `${path}.lock`, join(evidenceDir, `${lockName}.lock`));
+  const snapshots = (await Promise.all(legacy.map(({ fleet, root }) => loadFleetStore(fleet, root))))
+    .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
+  const byId = new Map(snapshots.flatMap(({ items }) => items.map((item) => [item.id, item] as const)));
+  const missing = (store: FleetStore) => {
+    const existing = new Set(store.items.map(({ id }) => id));
+    return [...byId].filter(([id]) => !existing.has(id)).map(([, item]) => item);
+  };
+  if (!mutates) {
+    const store = await loadFleetStore(path, repoCommonDir);
+    if (missing(store).length === 0) return operation(path, store);
+  }
+  const lock = await acquireLock(evidenceDir, lockName);
+  try {
+    const store = await loadFleetStore(path, repoCommonDir);
+    const additions = missing(store);
+    if (additions.length === 0) return await operation(path, store);
+    const shared = { ...store, updatedAt: new Date().toISOString(), items: [...store.items, ...additions] };
+    await saveFleetStore(path, shared);
+    return await operation(path, shared);
+  } finally {
+    await releaseLock(lock);
+  }
+}
+
+async function fleet(args: Invocation): Promise<number> {
+  const action = choose(args.positionals[0] ?? 'list', ['list', 'add', 'update', 'audit', 'metrics', 'ketchup'], 'Fleet action');
+  const state = await autopilotState(args);
+  const mutates = action === 'add' || action === 'update' || action === 'audit';
+  return withFleetStore(state, mutates, async (path, store) => {
+    if (action === 'list') {
+      args.print(store.items, store.items.map(({ id, stage, title, ownerId }) => `${id} ${stage} — ${title} (${ownerId})`).join('\n') || 'Fleet is empty.');
+      return 0;
+    }
+    if (action === 'add' || action === 'update') {
+      const next = editFleetItem(store, action, args);
+      if (next !== store) await saveFleetStore(path, next);
+      args.print(next.items.find(({ id }) => id === args.value('id')));
+      return 0;
+    }
+    if (action === 'audit') {
+      const observations = await readFleetObservations(args);
+      const now = args.value('now');
+      const nowMs = now === undefined ? Date.now() : timestamp(now, '--now');
+      const audit = auditFleetLiveness({ store, observations, nowMs });
+      const next = applyFleetObservations(store, observations, nowMs, audit.stateHash);
+      if (next !== store) await saveFleetStore(path, next);
+      const text = audit.items.map(({ id, health, reason }) => `${id} ${health} — ${reason}`).join('\n');
+      args.print(audit, audit.changedSinceLastTick ? text || 'Fleet is empty.' : 'No liveness changes.');
+      return 0;
+    }
+    const { records: verdicts } = await loadSharedVerdictLedger(state.ledger, state.legacy);
+    const metrics = computeFleetMetrics(store.items, verdicts);
+    if (action === 'metrics') {
+      args.print(metrics);
+      return 0;
+    }
+    const audit = auditFleetLiveness({ store, observations: await readFleetObservations(args), nowMs: Date.now() });
+    const markdown = formatFleetKetchupMarkdown({ store, audit, metrics, verdicts });
+    args.print({ audit, metrics, markdown }, markdown);
+    return 0;
+  });
+}
+
+async function isRegisteredPack(args: Invocation, root: string, manifestPath: string): Promise<boolean> {
+  const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
+  const paths = await Promise.all(registrations.map(({ source }) => {
+    const parsed = parsePackSource(source, root);
+    return parsed.kind === 'file' || parsed.kind === 'in-repo' ? realpath(parsed.path).catch(() => undefined) : undefined;
+  }));
+  return paths.includes(manifestPath) || paths.includes(dirname(manifestPath));
+}
+
+async function evolve(args: Invocation): Promise<number> {
+  const action = choose(args.positionals[0] ?? 'mine', ['mine', 'apply', 'audit-prose'], 'Evolve action');
+  const repo = await repository(args);
+  const { root } = repo;
+  if (action === 'audit-prose') {
+    const { policy } = await resolvePolicy(args, repo);
+    const findings = await auditRedundantProse({ worktreeRoot: root, policy });
+    const lines = findings.map(({ file, line, text, alreadyEnforcedBy }) => `${file}:${line} — ${text} [${alreadyEnforcedBy}]`);
+    args.print(findings, lines.join('\n') || 'No redundant instruction lines found.');
+    return 0;
+  }
+  const cachePaths = resolveCachePaths(repo.stack, computeWorktreeId(root), args.env);
+  await assertOutsideWorktree(root, cachePaths.rootDir, join(resolveOutcomeDir(cachePaths), 'trail.jsonl'));
+  const mining = {
+    worktreeRoot: root, cachePaths,
+    lookbackCommits: integer(args.value('lookback') ?? '100', '--lookback'),
+    minOccurrences: integer(args.value('min-occurrences') ?? '2', '--min-occurrences', 1),
+  };
+  if (action === 'mine') {
+    const format = choose(args.value('format') ?? 'text', ['text', 'markdown'], '--format');
+    const { policy } = await resolvePolicy(args, repo);
+    const report = await buildEvolveReport({ ...mining, policy });
+    args.print(report, format === 'markdown' ? formatEvolveReportMarkdown(report) : formatEvolveReportText(report));
+    return 0;
+  }
+  const pack = resolve(args.cwd, required(args.value('pack'), '--pack'));
+  const path = await realpath(statSync(pack).isDirectory() ? join(pack, 'svega-pack.json') : pack);
+  const dryRun = args.flag('dry-run');
+  const ids = args.value('ids')?.split(',').map((id) => required(id.trim(), 'Rule ID'));
+  const classes = await mineMistakeClasses(mining);
+  const lockDir = join(cachePaths.rootDir, 'locks');
+  const lockName = `evolve-pack-${computeWorktreeId(path)}`;
+  if (!dryRun) await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
+  const lock = dryRun ? undefined : await acquireLock(lockDir, lockName);
+  try {
+    const manifest = validatePolicyPack(await readJsonIfExists(path));
+    const result = applyEvolvedRulesToPack(manifest, classes, ids);
+    const writesPack = !dryRun && result.addedRuleIds.length > 0;
+    const repinRequired = writesPack && await isRegisteredPack(args, root, path);
+    if (writesPack) await writeJsonAtomic(path, result.manifest);
+    const lines = result.addedRuleIds.map((id) => `- ${id}`);
+    if (repinRequired) lines.push('Review the pack changes, then run svega pack sync --force to refresh its SHA-256 pin.');
+    args.print({ path, dryRun, ...result, ...(repinRequired ? { repinRequired } : {}) }, lines.length === 0
+      ? 'No new rules to apply.' : [`${dryRun ? 'Would add rules to' : 'Added rules to'} ${path}`, ...lines].join('\n'));
+    return 0;
+  } finally {
+    if (lock !== undefined) await releaseLock(lock);
+  }
+}
+
+async function loadJobs(args: Invocation, repo: Repository, operand?: string, useCandidates = false): Promise<readonly AgentJobSpec[]> {
+  const manifest = args.value('jobs') ?? operand;
+  if (manifest !== undefined) return parseJobsManifest(await readFile(resolve(args.cwd, manifest), 'utf8'));
+  const prompt = args.value('prompt');
+  if (prompt !== undefined) return [{ id: args.value('job-id') ?? 'job', role: args.value('role') ?? 'implement', prompt }];
+  if (useCandidates) {
+    return (await loadCandidates(outcomeDir(args, repo)))
+      .filter((candidate) => !('requiresHumanApproval' in candidate) || candidate.requiresHumanApproval !== true).map(({ id, prompt, role, cwd }) =>
+      ({ id, role: role ?? 'implement', prompt, ...(cwd === undefined ? {} : { cwd }) }));
+  }
+  throw new Error('Provide --jobs <manifest> or --prompt <text>');
+}
+
+function commandExecutor(env: NodeJS.ProcessEnv) {
+  return ({ command, args, cwd, stdin, env: extraEnv }: HarnessCommandSpec & { readonly env?: NodeJS.ProcessEnv }) =>
+    new Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>((done) => {
+      const childEnv = withoutReceiptSigningKeys({ ...env, ...extraEnv, NODE_TEST_CONTEXT: undefined });
+      const launch = resolveCommandLaunch(command, args, childEnv, cwd);
+      const child = execFile(launch.command, launch.args, {
+        cwd, env: childEnv,
+        timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024,
+        windowsVerbatimArguments: launch.windowsVerbatimArguments ?? false,
+      }, (error, stdout, stderr) => {
+        const exitCode = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
+        done({ exitCode, stdout, stderr: stderr || error?.message || '' });
+      });
+      child.stdin?.on('error', () => undefined);
+      child.stdin?.end(stdin);
+    });
+}
+
+function gateVerifier(args: Invocation, approvalRoot: string) {
+  return async ({ worktreePath, baseSha }: { readonly worktreePath: string; readonly baseSha: string }) => {
+    const report = await gate(args, worktreePath, baseSha, false, [], undefined, approvalRoot);
+    return { passed: report.status === 'pass', summary: formatGateReportText(report) };
+  };
+}
+
+async function resolveMissionJobPolicy(args: Invocation, source: Repository, worktreePath: string, forPreparation = false) {
+  if (!isInside(worktreePath, await prospectivePath(join(worktreePath, '.svega.json')))) {
+    throw new Error('Mission repository overlay must stay inside the job worktree');
+  }
+  const repo = await repository(args, worktreePath, source.root);
+  const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation });
+  return { repo, resolved };
+}
+
+function missionTestRunner(args: Invocation, source: Repository) {
+  return async (worktreePath: string, mode: TestRunMode, requireConfigured?: boolean) => {
+    const { repo, resolved } = await resolveMissionJobPolicy(args, source, worktreePath);
+    if (!Object.hasOwn(resolved.policy.tests, mode)) {
+      const required = requireConfigured ?? Object.hasOwn((await resolvePolicy(args, source)).policy.tests, mode);
+      if (!required) return undefined;
+    }
+    return executeTestMode(args, repo, mode, { requireConfigured: true, resolved, sourceRoot: source.root });
+  };
+}
+
+function missionWorkflowAuthorization(args: Invocation, source: Repository): NonNullable<MissionGateOptions['authorizeWorkflows']> {
+  return async (job, workflows) => {
+    const { repo, resolved } = await resolveMissionJobPolicy(args, source, job.worktreePath);
+    const trusted = workflows.every((command) => resolved.policy.workflows.some((item) =>
+      item.id === command.id && item.stage === command.stage && item.command === command.command
+      && isExecutableOriginTrusted(item.origin, repo, resolved, source.root)));
+    return trusted ? 'trusted' : 'untrusted';
+  };
+}
+
+async function mission(args: Invocation, useCandidates = false): Promise<number> {
+  const [action = 'run', first, second] = args.positionals;
+  const cacheRoot = resolve(resolveCacheRoot(args.env));
+  const executable = args.value('svega-bin');
+  const invocation = executable === undefined
+    ? { svegaBin: process.execPath, svegaArgs: [fileURLToPath(import.meta.url)] }
+    : { svegaBin: executable };
+  const executor = commandExecutor({ ...args.env, HOME: args.home, SVEGA_CACHE_DIR: cacheRoot });
+  if (action === 'gate' || action === 'finalize') {
+    const runId = required(args.value('run-id') ?? first, 'Run ID');
+    const jobId = required(args.value('job-id') ?? second, 'Job ID');
+    const run = await loadPreparedMissionRun(cacheRoot, runId);
+    const repo = await repository(args, run.repoRoot);
+    if (action === 'gate') {
+      const report = await runMissionGate({
+        cacheRoot, runId, jobId, ...invocation, executor, gateVerifier: gateVerifier(args, repo.root),
+        runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
+      });
+      args.print(report, `Mission gate ${jobId} — ${report.status}
+${report.checks.map(({ id, status, summary }) =>
+        `  ${id} ${status}${summary ? ` — ${summary}` : ''}`).join('\n')}`);
+      return report.status === 'pass' ? 0 : 1;
+    }
+    const dir = outcomeDir(args, repo);
+    await assertOutsideWorktree(repo.root, dir);
+    const verdict = choose(required(args.value('verdict'), '--verdict'), ['approve', 'reject', 'escalate'], 'Verdict');
+    const summary = required(args.value('summary'), '--summary');
+    const owner = args.value('owner');
+    const verifier = args.value('verifier');
+    const outcome = await finalizeMissionJob({
+      cacheRoot, runId, jobId, verdict, summary, blockingReasons: args.list('blocking-reason'),
+      ...(owner === undefined ? {} : { ownerId: required(owner, '--owner') }),
+      ...(verifier === undefined ? {} : { verifierId: required(verifier, '--verifier') }),
+      openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
+    });
+    args.print(outcome, `Mission job ${jobId} — ${outcome.verdict}
+${outcome.summary}`);
+    return 0;
+  }
+  if (action !== 'prepare' && action !== 'run') throw new Error(`Unknown mission action: ${action}`);
+  const repo = await repository(args);
+  const [routing, jobs] = await Promise.all([agentRouting(args), loadJobs(args, repo, first, useCandidates)]);
+  if (jobs.length === 0) {
+    if (!useCandidates) throw new Error('Mission requires at least one job');
+    args.print({ status: 'pass', jobs: [] }, 'No eligible Scout candidates');
+    return 0;
+  }
+  const mode = choose(args.value('mode') ?? (action === 'run' ? 'headless' : 'harness-native'),
+    ['harness-native', 'orchestrator-native', 'headless'], 'Mission mode');
+  const keepBranches = choose(args.value('keep-branches') ?? 'verified-only', ['verified-only', 'all', 'none'], 'Branch retention');
+  const target = args.value('target');
+  const builderTarget = routing.targets.find(({ id }) => id === args.value('builder'));
+  const verifierTarget = routing.targets.find(({ id }) => id === args.value('verifier'));
+  if (args.value('builder') !== undefined && builderTarget === undefined) throw new Error('Unknown builder target');
+  if (args.value('verifier') !== undefined && verifierTarget === undefined) throw new Error('Unknown verifier target');
+  const test = args.value('test-mode');
+  const settings = {
+    repoRoot: repo.root, cacheRoot, jobs, routing, keepBranches, pstackState: skillContext(args, repo).pstack,
+    resolveJobPolicy: async (worktreePath: string) => (await resolveMissionJobPolicy(args, repo, worktreePath, true)).resolved.policy,
+    extensions: loadExtensionsConfig(join(args.configDir, 'extensions.json')),
+    requireDistinctVerifier: args.flag('require-distinct-verifier'),
+    baseRef: args.value('base') ?? 'HEAD', ...(test === undefined ? {} : { testMode: required(test, '--test-mode') }),
+    ...(target === undefined ? {} : { routingOverrides: { target } }),
+    ...(builderTarget === undefined ? {} : { builderTarget }),
+    ...(verifierTarget === undefined ? {} : { verifierTarget }),
+  };
+  if (action === 'prepare') {
+    const report = await prepareMission({ ...settings, executionMode: mode });
+    args.print(report);
+    return 0;
+  }
+  if (mode !== 'headless') throw new Error('Use mission prepare for harness-native or orchestrator-native execution');
+  const dir = outcomeDir(args, repo);
+  await assertOutsideWorktree(repo.root, dir);
+  const report = await runMission({
+    ...settings, ...invocation, executionMode: mode, executor, gateVerifier: gateVerifier(args, repo.root),
+    runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
+    maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
+    openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
+  });
+  args.print(report, formatMissionReportText(report));
+  return report.status === 'pass' ? 0 : 1;
+}
+
+function cacheFor(args: Invocation, repo: Pick<Repository, 'root' | 'stack'>) {
+  return resolveCachePaths(repo.stack, computeWorktreeId(repo.root), args.env);
+}
+
+async function executeTestMode(args: Invocation, repo: Repository, mode: TestRunMode, settings: {
+  readonly file?: string;
+  readonly isolated?: boolean;
+  readonly dryRun?: boolean;
+  readonly requireConfigured?: boolean;
+  readonly resolved?: PolicyResolution;
+  readonly sourceRoot?: string;
+} = {}) {
+  const resolved = settings.resolved ?? await resolvePolicy(args, repo);
+  const { file, isolated = false, dryRun = false } = settings;
+  const cacheRoot = resolveCacheRoot(args.env);
+  const packageManager = detectPackageManager(repo.root);
+  const options = {
+    worktreeRoot: repo.root, mode, cacheRoot, isolated,
+    ...(file === undefined ? {} : { file }),
+    ...(packageManager === undefined ? {} : { packageManager }),
+  };
+  const tests = resolved.policy.tests;
+  const spec = Object.hasOwn(tests, mode) ? tests[mode] : undefined;
+  if (spec !== undefined) {
+    const { origin } = spec;
+    const trustStatus = isExecutableOriginTrusted(origin, repo, resolved, settings.sourceRoot) ? 'trusted' : 'untrusted';
+    if (!dryRun && trustStatus === 'trusted') await assertOutsideWorktree(repo.root, cacheRoot);
+    return runGenericTest({
+      ...options, spec, dryRun, trustStatus,
+      ...(origin.packDir === undefined ? {} : { packDir: origin.packDir }),
+    });
+  }
+  if (isolated) throw new Error(`No isolated command for mode "${mode}". Define tests.${mode}.isolatedCommand in a Policy Pack or .svega.json.`);
+  if (settings.requireConfigured || mode !== 'unit' || (!jsStacks.has(repo.stack) && packageManager === undefined)) {
+    throw new Error(`No test command for mode "${mode}". Define tests.${mode} in a Policy Pack or .svega.json.`);
+  }
+  if (dryRun) {
+    const command = await previewTsJsTestCommand(options);
+    return { mode, command, status: 'pass', exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
+  }
+  await assertOutsideWorktree(repo.root, cacheRoot);
+  return runTsJsTest(options);
+}
+
+async function runTests(args: Invocation): Promise<number> {
+  const mode = required(args.value('mode'), '--mode');
+  const file = args.value('file');
+  const dryRun = args.flag('dry-run');
+  const report = await executeTestMode(args, await repository(args), mode, {
+    dryRun, isolated: args.flag('isolated'), ...(file === undefined ? {} : { file }),
+  });
+  const scrubbed = dryRun && report.scrubbedEnvKeys?.length ? `Scrubbed environment keys: ${report.scrubbedEnvKeys.join(', ')}` : '';
+  args.print(dryRun && report.status === 'pass' ? { ...report, status: 'dry-run', dryRun } : report,
+    [report.command, scrubbed, report.stdout.trim(), report.stderr.trim()].filter(Boolean).join('\n'));
+  return report.exitCode;
+}
+
+function policyAsset(value: string, origin: PackOrigin): string {
+  return resolvePolicyAsset(required(origin.packDir, `Directory for policy ${origin.packId}`), value);
+}
+
+async function verify(args: Invocation): Promise<number> {
+  const repo = await repository(args);
+  const resolved = await resolvePolicy(args, repo);
+  const packConfig = resolved.policy.verify;
+  const configPath = args.value('config');
+  const specFilter = args.value('spec') ?? args.positionals[0];
+  const dryRun = args.flag('dry-run');
+  const cachePaths = cacheFor(args, repo);
+  const origins = [
+    policyFieldOrigin(resolved, ({ verify }) => verify?.command !== undefined),
+    ...(dryRun ? [] : [
+      policyFieldOrigin(resolved, ({ verify }) => verify?.env !== undefined),
+      configPath === undefined ? policyFieldOrigin(resolved, ({ verify }) => verify?.config !== undefined) : undefined,
+    ]),
+  ];
+  const blocked = origins.find((origin) => origin !== undefined && !isExecutableOriginTrusted(origin, repo, resolved));
+  if (blocked !== undefined) {
+    const error = `Policy verification settings require trust approval for ${blocked.packId}.`;
+    args.print({ status: 'error', error }, error);
+    return 1;
+  }
+  await assertOutsideWorktree(repo.root, cachePaths.evidenceDir);
+  const report = await runUiVerify({
+    worktreeRoot: repo.root, cachePaths, dryRun,
+    trustStatus: packConfig?.command === undefined ? repo.trust.status : 'trusted',
+    ...(packConfig === undefined ? {} : { packConfig }),
+    ...(configPath === undefined ? {} : { configPath }),
+    ...(specFilter === undefined ? {} : { specFilter }),
+  });
+  args.print(report, formatVerifyReportText(report));
+  return report.status === 'pass' || report.status === 'dry-run' ? 0 : 1;
+}
+
+async function contract(args: Invocation): Promise<number> {
+  const repo = await repository(args);
+  const resolved = await resolvePolicy(args, repo);
+  const explicit = args.value('spec') ?? args.positionals[0];
+  const apiCwd = args.value('api-cwd');
+  const explicitExtractor = args.value('route-extractor');
+  const spec = resolved.policy.contract?.openApiSpec;
+  const specOrigin = policyFieldOrigin(resolved, ({ contract }) => contract?.openApiSpec !== undefined);
+  const extractorOrigin = policyFieldOrigin(resolved, ({ contract }) => contract?.routeExtractor !== undefined);
+  const routeExtractor = explicitExtractor ?? resolved.policy.contract?.routeExtractor;
+  const trusted = explicitExtractor !== undefined
+    || (extractorOrigin !== undefined && isExecutableOriginTrusted(extractorOrigin, repo, resolved));
+  const clientRoot = resolve(args.cwd, args.value('client-root') ?? repo.root);
+  const base = args.value('base');
+  const scope = args.flag('changed') || base !== undefined ? await computeChangedScope(repo.root, base) : undefined;
+  const report = await runContractCheck({
+    clientRoot, cachePaths: cacheFor(args, repo),
+    contract: {
+      ...(explicit === undefined && spec !== undefined && specOrigin !== undefined ? { openApiSpec: policyAsset(spec, specOrigin) } : {}),
+      ...(routeExtractor === undefined ? {} : { routeExtractor }),
+    },
+    trustStatus: trusted ? 'trusted' : 'untrusted',
+    ...(explicit === undefined ? {} : { openApiSpecPath: resolve(args.cwd, explicit) }),
+    ...(apiCwd === undefined ? {} : { apiRoot: resolve(args.cwd, apiCwd) }),
+    ...(scope === undefined ? {} : { changedFiles: scope.changedFiles.map((file) => resolve(repo.root, file)) }),
+  });
+  args.print(report, formatContractReportText(report));
+  return report.status === 'pass' ? 0 : 1;
+}
+
+async function formal(args: Invocation): Promise<number> {
+  const repo = await repository(args);
+  const resolved = await resolvePolicy(args, repo);
+  const explicit = args.list('dir');
+  const dirs = explicit.length ? explicit.map((dir) => resolve(args.cwd, dir)) : resolved.policy.formalDirs.map(({ dir, origin }) =>
+    policyAsset(dir, origin));
+  const specId = args.value('spec') ?? args.positionals[0];
+  const cache = resolveCacheRoot(args.env);
+  const report = await runFormalChecks({
+    worktreeRoot: repo.root, formalDirs: dirs.length ? dirs : ['formal'],
+    all: args.flag('all'), verifyMutants: args.flag('verify-mutants'),
+    ...(specId === undefined ? {} : { specId }),
+    executor: async (command, argsList, root) => {
+      await assertOutsideWorktree(root, cache);
+      await ensureDir(cache);
+      const cwd = await mkdtemp(join(cache, 'quint-'));
+      try {
+        return await commandExecutor(args.env)({ command, args: argsList, cwd });
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+  });
+  args.print(report, formatFormalReportText(report));
+  return report.status === 'pass' ? 0 : 1;
+}
+
+async function scout(args: Invocation, defaults?: readonly ScoutLens[]): Promise<number> {
+  const repo = await repository(args);
+  const { policy } = await resolvePolicy(args, repo);
+  const selected = [...args.positionals, ...args.list('lens')].flatMap((value) => value.split(','));
+  const lenses = selected.length ? selected.map((value) => choose(value, ['bugs', 'tickets', 'tech-debt', 'impact'], 'Scout lens')) : defaults;
+  const baseRef = args.value('base');
+  const backlogPath = args.value('backlog');
+  const businessContext = args.value('business-context');
+  const report = await runScout({
+    repoRoot: repo.root, policy, ...(lenses === undefined ? {} : { lenses }),
+    ...(baseRef === undefined ? {} : { baseRef }),
+    ...(backlogPath === undefined ? {} : { backlogPath: resolve(args.cwd, backlogPath) }),
+    ...(businessContext === undefined ? {} : { businessContext }),
+  });
+  if (!args.flag('dry-run')) {
+    const dir = outcomeDir(args, repo);
+    await assertOutsideWorktree(repo.root, dir);
+    await saveCandidates(dir, report.candidates);
+  }
+  args.print(report, formatScoutReportText(report));
+  return 0;
+}
+
+async function digest(args: Invocation): Promise<number> {
+  const repo = await repository(args);
+  const dir = outcomeDir(args, repo);
+  const [candidates, entries] = await Promise.all([loadCandidates(dir), readOutcomeTrail(dir)]);
+  const configured = args.value('since');
+  const since = configured === undefined ? undefined : new Date(configured);
+  if (since !== undefined && !Number.isFinite(since.getTime())) throw new Error('Invalid --since date');
+  const report = buildMorningDigest(candidates, entries, since === undefined ? {} : { since });
+  args.print(report, args.flag('markdown') ? formatMorningDigestMarkdown(report) : formatMorningDigestText(report));
+  return 0;
+}
+
+async function schedule(args: Invocation): Promise<number> {
+  const target = args.value('target') ?? args.positionals[0];
+  const mode = args.value('mode') ?? args.positionals[1];
+  if (!isScheduleTarget(target)) throw new Error('Choose a supported schedule target');
+  if (!isScheduleMode(mode)) throw new Error('Choose a supported schedule mode');
+  const slug = args.value('slug');
+  const hour = args.value('hour');
+  const minute = args.value('minute');
+  const svegaBin = args.value('svega-bin');
+  const cacheRoot = args.value('cache-root');
+  const artifact = generateScheduleArtifact({
+    target, mode, repoRoot: await repoRoot(args.cwd), homeDir: args.home,
+    ...(slug === undefined ? {} : { slug }),
+    ...(hour === undefined ? {} : { hour: integer(hour, 'Hour') }),
+    ...(minute === undefined ? {} : { minute: integer(minute, 'Minute') }),
+    ...(svegaBin === undefined ? {} : { svegaBin }),
+    ...(cacheRoot === undefined ? {} : { cacheRoot: resolve(args.cwd, cacheRoot) }),
+  });
+  args.print(artifact, artifact.files.map(({ filename, content }) => `# ${filename}
+${content.trimEnd()}`).join('\n\n'));
+  return 0;
+}
+
+async function agents(args: Invocation): Promise<number> {
+  const [action = 'list', first, second] = args.positionals;
+  const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
+  if (action === 'list') {
+    args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
+    return 0;
+  }
+  let updated = routing;
+  switch (action) {
+    case 'init':
+      break;
+    case 'use':
+      updated = { ...routing, strategy: { kind: 'fixed', target: required(first, 'Target') } };
+      break;
+    case 'set-role': {
+      const target = required(second, 'Target');
+      const role = required(first, 'Role');
+      const key = role === 'builder' ? 'implement' : role === 'verifier' ? 'review' : role;
+      const current = routing.strategy;
+      const roles = current.kind === 'by-role' ? current.roles : {};
+      const fallback = current.kind === 'by-role' || current.kind === 'per-task' ? current.fallback
+        : (current.kind === 'fixed' ? current.target : undefined) ?? routing.targets[0]?.id ?? target;
+      updated = { ...routing, strategy: { kind: 'by-role', roles: { ...roles, [key]: target }, fallback } };
+      break;
+    }
+    case 'set-ratio':
+      updated = { ...routing, strategy: { kind: 'ratio', targets: parseRatioSpec(required(first, 'Ratio spec')) } };
+      break;
+    default: throw new Error(`Unknown agents action: ${action}`);
+  }
+  const path = join(args.configDir, 'agents.json');
+  await assertStatePaths(args, [path]);
+  await saveAgentRoutingConfig(updated, path);
+  args.print(updated);
+  return 0;
+}
+
+async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Promise<number> {
+  const repo = await repository(args);
+  const routing = await agentRouting(args);
+  const operand = args.positionals[0];
+  const manifest = args.value('jobs') ?? (mode === 'batch' ? operand : undefined);
+  const prompt = args.value('prompt') ?? (mode === 'run' ? args.positionals.join(' ') || undefined : undefined);
+  const jobs = manifest !== undefined || mode === 'batch' ? await loadJobs(args, repo, manifest, true)
+    : [{ id: args.value('job-id') ?? 'job', role: args.value('role') ?? (mode === 'route' ? operand : undefined) ?? 'implement',
+      ...(prompt === undefined ? {} : { prompt }) }];
+  if (mode === 'run' && manifest === undefined && prompt === undefined) throw new Error('Provide a prompt for run');
+  const target = args.value('target');
+  const routingOverrides = target === undefined ? {} : { target };
+  if (mode === 'route' || args.flag('dry-run')) {
+    const plan = routeJobs(routing, jobs, routingOverrides);
+    args.print(plan, formatRoutingPlan(plan));
+    return 0;
+  }
+  const cacheRoot = resolve(resolveCacheRoot(args.env));
+  const count = args.value('concurrency');
+  const keepBranches = choose(args.value('keep-branches') ?? 'verified-only',
+    ['verified-only', 'all', 'none'], 'Branch retention');
+  const report = await dispatchAgentJobs({
+    repoRoot: repo.root, jobs, routing, routingOverrides, cacheRoot, keepBranches,
+    baseRef: args.value('base') ?? 'HEAD', parallel: count === undefined ? args.flag('parallel') : integer(count, 'Concurrency', 1),
+    executor: commandExecutor(args.env), gateVerifier: gateVerifier(args, repo.root),
+  });
+  args.print(report, [`Dispatch ${report.status}`, ...report.jobs.map(({ jobId, status, error }) =>
+    `  ${jobId} ${status}${error === undefined ? '' : ` — ${error}`}`)].join('\n'));
+  return report.status === 'pass' ? 0 : 1;
+}
+
+async function scope(args: Invocation): Promise<number> {
+  const [action = 'show', operand] = args.positionals;
+  const path = join(args.configDir, 'projects.json');
+  const { config } = await loadProjectScopeConfig(path);
+  let updated = config;
+  switch (action) {
+    case 'show':
+      args.print(config);
+      return 0;
+    case 'init':
+      break;
+    case 'add-org':
+      updated = { ...config, orgs: [...new Set([...config.orgs, required(operand, 'Organization')])] };
+      break;
+    case 'add-dir':
+      updated = { ...config, includeDirs: [...new Set([...config.includeDirs, resolve(args.cwd, required(operand, 'Directory'))])] };
+      break;
+    case 'exclude-dir':
+      updated = { ...config, excludeDirs: [...new Set([...config.excludeDirs, resolve(args.cwd, required(operand, 'Directory'))])] };
+      break;
+    default:
+      throw new Error(`Unknown scope action: ${action}`);
+  }
+  await assertStatePaths(args, [path]);
+  await saveProjectScopeConfig(updated, path);
+  args.print(updated);
+  return 0;
+}
+
+async function extend(args: Invocation): Promise<number> {
+  const [action = 'list', first, second] = args.positionals;
+  const path = join(args.configDir, 'extensions.json');
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  const config = loadExtensionsConfig(path);
+  let updated = config;
+  if (action === 'list') {
+    const extensions = root === undefined ? config : resolveRepoExtensions(root, config);
+    args.print(extensions, formatExtensionsText(extensions));
+    return 0;
+  }
+  if (action === 'suggest') {
+    if (root === undefined) throw new Error('Run extend suggest in a Git worktree');
+    if (args.flag('apply') && args.flag('emit-overlay')) throw new Error('Choose --apply or --emit-overlay');
+    const suggestion = suggestRepoExtensions(root);
+    if (args.flag('apply')) updated = applyWorkflowSuggestion(config, suggestion);
+    else {
+      const overlay = { workflows: suggestion.workflows.map(({ id, command, stage, required }) => ({ id, command, stage, required })) };
+      if (args.flag('emit-overlay')) args.print(overlay);
+      else args.print(suggestion, formatWorkflowSuggestionText(suggestion));
+      return 0;
+    }
+  } else if (action !== 'init') {
+    const id = required(first, 'Extension ID');
+    const stage = args.value('stage');
+    const description = args.value('description');
+    const repoMatch = args.value('repo-match');
+    const base = {
+      id, ...(description === undefined ? {} : { description }), ...(repoMatch === undefined ? {} : { repoMatch }),
+    };
+    switch (action) {
+      case 'add-skill':
+        updated = { ...config, skills: [...config.skills.filter((item) => item.id !== id), {
+          ...base, path: required(args.value('path') ?? second, 'Skill path'),
+          stage: choose(stage ?? 'any', ['pre-build', 'post-build', 'pre-pr', 'scout', 'any'], 'Skill stage'),
+          required: args.flag('required'),
+        }] };
+        break;
+      case 'add-workflow':
+        updated = { ...config, workflows: [...config.workflows.filter((item) => item.id !== id), {
+          ...base, command: required(args.value('command') ?? second, 'Workflow command'),
+          stage: choose(stage ?? 'pre-pr', ['pre-build', 'post-build', 'pre-pr'], 'Workflow stage'),
+          required: args.flag('required'),
+        }] };
+        break;
+      case 'add-convention':
+        updated = { ...config, conventions: [...config.conventions.filter((item) => item.id !== id), {
+          ...base, path: required(args.value('path') ?? second, 'Convention path'),
+          stage: choose(stage ?? 'any', ['pre-build', 'pre-pr', 'any'], 'Convention stage'),
+        }] };
+        break;
+      case 'remove':
+        updated = {
+          ...config, skills: config.skills.filter((item) => item.id !== id),
+          conventions: config.conventions.filter((item) => item.id !== id), workflows: config.workflows.filter((item) => item.id !== id),
+        };
+        break;
+      default: throw new Error(`Unknown extend action: ${action}`);
+    }
+  }
+  saveExtensionsConfig(updated, path, root === undefined ? {} : { forbidInsideDir: root });
+  args.print(updated, formatExtensionsText(updated));
+  return 0;
+}
+
+async function install(args: Invocation): Promise<number> {
+  const selected = args.list('harness').flatMap((value) => value.split(','));
+  const uninstall = args.flag('uninstall');
+  const dryRun = args.flag('dry-run');
+  const harnesses = selected.includes('all') || (uninstall && !selected.length) ? ALL_HARNESSES
+    : selected.length ? [...new Set(selected.map((value) => choose(value, ALL_HARNESSES, 'Harness')))]
+    : detectInstalledHarnesses(args.home, args.env);
+  const svegaBin = args.value('svega-bin');
+  const options = { harnesses, homeDir: args.home, env: args.env, svegaRoot, dryRun,
+    ...(svegaBin === undefined ? {} : { svegaBin }) };
+  if (!dryRun) await assertHarnessPaths(args);
+  const statuses = await (uninstall ? uninstallHarnesses : installHarnesses)(options);
+  args.print({ dryRun, uninstall, harnesses: statuses }, [
+    dryRun ? 'Install dry-run' : uninstall ? 'Harness integrations removed' : 'Harness integrations installed',
+    ...statuses.map(({ harness, hookInstalled, skillsInstalled }) =>
+      `  ${harness} — ${hookInstalled ? 'hook installed' : 'hook missing'}, ${skillsInstalled} linked skills`),
+  ].join('\n'));
+  return 0;
+}
+
+async function assertHarnessPaths(args: Invocation): Promise<void> {
+  const paths = [
+    args.home, args.configDir, join(args.home, '.agents', 'skills'),
+    ...[args.env.XDG_CONFIG_HOME, args.env.CLAUDE_CONFIG_DIR, args.env.CODEX_HOME, args.env.GEMINI_CLI_HOME]
+      .filter((path): path is string => path !== undefined),
+  ];
+  const statuses = inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot });
+  for (const { harness, hookPath } of statuses) {
+    if (hookPath !== undefined) {
+      const dir = dirname(hookPath);
+      const root = harness === 'opencode' || harness === 'build' ? dirname(dir) : dir;
+      paths.push(hookPath, join(root, 'skills'));
+    }
+  }
+  paths.push(join(args.home, '.t3', 'skills'));
+  await assertStatePaths(args, paths);
+}
+
+async function hook(args: Invocation): Promise<number> {
+  const harness = choose(required(args.positionals[0], 'Hook harness'), ['claude', 'codex', 'cursor', 'build', 'gemini'], 'Hook harness');
+  const stdout = args.io.stdout ?? process.stdout;
+  const stderr = args.io.stderr ?? process.stderr;
+  try {
+    const chunks: Uint8Array[] = [];
+    for await (const data of args.io.stdin ?? process.stdin) chunks.push(typeof data === 'string' ? Buffer.from(data) : data);
+    const rawJson = Buffer.concat(chunks).toString('utf8');
+    const event = parseHookPayload(harness, rawJson);
+    const cwd = resolve(args.cwd, event?.cwd ?? '.');
+    const root = event === undefined ? undefined : await repoRoot(cwd).catch(() => undefined);
+    const repo = root === undefined ? undefined : await repository(args, root);
+    const policy = repo === undefined ? mergePolicyPacks([]) : (await resolvePolicy(args, repo)).policy;
+    const result = evaluateHookEvent({
+      harness, rawJson, policy, fallbackCwd: args.cwd, ...(repo === undefined ? {} : { scopeConfig: repo.projects.config }),
+    });
+    if (args.flag('json')) args.print(result);
+    else if (result.stdout !== undefined) write(stdout, result.stdout);
+    if (result.stderr !== undefined) write(stderr, result.stderr);
+    return result.exitCode;
+  } catch (error) {
+    const reason = `Svega could not load hook policy. ${error instanceof Error ? error.message : String(error)}`;
+    write(stderr, reason);
+    if (harness === 'gemini' || harness === 'build') write(stdout, JSON.stringify({ decision: 'deny', reason }));
+    if (harness === 'cursor') write(stdout, JSON.stringify({ permission: 'deny', user_message: reason, agent_message: reason }));
+    return 2;
+  }
+}
+
+function orchestrators(args: Invocation): number {
+  const [action = 'list', kind] = args.positionals;
+  if (action === 'list') {
+    const statuses = detectOrchestrators({ homeDir: args.home, env: args.env });
+    args.print(statuses, formatOrchestratorStatusText(statuses));
+  } else if (action === 'snippet') {
+    const selected = choose(required(kind, 'Orchestrator'), ALL_ORCHESTRATORS, 'Orchestrator');
+    const snippet = renderOrchestratorIntegration(selected, args.value('svega-bin'));
+    args.print({ kind: selected, snippet }, snippet);
+  } else throw new Error(`Unknown orchestrators action: ${action}`);
+  return 0;
+}
+
+async function baseline(args: Invocation): Promise<number> {
+  const repo = await repository(args);
+  const base = args.value('base') ?? 'HEAD';
+  const sha = (await execGit(repo.root, ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`])).trim();
+  const path = join(cacheFor(args, repo).baselineDir, `${sha}.json`);
+  const dryRun = args.flag('dry-run');
+  const update = args.flag('update');
+  let snapshot = await loadBaseline(path);
+  if (update && !dryRun) {
+    const { outputs } = await inspectChecks(args, args.cwd, sha, true);
+    const errors = outputs.flatMap(({ error }) => error === undefined ? [] : [error]);
+    if (errors.length) throw new Error(`Baseline update failed
+${errors.join('\n')}`);
+    snapshot = { version: 1, fingerprints: outputs.flatMap(snapshotCheckFindings).sort() };
+    await assertOutsideWorktree(repo.root, path);
+    await saveBaseline(path, snapshot);
+  }
+  const action = dryRun && update ? 'Would update' : update ? 'Updated' : 'Read';
+  args.print({ path, baseSha: sha, dryRun, updated: update && !dryRun, baseline: snapshot ?? null },
+    `${action} baseline ${path} (${snapshot?.fingerprints.length ?? 0} fingerprints)`);
+  return 0;
+}
+
+async function log(args: Invocation): Promise<number> {
+  const repo = await repository(args);
+  const limit = integer(args.value('limit') ?? '20', 'Log limit');
+  const entries = (await readGateLog(cacheFor(args, repo).evidenceDir)).reverse().slice(0, limit);
+  args.print(entries, entries.map(({ timestamp, stack, status, baseSha }) => `${timestamp} ${stack} ${status} ${baseSha}`).join('\n') || 'No gate runs recorded');
+  return 0;
+}
+
+function updatesConfig(command: keyof typeof commands, args: Invocation): boolean {
+  const [action] = args.positionals;
+  switch (command) {
+    case 'init': return !args.flag('dry-run');
+    case 'config': return action === 'set' || action === 'add-resolver' || action === 'remove-resolver';
+    case 'trust': return action === 'approve' || action === 'revoke' || action === 'add-source' || action === 'remove-source';
+    case 'pack': return action === 'add' || action === 'remove' || action === 'sync';
+    case 'agents': return action !== undefined && action !== 'list';
+    case 'scope': return action !== undefined && action !== 'show';
+    case 'extend': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
+    default: return false;
+  }
+}
+
+async function execute(command: keyof typeof commands, args: Invocation): Promise<number> {
+  if (!updatesConfig(command, args)) return runCommand(command, args);
+  const dir = join(args.configDir, 'locks');
+  await assertStatePaths(args, [dir]);
+  const lock = await acquireLock(dir, 'cli-config');
+  try {
+    return await runCommand(command, args);
+  } finally {
+    await releaseLock(lock);
+  }
+}
+
+async function runCommand(command: keyof typeof commands, args: Invocation): Promise<number> {
+  switch (command) {
+    case 'doctor': {
+      const report = await inspectDoctor(args);
+      args.print(report, formatDoctorReportText(report));
+      return report.status === 'error' ? 1 : 0;
+    }
+    case 'init': return init(args);
+    case 'config': return configure(args);
+    case 'trust': return trust(args);
+    case 'pack': return pack(args);
+    case 'context': return context(args);
+    case 'check': return check(args);
+    case 'mission': return mission(args);
+    case 'test': return runTests(args);
+    case 'verify': return verify(args);
+    case 'contract': return contract(args);
+    case 'formal': return formal(args);
+    case 'scout': return scout(args);
+    case 'digest': return digest(args);
+    case 'schedule': return schedule(args);
+    case 'agents': return agents(args);
+    case 'scope': return scope(args);
+    case 'extend': return extend(args);
+    case 'install': return install(args);
+    case 'hook': return hook(args);
+    case 'orchestrators': return orchestrators(args);
+    case 'baseline': return baseline(args);
+    case 'log': return log(args);
+    case 'verdict': return verdict(args);
+    case 'land': return land(args);
+    case 'fleet': return fleet(args);
+    case 'evolve': return evolve(args);
+    case 'route':
+    case 'run':
+    case 'batch': return dispatch(args, command);
+    case 'nightly-audit': return check(args, true);
+    case 'nightly-fix': return mission(args, true);
+    case 'ticket-harvester': return scout(args, ['tickets']);
+    case 'impact-scout': return scout(args, ['impact']);
+  }
+}
+
+function splitCommand(argv: readonly string[]) {
+  let index = 0;
+  while (index < argv.length) {
+    const value = argv[index];
+    if (value === undefined) break;
+    if (value === '--cwd' || value === '--home') index += 2;
+    else if (value === '--json' || /^--(?:cwd|home)=/.test(value)) index++;
+    else break;
+  }
+  return { command: argv[index], args: [...argv.slice(0, index), ...argv.slice(index + 1)] };
+}
+
+function splitResolverArgs(command: keyof typeof commands, args: readonly string[]) {
+  const index = command === 'config' && args.includes('add-resolver')
+    ? args.findIndex((value) => value === '--command' || value.startsWith('--command=')) : -1;
+  if (index < 0) return { options: args, commandArgs: [] };
+  const options = args.slice(0, index);
+  const argument = args[index];
+  const commandArgs = argument?.startsWith('--command=') ? [argument.slice('--command='.length)] : [];
+  for (let cursor = index + 1; cursor < args.length; cursor++) {
+    const value = args[cursor];
+    if (value === undefined) break;
+    if (value === '--') {
+      commandArgs.push(...args.slice(cursor + 1));
+      break;
+    }
+    if (value === '--cwd' || value === '--home') {
+      options.push(value, required(args[++cursor], value));
+    } else if (value === '--json' || /^--(?:cwd|home)=/.test(value)) {
+      options.push(value);
+    } else {
+      commandArgs.push(value);
+    }
+  }
+  return { options, commandArgs };
+}
+
+export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<number> {
+  const stdout = io.stdout ?? process.stdout;
+  const stderr = io.stderr ?? process.stderr;
+  try {
+    const { command, args } = splitCommand(argv);
+    if (command === '--version' || command === '-v') {
+      write(stdout, args.includes('--json') ? JSON.stringify({ version: cliVersion() }) : `svega ${cliVersion()}`);
+      return 0;
+    }
+    if (command === undefined || command === '--help' || command === '-h') {
+      write(stdout, `Usage: svega <command> [options]
+
+Commands: ${Object.keys(commands).join(', ')}`);
+      return 0;
+    }
+    if (!isCommand(command)) throw new Error(`Unknown command: ${command}`);
+    const definition = commands[command];
+    const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
+    const parsed = splitResolverArgs(command, args);
+    const { values, positionals } = parseArgs({
+      args: command === 'check' ? expandFileOptions(parsed.options) : parsed.options,
+      options, allowPositionals: true,
+    });
+    if (values.help) {
+      write(stdout, `Usage: svega ${command} ${definition.usage} [--cwd <dir>] [--home <dir>] [--json]`);
+      return 0;
+    }
+    const base = resolve(io.cwd ?? process.cwd());
+    const cwd = resolve(base, typeof values.cwd === 'string' ? values.cwd : '.');
+    const homeOverride = typeof values.home === 'string' ? resolve(base, values.home) : undefined;
+    const env = environmentForHome(homeOverride, io.env ?? process.env);
+    const home = resolve(homeOverride ?? env.HOME ?? homedir());
+    const configDir = defaultSvegaConfigDir(homeOverride ?? (env.XDG_CONFIG_HOME ? undefined : home), env);
+    return await execute(command, {
+      cwd, home, env, configDir, positionals, io, commandArgs: parsed.commandArgs,
+      ...(homeOverride === undefined ? {} : { homeOverride }),
+      value: (name) => typeof values[name] === 'string' ? values[name] : undefined,
+      flag: (name) => values[name] === true,
+      list: (name) => {
+        const value = values[name];
+        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+      },
+      print: (data, text) => write(stdout, values.json || text === undefined ? JSON.stringify(data, null, 2) : text),
+    });
+  } catch (error) {
+    write(stderr, `svega: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+function isEntrypoint(entrypoint: string | undefined): boolean {
+  if (entrypoint === undefined) return false;
+  try {
+    const path = realpathSync(entrypoint);
+    return path === fileURLToPath(import.meta.url) || path === resolve(svegaRoot, 'bin/svega');
+  } catch {
+    return false;
+  }
+}
+
+if (isEntrypoint(process.argv[1])) process.exitCode = await runCli(process.argv.slice(2));

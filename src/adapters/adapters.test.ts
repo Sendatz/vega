@@ -1,0 +1,474 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { test, type TestContext } from 'node:test';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './harness-installer.js';
+import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration } from './orchestrators.js';
+import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './schedules.js';
+import { execGit } from '../core/git.js';
+import { mergePolicyPacks } from '../core/policy-pack.js';
+import { createDefaultProjectScopeConfig } from '../core/project-config.js';
+import { evaluateHookEvent, parseHookPayload, runHookBridgeCli } from './hook-bridge.js';
+
+test('normalizes shell and write hook payloads from all five bridge harnesses', () => {
+  assert.deepEqual(parseHookPayload('claude', JSON.stringify({
+    tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: '/checkout',
+  })), { kind: 'bash', command: 'git status', cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('codex', JSON.stringify({
+    tool_name: 'apply_patch', tool_input: {
+      command: '*** Begin Patch\n*** Update File: old.ts\n*** Move to: new.ts\n*** Delete File: obsolete.ts\n*** End Patch',
+    }, cwd: '/checkout',
+  })), { kind: 'write', filePath: 'old.ts', additionalPaths: ['new.ts', 'obsolete.ts'], cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('cursor', JSON.stringify({
+    hook_event_name: 'beforeShellExecution', command: 'git status', workspace_roots: ['/checkout'],
+  })), { kind: 'bash', command: 'git status', cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('build', JSON.stringify({
+    toolName: 'Write', toolInput: { path: 'src/index.ts' }, workspaceRoot: '/checkout',
+  })), { kind: 'write', filePath: 'src/index.ts', cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('gemini', JSON.stringify({
+    tool_name: 'replace', tool_input: { file_path: 'src/index.ts' },
+  })), { kind: 'write', filePath: 'src/index.ts' });
+  assert.equal(parseHookPayload('claude', '{"tool_name":"Read","tool_input":{"file_path":"file"}}'), undefined);
+  assert.equal(parseHookPayload('claude', '{'), undefined);
+});
+
+test('blocks every protected patch path and identifies a locked pack outside managed scope', () => {
+  const policy = mergePolicyPacks([{
+    source: 'test',
+    manifest: {
+      version: 1, id: 'shared', name: 'Shared', scope: 'team',
+      guard: {
+        protectedPaths: [{
+          id: 'generated', pattern: '**/generated.ts', reason: 'Generated file',
+          suggestedCommand: 'npm run generate', enforce: 'locked',
+        }],
+        blockedCommands: [{ id: 'preview', match: '^preview$', isRegex: true, reason: 'Preview', suggestedCommand: 'verify' }],
+      },
+    },
+  }]);
+  const scopeConfig = createDefaultProjectScopeConfig();
+  const block = evaluateHookEvent({
+    harness: 'codex', fallbackCwd: '/checkout', policy, scopeConfig,
+    rawJson: JSON.stringify({
+      tool_name: 'apply_patch', tool_input: { command: '*** Update File: safe.ts\n*** Add File: generated.ts' },
+    }),
+  });
+  assert.equal(block.allow, false);
+  assert.equal(block.exitCode, 2);
+  assert.match(block.stderr ?? '', /generated.*shared.*team.*\[locked\].*Generated file.*npm run generate/);
+  const shell = (command: string) => evaluateHookEvent({
+    harness: 'claude', fallbackCwd: '/checkout', policy, scopeConfig,
+    rawJson: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }),
+  });
+  assert.equal(shell('preview').allow, true);
+  assert.equal(shell('git push --force').exitCode, 2);
+  assert.equal(evaluateHookEvent({
+    harness: 'claude', fallbackCwd: '/checkout', policy, scopeConfig: { ...scopeConfig, includeDirs: ['/checkout'] },
+    rawJson: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'preview' } }),
+  }).allow, false);
+});
+
+test('roots evolved write rules at the Git top level for absolute hook paths', async (t) => {
+  const cache = resolveCacheRoot();
+  await ensureDir(cache);
+  const root = await mkdtemp(join(cache, 'hook-root-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const cwd = join(repo, 'nested');
+  await mkdir(cwd, { recursive: true });
+  await execGit(repo, ['init', '-q']);
+  const rule = { reason: 'Requires review', suggestedCommand: 'verify', enforce: 'locked' } as const;
+  const policy = mergePolicyPacks([{
+    source: 'test',
+    manifest: { version: 1, id: 'evolved', name: 'Evolved', scope: 'project', guard: { protectedPaths: [
+      { ...rule, id: 'config', pattern: 'app.config.ts', matchMode: 'exact' },
+      { ...rule, id: 'migrations', pattern: 'db/migrations', matchMode: 'prefix' },
+    ] } },
+  }]);
+  const evaluate = (filePath: string) => evaluateHookEvent({
+    harness: 'claude', fallbackCwd: cwd, policy,
+    rawJson: JSON.stringify({ tool_name: 'Write', tool_input: { file_path: filePath } }),
+  });
+  const config = evaluate(join(repo, 'app.config.ts'));
+  assert.equal(config.allow, false);
+  assert.equal(config.verdict.ruleId, 'config');
+  const migration = evaluate(join(repo, 'db/migrations/001.sql'));
+  assert.equal(migration.allow, false);
+  assert.equal(migration.verdict.ruleId, 'migrations');
+  assert.equal(evaluate(join(root, 'repo-sibling/app.config.ts')).allow, true);
+  assert.equal(evaluate(join(root, 'repo-sibling/db/migrations/001.sql')).allow, true);
+});
+
+test('writes blocking output using each hook protocol and returns its exit status', async () => {
+  const cases = [
+    ['claude', '', undefined],
+    ['codex', '', undefined],
+    ['cursor', 'permission', 'deny'],
+    ['build', 'decision', 'deny'],
+    ['gemini', 'decision', 'deny'],
+  ] as const;
+  for (const [harness, field, value] of cases) {
+    const raw = '{"tool_name":"Bash","tool_input":{"command":"git push --force"}}';
+    const stdin = Readable.from([Buffer.from(raw.slice(0, 20)), Buffer.from(raw.slice(20))]);
+    let stdout = '';
+    let stderr = '';
+    const status = await runHookBridgeCli(harness, {
+      stdin, stdout: (data: string) => { stdout += data; }, stderr: (data: string) => { stderr += data; },
+    });
+    assert.equal(status, 2);
+    assert.match(stderr, /core\/no-force-push.*\[locked\]/);
+    if (field) assert.equal(JSON.parse(stdout)[field], value);
+    else assert.equal(stdout, '');
+  }
+});
+
+async function fixture(t: TestContext): Promise<string> {
+  const cache = resolveCacheRoot();
+  await ensureDir(cache);
+  const root = await mkdtemp(join(cache, 'adapters-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('detects harnesses by their user configuration and honors directory overrides', async (t) => {
+  const home = await fixture(t);
+  const env = {
+    CLAUDE_CONFIG_DIR: join(home, 'custom-claude'), CODEX_HOME: join(home, 'custom-codex'),
+    GEMINI_CLI_HOME: join(home, 'custom-gemini'), XDG_CONFIG_HOME: join(home, 'xdg'), PATH: '',
+  };
+  await Promise.all([
+    mkdir(join(home, '.claude')), mkdir(env.CODEX_HOME), mkdir(join(env.GEMINI_CLI_HOME, '.gemini'), { recursive: true }),
+    mkdir(join(env.XDG_CONFIG_HOME, 'opencode'), { recursive: true }), mkdir(join(home, '.t3')),
+  ]);
+  assert.equal(ALL_HARNESSES.length, 8);
+  assert.deepEqual(await detectInstalledHarnesses(home, env), ['opencode', 'codex', 'gemini', 't3']);
+  await mkdir(env.CLAUDE_CONFIG_DIR);
+  assert.deepEqual(await detectInstalledHarnesses(home, env), ['opencode', 'claude', 'codex', 'gemini', 't3']);
+});
+
+test('detects Windows harness shims before a user configuration exists', async (t) => {
+  const home = await fixture(t);
+  const bin = join(home, 'program files');
+  await mkdir(bin);
+  await writeFile(join(bin, 'cursor-agent.CMD'), '');
+  await writeFile(join(bin, 'claude.COM'), '');
+  const platform = process.platform;
+  t.after(() => Object.defineProperty(process, 'platform', { value: platform }));
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  const env = { Path: `"${bin}"`, PATHEXT: '.COM;.CMD' };
+
+  assert.deepEqual(detectInstalledHarnesses(home, env), ['claude', 'cursor']);
+  assert.deepEqual(inspectHarnessStatuses({ homeDir: home, env, svegaRoot: home })
+    .filter(({ detected }) => detected).map(({ harness }) => harness), ['claude', 'cursor']);
+});
+
+test('round-trips hooks and skills across all harnesses without touching existing settings', async (t) => {
+  const home = await fixture(t);
+  const svegaRoot = join(home, 'bundle');
+  const codexHome = join(home, 'custom-codex');
+  const claudeHome = join(home, 'custom-claude');
+  const options = {
+    homeDir: home, env: { CLAUDE_CONFIG_DIR: claudeHome, CODEX_HOME: codexHome },
+    svegaRoot, harnesses: ALL_HARNESSES, svegaBin: '/opt/verification tools/svega',
+  };
+  const skills = ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve'];
+  for (const skill of skills) {
+    await mkdir(join(svegaRoot, 'skills', skill), { recursive: true });
+    await writeFile(join(svegaRoot, 'skills', skill, 'SKILL.md'), '# Fixture');
+  }
+  const claudePath = join(claudeHome, 'settings.json');
+  const codexPath = join(codexHome, 'config.toml');
+  const cursorPath = join(home, '.cursor', 'hooks.json');
+  const claude = {
+    theme: 'dark', hooks: {
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'user-check' }] }],
+      Stop: [{ hooks: [{ type: 'command', command: 'user-stop' }] }],
+    },
+  };
+  const toml = '# Keep comments\nmodel = "user-model"\n\n[mcp_servers.existing]\ncommand = "existing"\n';
+  const cursor = { version: 1, hooks: { preToolUse: [], stop: [{ command: 'user-stop' }] } };
+  await mkdir(claudeHome);
+  await mkdir(codexHome);
+  await mkdir(join(home, '.cursor'));
+  await writeFile(claudePath, JSON.stringify(claude));
+  await writeFile(codexPath, toml);
+  await writeFile(cursorPath, JSON.stringify(cursor));
+
+  await installHarnesses({ ...options, dryRun: true });
+  assert.equal(await readFile(claudePath, 'utf8'), JSON.stringify(claude));
+  const sharedSkill = join(home, '.agents', 'skills', 'svega');
+  await assert.rejects(readlink(sharedSkill), { code: 'ENOENT' });
+  await mkdir(join(claudeHome, 'skills'));
+  const foreign = join(claudeHome, 'skills', 'svega-help');
+  const foreignSource = join(home, 'custom-skill');
+  await mkdir(foreignSource);
+  await symlink(foreignSource, foreign, process.platform === 'win32' ? 'junction' : 'dir');
+
+  await installHarnesses(options);
+  await installHarnesses(options);
+  const statuses = await inspectHarnessStatuses(options);
+  assert.equal(statuses.length, 8);
+  for (const status of statuses) {
+    assert.equal(status.hookInstalled, true, status.harness);
+    assert.equal(status.skillsInstalled, status.harness === 'claude' ? skills.length - 1 : skills.length);
+    if (status.hookPath !== undefined) assert.doesNotMatch(await readFile(status.hookPath, 'utf8'), /mcpServers/);
+  }
+  const installedClaude = JSON.parse(await readFile(claudePath, 'utf8'));
+  assert.equal(installedClaude.theme, 'dark');
+  assert.equal(installedClaude.hooks.PreToolUse.length, 2);
+  assert.deepEqual(installedClaude.hooks.PreToolUse[0], claude.hooks.PreToolUse[0]);
+  assert.deepEqual(installedClaude.hooks.Stop, claude.hooks.Stop);
+  assert.equal(await readFile(codexPath, 'utf8'), toml);
+  const bundledSkill = await realpath(join(svegaRoot, 'skills', 'svega'));
+  assert.equal(await realpath(sharedSkill), bundledSkill);
+
+  await uninstallHarnesses({ ...options, harnesses: ['claude'], dryRun: true });
+  assert.equal((await inspectHarnessStatuses(options)).find(({ harness }) => harness === 'claude')?.hookInstalled, true);
+  await uninstallHarnesses({ ...options, harnesses: ['claude'] });
+  assert.equal(await realpath(sharedSkill), bundledSkill);
+  await uninstallHarnesses(options);
+  assert.deepEqual(JSON.parse(await readFile(claudePath, 'utf8')), claude);
+  assert.deepEqual(JSON.parse(await readFile(cursorPath, 'utf8')), cursor);
+  assert.equal(await readFile(codexPath, 'utf8'), toml);
+  assert.equal(await realpath(foreign), await realpath(foreignSource));
+  await assert.rejects(readlink(sharedSkill), { code: 'ENOENT' });
+  for (const status of statuses.filter(({ hookPath }) => hookPath !== claudePath && hookPath !== cursorPath)) {
+    if (status.hookPath !== undefined) await assert.rejects(readFile(status.hookPath), { code: 'ENOENT' });
+  }
+});
+
+test('Windows skill installs create absolute junctions and uninstall only their own links', async (t) => {
+  const home = await fixture(t);
+  const skills = ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve'];
+  const bundle = join(home, 'bundle');
+  for (const name of skills) await mkdir(join(bundle, 'skills', name), { recursive: true });
+  const userSkill = join(home, '.cursor', 'skills', 'svega-help');
+  await mkdir(userSkill, { recursive: true });
+  await writeFile(join(userSkill, 'SKILL.md'), '# User skill');
+  let links = 0;
+  const options = {
+    homeDir: home, env: {}, svegaRoot: bundle, harnesses: ['cursor'] as const,
+    createSkillLink: async (...args: Parameters<typeof symlink>) => {
+      const [source, , type] = args;
+      assert.equal(type, 'junction');
+      assert.ok(skills.some((name) => source === join(bundle, 'skills', name)));
+      links++;
+      await symlink(...args);
+    },
+  };
+  const platform = process.platform;
+  t.after(() => Object.defineProperty(process, 'platform', { value: platform }));
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  const [installed] = await installHarnesses(options);
+  assert.equal(links, skills.length * 2 - 1);
+  assert.equal(installed?.skillsInstalled, skills.length - 1);
+  assert.equal(installed?.hookInstalled, true);
+  const source = await realpath(join(bundle, 'skills', 'svega'));
+  const shared = join(home, '.agents', 'skills', 'svega');
+  assert.equal(await realpath(shared), source);
+  const [removed] = await uninstallHarnesses(options);
+  assert.equal(removed?.skillsInstalled, 0);
+  assert.equal(removed?.hookInstalled, false);
+  assert.equal(await readFile(join(userSkill, 'SKILL.md'), 'utf8'), '# User skill');
+  await assert.rejects(readlink(shared), { code: 'ENOENT' });
+  assert.equal(await realpath(join(bundle, 'skills', 'svega')), source);
+});
+
+test('Windows managed copies survive reinstallation and keep shared skills until the last uninstall', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  const skills = ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve'];
+  for (const name of skills) {
+    const directory = join(bundle, 'skills', name);
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'SKILL.md'), '# Bundled skill');
+  }
+  const userSkill = join(home, '.cursor', 'skills', 'svega-help');
+  await mkdir(userSkill, { recursive: true });
+  await writeFile(join(userSkill, 'SKILL.md'), '# User skill');
+  const options = {
+    homeDir: home, env: {}, svegaRoot: bundle, harnesses: ['cursor', 'codex'] as const,
+    createSkillLink: async () => { throw Object.assign(new Error('Junction denied'), { code: 'EPERM' }); },
+  };
+  const platform = process.platform;
+  t.after(() => Object.defineProperty(process, 'platform', { value: platform }));
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+
+  await installHarnesses(options);
+  const shared = join(home, '.agents', 'skills', 'svega', 'SKILL.md');
+  await writeFile(shared, '# Local edit');
+  await installHarnesses(options);
+  assert.deepEqual(inspectHarnessStatuses(options).filter(({ hookInstalled }) => hookInstalled)
+    .map(({ harness, skillsInstalled }) => [harness, skillsInstalled]), [['codex', 6], ['cursor', 5], ['t3', 0]]);
+  assert.equal(await readFile(shared, 'utf8'), '# Local edit');
+  await uninstallHarnesses({ ...options, harnesses: ['cursor'] });
+  assert.equal(await readFile(shared, 'utf8'), '# Local edit');
+  await uninstallHarnesses({ ...options, harnesses: ['codex'] });
+  assert.equal(inspectHarnessStatuses(options).some(({ skillsInstalled }) => skillsInstalled > 0), false);
+  await assert.rejects(readFile(shared), { code: 'ENOENT' });
+  assert.equal(await readFile(join(userSkill, 'SKILL.md'), 'utf8'), '# User skill');
+  assert.equal(await readFile(join(bundle, 'skills', 'svega', 'SKILL.md'), 'utf8'), '# Bundled skill');
+});
+
+test('a Windows skill copy failure rolls back the new skills before writing hooks', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  const skills = join(home, '.cursor', 'skills');
+  const existing = join(skills, 'svega-evolve');
+  await mkdir(join(bundle, 'skills', 'svega'), { recursive: true });
+  await mkdir(existing, { recursive: true });
+  await writeFile(join(existing, 'SKILL.md'), '# Keep');
+  const options = {
+    homeDir: home, env: {}, svegaRoot: bundle, harnesses: ['cursor'] as const,
+    createSkillLink: async () => { throw Object.assign(new Error('Junction denied'), { code: 'EPERM' }); },
+  };
+  const platform = process.platform;
+  t.after(() => Object.defineProperty(process, 'platform', { value: platform }));
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+
+  await assert.rejects(installHarnesses(options), { code: 'ENOENT' });
+  const status = inspectHarnessStatuses(options).find(({ harness }) => harness === 'cursor');
+  assert.equal(status?.hookInstalled, false);
+  assert.equal(status?.skillsInstalled, 0);
+  assert.equal(await readFile(join(existing, 'SKILL.md'), 'utf8'), '# Keep');
+});
+
+test('the installed Windsurf hook checks Cascade command and edit events', () => {
+  const shell = evaluateHookEvent({
+    harness: 'claude',
+    rawJson: JSON.stringify({
+      hook_event_name: 'pre_run_command', tool_info: { command_line: 'git push --force' },
+    }),
+  });
+  assert.equal(shell.exitCode, 2);
+  assert.deepEqual(parseHookPayload('claude', JSON.stringify({
+    hook_event_name: 'pre_write_code', tool_info: { file_path: 'settings.json' }, cwd: '/checkout',
+  })), { kind: 'write', filePath: 'settings.json', cwd: '/checkout' });
+});
+
+test('detects optional orchestrator executables without running them', async (t) => {
+  const dir = await fixture(t);
+  const windows = process.platform === 'win32';
+  const extension = windows ? '.EXE' : '';
+  for (const command of ['git', 'orca']) {
+    await writeFile(join(dir, command + extension), '', { mode: 0o700 });
+  }
+  if (windows) await mkdir(join(dir, 't3.EXE'));
+  else await writeFile(join(dir, 't3'), '', { mode: 0o600 });
+  const statuses = await detectOrchestrators({ env: { PATH: dir }, platform: windows ? 'win32' : 'linux' });
+  assert.deepEqual(statuses.map(({ kind }) => kind), ALL_ORCHESTRATORS);
+  assert.deepEqual(statuses.filter((status) => status.available).map(({ kind, path }) => [kind, path]), [
+    ['git-worktree', join(dir, 'git' + extension)], ['orca', join(dir, 'orca' + extension)],
+  ]);
+  assert.match(formatOrchestratorStatusText(statuses), /superset.*unavailable/i);
+  for (const kind of ALL_ORCHESTRATORS) {
+    const integration = renderOrchestratorIntegration(kind, '/opt/svega bin');
+    assert.ok(integration.includes(kind));
+    assert.ok(integration.includes("'/opt/svega bin'"));
+  }
+});
+
+test('creates Git worktrees under the cache and preserves dirty job files', async (t) => {
+  const root = await fixture(t);
+  const repoRoot = join(root, 'repo');
+  const cacheRoot = join(root, 'cache');
+  await mkdir(repoRoot);
+  await execGit(repoRoot, ['init', '-b', 'main']);
+  await writeFile(join(repoRoot, 'example.txt'), 'base');
+  await execGit(repoRoot, ['add', '.']);
+  await execGit(repoRoot, ['-c', 'user.name=Svega', '-c', 'user.email=svega@example.test', 'commit', '-m', 'Base']);
+  await execGit(repoRoot, ['tag', 'baseline']);
+  await writeFile(join(repoRoot, 'example.txt'), 'dirty source');
+
+  await assert.rejects(createIsolatedWorktree({ repoRoot, cacheRoot, jobId: '../escape' }), /job ID/i);
+  await assert.rejects(createIsolatedWorktree({ repoRoot, cacheRoot: join(repoRoot, 'cache'), jobId: 'nested' }), /outside/i);
+  await assert.rejects(readFile(join(repoRoot, 'cache')), { code: 'ENOENT' });
+
+  const job = { repoRoot, cacheRoot, jobId: 'audit-42', baseRef: 'baseline' };
+  const handle = await createIsolatedWorktree(job);
+  t.after(() => removeIsolatedWorktree(handle, { deleteBranch: true }).catch(() => {}));
+  assert.equal(handle.worktreeRoot, join(await realpath(cacheRoot), 'worktrees', 'audit-42'));
+  assert.equal(await readFile(join(handle.worktreeRoot, 'example.txt'), 'utf8'), 'base');
+  assert.equal(await readFile(join(repoRoot, 'example.txt'), 'utf8'), 'dirty source');
+  assert.match(await execGit(handle.worktreeRoot, ['branch', '--show-current']), /svega\/audit-42/);
+  await assert.rejects(createIsolatedWorktree(job));
+
+  await writeFile(join(handle.worktreeRoot, 'example.txt'), 'job edit');
+  await assert.rejects(removeIsolatedWorktree(handle, { deleteBranch: true }), /modified|dirty/i);
+  assert.equal(await readFile(join(handle.worktreeRoot, 'example.txt'), 'utf8'), 'job edit');
+  await execGit(handle.worktreeRoot, ['restore', 'example.txt']);
+  await removeIsolatedWorktree(handle, { deleteBranch: true });
+  await removeIsolatedWorktree(handle, { deleteBranch: true });
+  assert.doesNotMatch(await execGit(repoRoot, ['worktree', 'list']), /audit-42/);
+  assert.doesNotMatch(await execGit(repoRoot, ['branch', '--list']), /audit-42/);
+  assert.equal(await execGit(repoRoot, ['status', '--porcelain']), ' M example.txt\n');
+});
+
+test('generates every schedule target and validates modes and calendar inputs', () => {
+  const targets = ['github-actions', 'launchd', 'cron', 'systemd', 'docker'] as const;
+  const modes = ['nightly-audit', 'nightly-fix', 'impact-scout', 'ticket-harvester'] as const;
+  assert.equal(isScheduleTarget('kubernetes'), false);
+  assert.equal(isScheduleMode('audit'), false);
+  const options = { repoRoot: '/data/Space & Co', slug: 'Space & Co', hour: 3, minute: 15 };
+  for (const target of targets) {
+    assert.equal(isScheduleTarget(target), true);
+    for (const mode of modes) {
+      assert.equal(isScheduleMode(mode), true);
+      const artifact = generateScheduleArtifact({ ...options, target, mode });
+      assert.ok(artifact.filename.includes(mode));
+      const content = artifact.files.map((file) => file.content).join('\n');
+      assert.match(content, new RegExp(mode));
+      assert.match(content, /SVEGA_CACHE_DIR/);
+    }
+  }
+  const render = (target: typeof targets[number]) => generateScheduleArtifact({ ...options, target, mode: 'nightly-audit' });
+  assert.match(render('github-actions').content,
+    /cron: "15 3 \* \* \*"[\s\S]*fetch-depth: 0[\s\S]*npm install --global @sendatz\/vega/);
+  assert.match(generateScheduleArtifact({
+    ...options, target: 'github-actions', mode: 'impact-scout', cacheRoot: '/runner/cache dir',
+  }).content, /SVEGA_CACHE_DIR='\/runner\/cache dir'/);
+  assert.match(render('launchd').content, /com\.sendatz\.vega\.space-co\.nightly-audit/);
+  assert.match(render('launchd').content, /caffeinate<\/string>\s*<string>-i<\/string>/);
+  assert.match(render('launchd').content, /Space &amp; Co/);
+  assert.match(render('cron').content, /15 3 \* \* \* .* '([^']*\/)?Space & Co'/);
+  const systemd = render('systemd');
+  assert.match(systemd.content, /OnCalendar=\*-\*-\* 03:15:00/);
+  assert.ok(systemd.files.some(({ filename, content }) => filename.endsWith('.service') && content.includes('ExecStart=svega nightly-audit')));
+  assert.match(render('docker').content, /node:22-alpine[\s\S]*@sendatz\/vega[\s\S]*crond/);
+  assert.throws(() => generateScheduleArtifact({ ...options, target: 'cron', mode: 'nightly-audit', hour: 24 }), /hour/i);
+});
+
+test('Docker setup emits a runnable crontab line without literal shell quotes', async (t) => {
+  const root = await fixture(t);
+  const { content } = generateScheduleArtifact({
+    target: 'docker', mode: 'nightly-audit', repoRoot: root, hour: 3, minute: 15,
+  });
+  const setup = content.split('\n').find((line) => line.trimStart().startsWith('printf '));
+  assert.ok(setup);
+  const line = setup.trim().replace(' > /etc/crontabs/root', '');
+  const crontab = execFileSync('sh', ['-ec', line], { cwd: root, encoding: 'utf8' });
+  assert.equal(crontab, '15 3 * * * cd /repo && SVEGA_CACHE_DIR=/var/cache/svega svega nightly-audit\n');
+});
+
+test('installing T3 alone registers the detected provider hook and tracks its ownership', async (t) => {
+  const home = await fixture(t);
+  const codex = join(home, '.codex');
+  await mkdir(codex);
+  const options = { homeDir: home, env: { PATH: '' }, svegaRoot: join(home, 'bundle') };
+  const t3 = { ...options, harnesses: ['t3'] as const };
+  const provider = { ...options, harnesses: ['codex'] as const };
+  const hook = join(codex, 'hooks.json');
+  const [status] = await installHarnesses(t3);
+  assert.equal(status?.hookMode, 'provider');
+  assert.equal(status.hookInstalled, true);
+  assert.match(await readFile(hook, 'utf8'), /svega hook codex/);
+
+  await installHarnesses(provider);
+  await uninstallHarnesses(t3);
+  assert.match(await readFile(hook, 'utf8'), /svega hook codex/);
+  await uninstallHarnesses(provider);
+  await assert.rejects(readFile(hook), { code: 'ENOENT' });
+});

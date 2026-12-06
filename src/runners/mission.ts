@@ -1,0 +1,1013 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { copyFile, lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { buildHarnessCommand, isAgentEffort, isAgentHarness, routeJobs } from '../core/agent-router.js';
+import type { AgentJobSpec, AgentRoutingConfig, AgentTarget, HarnessCommandSpec, RoutingOverrides } from '../core/agent-router.js';
+import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
+import { resolveRepoExtensions, type ExtensionsConfig } from '../core/extensions.js';
+import { execGit, gitWorktreeRoot } from '../core/git.js';
+import { acquireLock, releaseLock } from '../core/lock.js';
+import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
+import type { TrailEntry } from '../core/outcome-trail.js';
+import { matchesPolicyPattern } from '../core/policy-pack.js';
+import type { PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
+import { withoutReceiptSigningKeys } from './generic.js';
+
+export type MissionExecutionMode = 'harness-native' | 'orchestrator-native' | 'headless';
+export type BranchRetention = 'verified-only' | 'all' | 'none';
+
+export type MissionGateCommand =
+  | { readonly kind: 'check' }
+  | { readonly kind: 'test'; readonly mode: TestRunMode; readonly requireConfigured?: boolean }
+  | { readonly kind: 'workflow'; readonly id: string; readonly stage: 'post-build' | 'pre-pr'; readonly command: string };
+
+type PlannedWorkflow = Extract<MissionGateCommand, { readonly kind: 'workflow' }>;
+
+export interface PreparedMissionJob {
+  readonly jobId: string;
+  readonly branchName: string;
+  readonly worktreePath: string;
+  readonly baseSha: string;
+  readonly builderTarget: AgentTarget;
+  readonly verifierTarget: AgentTarget;
+  readonly builderPrompt: string;
+  readonly verifierPrompt: string;
+  readonly gateCommands: readonly MissionGateCommand[];
+}
+
+export interface PreparedMissionRun {
+  readonly runId: string;
+  readonly repoRoot: string;
+  readonly createdAt: string;
+  readonly executionMode: MissionExecutionMode;
+  readonly keepBranches: BranchRetention;
+  readonly jobs: readonly PreparedMissionJob[];
+}
+
+export interface PrepareMissionOptions {
+  readonly repoRoot: string;
+  readonly cacheRoot?: string;
+  readonly jobs: readonly AgentJobSpec[];
+  readonly routing: AgentRoutingConfig;
+  readonly routingOverrides?: RoutingOverrides;
+  readonly builderTarget?: AgentTarget;
+  readonly verifierTarget?: AgentTarget;
+  readonly requireDistinctVerifier?: boolean;
+  readonly executionMode?: MissionExecutionMode;
+  readonly keepBranches?: BranchRetention;
+  readonly baseRef?: string;
+  readonly policy?: ResolvedPolicySet;
+  readonly resolveJobPolicy?: (worktreePath: string) => Promise<ResolvedPolicySet>;
+  readonly extensions?: Pick<ExtensionsConfig, 'skills' | 'conventions'>;
+  readonly pstackState?: PstackState;
+  readonly testMode?: TestRunMode;
+}
+
+function isWithin(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+async function registeredWorktreePaths(repoRoot: string): Promise<string[]> {
+  const worktrees = await execGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
+  return worktrees.split('\0').filter((item) => item.startsWith('worktree ')).map((item) => normalize(item.slice(9)));
+}
+
+async function canonicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if (!hasErrorCode(error, 'ENOENT')) throw error;
+    return join(await canonicalPath(dirname(path)), basename(path));
+  }
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code;
+}
+
+async function assertCacheDirectory(directory: string): Promise<void> {
+  if (await canonicalPath(directory) !== directory) throw new Error(`Redirected mission cache directory: ${directory}`);
+  for (let ancestor = directory; ; ancestor = dirname(ancestor)) {
+    try {
+      await lstat(join(ancestor, '.git'));
+      throw new Error(`Mission cache directory must be outside Git worktrees: ${directory}`);
+    } catch (error) {
+      if (!hasErrorCode(error, 'ENOENT')) throw error;
+    }
+    if (ancestor === dirname(ancestor)) break;
+  }
+}
+
+async function withRepositoryWorktrees<T>(cacheRoot: string, repoRoot: string, use: () => Promise<T>): Promise<T> {
+  const directory = join(cacheRoot, 'locks', 'mission-worktrees');
+  await assertCacheDirectory(directory);
+  const commonDir = await realpath((await execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trimEnd());
+  const name = createHash('sha256').update(commonDir).digest('hex');
+  const deadline = performance.now() + 30_000;
+  let lock;
+  for (;;) {
+    try {
+      lock = await acquireLock(directory, name);
+      break;
+    } catch (error) {
+      if (!(error instanceof Error && error.message.startsWith(`Lock ${name} is held by PID `)) || performance.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
+  try {
+    return await use();
+  } finally {
+    await releaseLock(lock);
+  }
+}
+
+function manifestPath(cacheRoot: string, runId: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/i.test(runId)) throw new Error(`Invalid mission run ID: ${runId}`);
+  return join(cacheRoot, 'runs', `${runId}.json`);
+}
+
+function jobPaths(cacheRoot: string, runId: string, index: number) {
+  const name = `job-${index + 1}`;
+  return {
+    branchName: `svega/mission/${runId}/${name}`,
+    worktreePath: join(cacheRoot, 'worktrees', 'mission', runId, name),
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isTestMode(value: unknown): value is TestRunMode {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isGateCommand(value: unknown): value is MissionGateCommand {
+  return isRecord(value) && (value.kind === 'check' || (value.kind === 'test' && isTestMode(value.mode)
+    && (value.requireConfigured === undefined || typeof value.requireConfigured === 'boolean'))
+    || (value.kind === 'workflow' && typeof value.id === 'string' && typeof value.command === 'string'
+      && (value.stage === 'post-build' || value.stage === 'pre-pr')));
+}
+
+function isAgentTarget(value: unknown): value is AgentTarget {
+  return isRecord(value) && typeof value.id === 'string' && isAgentHarness(value.harness)
+    && (value.model === undefined || typeof value.model === 'string')
+    && (value.effort === undefined || isAgentEffort(value.effort))
+    && (value.costTier === undefined || value.costTier === 'low' || value.costTier === 'medium' || value.costTier === 'high');
+}
+
+function isPreparedJob(value: unknown): value is PreparedMissionJob {
+  return isRecord(value) && typeof value.jobId === 'string' && Boolean(value.jobId.trim())
+    && typeof value.branchName === 'string' && typeof value.worktreePath === 'string'
+    && typeof value.baseSha === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(value.baseSha)
+    && typeof value.builderPrompt === 'string' && typeof value.verifierPrompt === 'string'
+    && isAgentTarget(value.builderTarget) && isAgentTarget(value.verifierTarget)
+    && Array.isArray(value.gateCommands) && value.gateCommands.every(isGateCommand)
+    && value.gateCommands[0]?.kind === 'check';
+}
+
+function isExecutionMode(value: unknown): value is MissionExecutionMode {
+  return value === 'headless' || value === 'harness-native' || value === 'orchestrator-native';
+}
+
+function isBranchRetention(value: unknown): value is BranchRetention {
+  return value === 'verified-only' || value === 'all' || value === 'none';
+}
+
+export async function loadPreparedMissionRun(cacheRoot: string, runId: string): Promise<PreparedMissionRun> {
+  const root = await canonicalPath(resolve(cacheRoot));
+  const path = manifestPath(root, runId);
+  const value = await readJsonIfExists(path);
+  if (value === undefined) throw new Error(`Mission run not found: ${runId}`);
+  if (!isRecord(value) || value.runId !== runId || typeof value.repoRoot !== 'string' || !isAbsolute(value.repoRoot)
+    || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
+    || !isExecutionMode(value.executionMode) || !isBranchRetention(value.keepBranches)
+    || !Array.isArray(value.jobs) || !value.jobs.every(isPreparedJob)) throw new Error(`Invalid mission manifest: ${path}`);
+  const { repoRoot, createdAt, executionMode, keepBranches, jobs } = value;
+  if (new Set(jobs.map(({ jobId }) => jobId)).size !== jobs.length || jobs.some((job, index) => {
+    const { branchName, worktreePath } = jobPaths(root, runId, index);
+    return job.branchName !== branchName || job.worktreePath !== worktreePath || isWithin(worktreePath, repoRoot);
+  })) throw new Error(`Invalid job paths or IDs in mission manifest: ${path}`);
+  return { runId, repoRoot, createdAt, executionMode, keepBranches, jobs };
+}
+
+const procedureExcerptBytes = 8 * 1024;
+const procedureGuidance = [
+  'Follow explicit user instructions and locked governance rules.',
+  'Among instructions of equal authority, target repository conventions take precedence over generic external style advice.',
+  'Apply required skills and use optional skills only when relevant to this job and stage.',
+  'Report any missing or unreadable required procedure as missing and leave it incomplete.',
+];
+
+interface ProcedureLocation {
+  readonly root: string;
+  readonly path: string;
+  readonly worktreeBoundary?: string;
+}
+
+async function procedureExcerpt({ root, path, worktreeBoundary }: ProcedureLocation): Promise<string | undefined> {
+  if (!isWithin(path, root)) return undefined;
+  try {
+    const realRoot = await realpath(root);
+    if (worktreeBoundary !== undefined && !isWithin(realRoot, worktreeBoundary)) return undefined;
+    const file = await realpath(path);
+    if (!isWithin(file, realRoot)) return undefined;
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!(await handle.stat()).isFile()) return undefined;
+      const buffer = Buffer.alloc(procedureExcerptBytes + 1);
+      const { bytesRead } = await handle.read(buffer);
+      const excerpt = buffer.toString('utf8', 0, Math.min(bytesRead, procedureExcerptBytes)).trim();
+      return bytesRead > procedureExcerptBytes ? `${excerpt}\n[Excerpt truncated]` : excerpt;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+interface MissionProcedure<T extends SkillExtensionDefinition = SkillExtensionDefinition> {
+  readonly definition: T;
+  readonly origin?: PackOrigin;
+}
+
+interface ProcedureRoots {
+  readonly repoRoot: string;
+  readonly worktreePath: string;
+}
+
+function procedureLocation({ definition, origin }: MissionProcedure, roots: ProcedureRoots): ProcedureLocation | undefined {
+  const { repoRoot, worktreePath } = roots;
+  const packDir = origin?.packDir;
+  const sourceRoot = resolve(packDir ?? repoRoot);
+  const repoOverlay = origin?.scope === 'repo' && origin.source === 'repo:overlay';
+  const path = resolve(sourceRoot, definition.path);
+  const sourcePath = repoOverlay && sourceRoot === worktreePath && isWithin(path, repoRoot)
+    ? resolve(worktreePath, relative(repoRoot, path)) : path;
+  if (!isWithin(sourcePath, sourceRoot)) return undefined;
+  const root = packDir === undefined || (repoOverlay && sourceRoot === repoRoot) ? worktreePath : sourceRoot;
+  return { root, path: resolve(root, relative(sourceRoot, sourcePath)),
+    ...(isWithin(root, worktreePath) ? { worktreeBoundary: worktreePath } : {}) };
+}
+
+async function renderProcedure(
+  procedure: MissionProcedure, roots: ProcedureRoots, kind: 'Convention' | 'Skill', includeExcerpt = true,
+): Promise<string> {
+  const { id, stage, description, required } = procedure.definition;
+  const requirement = kind === 'Skill' ? (required ? ', required' : ', optional') : '';
+  const label = `${kind} ${id} [${stage}${requirement}]${description ? ` (${description})` : ''}`;
+  const location = procedureLocation(procedure, roots);
+  const excerpt = location === undefined ? undefined : await procedureExcerpt(location);
+  if (location === undefined || excerpt === undefined) return `${label}: missing or unreadable`;
+  return `${label}: ${location.path}${includeExcerpt && excerpt ? `\n\n${excerpt}` : ''}`;
+}
+
+function skillAudience(skill: SkillExtensionDefinition): 'builder' | 'verifier' | 'both' | 'candidate' | undefined {
+  if (skill.stage === 'scout') return undefined;
+  if (skill.stage === 'pre-build') return 'builder';
+  if (skill.stage === 'post-build' || skill.stage === 'pre-pr') return 'verifier';
+  if (!('name' in skill) || typeof skill.name !== 'string') return 'both';
+  const name = skill.name.toLowerCase();
+  if (/(^|[-_.])(?:code[-_.]?)?(?:review|verify|verification)($|[-_.])/.test(name)) return 'verifier';
+  if (/(^|[-_.])(?:build|clean[-_.]?up|implement|implementation)($|[-_.])/.test(name)) return 'builder';
+  return 'candidate';
+}
+
+function matchesMissionRepo(repoRoot: string, repoMatch: string | undefined): boolean {
+  return repoMatch === undefined || matchesPolicyPattern(repoMatch, repoRoot) || matchesPolicyPattern(repoMatch, basename(repoRoot));
+}
+
+function missionProcedures<T extends SkillExtensionDefinition>(
+  repoRoot: string, extensions: readonly T[] = [], policy: readonly WithOrigin<T>[] = [],
+): MissionProcedure<T>[] {
+  return [
+    ...extensions.map((definition) => ({ definition })),
+    ...policy.filter(({ repoMatch }) => matchesMissionRepo(repoRoot, repoMatch))
+      .map((definition) => ({ definition, origin: definition.origin })),
+  ];
+}
+
+async function preparedPrompts(job: AgentJobSpec, options: PrepareMissionOptions, policy: ResolvedPolicySet | undefined, roots: ProcedureRoots, focus: string) {
+  const { repoRoot, worktreePath } = roots;
+  const task = job.prompt ?? job.id;
+  const extensions = resolveRepoExtensions(worktreePath, {
+    version: 1, workflows: [], skills: [], conventions: [], ...options.extensions,
+  }, repoRoot);
+  const conventions = [];
+  for (const convention of missionProcedures(repoRoot, extensions.conventions, policy?.conventions)) {
+    conventions.push({ stage: convention.definition.stage, text: await renderProcedure(convention, roots, 'Convention') });
+  }
+  const builderSkills: string[] = [];
+  const verifierSkills: string[] = [];
+  for (const skill of missionProcedures(repoRoot, extensions.skills, policy?.skills)) {
+    const audience = skillAudience(skill.definition);
+    if (audience === undefined) continue;
+    const text = await renderProcedure(skill, roots, 'Skill', audience !== 'candidate');
+    if (audience !== 'verifier') builderSkills.push(text);
+    if (audience !== 'builder') verifierSkills.push(text);
+  }
+  const criteria = (policy?.reviewCriteria ?? []).map(({ id, title, description, severity }) =>
+    `- [${severity}] ${title} (${id}): ${description}`);
+  const builderPrompt = [
+    `Implement job ${job.id} in ${worktreePath}.`, `Task: ${task}`, focus,
+    'Make the smallest change that fulfills the task. Leave the changes in this worktree for verification and finalization.',
+    'Keep edits inside this worktree. Do not push or open a pull request.',
+    options.pstackState?.enabled
+      ? 'pstack is enabled. Follow its build and verification guidance when available.'
+      : 'pstack is disabled. Follow repository conventions and the mission gate.',
+    ...procedureGuidance,
+    ...builderSkills,
+    ...conventions.filter(({ stage }) => stage !== 'pre-pr').map(({ text }) => text),
+  ].filter(Boolean).join('\n\n');
+  const verifierPrompt = [
+    `Independently review job ${job.id} in ${worktreePath}.`, `Task: ${task}`, focus,
+    'Inspect the diff and mission gate evidence. Keep the worktree read-only. Flag unmet blocking criteria and unintended changes.',
+    ...procedureGuidance,
+    ...verifierSkills,
+    ...conventions.map(({ text }) => text),
+    ...criteria,
+    'Cite concrete evidence from the diff or gate results for applied repository procedures and convention compliance in your summary.',
+    'Return a JSON object with verdict ("approve" or "reject"), summary, and an array of blockingReasons.',
+  ].filter(Boolean).join('\n\n');
+  return { builderPrompt, verifierPrompt };
+}
+
+function requiredWorkflows(repoRoot: string, definitions: readonly WorkflowHookDefinition[]): PlannedWorkflow[] {
+  const workflows: PlannedWorkflow[] = [];
+  for (const { id, stage, command, required, repoMatch } of definitions) {
+    if (!required || stage === 'pre-build' || !matchesMissionRepo(repoRoot, repoMatch)) continue;
+    workflows.push({ kind: 'workflow', id, stage, command });
+  }
+  return workflows;
+}
+
+function selectMissionVerifier(options: PrepareMissionOptions, builder: AgentTarget, reviewer: AgentTarget): AgentTarget {
+  if (builder.id !== reviewer.id) return reviewer;
+  const { strategy, targets } = options.routing;
+  const roles = strategy.kind === 'by-role' ? strategy.roles : undefined;
+  if (options.verifierTarget === undefined && (roles?.review !== builder.id || options.requireDistinctVerifier)) {
+    const alternate = targets.find(({ id }) => id !== builder.id && id === roles?.verify)
+      ?? targets.find(({ id }) => id !== builder.id);
+    if (alternate !== undefined) return alternate;
+  }
+  if (options.requireDistinctVerifier) throw new Error('Mission preparation requires an independent verifier distinct from the builder');
+  return reviewer;
+}
+
+export async function prepareMission(options: PrepareMissionOptions): Promise<PreparedMissionRun> {
+  const { executionMode = 'headless', keepBranches = 'verified-only', baseRef = 'HEAD', routing, jobs } = options;
+  if (!isExecutionMode(executionMode) || !isBranchRetention(keepBranches)) throw new Error('Invalid mission mode or branch retention');
+  if (jobs.some(({ id }) => !id.trim()) || new Set(jobs.map(({ id }) => id)).size !== jobs.length) throw new Error('Invalid or duplicate mission job ID');
+  const repoRoot = await realpath(await gitWorktreeRoot(options.repoRoot));
+  const cacheRoot = await canonicalPath(resolve(options.cacheRoot ?? resolveCacheRoot()));
+  const runId = randomUUID();
+  const worktreeDir = dirname(jobPaths(cacheRoot, runId, 0).worktreePath);
+  const path = manifestPath(cacheRoot, runId);
+  await Promise.all([assertCacheDirectory(worktreeDir), assertCacheDirectory(dirname(path))]);
+  const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
+  const builders = options.builderTarget ? jobs.map((job) => ({ job, target: options.builderTarget }))
+    : routeJobs(routing, jobs, options.routingOverrides);
+  const reviewers = options.verifierTarget ? jobs.map(() => options.verifierTarget)
+    : routeJobs(routing, jobs.map((job) => ({ ...job, role: 'review' }))).map(({ target }) => target);
+  const preparedJobs: PreparedMissionJob[] = [];
+  const created: ReturnType<typeof jobPaths>[] = [];
+  await ensureDir(worktreeDir);
+  return withRepositoryWorktrees(cacheRoot, repoRoot, async () => {
+    try {
+      for (const [index, { job, target }] of builders.entries()) {
+        const reviewer = reviewers[index];
+        if (target === undefined || reviewer === undefined) throw new Error(`Missing mission target for ${job.id}`);
+        const verifierTarget = selectMissionVerifier(options, target, reviewer);
+        const sourceCwd = await realpath(resolve(repoRoot, job.cwd ?? '.'));
+        if (!isWithin(sourceCwd, repoRoot)) throw new Error(`Mission job ${job.id} cwd is outside the repository`);
+        const folder = relative(repoRoot, sourceCwd);
+        const paths = jobPaths(cacheRoot, runId, index);
+        await execGit(repoRoot, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-b', paths.branchName, paths.worktreePath, baseSha]);
+        created.push(paths);
+        const policy = await options.resolveJobPolicy?.(paths.worktreePath) ?? options.policy;
+        const gateCommands: MissionGateCommand[] = [{ kind: 'check' }];
+        const mode = options.testMode ?? (policy?.tests.unit === undefined ? undefined : 'unit');
+        if (mode !== undefined) {
+          gateCommands.push({ kind: 'test', mode, requireConfigured: Object.hasOwn(policy?.tests ?? {}, mode) });
+        }
+        gateCommands.push(...requiredWorkflows(repoRoot, policy?.workflows ?? []));
+        preparedJobs.push({
+          jobId: job.id, ...paths, baseSha, builderTarget: target, verifierTarget,
+          ...await preparedPrompts(job, options, policy, { repoRoot, worktreePath: paths.worktreePath }, folder ? `Focus on ${folder} within the worktree.` : ''),
+          gateCommands,
+        });
+      }
+      const run: PreparedMissionRun = { runId, repoRoot, createdAt: new Date().toISOString(), executionMode, keepBranches, jobs: preparedJobs };
+      await writeJsonAtomic(path, run);
+      return run;
+    } catch (error) {
+      const failures: unknown[] = [];
+      for (const { branchName, worktreePath } of created) {
+        try {
+          await execGit(repoRoot, ['worktree', 'remove', '--force', '--', worktreePath]);
+          await execGit(repoRoot, ['branch', '-D', '--', branchName]);
+        } catch (cause) {
+          failures.push(cause);
+        }
+      }
+      if (failures.length) throw new AggregateError([error, ...failures], 'Mission preparation and worktree rollback failed');
+      throw error;
+    }
+  });
+}
+
+interface CommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+type MissionCommandExecutor = (command: HarnessCommandSpec & { readonly env?: NodeJS.ProcessEnv }) => Promise<CommandResult>;
+
+interface MissionJobKey {
+  readonly cacheRoot: string;
+  readonly runId: string;
+  readonly jobId: string;
+}
+
+export interface MissionGateOptions extends MissionJobKey {
+  readonly svegaBin?: string;
+  readonly svegaArgs?: readonly string[];
+  readonly executor?: MissionCommandExecutor;
+  readonly gateVerifier?: (input: { readonly jobId: string; readonly worktreePath: string; readonly baseSha: string }) =>
+    Promise<{ readonly passed: boolean; readonly summary?: string }>;
+  readonly runTestMode?: (worktreePath: string, mode: TestRunMode, requireConfigured?: boolean) =>
+    Promise<Pick<TestRunResult, 'exitCode' | 'stdout' | 'stderr'> | undefined>;
+  readonly postCheckWorkflows?: readonly WorkflowHookDefinition[];
+  readonly trustStatus?: TrustStatus;
+  readonly authorizeWorkflows?: (job: PreparedMissionJob, workflows: readonly PlannedWorkflow[]) => Promise<TrustStatus>;
+}
+
+export interface MissionGateCheck {
+  readonly id: string;
+  readonly status: 'pass' | 'fail' | 'blocked';
+  readonly command?: HarnessCommandSpec;
+  readonly exitCode?: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly summary?: string;
+}
+
+export interface MissionDiffSummary {
+  readonly baseSha: string;
+  readonly changedFiles: readonly string[];
+  readonly addedLines: number;
+}
+
+export interface MissionGateOutcome {
+  readonly runId: string;
+  readonly jobId: string;
+  readonly status: 'pass' | 'fail';
+  readonly checks: readonly MissionGateCheck[];
+  readonly diff: MissionDiffSummary;
+  readonly treeSha: string;
+}
+
+const executeCommand: MissionCommandExecutor = ({ command, args, cwd, stdin, env }) => new Promise((resolveResult) => {
+  const options = { cwd, env: withoutReceiptSigningKeys({ ...process.env, ...env }), timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024 };
+  const child = execFile(command, args, options, (error, stdout, stderr) => {
+    const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
+    resolveResult({ exitCode, stdout, stderr: stderr || error?.message || '' });
+  });
+  child.stdin?.on('error', () => undefined);
+  child.stdin?.end(stdin);
+});
+
+async function withMissionJob<T>(key: MissionJobKey, action: (context: {
+  readonly run: PreparedMissionRun;
+  readonly job: PreparedMissionJob;
+  readonly directory: string;
+  readonly cacheRoot: string;
+}) => Promise<T>): Promise<T> {
+  const root = await canonicalPath(resolve(key.cacheRoot));
+  const run = await loadPreparedMissionRun(root, key.runId);
+  const index = run.jobs.findIndex(({ jobId }) => jobId === key.jobId);
+  const job = run.jobs[index];
+  if (job === undefined) throw new Error(`Mission job not found: ${key.jobId}`);
+  const directory = join(root, 'runs', run.runId, `job-${index + 1}`);
+  await assertCacheDirectory(directory);
+  const lock = await acquireLock(directory, 'job');
+  try {
+    return await action({ run, job, directory, cacheRoot: root });
+  } finally {
+    await releaseLock(lock);
+  }
+}
+
+async function assertJobWorktree(run: PreparedMissionRun, job: PreparedMissionJob): Promise<void> {
+  if (await realpath(job.worktreePath) !== job.worktreePath || normalize(await gitWorktreeRoot(job.worktreePath)) !== job.worktreePath) {
+    throw new Error(`Mission worktree moved: ${job.worktreePath}`);
+  }
+  const [repoGitDir, jobGitDir, branch] = await Promise.all([
+    execGit(run.repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    execGit(job.worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    execGit(job.worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+  ]);
+  if (await realpath(repoGitDir.trimEnd()) !== await realpath(jobGitDir.trimEnd()) || branch.trimEnd() !== `refs/heads/${job.branchName}`) {
+    throw new Error(`Unexpected repository or branch for job ${job.jobId}`);
+  }
+  await execGit(job.worktreePath, ['merge-base', '--is-ancestor', job.baseSha, 'HEAD']);
+}
+
+const execFileAsync = promisify(execFile);
+
+async function withMissionSnapshot<T>(worktreePath: string, directory: string, use: (treeSha: string, index: string) => T | Promise<T>): Promise<T> {
+  const scratch = await mkdtemp(join(directory, 'index-'));
+  try {
+    const index = join(scratch, 'index');
+    const env = withoutReceiptSigningKeys({ ...process.env, GIT_INDEX_FILE: index });
+    const git = async (...args: string[]) => (await execFileAsync('git', args, { cwd: worktreePath, env })).stdout.trim();
+    const realIndex = (await execGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trimEnd();
+    await copyFile(realIndex, index);
+    const stagedTree = await git('write-tree');
+    await rm(index);
+    await git('read-tree', stagedTree);
+    await git('add', '--all', '--');
+    return await use(await git('write-tree'), index);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+function missionTreeSha(worktreePath: string, directory: string): Promise<string> {
+  return withMissionSnapshot(worktreePath, directory, (treeSha) => treeSha);
+}
+
+async function missionDiff(job: PreparedMissionJob, treeSha: string): Promise<MissionDiffSummary> {
+  const output = await execGit(job.worktreePath, [
+    'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', job.baseSha, treeSha, '--',
+  ]);
+  const changedFiles: string[] = [];
+  let addedLines = 0;
+  for (const row of output.split('\0').filter(Boolean)) {
+    const [, added, file] = /^([\d-]+)\t[\d-]+\t([\s\S]+)$/.exec(row) ?? [];
+    if (added === undefined || file === undefined) throw new Error('Invalid Git diff statistics');
+    changedFiles.push(file);
+    addedLines += added === '-' ? 0 : Number(added);
+  }
+  return { baseSha: job.baseSha, changedFiles: changedFiles.sort(), addedLines };
+}
+
+async function runGateCommand(
+  executor: MissionCommandExecutor, id: string, command: HarnessCommandSpec, env?: NodeJS.ProcessEnv,
+): Promise<MissionGateCheck> {
+  try {
+    const result = await executor(env === undefined ? command : { ...command, env });
+    return { id, status: result.exitCode === 0 ? 'pass' : 'fail', command, ...result };
+  } catch (error) {
+    return { id, status: 'fail', command, summary: errorMessage(error) };
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function runTrustedGateCommand(options: MissionGateOptions, trustStatus: TrustStatus | undefined, cwd: string, id: string, command: string): Promise<MissionGateCheck> {
+  if (trustStatus !== 'trusted') {
+    return Promise.resolve({ id, status: 'blocked', summary: 'Repository trust approval is required for this command.' });
+  }
+  const shellCommand = process.platform === 'win32'
+    ? { command: 'cmd.exe', args: ['/d', '/s', '/c', command], cwd }
+    : { command: 'sh', args: ['-c', command], cwd };
+  return runGateCommand(options.executor ?? executeCommand, id, shellCommand);
+}
+
+async function runPreparedCheck(
+  options: MissionGateOptions, job: PreparedMissionJob, command: Exclude<MissionGateCommand, PlannedWorkflow>, index: string,
+): Promise<MissionGateCheck> {
+  const { jobId, baseSha, worktreePath: cwd } = job;
+  if (command.kind === 'check' && options.gateVerifier) {
+    try {
+      const { passed, summary } = await options.gateVerifier({ jobId, baseSha, worktreePath: cwd });
+      return { id: 'check', status: passed ? 'pass' : 'fail', ...(summary === undefined ? {} : { summary }) };
+    } catch (error) {
+      return { id: 'check', status: 'fail', summary: errorMessage(error) };
+    }
+  }
+  const args = command.kind === 'check' ? ['check', '--base', baseSha] : ['test', '--mode', command.mode];
+  const invocation = { command: options.svegaBin ?? 'svega', args: [...(options.svegaArgs ?? []), ...args], cwd };
+  if (command.kind === 'test' && options.runTestMode !== undefined) {
+    try {
+      const result = await options.runTestMode(cwd, command.mode, command.requireConfigured);
+      if (result !== undefined) {
+        const { exitCode, stdout, stderr } = result;
+        return { id: 'test', status: exitCode === 0 ? 'pass' : 'fail', command: invocation, exitCode, stdout, stderr };
+      }
+      if (command.requireConfigured) {
+        return { id: 'test', status: 'fail', summary: `No test command for mode "${command.mode}" in the job policy.` };
+      }
+    } catch (error) {
+      return { id: 'test', status: 'fail', command: invocation, summary: errorMessage(error) };
+    }
+  }
+  return runGateCommand(options.executor ?? executeCommand, command.kind, invocation,
+    command.kind === 'check' ? { GIT_INDEX_FILE: index } : undefined);
+}
+
+export async function runMissionGate(options: MissionGateOptions): Promise<MissionGateOutcome> {
+  return withMissionJob(options, async ({ run, job, directory }) => {
+    if (await readJsonIfExists(join(directory, 'finalization.json')) !== undefined) {
+      throw new Error('Mission job finalization already started');
+    }
+    const path = join(directory, 'gate.json');
+    await rm(path, { force: true });
+    await assertJobWorktree(run, job);
+    const { checks, initialTree } = await withMissionSnapshot(job.worktreePath, directory, async (initialTree, index) => {
+      const checks: MissionGateCheck[] = [];
+      const workflows = new Map<string, PlannedWorkflow>();
+      for (const workflow of requiredWorkflows(run.repoRoot, options.postCheckWorkflows ?? [])) {
+        workflows.set(`${workflow.stage}:${workflow.id}`, workflow);
+      }
+      for (const command of job.gateCommands) {
+        if (command.kind === 'workflow') workflows.set(`${command.stage}:${command.id}`, command);
+        else checks.push(await runPreparedCheck(options, job, command, index));
+      }
+      const trustStatus = workflows.size > 0 && options.authorizeWorkflows !== undefined
+        ? await options.authorizeWorkflows(job, [...workflows.values()]) : options.trustStatus;
+      for (const stage of ['post-build', 'pre-pr']) {
+        for (const [id, workflow] of workflows) {
+          if (workflow.stage === stage) checks.push(await runTrustedGateCommand(options, trustStatus, job.worktreePath, id, workflow.command));
+        }
+      }
+      return { checks, initialTree };
+    });
+    await assertJobWorktree(run, job);
+    const treeSha = await missionTreeSha(job.worktreePath, directory);
+    if (treeSha !== initialTree) checks.push({ id: 'worktree-integrity', status: 'fail', summary: 'The worktree changed during the gate.' });
+    const diff = await missionDiff(job, treeSha);
+    const outcome: MissionGateOutcome = {
+      runId: run.runId, jobId: job.jobId, status: checks.every(({ status }) => status === 'pass') ? 'pass' : 'fail', checks, diff, treeSha,
+    };
+    await writeJsonAtomic(path, outcome);
+    return outcome;
+  });
+}
+
+export type MissionVerdict = 'approve' | 'reject' | 'escalate';
+
+interface MissionCommitRequest extends PreparedMissionJob {
+  readonly repoRoot: string;
+  readonly message: string;
+}
+
+interface DraftPrRequest extends MissionCommitRequest {
+  readonly summary: string;
+  readonly commitSha: string;
+}
+
+export interface FinalizeMissionJobOptions extends MissionJobKey {
+  readonly verdict: MissionVerdict;
+  readonly summary: string;
+  readonly ownerId?: string;
+  readonly verifierId?: string;
+  readonly blockingReasons?: readonly string[];
+  readonly openDraftPr?: boolean;
+  readonly committer?: (request: MissionCommitRequest) => Promise<unknown>;
+  readonly prOpener?: (request: DraftPrRequest) => Promise<string>;
+  readonly onTrailEvent?: (entry: TrailEntry) => void | Promise<void>;
+}
+
+export interface MissionJobOutcome {
+  readonly runId: string;
+  readonly jobId: string;
+  readonly verdict: MissionVerdict;
+  readonly summary: string;
+  readonly blockingReasons: readonly string[];
+  readonly branchName: string;
+  readonly branchRetained: boolean;
+  readonly baseSha: string;
+  readonly headSha?: string;
+  readonly gateSummary: string;
+  readonly commitSha?: string;
+  readonly prUrl?: string;
+}
+
+type StoredMissionOutcome = Omit<MissionJobOutcome, 'baseSha' | 'gateSummary'>
+  & Partial<Pick<MissionJobOutcome, 'baseSha' | 'gateSummary'>>;
+
+interface FinalizationState<Outcome = MissionJobOutcome> {
+  readonly phase: 'committed' | 'pr-handled' | 'complete';
+  readonly outcome: Outcome;
+  readonly openDraftPr: boolean;
+  readonly timestamp: string;
+  readonly files?: readonly string[];
+}
+
+function isVerdict(value: unknown): value is MissionVerdict {
+  return value === 'approve' || value === 'reject' || value === 'escalate';
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string');
+}
+
+function isFinalizationState(value: unknown): value is FinalizationState<StoredMissionOutcome> {
+  if (!isRecord(value) || !isRecord(value.outcome)) return false;
+  const { outcome, phase, openDraftPr, timestamp, files } = value;
+  return (phase === 'committed' || phase === 'pr-handled' || phase === 'complete')
+    && typeof openDraftPr === 'boolean' && typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))
+    && (files === undefined || (isStringArray(files) && files.every(Boolean)))
+    && typeof outcome.runId === 'string' && typeof outcome.jobId === 'string' && typeof outcome.branchName === 'string'
+    && isVerdict(outcome.verdict) && typeof outcome.summary === 'string' && isStringArray(outcome.blockingReasons)
+    && typeof outcome.branchRetained === 'boolean' && (outcome.commitSha === undefined || typeof outcome.commitSha === 'string')
+    && (outcome.baseSha === undefined || typeof outcome.baseSha === 'string')
+    && (outcome.headSha === undefined || typeof outcome.headSha === 'string')
+    && (outcome.gateSummary === undefined || typeof outcome.gateSummary === 'string')
+    && (outcome.prUrl === undefined || typeof outcome.prUrl === 'string');
+}
+
+function summarizeGateChecks(gate: unknown): string {
+  if (!isRecord(gate) || !Array.isArray(gate.checks)) return '';
+  const checks: readonly unknown[] = gate.checks;
+  const passed: string[] = [];
+  for (const check of checks) {
+    if (!isRecord(check) || check.status !== 'pass' || typeof check.id !== 'string') continue;
+    const summary = typeof check.summary === 'string' ? check.summary.trim() : '';
+    passed.push(summary ? `${check.id}: ${summary}` : `${check.id}: passed`);
+  }
+  return passed.join('\n');
+}
+
+async function commitApprovedJob(
+  options: FinalizeMissionJobOptions, request: MissionCommitRequest, directory: string, gate: unknown,
+): Promise<string> {
+  if (!isRecord(gate) || gate.status !== 'pass' || gate.jobId !== options.jobId || gate.runId !== options.runId
+    || typeof gate.treeSha !== 'string') throw new Error('A passing mission gate is required before approval');
+  const { worktreePath, message } = request;
+  if (await missionTreeSha(worktreePath, directory) !== gate.treeSha) throw new Error('The worktree changed since the gate');
+  await execGit(worktreePath, ['read-tree', gate.treeSha]);
+  if ((await execGit(worktreePath, ['rev-parse', 'HEAD^{tree}'])).trim() !== gate.treeSha) {
+    if (options.committer) await options.committer(request);
+    else await execGit(worktreePath, ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '-m', message]);
+  }
+  if ((await execGit(worktreePath, ['rev-parse', 'HEAD^{tree}'])).trim() !== gate.treeSha
+    || await missionTreeSha(worktreePath, directory) !== gate.treeSha) throw new Error('The commit does not match the gated worktree');
+  return (await execGit(worktreePath, ['rev-parse', 'HEAD'])).trim();
+}
+
+async function openDraftPullRequest(request: DraftPrRequest): Promise<string> {
+  const { branchName, worktreePath: cwd, summary, message, commitSha } = request;
+  const existing = await executeCommand({ command: 'gh', args: ['pr', 'view', branchName, '--json', 'url,isDraft'], cwd });
+  if (existing.exitCode === 0) {
+    const result: unknown = JSON.parse(existing.stdout);
+    if (isRecord(result) && result.isDraft === true && typeof result.url === 'string') return result.url;
+    throw new Error(`Branch ${branchName} already has a pull request`);
+  }
+  await execGit(cwd, ['-c', 'core.hooksPath=/dev/null', 'push', 'origin', `${commitSha}:refs/heads/${branchName}`]);
+  const result = await executeCommand({
+    command: 'gh', args: ['pr', 'create', '--draft', '--head', branchName, '--title', message, '--body', summary], cwd,
+  });
+  if (result.exitCode !== 0) throw new Error(result.stderr || 'Draft pull request creation failed');
+  return result.stdout.trim();
+}
+
+async function removeFinalizedWorktree(run: PreparedMissionRun, job: PreparedMissionJob, retained: boolean): Promise<void> {
+  if ((await registeredWorktreePaths(run.repoRoot)).includes(job.worktreePath)) {
+    if (await canonicalPath(job.worktreePath) !== job.worktreePath) throw new Error(`Mission worktree moved: ${job.worktreePath}`);
+    await execGit(run.repoRoot, ['worktree', 'remove', '--force', '--', job.worktreePath]);
+  }
+  if (!retained) {
+    if (await branchExists(run.repoRoot, job.branchName)) await execGit(run.repoRoot, ['branch', '-D', '--', job.branchName]);
+  }
+}
+
+export async function finalizeMissionJob(options: FinalizeMissionJobOptions): Promise<MissionJobOutcome> {
+  if (!isVerdict(options.verdict) || !options.summary.trim()) throw new Error('Finalization requires a verdict and summary');
+  const { ownerId, verifierId } = options;
+  if (options.verdict === 'approve' && ownerId !== undefined && verifierId !== undefined && ownerId.trim() === verifierId.trim()) {
+    throw new Error('Mission approval requires an independent verifier distinct from the builder');
+  }
+  const blockingReasons = options.blockingReasons ?? [];
+  if (options.verdict === 'approve' && blockingReasons.length) throw new Error('Approved jobs cannot have blocking reasons');
+  return withMissionJob(options, async ({ run, job, directory, cacheRoot }) => {
+    const path = join(directory, 'finalization.json');
+    const outcomePath = join(directory, 'finalize.json');
+    const gatePath = join(directory, 'gate.json');
+    const previous = await readJsonIfExists(path);
+    if (previous !== undefined && (!isFinalizationState(previous) || previous.outcome.runId !== run.runId
+      || previous.outcome.jobId !== job.jobId || previous.outcome.branchName !== job.branchName)) {
+      throw new Error(`Invalid mission finalization record: ${path}`);
+    }
+    if (previous !== undefined && previous.outcome.verdict !== options.verdict) throw new Error('Mission finalization already started with a different verdict');
+    const { runId, repoRoot } = run;
+    const { jobId, branchName, baseSha } = job;
+    const request = { ...job, repoRoot, message: `Complete mission job ${jobId}` };
+    let state: FinalizationState;
+    if (previous !== undefined) {
+      const { outcome } = previous;
+      const gateSummary = outcome.gateSummary ?? summarizeGateChecks(await readJsonIfExists(gatePath).catch(() => undefined));
+      state = { ...previous, outcome: { ...outcome, baseSha, gateSummary,
+        ...(outcome.commitSha === undefined ? {} : { headSha: outcome.commitSha }) } };
+      if (state.phase === 'complete') {
+        if (outcome.baseSha === undefined) {
+          await writeJsonAtomic(outcomePath, state.outcome);
+          await writeJsonAtomic(path, state);
+        }
+        return state.outcome;
+      }
+    } else {
+      await assertJobWorktree(run, job);
+      const approved = options.verdict === 'approve';
+      const gate = approved ? await readJsonIfExists(gatePath) : await readJsonIfExists(gatePath).catch(() => undefined);
+      const commitSha = approved ? await commitApprovedJob(options, request, directory, gate) : undefined;
+      const diff = commitSha === undefined
+        ? await missionTreeSha(job.worktreePath, directory).then((tree) => missionDiff(job, tree)).catch(() => undefined)
+        : await missionDiff(job, commitSha);
+      const files = diff?.changedFiles;
+      state = {
+        phase: 'committed', timestamp: new Date().toISOString(),
+        openDraftPr: options.openDraftPr === true && approved && Boolean(files?.length),
+        ...(files === undefined ? {} : { files }),
+        outcome: {
+          runId, jobId, branchName, baseSha, verdict: options.verdict, summary: options.summary, blockingReasons,
+          gateSummary: summarizeGateChecks(gate),
+          branchRetained: run.keepBranches === 'all' || (approved && run.keepBranches === 'verified-only'),
+          ...(commitSha === undefined ? {} : { commitSha, headSha: commitSha }),
+        },
+      };
+      await writeJsonAtomic(path, state);
+    }
+    if (state.phase === 'committed') {
+      const { commitSha, summary } = state.outcome;
+      const prUrl = state.openDraftPr && commitSha !== undefined
+        ? await (options.prOpener ?? openDraftPullRequest)({ ...request, commitSha, summary }) : undefined;
+      if (state.openDraftPr && !prUrl?.trim()) throw new Error('Draft PR opener did not return a URL');
+      state = { ...state, phase: 'pr-handled', outcome: { ...state.outcome, ...(prUrl === undefined ? {} : { prUrl }) } };
+      await writeJsonAtomic(path, state);
+    }
+    const { outcome, timestamp, files } = state;
+    await withRepositoryWorktrees(cacheRoot, repoRoot, () => removeFinalizedWorktree(run, job, outcome.branchRetained));
+    const trailDirectory = join(dirname(directory), 'outcomes');
+    await assertCacheDirectory(trailDirectory);
+    const entry: TrailEntry = {
+      timestamp, jobId, runId, targetId: job.verifierTarget.id, status: outcome.verdict === 'approve' ? 'succeeded' : 'failed',
+      ...(files === undefined ? {} : { files }),
+      summary: [outcome.summary, ...outcome.blockingReasons].join('\n'),
+    };
+    const recorded = (await readOutcomeTrail(trailDirectory)).some((item) => item.jobId === jobId && item.timestamp === timestamp);
+    if (!recorded) await appendOutcomeTrail(trailDirectory, entry);
+    await writeJsonAtomic(outcomePath, outcome);
+    await writeJsonAtomic(path, { ...state, phase: 'complete' });
+    if (!recorded) await options.onTrailEvent?.(entry);
+    return outcome;
+  });
+}
+
+export interface RunMissionOptions extends Omit<PrepareMissionOptions, 'executionMode'>,
+  Omit<MissionGateOptions, keyof MissionJobKey>, Omit<FinalizeMissionJobOptions, keyof MissionJobKey | 'verdict' | 'summary' | 'blockingReasons'> {
+  readonly executionMode?: 'headless';
+  readonly maxFixRounds?: number;
+}
+
+export interface MissionAttempt {
+  readonly round: number;
+  readonly builderTargetId: string;
+  readonly stage: 'builder' | 'gate' | 'verifier';
+  readonly approved: boolean;
+  readonly summary: string;
+  readonly blockingReasons: readonly string[];
+  readonly gate?: MissionGateOutcome;
+}
+
+export type HeadlessMissionJobOutcome = MissionJobOutcome & { readonly attempts: readonly MissionAttempt[] } & (
+  | { readonly finalized: true }
+  | { readonly finalized: false; readonly error: string }
+);
+
+export interface MissionReport {
+  readonly runId: string;
+  readonly repoRoot: string;
+  readonly status: 'pass' | 'fail';
+  readonly jobs: readonly HeadlessMissionJobOutcome[];
+}
+
+function parseReview(stdout: string): Pick<MissionAttempt, 'approved' | 'summary' | 'blockingReasons'> {
+  const text = stdout.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
+  let value: unknown;
+  try {
+    value = JSON.parse(fenced?.[1] ?? text);
+  } catch (cause) {
+    throw new Error('Verifier did not return a JSON verdict', { cause });
+  }
+  if (!isRecord(value) || (value.verdict !== 'approve' && value.verdict !== 'reject')
+    || typeof value.summary !== 'string' || !value.summary.trim()
+    || (value.blockingReasons !== undefined && !isStringArray(value.blockingReasons))) {
+    throw new Error('Verifier returned an invalid verdict');
+  }
+  const blockingReasons = value.blockingReasons ?? [];
+  return { approved: value.verdict === 'approve' && blockingReasons.length === 0, summary: value.summary, blockingReasons };
+}
+
+async function runMissionAttempt(
+  options: RunMissionOptions, key: MissionJobKey, job: PreparedMissionJob, target: AgentTarget, round: number, feedback: string,
+): Promise<MissionAttempt> {
+  const executor = options.executor ?? executeCommand;
+  const builderTargetId = target.id;
+  let stage: MissionAttempt['stage'] = 'builder';
+  let gate: MissionGateOutcome | undefined;
+  try {
+    const builderPrompt = feedback ? `${job.builderPrompt}\n\nFix the previous round's blocking issues:\n${feedback}` : job.builderPrompt;
+    const build = await executor(buildHarnessCommand(target, builderPrompt, job.worktreePath));
+    if (build.exitCode !== 0) throw new Error(`Builder exited ${build.exitCode}: ${(build.stderr || build.stdout).slice(-2000)}`);
+    stage = 'gate';
+    gate = await runMissionGate({ ...options, ...key });
+    if (gate.status === 'fail') {
+      const blockingReasons = gate.checks.filter(({ status }) => status !== 'pass').map(({ id, exitCode, summary, stderr, stdout }) =>
+        `${id}: ${summary || stderr?.slice(-2000) || stdout?.slice(-2000) || `exit ${exitCode ?? 'unknown'}`}`);
+      return { round, builderTargetId, stage, approved: false, summary: 'Deterministic gate failed', blockingReasons, gate };
+    }
+    stage = 'verifier';
+    const evidence = JSON.stringify({ diff: gate.diff, passedChecks: gate.checks.map(({ id }) => id) });
+    const command = buildHarnessCommand(job.verifierTarget, `${job.verifierPrompt}\n\nMission gate evidence:\n${evidence}`, job.worktreePath);
+    const reviewCommand = job.verifierTarget.harness === 'codex'
+      ? { ...command, args: command.args.map((arg) => arg === 'workspace-write' ? 'read-only' : arg) } : command;
+    const result = await executor(reviewCommand);
+    if (result.exitCode !== 0) throw new Error(`Verifier exited ${result.exitCode}: ${result.stderr.slice(-2000)}`);
+    const review = parseReview(result.stdout);
+    const reviewedTree = gate.treeSha;
+    await withMissionJob(key, async ({ run, directory }) => {
+      await assertJobWorktree(run, job);
+      if (await missionTreeSha(job.worktreePath, directory) !== reviewedTree) throw new Error('The worktree changed during independent review');
+    });
+    return { round, builderTargetId, stage, ...review, gate };
+  } catch (error) {
+    const summary = errorMessage(error);
+    return { round, builderTargetId, stage, approved: false, summary, blockingReasons: [], ...(gate === undefined ? {} : { gate }) };
+  }
+}
+
+async function runHeadlessJob(
+  options: RunMissionOptions, job: PreparedMissionJob, key: MissionJobKey, maxFixRounds: number,
+): Promise<HeadlessMissionJobOutcome> {
+  const attempts: MissionAttempt[] = [];
+  const escalation = options.routing.escalation;
+  const alternate = options.routing.targets.find(({ id }) => id === escalation?.target
+    && (!options.requireDistinctVerifier || id !== job.verifierTarget.id));
+  let verdict: MissionVerdict = 'escalate';
+  let summary = 'Mission fix rounds exhausted';
+  let blockingReasons: readonly string[] = [];
+  let feedback = '';
+  for (let round = 0; round <= maxFixRounds; round++) {
+    const target = escalation && alternate && round >= escalation.afterFailures ? alternate : job.builderTarget;
+    const attempt = await runMissionAttempt(options, key, job, target, round + 1, feedback);
+    attempts.push(attempt);
+    if (attempt.approved) {
+      verdict = 'approve';
+      summary = attempt.summary;
+      blockingReasons = [];
+      break;
+    }
+    blockingReasons = [attempt.summary, ...attempt.blockingReasons];
+    feedback = blockingReasons.join('\n');
+  }
+  try {
+    const outcome = await finalizeMissionJob({ ...options, ...key, verdict, summary, blockingReasons });
+    return { ...outcome, attempts, finalized: true };
+  } catch (error) {
+    const message = errorMessage(error);
+    return {
+      runId: key.runId, jobId: key.jobId, verdict: 'escalate', summary: 'Mission finalization failed',
+      blockingReasons: [...blockingReasons, message], branchName: job.branchName, branchRetained: await branchExists(options.repoRoot, job.branchName),
+      baseSha: job.baseSha, gateSummary: summarizeGateChecks(attempts.at(-1)?.gate),
+      attempts, finalized: false, error: message,
+    };
+  }
+}
+
+async function branchExists(repoRoot: string, branchName: string): Promise<boolean> {
+  const ref = `refs/heads/${branchName}`;
+  return (await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', ref])).split('\n').includes(ref);
+}
+
+export async function runMission(options: RunMissionOptions): Promise<MissionReport> {
+  const { maxFixRounds = 1, cacheRoot = resolveCacheRoot() } = options;
+  if (!Number.isSafeInteger(maxFixRounds) || maxFixRounds < 0) throw new Error('Mission fix rounds must be a non-negative integer');
+  const { escalation, targets } = options.routing;
+  if (escalation && (!Number.isSafeInteger(escalation.afterFailures) || escalation.afterFailures < 1
+    || !targets.some(({ id }) => id === escalation.target))) throw new Error('Invalid mission escalation policy');
+  const run = await prepareMission({ ...options, cacheRoot, executionMode: 'headless' });
+  const jobs: HeadlessMissionJobOutcome[] = [];
+  for (const job of run.jobs) jobs.push(await runHeadlessJob(options, job, { cacheRoot, runId: run.runId, jobId: job.jobId }, maxFixRounds));
+  return { runId: run.runId, repoRoot: run.repoRoot, status: jobs.every(({ verdict }) => verdict === 'approve') ? 'pass' : 'fail', jobs };
+}
+
+export function formatMissionReportText(report: MissionReport): string {
+  return [`Mission ${report.runId} ${report.status}`, ...report.jobs.flatMap((job) => [
+    `- ${job.jobId} ${job.verdict} (${job.attempts.length} rounds) — ${job.summary}`,
+    ...job.blockingReasons.map((reason) => `  ${reason}`),
+    ...(job.prUrl === undefined ? [] : [`  Draft PR ${job.prUrl}`]),
+  ])].join('\n');
+}

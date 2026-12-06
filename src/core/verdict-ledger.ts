@@ -1,0 +1,928 @@
+import { execFile } from 'node:child_process';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import ts from 'typescript';
+import type {
+  CachePaths, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding, VerdictAuthPolicy, VerdictRecord,
+} from '../types.js';
+import { readJsonIfExists, writeJsonAtomic } from './cache.js';
+import { execGit } from './git.js';
+import { acquireLock, releaseLock } from './lock.js';
+import { computeConfigHash } from './trust.js';
+
+const execFileAsync = promisify(execFile);
+
+export async function resolveCommit(worktreeRoot: string, ref: string): Promise<string> {
+  return (await execGit(worktreeRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
+}
+
+export async function computeGitPatchId(worktreeRoot: string, baseRef: string, headRef = 'HEAD'): Promise<string> {
+  const [base, head] = await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+  const options = { cwd: worktreeRoot, maxBuffer: 64 * 1024 * 1024 };
+  const { stdout: diff } = await execFileAsync('git', [
+    'diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+    '--src-prefix=a/', '--dst-prefix=b/', `${base}..${head}`, '--',
+  ], { ...options, encoding: 'buffer' });
+  if (diff.length === 0) return 'empty';
+
+  const patch = execFileAsync('git', ['patch-id', '--stable'], options);
+  const input = patch.child.stdin;
+  if (input === null) throw new Error('Git patch-id has no input stream');
+  const [{ stdout }] = await Promise.all([patch, pipeline([diff], input)]);
+  const patchId = /^([a-f0-9]{40}) [a-f0-9]{40}\s*$/.exec(stdout)?.[1];
+  if (patchId === undefined) throw new Error('Git did not return a stable patch ID');
+  return patchId;
+}
+
+export async function computeDeltaFingerprint(worktreeRoot: string, baseRef: string, headRef = 'HEAD'): Promise<string> {
+  const [base, head] = await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+  const { stdout: diff } = await execFileAsync('git', [
+    'diff', '--raw', '-z', '--no-abbrev', '--no-color', '--no-renames', '--ignore-submodules=none',
+    '--end-of-options', `${base}..${head}`, '--',
+  ], { cwd: worktreeRoot, maxBuffer: 64 * 1024 * 1024, encoding: 'latin1' });
+  if (diff.length === 0) return 'empty';
+
+  const fields = diff.split('\0');
+  const entries = [];
+  for (let index = 0; index < fields.length - 1; index += 2) {
+    const metadata = fields[index] ?? '';
+    const path = fields[index + 1];
+    const match = /^:(\d{6}) (\d{6}) ([a-f0-9]+) ([a-f0-9]+) ([A-Z]\d*)$/.exec(metadata);
+    if (match === null || !path) throw new Error('Invalid Git raw diff output');
+    const [, oldMode, newMode, oldBlob, newBlob, status] = match;
+    entries.push({ path, oldMode, newMode, oldBlob, newBlob, status });
+  }
+  entries.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+  return `v2:${createHash('sha256').update(JSON.stringify(entries)).digest('hex')}`;
+}
+
+interface ChangedPath {
+  readonly before?: string;
+  readonly after?: string;
+  readonly afterIsGitlink?: boolean;
+}
+
+export async function changedPaths(worktreeRoot: string, range: string): Promise<ChangedPath[]> {
+  const output = await execGit(worktreeRoot, [
+    'diff', '--raw', '-z', '--find-renames', '--ignore-submodules=none', '--end-of-options', range, '--',
+  ]);
+  const entries = output.split('\0');
+  const changes: ChangedPath[] = [];
+  for (let index = 0; index < entries.length - 1;) {
+    const metadata = entries[index++] ?? '';
+    const [, mode, status] = /^:\d{6} (\d{6}) [a-f0-9]+ [a-f0-9]+ ([A-Z])\d*$/.exec(metadata) ?? [];
+    const name = entries[index++];
+    if (!name || !status) throw new Error('Invalid Git raw diff output');
+    const afterIsGitlink = mode === '160000';
+    if (status === 'R' || status === 'C') {
+      const after = entries[index++];
+      if (!after) throw new Error('Git rename has no destination');
+      changes.push({ before: name, after, afterIsGitlink });
+    } else if (status === 'A') {
+      changes.push({ after: name, afterIsGitlink });
+    } else if (status === 'D') {
+      changes.push({ before: name });
+    } else {
+      changes.push({ before: name, after: name, afterIsGitlink });
+    }
+  }
+  return changes;
+}
+
+export async function readRevisionFile(worktreeRoot: string, sha: string, path: string | undefined): Promise<string> {
+  return path === undefined ? '' : execGit(worktreeRoot, ['show', `${sha}:${path}`]);
+}
+
+function hasRuntimeSkip(callback: ts.ArrowFunction | ts.FunctionExpression): boolean {
+  const context = callback.parameters[0]?.name;
+  const names = new Set(['t', 'context']);
+  if (context !== undefined && ts.isIdentifier(context)) names.add(context.text);
+  const visit = (node: ts.Node): boolean => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const { expression, name } = node.expression;
+      if (name.text === 'skip' && ts.isIdentifier(expression) && names.has(expression.text)) return true;
+    }
+    return ts.forEachChild(node, (child) => visit(child) || undefined) === true;
+  };
+  return visit(callback.body);
+}
+
+const disabledTestModifiers = new Set(['skip', 'todo', 'only']);
+const testFunctions = new Set(['test', 'it', 'describe', 'suite']);
+
+function testOptionsDisable(argument: ts.Expression): boolean {
+  return ts.isObjectLiteralExpression(argument) && argument.properties.some((property) =>
+    ts.isPropertyAssignment(property) && ['skip', 'todo'].includes(propertyName(property.name) ?? '')
+    && property.initializer.kind === ts.SyntaxKind.TrueKeyword);
+}
+
+function testCases(path: string, contents: string): { runnable: string[]; disabled: string[] } {
+  const runnable: string[] = [];
+  const disabled: string[] = [];
+  const file = ts.createSourceFile(path, contents, ts.ScriptTarget.Latest);
+  const visit = (node: ts.Node, enclosingRuns: boolean): void => {
+    let runs = enclosingRuns;
+    if (ts.isCallExpression(node)) {
+      let callee = node.expression;
+      const modifiers: string[] = [];
+      while (ts.isPropertyAccessExpression(callee)) {
+        modifiers.push(callee.name.text);
+        callee = callee.expression;
+      }
+      if (ts.isIdentifier(callee) && testFunctions.has(callee.text)) {
+        const title = node.arguments[0];
+        const name = title === undefined ? callee.text : ts.isStringLiteralLike(title) ? title.text : title.getText(file);
+        const isTest = callee.text === 'test' || callee.text === 'it';
+        const invalid = modifiers.some((modifier) => disabledTestModifiers.has(modifier))
+          || node.arguments.some(testOptionsDisable)
+          || (isTest && node.arguments.some((arg) => (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) && hasRuntimeSkip(arg)));
+        if (invalid) disabled.push(name);
+        runs = runs && !invalid;
+        if (isTest && runs) runnable.push(name);
+      }
+    }
+    ts.forEachChild(node, (child) => visit(child, runs));
+  };
+  visit(file, true);
+  return { runnable, disabled };
+}
+
+function removedEntries(before: readonly string[], after: readonly string[]): string[] {
+  const available = new Map<string, number>();
+  for (const entry of after) available.set(entry, (available.get(entry) ?? 0) + 1);
+  return before.filter((entry) => {
+    const count = available.get(entry) ?? 0;
+    if (count === 0) return true;
+    available.set(entry, count - 1);
+    return false;
+  });
+}
+
+const testFile = /\.(?:test|spec)\.[^/]+$/;
+const suppression = /\beslint-disable\b|@ts-(?:ignore|expect-error|nocheck)\b/;
+const tsconfigFile = /^tsconfig[^/]*\.json$/;
+const policyFile = /^(?:\.svega\.json|svega-pack\.json|\.dependency-cruiser\..+)$/;
+const workflowFile = /^\.github\/workflows\//;
+
+function isPolicyFile(path: string): boolean {
+  const name = basename(path);
+  return policyFile.test(name) || tsconfigFile.test(name) || /^scripts\/self-gate\.[^/]+$/.test(path);
+}
+
+export function isGateConfigPath(path: string): boolean {
+  return isPolicyFile(path) || isCheckFile(path) || path.startsWith('.github/actions/');
+}
+const policyCollections = new Set([
+  'checks', 'rules', 'requiredChecks', 'requiredRules', 'forbidden', 'allowed',
+  'blockedCommands', 'protectedPaths', 'reviewCriteria',
+]);
+
+function propertyName(node: ts.PropertyName | undefined): string | undefined {
+  if (node !== undefined && (ts.isIdentifier(node) || ts.isStringLiteralLike(node))) return node.text;
+  return undefined;
+}
+
+function ruleName(node: ts.Expression): string | undefined {
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (!ts.isObjectLiteralExpression(node)) return undefined;
+  for (const property of node.properties) {
+    if (!ts.isPropertyAssignment(property)) continue;
+    if (['id', 'name'].includes(propertyName(property.name) ?? '') && ts.isStringLiteralLike(property.initializer)) {
+      return property.initializer.text;
+    }
+  }
+  return undefined;
+}
+
+function policySignals(path: string, contents: string): { weakened: string[]; enforced: string[] } {
+  const weakened: string[] = [];
+  const enforced: string[] = [];
+  const source = path.endsWith('.json') ? `(${contents}\n)` : contents;
+  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest);
+  const visit = (node: ts.Node, scope = ''): void => {
+    if (ts.isPropertyAssignment(node)) {
+      const name = propertyName(node.name);
+      const value = node.initializer;
+      const setting = scope === '' ? name : `${scope}.${name}`;
+      if ((name === 'disabled' && value.kind === ts.SyntaxKind.TrueKeyword)
+        || (name === 'strict' && value.kind === ts.SyntaxKind.FalseKeyword)
+        || (name === 'policyPreset' && ts.isStringLiteralLike(value) && value.text === 'off')) {
+        weakened.push(`${setting}: ${ts.isStringLiteralLike(value) ? value.text : value.getText(file)}`);
+      }
+      if (name === 'required' && value.kind === ts.SyntaxKind.FalseKeyword) weakened.push(`${setting}: false`);
+      if ((name === 'required' || name === 'strict') && value.kind === ts.SyntaxKind.TrueKeyword) {
+        enforced.push(`${setting}: true`);
+      }
+      if (name !== undefined && policyCollections.has(name)) {
+        const rules = ts.isArrayLiteralExpression(value) ? value.elements.map((element) => ruleName(element) ?? element.getText(file))
+          : ts.isObjectLiteralExpression(value) ? value.properties.map((property) => propertyName(property.name)) : [];
+        for (const rule of rules) {
+          if (rule !== undefined) enforced.push(`${setting}/${rule}`);
+        }
+      }
+      if (ts.isArrayLiteralExpression(value)) {
+        value.elements.forEach((element, index) => visit(element, `${setting}/${ruleName(element) ?? index}`));
+      } else {
+        visit(value, setting);
+      }
+      return;
+    }
+    ts.forEachChild(node, (child) => visit(child, scope));
+  };
+  visit(file);
+  return { weakened, enforced };
+}
+
+const strictFamily = [
+  'noImplicitAny', 'strictNullChecks', 'strictFunctionTypes', 'strictBindCallApply', 'strictPropertyInitialization',
+  'noImplicitThis', 'alwaysStrict', 'useUnknownInCatchVariables',
+];
+const strictFlags = [
+  'strict', ...strictFamily, 'noUncheckedIndexedAccess', 'exactOptionalPropertyTypes',
+  'noImplicitReturns', 'noFallthroughCasesInSwitch',
+];
+
+function configObject(path: string, source: string): Record<string, unknown> | undefined {
+  if (source === '') return {};
+  const result = ts.parseConfigFileTextToJson(path, source);
+  const config: unknown = result.config;
+  return result.error === undefined && isObject(config) ? config : undefined;
+}
+
+function stringEntries(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter(isString) : isString(value) ? [value] : [];
+}
+
+function tsconfigLoosening(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
+  const oldOptions = isObject(before.compilerOptions) ? before.compilerOptions : {};
+  const newOptions = isObject(after.compilerOptions) ? after.compilerOptions : {};
+  const details = [];
+  for (const flag of strictFlags) {
+    const strictDefault = strictFamily.includes(flag);
+    const oldValue = oldOptions[flag] ?? (strictDefault ? oldOptions.strict : undefined);
+    const newValue = newOptions[flag] ?? (strictDefault ? newOptions.strict : undefined);
+    if ((oldValue === true && newValue !== true) || (newOptions[flag] === false && oldOptions[flag] !== false)) {
+      details.push(`Relaxed compilerOptions.${flag}`);
+    }
+  }
+  for (const flag of ['skipLibCheck', 'noCheck']) {
+    if (newOptions[flag] === true && oldOptions[flag] !== true) details.push(`Enabled compilerOptions.${flag}`);
+  }
+  details.push(...removedEntries(stringEntries(after.exclude), stringEntries(before.exclude)).map((entry) => `Added exclude: ${entry}`));
+  for (const field of ['include', 'files']) {
+    details.push(...removedEntries(stringEntries(before[field]), stringEntries(after[field])).map((entry) => `Removed ${field}: ${entry}`));
+  }
+  return details;
+}
+
+function isSafeTsconfigChange(before: Record<string, unknown>, after: Record<string, unknown>): boolean {
+  return Object.keys({ ...before, ...after }).every((field) => {
+    const previous = before[field];
+    const next = after[field];
+    if (isDeepStrictEqual(previous, next)) return true;
+    if (field === 'compilerOptions' && (previous === undefined || isObject(previous)) && isObject(next)) {
+      const oldOptions = previous ?? {};
+      return Object.keys({ ...oldOptions, ...next }).every((flag) =>
+        isDeepStrictEqual(oldOptions[flag], next[flag]) || (strictFlags.includes(flag) && next[flag] === true));
+    }
+    if (field !== 'exclude' || !Array.isArray(previous) || !previous.every(isString)
+      || !Array.isArray(next) || !next.every(isString)) return false;
+    return next.length < previous.length && removedEntries(next, previous).length === 0;
+  });
+}
+
+const packFields = ['packs', 'selectedPacks', 'extends'];
+const presetStrength = ['off', 'standard', 'strict'];
+
+function namedChecks(value: unknown): Map<string, string> {
+  const checks = new Map<string, string>();
+  if (Array.isArray(value)) {
+    for (const check of value) {
+      if (isObject(check) && isString(check.id)) checks.set(check.id, computeConfigHash(check));
+    }
+  }
+  return checks;
+}
+
+function policyConfigLoosening(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
+  const details = packFields.flatMap((field) =>
+    removedEntries(stringEntries(before[field]), stringEntries(after[field])).map((entry) => `Removed ${field}/${entry}`));
+  const oldTests = isObject(before.tests) ? before.tests : {};
+  const newTests = isObject(after.tests) ? after.tests : {};
+  for (const [name, definition] of Object.entries(oldTests)) {
+    if (!Object.hasOwn(newTests, name)) details.push(`Removed tests/${name}`);
+    else if (!isDeepStrictEqual(definition, newTests[name])) details.push(`Modified tests/${name}`);
+  }
+  const newChecks = namedChecks(after.checks);
+  for (const [id, digest] of namedChecks(before.checks)) {
+    if (newChecks.has(id) && newChecks.get(id) !== digest) details.push(`Modified checks/${id}`);
+  }
+  if (isString(before.policyPreset) && isString(after.policyPreset)
+    && presetStrength.indexOf(before.policyPreset) > presetStrength.indexOf(after.policyPreset)) {
+    details.push(`Weakened policyPreset: ${before.policyPreset} to ${after.policyPreset}`);
+  }
+  return details;
+}
+
+async function policyLoosening(
+  root: string, base: string, head: string, change: ChangedPath,
+): Promise<GateLooseningFinding | undefined> {
+  const beforePath = change.before !== undefined && isPolicyFile(change.before) ? change.before : undefined;
+  const afterPath = change.after !== undefined && isPolicyFile(change.after) ? change.after : undefined;
+  const file = afterPath ?? beforePath;
+  if (file === undefined) return undefined;
+  const [before, after] = await Promise.all([
+    readRevisionFile(root, base, beforePath), readRevisionFile(root, head, afterPath),
+  ]);
+  const oldPolicy = policySignals(beforePath ?? file, before);
+  const newPolicy = policySignals(afterPath ?? file, after);
+  const added = removedEntries(newPolicy.weakened, oldPolicy.weakened);
+  const removed = removedEntries(oldPolicy.enforced, newPolicy.enforced);
+  const details = [...added.map((entry) => `Added ${entry}`), ...removed.map((entry) => `Removed ${entry}`)];
+  const oldConfig = file.endsWith('.json') ? configObject(beforePath ?? file, before) : undefined;
+  const newConfig = file.endsWith('.json') ? configObject(afterPath ?? file, after) : undefined;
+  if (tsconfigFile.test(basename(file))) {
+    if (oldConfig !== undefined && newConfig !== undefined) details.push(...tsconfigLoosening(oldConfig, newConfig));
+    if (details.length === 0 && before !== after && (beforePath !== afterPath || oldConfig === undefined
+      || newConfig === undefined || !isSafeTsconfigChange(oldConfig, newConfig))) {
+      return { kind: 'gate-config-modified', file, detail: 'Modified TypeScript compiler configuration' };
+    }
+  } else if (oldConfig !== undefined && newConfig !== undefined) {
+    details.push(...policyConfigLoosening(oldConfig, newConfig));
+  }
+  if (details.length > 0) return { kind: 'policy-weakened', file, detail: details.join(', ') };
+  return undefined;
+}
+
+function packageScripts(contents: string): Record<string, string> {
+  if (!contents) return {};
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(contents);
+  } catch {
+    return {};
+  }
+  if (!isObject(manifest) || !isObject(manifest.scripts)) return {};
+  const scripts: Record<string, string> = {};
+  for (const [name, command] of Object.entries(manifest.scripts)) {
+    if (isString(command)) scripts[name] = command;
+  }
+  return scripts;
+}
+
+function referencedScriptNames(command: string, scripts: Readonly<Record<string, string>>): string[] {
+  const names: string[] = [];
+  const pattern = /\b(?:npm|pnpm|yarn|bun)\s+(?:(run(?:-script)?)\s+)?(?:'([^']+)'|"([^"]+)"|([a-zA-Z0-9:._-]+))/g;
+  for (const match of command.matchAll(pattern)) {
+    const explicitRun = match[1] !== undefined;
+    const token = match[2] ?? match[3] ?? match[4];
+    if (token === undefined) continue;
+    const normalized = !explicitRun && token === 't' ? 'test' : token;
+    if (Object.hasOwn(scripts, normalized)) names.push(normalized);
+  }
+  return names;
+}
+
+function packageCheckScripts(contents: string): Record<string, string> {
+  const scripts = packageScripts(contents);
+  if (!Object.hasOwn(scripts, 'check')) return {};
+  const reachable: Record<string, string> = {};
+  const queue = ['precheck', 'check', 'postcheck'];
+  while (queue.length > 0) {
+    const name = queue.shift();
+    if (name === undefined || Object.hasOwn(reachable, name)) continue;
+    const command = scripts[name];
+    if (command === undefined) continue;
+    reachable[name] = command;
+    for (const hook of [`pre${name}`, `post${name}`]) {
+      if (Object.hasOwn(scripts, hook) && !Object.hasOwn(reachable, hook)) queue.push(hook);
+    }
+    for (const target of referencedScriptNames(command, scripts)) {
+      if (!Object.hasOwn(reachable, target)) queue.push(target);
+    }
+  }
+  return Object.fromEntries(Object.entries(reachable).sort(([left], [right]) => left.localeCompare(right, 'en')));
+}
+
+function packageCheck(contents: string): string {
+  return Object.values(packageCheckScripts(contents)).join('\n');
+}
+
+function checkCommands(script: string): string[] {
+  return script.split(/&&|\|\||;|\r?\n/).map((part) => part.trim()).filter((part) => part !== '' && !part.startsWith('#'));
+}
+
+function workflowChecks(contents: string): string[] {
+  const checks: string[] = [];
+  let blockIndent: number | undefined;
+  for (const line of contents.split(/\r?\n/)) {
+    if (/^\s*(?:#|$)/.test(line)) continue;
+    const indent = line.length - line.trimStart().length;
+    if (blockIndent !== undefined && indent > blockIndent) {
+      checks.push(...checkCommands(line));
+      continue;
+    }
+    blockIndent = undefined;
+    const step = /^(\s*(?:-\s+)?)(run|uses):\s*(.*?)\s*$/.exec(line);
+    if (step === null) continue;
+    const value = step[3];
+    if (value === undefined || value.startsWith('#')) continue;
+    if (step[2] === 'uses') {
+      checks.push(`uses: ${value.replace(/@\S+/, '')}`);
+    } else if (/^[|>][+-]?(?:\s|$)/.test(value)) {
+      blockIndent = step[1]?.length;
+    } else {
+      checks.push(...checkCommands(value.replace(/^(['"])(.*)\1$/, '$2')));
+    }
+  }
+  return checks;
+}
+
+function checkSignals(path: string | undefined, contents: string): { commands: string[]; bypasses: string[] } {
+  const workflow = path !== undefined && workflowFile.test(path);
+  const script = workflow ? contents.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n') : packageCheck(contents);
+  const bypasses = [...script.matchAll(/\|\|\s*true\b/g)].map(() => '|| true');
+  if (workflow) {
+    for (const match of script.matchAll(/^\s*(?:-\s+)?(continue-on-error:\s*true\b|if:\s*false\b)/gm)) {
+      if (match[1] !== undefined) bypasses.push(match[1]);
+    }
+  }
+  return { commands: workflow ? workflowChecks(script) : checkCommands(script), bypasses };
+}
+
+function isCheckFile(path: string): boolean {
+  return basename(path) === 'package.json' || workflowFile.test(path);
+}
+
+async function checkLoosening(
+  root: string, base: string, head: string, change: ChangedPath,
+): Promise<GateLooseningFinding | undefined> {
+  const beforePath = change.before !== undefined && isCheckFile(change.before) ? change.before : undefined;
+  const afterPath = change.after !== undefined && isCheckFile(change.after) ? change.after : undefined;
+  const file = afterPath ?? beforePath;
+  if (file === undefined) return undefined;
+  const [before, after] = await Promise.all([
+    readRevisionFile(root, base, beforePath), readRevisionFile(root, head, afterPath),
+  ]);
+  const oldChecks = checkSignals(beforePath, before);
+  const newChecks = checkSignals(afterPath, after);
+  const added = removedEntries(newChecks.bypasses, oldChecks.bypasses);
+  const removed = removedEntries(oldChecks.commands, newChecks.commands);
+  const details = [...added.map((entry) => `Added ${entry}`), ...removed.map((entry) => `Removed ${entry}`)];
+  return details.length === 0 ? undefined : { kind: 'check-disabled', file, detail: details.join(', ') };
+}
+
+async function unclassifiedGateChange(
+  root: string, base: string, head: string, change: ChangedPath,
+): Promise<GateLooseningFinding | undefined> {
+  const beforePath = change.before !== undefined && isGateConfigPath(change.before) ? change.before : undefined;
+  const afterPath = change.after !== undefined && isGateConfigPath(change.after) ? change.after : undefined;
+  const file = afterPath ?? beforePath;
+  if (file === undefined || (beforePath === afterPath && tsconfigFile.test(basename(file)))) return undefined;
+  const [before, after] = await Promise.all([
+    readRevisionFile(root, base, beforePath), readRevisionFile(root, head, afterPath),
+  ]);
+  if (beforePath === afterPath && before === after) return undefined;
+  const oldCheck = beforePath !== undefined && basename(beforePath) === 'package.json'
+    ? JSON.stringify(packageCheckScripts(before)) : '{}';
+  const newCheck = afterPath !== undefined && basename(afterPath) === 'package.json'
+    ? JSON.stringify(packageCheckScripts(after)) : '{}';
+  if ([beforePath, afterPath].every((path) => path === undefined || basename(path) === 'package.json') && oldCheck === newCheck) {
+    return undefined;
+  }
+  return { kind: 'gate-config-modified', file, detail: 'Modified gate or CI configuration' };
+}
+
+async function addedLines(worktreeRoot: string, range: string, change: ChangedPath): Promise<string[]> {
+  if (change.after === undefined) return [];
+  const paths = [...new Set([change.before, change.after].filter(isString))];
+  const patch = await execGit(worktreeRoot, [
+    '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color',
+    '--find-renames', '--unified=0', '--output-indicator-new=+', range, '--', ...paths,
+  ]);
+  const lines: string[] = [];
+  let inHunk = false;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) inHunk = false;
+    if (line.startsWith('@@ ')) inHunk = true;
+    if (inHunk && line.startsWith('+')) lines.push(line.slice(1));
+  }
+  return lines;
+}
+
+export async function detectGateLoosening(
+  worktreeRoot: string, baseRef: string, headRef = 'HEAD',
+): Promise<readonly GateLooseningFinding[]> {
+  const [base, head] = await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+  const range = `${base}..${head}`;
+  const findings: GateLooseningFinding[] = [];
+  const removedTests = new Map<string, string[]>();
+  const newlyDisabledTests = new Map<string, string[]>();
+  let addedTests: string[] = [];
+  for (const change of await changedPaths(worktreeRoot, range)) {
+    const weakened = await policyLoosening(worktreeRoot, base, head, change);
+    if (weakened !== undefined) findings.push(weakened);
+    const disabled = await checkLoosening(worktreeRoot, base, head, change);
+    if (disabled !== undefined) findings.push(disabled);
+    if (weakened === undefined && disabled === undefined) {
+      const modified = await unclassifiedGateChange(worktreeRoot, base, head, change);
+      if (modified !== undefined) findings.push(modified);
+    }
+    if (change.after !== undefined) {
+      const directives = (await addedLines(worktreeRoot, range, change)).flatMap((line) => suppression.exec(line)?.[0] ?? []);
+      if (directives.length > 0) {
+        findings.push({ kind: 'new-suppression', file: change.after, detail: `Added ${[...new Set(directives)].join(', ')}` });
+      }
+    }
+    const beforeTest = change.before !== undefined && testFile.test(change.before) ? change.before : undefined;
+    const afterTest = change.after !== undefined && testFile.test(change.after) ? change.after : undefined;
+    if (afterTest === undefined) {
+      if (beforeTest !== undefined) findings.push({ kind: 'deleted-test', file: beforeTest, detail: 'Deleted test file' });
+      continue;
+    }
+    const [before, after] = await Promise.all([
+      readRevisionFile(worktreeRoot, base, beforeTest), readRevisionFile(worktreeRoot, head, afterTest),
+    ]);
+    const oldCases = testCases(beforeTest ?? afterTest, before);
+    const newCases = testCases(afterTest, after);
+    removedTests.set(afterTest, removedEntries(oldCases.runnable, newCases.runnable));
+    addedTests.push(...removedEntries(newCases.runnable, oldCases.runnable));
+    newlyDisabledTests.set(afterTest, removedEntries(newCases.disabled, oldCases.disabled));
+  }
+  for (const [file, cases] of removedTests) {
+    const removed = [...new Set([...removedEntries(cases, addedTests), ...newlyDisabledTests.get(file) ?? []])];
+    addedTests = removedEntries(addedTests, cases);
+    if (removed.length > 0) {
+      findings.push({ kind: 'deleted-test', file, detail: `Removed test cases: ${removed.join(', ')}` });
+    }
+  }
+  return findings;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isFinding(value: unknown): value is GateLooseningFinding {
+  return isObject(value) && isString(value.file) && isString(value.detail)
+    && (value.kind === 'deleted-test' || value.kind === 'new-suppression'
+      || value.kind === 'policy-weakened' || value.kind === 'check-disabled' || value.kind === 'gate-config-modified');
+}
+
+function isCountersign(value: unknown): value is CountersignRecord {
+  return isObject(value) && [value.signedBy, value.signedAt, value.reason, value.verifierProofRef, value.patchId].every(isString)
+    && [value.prRef, value.baseSha, value.headSha, value.deltaFingerprint, value.receiptDigest, value.signature].every(isOptionalString);
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || isString(value);
+}
+
+function isMetrics(value: unknown): value is ExecutionCostMetrics {
+  return isObject(value) && typeof value.durationMs === 'number' && typeof value.attempts === 'number'
+    && [value.model, value.runId, value.missionJobKey, value.recordedAt].every(isOptionalString)
+    && (value.role === undefined || value.role === 'owner' || value.role === 'verifier')
+    && (value.decision === undefined || isDecision(value.decision))
+    && [value.estimatedCostUsd, value.inputTokens, value.outputTokens]
+      .every((metric) => metric === undefined || typeof metric === 'number');
+}
+
+function isDecision(value: unknown): value is VerdictRecord['decision'] {
+  return value === 'pass' || value === 'pass-notes' || value === 'fail';
+}
+
+function isVerdict(value: unknown): value is VerdictRecord {
+  return isObject(value)
+    && [value.prRef, value.headSha, value.baseSha, value.patchId, value.ownerId, value.verifierId,
+      value.summary, value.gateSummary, value.recordedAt].every(isString)
+    && [value.deltaFingerprint, value.policyHash, value.runId, value.receiptDigest, value.signature].every(isOptionalString)
+    && isDecision(value.decision)
+    && Array.isArray(value.liveEvidence) && value.liveEvidence.every(isString)
+    && Array.isArray(value.gateLoosening) && value.gateLoosening.every(isFinding)
+    && (value.countersign === undefined || isCountersign(value.countersign))
+    && (value.attemptsHistory === undefined || (Array.isArray(value.attemptsHistory) && value.attemptsHistory.every(isMetrics)))
+    && (value.metrics === undefined || isMetrics(value.metrics));
+}
+
+export function defaultVerdictLedgerPath({ evidenceDir }: Pick<CachePaths, 'evidenceDir'>): string {
+  return join(evidenceDir, 'verdicts.json');
+}
+
+export async function loadVerdictLedger(ledgerPath: string): Promise<readonly VerdictRecord[]> {
+  const records = await readJsonIfExists(ledgerPath);
+  if (records === undefined) return [];
+  if (!Array.isArray(records) || !records.every(isVerdict)
+    || new Set(records.map((record) => record.prRef)).size !== records.length) {
+    throw new Error(`Invalid verdict ledger: ${ledgerPath}`);
+  }
+  return records;
+}
+
+async function withLedgerLock<T>(ledgerPath: string, operation: () => Promise<T>): Promise<T> {
+  const deadline = performance.now() + 5_000;
+  for (;;) {
+    const lock = await acquireLock(dirname(ledgerPath), basename(ledgerPath)).catch((error: unknown) => {
+      if (error instanceof Error && / is held by PID \d+$/.test(error.message) && performance.now() < deadline) {
+        return undefined;
+      }
+      throw error;
+    });
+    if (lock === undefined) {
+      await delay(10);
+      continue;
+    }
+    try {
+      return await operation();
+    } finally {
+      await releaseLock(lock);
+    }
+  }
+}
+
+export async function saveVerdictLedger(ledgerPath: string, records: readonly VerdictRecord[]): Promise<void> {
+  await withLedgerLock(ledgerPath, () => writeJsonAtomic(ledgerPath, records));
+}
+
+export function verdictPrKey(prRef: string): string {
+  return prRef.replace(/^#(?=\d+$)/, '');
+}
+
+export function legacyVerdictRootsPath(ledgerPath: string): string {
+  return `${ledgerPath}.legacy-roots.json`;
+}
+
+async function loadLegacyVerdictRoots(path: string): Promise<readonly string[]> {
+  const roots = await readJsonIfExists(path);
+  if (roots === undefined) return [];
+  if (!Array.isArray(roots) || !roots.every((root: unknown) => typeof root === 'string' && isAbsolute(root))) {
+    throw new Error(`Invalid legacy verdict roots at ${path}`);
+  }
+  return roots;
+}
+
+export async function loadSharedVerdictLedger(ledgerPath: string, legacyPaths: readonly { root: string; ledger: string }[]) {
+  const snapshots = await Promise.all(legacyPaths.map(async ({ root, ledger }) => ({ root, records: await loadVerdictLedger(ledger) })));
+  const sourceRoots = snapshots.filter(({ records }) => records.length > 0).map(({ root }) => root);
+  const legacy = snapshots.flatMap(({ records }) => records)
+    .sort((left, right) => left.recordedAt.localeCompare(right.recordedAt));
+  const byPr = new Map(legacy.map((record) => [verdictPrKey(record.prRef), record]));
+  const missing = (records: readonly VerdictRecord[]) => {
+    const existing = new Set(records.map(({ prRef }) => verdictPrKey(prRef)));
+    return [...byPr].filter(([prRef]) => !existing.has(prRef)).map(([, record]) => record);
+  };
+  const rootsPath = legacyVerdictRootsPath(ledgerPath);
+  const readState = () => Promise.all([loadVerdictLedger(ledgerPath), loadLegacyVerdictRoots(rootsPath)]);
+  const [records, legacyRoots] = await readState();
+  if (missing(records).length === 0 && sourceRoots.every((root) => legacyRoots.includes(root))) return { records, legacyRoots };
+  return withLedgerLock(ledgerPath, async () => {
+    const [current, knownRoots] = await readState();
+    const legacyRoots = [...new Set([...knownRoots, ...sourceRoots])];
+    const additions = missing(current);
+    const records = [...current, ...additions];
+    if (legacyRoots.length > knownRoots.length) await writeJsonAtomic(rootsPath, legacyRoots);
+    if (additions.length > 0) await writeJsonAtomic(ledgerPath, records);
+    return { records, legacyRoots };
+  });
+}
+
+type VerdictInput = Omit<VerdictRecord, 'recordedAt'>;
+type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
+
+export function computeVerdictReceiptDigest({
+  prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
+  decision, summary, liveEvidence, gateSummary, gateLoosening,
+}: VerdictInput): string {
+  return computeConfigHash({
+    prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
+    decision, summary, liveEvidence, gateSummary, gateLoosening,
+  });
+}
+
+export function computeCountersignReceiptDigest({
+  prRef, baseSha, headSha, patchId, deltaFingerprint, signedBy, reason, verifierProofRef,
+}: CountersignInput): string {
+  return computeConfigHash({ prRef, baseSha, headSha, patchId, deltaFingerprint, signedBy, reason, verifierProofRef });
+}
+
+export function signReceiptDigest(digest: string, signingKey: string): string {
+  return createHmac('sha256', signingKey).update(digest).digest('hex');
+}
+
+export function verifyReceiptSignature(digest: string, signature: string, signingKey: string): boolean {
+  return /^[a-f0-9]{64}$/i.test(signature)
+    && timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(signReceiptDigest(digest, signingKey), 'hex'));
+}
+
+type ReceiptFields = { readonly receiptDigest?: string; readonly signature?: string };
+type ReceiptRole = 'verifier' | 'root';
+
+function receiptSigningKey(role: ReceiptRole, authPolicy: VerdictAuthPolicy | undefined): string | undefined {
+  return (role === 'verifier' ? authPolicy?.verifierSigningKey : authPolicy?.rootSigningKey) ?? authPolicy?.signingKey;
+}
+
+function receiptError(
+  receipt: ReceiptFields, digest: string, role: ReceiptRole, authPolicy: VerdictAuthPolicy | undefined,
+): string | undefined {
+  if (receipt.receiptDigest !== undefined && receipt.receiptDigest !== digest) return 'Receipt digest does not match.';
+  const key = receiptSigningKey(role, authPolicy);
+  if (key === undefined && authPolicy?.requireSignedReceipts && role === 'root') {
+    return 'Root signing key is required to verify countersign.';
+  }
+  if (key !== undefined || authPolicy?.requireSignedReceipts) {
+    if (key === undefined || receipt.signature === undefined || !verifyReceiptSignature(digest, receipt.signature, key)) {
+      return 'Receipt signature is missing or invalid.';
+    }
+  }
+  return undefined;
+}
+
+function sealReceipt<T extends ReceiptFields>(
+  receipt: T, digest: string, role: ReceiptRole, authPolicy: VerdictAuthPolicy | undefined,
+): T {
+  const key = receiptSigningKey(role, authPolicy);
+  const signature = receipt.signature ?? (key === undefined ? undefined : signReceiptDigest(digest, key));
+  const sealed = { ...receipt, receiptDigest: digest, ...(signature === undefined ? {} : { signature }) };
+  const error = receiptError(sealed, digest, role, authPolicy);
+  if (error !== undefined) throw new Error(error);
+  return sealed;
+}
+
+function isAuthorized(id: string, authorized: readonly string[] | undefined): boolean {
+  return authorized === undefined || authorized.length === 0 || authorized.includes(id.trim());
+}
+
+function verdictEvidenceError(record: VerdictInput): string | undefined {
+  if (record.liveEvidence.some((entry) => entry.trim().length === 0)) return 'Verdict live evidence entries must be non-empty.';
+  if (record.decision !== 'fail' && record.liveEvidence.length === 0) return 'A passing verdict requires live evidence.';
+  return undefined;
+}
+
+function canCountersign(record: VerdictInput, countersign: CountersignInput): boolean {
+  return countersign.patchId === record.patchId && countersign.verifierProofRef.trim().length > 0
+    && countersign.signedBy.trim().length > 0 && countersign.signedBy.trim() !== record.ownerId.trim();
+}
+
+export function hasMatchingCountersign(record: VerdictInput, countersign: CountersignInput | undefined): boolean {
+  return countersign !== undefined && canCountersign(record, countersign) && countersign.prRef === record.prRef
+    && countersign.baseSha === record.baseSha && countersign.headSha === record.headSha
+    && countersign.deltaFingerprint === record.deltaFingerprint;
+}
+
+function bindCountersign<T extends CountersignInput>(
+  record: VerdictInput, countersign: T, authPolicy: VerdictAuthPolicy | undefined,
+): T {
+  const { prRef, baseSha, headSha, deltaFingerprint } = record;
+  if (!canCountersign(record, countersign)
+    || (countersign.prRef !== undefined && countersign.prRef !== prRef)
+    || (countersign.baseSha !== undefined && countersign.baseSha !== baseSha)
+    || (countersign.headSha !== undefined && countersign.headSha !== headSha)
+    || (countersign.deltaFingerprint !== undefined && countersign.deltaFingerprint !== deltaFingerprint)) {
+    throw new Error('Countersign must match the verdict, include verifier proof, and come from someone other than the author.');
+  }
+  if (!isAuthorized(countersign.signedBy, authPolicy?.authorizedRoots)) throw new Error('Countersign requires an authorized Root.');
+  const bound = { ...countersign, prRef, baseSha, headSha, ...(deltaFingerprint === undefined ? {} : { deltaFingerprint }) };
+  return sealReceipt(bound, computeCountersignReceiptDigest(bound), 'root', authPolicy);
+}
+
+export function checkVerdictValidity({
+  record, currentHeadSha, currentPatchId, currentBaseSha, currentDeltaFingerprint, currentPolicyHash, authPolicy,
+  requireCountersign = false,
+}: {
+  readonly record: VerdictRecord;
+  readonly currentHeadSha: string;
+  readonly currentPatchId: string;
+  readonly currentBaseSha?: string;
+  readonly currentDeltaFingerprint?: string;
+  readonly currentPolicyHash?: string;
+  readonly authPolicy?: VerdictAuthPolicy;
+  readonly requireCountersign?: boolean;
+}): { valid: boolean; carriedByPatchId: boolean; reason: string } {
+  const invalid = (reason: string) => ({ valid: false, carriedByPatchId: false, reason });
+  const sameHead = record.headSha === currentHeadSha;
+  if (sameHead && currentBaseSha !== undefined && record.baseSha !== currentBaseSha) {
+    return invalid('PR base changed for the same head commit. Fresh independent verification is required.');
+  }
+  if (record.decision === 'fail') return invalid('Independent verification failed.');
+  if (record.ownerId.trim() === record.verifierId.trim()) return invalid('Verdict requires an independent verifier.');
+  if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) return invalid('Verdict requires an authorized verifier.');
+  const evidenceError = verdictEvidenceError(record);
+  if (evidenceError !== undefined) return invalid(evidenceError);
+  const verdictReceiptError = receiptError(record, computeVerdictReceiptDigest(record), 'verifier', authPolicy);
+  if (verdictReceiptError !== undefined) return invalid(`Verdict: ${verdictReceiptError}`);
+  if (currentPolicyHash !== undefined && record.policyHash !== currentPolicyHash) {
+    return invalid('Policy changed since verification. Fresh independent verification is required.');
+  }
+  if (currentDeltaFingerprint !== undefined && record.deltaFingerprint !== currentDeltaFingerprint) {
+    return invalid('Patch changed. Fresh independent verification is required.');
+  }
+  if (requireCountersign || record.gateLoosening.length > 0 || record.countersign !== undefined) {
+    const { countersign } = record;
+    if (countersign === undefined || record.patchId !== currentPatchId || !hasMatchingCountersign(record, countersign)) {
+      return invalid('Gate loosening requires a matching countersign for the current patch.');
+    }
+    if (!isAuthorized(countersign.signedBy, authPolicy?.authorizedRoots)) return invalid('Countersign requires an authorized Root.');
+    const countersignReceiptError = receiptError(countersign, computeCountersignReceiptDigest(countersign), 'root', authPolicy);
+    if (countersignReceiptError !== undefined) return invalid(`Countersign: ${countersignReceiptError}`);
+  }
+  if (sameHead) {
+    return { valid: true, carriedByPatchId: false, reason: 'Verdict matches the current head.' };
+  }
+  if (record.patchId !== currentPatchId) return invalid('Patch changed. Fresh independent verification is required.');
+  if (currentDeltaFingerprint === undefined || currentPolicyHash === undefined) {
+    return invalid('Verdict carry requires matching delta and policy evidence. Fresh independent verification is required.');
+  }
+  return { valid: true, carriedByPatchId: true, reason: 'Verdict carried by matching stable patch ID.' };
+}
+
+export function verdictMissionJobKey(record: VerdictRecord, attempt: ExecutionCostMetrics): string | undefined {
+  if (attempt.missionJobKey !== undefined) return attempt.missionJobKey;
+  const isCurrent = attempt === record.metrics || (attempt.runId !== undefined && attempt.runId === record.metrics?.runId);
+  const runId = attempt.runId ?? (isCurrent ? record.runId : undefined);
+  if (runId !== undefined && /^mission:[a-z0-9][a-z0-9-]{0,63}:[\s\S]+$/i.test(runId)) return runId;
+  if (!isCurrent || !record.liveEvidence.some((entry) => /^tree:(?:[a-f\d]{40}|[a-f\d]{64})$/.test(entry))) return undefined;
+  for (const entry of record.liveEvidence) {
+    const legacy = /^mission:([a-z0-9][a-z0-9-]{0,63})\/([\s\S]+)$/i.exec(entry);
+    if (legacy !== null) return `mission:${legacy[1]}:${legacy[2]}`;
+  }
+  return undefined;
+}
+
+function verificationAttempt(record: VerdictRecord, metrics: ExecutionCostMetrics): ExecutionCostMetrics {
+  const missionJobKey = verdictMissionJobKey(record, metrics);
+  return {
+    ...metrics, runId: record.runId ?? metrics.runId ?? randomUUID(), role: 'verifier',
+    decision: record.decision, recordedAt: record.recordedAt,
+    ...(missionJobKey === undefined ? {} : { missionJobKey }),
+  };
+}
+
+function retainVerificationAttempts(record: VerdictRecord, previous: VerdictRecord | undefined): VerdictRecord {
+  const attempts = new Map<string | number, ExecutionCostMetrics>();
+  const append = (entry: ExecutionCostMetrics, source: VerdictRecord): void => {
+    const missionJobKey = verdictMissionJobKey(source, entry);
+    const attempt = missionJobKey === undefined ? entry : { ...entry, missionJobKey };
+    const key = missionJobKey ?? entry.runId ?? attempts.size;
+    const existing = attempts.get(key);
+    if (existing === undefined) attempts.set(key, attempt);
+    else if (entry.estimatedCostUsd !== undefined && entry.estimatedCostUsd !== existing.estimatedCostUsd) {
+      attempts.set(key, { ...existing, ...attempt });
+    }
+  };
+  previous?.attemptsHistory?.forEach((entry) => append(entry, previous));
+  if (previous?.metrics !== undefined && ![...attempts.values()].some((entry) => isDeepStrictEqual(entry, previous.metrics))) {
+    append(verificationAttempt(previous, previous.metrics), previous);
+  }
+  record.attemptsHistory?.forEach((entry) => append(entry, record));
+  if (record.metrics === undefined) return attempts.size === 0 ? record : { ...record, attemptsHistory: [...attempts.values()] };
+
+  const metrics = verificationAttempt(record, record.metrics);
+  append(metrics, record);
+  return { ...record, metrics, attemptsHistory: [...attempts.values()] };
+}
+
+export async function recordVerdict(
+  ledgerPath: string, record: VerdictInput, authPolicy?: VerdictAuthPolicy,
+): Promise<VerdictRecord> {
+  if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
+  if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
+  const evidenceError = verdictEvidenceError(record);
+  if (evidenceError !== undefined) throw new Error(evidenceError);
+  if (record.decision !== 'fail' && record.gateLoosening.length > 0 && record.countersign === undefined) {
+    throw new Error('Gate loosening requires a matching countersign from someone other than the author');
+  }
+  const countersign = record.countersign === undefined ? {} : { countersign: bindCountersign(record, record.countersign, authPolicy) };
+  return withLedgerLock(ledgerPath, async () => {
+    const records = await loadVerdictLedger(ledgerPath);
+    const sealed = sealReceipt(
+      { ...record, ...countersign, recordedAt: new Date().toISOString() }, computeVerdictReceiptDigest(record), 'verifier', authPolicy,
+    );
+    const previous = records.find(({ prRef }) => prRef === record.prRef);
+    const stored = retainVerificationAttempts(sealed, previous);
+    await writeJsonAtomic(ledgerPath, [...records.filter((entry) => entry !== previous), stored]);
+    return stored;
+  });
+}
+
+export async function attachCountersign(
+  ledgerPath: string, prRef: string, countersign: CountersignInput, authPolicy?: VerdictAuthPolicy,
+): Promise<VerdictRecord> {
+  return withLedgerLock(ledgerPath, async () => {
+    const records = await loadVerdictLedger(ledgerPath);
+    const record = records.find((entry) => entry.prRef === prRef);
+    if (record === undefined) throw new Error(`No verdict for ${prRef}`);
+    if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
+    const error = verdictEvidenceError(record) ?? receiptError(record, computeVerdictReceiptDigest(record), 'verifier', authPolicy);
+    if (error !== undefined) throw new Error(error);
+    const signed = bindCountersign(record, { ...countersign, signedAt: new Date().toISOString() }, authPolicy);
+    const stored = { ...record, countersign: signed };
+    await writeJsonAtomic(ledgerPath, records.map((entry) => entry === record ? stored : entry));
+    return stored;
+  });
+}
