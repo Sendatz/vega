@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
-  BlockedCommandRule, EnforcementLevel, PackLayer, PackMatch, PackOrigin, PatternCheckDefinition,
+  BlockedCommandRule, EnforcementLevel, LandingVerdictRule, PackLayer, PackMatch, PackOrigin, PatternCheckDefinition,
   PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifySurface, WithOrigin,
 } from '../types.js';
 
@@ -36,6 +36,14 @@ function oneOf(...choices: readonly (string | number)[]): Validator {
 function arrayOf(validate: Validator): Validator {
   return (value, field) => {
     if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
+    for (const [index, item] of value.entries()) validate(item, `${field}[${index}]`);
+  };
+}
+
+function nonEmptyArrayOf(validate: Validator): Validator {
+  return (value, field) => {
+    if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
+    if (value.length === 0) throw new Error(`${field} must not be empty`);
     for (const [index, item] of value.entries()) validate(item, `${field}[${index}]`);
   };
 }
@@ -93,6 +101,10 @@ const capabilityFields = {
       severity: oneOf('error', 'warn'),
       ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
     })),
+    requireLandingVerdict: object({ enabled: boolean }, {
+      enforce: enforcement,
+      branches: nonEmptyArrayOf(nonEmpty),
+    }),
   }),
   checks: arrayOf(object({ id: nonEmpty, command: nonEmpty }, {
     ...enforceable,
@@ -486,6 +498,23 @@ function mergeTestModes(
   return Object.fromEntries(merged);
 }
 
+function mergeLandingRule(
+  before: ResolvedPolicySet['landing'],
+  incoming: LandingVerdictRule | undefined,
+  origin: PackOrigin,
+): ResolvedPolicySet['landing'] {
+  if (incoming === undefined) return before;
+  if (before !== undefined && !canReplace(before, { enforce: incoming.enforce ?? 'default', disabled: !incoming.enabled }, origin)) {
+    return before;
+  }
+  return {
+    enabled: incoming.enabled,
+    enforce: incoming.enforce ?? 'default',
+    ...(incoming.branches === undefined ? {} : { branches: [...incoming.branches] }),
+    origin,
+  };
+}
+
 function mergeVerifySurfaces(
   before: readonly VerifySurface[] | undefined,
   incoming: readonly VerifySurface[] | undefined,
@@ -545,6 +574,10 @@ export function mergePolicyPacks(
       protectedPaths: mergeItems(resolved.protectedPaths, manifest.guard?.protectedPaths, origin),
       blockedCommands: mergeItems(resolved.blockedCommands, manifest.guard?.blockedCommands, origin),
       patternChecks: mergeItems(resolved.patternChecks, manifest.guard?.patternChecks, origin),
+      ...(() => {
+        const landing = mergeLandingRule(resolved.landing, manifest.guard?.requireLandingVerdict, origin);
+        return landing === undefined ? {} : { landing };
+      })(),
       checks: mergeItems(resolved.checks, manifest.checks?.map((check) => ({
         ...check, command: expand(check.command),
         ...(check.cwd === undefined ? {} : { cwd: expand(check.cwd) }),
@@ -578,7 +611,8 @@ export function mergePolicyPacks(
   const lockedModes = Object.entries(merged.tests)
     .filter(([, mode]) => mode.enforce === 'locked')
     .map(([name]) => `test:${name}`);
-  return { ...merged, lockedRuleIds: [...new Set([...lockedRules, ...lockedModes])] };
+  const lockedLanding = merged.landing?.enforce === 'locked' ? ['landing/required'] : [];
+  return { ...merged, lockedRuleIds: [...new Set([...lockedRules, ...lockedModes, ...lockedLanding])] };
 }
 
 export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
@@ -642,6 +676,13 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     ['Formal directories:', resolved.formalDirs.map((dir) => describe(dir.dir, dir))],
   ] satisfies readonly (readonly [string, readonly string[]])[];
   for (const [heading, items] of sections) if (items.length) lines.push(heading, ...items);
+  if (resolved.landing !== undefined) {
+    const origin = `${resolved.landing.origin.scope}/${resolved.landing.origin.packId}`;
+    const branches = resolved.landing.branches?.join(', ') ?? 'default branch';
+    lines.push(resolved.landing.enabled
+      ? `Landing: verdict required on ${branches} (${origin}, ${resolved.landing.enforce})`
+      : `Landing: disabled (${origin}, ${resolved.landing.enforce})`);
+  }
   return lines.join('\n');
 }
 
@@ -658,6 +699,7 @@ export function countLockedManifestRules(manifest: PolicyPackManifest): number {
     ...(manifest.guard?.blockedCommands ?? []),
     ...(manifest.guard?.protectedPaths ?? []),
     ...(manifest.guard?.patternChecks ?? []),
+    ...(manifest.guard?.requireLandingVerdict === undefined ? [] : [manifest.guard.requireLandingVerdict]),
     ...(manifest.reviewCriteria ?? []),
     ...(manifest.checks ?? []),
     ...Object.values(manifest.tests ?? {}),

@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, resolveDefaultSvegaBin, uninstallHarnesses } from './harness-installer.js';
+import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, resolveDefaultSvegaBin, SESSION_START_HARNESSES, uninstallHarnesses } from './harness-installer.js';
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, executionSpawn, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './orchestrators.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './schedules.js';
 import { execGit } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
 import { createDefaultProjectScopeConfig } from '../core/project-config.js';
-import { evaluateHookEvent, parseHookPayload, runHookBridgeCli } from './hook-bridge.js';
+import { evaluateHookEvent, parseHookPayload, parseSessionStartCwd, renderHookVerdict, renderSessionStart, runHookBridgeCli, scopePolicyForHook } from './hook-bridge.js';
 
 test('normalizes shell and write hook payloads from all five bridge harnesses', () => {
   assert.deepEqual(parseHookPayload('claude', JSON.stringify({
@@ -640,4 +640,96 @@ test('executionSpawn produces the three exact route instructions', () => {
     }, '/cache/svega'),
     'Create one worktree per item: git worktree add -b <branch> "/cache/svega/worktrees/items/<id>" <base>. Start one subagent per item with this host\'s subagent tool and that path as its working directory. Without a subagent tool, build in that worktree yourself and report the item as unverified.',
   );
+});
+
+test('installer registers SessionStart only for claude, codex, and gemini and restores pre-existing files byte-identically', async (t) => {
+  assert.deepEqual([...SESSION_START_HARNESSES], ['claude', 'codex', 'gemini']);
+  const home = await fixture(t);
+  const svegaRoot = join(home, 'bundle');
+  for (const skill of ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve']) {
+    await mkdir(join(svegaRoot, 'skills', skill), { recursive: true });
+    await writeFile(join(svegaRoot, 'skills', skill, 'SKILL.md'), '# Fixture');
+  }
+
+  const claudeDir = join(home, '.claude');
+  await mkdir(claudeDir, { recursive: true });
+  const claudeSettingsPath = join(claudeDir, 'settings.json');
+  const originalClaudeBytes = '{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"user-start"}]}]}}\n';
+  await writeFile(claudeSettingsPath, originalClaudeBytes);
+
+  const options = { homeDir: home, env: { HOME: home }, svegaRoot, harnesses: ALL_HARNESSES, svegaBin: '/opt/svega' };
+  await installHarnesses(options);
+  await installHarnesses(options);
+
+  const statuses = inspectHarnessStatuses(options);
+  for (const status of statuses) {
+    if (status.harness === 'claude' || status.harness === 'codex' || status.harness === 'gemini') {
+      assert.equal(status.sessionStartInstalled, true, status.harness);
+      assert.ok(status.hookPath !== undefined);
+      const parsed = JSON.parse(await readFile(status.hookPath, 'utf8'));
+      const entries = parsed.hooks.SessionStart;
+      assert.ok(Array.isArray(entries), status.harness);
+      const vegaEntries = entries.filter((entry: { hooks?: { command?: string }[] }) =>
+        entry.hooks?.[0]?.command === `/opt/svega hook session-start ${status.harness}`);
+      assert.equal(vegaEntries.length, 1, status.harness);
+      assert.deepEqual(Object.keys(vegaEntries[0]).sort(), ['hooks', 'matcher']);
+      assert.equal(vegaEntries[0].matcher, 'startup');
+      assert.deepEqual(Object.keys(vegaEntries[0].hooks[0]).sort(), ['command', 'type']);
+    } else {
+      assert.equal(status.sessionStartInstalled, undefined, status.harness);
+      if (status.hookPath !== undefined) {
+        const text = await readFile(status.hookPath, 'utf8');
+        assert.doesNotMatch(text, /SessionStart|sessionStart|session-start/);
+      }
+    }
+  }
+
+  await uninstallHarnesses(options);
+  assert.equal(await readFile(claudeSettingsPath, 'utf8'), originalClaudeBytes);
+});
+
+test('renderSessionStart, parseSessionStartCwd, renderHookVerdict, and scopePolicyForHook follow every harness contract', () => {
+  const line = 'Vega: no Policy Pack applies here. The gate covers only built-in checks. Type /svega to set one up.';
+  assert.equal(renderSessionStart('claude', undefined), undefined);
+  assert.equal(renderSessionStart('codex', undefined), undefined);
+  assert.equal(renderSessionStart('gemini', undefined), '{}');
+  assert.deepEqual(JSON.parse(renderSessionStart('claude', line) ?? ''), {
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: line },
+  });
+  assert.deepEqual(JSON.parse(renderSessionStart('codex', line) ?? ''), {
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: line },
+  });
+  assert.deepEqual(JSON.parse(renderSessionStart('gemini', line) ?? ''), {
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: line },
+    systemMessage: line,
+  });
+
+  assert.equal(parseSessionStartCwd('{"cwd":"/work/repo"}'), '/work/repo');
+  assert.equal(parseSessionStartCwd('not-json'), undefined);
+  assert.equal(parseSessionStartCwd(''), undefined);
+
+  const blockVerdict = {
+    action: 'block' as const,
+    reason: 'PR #41 has no independent passing verdict.',
+    suggestedCommand: 'svega work land w3',
+    ruleId: 'landing/required',
+    origin: { packId: 'org', scope: 'org' as const },
+    locked: true,
+  };
+  assert.equal(renderHookVerdict('claude', blockVerdict).stdout, undefined);
+  assert.match(renderHookVerdict('claude', blockVerdict).stderr ?? '', /landing\/required/);
+  assert.equal(JSON.parse(renderHookVerdict('cursor', blockVerdict).stdout ?? '').permission, 'deny');
+  assert.equal(JSON.parse(renderHookVerdict('gemini', blockVerdict).stdout ?? '').decision, 'deny');
+
+  const unlockedPolicy = mergePolicyPacks([{
+    manifest: { version: 1, id: 'p', name: 'P', scope: 'project', guard: { requireLandingVerdict: { enabled: true } } },
+    source: 'p',
+  }]);
+  const lockedPolicy = mergePolicyPacks([{
+    manifest: { version: 1, id: 'o', name: 'O', scope: 'org', guard: { requireLandingVerdict: { enabled: true, enforce: 'locked' } } },
+    source: 'o',
+  }]);
+  const unmanagedScope = { ...createDefaultProjectScopeConfig(), managedOrganizations: ['acme'], managedDirectories: ['/managed'] };
+  assert.equal(scopePolicyForHook('/unmanaged/repo', '/unmanaged/repo', unlockedPolicy, unmanagedScope)?.landing, undefined);
+  assert.equal(scopePolicyForHook('/unmanaged/repo', '/unmanaged/repo', lockedPolicy, unmanagedScope)?.landing?.enabled, true);
 });

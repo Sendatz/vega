@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-The `0.1.x` release series receives security fixes.
+The `0.2.x` release series receives security fixes.
 
 ## Report a vulnerability
 
@@ -23,6 +23,14 @@ Running a built-in tool with auto-detected executable repository configuration r
 Commands from the repository overlay require a matching `.svega.json` approval. A registered pack that supplies executable capabilities needs a verified SHA-256 pin and a source that matches `trustedSources` in the trust store. Packs inside the target repository also require repository approval. Run `svega pack add <source> --sha256 <hash>` with a checksum from a trusted release record. Add a reviewed source with `svega trust add-source <pattern>` and review pack updates before changing a pin. Approved commands run with the invoking user's permissions, subject to the execution controls below.
 
 `svega contract --api-cwd <dir>` can scan backend source. If the resolved policy supplies `contract.routeExtractor`, the runner requires trust for that command before it can execute in the API directory.
+
+### Bootstrap and declarative pattern checks
+
+`svega pack bootstrap` preview inspects repository files (`package.json`, `.github/workflows/*.yml`, and Git history) without executing any command from the repository. Passing `--apply` is the explicit trust boundary that writes the pack under `~/.config/svega/packs/<id>`, records its SHA-256 pin, trusts its source, and seeds the initial baseline.
+
+Declarative pattern checks (`guard.patternChecks`, added manually or via `svega pack add-rule`) are evaluated in-process on changed files without spawning subprocesses and therefore do not require executable trust approval. Regex patterns are bounded to 512 characters and structurally validated to reject nested quantifiers, quantified alternations, and backreferences.
+
+Repro commands executed via `svega work repro` run with receipt-signing keys stripped from their environment.
 
 ## Test execution controls
 
@@ -45,6 +53,12 @@ HMAC receipt signing and issuer allowlists are opt-in. Set `SVEGA_VERIFIER_SIGNI
 Receipt signing keys are stripped from Builder and test subprocess environments. Anyone who can verify an HMAC receipt with its key can also sign receipts. Keep the keys in trusted signing and landing environments and keep them out of untrusted workers' reach.
 
 Merge authority depends on GitHub token scopes and the repository's branch protection and rulesets.
+
+### Landing guard limits
+
+When a Policy Pack enables `guard.requireLandingVerdict`, the installed PreToolUse hook refuses `gh pr merge`, `gh api repos/<org>/<repo>/pulls/<n>/merge -X PUT`, and direct `git push` to protected branches unless a valid independent passing verdict exists for the current patch ID and policy hash. The hook fails closed on unreadable verdict ledgers or timeouts.
+
+This hook is a client-side seatbelt for agents operating through shell tools. It does not intercept merges performed through a web UI, direct HTTP clients (`curl`), or merge tools exposed by MCP servers. Server-side branch protection and repository rulesets remain the hard control that cannot be bypassed.
 
 ## Read-only verification
 

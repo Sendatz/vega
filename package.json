@@ -1,6 +1,6 @@
 {
   "name": "@sendatz/vega",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-touch external deterministic verification gate, hierarchical Policy Pack engine, multi-harness safety guard, and autonomous Builder/Verifier loop for AI-assisted software engineering.",
   "license": "Apache-2.0",
   "author": "Sendatz",

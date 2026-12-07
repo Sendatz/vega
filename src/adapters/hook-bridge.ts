@@ -6,6 +6,7 @@ import { evaluateBashCommand, evaluateWritePath } from '../core/guard-engine.js'
 import { matchWorkspaceScope, type ProjectScopeConfig } from '../core/project-config.js';
 
 export type HookHarness = 'claude' | 'codex' | 'cursor' | 'build' | 'gemini';
+export type SessionStartHarness = 'claude' | 'codex' | 'gemini';
 
 export type HookEvent = { readonly cwd?: string } & (
   | { readonly kind: 'bash'; readonly command: string }
@@ -98,15 +99,43 @@ function gitValue(cwd: string, args: readonly string[]): string {
   }
 }
 
-function scopedPolicy(cwd: string, repoRoot: string, policy?: ResolvedPolicySet, config?: ProjectScopeConfig): ResolvedPolicySet | undefined {
+export function parseSessionStartCwd(rawJson: string): string | undefined {
+  if (!rawJson.trim()) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawJson);
+  } catch {
+    return undefined;
+  }
+  const payload = record(raw);
+  const workspaceRoots: readonly unknown[] = Array.isArray(payload.workspace_roots) ? payload.workspace_roots : [];
+  return firstString(payload.cwd, payload.workspaceRoot, workspaceRoots[0]);
+}
+
+export function renderSessionStart(harness: SessionStartHarness, line: string | undefined): string | undefined {
+  if (line === undefined) return harness === 'gemini' ? '{}' : undefined;
+  const hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext: line };
+  return harness === 'gemini'
+    ? JSON.stringify({ hookSpecificOutput, systemMessage: line })
+    : JSON.stringify({ hookSpecificOutput });
+}
+
+export function scopePolicyForHook(
+  cwd: string,
+  repoRoot: string,
+  policy?: ResolvedPolicySet,
+  config?: ProjectScopeConfig,
+): ResolvedPolicySet | undefined {
   if (policy === undefined || config === undefined) return policy;
   const remoteUrl = gitValue(cwd, ['config', '--get', 'remote.origin.url']);
   const scope = matchWorkspaceScope({ cwd, config, remoteUrl, hasOverlayFile: existsSync(join(repoRoot, '.svega.json')) });
   if (scope.managed) return policy;
+  const { landing, ...rest } = policy;
   return {
-    ...policy,
+    ...rest,
     blockedCommands: policy.blockedCommands.filter((rule) => rule.enforce === 'locked'),
     protectedPaths: policy.protectedPaths.filter((rule) => rule.enforce === 'locked'),
+    ...(landing?.enforce === 'locked' ? { landing } : {}),
   };
 }
 
@@ -122,7 +151,7 @@ function evaluateTool(event: HookEvent | undefined, options: HookEvaluationOptio
   const cwd = event.cwd === undefined ? fallback : resolvePath(fallback, event.cwd);
   const repoRoot = event.kind === 'write' || (options.policy !== undefined && options.scopeConfig !== undefined)
     ? gitValue(cwd, ['rev-parse', '--show-toplevel']) || cwd : cwd;
-  const policy = scopedPolicy(cwd, repoRoot, options.policy, options.scopeConfig);
+  const policy = scopePolicyForHook(cwd, repoRoot, options.policy, options.scopeConfig);
   if (event.kind === 'bash') return evaluateBashCommand(event.command, policy);
   let firstBlock: GuardVerdict | undefined;
   for (const filePath of [event.filePath, ...event.additionalPaths ?? []]) {
@@ -134,16 +163,20 @@ function evaluateTool(event: HookEvent | undefined, options: HookEvaluationOptio
   return firstBlock ?? { action: 'allow' };
 }
 
-export function evaluateHookEvent(options: HookEvaluationOptions): HookResult {
-  const verdict = evaluateTool(parseHookPayload(options.harness, options.rawJson), options);
+export function renderHookVerdict(harness: HookHarness, verdict: GuardVerdict): HookResult {
   if (verdict.action === 'allow') {
-    return { allow: true, exitCode: 0, verdict, ...hookOutput(options.harness) };
+    return { allow: true, exitCode: 0, verdict, ...hookOutput(harness) };
   }
   const rule = verdict.ruleId === undefined ? '' : ` ${verdict.ruleId}`;
   const origin = verdict.origin === undefined ? '' : ` (${verdict.origin.packId}, ${verdict.origin.scope})`;
   const locked = verdict.locked ? ' [locked]' : '';
   const stderr = `svega blocked${rule}${origin}${locked}: ${verdict.reason} Try ${verdict.suggestedCommand}`;
-  return { allow: false, exitCode: 2, verdict, stderr, ...hookOutput(options.harness, stderr) };
+  return { allow: false, exitCode: 2, verdict, stderr, ...hookOutput(harness, stderr) };
+}
+
+export function evaluateHookEvent(options: HookEvaluationOptions): HookResult {
+  const verdict = evaluateTool(parseHookPayload(options.harness, options.rawJson), options);
+  return renderHookVerdict(options.harness, verdict);
 }
 
 function hookOutput(harness: HookHarness, reason?: string): Pick<HookResult, 'stdout'> {

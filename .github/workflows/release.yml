@@ -1,0 +1,116 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      version: ${{ steps.version.outputs.version }}
+      dist-tag: ${{ steps.version.outputs.dist-tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - id: version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+          grep -q "^## \[${version}\]" CHANGELOG.md
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          case "${version}" in *-*) echo "dist-tag=next" >> "$GITHUB_OUTPUT" ;; *) echo "dist-tag=latest" >> "$GITHUB_OUTPUT" ;; esac
+      - run: npm ci
+      - run: npm run check
+      - run: npm audit
+      - run: npm audit signatures
+      - id: pack
+        run: |
+          tarball="$(npm pack --silent)"
+          sha256="$(sha256sum "${tarball}" | awk '{print $1}')"
+          echo "Packed ${tarball} (sha256: ${sha256})"
+          echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${sha256}" >> "$GITHUB_OUTPUT"
+      - run: node scripts/release-audit.mjs "${{ steps.pack.outputs.tarball }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: tarball
+      - run: node scripts/tarball-smoke.mjs "${{ needs.build.outputs.tarball }}"
+
+  publish:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: tarball
+      - name: Verify tarball SHA-256
+        run: |
+          actual="$(sha256sum "${{ needs.build.outputs.tarball }}" | awk '{print $1}')"
+          echo "Publishing ${{ needs.build.outputs.tarball }} (sha256: ${actual})"
+          test "${actual}" = "${{ needs.build.outputs.sha256 }}"
+      - run: npm publish "${{ needs.build.outputs.tarball }}" --provenance --access public --tag "${{ needs.build.outputs.dist-tag }}"
+      - name: Extract release notes and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const { readFileSync, writeFileSync } = require("node:fs");
+            const version = process.env.RELEASE_VERSION;
+            const text = readFileSync("CHANGELOG.md", "utf8");
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const match = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m").exec(text);
+            if (!match) {
+              console.error(`Missing changelog section for ${version}`);
+              process.exit(1);
+            }
+            writeFileSync("release-notes.md", match[1].trim() + "\n");
+          '
+          gh release create "${RELEASE_TAG}" --title "${RELEASE_TAG}" --notes-file release-notes.md

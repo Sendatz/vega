@@ -1716,3 +1716,255 @@ test('pack add-rule appends patternChecks, auto-repins SHA-256, and blocks diffs
   assert.equal(dupRule.code, 1);
   assert.match(dupRule.stderr, /already exists/);
 });
+
+test('PreToolUse landing guard blocks unverified merges and pushes, allows verified patches, catches evasions, and fails closed', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  git('checkout', '-q', '-B', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/acme/demo.git');
+  writeFileSync(join(cwd, 'index.ts'), 'export const a = 1;\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'base');
+  const mainSha = git('rev-parse', 'HEAD').toString().trim();
+  git('update-ref', 'refs/remotes/origin/main', mainSha);
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+
+  git('checkout', '-q', '-b', 'feat/landing');
+  writeFileSync(join(cwd, 'feature.ts'), 'export const b = 2;\n');
+  git('add', 'feature.ts');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'add feature');
+  const featureSha = git('rev-parse', 'HEAD').toString().trim();
+
+  const packDir = join(root, 'org-landing-pack');
+  mkdirSync(packDir);
+  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
+    version: 1,
+    id: 'org-landing',
+    name: 'Org Landing',
+    scope: 'org',
+    guard: { requireLandingVerdict: { enabled: true, enforce: 'locked', branches: ['main', 'release/*'] } },
+  }));
+
+  const addPack = await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home);
+  assert.equal(addPack.code, 0, addPack.stderr);
+
+  const fakeBin = join(root, 'fake-bin');
+  mkdirSync(fakeBin);
+  const fakeGh = join(fakeBin, 'gh');
+  writeFileSync(fakeGh, `#!/bin/sh
+echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid":"${featureSha}"}'
+`, { mode: 0o755 });
+
+  const envWithFakeGh: NodeJS.ProcessEnv = {
+    PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
+    HOME: home,
+  };
+
+  async function runHook(harness: string, command: string, extraEnv: NodeJS.ProcessEnv = envWithFakeGh) {
+    const payload = harness === 'cursor'
+      ? JSON.stringify({ hook_event_name: 'beforeShellExecution', command, workspace_roots: [cwd] })
+      : harness === 'gemini'
+        ? JSON.stringify({ tool_name: 'run_shell_command', tool_input: { command }, cwd })
+        : JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd });
+    let stdout = '';
+    let stderr = '';
+    const code = await runCli(['hook', harness, '--cwd', cwd, '--home', home], {
+      cwd,
+      env: extraEnv,
+      stdin: (async function* () { yield payload; })(),
+      stdout: (data) => { stdout += data; },
+      stderr: (data) => { stderr += data; },
+    });
+    return { code, stdout, stderr };
+  }
+
+  const unverified = await runHook('claude', 'gh pr merge 41');
+  assert.equal(unverified.code, 2);
+  assert.match(unverified.stderr, /landing\/required/);
+  assert.match(unverified.stderr, /svega land check --pr 41/);
+
+  const cursorDenied = await runHook('cursor', 'gh pr merge 41');
+  assert.equal(cursorDenied.code, 2);
+  assert.equal(JSON.parse(cursorDenied.stdout).permission, 'deny');
+
+  const geminiDenied = await runHook('gemini', 'gh pr merge 41');
+  assert.equal(geminiDenied.code, 2);
+  assert.equal(JSON.parse(geminiDenied.stdout).decision, 'deny');
+
+  const codexDenied = await runHook('codex', 'gh pr merge 41');
+  assert.equal(codexDenied.code, 2);
+  assert.equal(codexDenied.stdout, '');
+  assert.match(codexDenied.stderr, /landing\/required/);
+
+  const workAdd = await invoke(
+    'work', 'add', 'Land feature', '--change', '--branch', 'feat/landing', '--worktree', cwd,
+    '--base', 'origin/main', '--cwd', cwd, '--home', home, '--json',
+  );
+  assert.equal(workAdd.code, 0, workAdd.stderr);
+  const workId: string = JSON.parse(workAdd.stdout).item.id;
+
+  const withWork = await runHook('claude', 'gh pr merge 41');
+  assert.equal(withWork.code, 2);
+  assert.match(withWork.stderr, new RegExp(`svega work land ${workId}`));
+
+  for (const evasion of [
+    'sudo gh pr merge 41',
+    'sh -c "gh pr merge 41"',
+    'true && gh pr merge 41',
+    'gh -R acme/demo pr merge 41',
+    'gh api repos/acme/demo/pulls/41/merge -X PUT',
+  ]) {
+    const res = await runHook('claude', evasion);
+    assert.equal(res.code, 2, `Expected evasion to block: ${evasion}`);
+    assert.match(res.stderr, /landing\/required/);
+  }
+
+  assert.equal((await runHook('claude', `svega work land ${workId} --merge`)).code, 0);
+  assert.equal((await runHook('claude', 'git push origin HEAD:main')).code, 2);
+  assert.equal((await runHook('claude', 'git push origin feat/landing')).code, 0);
+  assert.equal((await runHook('claude', 'git push origin v1.2.0')).code, 0);
+
+  const rec = await invoke(
+    'verdict', 'record', '--pr', '41', '--owner', 'builder-1', '--verifier', 'verifier-1',
+    '--decision', 'pass', '--summary', 'verified', '--evidence', 'live check passed',
+    '--base', 'origin/main', '--head', 'HEAD', '--cwd', cwd, '--home', home,
+  );
+  assert.equal(rec.code, 0, rec.stderr);
+
+  const verifiedMerge = await runHook('claude', 'gh pr merge 41');
+  assert.equal(verifiedMerge.code, 0, verifiedMerge.stderr);
+
+  const verifiedPush = await runHook('claude', 'git push origin HEAD:main');
+  assert.equal(verifiedPush.code, 0, verifiedPush.stderr);
+
+  writeFileSync(join(cwd, 'feature.ts'), 'export const b = 3;\n');
+  git('add', 'feature.ts');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'unverified edit');
+  const movedSha = git('rev-parse', 'HEAD').toString().trim();
+  writeFileSync(fakeGh, `#!/bin/sh
+echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid":"${movedSha}"}'
+`, { mode: 0o755 });
+
+  const afterMove = await runHook('claude', 'gh pr merge 41');
+  assert.equal(afterMove.code, 2);
+  assert.match(afterMove.stderr, /landing\/required/);
+
+  const cacheRoot = join(home, '.cache', 'svega', 'repos');
+  const repoDir = readdirSync(cacheRoot)[0];
+  assert.ok(repoDir !== undefined);
+  writeFileSync(join(cacheRoot, repoDir, 'evidence', 'verdicts.json'), '{not valid json');
+
+  const corrupt = await runHook('claude', 'gh pr merge 41');
+  assert.equal(corrupt.code, 2);
+  assert.match(corrupt.stderr, /Could not verify landing evidence/);
+});
+
+test('hook session-start nudges only in bare repos, never writes, and init --dry-run plans SessionStart', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const cacheDir = join(root, 'isolated-cache');
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, SVEGA_CACHE_DIR: cacheDir };
+
+  async function runSessionStart(harness: string, targetCwd: string, payload = '{}', extraEnv: NodeJS.ProcessEnv = env) {
+    let stdout = '';
+    let stderr = '';
+    const code = await runCli(['hook', 'session-start', harness, '--cwd', targetCwd, '--home', home], {
+      cwd: targetCwd,
+      env: extraEnv,
+      stdin: (async function* () { yield payload; })(),
+      stdout: (data) => { stdout += data; },
+      stderr: (data) => { stderr += data; },
+    });
+    return { code, stdout, stderr };
+  }
+
+  const bareClaude = await runSessionStart('claude', cwd);
+  assert.equal(bareClaude.code, 0);
+  assert.equal(bareClaude.stderr, '');
+  const expectedLine = 'Vega: no Policy Pack applies here. The gate covers only built-in checks. Type /svega to set one up.';
+  assert.deepEqual(JSON.parse(bareClaude.stdout), {
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: expectedLine },
+  });
+
+  const bareGemini = await runSessionStart('gemini', cwd);
+  assert.equal(bareGemini.code, 0);
+  assert.equal(bareGemini.stderr, '');
+  assert.deepEqual(JSON.parse(bareGemini.stdout), {
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: expectedLine },
+    systemMessage: expectedLine,
+  });
+
+  assert.equal(existsSync(cacheDir), false);
+  assert.equal(existsSync(join(home, '.config')), false);
+
+  const disabledClaude = await runSessionStart('claude', cwd, '{}', { ...env, SVEGA_SESSION_NUDGE: 'off' });
+  assert.equal(disabledClaude.code, 0);
+  assert.equal(disabledClaude.stdout, '');
+  assert.equal(disabledClaude.stderr, '');
+
+  const nonRepo = join(root, 'plain-dir');
+  mkdirSync(nonRepo);
+  const outsideClaude = await runSessionStart('claude', nonRepo);
+  assert.equal(outsideClaude.code, 0);
+  assert.equal(outsideClaude.stdout, '');
+  assert.equal(outsideClaude.stderr, '');
+
+  const outsideGemini = await runSessionStart('gemini', nonRepo);
+  assert.equal(outsideGemini.code, 0);
+  assert.equal(outsideGemini.stdout.trim(), '{}');
+  assert.equal(outsideGemini.stderr, '');
+
+  const packDir = join(root, 'boot-pack');
+  mkdirSync(packDir);
+  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
+    version: 1,
+    id: 'boot-pack',
+    name: 'Boot Pack',
+    scope: 'project',
+    guard: { patternChecks: [{ id: 'no-todo', pattern: 'FIXME_NOW', reason: 'Fix before merge' }] },
+  }));
+  assert.equal((await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home)).code, 0);
+
+  const configBefore = readdirSync(join(home, '.config', 'svega')).sort();
+  const bootedClaude = await runSessionStart('claude', cwd);
+  assert.equal(bootedClaude.code, 0);
+  assert.equal(bootedClaude.stdout, '');
+  assert.equal(bootedClaude.stderr, '');
+
+  const bootedGemini = await runSessionStart('gemini', cwd);
+  assert.equal(bootedGemini.code, 0);
+  assert.equal(bootedGemini.stdout.trim(), '{}');
+  assert.equal(bootedGemini.stderr, '');
+  assert.deepEqual(readdirSync(join(home, '.config', 'svega')).sort(), configBefore);
+  assert.equal(existsSync(cacheDir), false);
+
+  writeFileSync(join(home, '.config', 'svega', 'packs.json'), '{corrupt');
+  const corruptRes = await runSessionStart('claude', cwd);
+  assert.equal(corruptRes.code, 0);
+  assert.equal(corruptRes.stdout, '');
+  assert.equal(corruptRes.stderr, '');
+
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  mkdirSync(join(home, '.gemini'));
+  const dryInit = await invoke('init', '--cwd', cwd, '--home', home, '--dry-run', '--json');
+  assert.equal(dryInit.code, 0, dryInit.stderr);
+  const dryData = JSON.parse(dryInit.stdout);
+  assert.ok(dryData.hookEvents.claude.includes('SessionStart'));
+  assert.ok(dryData.hookEvents.codex.includes('SessionStart'));
+  assert.ok(dryData.hookEvents.gemini.includes('SessionStart'));
+});
+
+test('release-audit.mjs rejects a fixture tarball containing a home-directory path', (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'svega-audit-fixture-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const pkgDir = join(scratch, 'package');
+  mkdirSync(join(pkgDir, 'dist'), { recursive: true });
+  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: '@sendatz/vega', version: '0.2.0' }));
+  const leakedPath = '/' + ['Users', 'alice', 'private', 'repo'].join('/');
+  writeFileSync(join(pkgDir, 'dist', 'leaked.js'), `export const path = ${JSON.stringify(leakedPath)};\n`);
+  const tarball = join(scratch, 'bad.tgz');
+  execFileSync('tar', ['-czf', tarball, '-C', scratch, 'package']);
+
+  const result = spawnSync(process.execPath, ['scripts/release-audit.mjs', tarball], { encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /leak\/home-path-macos/);
+});

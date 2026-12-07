@@ -128,6 +128,12 @@ export interface PatternCheckDefinition {
   readonly disabled?: boolean;
 }
 
+export interface LandingVerdictRule {
+  readonly enabled: boolean;
+  readonly enforce?: EnforcementLevel;
+  readonly branches?: readonly string[];
+}
+
 export type FindingParserId =
   | 'exit-code'
   | 'vega-json'
@@ -237,6 +243,7 @@ export interface PolicyPackManifest {
     readonly protectedPaths?: readonly ProtectedPathRule[];
     readonly blockedCommands?: readonly BlockedCommandRule[];
     readonly patternChecks?: readonly PatternCheckDefinition[];
+    readonly requireLandingVerdict?: LandingVerdictRule;
   };
   readonly checks?: readonly CustomCheckDefinition[];
   readonly tests?: Readonly<Record<string, TestModeSpec>>;
@@ -274,6 +281,11 @@ export interface ResolvedPolicySet {
   readonly protectedPaths: readonly WithOrigin<ProtectedPathRule>[];
   readonly blockedCommands: readonly WithOrigin<BlockedCommandRule>[];
   readonly patternChecks: readonly WithOrigin<PatternCheckDefinition>[];
+  readonly landing?: WithOrigin<{
+    readonly enabled: boolean;
+    readonly enforce: EnforcementLevel;
+    readonly branches?: readonly string[];
+  }>;
   readonly checks: readonly WithOrigin<CustomCheckDefinition>[];
   readonly tests: Readonly<Record<string, WithOrigin<TestModeSpec>>>;
   readonly verify?: WithOrigin<VerifyPackConfig>;
