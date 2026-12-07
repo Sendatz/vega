@@ -104,7 +104,7 @@ svega verify                          # run pack-bundled Playwright checks with 
 svega formal                          # verify Quint models and detect drift against covered files
 ```
 
-Use the `/svega-pack` skill to scaffold and validate a new pack, and `svega pack test-guard` to test path and command guards before rollout. See [Policy Pack templates](skills/svega-pack/references/pack-templates.md).
+Use `/svega set up` to scaffold and validate a new pack, and `svega pack test-guard` to test path and command guards before rollout. See [Policy Pack templates](skills/svega/references/pack-templates.md).
 
 ### Level 3 — Autonomous Builder / Verifier loop & self-evolution
 
@@ -115,7 +115,7 @@ When running parallel agents or unattended work, separate low-cost implementatio
 - **Operator visibility (`svega fleet ketchup`)**: Read a 30-second brief of active/stalled workers, verdicts, revert rate, and first-pass yield across linked worktrees.
 - **Self-evolution (`svega evolve`)**: Mine recurring mistakes from reverts, fix commits, and failed runs; turn them into Policy Pack rules; audit and delete redundant prose.
 
-See the [Inverted Pyramid Autopilot playbook](skills/svega-autopilot/SKILL.md) and [Self-evolution playbook](skills/svega-evolve/SKILL.md).
+See the [Inverted Pyramid Autopilot playbook](skills/svega/playbooks/fleet.md) and [Self-evolution playbook](skills/svega/playbooks/evolve.md).
 
 ---
 
@@ -152,7 +152,7 @@ Once `svega init` installs the skills, use them directly in your agent chat:
 ```
 
 ```text
-/svega-pack Create an external team Policy Pack under ~/.config/svega/packs/my-team that locks .github/workflows and db/migrations against edits and blocks destructive deploy commands.
+/svega set up an external team Policy Pack under ~/.config/svega/packs/my-team that locks .github/workflows and db/migrations against edits and blocks destructive deploy commands.
 ```
 
 ---
@@ -179,8 +179,8 @@ Vega never executes repository-local executable configs, custom check commands, 
 - [Security policy & vulnerability reporting](SECURITY.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
-- [Policy Pack authoring & templates](skills/svega-pack/references/pack-templates.md)
-- [Inverted Pyramid Autopilot playbook](skills/svega-autopilot/SKILL.md)
-- [Self-evolution playbook](skills/svega-evolve/SKILL.md)
+- [Policy Pack authoring & templates](skills/svega/references/pack-templates.md)
+- [Inverted Pyramid Autopilot playbook](skills/svega/playbooks/fleet.md)
+- [Self-evolution playbook](skills/svega/playbooks/evolve.md)
 
 Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).

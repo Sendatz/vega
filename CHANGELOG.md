@@ -2,6 +2,17 @@
 
 This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog format](https://keepachangelog.com/en/1.1.0/)
 
+## [Unreleased]
+
+### Changed
+
+- Rewrote `skills/svega/` into an imperative router (`SKILL.md`), worker contract (`worker.md`), standalone discipline (`discipline.md`), seven focused playbooks (`setup`, `change`, `bug-fix`, `fleet`, `verify`, `land`, `evolve`), and a concise CLI reference (`references/cli.md`).
+- Converted `svega-autopilot` and `svega-verify` into thin aliases pointing into `skills/svega/`.
+
+### Deprecated
+
+- `svega-pack`, `svega-evolve`, and `svega-help` are now deprecated user-only aliases (`disable-model-invocation: true`). Use `/svega set up`, `/svega make this a rule`, or ask `/svega` directly instead.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

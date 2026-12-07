@@ -1,34 +1,74 @@
 ---
 name: svega
-description: Use Vega to plan, build, fix, refactor, or verify repository changes under the active Policy Packs and repository conventions. Route parallel work and autonomous missions.
+description: Run any repository task under Vega. Build, fix, refactor, verify, run parallel PRs, land, or set up a repo. Vega picks the playbook, spawns builders and an independent verifier, gates the result, and records the verdict. Use for /svega.
 ---
 
-# Work with Vega
+# Vega
 
-## 1. Read the current context
+You own this request from goal to recorded verdict. `worker.md`, `discipline.md`, `playbooks/`, and `references/` live in this file's folder. Put the absolute path of `worker.md` in every kickoff you write.
 
-From the target worktree, run `svega context --json`. Read `repo` for the repository and scope, `pstack` for the discipline, and `policy` and `conventions` for requirements. Check `repoSkills` and `extensions` for guidance relevant to this stage. Check `execution`, `harnesses`, `routing`, and `orchestrators` for the recommended dispatch route, and `outcomes` for prior evidence. Use the CLI on demand for deterministic context and checks. The skill suite requires no MCP server.
+## First message
 
-## 2. Select the working discipline
+1. Run `svega context --json` in the target worktree.
+2. Print the banner: `Vega · <repo.name> (<repo.stack>) · gate <LEVEL> · route <execution.recommendedMode> · pstack <on|off>`.
+   LEVEL is `readiness.level` when that key exists. Without it, LEVEL is BARE when `policy.checks` is empty and `policy.tests` is `{}`, and BOOTSTRAPPED in every other case.
+3. Restate the goal in one line. Name the playbook and the plan: how many items, builders, verifiers.
+4. Gate BARE and the request changes code → run `playbooks/setup.md` first. Never build on a bare gate without saying so in the reply.
 
-Use `context.pstack.enabled` to choose the discipline.
+## Pick the playbook
 
-- When `true`, load `poteto-mode` from `pstack.skillPath` or the host's skills, then read `pstack.adapterPath` when present. Load companions as needed. Use `architect` for design, `blast-radius` for change impact, `interrogate` for adversarial review, `arena` for competing implementations, and `ketchup` to resume prior work. If `poteto-mode` is unavailable, continue with the [standalone discipline](references/standalone-discipline.md) and report the missing skill.
-- When `false`, read the [standalone discipline](references/standalone-discipline.md). This covers a missing installation in auto mode and explicit opt-outs via `svega config set pstack off`, `.svega.json` with `{"pstack":{"enabled":false}}`, `SVEGA_PSTACK=0`, or `--no-pstack`.
+Open the match and copy its steps into the todo list before any other action.
 
-## 3. Apply policy and conventions
+| The request | Playbook |
+| --- | --- |
+| No arguments on a BARE repo, "set up", "policy pack" | `playbooks/setup.md` |
+| Something is broken | `playbooks/bug-fix.md` |
+| Build, change, or refactor one thing | `playbooks/change.md` |
+| Two or more deliverables, "N PRs", overnight, unattended | `playbooks/fleet.md` |
+| "Check my diff", review, verify an existing change | `playbooks/verify.md` |
+| Merge, ship, land | `playbooks/land.md` |
+| The same mistake again, "make this a rule" | `playbooks/evolve.md` |
+| No arguments on a set-up repo | None. Run `svega fleet ketchup`, report open items, name one next step. |
+| A question about Vega | None. Answer from the context, `svega doctor`, and `references/cli.md`. Give one copy-paste next step. |
 
-Before editing and before finalizing a PR, read the applicable conventions and review the resolved policy. Vega layers core defaults, `personal`, `org`, `team`, `product`, and `project` packs, then the `repo` overlay. Use the origins and `lockedRuleIds` in `context.policy` to explain effective rules. Honor locked rules and check `reviewCriteria` alongside the repository's acceptance criteria. Load relevant `repoSkills` and extension guidance for the current stage. Executable configuration requires matching Repository Trust approval.
+## Size the work
 
-## 4. Choose an execution route
+- Gate BARE → setup is item 0. No fan-out before it is done.
+- Deliverables with disjoint write sets → one item each, in parallel, off trunk.
+- One deliverable → one owner.
+- Two items write the same file → split the target or sequence them.
+- `svega evolve mine --json` shows a class with 2+ hits in the paths this work touches → fix that structurally first, as item 0.
 
-Handle focused changes in the active session. For authorized parallel, cross-agent, or autonomous work, follow `context.execution`:
+## Non-negotiables
 
-- When `execution.recommendedMode` is `orchestrator-native` (for example, `orca` is available), load `execution.companionSkill` when present (such as `orchestration`) and launch workers through the orchestrator's native API with `execution.worktreeOwnership === "external"`. Never bypass the orchestrator in an interactive session by spawning raw agent CLIs (`opencode run`, `claude -p`, `codex exec`, `cursor-agent`, `gemini`) or `svega run` / `svega mission run` from a shell command.
-- When `execution.orchestrator` is `git-worktree` (no external orchestrator is installed), use host-native subagents (`harness-native`) for same-host work, or Vega's isolated worktree runners (`svega mission prepare`, `svega run`, `svega mission run`) when cross-agent or headless execution is authorized. [Execution routing](references/routing-matrix.md)
+- A bug has a failing reproduction recorded before the first edit. Planned work has a finish contract: entry point, observable result, evidence.
+- A spawned builder writes the code. You write it yourself only for a one-file change with no behavior change.
+- Done means the gate passes and an agent that did not write the code observed the behavior through its real entry point. A green gate is not a verdict. The author's word is not a verdict.
+- Every verdict goes in the ledger with `svega verdict record`. Nothing merges unless `svega land check` returns `merge`.
+- Never loosen the gate to get green. Deleted tests, new suppressions, weakened policy, and a re-run of `svega baseline --update` stop the item and go to the operator.
 
-Use `svega-autopilot` to reproduce bugs, supervise PR owners through deterministic repair, verify behavior independently, and land verified changes. Audit progress with `svega fleet audit`. For the PR number in `pr`, check the current branch's evidence with `svega verdict check --pr "$pr"` and evaluate trunk impact with `svega land check --mode full --pr "$pr"`. [Inverted Pyramid Autopilot](../svega-autopilot/SKILL.md)
+## Delegation
 
-For a recurring mistake, mine the evidence with `svega evolve mine --json` and follow `svega-evolve` to prove a Policy Pack rule on a past failure and delete redundant instructions. [Turn repeated mistakes into policy](../svega-evolve/SKILL.md)
+Spawn without asking. One builder per item, one verifier per passing candidate, a fresh worker for every retry. Spawn independent workers in one message.
 
-Use `svega-verify` for verification alone, `svega-help` for usage questions, and `svega-pack` for Policy Pack authoring.
+| `execution.recommendedMode` | Worktree | Worker |
+| --- | --- | --- |
+| `orchestrator-native` | The orchestrator creates and owns it. | The orchestrator's worker API. Read `execution.companionSkill.path` first when that key exists. |
+| `harness-native` | `git worktree add -b <branch> "${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}/worktrees/items/<id>" <base>` | This host's subagent tool, with that path as its working directory. |
+
+No orchestrator and no subagent tool → build in that worktree yourself, stop after the gate, and report the item as unverified. `svega mission run` is for headless schedules only. Never start another agent CLI from a shell in an interactive session.
+
+The first line of every kickoff is `Read <this folder>/worker.md before anything else.` Then: role (builder or verifier), goal, worktree, branch, base, the repro or finish contract, and scope. A verifier's kickoff carries the contract and the candidate, never the builder's explanation.
+
+## Autonomy
+
+Proceed without asking on anything reversible: worktrees, branches, workers, commits, PRs, a pack outside the repository. Pause for a merge to trunk, a force-push, a deploy, a trust approval, a pack re-pin, or anything that loosens the gate. "Don't stop" or "run until done" extends the first list to the merges the request named, and to nothing else.
+
+## How to work
+
+`pstack.enabled` is true and `pstack.skillPath` exists → read that file and use its matching playbook for the craft inside each step. Pass that path in every kickoff. Every other case → read `discipline.md`.
+Vega's playbook fixes the steps, their order, and the bar. pstack or `discipline.md` decides how a step is done. Where pstack names a tool this host lacks, use the route in Delegation.
+
+## Reply
+
+Lead with what changed for the user. Then one row per item: stage, gate result, verdict and who gave it, PR, landed or not. Paste failing-then-passing output for a bug. Say what Vega blocked or caught. Say what was not verified and which checks the gate did not run.
