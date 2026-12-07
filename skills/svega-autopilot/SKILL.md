@@ -45,9 +45,9 @@ Use the least expensive worker that can satisfy the finish contract. Give each o
 
 | Route | Dispatch |
 | --- | --- |
-| Host-native subagents | Set the prepared worktree as the subagent's working directory and verify the path before edits. |
-| Orchestrator workers, such as Orca | Send the exact worktree, owner and model assignment, and finish contract through the orchestrator's worker interface. |
-| Headless schedule or CI | Run `svega mission run --jobs "$jobs" --builder "$builder_target" --verifier "$verifier_target"`. A manifest runs in order. For parallel PRs, run one bounded mission per independent job through the scheduler. |
+| Orchestrator workers (`execution.recommendedMode === "orchestrator-native"`, such as Orca) | Load `execution.companionSkill` when present (for example `orchestration`) and launch workers through the orchestrator's worker API. Let the orchestrator create/own the worktree (`svega mission prepare --mode orchestrator-native --worktree <path>` if using mission gating). Never bypass the orchestrator with raw shell CLI commands (`opencode run`, `claude -p`, `codex exec`) or `svega run` / `svega mission run`; honor agent-specific orchestrator constraints (such as using an existing worktree without `--effort` when passing `--model` to `opencode`). |
+| Host-native subagents (`execution.orchestrator === "git-worktree"`, same agent host) | Set the Vega-prepared worktree as the subagent's working directory and verify the path before edits. |
+| Headless schedule, CI, or no-orchestrator cross-agent fallback | Set `jobs` to a bounded job manifest and run `svega mission run --jobs "$jobs" --builder "$builder_target" --verifier "$verifier_target"` (or `svega run`). A manifest runs in order. For parallel PRs, run one bounded mission per independent job through the scheduler. |
 
 For manual dispatch, use the native mission procedure to prepare isolated worktrees and collect deterministic evidence. Keep PR publication and finalization with the coordinator when using missions. [Native mission procedure](../svega/references/workflow-builder.md)
 

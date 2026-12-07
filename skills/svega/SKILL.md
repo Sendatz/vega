@@ -7,7 +7,7 @@ description: Use Vega to plan, build, fix, refactor, or verify repository change
 
 ## 1. Read the current context
 
-From the target worktree, run `svega context --json`. Read `repo` for the repository and scope, `pstack` for the discipline, and `policy` and `conventions` for requirements. Check `repoSkills` and `extensions` for guidance relevant to this stage. Check `harnesses`, `routing`, and `orchestrators` for available execution routes, and `outcomes` for prior evidence. Use the CLI on demand for deterministic context and checks. The skill suite requires no MCP server.
+From the target worktree, run `svega context --json`. Read `repo` for the repository and scope, `pstack` for the discipline, and `policy` and `conventions` for requirements. Check `repoSkills` and `extensions` for guidance relevant to this stage. Check `execution`, `harnesses`, `routing`, and `orchestrators` for the recommended dispatch route, and `outcomes` for prior evidence. Use the CLI on demand for deterministic context and checks. The skill suite requires no MCP server.
 
 ## 2. Select the working discipline
 
@@ -22,7 +22,10 @@ Before editing and before finalizing a PR, read the applicable conventions and r
 
 ## 4. Choose an execution route
 
-Handle focused changes in the active session. For authorized parallel or autonomous work, choose host-native subagents, orchestrator workers, or a headless schedule. [Execution routing](references/routing-matrix.md)
+Handle focused changes in the active session. For authorized parallel, cross-agent, or autonomous work, follow `context.execution`:
+
+- When `execution.recommendedMode` is `orchestrator-native` (for example, `orca` is available), load `execution.companionSkill` when present (such as `orchestration`) and launch workers through the orchestrator's native API with `execution.worktreeOwnership === "external"`. Never bypass the orchestrator in an interactive session by spawning raw agent CLIs (`opencode run`, `claude -p`, `codex exec`, `cursor-agent`, `gemini`) or `svega run` / `svega mission run` from a shell command.
+- When `execution.orchestrator` is `git-worktree` (no external orchestrator is installed), use host-native subagents (`harness-native`) for same-host work, or Vega's isolated worktree runners (`svega mission prepare`, `svega run`, `svega mission run`) when cross-agent or headless execution is authorized. [Execution routing](references/routing-matrix.md)
 
 Use `svega-autopilot` to reproduce bugs, supervise PR owners through deterministic repair, verify behavior independently, and land verified changes. Audit progress with `svega fleet audit`. For the PR number in `pr`, check the current branch's evidence with `svega verdict check --pr "$pr"` and evaluate trunk impact with `svega land check --mode full --pr "$pr"`. [Inverted Pyramid Autopilot](../svega-autopilot/SKILL.md)
 

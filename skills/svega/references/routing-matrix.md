@@ -1,15 +1,18 @@
 # Execution routing
 
-Use the host and worktree capabilities shown by `context.harnesses`, `context.orchestrators`, and the host's current tool inventory. Use `context.routing` and the mission's resolved targets to identify the intended builder and verifier. Detection indicates availability and leaves the user's authorization in force.
+Use `context.execution`, `context.harnesses`, `context.orchestrators`, and the host's current tool inventory. Use `context.routing` and the mission's resolved targets to identify the intended builder and verifier. Detection indicates availability and leaves the user's authorization in force.
 
 | Work | Route | Dispatch |
 | --- | --- | --- |
 | One focused change or deterministic check | Active session | Work directly in the target worktree. |
-| Independent jobs in the same agent host | `harness-native` | Use the current host's worker tool when available. |
-| Jobs that need different agent hosts or models | `orchestrator-native` | Use the orchestrator's worker API with the assigned agent and the exact prepared worktree. |
-| Authorized scheduled work or CI | `headless` | Set `jobs` to a bounded job manifest and run `svega mission run --jobs "$jobs"` with configured Builder and Verifier targets. |
+| Orchestrator available (`execution.recommendedMode === "orchestrator-native"`) | `orchestrator-native` | Load `execution.companionSkill` when present (for example `orchestration` for Orca) and dispatch workers through the orchestrator's native API. Let the orchestrator create and own worker worktrees (`worktreeOwnership: "external"`). |
+| No external orchestrator, same agent host (`execution.orchestrator === "git-worktree"`) | `harness-native` | Use the current host's native worker/subagent tool with a Vega-prepared worktree under `SVEGA_CACHE_DIR` (`worktreeOwnership: "vega"`). |
+| No external orchestrator, cross-agent delegation, or authorized CI/scheduled work | `headless` | Run `svega run`, `svega batch`, or `svega mission run --jobs "$jobs"` with configured Builder and Verifier targets in Vega-managed isolated worktrees. |
 
-A prepared worktree is the handoff contract. Give the worker the exact path and verify the launch receipt or worker's reported working directory before edits. If a native route cannot use the prepared path, choose another permitted route or run the job directly in that path. Report an unavailable independent verifier as a blocker for approval.
+## Worktree ownership and fallback discipline
+
+- **With an orchestrator (`execution.shellCliDispatch === "headless-only"`):** Do not create hidden checkouts under `SVEGA_CACHE_DIR` before launching an orchestrator worker, and never fall back to running `opencode run`, `claude -p`, `codex exec`, `svega run`, or `svega mission run` via a shell command in an interactive session. If an orchestrator launch rejects an option or agent constraint (for example, Orca requires an existing worktree and no `--effort` when passing `--model` to `opencode`), fix the orchestrator call (use an existing worktree or create one via the orchestrator first and omit unsupported flags) or report the blocker to the user. To attach Vega mission gating to an orchestrator-managed worktree, run `svega mission prepare --mode orchestrator-native --worktree <path>` — Vega records `worktreeOwnership: "external"` and never deletes that worktree or branch on finalization.
+- **Without an orchestrator (`execution.shellCliDispatch === "cross-agent-fallback"`):** Vega creates and manages isolated worktrees under `SVEGA_CACHE_DIR`. Give the worker the exact prepared path and verify the launch receipt or worker's reported working directory before edits. If a native route cannot use the prepared path, use `svega run` / `svega mission run` when authorized or run the job directly in that path. Report an unavailable independent verifier as a blocker for approval.
 
 Workers can run in parallel when their jobs have independent inputs. Sequence jobs when a later job needs an earlier job's output, and prepare downstream work from the chosen base once the dependency is ready.
 

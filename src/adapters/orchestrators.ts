@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OrchestratorKind } from '../types.js';
+import type { SkillStatus } from '../core/skill-ecosystem.js';
 import { ensureDir } from '../core/cache.js';
 import { execGit, gitWorktreeRoot } from '../core/git.js';
 
@@ -61,6 +62,61 @@ export function detectOrchestrators(options: OrchestratorDetectionOptions = {}):
 export function formatOrchestratorStatusText(statuses: readonly OrchestratorStatus[]): string {
   return statuses.map((status) =>
     `${status.kind} — ${status.available ? status.path : 'unavailable'}`).join('\n');
+}
+
+export interface ExecutionRoute {
+  readonly recommendedMode: 'orchestrator-native' | 'harness-native';
+  readonly orchestrator: OrchestratorKind;
+  readonly activeSession: boolean;
+  readonly worktreeOwnership: 'external' | 'vega';
+  readonly shellCliDispatch: 'headless-only' | 'cross-agent-fallback';
+  readonly companionSkill?: { readonly name: string; readonly path: string };
+}
+
+export interface ResolveExecutionRouteOptions {
+  readonly orchestrators: readonly OrchestratorStatus[];
+  readonly companions?: readonly SkillStatus[];
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+function activeSessionOrchestrator(env: NodeJS.ProcessEnv): Exclude<OrchestratorKind, 'git-worktree'> | undefined {
+  if (env.ORCA_CLI_COMMAND || env.ORCA_STRUCTURED_SESSION || env.ORCA_TERMINAL_HANDLE || env.ORCA_APP_VERSION) {
+    return 'orca';
+  }
+  return undefined;
+}
+
+export function resolveExecutionRoute(options: ResolveExecutionRouteOptions): ExecutionRoute {
+  const { orchestrators, companions = [], env = process.env } = options;
+  const active = activeSessionOrchestrator(env);
+  const external = orchestrators.filter(
+    (item): item is { readonly kind: Exclude<OrchestratorKind, 'git-worktree'>; readonly available: true; readonly path: string } =>
+      item.kind !== 'git-worktree' && item.available,
+  );
+  const selected = active !== undefined
+    ? active
+    : external[0]?.kind;
+  if (selected !== undefined) {
+    const companion = selected === 'orca'
+      ? companions.find((skill): skill is { readonly name: string; readonly installed: true; readonly path: string } =>
+        skill.name === 'orchestration' && skill.installed)
+      : undefined;
+    return {
+      recommendedMode: 'orchestrator-native',
+      orchestrator: selected,
+      activeSession: active === selected,
+      worktreeOwnership: 'external',
+      shellCliDispatch: 'headless-only',
+      ...(companion === undefined ? {} : { companionSkill: { name: companion.name, path: companion.path } }),
+    };
+  }
+  return {
+    recommendedMode: 'harness-native',
+    orchestrator: 'git-worktree',
+    activeSession: false,
+    worktreeOwnership: 'vega',
+    shellCliDispatch: 'cross-agent-fallback',
+  };
 }
 
 const integration: Readonly<Record<OrchestratorKind, string>> = {
