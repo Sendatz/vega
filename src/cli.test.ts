@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { runCli } from './cli.js';
 import { acquireLock, releaseLock } from './core/lock.js';
+import { computeDirectorySha256 } from './core/pack-sources.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 
 async function invoke(...args: string[]) {
@@ -1218,7 +1219,7 @@ test('check reports SKIP, gate BARE, Not gated, UI advisories, and Next on pack-
   assert.match(text.stdout, /gate BARE/);
   assert.match(text.stdout, /Not gated: .*npm run lint/);
   assert.match(text.stdout, /Advisory: UI files changed \(styles\.css\); run svega verify to capture visual evidence/);
-  assert.match(text.stdout, /Next: \/svega set up/);
+  assert.match(text.stdout, /Next: svega pack bootstrap/);
 
   const json = await invoke('check', '--cwd', cwd, '--home', home, '--json');
   assert.equal(json.code, 0, json.stderr);
@@ -1393,7 +1394,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   assert.match(bareInside.stdout, /^Vega · /);
   assert.match(bareInside.stdout, /Gate   BARE/);
   assert.match(bareInside.stdout, /Open   none/);
-  assert.match(bareInside.stdout, /Next   \/svega set up/);
+  assert.match(bareInside.stdout, /Next   svega pack bootstrap/);
   assert.equal(git('status', '--porcelain').toString().trim(), '');
 
   const doctor = await invoke('doctor', '--cwd', cwd, '--home', home, '--json');
@@ -1401,7 +1402,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   const doctorData = JSON.parse(doctor.stdout);
   const packsCheck = doctorData.checks.find((c: { id: string }) => c.id === 'packs');
   assert.equal(packsCheck?.status, 'warn');
-  assert.match(String(packsCheck?.message), /\/svega set up/);
+  assert.match(String(packsCheck?.message), /svega pack bootstrap/);
 
   mkdirSync(join(home, '.claude'));
   const initRes = await invoke('init', '--cwd', cwd, '--home', home);
@@ -1434,4 +1435,284 @@ test('pack add --trust refuses remote URLs and in-repo pack paths before resolvi
   const inRepoAbsolute = await invoke('pack', 'add', inRepoDir, '--trust', '--cwd', cwd, '--home', home);
   assert.equal(inRepoAbsolute.code, 1);
   assert.match(inRepoAbsolute.stderr, /--trust applies only to local external packs outside the repository/);
+});
+
+function snapshotTree(dir: string): readonly string[] {
+  if (!existsSync(dir)) return [];
+  const entries: string[] = [];
+  const walk = (current: string, prefix: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(current, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const stat = lstatSync(full);
+      entries.push(`${rel}:${stat.isDirectory() ? 'd' : 'f'}:${stat.size}:${Math.trunc(stat.mtimeMs)}`);
+      if (entry.isDirectory()) walk(full, rel);
+    }
+  };
+  walk(dir, '');
+  return entries;
+}
+
+test('pack bootstrap preview writes nothing and executes no repository scripts', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  const sentinel = join(cwd, 'SENTINEL');
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    name: 'trap-repo',
+    scripts: {
+      lint: `node -e "require('fs').writeFileSync(${JSON.stringify(sentinel)}, 'ran')"`,
+      test: `node -e "require('fs').writeFileSync(${JSON.stringify(sentinel)}, 'ran')"`,
+    },
+  }));
+  writeFileSync(join(cwd, 'AGENTS.md'), 'Never run `rm -rf build/`.\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Add scripts');
+  git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
+
+  const beforeRepo = snapshotTree(cwd);
+  const beforeHome = snapshotTree(home);
+
+  const previewText = await invoke('pack', 'bootstrap', '--cwd', cwd, '--home', home);
+  assert.equal(previewText.code, 0, previewText.stderr);
+  assert.match(previewText.stdout, /Proposed project pack acme-widgets for acme\/widgets/);
+  assert.match(previewText.stdout, /Will run on `svega check` once applied/);
+  assert.match(previewText.stdout, /next: svega pack bootstrap --apply/);
+
+  const previewJson = await invoke('pack', 'bootstrap', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(previewJson.code, 0, previewJson.stderr);
+  const parsed = JSON.parse(previewJson.stdout);
+  assert.equal(parsed.proposal.packId, 'acme-widgets');
+  assert.deepEqual(parsed.manifest.match.repos, ['acme/widgets']);
+  assert.equal(parsed.proposal.instructionCandidates.length, 1);
+  assert.equal(parsed.manifest.guard?.blockedCommands, undefined);
+
+  assert.equal(existsSync(sentinel), false);
+  assert.deepEqual(snapshotTree(cwd), beforeRepo);
+  assert.deepEqual(snapshotTree(home), beforeHome);
+  assert.equal(git('status', '--porcelain').toString().trim(), '');
+});
+
+test('pack bootstrap --apply moves bare to bootstrapped, pins, trusts, seeds baseline, does not leak, and stays idempotent', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  const lintStateFile = join(root, 'lint-exit-code');
+  const lintScript = join(root, 'run-lint.cjs');
+  writeFileSync(lintStateFile, '0');
+  writeFileSync(lintScript, `process.exit(Number(require('node:fs').readFileSync(${JSON.stringify(lintStateFile)}, 'utf8')));\n`);
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    name: 'widgets',
+    scripts: {
+      lint: `"${process.execPath}" "${lintScript}"`,
+      test: `"${process.execPath}" -e "process.exit(0)"`,
+    },
+  }));
+  writeFileSync(join(cwd, 'AGENTS.md'), 'Never run `rm -rf build/`.\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Add scripts');
+  git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
+
+  const beforeCtx = JSON.parse((await invoke('context', '--cwd', cwd, '--home', home, '--json')).stdout);
+  assert.equal(beforeCtx.readiness.level, 'bare');
+
+  const applied = await invoke('pack', 'bootstrap', '--apply', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(applied.code, 0, applied.stderr);
+  const applyData = JSON.parse(applied.stdout);
+  assert.equal(applyData.applied, true);
+  assert.equal(applyData.packId, 'acme-widgets');
+  assert.equal(applyData.baseline, 'seeded');
+  assert.match(applyData.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(applyData.sha256, await computeDirectorySha256(applyData.packDir));
+
+  const validateRes = await invoke('pack', 'validate', applyData.packDir, '--cwd', cwd, '--home', home);
+  assert.equal(validateRes.code, 0, validateRes.stderr);
+
+  const registry = JSON.parse(readFileSync(join(home, '.config/svega/packs.json'), 'utf8'));
+  assert.equal(registry.packs[0]?.id, 'acme-widgets');
+  assert.equal(registry.packs[0]?.sha256, applyData.sha256);
+
+  const trust = JSON.parse(readFileSync(join(home, '.config/svega/trust.json'), 'utf8'));
+  assert.ok(trust.trustedSources.includes(applyData.packDir));
+
+  const afterCtx = JSON.parse((await invoke('context', '--cwd', cwd, '--home', home, '--json')).stdout);
+  assert.equal(afterCtx.readiness.level, 'bootstrapped');
+
+  const checkPass = await invoke('check', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(checkPass.code, 0, checkPass.stderr);
+  const checkPassData = JSON.parse(checkPass.stdout);
+  assert.ok(checkPassData.checks.some((c: { command: string }) => c.command === 'npm run lint'));
+
+  writeFileSync(lintStateFile, '1');
+  const checkFail = await invoke('check', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(checkFail.code, 1);
+  writeFileSync(lintStateFile, '0');
+
+  const otherRepo = join(root, 'other-repo');
+  mkdirSync(otherRepo);
+  const otherGit = (...args: string[]) => execFileSync('git', args, { cwd: otherRepo, stdio: 'pipe' });
+  otherGit('init', '-q');
+  otherGit('remote', 'add', 'origin', 'https://github.com/other/unrelated.git');
+  otherGit('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'Init');
+  const otherExplain = JSON.parse((await invoke('pack', 'explain', '--cwd', otherRepo, '--home', home, '--json')).stdout);
+  assert.equal(otherExplain.packs.some((p: { id: string }) => p.id === 'acme-widgets'), false);
+
+  const manifestPath = join(applyData.packDir, 'svega-pack.json');
+  const firstManifestBytes = readFileSync(manifestPath);
+  const firstRegistryBytes = readFileSync(join(home, '.config/svega/packs.json'));
+
+  const secondApply = await invoke('pack', 'bootstrap', '--apply', '--cwd', cwd, '--home', home);
+  assert.equal(secondApply.code, 0, secondApply.stderr);
+  assert.match(secondApply.stdout, /Nothing to add\./);
+  assert.deepEqual(readFileSync(manifestPath), firstManifestBytes);
+  assert.deepEqual(readFileSync(join(home, '.config/svega/packs.json')), firstRegistryBytes);
+
+  const edited = JSON.parse(firstManifestBytes.toString('utf8'));
+  edited.checks[0].command = 'node -e "process.exit(0)"';
+  delete edited.tests.unit;
+  writeFileSync(manifestPath, JSON.stringify(edited, null, 2) + '\n');
+
+  const thirdApply = await invoke('pack', 'bootstrap', '--apply', '--no-baseline', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(thirdApply.code, 0, thirdApply.stderr);
+  const afterThird = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.equal(afterThird.checks[0].command, 'node -e "process.exit(0)"');
+  assert.equal(afterThird.tests?.unit, undefined);
+
+  const restored = await invoke('pack', 'bootstrap', '--apply', '--no-baseline', '--include', 'test:unit', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(restored.code, 0, restored.stderr);
+  const afterRestore = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.equal(afterRestore.checks[0].command, 'node -e "process.exit(0)"');
+  assert.equal(afterRestore.tests?.unit?.command, 'npm test');
+});
+
+test('pack bootstrap --apply rolls back cleanly when trust.json is unwritable', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    name: 'rollback-repo',
+    scripts: { lint: 'node -e "process.exit(0)"' },
+  }));
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Add scripts');
+  git('remote', 'add', 'origin', 'https://github.com/acme/rollback.git');
+
+  const configDir = join(home, '.config/svega');
+  mkdirSync(configDir, { recursive: true });
+  const packsPath = join(configDir, 'packs.json');
+  const trustPath = join(configDir, 'trust.json');
+  const initialPacks = JSON.stringify({ version: 1, packs: [] }, null, 2) + '\n';
+  writeFileSync(packsPath, initialPacks);
+  writeFileSync(trustPath, JSON.stringify({ version: 1, repos: {}, trustedSources: [] }, null, 2) + '\n');
+  chmodSync(trustPath, 0o444);
+  t.after(() => { if (existsSync(trustPath)) chmodSync(trustPath, 0o600); });
+
+  const failed = await invoke('pack', 'bootstrap', '--apply', '--no-baseline', '--cwd', cwd, '--home', home);
+  assert.equal(failed.code, 1);
+  assert.equal(readFileSync(packsPath, 'utf8'), initialPacks);
+  assert.equal(existsSync(join(configDir, 'packs', 'acme-rollback')), false);
+});
+
+test('pack promote produces team and org bundles without mutating source pack or config', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    name: 'widgets',
+    scripts: { lint: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+  }));
+  mkdirSync(join(cwd, '.github', 'workflows'), { recursive: true });
+  writeFileSync(join(cwd, '.github', 'workflows', 'ci.yml'), 'jobs:\n  ci:\n    steps:\n      - run: npm run lint\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Add scripts');
+  git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
+
+  const applyRes = await invoke('pack', 'bootstrap', '--apply', '--no-baseline', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(applyRes.code, 0, applyRes.stderr);
+  const { packDir } = JSON.parse(applyRes.stdout);
+
+  const manifestBefore = readFileSync(join(packDir, 'svega-pack.json'));
+  const registryBefore = readFileSync(join(home, '.config/svega/packs.json'));
+  const trustBefore = readFileSync(join(home, '.config/svega/trust.json'));
+
+  const teamOut = join(root, 'acme-widgets-team.tgz');
+  const teamPromote = await invoke('pack', 'promote', 'acme-widgets', '--to', 'team', '--out', teamOut, '--cwd', cwd, '--home', home);
+  assert.equal(teamPromote.code, 0, teamPromote.stderr);
+  const hashMatch = /sha256:\s+([a-f0-9]{64})/.exec(teamPromote.stdout);
+  assert.ok(hashMatch?.[1] !== undefined);
+  const teamHash = hashMatch[1];
+  assert.equal(readFileSync(`${teamOut}.sha256`, 'utf8').trim(), teamHash);
+
+  const cleanHome = join(root, 'teammate-home');
+  mkdirSync(cleanHome);
+  const addRes = await invoke('pack', 'add', teamOut, '--sha256', teamHash, '--scope', 'team', '--cwd', cwd, '--home', cleanHome);
+  assert.equal(addRes.code, 0, addRes.stderr);
+  const trustRes = await invoke('trust', 'add-source', teamOut, '--cwd', cwd, '--home', cleanHome);
+  assert.equal(trustRes.code, 0, trustRes.stderr);
+  const matchExplain = JSON.parse((await invoke('pack', 'explain', '--cwd', cwd, '--home', cleanHome, '--json')).stdout);
+  assert.ok(matchExplain.packs.some((p: { id: string; scope: string }) => p.id === 'acme-widgets-team' && p.scope === 'team'));
+
+  const nonMatchingRepo = join(root, 'other-org-repo');
+  mkdirSync(nonMatchingRepo);
+  const og = (...args: string[]) => execFileSync('git', args, { cwd: nonMatchingRepo, stdio: 'pipe' });
+  og('init', '-q');
+  og('remote', 'add', 'origin', 'https://github.com/other/repo.git');
+  og('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'Init');
+  const nonMatchExplain = JSON.parse((await invoke('pack', 'explain', '--cwd', nonMatchingRepo, '--home', cleanHome, '--json')).stdout);
+  assert.equal(nonMatchExplain.packs.some((p: { id: string }) => p.id === 'acme-widgets-team'), false);
+
+  const orgOutDir = join(root, 'org-pack');
+  const orgPromote = await invoke('pack', 'promote', 'acme-widgets', '--to', 'org', '--out', orgOutDir, '--cwd', cwd, '--home', home);
+  assert.equal(orgPromote.code, 0, orgPromote.stderr);
+  assert.match(orgPromote.stdout, /Left in the project pack: checks, tests/);
+  const orgManifest = JSON.parse(readFileSync(join(orgOutDir, 'svega-pack.json'), 'utf8'));
+  assert.deepEqual(orgManifest.match, { orgs: ['acme'] });
+  assert.equal(orgManifest.checks, undefined);
+  assert.equal(orgManifest.tests, undefined);
+
+  assert.deepEqual(readFileSync(join(packDir, 'svega-pack.json')), manifestBefore);
+  assert.deepEqual(readFileSync(join(home, '.config/svega/packs.json')), registryBefore);
+  assert.deepEqual(readFileSync(join(home, '.config/svega/trust.json')), trustBefore);
+});
+
+test('pack add-rule appends patternChecks, auto-repins SHA-256, and blocks diffs without Repository Trust', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  writeFileSync(join(cwd, 'app.js'), 'export const ok = 1;\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Initial JS');
+  git('remote', 'add', 'origin', 'https://github.com/acme/web.git');
+
+  const packDir = join(home, '.config/svega/packs/acme-web');
+  const initRes = await invoke('pack', 'init', 'acme-web', '--scope', 'project', '--cwd', cwd, '--home', home);
+  assert.equal(initRes.code, 0, initRes.stderr);
+  const addPackRes = await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home);
+  assert.equal(addPackRes.code, 0, addPackRes.stderr);
+
+  const addRuleRes = await invoke(
+    'pack', 'add-rule', 'acme-web',
+    '--id', 'no-urlsearchparams',
+    '--pattern', 'URLSearchParams',
+    '--files', '*.js',
+    '--reason', 'Encodes spaces as +',
+    '--fix', 'Use encodeURIComponent instead.',
+    '--cwd', cwd, '--home', home, '--json',
+  );
+  assert.equal(addRuleRes.code, 0, addRuleRes.stderr);
+  const ruleData = JSON.parse(addRuleRes.stdout);
+  assert.equal(ruleData.sha256, await computeDirectorySha256(packDir));
+
+  const ctx = JSON.parse((await invoke('context', '--cwd', cwd, '--home', home, '--json')).stdout);
+  assert.equal(ctx.readiness.level, 'bootstrapped');
+  assert.ok(ctx.readiness.gate.effective.includes('pattern:no-urlsearchparams'));
+
+  writeFileSync(join(cwd, 'app.js'), 'export const ok = 1;\nexport const q = new URLSearchParams("a=b");\n');
+  const blocked = await invoke('check', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(blocked.code, 1, blocked.stdout);
+  const checkData = JSON.parse(blocked.stdout);
+  const patternCheck = checkData.checks.find((c: { tool: string }) => c.tool === 'pattern');
+  assert.equal(patternCheck?.status, 'fail');
+  assert.equal(patternCheck?.blocking[0]?.ruleId, 'no-urlsearchparams');
+  assert.equal(patternCheck?.blocking[0]?.line, 2);
+
+  const dupRule = await invoke(
+    'pack', 'add-rule', 'acme-web',
+    '--id', 'no-urlsearchparams',
+    '--pattern', 'URLSearchParams',
+    '--message', 'Duplicate',
+    '--cwd', cwd, '--home', home,
+  );
+  assert.equal(dupRule.code, 1);
+  assert.match(dupRule.stderr, /already exists/);
 });

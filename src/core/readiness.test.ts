@@ -273,7 +273,7 @@ test('formatGateReportText renders SKIP, readiness header, Not gated, UI advisor
   assert.match(text, /  tsc SKIP — no tsconfig\.json or jsconfig\.json/);
   assert.match(text, /  Not gated: npm run lint/);
   assert.match(text, /  Advisory: UI files changed \(src\/app\.tsx, src\/styles\.css\); run svega verify to capture visual evidence/);
-  assert.match(text, /  Next: \/svega set up/);
+  assert.match(text, /  Next: svega pack bootstrap/);
 });
 
 test('repoIdentity and scaffoldPolicyPack enforce project pack repository scoping', () => {

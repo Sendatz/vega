@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { ensureDir } from '../core/cache.js';
+import { playwrightConfigs } from '../core/stack-detector.js';
 import type { CachePaths, TrustStatus, VerifyPackConfig } from '../types.js';
 import { isInside } from './generic.js';
 
@@ -15,7 +16,7 @@ type Executor = (command: string, args: readonly string[], cwd: string, env: Nod
 
 const exec = promisify(execFile);
 const execShell = promisify(shell);
-export const playwrightConfigs = ['playwright.config.ts', 'playwright.config.js', 'playwright.config.mjs', 'playwright.config.cjs'] as const;
+export { playwrightConfigs };
 
 function findLocalCli(cwd: string): string | undefined {
   const require = createRequire(join(cwd, 'package.json'));

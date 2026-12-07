@@ -8,7 +8,7 @@ import { suggestRepoExtensions } from './extensions.js';
 import { isJsSyntaxFile, typecheckConfigPaths } from './typecheck-config.js';
 
 export interface ReadinessExecutable {
-  readonly kind: 'check' | 'test' | 'workflow';
+  readonly kind: 'check' | 'test' | 'workflow' | 'pattern';
   readonly id: string;
   readonly commands: readonly string[];
   readonly layer: PackLayer;
@@ -44,7 +44,7 @@ export interface ReadinessFacts {
   readonly scripts: Readonly<Record<string, string>>;
 }
 
-export const SETUP_NEXT_STEP = '/svega set up';
+export const SETUP_NEXT_STEP = 'svega pack bootstrap';
 
 export const GATE_SCRIPT_NAME = /^(lint|typecheck|type-check|tsc|format:check|fmt:check|fmt|test|check|verify|validate|vet|ci)([:._-].*)?$/;
 
@@ -380,6 +380,9 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
     ...facts.executables
       .filter((executable) => executable.trusted && executable.kind === 'test')
       .map(({ id }) => `test:${id}`),
+    ...facts.executables
+      .filter((executable) => executable.trusted && executable.kind === 'pattern')
+      .map(({ id }) => `pattern:${id}`),
   ];
 
   const gated = facts.executables.some((executable) => executable.trusted && executable.layer !== 'core');

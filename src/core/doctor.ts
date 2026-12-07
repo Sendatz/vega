@@ -177,7 +177,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         if (worktree !== undefined && !hasOverlayCapabilities) {
           return {
             status: 'warn',
-            message: `0 registered policy packs, none applies to this repository. In your agent, run: ${SETUP_NEXT_STEP}`,
+            message: `0 registered policy packs, none applies to this repository. Run: ${SETUP_NEXT_STEP}`,
             details: [],
           };
         }
@@ -246,7 +246,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       if (applied === 0 && !hasOverlayCapabilities) {
         return {
           status: 'warn',
-          message: `${registrations.length} registered policy packs, none applies to this repository. In your agent, run: ${SETUP_NEXT_STEP}`,
+          message: `${registrations.length} registered policy packs, none applies to this repository. Run: ${SETUP_NEXT_STEP}`,
           details,
         };
       }
