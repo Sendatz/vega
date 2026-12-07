@@ -1782,8 +1782,9 @@ async function workState(args: Invocation) {
   const state = await autopilotState(args);
   const storePath = defaultWorkStorePath(state.evidenceDir);
   const cacheRoot = resolveCacheRoot(args.env);
-  await assertOutsideWorktree(state.root, cacheRoot, state.evidenceDir, storePath, join(state.evidenceDir, 'work.lock'));
-  return { ...state, storePath, cacheRoot };
+  const repoCacheRoot = dirname(state.evidenceDir);
+  await assertOutsideWorktree(state.root, cacheRoot, repoCacheRoot, state.evidenceDir, storePath, join(state.evidenceDir, 'work.lock'));
+  return { ...state, storePath, cacheRoot, repoCacheRoot };
 }
 
 async function defaultWorkOwner(root: string, env: NodeJS.ProcessEnv): Promise<string> {
@@ -1831,21 +1832,38 @@ async function computeWorktreePolicyHash(args: Invocation, worktreeRoot: string,
   return hashAt(checkoutPolicy ? join(repoCommonDir, '.svega-worktree') : worktreeRoot);
 }
 
+class GuardRefusalError extends Error {}
+
 async function withDetachedWorktree<T>(
   repoRoot: string,
-  cacheRoot: string,
+  repoCacheRoot: string,
+  globalCacheRoot: string,
   label: string,
   commitSha: string,
   use: (detachedPath: string) => Promise<T>,
 ): Promise<T> {
-  const canonicalCache = await prospectivePath(resolve(cacheRoot));
-  const worktreesDir = join(canonicalCache, 'worktrees');
-  const detachedPath = join(worktreesDir, label);
-  if (!isInside(canonicalCache, detachedPath)) {
-    throw new Error('Isolated worktree path resolved outside the cache root.');
+  const canonicalGlobalCache = await prospectivePath(resolve(globalCacheRoot));
+  const canonicalCache = await prospectivePath(resolve(repoCacheRoot));
+  const worktreesDir = await prospectivePath(join(canonicalCache, 'worktrees'));
+  const detachedPath = await prospectivePath(join(worktreesDir, label));
+  if (
+    !isInside(canonicalGlobalCache, canonicalCache)
+    || !isInside(canonicalCache, worktreesDir)
+    || !isInside(canonicalCache, detachedPath)
+    || !isInside(canonicalGlobalCache, detachedPath)
+  ) {
+    throw new GuardRefusalError('Isolated worktree path resolved outside the cache root.');
   }
-  await assertOutsideWorktree(repoRoot, detachedPath);
+  try {
+    await assertOutsideWorktree(repoRoot, worktreesDir, detachedPath);
+  } catch (error) {
+    throw new GuardRefusalError(error instanceof Error ? error.message : String(error));
+  }
   await ensureDir(worktreesDir);
+  const realWorktreesDir = await realpath(worktreesDir);
+  if (!isInside(canonicalCache, realWorktreesDir) || !isInside(canonicalGlobalCache, realWorktreesDir)) {
+    throw new GuardRefusalError('Isolated worktree path resolved outside the cache root.');
+  }
   await execGit(repoRoot, [
     '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
     'worktree', 'add', '--detach', '--', detachedPath, commitSha,
@@ -2048,7 +2066,7 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
     });
     const isolated = await createIsolatedWorktree({
       repoRoot: state.root,
-      cacheRoot: state.cacheRoot,
+      cacheRoot: state.repoCacheRoot,
       jobId: `work-${reservedId}`,
       baseRef: baseSha,
       ...(requestedBranch === undefined ? {} : { branch: requestedBranch }),
@@ -2121,6 +2139,10 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
   let validatedWorktree: string;
   try {
     validatedWorktree = await realpath(preItem.binding.worktreeRoot);
+    const resolvedGitRoot = await realpath(await gitWorktreeRoot(validatedWorktree));
+    if (validatedWorktree !== preItem.binding.worktreeRoot || resolvedGitRoot !== validatedWorktree) {
+      return refuse(`Bound worktree for ${id} was moved or redirected: ${preItem.binding.worktreeRoot}`);
+    }
     const wtCommon = await gitCommonDir(validatedWorktree);
     if (wtCommon !== state.repoCommonDir) {
       return refuse(`Bound worktree for ${id} belongs to a different repository.`);
@@ -2156,6 +2178,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     const output = isolated
       ? await withDetachedWorktree(
           state.root,
+          state.repoCacheRoot,
           state.cacheRoot,
           `repro-${id}-${attempt}-${randomUUID().slice(0, 8)}`,
           claimed.binding.baseSha,
@@ -2247,6 +2270,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     return 0;
   } catch (error) {
     await clearActiveRunSafe(state.storePath, id, token);
+    if (error instanceof GuardRefusalError) return refuse(error.message);
     throw error;
   } finally {
     await rm(scratchRoot, { recursive: true, force: true });
@@ -2317,6 +2341,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
           if (reproProof.isolated) {
             const output = await withDetachedWorktree(
               state.root,
+              state.repoCacheRoot,
               state.cacheRoot,
               `gate-repro-${id}-${randomUUID().slice(0, 8)}`,
               headSha,
@@ -2400,6 +2425,11 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     return 1;
   } catch (error) {
     await clearActiveRunSafe(state.storePath, id, token);
+    if (error instanceof GuardRefusalError) {
+      const nextLine = `resolve the guard refusal before running svega work gate ${id}`;
+      args.print({ id, blocked: true, reason: error.message, next: nextLine }, `${error.message}\nnext: ${nextLine}`);
+      return 2;
+    }
     throw error;
   } finally {
     await rm(scratchRoot, { recursive: true, force: true });
