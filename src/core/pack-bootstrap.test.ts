@@ -240,6 +240,7 @@ test('scanRepository handles hostile inputs, symlink escapes, malformed package.
   writeFileSync(join(repo, 'package.json'), JSON.stringify({
     name: 'hostile',
     workspaces: ['packages/*'],
+    bin: 'dist/cli.js; touch PWNED',
     scripts: {
       'lint; touch PWNED': 'echo pwn',
     },
@@ -252,6 +253,8 @@ test('scanRepository handles hostile inputs, symlink escapes, malformed package.
   const proposal = scanRepository({ worktreeRoot: repo, repo: { org: 'acme', name: 'hostile' }, pstackEnabled: false });
   assert.equal(existsSync(join(repo, 'PWNED')), false);
   assert.equal(proposal.items.filter((item) => item.kind === 'check').length, 0);
+  assert.equal(proposal.items.some((item) => item.id === 'verify-surface:cli'), false);
+  assert.ok(proposal.warnings.some((w) => w.includes('unsafe relative path')));
   assert.ok(proposal.warnings.some((w) => w.includes('suspicious package.json script name')));
   assert.ok(proposal.warnings.some((w) => w.includes('Skipped 1 workflow command')));
   assert.ok(proposal.warnings.some((w) => w.includes('outside the repository root')));

@@ -98,9 +98,25 @@ test('policy-pack validates patternChecks regex safety, merges verify.surfaces b
     /exceeds maximum length/,
   );
 
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'alt-redos', name: 'Alt', scope: 'team',
+      guard: { patternChecks: [{ id: 'alt', pattern: '(a|aa)+$', isRegex: true, reason: 'Bad' }] },
+    }),
+    /Unsafe pattern check regex/,
+  );
+
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'backref', name: 'Backref', scope: 'team',
+      guard: { patternChecks: [{ id: 'br', pattern: '(foo)\\1', isRegex: true, reason: 'Bad' }] },
+    }),
+    /Unsafe pattern check regex/,
+  );
+
   const safeGrouped = validatePolicyPack({
     version: 1, id: 'safe', name: 'Safe', scope: 'team',
-    guard: { patternChecks: [{ id: 'grouped', pattern: '(?:foo|bar)+', isRegex: true, reason: 'Safe' }] },
+    guard: { patternChecks: [{ id: 'grouped', pattern: '(?:foo|bar)', isRegex: true, reason: 'Safe' }] },
   });
   assert.equal(safeGrouped.guard?.patternChecks?.length, 1);
 });

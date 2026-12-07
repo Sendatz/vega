@@ -402,6 +402,16 @@ function firstBinPath(binField: unknown): string | undefined {
   return undefined;
 }
 
+function isSafeRelativeBinPath(rootReal: string, value: string): boolean {
+  if (value.length === 0 || value.startsWith('/') || value.startsWith('-') || value.includes('\\')) return false;
+  if (!/^[A-Za-z0-9._/@-]+$/.test(value)) return false;
+  const segments = value.split('/');
+  if (segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..')) return false;
+  const resolved = resolve(rootReal, value);
+  const rel = relative(rootReal, resolved);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function hasWorkspaceDeclaration(rootReal: string, pkg: Record<string, unknown> | undefined): boolean {
   if (pkg !== undefined && 'workspaces' in pkg && pkg.workspaces !== undefined) {
     const ws = pkg.workspaces;
@@ -913,21 +923,25 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
 
   const binPath = pkg === undefined ? undefined : firstBinPath(pkg.bin);
   if (binPath !== undefined) {
-    detectedSurfaces.push('cli');
-    const surface: VerifySurface = {
-      kind: 'cli',
-      launch: `node ./${binPath}`,
-      smoke: `node ./${binPath} --help`,
-    };
-    addItem({
-      kind: 'verify-surface',
-      id: 'verify-surface:cli',
-      sourceFile: 'package.json',
-      reason: `CLI verification surface detected from package.json bin (${binPath}).`,
-      tier: 'auto',
-      executes: true,
-      value: surface,
-    });
+    if (!isSafeRelativeBinPath(rootReal, binPath)) {
+      warnings.push(`Skipped package.json bin entry "${binPath}": unsafe relative path.`);
+    } else {
+      detectedSurfaces.push('cli');
+      const surface: VerifySurface = {
+        kind: 'cli',
+        launch: `node ./${binPath}`,
+        smoke: `node ./${binPath} --help`,
+      };
+      addItem({
+        kind: 'verify-surface',
+        id: 'verify-surface:cli',
+        sourceFile: 'package.json',
+        reason: `CLI verification surface detected from package.json bin (${binPath}).`,
+        tier: 'auto',
+        executes: true,
+        value: surface,
+      });
+    }
   }
 
   const hasLibraryEntry = pkg !== undefined

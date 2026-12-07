@@ -180,6 +180,8 @@ function hasUnsafeRegexStructure(source: string): boolean {
     const ch = source[i];
     if (ch === undefined) break;
     if (ch === '\\') {
+      const next = source[i + 1];
+      if (!inClass && next !== undefined && ((next >= '1' && next <= '9') || next === 'k')) return true;
       i++;
       prevWasQuantifier = false;
       continue;
@@ -207,6 +209,11 @@ function hasUnsafeRegexStructure(source: string): boolean {
       prevWasQuantifier = false;
       continue;
     }
+    if (ch === '|') {
+      if (groupStack.length > 0) groupStack[groupStack.length - 1] = true;
+      prevWasQuantifier = false;
+      continue;
+    }
     const quantLen = quantifierFollows(source, i);
     if (quantLen > 0) {
       if (prevWasQuantifier) return true;
@@ -226,7 +233,7 @@ export function validatePatternCheck(rule: PatternCheckDefinition): void {
   }
   if (!rule.isRegex) return;
   if (hasUnsafeRegexStructure(rule.pattern)) {
-    throw new Error(`Unsafe pattern check regex for ${rule.id}: nested quantifiers are not allowed`);
+    throw new Error(`Unsafe pattern check regex for ${rule.id}: nested quantifiers, quantified alternations, and backreferences are not allowed`);
   }
   try {
     patternRegexes.set(rule, new RegExp(rule.pattern));

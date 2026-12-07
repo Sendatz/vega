@@ -6,6 +6,7 @@ import type {
 import { matchesPatternLine, matchesPolicyPattern, validatePatternCheck } from './policy-pack.js';
 
 const MAX_PATTERN_FILE_BYTES = 1024 * 1024;
+const MAX_PATTERN_LINE_CHARS = 16_384;
 const MODE_ORDER: readonly RatchetMode[] = ['diff-lines', 'diff-files', 'baseline-fingerprint'];
 
 export function matchesPatternFiles(filesSpec: string | undefined, filePath: string): boolean {
@@ -111,7 +112,7 @@ export async function runPatternAudit(options: {
         const lineNumber = index + 1;
         if (ranges !== undefined && !lineInRanges(lineNumber, ranges)) continue;
         const text = lines[index];
-        if (text === undefined) continue;
+        if (text === undefined || text.length > MAX_PATTERN_LINE_CHARS) continue;
         for (const rule of matchingRules) {
           if (!matchesPatternLine(rule, text)) continue;
           findings.push({

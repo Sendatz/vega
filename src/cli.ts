@@ -1350,7 +1350,7 @@ async function packAddRule(args: Invocation, operand: string | undefined): Promi
     },
   });
 
-  await assertStatePaths(args, parsedSource.kind === 'in-repo' ? [registryPath] : [manifestPath, registryPath]);
+  await assertStatePaths(args, [manifestPath, registryPath]);
   await writeJsonAtomic(manifestPath, updated);
   const sha256 = await computeDirectorySha256(packDir);
   const now = new Date().toISOString();
