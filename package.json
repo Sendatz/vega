@@ -48,7 +48,7 @@
     "typescript": "^6.0.3"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0",
+    "@types/node": "^26.6.11",
     "dependency-cruiser": "^17.3.0"
   }
 }
