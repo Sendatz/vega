@@ -237,6 +237,30 @@ test('detectLandingCommands covers every command form, wrapper, chain, and safe 
   ]);
   assert.deepEqual(detectLandingCommands('git push --dry-run origin main'), []);
   assert.deepEqual(detectLandingCommands('git push -n origin main'), []);
+  assert.deepEqual(detectLandingCommands('git push --dry-run --no-dry-run origin main'), [
+    { kind: 'push', remote: 'origin', targets: [{ source: 'main', destination: 'main', delete: false }], everyBranch: false, usesUpstream: false },
+  ]);
+  assert.deepEqual(detectLandingCommands('git push -n --no-dry-run origin main'), [
+    { kind: 'push', remote: 'origin', targets: [{ source: 'main', destination: 'main', delete: false }], everyBranch: false, usesUpstream: false },
+  ]);
+  assert.deepEqual(detectLandingCommands('git push -onone origin main'), [
+    { kind: 'push', remote: 'origin', targets: [{ source: 'main', destination: 'main', delete: false }], everyBranch: false, usesUpstream: false },
+  ]);
+  assert.deepEqual(detectLandingCommands('git push -ohello origin main'), [
+    { kind: 'push', remote: 'origin', targets: [{ source: 'main', destination: 'main', delete: false }], everyBranch: false, usesUpstream: false },
+  ]);
+  assert.deepEqual(detectLandingCommands('git push -fohello origin main'), [
+    { kind: 'push', remote: 'origin', targets: [{ source: 'main', destination: 'main', delete: false }], everyBranch: false, usesUpstream: false },
+  ]);
+  assert.deepEqual(detectLandingCommands('gh api https://api.github.com/repos/acme/repo/pulls/42/merge -X PUT'), [
+    { kind: 'pr-merge', selector: { type: 'number', number: 42 }, repo: 'acme/repo' },
+  ]);
+  assert.deepEqual(detectLandingCommands('gh api https://ghe.example.com/api/v3/repos/acme/repo/pulls/42/merge/ -X PUT'), [
+    { kind: 'pr-merge', selector: { type: 'number', number: 42 }, repo: 'acme/repo' },
+  ]);
+  assert.deepEqual(detectLandingCommands('gh api /repos/acme/repo/pulls/42/merge/ -X PUT'), [
+    { kind: 'pr-merge', selector: { type: 'number', number: 42 }, repo: 'acme/repo' },
+  ]);
 
   assert.deepEqual(detectLandingCommands('sudo gh pr merge 41'), [
     { kind: 'pr-merge', selector: { type: 'number', number: 41 } },
@@ -267,6 +291,15 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
     resolvePullRequest: async () => undefined, deadlineMs: 5_000,
   });
   assert.equal(otherRepo.action, 'allow');
+
+  for (const sameRepoSpec of ['github.com/acme/app', 'https://github.com/acme/app/', 'https://github.com/acme/app.git']) {
+    const sameRepoBlocked = await evaluateLandingGuard({
+      intent: { kind: 'pr-merge', selector: { type: 'number', number: 41 }, repo: sameRepoSpec },
+      repoRoot: root, repoSlug: 'acme/app', rule, ledger: [], workItems: [], policyHash: 'policy-hash-1',
+      resolvePullRequest: resolvePr, deadlineMs: 5_000,
+    });
+    assert.equal(sameRepoBlocked.action, 'block', `expected block for -R ${sameRepoSpec}`);
+  }
 
   const unresolved = await evaluateLandingGuard({
     intent: { kind: 'pr-merge', selector: { type: 'number', number: 41 } },

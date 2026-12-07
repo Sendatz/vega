@@ -45,7 +45,9 @@ jobs:
           echo "Packed ${tarball} (sha256: ${sha256})"
           echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
           echo "sha256=${sha256}" >> "$GITHUB_OUTPUT"
-      - run: node scripts/release-audit.mjs "${{ steps.pack.outputs.tarball }}"
+      - env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: node scripts/release-audit.mjs "${TARBALL}"
       - uses: actions/upload-artifact@v4
         with:
           name: tarball
@@ -69,7 +71,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: tarball
-      - run: node scripts/tarball-smoke.mjs "${{ needs.build.outputs.tarball }}"
+      - env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: node scripts/tarball-smoke.mjs "${TARBALL}"
 
   publish:
     needs: [build, smoke]
@@ -90,11 +94,17 @@ jobs:
         with:
           name: tarball
       - name: Verify tarball SHA-256
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
-          actual="$(sha256sum "${{ needs.build.outputs.tarball }}" | awk '{print $1}')"
-          echo "Publishing ${{ needs.build.outputs.tarball }} (sha256: ${actual})"
-          test "${actual}" = "${{ needs.build.outputs.sha256 }}"
-      - run: npm publish "${{ needs.build.outputs.tarball }}" --provenance --access public --tag "${{ needs.build.outputs.dist-tag }}"
+          actual="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+          echo "Publishing ${TARBALL} (sha256: ${actual})"
+          test "${actual}" = "${EXPECTED_SHA256}"
+      - env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+        run: npm publish "${TARBALL}" --provenance --access public --tag "${DIST_TAG}"
       - name: Extract release notes and create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -172,7 +172,7 @@ const ghPrMergeOptionsWithValues = ['-R', '--repo', '-t', '--subject', '-b', '--
 const ghApiOptionsWithValues = ['-X', '--method', '-H', '--header', '-f', '--raw-field', '-F', '--field', '--input', '-q', '--jq', '-t', '--template', '--cache', '--hostname', '-p', '--preview'];
 const semverTagName = /^v\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?$/;
 const prUrlPattern = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/;
-const prMergeApiPattern = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge(?:[?#].*)?$/;
+const prMergeApiPattern = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge\/?(?:[?#].*)?$/;
 
 function stripHeadsPrefix(ref: string): string {
   return ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
@@ -223,6 +223,7 @@ function parseGitPushIntent(args: readonly string[], gitDir?: string): LandingIn
   let deleteFlag = false;
   let everyBranch = false;
   let tagsOnly = false;
+  let dryRun = false;
   let parsingOptions = true;
   const positionals: string[] = [];
 
@@ -233,7 +234,15 @@ function parseGitPushIntent(args: readonly string[], gitDir?: string): LandingIn
       continue;
     }
     if (parsingOptions && arg.startsWith('-') && arg !== '-') {
-      if (arg === '-n' || arg === '--dry-run' || arg === '-h' || arg === '--help') return undefined;
+      if (arg === '-h' || arg === '--help') return undefined;
+      if (arg === '-n' || arg === '--dry-run') {
+        dryRun = true;
+        continue;
+      }
+      if (arg === '--no-dry-run') {
+        dryRun = false;
+        continue;
+      }
       if (arg === '--repo') {
         remote = args[++i];
         continue;
@@ -259,13 +268,20 @@ function parseGitPushIntent(args: readonly string[], gitDir?: string): LandingIn
         continue;
       }
       if (!arg.startsWith('--')) {
-        if (arg.includes('n') || arg.includes('h')) return undefined;
-        if (arg.includes('d')) deleteFlag = true;
+        for (let k = 1; k < arg.length; k++) {
+          const flag = arg[k];
+          if (flag === 'o') break;
+          if (flag === 'h') return undefined;
+          if (flag === 'n') dryRun = true;
+          if (flag === 'd') deleteFlag = true;
+        }
       }
       continue;
     }
     positionals.push(arg);
   }
+
+  if (dryRun) return undefined;
 
   let refspecs: readonly string[];
   if (remote === undefined) {
@@ -428,7 +444,7 @@ function parseGhApi(args: readonly string[]): LandingIntent | undefined {
   }
 
   if (method?.toUpperCase() !== 'PUT' || endpoint === undefined) return undefined;
-  const normalized = endpoint.replace(/^\/+/, '');
+  const normalized = endpoint.replace(/^https?:\/\/[^/]+(?:\/api\/v3)?\/+/i, '').replace(/^\/+/, '');
   const match = prMergeApiPattern.exec(normalized);
   if (match?.[1] === undefined || match[2] === undefined) return undefined;
   const prNumber = Number(match[2]);

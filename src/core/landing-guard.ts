@@ -47,7 +47,17 @@ function landingBlock(
 }
 
 function normalizeRepoSlug(slug: string): string {
-  return slug.trim().replace(/^https?:\/\/[^/]+\//i, '').replace(/\.git$/i, '').toLowerCase();
+  const cleaned = slug
+    .trim()
+    .replace(/^https?:\/\/[^/]+\//i, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '');
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length === 3 && parts[1] !== undefined && parts[2] !== undefined) {
+    return `${parts[1]}/${parts[2]}`.toLowerCase();
+  }
+  return cleaned.toLowerCase();
 }
 
 function normalizeBranchRef(ref: string): string {
