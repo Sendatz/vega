@@ -20,7 +20,7 @@ The one human decision is `--apply`. Everything before it is a read.
 | `pack init --scope project` refuses a pack without `match` | Bootstrap never calls `scaffoldPolicyPack`; it builds its own manifest with `match.repos` set. |
 | Trust and SHA errors name the fixing command | Reused verbatim for failure messages. |
 
-If Wave 1 is not merged, the readiness assertions in §11 are replaced by `svega pack explain` output containing the pack ID.
+If Wave 1 is not merged, the readiness assertions in §15 item 7 are replaced by `svega pack explain` output containing the pack ID.
 
 ## 3. CLI surface
 

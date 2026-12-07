@@ -132,6 +132,7 @@ export function normalizeCommand(command: string): string;
 | `vue` | `vue-tsc`, `policy`, `suppression` | Same, with `typecheckConfigPaths(..., true)` and reason `no tsconfig.app.json, tsconfig.json, or jsconfig.json at the repository or workspace roots, 0 files checked` |
 | `flutter` | `flutter`, `suppression` | none |
 | `infra` | `terraform`, `suppression` | none |
+| `generic` | `js-syntax`, `suppression` | `js-syntax`: no changed `.js`/`.mjs`/`.cjs` files → `{ kind: 'no-input', reason: 'no changed JS files to syntax-check' }` (Addendum §11.1) |
 | every other stack | `suppression` | none |
 
 `depcruise` runs only when the runner finds its configuration. It is left out of the static list and out of `effective`. Its result still appears in `checks`.
@@ -292,7 +293,7 @@ export function typecheckConfigPaths(root: string, workspaces: readonly string[]
 - `runTsJsTypecheck`: where `typecheckProjects(...)` returns `[]`, add `skip: { kind: 'no-input', reason }` to the returned output, with the reason from section 1.3. A config that exists but includes zero files already produces a `TS18003` finding and is not a skip.
 - `runTsJsPolicyAudit`: on the `preset === 'off'` early return, add `skip: { kind: 'disabled', reason: 'policy preset is off' }`.
 
-No other runner sets `skip`. Custom checks and the suppression audit never skip. Follow-up outside PR 3: a changed `.ts` file that no `tsconfig` project includes still passes silently.
+No other runner except the `generic` stack `js-syntax` check (Addendum §11.1) sets `skip`. Custom checks and the suppression audit never skip. Follow-up outside PR 3: a changed `.ts` file that no `tsconfig` project includes still passes silently.
 
 ### 2.4 Report text (`src/core/report.ts`)
 

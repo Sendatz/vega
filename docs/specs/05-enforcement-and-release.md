@@ -307,10 +307,11 @@ No change to `.dependency-cruiser.cjs`.
 - `svega work`: one state machine per piece of work (`add`, `repro`, `gate`, `verdict`, `land`, `status`, `next`, `stop`). Stages advance only through recorded proof or observed Git and pull-request state.
 - `svega pack bootstrap`: proposes a project Policy Pack from the repository's own scripts, CI, and conventions; `--apply` writes, pins, trusts, and baselines it.
 - `svega pack promote`: bundles a project pack for a team or organization and prints the install commands.
+- `guard.patternChecks` and `svega pack add-rule`: trust-free declarative regex rules evaluated in-process on changed files, with automatic SHA-256 re-pinning.
 - `guard.requireLandingVerdict`: the PreToolUse hook refuses `gh pr merge` and direct pushes to protected branches without a valid independent verdict.
 - SessionStart nudge for repositories with no applicable pack (Claude Code, Codex, Gemini CLI).
 - `verify.surfaces`: record how to launch and smoke-test what the repository ships.
-- `/svega` router skill with playbooks and worker rules; readiness levels; check status `skip`.
+- `/svega` router skill with playbooks and worker rules; readiness levels; check status `skip`; built-in `js-syntax` (`node --check`) for `generic` repositories; UI-change verification advisory; `svega pack add --trust`.
 
 ### Changed
 - `svega --help` shows seven primary commands: `init`, `status`, `check`, `pack`, `work`, `trust`, `doctor`. `svega help --all` shows the rest.

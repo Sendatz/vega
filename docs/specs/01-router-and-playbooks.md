@@ -381,7 +381,7 @@ Read `../svega/SKILL.md` in full. Run no playbook and change nothing. Answer in 
 At most 90 lines, three parts:
 
 1. **Primary commands.** One table row per command the playbooks use: `init`, `doctor`, `context`, `check`, `test`, `pack`, `trust`, `fleet`, `verdict`, `land`, `evolve`. Columns: command, what it decides, the one form to copy.
-2. **Everything else.** One line per remaining command, grouped as Gate, Work and landing, Automation, Setup and plumbing. The one-line summaries are the ones fixed in spec 02 section 7, so PR 3 can pin this file to `svega help --all`.
+2. **Everything else.** One line per remaining command, grouped as Start, Gate, Work, Automation, Plumbing. The one-line summaries are the ones fixed in spec 02 section 4, so PR 3 can pin this file to `svega help --all`.
 3. **Troubleshooting.** Exactly these rows, each ending in one command:
 
 | Symptom | Next step |

@@ -282,7 +282,7 @@ Steps, all in the bound worktree:
 4. If the item has a `ReproProof`, re-run its exact argument vector with the same environment rules. Required exit: 0, for both expectations. When the proof was `isolated`, the re-run uses a fresh detached worktree at `HEAD`, so both sides had the same environment.
 5. Snapshot again. A different tree SHA fails the gate: `The worktree changed during the gate.`
 
-Pass requires every check `pass` or `skip`, the test mode passing if one ran, the re-run exiting 0, and **at least one of**: a non-`skip` check that is not vacuous, a test mode, or a repro re-run. Otherwise the gate fails with `Nothing exercised this change. Run svega pack bootstrap.`
+Pass requires every check `pass` or `skip`, the test mode passing if one ran, the re-run exiting 0, and **at least one of**: a passing test mode, a passing repro re-run, a non-`skip` pack/custom check (including `guard.patternChecks`), or a non-`skip` built-in compiler/analyzer check (`tsc`, `vue-tsc`, `flutter`, `terraform`, `depcruise`, `js-syntax`). Built-in `suppression` and AST `policy` checks alone do not satisfy this. Otherwise the gate fails with `Nothing exercised this change. Run svega pack bootstrap.`
 
 - Pass → `gated` with `GateProof`; `gate.json` written; exit 0.
 - Fail → `building` with `lastGate`; exit 1; `next:` names the failing checks for the owner.
@@ -434,11 +434,11 @@ No change to `.dependency-cruiser.cjs`. `core/work.ts` has no upward import; `ru
 ## 7. Backwards compatibility
 
 - `fleet`, `mission`, `verdict`, and `land` keep their handlers, flags, output, exit codes, and store files (`fleet.json`, `verdicts.json`). No existing test is edited.
-- The `commands` table gains `plumbing: true` on those four entries. Default `--help` omits plumbing commands. `svega help --all` lists them under a "Plumbing" heading. `svega <plumbing-command> --help` works as before.
+- Reuses the `CommandDefinition` fields from Spec 02 (`group` and `primary`): `work` is added with `group: 'work', primary: true`; `fleet` drops `primary: true` and moves to `group: 'plumbing'` alongside `mission`, `verdict`, and `land` (which already omit `primary: true`). Default `--help` shows `work` and omits plumbing commands; `svega help --all` lists all four under `"Plumbing"`; `svega <plumbing-command> --help` works as before.
 - `work` and the plumbing commands share one verdict ledger, so `svega verdict check --pr <n>` and `svega land check --pr <n>` see verdicts recorded through `work verdict`, and the reverse.
 - The fleet store is neither read for transitions nor written by `work`. There is no migration; `work status` only counts open legacy items.
 - `svega verdict record --fleet-id` continues to advance fleet items.
-- Skills: the `svega-autopilot` skill text switches to `work` commands; its plumbing references remain valid.
+- Skills: `skills/svega/SKILL.md` and `skills/svega/playbooks/{change,bug-fix,fleet,land}.md` switch to `work` commands (`skills/svega-autopilot/SKILL.md` remains a thin alias to `../svega/SKILL.md`); plumbing commands remain documented under `references/cli.md`.
 
 ## 8. Edge cases
 
