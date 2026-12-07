@@ -151,6 +151,7 @@ export interface CreateIsolatedWorktreeOptions {
   readonly cacheRoot: string;
   readonly jobId: string;
   readonly baseRef?: string;
+  readonly branch?: string;
 }
 
 export interface IsolatedWorktree {
@@ -193,13 +194,31 @@ export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOpti
   }
 
   const worktreeRoot = join(directory, jobId);
-  const branch = `svega/${jobId}`;
+  const requestedBranch = options.branch?.trim();
+  if (options.branch !== undefined) {
+    if (!requestedBranch) throw new Error('Branch name must not be empty');
+    await execGit(repoRoot, ['check-ref-format', '--branch', requestedBranch]);
+  }
+  const branch = requestedBranch ?? `svega/${jobId}`;
   const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
   await ensureDir(directory);
-  await execGit(repoRoot, [
-    '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
-    'worktree', 'add', '--no-track', '-b', branch, '--', worktreeRoot, baseSha,
-  ]);
+  const ref = `refs/heads/${branch}`;
+  const existingRefs = requestedBranch === undefined
+    ? ''
+    : await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
+  const branchExists = requestedBranch !== undefined && existingRefs.split('\n').includes(ref);
+  if (branchExists) {
+    await execGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, ref]);
+    await execGit(repoRoot, [
+      '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+      'worktree', 'add', '--', worktreeRoot, branch,
+    ]);
+  } else {
+    await execGit(repoRoot, [
+      '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+      'worktree', 'add', '--no-track', '-b', branch, '--', worktreeRoot, baseSha,
+    ]);
+  }
   return { repoRoot, worktreeRoot, jobId, branch, baseSha };
 }
 

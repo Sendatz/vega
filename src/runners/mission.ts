@@ -571,6 +571,7 @@ async function assertJobWorktree(run: PreparedMissionRun, job: PreparedMissionJo
 const execFileAsync = promisify(execFile);
 
 async function withMissionSnapshot<T>(worktreePath: string, directory: string, use: (treeSha: string, index: string) => T | Promise<T>): Promise<T> {
+  await ensureDir(directory);
   const scratch = await mkdtemp(join(directory, 'index-'));
   try {
     const index = join(scratch, 'index');
@@ -588,8 +589,12 @@ async function withMissionSnapshot<T>(worktreePath: string, directory: string, u
   }
 }
 
-function missionTreeSha(worktreePath: string, directory: string): Promise<string> {
+export function snapshotTreeSha(worktreePath: string, directory: string): Promise<string> {
   return withMissionSnapshot(worktreePath, directory, (treeSha) => treeSha);
+}
+
+function missionTreeSha(worktreePath: string, directory: string): Promise<string> {
+  return snapshotTreeSha(worktreePath, directory);
 }
 
 async function missionDiff(job: PreparedMissionJob, treeSha: string): Promise<MissionDiffSummary> {

@@ -43,14 +43,14 @@ Open the match and copy its steps into the todo list before any other action.
 - A bug has a failing reproduction recorded before the first edit. Planned work has a finish contract: entry point, observable result, evidence.
 - A spawned builder writes the code. You write it yourself only for a one-file change with no behavior change.
 - Done means the gate passes and an agent that did not write the code observed the behavior through its real entry point. A green gate is not a verdict. The author's word is not a verdict.
-- Every verdict goes in the ledger with `svega verdict record`. Nothing merges unless `svega land check` returns `merge`.
+- Every verdict goes in the ledger with `svega work verdict`. Nothing merges unless `svega work land` reports `merge`.
 - Never loosen the gate to get green. Deleted tests, new suppressions, weakened policy, and a re-run of `svega baseline --update` stop the item and go to the operator.
 
 ## Delegation
 
 Spawn without asking. One builder per item, one verifier per passing candidate, a fresh worker for every retry. Spawn independent workers in one message.
 
-Do what `execution.spawn` says. `svega mission run` is for headless schedules only. Never start another agent CLI from a shell in an interactive session.
+Do what `execution.spawn` says. `svega work add` creates the worktree and prints the kickoff. `svega mission run` is for headless schedules only. Never start another agent CLI from a shell in an interactive session.
 
 The first line of every kickoff is `Read <this folder>/worker.md before anything else.` Then: role (builder or verifier), goal, worktree, branch, base, the repro or finish contract, and scope. A verifier's kickoff carries the contract and the candidate, never the builder's explanation.
 
