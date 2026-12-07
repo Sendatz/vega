@@ -1,0 +1,237 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { readdir, readFile } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+const project = fileURLToPath(new URL('..', import.meta.url));
+const skillsRoot = join(project, 'skills');
+const routerRoot = join(skillsRoot, 'svega');
+const playbooksRoot = join(routerRoot, 'playbooks');
+
+const ALL_SKILLS = [
+  'svega',
+  'svega-autopilot',
+  'svega-evolve',
+  'svega-help',
+  'svega-pack',
+  'svega-verify',
+] as const;
+
+const MODEL_VISIBLE_SKILLS = new Set<string>(['svega', 'svega-autopilot', 'svega-verify']);
+const USER_ONLY_SKILLS = new Set<string>(['svega-pack', 'svega-evolve', 'svega-help']);
+const ALIAS_SKILLS = ['svega-autopilot', 'svega-verify', 'svega-pack', 'svega-evolve', 'svega-help'] as const;
+
+const EXPECTED_PLAYBOOKS = [
+  'bug-fix.md',
+  'change.md',
+  'evolve.md',
+  'fleet.md',
+  'land.md',
+  'setup.md',
+  'verify.md',
+] as const;
+
+const HEDGE_PATTERN =
+  /\b(?:should|could|might|consider|try to|if possible|when practical|as needed|when present|where appropriate|as appropriate|authorized)\b/i;
+
+const RELATIVE_PATH_PATTERN =
+  /(?<![A-Za-z0-9_.-])(\.\.\/[A-Za-z0-9._/-]+|(?:playbooks|references)\/[A-Za-z0-9._/-]+|(?:worker|discipline)\.md)(?![A-Za-z0-9_.-])/g;
+
+const COMMAND_MENTION_PATTERN = /(?<![/A-Za-z0-9_.-])svega[ \t]+([a-z][a-z0-9-]*)/g;
+
+function countLines(text: string): number {
+  if (text.length === 0) {
+    return 0;
+  }
+  const normalized = text.endsWith('\n') ? text.slice(0, -1) : text;
+  return normalized.split('\n').length;
+}
+
+function parseFrontmatter(text: string): ReadonlyMap<string, string> {
+  const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
+  assert.ok(match !== null, 'SKILL.md must start with YAML frontmatter');
+  const body = match[1];
+  assert.ok(body !== undefined);
+  const fields = new Map<string, string>();
+  for (const line of body.split('\n')) {
+    const colon = line.indexOf(':');
+    if (colon > 0) {
+      fields.set(line.slice(0, colon).trim(), line.slice(colon + 1).trim());
+    }
+  }
+  return fields;
+}
+
+function trackedFiles(): ReadonlySet<string> {
+  const output = execFileSync('git', ['ls-files', '-z'], { cwd: project, encoding: 'utf8' });
+  return new Set(output.split('\0').filter(Boolean));
+}
+
+async function collectSkillFiles(excludePackTemplates: boolean): Promise<string[]> {
+  const entries = await readdir(skillsRoot, { recursive: true, withFileTypes: true });
+  return entries
+    .filter((entry) => {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) {
+        return false;
+      }
+      if (excludePackTemplates && entry.name === 'pack-templates.md') {
+        return false;
+      }
+      return true;
+    })
+    .map((entry) => join(entry.parentPath, entry.name))
+    .sort();
+}
+
+test('skills contract: six skill directories exist with expected model visibility', async () => {
+  const entries = await readdir(skillsRoot, { withFileTypes: true });
+  const dirs = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  assert.deepEqual(dirs, [...ALL_SKILLS]);
+
+  for (const name of ALL_SKILLS) {
+    const text = await readFile(join(skillsRoot, name, 'SKILL.md'), 'utf8');
+    const frontmatter = parseFrontmatter(text);
+    assert.equal(frontmatter.get('name'), name);
+    const disabled = frontmatter.get('disable-model-invocation') === 'true';
+    if (USER_ONLY_SKILLS.has(name)) {
+      assert.equal(disabled, true, `${name} must set disable-model-invocation: true`);
+    } else if (MODEL_VISIBLE_SKILLS.has(name)) {
+      assert.equal(disabled, false, `${name} must remain model-visible`);
+    }
+  }
+});
+
+test('skills contract: each alias SKILL.md is at most 8 lines and points to ../svega/SKILL.md', async () => {
+  for (const name of ALIAS_SKILLS) {
+    const text = await readFile(join(skillsRoot, name, 'SKILL.md'), 'utf8');
+    const lines = countLines(text);
+    assert.ok(lines <= 8, `${name}/SKILL.md is ${lines} lines (max 8)`);
+    assert.ok(text.includes('../svega/SKILL.md'), `${name}/SKILL.md must point to ../svega/SKILL.md`);
+  }
+});
+
+test('skills contract: skills/svega/playbooks holds the exact seven playbooks', async () => {
+  const entries = await readdir(playbooksRoot, { withFileTypes: true });
+  const files = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort();
+  assert.deepEqual(files, [...EXPECTED_PLAYBOOKS]);
+});
+
+test('skills contract: each playbook meets line budget, ownership line, and Reply footer', async () => {
+  for (const name of EXPECTED_PLAYBOOKS) {
+    const text = await readFile(join(playbooksRoot, name), 'utf8');
+    const lines = countLines(text);
+    assert.ok(lines <= 20, `playbooks/${name} is ${lines} lines (max 20)`);
+    const nonBlank = text
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const heading = nonBlank[0];
+    const ownership = nonBlank[1];
+    const reply = nonBlank.at(-1);
+    assert.ok(heading !== undefined && heading.startsWith('#'), `playbooks/${name} must start with a heading`);
+    assert.ok(
+      ownership !== undefined && ownership.startsWith('**') && ownership.endsWith('**') && ownership.length > 4,
+      `playbooks/${name} first line after heading must be bold ownership statement`,
+    );
+    assert.ok(reply !== undefined && reply.startsWith('**Reply:**'), `playbooks/${name} must end with **Reply:**`);
+  }
+});
+
+test('skills contract: router, worker, discipline, playbooks, and cli reference stay within line budgets', async () => {
+  const routerLines = countLines(await readFile(join(routerRoot, 'SKILL.md'), 'utf8'));
+  const workerLines = countLines(await readFile(join(routerRoot, 'worker.md'), 'utf8'));
+  const disciplineLines = countLines(await readFile(join(routerRoot, 'discipline.md'), 'utf8'));
+  const cliRefLines = countLines(await readFile(join(routerRoot, 'references', 'cli.md'), 'utf8'));
+
+  assert.ok(routerLines <= 90, `SKILL.md is ${routerLines} lines (max 90)`);
+  assert.ok(workerLines <= 12, `worker.md is ${workerLines} lines (max 12)`);
+  assert.ok(disciplineLines <= 14, `discipline.md is ${disciplineLines} lines (max 14)`);
+  assert.ok(cliRefLines <= 90, `references/cli.md is ${cliRefLines} lines (max 90)`);
+
+  let playbooksTotal = 0;
+  for (const name of EXPECTED_PLAYBOOKS) {
+    playbooksTotal += countLines(await readFile(join(playbooksRoot, name), 'utf8'));
+  }
+  const combined = routerLines + workerLines + disciplineLines + playbooksTotal;
+  assert.ok(combined <= 300, `router + worker + discipline + playbooks is ${combined} lines (max 300)`);
+});
+
+test('skills contract: no hedge words in router, worker, discipline, or playbooks', async () => {
+  const files = [
+    join(routerRoot, 'SKILL.md'),
+    join(routerRoot, 'worker.md'),
+    join(routerRoot, 'discipline.md'),
+    ...EXPECTED_PLAYBOOKS.map((name) => join(playbooksRoot, name)),
+  ];
+  for (const file of files) {
+    const text = await readFile(file, 'utf8');
+    const match = HEDGE_PATTERN.exec(text);
+    assert.equal(match, null, `Found forbidden hedge word "${match?.[0] ?? ''}" in ${relative(project, file)}`);
+  }
+});
+
+test('skills contract: router contains literal worker kickoff instruction and names every playbook', async () => {
+  const router = await readFile(join(routerRoot, 'SKILL.md'), 'utf8');
+  assert.ok(
+    router.includes('Read <this folder>/worker.md before anything else.'),
+    'SKILL.md must include literal worker kickoff instruction',
+  );
+  for (const name of EXPECTED_PLAYBOOKS) {
+    assert.ok(router.includes(`playbooks/${name}`), `SKILL.md must name playbooks/${name}`);
+  }
+});
+
+test('skills contract: relative paths in skill files resolve to tracked files and never contain ../../', async () => {
+  const tracked = trackedFiles();
+  const files = await collectSkillFiles(false);
+  for (const file of files) {
+    const relFile = relative(project, file);
+    const text = await readFile(file, 'utf8');
+    assert.equal(text.includes('../../'), false, `${relFile} must not contain ../../`);
+
+    const parts = relative(skillsRoot, file).split(sep);
+    const skillName = parts[0];
+    assert.ok(skillName !== undefined);
+    const skillDir = join(skillsRoot, skillName);
+
+    for (const match of text.matchAll(RELATIVE_PATH_PATTERN)) {
+      const refPath = match[1];
+      if (refPath === undefined || refPath.endsWith('/')) {
+        continue;
+      }
+      const baseDir = refPath.startsWith('../') ? dirname(file) : skillDir;
+      const target = relative(project, resolve(baseDir, refPath)).split(sep).join('/');
+      assert.ok(tracked.has(target), `${relFile} references "${refPath}" -> "${target}" which is not a tracked file`);
+    }
+  }
+});
+
+test('skills contract: every svega <command> mention under skills/ is a valid CLI command', async () => {
+  const files = await collectSkillFiles(true);
+  const commands = new Set<string>();
+  for (const file of files) {
+    const text = await readFile(file, 'utf8');
+    for (const match of text.matchAll(COMMAND_MENTION_PATTERN)) {
+      const command = match[1];
+      if (command !== undefined) {
+        commands.add(command);
+      }
+    }
+  }
+  assert.ok(commands.size > 0, 'Expected at least one svega <command> mention');
+
+  for (const command of [...commands].sort()) {
+    await execFileAsync(process.execPath, [cli, command, '--help'], { cwd: project, timeout: 30_000 });
+  }
+});

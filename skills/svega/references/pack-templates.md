@@ -191,7 +191,7 @@ Use `baseline-fingerprint` for locationless `exit-code` checks. Both diff modes 
 
 Run `svega test --mode <name> [--isolated]`. Mode names are keys in `tests`. The `--isolated` flag selects `isolatedCommand`, and the script provides the isolation. Environment variable overrides alone cannot isolate tests that read `.env*` files directly.
 
-`requireEnvFile` checks the listed values in a worktree env file before the command starts. The command loads the file itself, as shown by `--env-file`. `scrubEnv` removes listed variables from the inherited environment before `tests.<name>.env` is applied. [Test execution controls](../../../SECURITY.md#test-execution-controls)
+`requireEnvFile` checks the listed values in a worktree env file before the command starts. The command loads the file itself, as shown by `--env-file`. `scrubEnv` removes listed variables from the inherited environment before `tests.<name>.env` is applied. See `SECURITY.md` (Test execution controls).
 
 On macOS, `readOnlyWorktree` denies worktree writes for host commands. Setting it to `false` permits tools to write codegen output or temporary config bundles there. To keep the worktree untouched, direct tool output and caches to external paths or run in external scratch space.
 
@@ -201,7 +201,7 @@ On macOS, `readOnlyWorktree` denies worktree writes for host commands. Setting i
 
 `contract.openApiSpec` resolves relative to the declaring pack directory. Run `svega pack validate <dir-or-archive>` to check the asset. Standalone manifest distributions contain only the manifest, so bundle pack-relative specs and verify configs with the pack directory. To check the target repository's `swagger.json` under `clientRoot`, omit `contract.openApiSpec`. To select another file, run `svega contract --spec <file>` with a path relative to the caller's working directory or an absolute path.
 
-Run `svega contract --api-cwd <dir>` to scan backend source. If `contract.routeExtractor` is configured, the command runs from the API directory, or from the client root when no API directory is given. Have it print a JSON route array such as `[{"method":"GET","path":"/catalog/{id}"}]`. With backend routes and a spec, the runner reports routes missing on either side. Executable pack commands require Repository Trust approval. [Repository Trust](../../../SECURITY.md#repository-trust-model)
+Run `svega contract --api-cwd <dir>` to scan backend source. If `contract.routeExtractor` is configured, the command runs from the API directory, or from the client root when no API directory is given. Have it print a JSON route array such as `[{"method":"GET","path":"/catalog/{id}"}]`. With backend routes and a spec, the runner reports routes missing on either side. Executable pack commands require Repository Trust approval. See `SECURITY.md` (Repository Trust).
 
 ### Quint model drift
 
