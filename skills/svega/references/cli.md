@@ -12,9 +12,7 @@
 | `test` | Run a test mode the policy defines | `svega test --mode unit` |
 | `pack` | Create, register, and inspect Policy Packs | `svega pack explain` |
 | `trust` | Approve the commands the gate may run | `svega trust status` |
-| `fleet` | Track parallel work from reproduction to merge | `svega fleet ketchup` |
-| `verdict` | Record and check independent verdicts | `svega verdict check --pr <n>` |
-| `land` | Decide whether a verified PR may merge, and merge it | `svega land check --mode full --pr <n>` |
+| `work` | Track work from framing and repro through gate, verdict, and landing | `svega work status` |
 | `evolve` | Turn repeated mistakes into enforced rules | `svega evolve mine --json` |
 
 ## Everything else
@@ -33,7 +31,6 @@
 - `extend`: Register repository skills, workflows, and conventions
 
 **Work**
-- `mission`: Run a headless build, gate, and verify loop
 - `digest`: Summarize outcomes since a date
 - `log`: Show recent gate runs
 
@@ -51,6 +48,10 @@
 - `orchestrators`: List detected orchestrators
 
 **Plumbing**
+- `fleet`: Track parallel work from reproduction to merge
+- `verdict`: Record and check independent verdicts
+- `land`: Decide whether a verified PR may merge, and merge it
+- `mission`: Run a headless build, gate, and verify loop
 - `hook`: Harness hook entry point
 
 ## Troubleshooting

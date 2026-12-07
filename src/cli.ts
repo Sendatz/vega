@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
@@ -9,7 +10,8 @@ import type { ParseArgsOptionsConfig } from 'node:util';
 import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent, parseHookPayload } from './adapters/hook-bridge.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './adapters/schedules.js';
-import { ALL_ORCHESTRATORS, detectOrchestrators, formatOrchestratorStatusText, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
+import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
+  removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
 import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
@@ -42,25 +44,31 @@ import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, detectPackageManager, detectStack, detectWorkspaceRoots } from './core/stack-detector.js';
+import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
+  clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, defaultWorkStorePath, formatWorkNextText,
+  formatWorkStatusText, isOpenWorkItem, loadWorkStore, markLandingPending, nextAction, reconcile, stopWork,
+  stuckFindings, updateWorkStore, verifierKickoff, workArtifactsDir } from './core/work.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
-import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate } from './runners/mission.js';
+import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate, snapshotTreeSha } from './runners/mission.js';
 import type { MissionGateOptions } from './runners/mission.js';
 import { formatScoutReportText, runScout } from './runners/scout.js';
 import type { ScoutLens } from './runners/scout.js';
 import { runTerraformStaticChecks } from './runners/terraform.js';
 import { dependencyCruiserConfigs, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, playwrightConfigs, runUiVerify } from './runners/verify.js';
+import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
   hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
-import type { ChangedScope, PackOrigin, PackRegistration, PackScope, PolicyPreset, PstackMode,
-  RawCheckOutput, StackId, TestRunMode, VerdictAuthPolicy, VerdictRecord } from './types.js';
+import type { ChangedScope, LandingAction, PackOrigin, PackRegistration, PackScope, PolicyPreset, PstackMode,
+  RawCheckOutput, StackId, TestRunMode, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
+  WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
 export function cliVersion(): string {
   const manifest: unknown = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -229,6 +237,25 @@ const commands = {
     summary: 'Register repository skills, workflows, and conventions',
     group: 'gate',
   },
+  work: {
+    usage: 'add "<title>" [--bug | --change] [--contract <text>] [--owner <id>] [--model <m>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
+      + '       svega work repro <id> [--allow-pass] [--timeout-ms <n>] -- <command...>\n'
+      + '       svega work gate <id> [--test-mode <name>]\n'
+      + '       svega work verdict <id> (--pass | --pass-notes | --fail) --by <verifierId> --evidence <ref> [--evidence <ref> ...] [--summary <text>]\n'
+      + '       svega work land <id> [--merge] [--mode <full|stack>] [--trunk <ref>] [--merge-queue]\n'
+      + '       svega work stop <id> --reason <not-reproduced|expected-behavior|high-risk|operator-hold> [--note <text>]\n'
+      + '       svega work status\n'
+      + '       svega work next',
+    options: {
+      bug: flag, change: flag, contract: option, owner: option, model: option, branch: option, worktree: option,
+      base: option, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, pass: flag, 'pass-notes': flag,
+      fail: flag, by: option, evidence: repeated, summary: option, merge: flag, mode: option, trunk: option,
+      'merge-queue': flag, reason: option, note: option,
+    },
+    summary: 'Track work from framing and repro through gate, verdict, and landing',
+    group: 'work',
+    primary: true,
+  },
   fleet: {
     usage: 'list | metrics\n'
       + '       svega fleet add --id <id> --title <text> --branch <branch> --owner <id> [--model <m>] [--pr <n>] [--stage <stage>] [--stuck-after-ms <ms>]\n'
@@ -242,8 +269,7 @@ const commands = {
       'pushed-sha': option, 'trail-at': option, rebased: option, reverted: flag, observations: option, now: option,
     },
     summary: 'Track parallel work from reproduction to merge',
-    group: 'work',
-    primary: true,
+    group: 'plumbing',
   },
   verdict: {
     usage: 'record --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>] [--fleet-id <id>]\n'
@@ -258,7 +284,7 @@ const commands = {
       evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option, by: option, reason: option, proof: option,
     },
     summary: 'Record and check independent verdicts',
-    group: 'work',
+    group: 'plumbing',
   },
   land: {
     usage: 'check --pr <ref> [--mode <full|stack>] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
@@ -266,7 +292,7 @@ const commands = {
       + 'Checks default to full mode. Merges default to stack handoff. In full mode, --merge-queue requests automatic merge and verifies it on GitHub.',
     options: { ...prOptions, trunk: option, rebased: option, mode: option, 'merge-queue': flag, 'dry-run': flag },
     summary: 'Decide whether a verified PR may merge, and merge it',
-    group: 'work',
+    group: 'plumbing',
   },
   mission: {
     usage: 'prepare | gate <run-id> <job-id> | finalize <run-id> <job-id> --verdict <approve|reject|escalate> --summary <text> [--owner <id>] [--verifier <id>] | run\n'
@@ -278,7 +304,7 @@ const commands = {
       'allow-same-verifier': flag, 'require-distinct-verifier': flag,
     },
     summary: 'Run a headless build, gate, and verify loop',
-    group: 'work',
+    group: 'plumbing',
   },
   evolve: {
     usage: 'mine [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
@@ -1747,6 +1773,1108 @@ async function fleet(args: Invocation): Promise<number> {
   });
 }
 
+async function workState(args: Invocation) {
+  try {
+    await gitWorktreeRoot(args.cwd);
+  } catch {
+    throw new Error('Run svega work inside a Git repository.');
+  }
+  const state = await autopilotState(args);
+  const storePath = defaultWorkStorePath(state.evidenceDir);
+  const cacheRoot = resolveCacheRoot(args.env);
+  const repoCacheRoot = dirname(state.evidenceDir);
+  await assertOutsideWorktree(state.root, cacheRoot, repoCacheRoot, state.evidenceDir, storePath, join(state.evidenceDir, 'work.lock'));
+  return { ...state, storePath, cacheRoot, repoCacheRoot };
+}
+
+async function defaultWorkOwner(root: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const fromEnv = env.SVEGA_OWNER_ID?.trim();
+  if (fromEnv) return fromEnv;
+  const fromGit = (await execGit(root, ['config', 'user.email']).catch(() => '')).trim();
+  if (fromGit) return fromGit;
+  try {
+    const name = userInfo().username.trim();
+    if (name) return name;
+  } catch {
+  }
+  return env.USER?.trim() || env.USERNAME?.trim() || 'operator';
+}
+
+async function resolveWorkBase(root: string, explicitRef?: string): Promise<{ readonly baseRef: string; readonly baseSha: string }> {
+  if (explicitRef !== undefined) {
+    return { baseRef: explicitRef, baseSha: await resolveCommit(root, explicitRef) };
+  }
+  for (const candidate of [
+    'refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/heads/main',
+    'refs/remotes/origin/master', 'refs/heads/master', 'refs/heads/trunk',
+  ]) {
+    const sha = await resolveCommit(root, candidate).catch(() => undefined);
+    if (sha !== undefined) return { baseRef: candidate, baseSha: sha };
+  }
+  throw new Error('Could not resolve trunk. Specify an explicit --base ref.');
+}
+
+function findWorkItemOrThrow(store: WorkStore, id: string): WorkItem {
+  const found = store.items.find((entry) => entry.id === id);
+  if (found !== undefined) return found;
+  const openIds = store.items.filter(isOpenWorkItem).map(({ id: openId }) => openId);
+  const suffix = openIds.length > 0 ? ` Open items: ${openIds.join(', ')}.` : '';
+  throw new Error(`No work item ${id}.${suffix}`);
+}
+
+async function computeWorktreePolicyHash(args: Invocation, worktreeRoot: string, repoCommonDir: string): Promise<string> {
+  const wtRepo = await repository(args, worktreeRoot);
+  const { policy, entries } = await resolvePolicy(args, wtRepo);
+  const checkoutPolicy = entries.some(({ packDir }) => packDir === worktreeRoot);
+  const hashAt = (packDir: string) => computeConfigHash(packDir === worktreeRoot
+    ? policy
+    : mergeResolvedPolicy(entries.map((entry) => entry.packDir === worktreeRoot ? { ...entry, packDir } : entry), policy.policyPreset));
+  return hashAt(checkoutPolicy ? join(repoCommonDir, '.svega-worktree') : worktreeRoot);
+}
+
+class GuardRefusalError extends Error {}
+
+async function withDetachedWorktree<T>(
+  repoRoot: string,
+  repoCacheRoot: string,
+  globalCacheRoot: string,
+  label: string,
+  commitSha: string,
+  use: (detachedPath: string) => Promise<T>,
+): Promise<T> {
+  const canonicalGlobalCache = await prospectivePath(resolve(globalCacheRoot));
+  const canonicalCache = await prospectivePath(resolve(repoCacheRoot));
+  const worktreesDir = await prospectivePath(join(canonicalCache, 'worktrees'));
+  const detachedPath = await prospectivePath(join(worktreesDir, label));
+  if (
+    !isInside(canonicalGlobalCache, canonicalCache)
+    || !isInside(canonicalCache, worktreesDir)
+    || !isInside(canonicalCache, detachedPath)
+    || !isInside(canonicalGlobalCache, detachedPath)
+  ) {
+    throw new GuardRefusalError('Isolated worktree path resolved outside the cache root.');
+  }
+  try {
+    await assertOutsideWorktree(repoRoot, worktreesDir, detachedPath);
+  } catch (error) {
+    throw new GuardRefusalError(error instanceof Error ? error.message : String(error));
+  }
+  await ensureDir(worktreesDir);
+  const realWorktreesDir = await realpath(worktreesDir);
+  if (!isInside(canonicalCache, realWorktreesDir) || !isInside(canonicalGlobalCache, realWorktreesDir)) {
+    throw new GuardRefusalError('Isolated worktree path resolved outside the cache root.');
+  }
+  await execGit(repoRoot, [
+    '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+    'worktree', 'add', '--detach', '--', detachedPath, commitSha,
+  ]);
+  try {
+    return await use(detachedPath);
+  } finally {
+    await execGit(repoRoot, ['worktree', 'remove', '--force', '--', detachedPath]).catch(() => undefined);
+    await rm(detachedPath, { recursive: true, force: true });
+  }
+}
+
+async function resolveExternalWorkBinding(
+  repoRoot: string,
+  cwd: string,
+  requestedWorktree: string,
+  requestedBranch: string | undefined,
+  baseRef: string,
+  baseSha: string,
+): Promise<WorkBinding> {
+  const worktreePath = await realpath(resolve(cwd, requestedWorktree));
+  const worktreeRoot = await realpath(await gitWorktreeRoot(worktreePath));
+  if (worktreeRoot !== worktreePath) {
+    throw new Error(`Worktree must be a Git worktree root: ${requestedWorktree}`);
+  }
+  const [repoCommon, wtCommon, symbolic] = await Promise.all([
+    gitCommonDir(repoRoot),
+    gitCommonDir(worktreePath),
+    execGit(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => ''),
+  ]);
+  if (repoCommon !== wtCommon) {
+    throw new Error(`Worktree belongs to a different repository: ${requestedWorktree}`);
+  }
+  const ref = symbolic.trimEnd();
+  if (!ref.startsWith('refs/heads/')) {
+    throw new Error('Worktree must be checked out on a branch.');
+  }
+  const branch = ref.slice('refs/heads/'.length);
+  if (requestedBranch !== undefined && requestedBranch !== branch) {
+    throw new Error(`Worktree branch (${branch}) does not match --branch (${requestedBranch}).`);
+  }
+  try {
+    await execGit(worktreePath, ['merge-base', '--is-ancestor', baseSha, 'HEAD']);
+  } catch {
+    throw new Error(`Base ${baseRef} (${baseSha.slice(0, 7)}) is not an ancestor of HEAD in ${worktreePath}.`);
+  }
+  return { ownership: 'external', worktreeRoot: worktreePath, branch, baseRef, baseSha };
+}
+
+function makeGhExecutor(env: NodeJS.ProcessEnv) {
+  return async (command: string, cmdArgs: readonly string[], options: { readonly cwd: string }) => {
+    const result = await defaultWorkExecutor(command, cmdArgs, { cwd: options.cwd, env, timeoutMs: 30_000 });
+    if (result.timedOut || result.exitCode !== 0) {
+      const detail = result.stderr.toString('utf8').trim() || `${command} exited ${result.exitCode ?? 'unknown'}`;
+      throw new Error(detail);
+    }
+    return { stdout: result.stdout.toString('utf8') };
+  };
+}
+
+function scopedInvocation(args: Invocation, overrides: Readonly<Record<string, string | undefined>>): Invocation {
+  return {
+    ...args,
+    value: (name) => Object.hasOwn(overrides, name) ? overrides[name] : args.value(name),
+  };
+}
+
+async function resolveVerifySurface(args: Invocation, worktreeRoot: string): Promise<string | undefined> {
+  try {
+    const wtRepo = await repository(args, worktreeRoot);
+    const { policy } = await resolvePolicy(args, wtRepo);
+    if (policy.verify === undefined) return undefined;
+    const parts = [policy.verify.command, policy.verify.config].filter((entry): entry is string => Boolean(entry?.trim()));
+    return parts.length > 0 ? parts.join(' / ') : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function observeAndReconcileAll(
+  args: Invocation,
+  state: Awaited<ReturnType<typeof workState>>,
+  options: { readonly skipRemote?: boolean; readonly targetId?: string } = {},
+) {
+  const initialStore = await loadWorkStore(state.storePath);
+  const candidates = options.targetId === undefined
+    ? initialStore.items.filter(isOpenWorkItem)
+    : [findWorkItemOrThrow(initialStore, options.targetId)];
+  const openItems = candidates.filter(isOpenWorkItem);
+  const [trunkRefResolved, sharedLedger] = await Promise.all([
+    resolveWorkBase(state.root, undefined).then(({ baseRef }) => baseRef).catch(() => 'HEAD'),
+    loadSharedVerdictLedger(state.ledger, state.legacy),
+  ]);
+  const authPolicy = verdictAuthPolicy(args.env);
+  const remoteDeadlineMs = Date.now() + 15_000;
+  const observations: Record<string, WorkObservation> = {};
+
+  for (const item of openItems) {
+    const ledgerRecord = item.stage === 'verified' ? findVerdict(sharedLedger.records, item.verdict.prRef) : undefined;
+    const currentPolicyHash = item.stage === 'verified'
+      ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir).catch(() => undefined)
+      : undefined;
+    observations[item.id] = await observeWork({
+      item,
+      trunkRef: trunkRefResolved,
+      repoRoot: state.root,
+      ...(ledgerRecord === undefined ? {} : { ledgerRecord }),
+      ...(currentPolicyHash === undefined ? {} : { currentPolicyHash }),
+      authPolicy,
+      env: args.env,
+      remoteTimeoutMs: 5000,
+      remoteDeadlineMs,
+      ...(options.skipRemote === undefined ? {} : { skipRemote: options.skipRemote }),
+    });
+  }
+
+  const now = new Date().toISOString();
+  const changes: { readonly id: string; readonly event: WorkEvent }[] = [];
+  const store = await updateWorkStore(state.storePath, (current) => {
+    let changed = false;
+    const nextItems = current.items.map((item) => {
+      const seen = observations[item.id];
+      if (seen === undefined || !isOpenWorkItem(item)) return item;
+      const cleaned = clearStaleActiveRun(item);
+      const result = reconcile(cleaned, seen, now);
+      if (result.item !== item) changed = true;
+      for (const event of result.changes) changes.push({ id: item.id, event });
+      return result.item;
+    });
+    const nextStore = changed ? { ...current, updatedAt: now, items: nextItems } : current;
+    return { store: nextStore, result: nextStore };
+  });
+
+  const unavailable = Object.values(observations).find((obs) => !obs.remote.available)?.remote;
+  const remote: WorkRemoteObservation = unavailable ?? { available: true };
+  return { store, observations, changes, remote, trunkRef: trunkRefResolved, now, sharedLedger };
+}
+
+async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<void> {
+  await updateWorkStore(storePath, (current) => {
+    const found = current.items.find((entry) => entry.id === id);
+    if (found === undefined || found.activeRun?.token !== token) {
+      return { store: current, result: undefined };
+    }
+    const now = new Date().toISOString();
+    const cleaned = clearActiveRun(found);
+    return {
+      store: {
+        ...current,
+        updatedAt: now,
+        items: current.items.map((entry) => entry.id === id ? cleaned : entry),
+      },
+      result: undefined,
+    };
+  }).catch(() => undefined);
+}
+
+async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const title = required(args.positionals[1], 'Work title');
+  if (args.flag('bug') && args.flag('change')) throw new Error('Choose either --bug or --change');
+  const kind: WorkKind = args.flag('bug') ? 'bug' : 'change';
+  const contract = args.value('contract');
+  const model = args.value('model');
+  const requestedBranch = args.value('branch')?.trim();
+  const requestedWorktree = args.value('worktree');
+  const [ownerId, { baseRef, baseSha }] = await Promise.all([
+    args.value('owner')?.trim() ? Promise.resolve(required(args.value('owner'), '--owner')) : defaultWorkOwner(state.root, args.env),
+    resolveWorkBase(state.root, args.value('base')),
+  ]);
+
+  let item: WorkItem;
+  if (requestedWorktree !== undefined) {
+    const binding = await resolveExternalWorkBinding(state.root, args.cwd, requestedWorktree, requestedBranch, baseRef, baseSha);
+    item = await updateWorkStore(state.storePath, (store) => {
+      const conflict = store.items.find((entry) => isOpenWorkItem(entry) && entry.binding.branch === binding.branch);
+      if (conflict !== undefined) throw new Error(`Branch ${binding.branch} is bound to ${conflict.id}.`);
+      const { id, nextSeq } = allocateWorkId(store);
+      const now = new Date().toISOString();
+      const created = createWork({
+        title, kind, ownerId, binding,
+        ...(contract === undefined ? {} : { contract }),
+        ...(model === undefined ? {} : { model }),
+      }, id, now);
+      return {
+        store: { ...store, updatedAt: now, nextSeq, items: [...store.items, created] },
+        result: created,
+      };
+    });
+  } else {
+    const reservedId = await updateWorkStore(state.storePath, (store) => {
+      if (requestedBranch !== undefined) {
+        const conflict = store.items.find((entry) => isOpenWorkItem(entry) && entry.binding.branch === requestedBranch);
+        if (conflict !== undefined) throw new Error(`Branch ${requestedBranch} is bound to ${conflict.id}.`);
+      }
+      const { id, nextSeq } = allocateWorkId(store);
+      return {
+        store: { ...store, updatedAt: new Date().toISOString(), nextSeq },
+        result: id,
+      };
+    });
+    const isolated = await createIsolatedWorktree({
+      repoRoot: state.root,
+      cacheRoot: state.repoCacheRoot,
+      jobId: `work-${reservedId}`,
+      baseRef: baseSha,
+      ...(requestedBranch === undefined ? {} : { branch: requestedBranch }),
+    });
+    const binding: WorkBinding = {
+      ownership: 'vega',
+      worktreeRoot: isolated.worktreeRoot,
+      branch: isolated.branch,
+      baseRef,
+      baseSha: isolated.baseSha,
+    };
+    try {
+      item = await updateWorkStore(state.storePath, (store) => {
+        const conflict = store.items.find((entry) => isOpenWorkItem(entry) && entry.binding.branch === binding.branch);
+        if (conflict !== undefined) throw new Error(`Branch ${binding.branch} is bound to ${conflict.id}.`);
+        const now = new Date().toISOString();
+        const created = createWork({
+          title, kind, ownerId, binding,
+          ...(contract === undefined ? {} : { contract }),
+          ...(model === undefined ? {} : { model }),
+        }, reservedId, now);
+        return {
+          store: { ...store, updatedAt: now, items: [...store.items, created] },
+          result: created,
+        };
+      });
+    } catch (error) {
+      await removeIsolatedWorktree(isolated, { deleteBranch: requestedBranch === undefined }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  const next = nextAction(item, { worktreeExists: true, branchHeadSha: item.binding.baseSha, clean: true, remote: { available: true } }, { svegaRoot });
+  const nextLine = next.command ?? next.action;
+  args.print({ item, next }, `${item.id} framed (${item.kind}) on ${item.binding.branch} at ${item.binding.worktreeRoot}\nnext: ${nextLine}`);
+  return 0;
+}
+
+async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const id = required(args.positionals[1], 'Work ID');
+  const argv = args.commandArgs;
+  if (argv.length === 0) {
+    throw new Error(`Provide a command after --: svega work repro ${id} -- <command...>`);
+  }
+  const allowPass = args.flag('allow-pass');
+  const rawTimeout = args.value('timeout-ms');
+  const timeoutMs = rawTimeout === undefined ? 600_000 : integer(rawTimeout, '--timeout-ms', 1);
+  const stderr = args.io.stderr ?? process.stderr;
+  const refuse = (message: string): number => {
+    write(stderr, `svega: ${message}`);
+    return 2;
+  };
+
+  const preStore = await loadWorkStore(state.storePath);
+  const preItem = findWorkItemOrThrow(preStore, id);
+  if (preItem.stage !== 'framed') {
+    return refuse(`Cannot run repro on ${id} in stage ${preItem.stage}. Repro is only legal in stage framed.`);
+  }
+  if (preItem.kind === 'change' && !allowPass) {
+    return refuse(`Cannot run repro on change item ${id} without --allow-pass. Run svega work repro ${id} --allow-pass -- <command>.`);
+  }
+
+  const repo = await repository(args, state.root);
+  const { policy } = await resolvePolicy(args, repo);
+  const guardVerdict = checkReproCommandGuard(argv, policy);
+  if (guardVerdict.action === 'block') {
+    return refuse(`Repro command blocked (${guardVerdict.ruleId ?? 'policy'}): ${guardVerdict.reason}`);
+  }
+
+  let validatedWorktree: string;
+  try {
+    validatedWorktree = await realpath(preItem.binding.worktreeRoot);
+    const resolvedGitRoot = await realpath(await gitWorktreeRoot(validatedWorktree));
+    if (validatedWorktree !== preItem.binding.worktreeRoot || resolvedGitRoot !== validatedWorktree) {
+      return refuse(`Bound worktree for ${id} was moved or redirected: ${preItem.binding.worktreeRoot}`);
+    }
+    const wtCommon = await gitCommonDir(validatedWorktree);
+    if (wtCommon !== state.repoCommonDir) {
+      return refuse(`Bound worktree for ${id} belongs to a different repository.`);
+    }
+  } catch {
+    return refuse(`Bound worktree for ${id} is missing or not a valid Git worktree: ${preItem.binding.worktreeRoot}`);
+  }
+
+  const token = randomUUID();
+  const claimed = await updateWorkStore(state.storePath, (store) => {
+    const current = findWorkItemOrThrow(store, id);
+    if (current.stage !== 'framed') {
+      throw new Error(`Cannot run repro on ${id} in stage ${current.stage}. Repro is only legal in stage framed.`);
+    }
+    const now = new Date().toISOString();
+    const updated = claimActiveRun(current, 'repro', process.pid, token, now);
+    return {
+      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? updated : entry) },
+      result: updated,
+    };
+  });
+
+  const attempt = claimed.reproAttempts + 1;
+  const scratchRoot = join(state.cacheRoot, 'scratch', `repro-${id}-${attempt}-${randomUUID().slice(0, 8)}`);
+  try {
+    await ensureDir(scratchRoot);
+    const [currentHead, dirty] = await Promise.all([
+      resolveCommit(validatedWorktree, 'HEAD').catch(() => ''),
+      execGit(validatedWorktree, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty'),
+    ]);
+    const isolated = currentHead !== claimed.binding.baseSha || dirty.trim().length > 0;
+
+    const output = isolated
+      ? await withDetachedWorktree(
+          state.root,
+          state.repoCacheRoot,
+          state.cacheRoot,
+          `repro-${id}-${attempt}-${randomUUID().slice(0, 8)}`,
+          claimed.binding.baseSha,
+          (detachedPath) => runReproCommand({
+            argv, cwd: detachedPath, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: true,
+          }),
+        )
+      : await runReproCommand({
+          argv, cwd: validatedWorktree, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: false,
+        });
+
+    const artifacts = await writeReproArtifacts(workArtifactsDir(state.evidenceDir, id), attempt, output);
+
+    if (!isolated) {
+      const afterStatus = await execGit(validatedWorktree, ['status', '--porcelain', '-z']);
+      if (afterStatus.length > 0) {
+        const paths = afterStatus.split('\0').filter(Boolean).map((entry) => entry.slice(3));
+        await clearActiveRunSafe(state.storePath, id, token);
+        const message = `The repro command modified tracked files: ${paths.join(', ')}`;
+        const nextLine = `discard or isolate the repro side effects, then re-run svega work repro ${id} -- <command>`;
+        args.print({ id, error: message, modifiedPaths: paths, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
+        return 1;
+      }
+    }
+
+    let applyError: Error | undefined;
+    const updated = await updateWorkStore(state.storePath, (store) => {
+      const current = findWorkItemOrThrow(store, id);
+      assertActiveRunToken(current, token);
+      const cleaned = clearActiveRun(current);
+      const now = new Date().toISOString();
+      try {
+        const nextItem = applyRepro(cleaned, output.run, allowPass, now);
+        return {
+          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+          result: nextItem,
+        };
+      } catch (error) {
+        applyError = error instanceof Error ? error : new Error(String(error));
+        return {
+          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? cleaned : entry) },
+          result: cleaned,
+        };
+      }
+    });
+
+    if (applyError !== undefined) {
+      const nextLine = `fix the command and re-run svega work repro ${id} -- <failing command>`;
+      args.print({ item: updated, error: applyError.message, artifacts, next: nextLine }, `${applyError.message}\nnext: ${nextLine}`);
+      return 1;
+    }
+
+    if (updated.kind === 'bug' && updated.stage === 'framed') {
+      const message = `Repro command exited 0 on base; no proof recorded (attempt ${updated.reproAttempts}).`;
+      const nextLine = `fix the command or run svega work stop ${id} --reason not-reproduced`;
+      args.print({ item: updated, run: output.run, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
+      return 1;
+    }
+    if (updated.kind === 'change' && output.run.exitCode !== 0) {
+      const message = `Characterization command exited ${output.run.exitCode ?? 'unknown'} on base; expected 0.`;
+      const nextLine = `fix the command and re-run svega work repro ${id} --allow-pass -- <command>`;
+      args.print({ item: updated, run: output.run, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
+      return 1;
+    }
+
+    const lines = [
+      `${updated.id} ${updated.stage} (exit ${output.run.exitCode ?? 0}, ${output.run.isolated ? 'isolated' : 'in-place'})`,
+    ];
+    if (output.run.isolated) {
+      lines.push(`Note: ran in a fresh detached worktree at ${claimed.binding.baseSha.slice(0, 7)}; install dependencies in the command if required.`);
+    }
+    if (output.missingDependencyWarning) {
+      lines.push('Warning: stderr matches a missing-dependency signature; the failure may not be the bug.');
+    }
+    if (updated.kind === 'bug' && updated.stage === 'repro-verified' && updated.repro.expectation === 'pass') {
+      lines.push('Warning: recorded weak repro (--allow-pass).');
+    }
+    const next = nextAction(
+      updated,
+      { worktreeExists: true, branchHeadSha: currentHead || claimed.binding.baseSha, clean: true, remote: { available: true } },
+      { svegaRoot },
+    );
+    const nextLine = next.command ?? next.action;
+    lines.push(`next: ${nextLine}`);
+    args.print(
+      { item: updated, run: output.run, artifacts, missingDependencyWarning: output.missingDependencyWarning, next },
+      lines.join('\n'),
+    );
+    return 0;
+  } catch (error) {
+    await clearActiveRunSafe(state.storePath, id, token);
+    if (error instanceof GuardRefusalError) return refuse(error.message);
+    throw error;
+  } finally {
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+}
+
+async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const id = required(args.positionals[1], 'Work ID');
+  const { store: reconciledStore } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: id });
+  const preItem = findWorkItemOrThrow(reconciledStore, id);
+  if (preItem.stage !== 'building' && preItem.stage !== 'gated') {
+    const fix = preItem.stage === 'framed' && preItem.kind === 'bug'
+      ? `Run svega work repro ${id} -- <failing command> first.`
+      : preItem.stage === 'framed' || preItem.stage === 'repro-verified'
+        ? `Commit changes on ${preItem.binding.branch} before running svega work gate ${id}.`
+        : preItem.stage === 'verified'
+          ? `Run svega work land ${id}.`
+          : 'Add a new item with svega work add.';
+    throw new Error(`Cannot run gate on ${id} in stage ${preItem.stage}. ${fix}`);
+  }
+
+  const worktreeRoot = await realpath(preItem.binding.worktreeRoot);
+  const [branchRef, dirty, headSha] = await Promise.all([
+    execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => ''),
+    execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']),
+    resolveCommit(worktreeRoot, 'HEAD'),
+  ]);
+  if (branchRef.trimEnd() !== `refs/heads/${preItem.binding.branch}`) {
+    throw new Error(`Bound worktree for ${id} is not on branch ${preItem.binding.branch}.`);
+  }
+  if (dirty.trim().length > 0) {
+    throw new Error(`Bound worktree for ${id} has uncommitted changes. Commit them before running svega work gate ${id}.`);
+  }
+  if (headSha === preItem.binding.baseSha) {
+    throw new Error(`No commits past base ${preItem.binding.baseSha.slice(0, 7)} on ${preItem.binding.branch}.`);
+  }
+
+  const token = randomUUID();
+  const claimed = await updateWorkStore(state.storePath, (store) => {
+    const current = findWorkItemOrThrow(store, id);
+    const now = new Date().toISOString();
+    const updated = claimActiveRun(current, 'gate', process.pid, token, now);
+    return {
+      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? updated : entry) },
+      result: updated,
+    };
+  });
+
+  const scratchRoot = join(state.cacheRoot, 'scratch', `gate-${id}-${randomUUID().slice(0, 8)}`);
+  try {
+    await ensureDir(scratchRoot);
+    const baseIsAncestor = await execGit(worktreeRoot, ['merge-base', '--is-ancestor', claimed.binding.baseSha, headSha])
+      .then(() => true, () => false);
+    const gateBaseSha = baseIsAncestor
+      ? claimed.binding.baseSha
+      : (await execGit(worktreeRoot, ['merge-base', headSha, claimed.binding.baseRef]).catch(() => claimed.binding.baseSha)).trim() || claimed.binding.baseSha;
+    const wtRepo = await repository(args, worktreeRoot);
+    const resolved = await resolvePolicy(args, wtRepo);
+    const policyHash = await computeWorktreePolicyHash(args, worktreeRoot, state.repoCommonDir);
+    const explicitTestMode = args.value('test-mode');
+    const testMode = explicitTestMode ?? (Object.hasOwn(resolved.policy.tests, 'unit') ? 'unit' : undefined);
+
+    const reproProof = 'repro' in claimed ? claimed.repro : undefined;
+    const rerunRepro = reproProof === undefined
+      ? undefined
+      : async () => {
+          const reproScratch = join(scratchRoot, 'repro');
+          if (reproProof.isolated) {
+            const output = await withDetachedWorktree(
+              state.root,
+              state.repoCacheRoot,
+              state.cacheRoot,
+              `gate-repro-${id}-${randomUUID().slice(0, 8)}`,
+              headSha,
+              (detachedPath) => runReproCommand({
+                argv: reproProof.command,
+                cwd: detachedPath,
+                env: args.env,
+                timeoutMs: 600_000,
+                scratchRoot: reproScratch,
+                baseSha: gateBaseSha,
+                isolated: true,
+              }),
+            );
+            return output.run;
+          }
+          const output = await runReproCommand({
+            argv: reproProof.command,
+            cwd: worktreeRoot,
+            env: args.env,
+            timeoutMs: 600_000,
+            scratchRoot: reproScratch,
+            baseSha: gateBaseSha,
+            isolated: false,
+          });
+          return output.run;
+        };
+
+    const outcome = await runWorkGate({
+      item: claimed,
+      headSha,
+      baseSha: gateBaseSha,
+      policyHash,
+      snapshot: () => snapshotTreeSha(worktreeRoot, join(scratchRoot, 'snapshot')),
+      check: () => gate(args, worktreeRoot, gateBaseSha),
+      ...(testMode === undefined ? {} : {
+        testModeName: testMode,
+        test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
+      }),
+      ...(rerunRepro === undefined ? {} : { rerunRepro }),
+    });
+
+    const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, id), 'gate.json');
+    await writeJsonAtomic(gateArtifactPath, outcome);
+
+    const updated = await updateWorkStore(state.storePath, (store) => {
+      const current = findWorkItemOrThrow(store, id);
+      assertActiveRunToken(current, token);
+      const cleaned = clearActiveRun(current);
+      const now = new Date().toISOString();
+      const nextItem = applyGate(cleaned, outcome, now);
+      return {
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        result: nextItem,
+      };
+    });
+
+    if (outcome.passed && updated.stage === 'gated') {
+      const verifySurface = await resolveVerifySurface(args, worktreeRoot);
+      const kickoff = verifierKickoff(updated, {
+        svegaRoot,
+        ...(verifySurface === undefined ? {} : { verifySurface }),
+      });
+      const nextLine = `svega work verdict ${updated.id} --pass|--pass-notes|--fail --by <verifier-id> --evidence "<ref>"`;
+      const text = [
+        `${updated.id} gated (${updated.gate.summary})`,
+        '',
+        `Verifier kickoff — paste into a fresh agent that is not ${updated.ownerId}:`,
+        '',
+        kickoff,
+        '',
+        `next: ${nextLine}`,
+      ].join('\n');
+      args.print({ item: updated, outcome, kickoff, next: nextLine }, text);
+      return 0;
+    }
+
+    const reason = outcome.passed ? 'gate failed' : (outcome.reason ?? outcome.failure.failing.join('; '));
+    const failing = outcome.passed ? [] : outcome.failure.failing;
+    const nextLine = `fix ${failing.join(', ')}, then run svega work gate ${updated.id}`;
+    args.print({ item: updated, outcome, next: nextLine }, `Gate failed for ${updated.id}: ${reason}\nnext: ${nextLine}`);
+    return 1;
+  } catch (error) {
+    await clearActiveRunSafe(state.storePath, id, token);
+    if (error instanceof GuardRefusalError) {
+      const nextLine = `resolve the guard refusal before running svega work gate ${id}`;
+      args.print({ id, blocked: true, reason: error.message, next: nextLine }, `${error.message}\nnext: ${nextLine}`);
+      return 2;
+    }
+    throw error;
+  } finally {
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
+}
+
+async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const id = required(args.positionals[1], 'Work ID');
+  const decisions = [
+    ...(args.flag('pass') ? ['pass' as const] : []),
+    ...(args.flag('pass-notes') ? ['pass-notes' as const] : []),
+    ...(args.flag('fail') ? ['fail' as const] : []),
+  ];
+  if (decisions.length !== 1 || decisions[0] === undefined) {
+    throw new Error('Choose exactly one of --pass, --pass-notes, or --fail.');
+  }
+  const decision = decisions[0];
+  const verifierId = required(args.value('by'), '--by');
+  const liveEvidence = args.list('evidence').map((entry) => entry.trim()).filter(Boolean);
+  if (liveEvidence.length === 0) throw new Error('A verdict requires --evidence.');
+
+  const { store: reconciledStore, sharedLedger } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: id });
+  const item = findWorkItemOrThrow(reconciledStore, id);
+  if (item.stage !== 'gated') {
+    const fix = item.stage === 'framed' && item.kind === 'bug'
+      ? `Run svega work repro ${id} -- <failing command> first.`
+      : item.stage === 'verified'
+        ? `Run svega work land ${id}.`
+        : `Run svega work gate ${id} first.`;
+    throw new Error(`Cannot record verdict on ${id} in stage ${item.stage}. ${fix}`);
+  }
+  if (verifierId.trim() === item.ownerId.trim()) {
+    throw new Error(`Verifier must differ from the owner (${item.ownerId}).`);
+  }
+
+  const worktreeRoot = await realpath(item.binding.worktreeRoot);
+  const [headSha, dirty] = await Promise.all([
+    resolveCommit(worktreeRoot, 'HEAD'),
+    execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']),
+  ]);
+  if (headSha !== item.gate.headSha || dirty.trim().length > 0) {
+    throw new Error(`The gate is stale. Run svega work gate ${id}.`);
+  }
+
+  const prRef = item.pr !== undefined ? String(item.pr) : `work:${item.id}`;
+  const summary = args.value('summary')?.trim() || item.title;
+  const wtState = { ...state, root: worktreeRoot };
+  const patch = await verdictPatch(
+    scopedInvocation(args, { head: item.gate.headSha, base: item.gate.baseSha }),
+    wtState,
+  );
+  const previous = findVerdict(sharedLedger.records, prRef);
+  const countersign = previous?.countersign;
+  const authPolicy = verdictAuthPolicy(args.env);
+  const input = {
+    prRef: previous?.prRef ?? prRef,
+    ownerId: item.ownerId,
+    verifierId,
+    decision,
+    summary,
+    liveEvidence,
+    gateSummary: item.gate.summary,
+    ...patch,
+  };
+  let record: VerdictRecord;
+  try {
+    record = await recordVerdict(state.ledger, {
+      ...input,
+      ...(countersign !== undefined && hasMatchingCountersign(input, countersign) ? { countersign } : {}),
+    }, authPolicy);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/countersign|loosening/i.test(message)) {
+      throw new Error(`${message}\nnext: svega verdict countersign --pr ${input.prRef}`);
+    }
+    throw error;
+  }
+
+  const now = new Date().toISOString();
+  let updated: WorkItem;
+  try {
+    updated = await updateWorkStore(state.storePath, (store) => {
+      const current = findWorkItemOrThrow(store, id);
+      const nextItem = decision === 'fail'
+        ? applyVerdict(current, { decision: 'fail', verifierId, summary }, now)
+        : applyVerdict(current, {
+            decision,
+            prRef: record.prRef,
+            verifierId,
+            headSha: record.headSha,
+            patchId: record.patchId,
+            recordedAt: record.recordedAt,
+          }, now);
+      return {
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        result: nextItem,
+      };
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const rerun = `svega work verdict ${id} --${decision} --by ${verifierId} ${liveEvidence.map((e) => `--evidence ${quoteShellArg(e)}`).join(' ')}`;
+    throw new Error(`Verdict recorded in ledger (${record.prRef}), but work store update failed: ${detail}. Re-run: ${rerun}`);
+  }
+
+  const next = nextAction(
+    updated,
+    { worktreeExists: true, branchHeadSha: headSha, clean: true, remote: { available: true } },
+    { svegaRoot },
+  );
+  const nextLine = next.command ?? next.action;
+  const note = updated.stage === 'stopped' ? ` (stopped: ${updated.stop.reason})` : '';
+  args.print({ item: updated, verdict: record, next }, `${updated.id} ${updated.stage}${note} (${decision} by ${verifierId})\nnext: ${nextLine}`);
+  return 0;
+}
+
+async function resolvePrNumberForWork(
+  item: WorkItem,
+  cwd: string,
+  ghExecutor: ReturnType<typeof makeGhExecutor>,
+): Promise<number | undefined> {
+  if (item.pr !== undefined) return item.pr;
+  try {
+    const { stdout } = await ghExecutor('gh', ['pr', 'view', item.binding.branch, '--json', 'number,state,headRefOid'], { cwd });
+    const parsed: unknown = JSON.parse(stdout);
+    if (isRecord(parsed) && typeof parsed.number === 'number' && Number.isSafeInteger(parsed.number) && parsed.number > 0) {
+      return parsed.number;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const id = required(args.positionals[1], 'Work ID');
+  const mode = choose(args.value('mode') ?? 'full', ['full', 'stack'], '--mode');
+  const doMerge = args.flag('merge');
+
+  const { store: reconciledStore, observations, sharedLedger } = await observeAndReconcileAll(args, state, { targetId: id });
+  const item = findWorkItemOrThrow(reconciledStore, id);
+  if (item.stage !== 'verified') {
+    const fix = item.stage === 'gated'
+      ? `Run svega work verdict ${id} first.`
+      : item.stage === 'building'
+        ? `Run svega work gate ${id}, then svega work verdict ${id}.`
+        : item.stage === 'framed' && item.kind === 'bug'
+          ? `Run svega work repro ${id} -- <failing command> first.`
+          : 'Run svega work status.';
+    throw new Error(`Cannot land ${id} in stage ${item.stage}. ${fix}`);
+  }
+
+  const worktreeRoot = await realpath(item.binding.worktreeRoot);
+  const ghExecutor = makeGhExecutor(args.env);
+  const prNumber = await resolvePrNumberForWork(item, worktreeRoot, ghExecutor);
+  if (prNumber === undefined) {
+    const nextLine = `gh pr create --head ${item.binding.branch}`;
+    args.print({ id, error: `No pull request found for branch ${item.binding.branch}.`, next: nextLine },
+      `No pull request found for branch ${item.binding.branch}.\nnext: ${nextLine}`);
+    return 1;
+  }
+
+  const previous = findVerdict(sharedLedger.records, item.verdict.prRef);
+  const trunk = await trunkSha(worktreeRoot, args.value('trunk'));
+  const wtState = { ...state, root: worktreeRoot };
+  const patch = await verdictPatch(
+    scopedInvocation(args, { head: undefined, base: undefined }),
+    wtState,
+    { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots: sharedLedger.legacyRoots },
+  );
+  const impact = await evaluateTrunkImpact({
+    worktreeRoot,
+    baseRef: patch.baseSha,
+    headRef: patch.headSha,
+    trunkRef: trunk,
+    rebasedCount: item.rebases,
+    verdictRecord: previous,
+    gateLoosening: patch.gateLoosening,
+    currentHeadSha: patch.headSha,
+    currentPatchId: patch.patchId,
+    currentBaseSha: patch.baseSha,
+    currentDeltaFingerprint: patch.deltaFingerprint,
+    currentPolicyHash: patch.policyHash,
+    authPolicy: verdictAuthPolicy(args.env),
+    stackMode: mode === 'stack',
+  });
+
+  if (!doMerge) {
+    const seen = observations[id] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
+    const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
+    const nextLine = impact.action === 'merge' ? `svega work land ${id} --merge` : (next.command ?? next.action);
+    args.print({ item, prNumber, impact, next: nextLine }, `${formatLandingReportText(impact)}\nnext: ${nextLine}`);
+    return impact.action === 'merge' ? 0 : 1;
+  }
+
+  const result = await executeSafeLanding({
+    repoRoot: worktreeRoot,
+    prNumber,
+    mode,
+    impact,
+    executor: ghExecutor,
+    mergeQueue: args.flag('merge-queue'),
+  });
+
+  const now = new Date().toISOString();
+  if (result.status === 'merged') {
+    let confirmed = false;
+    let mergeCommitSha: string | undefined;
+    let mergedAt = result.mergedAt;
+    try {
+      const { stdout } = await ghExecutor('gh', ['pr', 'view', String(prNumber), '--json', 'state,mergedAt,mergeCommit'], { cwd: worktreeRoot });
+      const view: unknown = JSON.parse(stdout);
+      if (isRecord(view) && view.state === 'MERGED') {
+        confirmed = true;
+        if (typeof view.mergedAt === 'string' && Number.isFinite(Date.parse(view.mergedAt))) {
+          mergedAt = view.mergedAt;
+        }
+        if (isRecord(view.mergeCommit) && typeof view.mergeCommit.oid === 'string' && view.mergeCommit.oid.trim()) {
+          mergeCommitSha = view.mergeCommit.oid.trim();
+        }
+      }
+    } catch {
+      confirmed = false;
+    }
+    if (!confirmed) {
+      const nextLine = 'svega work status';
+      args.print({ item, impact, result, error: 'GitHub did not confirm the merge.', next: nextLine },
+        `GitHub did not confirm the merge.\nnext: ${nextLine}`);
+      return 1;
+    }
+    const landing = {
+      prNumber,
+      mode,
+      ...(mergeCommitSha === undefined ? {} : { mergeCommitSha }),
+      mergedAt,
+    };
+    const updated = await updateWorkStore(state.storePath, (store) => {
+      const current = findWorkItemOrThrow(store, id);
+      const nextItem = applyLanding(current, landing, now);
+      return {
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        result: nextItem,
+      };
+    });
+    if (updated.binding.ownership === 'vega') {
+      const dirty = (await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty')).trim();
+      if (dirty.length === 0) {
+        await removeIsolatedWorktree({
+          repoRoot: state.root,
+          worktreeRoot,
+          jobId: `work-${id}`,
+          branch: updated.binding.branch,
+          baseSha: updated.binding.baseSha,
+        }, { deleteBranch: false }).catch(() => undefined);
+      }
+    }
+    const nextLine = 'svega work status';
+    args.print({ item: updated, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    return 0;
+  }
+
+  if (result.status === 'queued' || result.status === 'pending-auto-merge') {
+    const updated = await updateWorkStore(state.storePath, (store) => {
+      const current = findWorkItemOrThrow(store, id);
+      const nextItem = markLandingPending(current, result.status, now);
+      return {
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        result: nextItem,
+      };
+    });
+    const nextLine = 'svega work status';
+    args.print({ item: updated, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    return 0;
+  }
+
+  if (result.status === 'verified') {
+    const nextLine = `land the stack parent before merging ${id}`;
+    args.print({ item, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    return 0;
+  }
+
+  const nextLine = 'svega work status';
+  args.print({ item, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+  return 1;
+}
+
+async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const id = required(args.positionals[1], 'Work ID');
+  const reason = choose(
+    required(args.value('reason'), '--reason'),
+    ['not-reproduced', 'expected-behavior', 'high-risk', 'operator-hold'],
+    '--reason',
+  );
+  const note = args.value('note') ?? '';
+  const now = new Date().toISOString();
+  const stopped = await updateWorkStore(state.storePath, (store) => {
+    const current = findWorkItemOrThrow(store, id);
+    const nextItem = stopWork(current, reason, note, now);
+    return {
+      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+      result: nextItem,
+    };
+  });
+
+  let keptWorktree: string | undefined;
+  if (stopped.binding.ownership === 'vega') {
+    const wtRoot = stopped.binding.worktreeRoot;
+    const [headSha, dirty] = await Promise.all([
+      resolveCommit(wtRoot, 'HEAD').catch(() => ''),
+      execGit(wtRoot, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty'),
+    ]);
+    if (headSha === stopped.binding.baseSha && dirty.trim().length === 0) {
+      await removeIsolatedWorktree({
+        repoRoot: state.root,
+        worktreeRoot: wtRoot,
+        jobId: `work-${id}`,
+        branch: stopped.binding.branch,
+        baseSha: stopped.binding.baseSha,
+      }, { deleteBranch: false }).catch(() => undefined);
+    } else {
+      keptWorktree = wtRoot;
+    }
+  }
+
+  const lines = [
+    `${stopped.id} stopped (${reason})`,
+    ...(keptWorktree === undefined ? [] : [`Kept worktree: ${keptWorktree}`]),
+    'next: svega work status',
+  ];
+  args.print({ item: stopped, ...(keptWorktree === undefined ? {} : { keptWorktree }), next: 'svega work status' }, lines.join('\n'));
+  return 0;
+}
+
+async function workStatus(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const { store, observations, changes, remote, now } = await observeAndReconcileAll(args, state);
+  const open = store.items.filter(isOpenWorkItem);
+  const stuck: Record<string, readonly string[]> = {};
+  for (const item of open) {
+    const seen = observations[item.id];
+    if (seen !== undefined) {
+      const findings = stuckFindings(item, seen, now);
+      if (findings.length > 0) stuck[item.id] = findings;
+    }
+  }
+  const repo = await repository(args, state.root).catch(() => undefined);
+  const recurring = repo === undefined
+    ? []
+    : await mineMistakeClasses({
+        worktreeRoot: repo.root,
+        cachePaths: resolveCachePaths(repo.stack, computeWorktreeId(repo.root), args.env),
+        lookbackCommits: 100,
+        minOccurrences: 2,
+      }).catch(() => []);
+  const legacyFleet = await readFleetItemsReadOnly(args).catch(() => []);
+  const legacyFleetOpenCount = legacyFleet.filter(({ stage }) => stage !== 'merged' && stage !== 'stopped' && stage !== 'failed').length;
+  const metrics = computeWorkMetrics(store.items, now);
+  const text = formatWorkStatusText({
+    items: store.items,
+    observations,
+    changes,
+    stuck,
+    recurring,
+    metrics,
+    remote,
+    legacyFleetOpenCount,
+    now,
+  });
+  args.print({ items: store.items, observed: observations, stuck, recurring, metrics, remote }, text);
+  return 0;
+}
+
+async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const { store, observations, trunkRef, sharedLedger } = await observeAndReconcileAll(args, state);
+  const open = store.items.filter(isOpenWorkItem);
+  const actions: WorkNext[] = [];
+  for (const item of open) {
+    const seen = observations[item.id] ?? { worktreeExists: false, remote: { available: false, reason: 'not observed' } };
+    const verifySurface = item.stage === 'gated' ? await resolveVerifySurface(args, item.binding.worktreeRoot) : undefined;
+    let landingAction: LandingAction | undefined;
+    if (
+      item.stage === 'verified'
+      && item.landingPending === undefined
+      && seen.worktreeExists
+      && seen.clean === true
+      && (item.pr !== undefined || (seen.remote.available && seen.remote.pr !== undefined))
+    ) {
+      try {
+        const wtRoot = await realpath(item.binding.worktreeRoot);
+        const previous = findVerdict(sharedLedger.records, item.verdict.prRef);
+        const trunk = await trunkSha(wtRoot, undefined);
+        const patch = await verdictPatch(
+          scopedInvocation(args, { head: undefined, base: undefined }),
+          { ...state, root: wtRoot },
+          { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots: sharedLedger.legacyRoots },
+        );
+        const impact = await evaluateTrunkImpact({
+          worktreeRoot: wtRoot,
+          baseRef: patch.baseSha,
+          headRef: patch.headSha,
+          trunkRef: trunk,
+          rebasedCount: item.rebases,
+          verdictRecord: previous,
+          gateLoosening: patch.gateLoosening,
+          currentHeadSha: patch.headSha,
+          currentPatchId: patch.patchId,
+          currentBaseSha: patch.baseSha,
+          currentDeltaFingerprint: patch.deltaFingerprint,
+          currentPolicyHash: patch.policyHash,
+          authPolicy: verdictAuthPolicy(args.env),
+          stackMode: false,
+        });
+        landingAction = impact.action;
+      } catch {
+        landingAction = undefined;
+      }
+    }
+    actions.push(nextAction(item, seen, {
+      svegaRoot,
+      trunkRef,
+      ...(verifySurface === undefined ? {} : { verifySurface }),
+      ...(landingAction === undefined ? {} : { landingAction }),
+    }));
+  }
+  args.print(actions, formatWorkNextText(actions));
+  return 0;
+}
+
+async function work(args: Invocation): Promise<number> {
+  const action = choose(
+    args.positionals[0] ?? 'status',
+    ['add', 'repro', 'gate', 'verdict', 'land', 'stop', 'status', 'next'],
+    'Work action',
+  );
+  const state = await workState(args);
+  switch (action) {
+    case 'add': return workAdd(args, state);
+    case 'repro': return workRepro(args, state);
+    case 'gate': return workGate(args, state);
+    case 'verdict': return workVerdict(args, state);
+    case 'land': return workLand(args, state);
+    case 'stop': return workStop(args, state);
+    case 'status': return workStatus(args, state);
+    case 'next': return workNext(args, state);
+  }
+}
+
 async function isRegisteredPack(args: Invocation, root: string, manifestPath: string): Promise<boolean> {
   const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
   const paths = await Promise.all(registrations.map(({ source }) => {
@@ -2011,7 +3139,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
   }
   if (dryRun) {
     const command = await previewTsJsTestCommand(options);
-    return { mode, command, status: 'pass', exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
+    return { mode, command, status: 'pass' as const, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
   }
   await assertOutsideWorktree(repo.root, cacheRoot);
   return runTsJsTest(options);
@@ -2531,23 +3659,39 @@ async function readFleetItemsReadOnly(args: Invocation) {
   return [...store.items, ...additions.values()];
 }
 
+async function readWorkItemsReadOnly(args: Invocation): Promise<readonly WorkItem[]> {
+  try {
+    const { evidenceDir } = await autopilotState(args);
+    return (await loadWorkStore(defaultWorkStorePath(evidenceDir))).items;
+  } catch {
+    return [];
+  }
+}
+
 async function status(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const hasBase = await execGit(repo.root, ['rev-parse', '--verify', 'HEAD^{commit}']).then(() => true, () => false);
-  const [resolved, changed, items] = await Promise.all([
+  const [resolved, changed, fleetItems, workItems] = await Promise.all([
     resolvePolicy(args, repo),
     hasBase ? computeChangedScope(repo.root) : undefined,
     readFleetItemsReadOnly(args),
+    readWorkItemsReadOnly(args),
   ]);
   const readiness = readinessFor(repo, resolved, undefined, changed?.changedFiles ?? []);
-  const open = items.filter(({ stage }) => stage !== 'merged' && stage !== 'stopped' && stage !== 'failed');
+  const openWork = workItems.filter(isOpenWorkItem);
+  const openFleet = fleetItems.filter(({ stage }) => stage !== 'merged' && stage !== 'stopped' && stage !== 'failed');
+  const openSummary = openWork.length > 0
+    ? openWork.map(({ id, title, stage, pr }) => ({ id, title, stage, ...(pr === undefined ? {} : { pr }) }))
+    : openFleet.map(({ id, title, stage, prNumber }) => ({ id, title, stage, ...(prNumber === undefined ? {} : { pr: prNumber }) }));
   const next = readiness.level === 'bare' || readiness.gaps[0]?.id === 'checks-untrusted'
     ? (readiness.next ?? SETUP_NEXT_STEP)
-    : open.length > 0
-      ? 'svega fleet ketchup'
-      : readiness.gaps[0] !== undefined
-        ? readiness.gaps[0].fix
-        : 'In your agent: /svega <what you want built or fixed>';
+    : openWork.length > 0
+      ? 'svega work next'
+      : openFleet.length > 0
+        ? 'svega fleet ketchup'
+        : readiness.gaps[0] !== undefined
+          ? readiness.gaps[0].fix
+          : 'In your agent: /svega <what you want built or fixed>';
 
   const repoLabel = repo.org === undefined ? repo.name : `${repo.org}/${repo.name}`;
   const gateLine = readiness.level === 'bare'
@@ -2559,12 +3703,12 @@ async function status(args: Invocation): Promise<number> {
   const ungatedLines = readiness.gate.ungated.length > 0
     ? [`  Not gated: ${formatUngatedList(readiness.gate.ungated)}`]
     : [];
-  const openLine = open.length === 0
+  const openLine = openSummary.length === 0
     ? '  Open   none'
     : (() => {
-      const shown = open.slice(0, 5).map(({ id, stage, prNumber }) => `${id} (${stage}${prNumber === undefined ? '' : `, PR ${prNumber}`})`);
-      const extra = open.length - shown.length;
-      return `  Open   ${open.length} ${open.length === 1 ? 'item' : 'items'}: ${shown.join(', ')}${extra > 0 ? `, and ${extra} more` : ''}`;
+      const shown = openSummary.slice(0, 5).map(({ id, stage, pr }) => `${id} (${stage}${pr === undefined ? '' : `, PR ${pr}`})`);
+      const extra = openSummary.length - shown.length;
+      return `  Open   ${openSummary.length} ${openSummary.length === 1 ? 'item' : 'items'}: ${shown.join(', ')}${extra > 0 ? `, and ${extra} more` : ''}`;
     })();
 
   const data = {
@@ -2575,9 +3719,7 @@ async function status(args: Invocation): Promise<number> {
       root: repo.root,
     },
     readiness,
-    open: open.map(({ id, title, stage, prNumber }) => ({
-      id, title, stage, ...(prNumber === undefined ? {} : { pr: prNumber }),
-    })),
+    open: openSummary,
     next,
   };
   const text = [
@@ -2652,6 +3794,7 @@ async function runCommand(command: keyof typeof commands, args: Invocation): Pro
     case 'verdict': return verdict(args);
     case 'land': return land(args);
     case 'fleet': return fleet(args);
+    case 'work': return work(args);
     case 'evolve': return evolve(args);
     case 'route':
     case 'run':
@@ -2676,6 +3819,13 @@ function splitCommand(argv: readonly string[]) {
 }
 
 function splitResolverArgs(command: keyof typeof commands, args: readonly string[]) {
+  if (command === 'work') {
+    const separator = args.indexOf('--');
+    if (separator >= 0) {
+      return { options: args.slice(0, separator), commandArgs: args.slice(separator + 1) };
+    }
+    return { options: args, commandArgs: [] };
+  }
   const index = command === 'config' && args.includes('add-resolver')
     ? args.findIndex((value) => value === '--command' || value.startsWith('--command=')) : -1;
   if (index < 0) return { options: args, commandArgs: [] };
