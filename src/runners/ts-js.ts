@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { globSync, realpathSync, statSync } from 'node:fs';
+import { globSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, readFile, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
@@ -169,7 +169,38 @@ function typecheckProjects(root: string, workspaces: readonly string[], vue: boo
   return projects;
 }
 
-async function writeTypecheckConfig(config: string, parsed: ts.ParsedCommandLine, scratch: string): Promise<string> {
+function declaresTypeScript6OrNewer(configDir: string, root: string): boolean {
+  let current = resolve(configDir);
+  const boundary = resolve(root);
+  while (isInside(boundary, current)) {
+    const manifestPath = join(current, 'package.json');
+    if (statSync(manifestPath, { throwIfNoEntry: false })?.isFile()) {
+      try {
+        const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        if (isRecord(manifest)) {
+          for (const field of ['dependencies', 'devDependencies', 'peerDependencies'] as const) {
+            const group = manifest[field];
+            if (isRecord(group) && typeof group.typescript === 'string') {
+              const range = group.typescript.trim();
+              if (/^(?:[~^>=]*\s*)?(?:[6-9]|\d{2,})(?:$|[.\sxX*])/.test(range)) return true;
+              if (range.length > 0) return false;
+            }
+          }
+        }
+      } catch {
+        return false;
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
+}
+
+async function writeTypecheckConfig(
+  config: string, parsed: ts.ParsedCommandLine, scratch: string, legacyCompat: boolean,
+): Promise<string> {
   const temporary = join(scratch, 'tsconfig.json');
   const typeRoots = ts.getEffectiveTypeRoots(parsed.options, { getCurrentDirectory: () => dirname(config) });
   await writeJsonAtomic(temporary, {
@@ -181,6 +212,9 @@ async function writeTypecheckConfig(config: string, parsed: ts.ParsedCommandLine
     compilerOptions: {
       noEmit: true,
       ...(parsed.options.generateTrace ? { generateTrace: null } : {}),
+      ...(parsed.options.composite && parsed.options.rootDir === undefined ? { rootDir: dirname(config) } : {}),
+      ...(legacyCompat && parsed.options.types === undefined ? { types: ['*'] } : {}),
+      ...(legacyCompat && parsed.options.ignoreDeprecations === undefined ? { ignoreDeprecations: '6.0' } : {}),
       typeRoots,
       ...(parsed.options.incremental || parsed.options.composite || parsed.options.tsBuildInfoFile !== undefined
         ? { tsBuildInfoFile: join(scratch, 'tsconfig.tsbuildinfo') } : {}),
@@ -213,7 +247,9 @@ export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCh
           const targetCompiler = vueCompiler === undefined && options.trustStatus === 'trusted'
             ? resolveEntrypoint(createRequire(join(dirname(config), 'package.json')), 'typescript/bin/tsc') : undefined;
           const compiler = vueCompiler ?? targetCompiler ?? requireSvega.resolve('typescript/bin/tsc');
-          const temporary = await writeTypecheckConfig(config, parsed, join(scratch, String(index)));
+          const usingBundledCompiler = vueCompiler === undefined && targetCompiler === undefined;
+          const legacyCompat = usingBundledCompiler && !declaresTypeScript6OrNewer(dirname(config), root);
+          const temporary = await writeTypecheckConfig(config, parsed, join(scratch, String(index)), legacyCompat);
           const args = [compiler, '--project', temporary, '--pretty', 'false'];
           commands.push(displayCommand(process.execPath, args));
           const output = await executeFile(process.execPath, args, root);

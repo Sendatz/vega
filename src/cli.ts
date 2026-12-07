@@ -201,8 +201,8 @@ const commands = {
   },
   doctor: { usage: '[--pstack | --no-pstack] [--svega-bin <path>]', options: { ...pstackOptions, 'svega-bin': option } },
   init: {
-    usage: '[--pstack | --no-pstack] [--preset <strict|standard|off>] [--dry-run] [--yes]',
-    options: { ...pstackOptions, preset: option, 'dry-run': flag, yes: flag },
+    usage: '[--pstack | --no-pstack] [--preset <strict|standard|off>] [--svega-bin <path>] [--dry-run] [--yes]',
+    options: { ...pstackOptions, preset: option, 'svega-bin': option, 'dry-run': flag, yes: flag },
   },
 };
 
@@ -323,7 +323,11 @@ async function init(args: Invocation): Promise<number> {
   const baseline = await onboardBaseline(args, updated.policyPreset);
   await saveSvegaConfig(updated, configPath);
   await saveAgentRoutingConfig(routing, agentsPath);
-  const installed = await installHarnesses({ harnesses, homeDir: args.home, env: args.env, svegaRoot });
+  const svegaBin = args.value('svega-bin');
+  const installed = await installHarnesses({
+    harnesses, homeDir: args.home, env: args.env, svegaRoot,
+    ...(svegaBin === undefined ? {} : { svegaBin }),
+  });
   const doctor = await inspectDoctor(args);
   args.print({ dryRun: false, config: updated, configPath, agentsPath, harnesses: installed, routing, baseline, doctor },
     `Svega initialized
