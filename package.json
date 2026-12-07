@@ -45,7 +45,7 @@
     "check": "npm run typecheck && npm run lint:self && npm run build && npm test"
   },
   "dependencies": {
-    "typescript": "^5.8.3"
+    "typescript": "^6.0.3"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
