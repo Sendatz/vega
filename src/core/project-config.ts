@@ -137,6 +137,17 @@ export function parseGitRemoteOrgRepo(remoteUrl: string): { readonly org: string
   return { org, repo };
 }
 
+export function repoIdentity(input: {
+  readonly root: string;
+  readonly remoteUrl?: string;
+  readonly packageName?: string;
+}): { readonly org?: string; readonly repoName: string } {
+  const remote = input.remoteUrl === undefined ? undefined : parseGitRemoteOrgRepo(input.remoteUrl);
+  if (remote !== undefined) return { org: remote.org, repoName: remote.repo };
+  const packageName = input.packageName?.trim();
+  return { repoName: packageName || basename(input.root) };
+}
+
 const repoOverlayMetadata = ['stack', 'pstack', 'packs'] as const;
 
 function hasRepoOverlayMetadata(

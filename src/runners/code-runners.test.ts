@@ -12,7 +12,7 @@ import { defaultTrustStorePath, saveTrustStore } from '../core/trust.js';
 import type { FindingParserId, GateTool, StaticCheckOptions } from '../types.js';
 import { previewTestCommand, runGenericCustomChecks, runGenericTest } from './generic.js';
 import {
-  runTsJsDepcruise, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest,
+  runGenericJsSyntaxCheck, runTsJsDepcruise, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest,
   runTsJsTypecheck,
 } from './ts-js.js';
 
@@ -345,6 +345,7 @@ test('off policy returns immediately without reading the worktree', async (conte
   });
   assert.equal(result.error, undefined);
   assert.deepEqual(result.findings, []);
+  assert.deepEqual(result.skip, { kind: 'disabled', reason: 'policy preset is off' });
 });
 
 test('static checks omit unavailable dependency-cruiser and audit explicit target files', async (context) => {
@@ -361,6 +362,7 @@ test('static checks omit unavailable dependency-cruiser and audit explicit targe
     ['tsc', []],
     ['policy', ['tools/task.ts']],
   ]);
+  assert.equal(result[0]?.skip?.kind, 'no-input');
 });
 
 test('dispatches tests through the selected package manager with isolated environment directories', async (context) => {
@@ -814,4 +816,38 @@ test('generic test preview and dry run show the command without executing it', a
   assert.equal(result.status, 'pass');
   assert.equal(result.stdout, '');
   await assert.rejects(readdir(marker), { code: 'ENOENT' });
+});
+
+test('generic JS syntax check catches syntax errors without executing code and skips when no JS files changed', async (context) => {
+  const options = await fixture(context);
+  const root = options.profile.worktreeRoot;
+  const skipped = await runGenericJsSyntaxCheck({ ...options, targetFiles: ['README.md'] });
+  assert.equal(skipped.tool, 'js-syntax');
+  assert.equal(skipped.skip?.kind, 'no-input');
+  assert.deepEqual(skipped.findings, []);
+
+  const marker = join(dirname(root), 'must-not-run');
+  await put(root, 'valid.mjs', `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n`);
+  await put(root, 'broken.js', 'const a = 1;\nconst b = (;\n');
+  const checked = await runGenericJsSyntaxCheck({ ...options, targetFiles: ['valid.mjs', 'broken.js', 'deleted.cjs'] });
+  assert.equal(checked.skip, undefined);
+  assert.equal(checked.error, undefined);
+  assert.equal(checked.findings.length, 1);
+  assert.equal(checked.findings[0]?.file, 'broken.js');
+  assert.equal(checked.findings[0]?.ruleId, 'js/syntax');
+  assert.equal(checked.findings[0]?.line, 2);
+  await assert.rejects(readdir(marker), { code: 'ENOENT' });
+});
+
+test('generic runner surfaces custom trustFix when provided', async (context) => {
+  const options = await fixture(context);
+  const res = await runGenericTest({
+    worktreeRoot: options.profile.worktreeRoot,
+    mode: 'unit',
+    spec: { command: 'exit 0' },
+    trustStatus: 'untrusted',
+    trustFix: "svega trust add-source '/tmp/pack'",
+  });
+  assert.equal(res.status, 'error');
+  assert.match(res.stderr, /Repository-defined commands require approval\. Run: svega trust add-source '\/tmp\/pack'/);
 });

@@ -5,6 +5,7 @@
 | Command | What it decides | Copy |
 | --- | --- | --- |
 | `init` | Install guards and skills into your agent harnesses | `svega init` |
+| `status` | Show this repository's gate, open work, and next step | `svega status` |
 | `doctor` | Diagnose the installation and this repository | `svega doctor` |
 | `context` | Inspect detected stack, policy, and execution route | `svega context --json` |
 | `check` | Run the gate on the current diff | `svega check --base <base>` |
@@ -21,6 +22,7 @@
 **Start**
 - `config`: Show or change user settings
 - `install`: Install or remove guards and skills for chosen harnesses
+- `help`: Show commands
 
 **Gate**
 - `verify`: Run the policy's browser verification

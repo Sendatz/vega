@@ -187,6 +187,7 @@ export function parseSarifJson(output: string, worktreeRoot: string, tool: GateT
 const gateTools = {
   tsc: true,
   'vue-tsc': true,
+  'js-syntax': true,
   eslint: true,
   policy: true,
   suppression: true,

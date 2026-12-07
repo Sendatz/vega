@@ -67,6 +67,7 @@ export interface PrepareMissionOptions {
   readonly extensions?: Pick<ExtensionsConfig, 'skills' | 'conventions'>;
   readonly pstackState?: PstackState;
   readonly testMode?: TestRunMode;
+  readonly skillRoot?: string;
 }
 
 function isWithin(path: string, root: string): boolean {
@@ -321,26 +322,33 @@ async function preparedPrompts(job: AgentJobSpec, options: PrepareMissionOptions
   }
   const criteria = (policy?.reviewCriteria ?? []).map(({ id, title, description, severity }) =>
     `- [${severity}] ${title} (${id}): ${description}`);
+  const pstackLine = options.pstackState?.enabled
+    ? (options.pstackState.skillPath
+      ? `pstack is enabled. Read ${options.pstackState.skillPath} and follow it for how to work.`
+      : 'pstack is enabled. Follow its build and verification guidance when available.')
+    : (options.skillRoot
+      ? `pstack is disabled. Read ${join(options.skillRoot, 'discipline.md')} and follow it for how to work.`
+      : 'pstack is disabled. Follow repository conventions and the mission gate.');
   const builderPrompt = [
+    options.skillRoot ? `Read ${join(options.skillRoot, 'worker.md')} before anything else. You are the builder.` : '',
     `Implement job ${job.id} in ${worktreePath}.`, `Task: ${task}`, focus,
     'Make the smallest change that fulfills the task. Leave the changes in this worktree for verification and finalization.',
     'Keep edits inside this worktree. Do not push or open a pull request.',
-    options.pstackState?.enabled
-      ? 'pstack is enabled. Follow its build and verification guidance when available.'
-      : 'pstack is disabled. Follow repository conventions and the mission gate.',
+    pstackLine,
     ...procedureGuidance,
     ...builderSkills,
     ...conventions.filter(({ stage }) => stage !== 'pre-pr').map(({ text }) => text),
   ].filter(Boolean).join('\n\n');
   const verifierPrompt = [
+    options.skillRoot ? `Read ${join(options.skillRoot, 'worker.md')} before anything else. You are the verifier.` : '',
     `Independently review job ${job.id} in ${worktreePath}.`, `Task: ${task}`, focus,
-    'Inspect the diff and mission gate evidence. Keep the worktree read-only. Flag unmet blocking criteria and unintended changes.',
+    'Inspect the diff and the mission gate evidence. Keep the worktree read-only. Exercise the change through its real entry point: run the command a user or caller runs, not only the unit tests. Flag unmet blocking criteria and unintended changes.',
     ...procedureGuidance,
     ...verifierSkills,
     ...conventions.map(({ text }) => text),
     ...criteria,
     'Cite concrete evidence from the diff or gate results for applied repository procedures and convention compliance in your summary.',
-    'Return a JSON object with verdict ("approve" or "reject"), summary, and an array of blockingReasons.',
+    'Return a JSON object with verdict ("approve" or "reject"), summary, and an array of blockingReasons. In the summary, give for each behavior you exercised: command, expected, observed. If the change has no runnable entry point, say so and name the evidence you used.',
   ].filter(Boolean).join('\n\n');
   return { builderPrompt, verifierPrompt };
 }
@@ -363,7 +371,9 @@ function selectMissionVerifier(options: PrepareMissionOptions, builder: AgentTar
       ?? targets.find(({ id }) => id !== builder.id);
     if (alternate !== undefined) return alternate;
   }
-  if (options.requireDistinctVerifier) throw new Error('Mission preparation requires an independent verifier distinct from the builder');
+  if (options.requireDistinctVerifier) {
+    throw new Error('Mission preparation requires an independent verifier distinct from the builder. Add a second agent target (svega agents list), or pass --allow-same-verifier.');
+  }
   return reviewer;
 }
 

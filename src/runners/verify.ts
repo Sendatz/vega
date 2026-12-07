@@ -180,7 +180,11 @@ export async function runUiVerify(options: {
 }
 
 export function formatVerifyReportText(report: VerifyReport): string {
-  const lines = ['Playwright ' + report.status];
+  const prefix = report.configPath === undefined
+    && (report.command !== undefined || (report.status === 'error' && report.error.startsWith('Pack verification')))
+    ? 'Verify '
+    : 'Playwright ';
+  const lines = [prefix + report.status];
   if (report.command) lines.push(report.command);
   if (report.status === 'error') lines.push(report.error);
   else if (report.status !== 'dry-run') {

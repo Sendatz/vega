@@ -1198,3 +1198,240 @@ test('mission prepare --worktree binds to an orchestrator worktree and preserves
   assert.match(finalized.stdout, /"branchRetained": true/);
   assert.equal(git('branch', '--list', 'feat/managed').toString().trim(), '+ feat/managed');
 });
+
+test('check reports SKIP, gate BARE, Not gated, UI advisories, and Next on pack-less repos without tsconfig', async (t) => {
+  const { cwd, home, git } = fixture(t);
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    name: 'bare-node',
+    devDependencies: { typescript: '^5.8.0' },
+    scripts: { lint: 'eslint .', test: 'node --test' },
+  }));
+  writeFileSync(join(cwd, 'index.ts'), 'export const value = 1;\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'initial');
+  writeFileSync(join(cwd, 'styles.css'), 'body { color: red; }\n');
+
+  const text = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(text.code, 0, text.stderr);
+  assert.doesNotMatch(text.stdout, /^\s+tsc PASS/m);
+  assert.match(text.stdout, /tsc SKIP — no tsconfig\.json or jsconfig\.json/);
+  assert.match(text.stdout, /gate BARE/);
+  assert.match(text.stdout, /Not gated: .*npm run lint/);
+  assert.match(text.stdout, /Advisory: UI files changed \(styles\.css\); run svega verify to capture visual evidence/);
+  assert.match(text.stdout, /Next: \/svega set up/);
+
+  const json = await invoke('check', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(json.code, 0, json.stderr);
+  const parsed = JSON.parse(json.stdout);
+  assert.equal(parsed.status, 'pass');
+  assert.equal(parsed.readiness.level, 'bare');
+  assert.equal(parsed.checks.find((c: { tool: string }) => c.tool === 'tsc')?.status, 'skip');
+  assert.equal(parsed.advisories.length, 1);
+
+  const ctx = await invoke('context', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(ctx.code, 0, ctx.stderr);
+  const ctxParsed = JSON.parse(ctx.stdout);
+  assert.equal(ctxParsed.readiness.level, 'bare');
+  assert.ok(typeof ctxParsed.readiness.next === 'string' && ctxParsed.readiness.next.length > 0);
+  assert.ok(typeof ctxParsed.execution.spawn === 'string' && ctxParsed.execution.spawn.length > 0);
+});
+
+test('generic stack check runs node --check on changed JS files and skips when none changed', async (t) => {
+  const { cwd, home } = fixture(t);
+  const clean = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(clean.code, 0, clean.stderr);
+  assert.match(clean.stdout, /js-syntax SKIP — no changed JS files to syntax-check/);
+
+  writeFileSync(join(cwd, 'broken.js'), 'const x = (;\n');
+  const failed = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(failed.code, 1);
+  assert.match(failed.stdout, /js-syntax FAIL/);
+  assert.match(failed.stdout, /broken\.js:1/);
+});
+
+test('pack init defaults to packs/, requires and infers project match.repos, and pack add --trust trusts immediately', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  git('remote', 'add', 'origin', 'git@github.com:acme/widget.git');
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    name: 'widget',
+    devDependencies: { typescript: '^5.8.0' },
+    scripts: { lint: 'echo ok', test: 'echo ok' },
+  }));
+  writeFileSync(join(cwd, 'tsconfig.json'), JSON.stringify({ files: ['index.ts'] }));
+  writeFileSync(join(cwd, 'index.ts'), 'export const n = 1;\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'init');
+
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  const missingRepo = await invoke('pack', 'init', 'proj', '--scope', 'project', '--cwd', outside, '--home', home);
+  assert.equal(missingRepo.code, 1);
+  assert.match(missingRepo.stderr, /--match-repo/);
+
+  const teamInit = await invoke('pack', 'init', 'shared', '--scope', 'team', '--cwd', outside, '--home', home, '--json');
+  assert.equal(teamInit.code, 0, teamInit.stderr);
+  assert.equal(JSON.parse(teamInit.stdout).path, join(home, '.config', 'svega', 'packs', 'shared', 'svega-pack.json'));
+
+  const projInit = await invoke('pack', 'init', 'acme-widget', '--scope', 'project', '--cwd', cwd, '--home', home);
+  assert.equal(projInit.code, 0, projInit.stderr);
+  assert.match(projInit.stdout, /Applies to: acme\/widget/);
+  const packDir = join(home, '.config', 'svega', 'packs', 'acme-widget');
+  const packPath = join(packDir, 'svega-pack.json');
+  const manifest = JSON.parse(readFileSync(packPath, 'utf8'));
+  assert.deepEqual(manifest.match, { repos: ['acme/widget'] });
+  writeFileSync(packPath, JSON.stringify({
+    ...manifest,
+    checks: [{ id: 'lint', command: 'npm run lint' }],
+    tests: { unit: { command: 'npm run test' } },
+  }, null, 2));
+
+  const added = await invoke('pack', 'add', packDir, '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(added.code, 0, added.stderr);
+  assert.match(added.stdout, /and trusted source/);
+
+  const gated = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(gated.code, 0, gated.stderr);
+  assert.match(gated.stdout, /gate BOOTSTRAPPED/);
+  assert.doesNotMatch(gated.stdout, /Not gated:/);
+  assert.doesNotMatch(gated.stdout, /Next:/);
+
+  const otherRepo = join(root, 'other-repo');
+  mkdirSync(otherRepo);
+  execFileSync('git', ['init', '-q'], { cwd: otherRepo });
+  writeFileSync(join(otherRepo, 'README.md'), 'hi\n');
+  execFileSync('git', ['add', '.'], { cwd: otherRepo });
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'init'], { cwd: otherRepo });
+  const otherExplain = await invoke('pack', 'explain', '--cwd', otherRepo, '--home', home);
+  assert.equal(otherExplain.code, 0, otherExplain.stderr);
+  assert.doesNotMatch(otherExplain.stdout, /acme-widget/);
+});
+
+test('untrusted pack check prints actionable Run: fix and trust status reports blocked packs', async (t) => {
+  const { cwd, home, root } = fixture(t);
+  const packDir = join(root, 'untrusted-pack');
+  mkdirSync(packDir);
+  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'team-gate', name: 'Team Gate', scope: 'team',
+    checks: [{ id: 'smoke', command: 'exit 0' }],
+  }));
+  assert.equal((await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home)).code, 0);
+
+  const blocked = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stdout, /Run: svega trust add-source '/);
+
+  const statusBefore = await invoke('trust', 'status', '--cwd', cwd, '--home', home);
+  assert.equal(statusBefore.code, 0, statusBefore.stderr);
+  assert.match(statusBefore.stdout, /Pack trust — 1 pack blocked/);
+  assert.match(statusBefore.stdout, /Run: svega trust add-source '/);
+
+  const trustAdded = await invoke('trust', 'add-source', packDir, '--cwd', cwd, '--home', home);
+  assert.equal(trustAdded.code, 0, trustAdded.stderr);
+  assert.match(trustAdded.stdout, /Pack trust — 1 applied pack trusted/);
+
+  const unblocked = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(unblocked.code, 0, unblocked.stderr);
+});
+
+test('mission prepare requires distinct verifier by default and injects worker.md prompts', async (t) => {
+  const { cwd, home } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  const rejected = await invoke('mission', 'prepare', '--prompt', 'Do work', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(rejected.code, 1);
+  assert.match(rejected.stderr, /--allow-same-verifier/);
+
+  const allowed = await invoke('mission', 'prepare', '--prompt', 'Do work', '--allow-same-verifier', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(allowed.code, 0, allowed.stderr);
+
+  mkdirSync(join(home, '.codex'));
+  const distinct = await invoke('mission', 'prepare', '--prompt', 'Do work', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(distinct.code, 0, distinct.stderr);
+  const run = JSON.parse(distinct.stdout);
+  const builderFirstLine = String(run.jobs[0].builderPrompt).split('\n')[0];
+  const verifierFirstLine = String(run.jobs[0].verifierPrompt).split('\n')[0];
+  assert.ok(builderFirstLine?.startsWith('Read ') && builderFirstLine.endsWith('worker.md before anything else. You are the builder.'));
+  assert.ok(verifierFirstLine?.startsWith('Read ') && verifierFirstLine.endsWith('worker.md before anything else. You are the verifier.'));
+  assert.match(String(run.jobs[0].verifierPrompt), /command, expected, observed/);
+});
+
+test('grouped help, help --all, bare svega, status, doctor pack warn, and init Next line', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+
+  const primaryHelp = await invoke('--help', '--cwd', outside, '--home', home);
+  assert.equal(primaryHelp.code, 0, primaryHelp.stderr);
+  const primaryVerbs = primaryHelp.stdout.split('\n').filter((line) => /^  [a-z]/.test(line));
+  assert.equal(primaryVerbs.length, 7);
+
+  const bareOutside = await invoke('--cwd', outside, '--home', home);
+  assert.equal(bareOutside.code, 0, bareOutside.stderr);
+  assert.equal(bareOutside.stdout, primaryHelp.stdout);
+
+  const allHelpJson = await invoke('help', '--all', '--json', '--cwd', outside, '--home', home);
+  assert.equal(allHelpJson.code, 0, allHelpJson.stderr);
+  const helpData = JSON.parse(allHelpJson.stdout);
+  assert.equal(helpData.primary.length, 7);
+  assert.equal(helpData.commands.length, 36);
+
+  const allHelpText = await invoke('help', '--all', '--cwd', outside, '--home', home);
+  assert.equal(allHelpText.code, 0, allHelpText.stderr);
+  for (const cmd of helpData.commands as { name: string }[]) {
+    assert.ok(allHelpText.stdout.includes(`  ${cmd.name}`), `help --all missing ${cmd.name}`);
+  }
+
+  const helpCheck = await invoke('help', 'check', '--cwd', outside, '--home', home);
+  const checkHelp = await invoke('check', '--help', '--cwd', outside, '--home', home);
+  assert.equal(helpCheck.stdout, checkHelp.stdout);
+
+  const unknown = await invoke('does-not-exist', '--cwd', outside, '--home', home);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /Run: svega help --all/);
+
+  const bareInside = await invoke('--cwd', cwd, '--home', home);
+  assert.equal(bareInside.code, 0, bareInside.stderr);
+  assert.match(bareInside.stdout, /^Vega · /);
+  assert.match(bareInside.stdout, /Gate   BARE/);
+  assert.match(bareInside.stdout, /Open   none/);
+  assert.match(bareInside.stdout, /Next   \/svega set up/);
+  assert.equal(git('status', '--porcelain').toString().trim(), '');
+
+  const doctor = await invoke('doctor', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(doctor.code, 0, doctor.stderr);
+  const doctorData = JSON.parse(doctor.stdout);
+  const packsCheck = doctorData.checks.find((c: { id: string }) => c.id === 'packs');
+  assert.equal(packsCheck?.status, 'warn');
+  assert.match(String(packsCheck?.message), /\/svega set up/);
+
+  mkdirSync(join(home, '.claude'));
+  const initRes = await invoke('init', '--cwd', cwd, '--home', home);
+  assert.equal(initRes.code, 0, initRes.stderr);
+  assert.match(initRes.stdout, /Next: open this repository in claude and type \/svega/);
+});
+
+test('pack add --trust refuses remote URLs and in-repo pack paths before resolving', async (t) => {
+  const { cwd, home } = fixture(t);
+  const remote = await invoke('pack', 'add', 'https://example.com/evil-pack.json', '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(remote.code, 1);
+  assert.match(remote.stderr, /--trust applies only to local directory or archive packs/);
+
+  const gitRemote = await invoke('pack', 'add', 'git+https://github.com/example/pack.git', '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(gitRemote.code, 1);
+  assert.match(gitRemote.stderr, /--trust applies only to local directory or archive packs/);
+
+  const inRepoDir = join(cwd, 'local-pack');
+  mkdirSync(inRepoDir);
+  writeFileSync(join(inRepoDir, 'svega-pack.json'), JSON.stringify({
+    schemaVersion: 1,
+    id: 'in-repo-pack',
+    scope: 'team',
+    name: 'In Repo',
+  }));
+  const inRepoRelative = await invoke('pack', 'add', './local-pack', '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(inRepoRelative.code, 1);
+  assert.match(inRepoRelative.stderr, /--trust applies only to local external packs outside the repository/);
+
+  const inRepoAbsolute = await invoke('pack', 'add', inRepoDir, '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(inRepoAbsolute.code, 1);
+  assert.match(inRepoAbsolute.stderr, /--trust applies only to local external packs outside the repository/);
+});

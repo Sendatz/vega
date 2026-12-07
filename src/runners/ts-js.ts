@@ -8,7 +8,8 @@ import ts from 'typescript';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
 import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
 import { detectPackageManager } from '../core/stack-detector.js';
-import type { GateFinding, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
+import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../core/typecheck-config.js';
+import type { CheckSkip, GateFinding, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
 import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
 
 const runFile = promisify(execFile);
@@ -34,23 +35,6 @@ function resolveEntrypoint(require: NodeJS.Require, entrypoint: string): string 
 
 function isIgnoredPath(path: string): boolean {
   return path.split(sep).some((name) => name === '.git' || name === 'node_modules');
-}
-
-function expandWorkspace(root: string, pattern: string): string[] {
-  if (!pattern || !isInside(root, resolve(root, pattern))) return [];
-  const fromRoot = findingPath(root, pattern);
-  if (fromRoot === '') return [root];
-  return globSync(fromRoot, { cwd: root, exclude: isIgnoredPath })
-    .filter((path) => !isIgnoredPath(path)).map((path) => resolve(root, path));
-}
-
-function workspaceDirectories(root: string, patterns: readonly string[]): string[] {
-  const canonicalRoot = realpathSync(root);
-  const excluded = patterns.filter((pattern) => pattern.startsWith('!'))
-    .flatMap((pattern) => expandWorkspace(root, pattern.slice(1)));
-  const candidates = patterns.filter((pattern) => !pattern.startsWith('!')).flatMap((pattern) => expandWorkspace(root, pattern));
-  return [...new Set(candidates)].filter((path) => !excluded.some((directory) => isInside(directory, path))
-    && statSync(path, { throwIfNoEntry: false })?.isDirectory() && isInside(canonicalRoot, realpathSync(path))).sort();
 }
 
 function isMissing(error: unknown): boolean {
@@ -147,13 +131,7 @@ function readTsConfig(config: string, extensions?: readonly ts.FileExtensionInfo
 }
 
 function typecheckProjects(root: string, workspaces: readonly string[], vue: boolean) {
-  const directories = [root, ...workspaceDirectories(root, workspaces)];
-  const configNames = vue ? ['tsconfig.app.json', 'tsconfig.json', 'jsconfig.json'] : ['tsconfig.json', 'jsconfig.json'];
-  const configurations = new Set(directories.flatMap((directory) => {
-    const config = configNames.map((name) => join(directory, name))
-      .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile());
-    return config === undefined ? [] : [config];
-  }));
+  const configurations = new Set(typecheckConfigPaths(root, workspaces, vue));
   const projects: { config: string; parsed: ts.ParsedCommandLine }[] = [];
   const canonicalRoot = realpathSync(root);
   for (const config of configurations) {
@@ -229,6 +207,7 @@ export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCh
   const commands: string[] = [];
   const errors: string[] = [];
   let tool: 'tsc' | 'vue-tsc' = 'tsc';
+  let skip: CheckSkip | undefined;
   try {
     const root = await realpath(options.profile.worktreeRoot);
     const vueCompiler = options.profile.stack === 'vue'
@@ -239,8 +218,16 @@ export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCh
         throw new Error('vue-tsc requires repository trust. Review the repository and run svega trust approve.');
       }
     }
-    const projects = typecheckProjects(root, options.profile.workspaceRoots, vueCompiler !== undefined);
-    if (projects.length > 0) {
+    const vue = vueCompiler !== undefined;
+    const projects = typecheckProjects(root, options.profile.workspaceRoots, vue);
+    if (projects.length === 0) {
+      skip = {
+        kind: 'no-input',
+        reason: vue
+          ? 'no tsconfig.app.json, tsconfig.json, or jsconfig.json at the repository or workspace roots, 0 files checked'
+          : 'no tsconfig.json or jsconfig.json at the repository or workspace roots, 0 files checked',
+      };
+    } else {
       const scratch = await scratchDirectory(root, options.cachePaths.worktreeDir, 'typecheck-');
       try {
         for (const [index, { config, parsed }] of projects.entries()) {
@@ -272,6 +259,7 @@ export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCh
     tool, mode: 'diff-files', durationMs: performance.now() - start, findings,
     command: commands.join(' && ') || `${tool} --noEmit`,
     ...(errors.length === 0 ? {} : { error: errors.join('\n') }),
+    ...(errors.length === 0 && skip !== undefined ? { skip } : {}),
   };
 }
 
@@ -344,7 +332,12 @@ export async function runTsJsPolicyAudit(options: StaticCheckOptions): Promise<R
   const start = performance.now();
   const preset = options.policy?.policyPreset ?? options.profile.policyPreset;
   const command = 'svega TypeScript policy audit';
-  if (preset === 'off') return { tool: 'policy', mode: 'baseline-fingerprint', durationMs: 0, findings: [], command };
+  if (preset === 'off') {
+    return {
+      tool: 'policy', mode: 'baseline-fingerprint', durationMs: 0, findings: [], command,
+      skip: { kind: 'disabled', reason: 'policy preset is off' },
+    };
+  }
   const strict = preset === 'strict';
   const root = resolve(options.profile.worktreeRoot);
   const findings: GateFinding[] = [];
@@ -376,6 +369,65 @@ export async function runTsJsStaticChecks(options: TsJsCheckOptions): Promise<re
     runTsJsDepcruise(options),
   ]);
   return dependencies === undefined ? [typecheck, policy] : [typecheck, policy, dependencies];
+}
+
+function parseNodeCheckError(stderr: string): { readonly line: number; readonly message: string } {
+  const lines = stderr.split(/\r?\n/).map((entry) => entry.trim()).filter(Boolean);
+  const location = /:(\d+)$/.exec(lines[0] ?? '');
+  const line = location?.[1] === undefined ? 1 : Math.max(1, Number.parseInt(location[1], 10) || 1);
+  const syntaxLine = lines.find((entry) => /^SyntaxError:/i.test(entry));
+  const message = syntaxLine ?? lines.at(-1) ?? 'JavaScript syntax error';
+  return { line, message };
+}
+
+export async function runGenericJsSyntaxCheck(options: StaticCheckOptions): Promise<RawCheckOutput> {
+  const start = performance.now();
+  const root = resolve(options.profile.worktreeRoot);
+  const candidates = options.targetFiles ?? options.profile.scope.changedFiles;
+  const findings: GateFinding[] = [];
+  const commands: string[] = [];
+  const errors: string[] = [];
+  let checked = 0;
+  try {
+    const canonicalRoot = await realpath(root);
+    const paths = [...new Set(
+      candidates.map((entry) => resolve(root, entry)).filter((path) => isInside(root, path) && isJsSyntaxFile(path)),
+    )].sort();
+    for (const path of paths) {
+      try {
+        if (!(await lstat(path)).isFile() || !isInside(canonicalRoot, await realpath(path))) continue;
+      } catch (cause) {
+        if (isMissing(cause)) continue;
+        throw cause;
+      }
+      checked++;
+      const args = ['--check', path];
+      commands.push(displayCommand(process.execPath, args));
+      const output = await executeFile(process.execPath, args, root);
+      if (output.error !== undefined) {
+        errors.push(output.error);
+      } else if (output.exitCode !== 0) {
+        const { line, message } = parseNodeCheckError(output.stderr || output.stdout);
+        findings.push({
+          tool: 'js-syntax', ruleId: 'js/syntax', file: findingPath(root, path), line, severity: 'error', message,
+        });
+      }
+    }
+  } catch (cause) {
+    errors.push(messageOf(cause));
+  }
+  if (checked === 0 && errors.length === 0) {
+    return {
+      tool: 'js-syntax', mode: 'diff-files', durationMs: performance.now() - start, findings: [],
+      command: 'node --check',
+      skip: { kind: 'no-input', reason: 'no changed JS files to syntax-check' },
+    };
+  }
+  return {
+    tool: 'js-syntax', mode: 'diff-files', durationMs: performance.now() - start, findings,
+    command: commands.join(' && ') || 'node --check',
+    ...(errors.length === 0 ? {} : { error: errors.join('\n') }),
+  };
 }
 
 interface TestCommand {

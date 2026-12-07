@@ -8,7 +8,9 @@ import type {
   CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus,
 } from '../types.js';
 
-const trustRequired = 'Repository-defined commands require approval. Run `svega trust approve`.';
+function trustRequiredMessage(trustFix = 'svega trust approve'): string {
+  return `Repository-defined commands require approval. Run: ${trustFix}`;
+}
 const receiptSigningKeys = new Set(['SVEGA_SIGNING_KEY', 'SVEGA_VERIFIER_SIGNING_KEY', 'SVEGA_ROOT_SIGNING_KEY']);
 
 export function withoutReceiptSigningKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -104,14 +106,14 @@ function messageOf(error: unknown): string {
 }
 
 export async function runGenericCustomChecks(
-  options: StaticCheckOptions & { readonly trustStatus: TrustStatus },
+  options: StaticCheckOptions & { readonly trustStatus: TrustStatus; readonly trustFix?: string },
 ): Promise<readonly RawCheckOutput[]> {
   const checks = options.policy?.checks ?? [];
   if (checks.length === 0) return [];
   if (options.trustStatus !== 'trusted') {
     return [{
       tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, findings: [],
-      command: 'svega custom checks', error: trustRequired,
+      command: 'svega custom checks', error: trustRequiredMessage(options.trustFix),
     }];
   }
   const results: RawCheckOutput[] = [];
@@ -173,6 +175,7 @@ export function previewTestCommand({ spec, mode, isolated = false, file, worktre
 
 export async function runGenericTest(options: TestRunOptions & {
   readonly trustStatus?: TrustStatus;
+  readonly trustFix?: string;
   readonly dryRun?: boolean;
 }): Promise<TestRunResult> {
   const start = performance.now();
@@ -183,7 +186,7 @@ export async function runGenericTest(options: TestRunOptions & {
     if (spec === undefined || !command) {
       throw new Error(`No ${isolated ? 'isolated' : 'test'} command configured for mode "${mode}".`);
     }
-    if (options.trustStatus !== 'trusted') throw new Error(trustRequired);
+    if (options.trustStatus !== 'trusted') throw new Error(trustRequiredMessage(options.trustFix));
     if (options.dryRun) {
       return { ...base, status: 'pass', exitCode: 0, durationMs: 0, stdout: '', stderr: '', scrubbedEnvKeys };
     }

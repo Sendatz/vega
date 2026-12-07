@@ -347,7 +347,9 @@ export interface ResolvedPackSource {
 function verifyPin(registration: PackRegistration, actual: string): void {
   const expected = registration.sha256?.toLowerCase();
   if (expected !== undefined && expected !== actual) {
-    throw new Error(`SHA-256 mismatch for pack ${registration.id}: expected ${expected}, got ${actual}`);
+    throw new Error(
+      `SHA-256 mismatch for pack ${registration.id}: expected ${expected}, got ${actual}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+    );
   }
 }
 

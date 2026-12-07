@@ -1,12 +1,42 @@
-import type { GateReport } from '../types.js';
+import type { GateReport, ReadinessReport } from '../types.js';
 
-export function formatGateReportText(report: GateReport): string {
+const uiFilePattern = /\.(?:css|scss|sass|less|html|htm|tsx|jsx|vue|svelte)$/i;
+
+export function uiChangeAdvisories(changedFiles: readonly string[]): readonly string[] {
+  const uiFiles = changedFiles.filter((file) => uiFilePattern.test(file));
+  if (uiFiles.length === 0) return [];
+  const shown = uiFiles.slice(0, 3);
+  const extra = uiFiles.length - shown.length;
+  const summary = extra > 0 ? `${shown.join(', ')}, and ${extra} more` : shown.join(', ');
+  return [`UI files changed (${summary}); run svega verify to capture visual evidence`];
+}
+
+export function formatUngatedList(commands: readonly { readonly command: string }[]): string {
+  const shown = commands.slice(0, 5).map(({ command }) => command);
+  const extra = commands.length - shown.length;
+  return extra > 0 ? `${shown.join(', ')}, and ${extra} more` : shown.join(', ');
+}
+
+export function formatGateReportText(
+  report: GateReport,
+  readiness?: ReadinessReport,
+  advisories: readonly string[] = [],
+): string {
+  const gateSummary = readiness === undefined
+    ? ''
+    : ` — gate ${readiness.level.toUpperCase()} (${readiness.level === 'bare'
+      ? (readiness.gaps[0]?.why ?? 'no Policy Pack defines a check or test for this repository')
+      : `${readiness.gate.effective.length} effective checks`})`;
   const lines = [
-    `[svega] ${report.stack} ${report.status.toUpperCase()} (${Math.round(report.totalDurationMs)} ms)`,
+    `[svega] ${report.stack} ${report.status.toUpperCase()} (${Math.round(report.totalDurationMs)} ms)${gateSummary}`,
     `  Worktree ${report.worktreeRoot}`,
     `  Base ${report.baseSha}`,
   ];
   for (const check of report.checks) {
+    if (check.status === 'skip' && check.skip !== undefined) {
+      lines.push(`  ${check.tool} SKIP — ${check.skip.reason}`);
+      continue;
+    }
     lines.push(
       `  ${check.tool} ${check.status.toUpperCase()} (${Math.round(check.durationMs)} ms, ${check.suppressedBaselineCount} suppressed)`,
     );
@@ -16,6 +46,15 @@ export function formatGateReportText(report: GateReport): string {
       lines.push(`    ${finding.file}:${finding.line}${column} [${finding.severity} ${finding.ruleId}] ${finding.message}`);
       if (finding.fixHint !== undefined) lines.push(`      ${finding.fixHint}`);
     }
+  }
+  if (readiness !== undefined && readiness.gate.ungated.length > 0) {
+    lines.push(`  Not gated: ${formatUngatedList(readiness.gate.ungated)}`);
+  }
+  for (const advisory of advisories) {
+    lines.push(`  Advisory: ${advisory}`);
+  }
+  if (readiness?.next !== undefined && (readiness.level === 'bare' || readiness.gaps[0]?.id === 'checks-untrusted')) {
+    lines.push(`  Next: ${readiness.next}`);
   }
   return lines.join('\n');
 }

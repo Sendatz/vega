@@ -513,6 +513,9 @@ test('Playwright previews and runs trusted pack commands with cache evidence and
   assert.match(formatVerifyReportText(blocked), /trust/);
   const report = await runUiVerify(trusted);
   assert.equal(report.status, 'pass');
+  assert.match(formatVerifyReportText(report), /^Verify pass\n/);
+  const dryCustom = await runUiVerify({ ...trusted, dryRun: true });
+  assert.match(formatVerifyReportText(dryCustom), /^Verify dry-run\n/);
   assert.ok(report.reportPath.startsWith(cachePaths.evidenceDir + '/'));
   assert.deepEqual(JSON.parse(await readFile(report.reportPath, 'utf8')), ['from-pack', 'one spec']);
   assert.deepEqual(await readdir(worktreeRoot), []);

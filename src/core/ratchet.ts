@@ -75,9 +75,10 @@ export function applyRatchet(
     durationMs,
     command,
     blocking,
-    status: error !== undefined ? 'error' : blocking.length > 0 ? 'fail' : 'pass',
+    status: error !== undefined ? 'error' : blocking.length > 0 ? 'fail' : output.skip !== undefined ? 'skip' : 'pass',
     suppressedBaselineCount: output.findings.length - blocking.length,
     ...(error === undefined ? {} : { error }),
+    ...(output.skip === undefined ? {} : { skip: output.skip }),
   };
 }
 

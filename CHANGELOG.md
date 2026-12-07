@@ -4,8 +4,22 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+### Added
+
+- Gate readiness evaluation (`bare`, `bootstrapped`, `governed`) across `svega check`, `svega context`, `svega status`, and bare `svega` inside a repository, reporting effective checks, vacuous/skipped checks, ungated `package.json`/CI commands, and the next concrete action.
+- Honest `SKIP` status for checks that ran on zero input (`tsc`/`vue-tsc` with no config, `policy` when preset is `off`, and `js-syntax` when no JS files changed).
+- Built-in `node --check` syntax check (`js-syntax`) for `generic` stack repositories on changed `.js`/`.mjs`/`.cjs` files.
+- Non-blocking UI-change visual verification advisories in `svega check` when UI files change.
+- Grouped 7-verb `svega --help`, `svega help --all`, `svega help <command>`, and `svega status` (and bare `svega` inside a Git repository).
+- Explicit `svega pack add <source> --trust` opt-in for registering and trusting a reviewed pack source in one locked operation.
+- `execution.spawn` instruction in `svega context --json` and concrete `Next:` guidance in `svega init` and `svega doctor`.
+
 ### Changed
 
+- `svega pack init` now defaults to `~/.config/svega/packs/<id>/svega-pack.json` and requires a repository selector for `--scope project` (auto-inferred inside a Git repository, or via `--match-repo`).
+- Trust and SHA-256 pin errors now end with an actionable `Run: <command>` fix, and `svega trust status` reports blocked packs alongside repository trust.
+- `svega mission prepare` and `svega mission run` now require a verifier distinct from the builder by default (pass `--allow-same-verifier` to opt out), and mission prompts inject `worker.md`, `discipline.md` / `pstack.skillPath`, and live entry-point verification guidance.
+- `svega verify` text output uses `Verify ` instead of `Playwright ` when running a custom `verify.command` without a Playwright config.
 - Rewrote `skills/svega/` into an imperative router (`SKILL.md`), worker contract (`worker.md`), standalone discipline (`discipline.md`), seven focused playbooks (`setup`, `change`, `bug-fix`, `fleet`, `verify`, `land`, `evolve`), and a concise CLI reference (`references/cli.md`).
 - Converted `svega-autopilot` and `svega-verify` into thin aliases pointing into `skills/svega/`.
 

@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, resolveDefaultSvegaBin, uninstallHarnesses } from './harness-installer.js';
-import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './orchestrators.js';
+import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, executionSpawn, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './orchestrators.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './schedules.js';
 import { execGit } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
@@ -545,6 +545,7 @@ test('reinstalling hooks upgrades bare-name and duplicated Vega hooks in place w
 });
 
 test('resolves orchestrator-native execution when an orchestrator is available and harness-native without one', () => {
+  const orcaEnv = { ORCA_STRUCTURED_SESSION: '1' };
   const orcaActive = resolveExecutionRoute({
     orchestrators: [
       { kind: 'git-worktree', available: true, path: '/usr/bin/git' },
@@ -552,15 +553,19 @@ test('resolves orchestrator-native execution when an orchestrator is available a
       { kind: 'conductor', available: true, path: '/usr/local/bin/conductor' },
     ],
     companions: [{ name: 'orchestration', installed: true, path: '/home/dev/.agents/skills/orchestration/SKILL.md' }],
-    env: { ORCA_STRUCTURED_SESSION: '1' },
+    env: orcaEnv,
   });
-  assert.deepEqual(orcaActive, {
+  const expectedOrca = {
     recommendedMode: 'orchestrator-native',
     orchestrator: 'orca',
     activeSession: true,
     worktreeOwnership: 'external',
     shellCliDispatch: 'headless-only',
     companionSkill: { name: 'orchestration', path: '/home/dev/.agents/skills/orchestration/SKILL.md' },
+  } as const;
+  assert.deepEqual(orcaActive, {
+    ...expectedOrca,
+    spawn: executionSpawn(expectedOrca, resolveCacheRoot(orcaEnv)),
   });
 
   const otherOrchestrator = resolveExecutionRoute({
@@ -571,12 +576,16 @@ test('resolves orchestrator-native execution when an orchestrator is available a
     ],
     env: {},
   });
-  assert.deepEqual(otherOrchestrator, {
+  const expectedOther = {
     recommendedMode: 'orchestrator-native',
     orchestrator: 'conductor',
     activeSession: false,
     worktreeOwnership: 'external',
     shellCliDispatch: 'headless-only',
+  } as const;
+  assert.deepEqual(otherOrchestrator, {
+    ...expectedOther,
+    spawn: executionSpawn(expectedOther, resolveCacheRoot({})),
   });
 
   const gitOnly = resolveExecutionRoute({
@@ -586,11 +595,49 @@ test('resolves orchestrator-native execution when an orchestrator is available a
     ],
     env: {},
   });
-  assert.deepEqual(gitOnly, {
+  const expectedGit = {
     recommendedMode: 'harness-native',
     orchestrator: 'git-worktree',
     activeSession: false,
     worktreeOwnership: 'vega',
     shellCliDispatch: 'cross-agent-fallback',
+  } as const;
+  assert.deepEqual(gitOnly, {
+    ...expectedGit,
+    spawn: executionSpawn(expectedGit, resolveCacheRoot({})),
   });
+});
+
+test('executionSpawn produces the three exact route instructions', () => {
+  assert.equal(
+    executionSpawn({
+      recommendedMode: 'orchestrator-native',
+      orchestrator: 'orca',
+      activeSession: true,
+      worktreeOwnership: 'external',
+      shellCliDispatch: 'headless-only',
+      companionSkill: { name: 'orchestration', path: '/skills/orchestration/SKILL.md' },
+    }, '/cache/svega'),
+    "Read /skills/orchestration/SKILL.md. Start one worker per item with the orchestrator's worker command. The orchestrator creates and owns each worktree. Do not start an agent CLI from a shell in this session.",
+  );
+  assert.equal(
+    executionSpawn({
+      recommendedMode: 'orchestrator-native',
+      orchestrator: 'conductor',
+      activeSession: false,
+      worktreeOwnership: 'external',
+      shellCliDispatch: 'headless-only',
+    }, '/cache/svega'),
+    'Start one worker per item through conductor. It creates and owns each worktree. Do not start an agent CLI from a shell in this session.',
+  );
+  assert.equal(
+    executionSpawn({
+      recommendedMode: 'harness-native',
+      orchestrator: 'git-worktree',
+      activeSession: false,
+      worktreeOwnership: 'vega',
+      shellCliDispatch: 'cross-agent-fallback',
+    }, '/cache/svega'),
+    'Create one worktree per item: git worktree add -b <branch> "/cache/svega/worktrees/items/<id>" <base>. Start one subagent per item with this host\'s subagent tool and that path as its working directory. Without a subagent tool, build in that worktree yourself and report the item as unverified.',
+  );
 });
