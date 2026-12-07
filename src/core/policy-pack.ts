@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
-  BlockedCommandRule, EnforcementLevel, PackLayer, PackOrigin, PolicyPackManifest, ProtectedPathRule,
+  BlockedCommandRule, EnforcementLevel, PackLayer, PackMatch, PackOrigin, PolicyPackManifest, ProtectedPathRule,
   ResolvedPolicySet, StackId, TestModeSpec, WithOrigin,
 } from '../types.js';
 
@@ -88,7 +88,7 @@ const capabilityFields = {
   }),
   checks: arrayOf(object({ id: nonEmpty, command: nonEmpty }, {
     ...enforceable,
-    tool: oneOf('tsc', 'vue-tsc', 'eslint', 'policy', 'suppression', 'depcruise', 'flutter', 'terraform',
+    tool: oneOf('tsc', 'vue-tsc', 'js-syntax', 'eslint', 'policy', 'suppression', 'depcruise', 'flutter', 'terraform',
       'custom', 'jest', 'vitest', 'node-test', 'generic-test'),
     parser: oneOf('exit-code', 'vega-json', 'eslint-json', 'tsc', 'depcruise-json', 'sarif'),
     ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
@@ -497,8 +497,30 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
   return lines.join('\n');
 }
 
+export function hasPackMatch(match: PackMatch | undefined): boolean {
+  if (match === undefined) return false;
+  return Boolean(
+    match.orgs?.length || match.repos?.length || match.paths?.length
+    || match.stacks?.length || match.dependencies?.length || match.files?.length,
+  );
+}
+
+export function countLockedManifestRules(manifest: PolicyPackManifest): number {
+  const rules: readonly { readonly enforce?: EnforcementLevel; readonly disabled?: boolean }[] = [
+    ...(manifest.guard?.blockedCommands ?? []),
+    ...(manifest.guard?.protectedPaths ?? []),
+    ...(manifest.reviewCriteria ?? []),
+    ...(manifest.checks ?? []),
+    ...Object.values(manifest.tests ?? {}),
+  ];
+  return rules.filter((rule) => rule.enforce === 'locked' && !rule.disabled).length;
+}
+
 export function scaffoldPolicyPack(
-  options: Pick<PolicyPackManifest, 'id' | 'name' | 'scope' | 'description' | 'extends'>,
+  options: Pick<PolicyPackManifest, 'id' | 'name' | 'scope' | 'description' | 'extends' | 'match'>,
 ): PolicyPackManifest {
+  if (options.scope === 'project' && !hasPackMatch(options.match)) {
+    throw new Error('A project pack must name its repository. Pass --match-repo <org>/<repo>, or run this inside the repository.');
+  }
   return validatePolicyPack({ version: 1, ...options });
 }

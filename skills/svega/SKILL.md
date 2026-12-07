@@ -10,8 +10,7 @@ You own this request from goal to recorded verdict. `worker.md`, `discipline.md`
 ## First message
 
 1. Run `svega context --json` in the target worktree.
-2. Print the banner: `Vega · <repo.name> (<repo.stack>) · gate <LEVEL> · route <execution.recommendedMode> · pstack <on|off>`.
-   LEVEL is `readiness.level` when that key exists. Without it, LEVEL is BARE when `policy.checks` is empty and `policy.tests` is `{}`, and BOOTSTRAPPED in every other case.
+2. Print the banner: `Vega · <repo.name> (<repo.stack>) · gate <readiness.level> · route <execution.recommendedMode> · pstack <on|off>`.
 3. Restate the goal in one line. Name the playbook and the plan: how many items, builders, verifiers.
 4. Gate BARE and the request changes code → run `playbooks/setup.md` first. Never build on a bare gate without saying so in the reply.
 
@@ -28,7 +27,7 @@ Open the match and copy its steps into the todo list before any other action.
 | "Check my diff", review, verify an existing change | `playbooks/verify.md` |
 | Merge, ship, land | `playbooks/land.md` |
 | The same mistake again, "make this a rule" | `playbooks/evolve.md` |
-| No arguments on a set-up repo | None. Run `svega fleet ketchup`, report open items, name one next step. |
+| No arguments on a set-up repo | None. Run `svega status`, report open items, name one next step. |
 | A question about Vega | None. Answer from the context, `svega doctor`, and `references/cli.md`. Give one copy-paste next step. |
 
 ## Size the work
@@ -51,12 +50,7 @@ Open the match and copy its steps into the todo list before any other action.
 
 Spawn without asking. One builder per item, one verifier per passing candidate, a fresh worker for every retry. Spawn independent workers in one message.
 
-| `execution.recommendedMode` | Worktree | Worker |
-| --- | --- | --- |
-| `orchestrator-native` | The orchestrator creates and owns it. | The orchestrator's worker API. Read `execution.companionSkill.path` first when that key exists. |
-| `harness-native` | `git worktree add -b <branch> "${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}/worktrees/items/<id>" <base>` | This host's subagent tool, with that path as its working directory. |
-
-No orchestrator and no subagent tool → build in that worktree yourself, stop after the gate, and report the item as unverified. `svega mission run` is for headless schedules only. Never start another agent CLI from a shell in an interactive session.
+Do what `execution.spawn` says. `svega mission run` is for headless schedules only. Never start another agent CLI from a shell in an interactive session.
 
 The first line of every kickoff is `Read <this folder>/worker.md before anything else.` Then: role (builder or verifier), goal, worktree, branch, base, the repro or finish contract, and scope. A verifier's kickoff carries the contract and the candidate, never the builder's explanation.
 

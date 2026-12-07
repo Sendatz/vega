@@ -6,13 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { inspectHarnessStatuses } from '../adapters/harness-installer.js';
 import { detectOrchestrators } from '../adapters/orchestrators.js';
 import type { PstackMode } from '../types.js';
-import { resolveCachePaths } from './cache.js';
+import { readJsonIfExists, resolveCachePaths } from './cache.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
 import { execGit, gitWorktreeRoot } from './git.js';
 import { listStaleLocks } from './lock.js';
 import { loadPackRegistry, resolvePackSource } from './pack-sources.js';
-import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig } from './project-config.js';
+import { matchesPack } from './policy-pack.js';
+import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, repoIdentity } from './project-config.js';
 import { loadBaseline } from './ratchet.js';
+import { SETUP_NEXT_STEP } from './readiness.js';
 import { discoverSkillEcosystem } from './skill-ecosystem.js';
 import { computeWorktreeId, detectStack } from './stack-detector.js';
 import { computeConfigHash, evaluateRepoTrust, loadTrustStore } from './trust.js';
@@ -168,26 +170,90 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }),
     check('packs', async () => {
       const registrations = await loadPackRegistry(join(configDir, 'packs.json'));
+      const hasOverlayCapabilities = Boolean(
+        overlay?.checks?.length || Object.keys(overlay?.tests ?? {}).length || overlay?.packs?.length,
+      );
       if (registrations.length === 0) {
+        if (worktree !== undefined && !hasOverlayCapabilities) {
+          return {
+            status: 'warn',
+            message: `0 registered policy packs, none applies to this repository. In your agent, run: ${SETUP_NEXT_STEP}`,
+            details: [],
+          };
+        }
         return { status: 'ok', message: `${registrations.length} registered policy packs`, details: registrations };
       }
       await assertOutsideWorktree(worktreeRoot, cache.packsDir);
-      const details = await Promise.all(registrations.map(async (registration) => {
+      const resolvedPacks = await Promise.all(registrations.map(async (registration) => {
         try {
-          if (registration.sha256 === undefined) throw new Error('Missing SHA-256 pin. Run svega pack sync.');
+          if (registration.sha256 === undefined) throw new Error('Missing SHA-256 pin. Run: svega pack sync');
           const { manifest } = await resolvePackSource(registration, { cachePacksDir: cache.packsDir, worktreeRoot, env, offline: true });
-          return { id: registration.id, valid: true, manifestId: manifest.id };
+          return { id: registration.id, valid: true as const, manifestId: manifest.id, manifest };
         } catch (error) {
-          return { id: registration.id, valid: false, error: error instanceof Error ? error.message : String(error) };
+          return { id: registration.id, valid: false as const, error: error instanceof Error ? error.message : String(error) };
         }
       }));
+      if (worktree === undefined) {
+        const details = resolvedPacks.map((pack) => pack.valid
+          ? { id: pack.id, valid: true, manifestId: pack.manifestId }
+          : { id: pack.id, valid: false, error: pack.error });
+        const valid = details.filter((pack) => pack.valid).length;
+        return {
+          status: valid === registrations.length ? 'ok' : 'error',
+          message: [
+            `${valid} of ${registrations.length} registered policy packs valid`,
+            ...details.filter((pack) => !pack.valid).map((pack) => `${pack.id} — ${pack.error}`),
+          ].join('\n    '),
+          details,
+        };
+      }
+      const isRecord = (value: unknown): value is Record<string, unknown> =>
+        typeof value === 'object' && value !== null && !Array.isArray(value);
+      const manifestJson = await readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined);
+      const manifestRecord = isRecord(manifestJson) ? manifestJson : undefined;
+      const packageName = typeof manifestRecord?.name === 'string' ? manifestRecord.name : undefined;
+      const dependencies = manifestRecord === undefined ? [] : ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
+        .flatMap((key) => {
+          const group = manifestRecord[key];
+          return isRecord(group) ? Object.keys(group) : [];
+        });
+      const needsFiles = resolvedPacks.some((pack) => pack.valid && pack.manifest.match?.files?.length);
+      const matchFiles = needsFiles
+        ? (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => '')).split('\0').filter(Boolean)
+        : [];
+      const identity = repoIdentity({
+        root: worktree, remoteUrl, ...(packageName === undefined ? {} : { packageName }),
+      });
+      const matchContext = {
+        cwd: worktree, stack, repoName: identity.repoName, dependencies, files: matchFiles,
+        ...(identity.org === undefined ? {} : { org: identity.org }),
+      };
+      const details = resolvedPacks.map((pack) => pack.valid
+        ? { id: pack.id, valid: true, manifestId: pack.manifestId, applies: matchesPack(pack.manifest, matchContext) }
+        : { id: pack.id, valid: false, error: pack.error, applies: false });
       const valid = details.filter((pack) => pack.valid).length;
+      const applied = details.filter((pack) => pack.applies).length;
+      if (valid < registrations.length) {
+        return {
+          status: 'error',
+          message: [
+            `${valid} of ${registrations.length} registered policy packs valid`,
+            ...details.filter((pack) => !pack.valid).map((pack) => `${pack.id} — ${pack.error}`),
+          ].join('\n    '),
+          details,
+        };
+      }
+      if (applied === 0 && !hasOverlayCapabilities) {
+        return {
+          status: 'warn',
+          message: `${registrations.length} registered policy packs, none applies to this repository. In your agent, run: ${SETUP_NEXT_STEP}`,
+          details,
+        };
+      }
       return {
-        status: valid === registrations.length ? 'ok' : 'error',
-        message: [
-          `${valid} of ${registrations.length} registered policy packs valid`,
-          ...details.filter((pack) => !pack.valid).map((pack) => `${pack.id} — ${pack.error}`),
-        ].join('\n    '), details,
+        status: 'ok',
+        message: `${valid} of ${registrations.length} registered policy packs valid, ${applied} apply to this repository`,
+        details,
       };
     }),
   ]);

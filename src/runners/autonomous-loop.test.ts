@@ -608,3 +608,30 @@ test('mission prepare attaches to an external orchestrator worktree without crea
     jobs: [{ id: 'wrong-repo', role: 'implement', worktree: otherRepo }],
   }), /different repository/i);
 });
+
+test('prepareMission injects worker contract, discipline or pstack path, and live entry-point verifier prompt', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const skillRoot = join(cacheRoot, 'skills-svega');
+  const pstackSkill = join(cacheRoot, 'poteto-mode', 'SKILL.md');
+  const withPstack = await prepareMission({
+    repoRoot, cacheRoot, routing, skillRoot,
+    pstackState: { detected: true, enabled: true, mode: 'auto', source: 'default', skillPath: pstackSkill },
+    jobs: [{ id: 'p-on', role: 'implement', prompt: 'Fix bug' }],
+  });
+  const [onJob] = withPstack.jobs;
+  assert.ok(onJob !== undefined);
+  assert.ok(onJob.builderPrompt.startsWith(`Read ${join(skillRoot, 'worker.md')} before anything else. You are the builder.`));
+  assert.ok(onJob.builderPrompt.includes(`pstack is enabled. Read ${pstackSkill} and follow it for how to work.`));
+  assert.ok(onJob.verifierPrompt.startsWith(`Read ${join(skillRoot, 'worker.md')} before anything else. You are the verifier.`));
+  assert.ok(onJob.verifierPrompt.includes('Exercise the change through its real entry point'));
+  assert.ok(onJob.verifierPrompt.includes('command, expected, observed'));
+
+  const withoutPstack = await prepareMission({
+    repoRoot, cacheRoot, routing, skillRoot,
+    pstackState: { detected: false, enabled: false, mode: 'off', source: 'global' },
+    jobs: [{ id: 'p-off', role: 'implement', prompt: 'Fix bug' }],
+  });
+  const [offJob] = withoutPstack.jobs;
+  assert.ok(offJob !== undefined);
+  assert.ok(offJob.builderPrompt.includes(`pstack is disabled. Read ${join(skillRoot, 'discipline.md')} and follow it for how to work.`));
+});

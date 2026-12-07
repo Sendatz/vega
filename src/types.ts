@@ -278,6 +278,7 @@ export type TrustStatus = 'trusted' | 'untrusted' | 'changed' | 'not-needed';
 export type GateTool =
   | 'tsc'
   | 'vue-tsc'
+  | 'js-syntax'
   | 'eslint'
   | 'policy'
   | 'suppression'
@@ -305,6 +306,49 @@ export interface GateFinding {
 
 export type RatchetMode = 'diff-lines' | 'diff-files' | 'baseline-fingerprint';
 
+export type ReadinessLevel = 'bare' | 'bootstrapped' | 'governed';
+
+export interface CheckSkip {
+  readonly kind: 'no-input' | 'disabled';
+  readonly reason: string;
+}
+
+export interface VacuousCheck {
+  readonly id: string;
+  readonly kind: CheckSkip['kind'] | 'misconfigured';
+  readonly reason: string;
+}
+
+export interface UngatedCommand {
+  readonly id: string;
+  readonly command: string;
+  readonly from: string;
+}
+
+export type ReadinessGapId =
+  | 'checks-untrusted'
+  | 'no-project-checks'
+  | 'unscoped-project-pack'
+  | 'vacuous-check'
+  | 'ungated-commands';
+
+export interface ReadinessGap {
+  readonly id: ReadinessGapId;
+  readonly why: string;
+  readonly fix: string;
+}
+
+export interface ReadinessReport {
+  readonly level: ReadinessLevel;
+  readonly gate: {
+    readonly effective: readonly string[];
+    readonly vacuous: readonly VacuousCheck[];
+    readonly ungated: readonly UngatedCommand[];
+  };
+  readonly gaps: readonly ReadinessGap[];
+  readonly next?: string;
+}
+
 export interface RawCheckOutput {
   readonly tool: GateTool;
   readonly mode: RatchetMode;
@@ -312,17 +356,19 @@ export interface RawCheckOutput {
   readonly findings: readonly GateFinding[];
   readonly command: string;
   readonly error?: string;
+  readonly skip?: CheckSkip;
 }
 
 export interface RatchetedCheckResult {
   readonly tool: GateTool;
   readonly mode: RatchetMode;
-  readonly status: 'pass' | 'fail' | 'error';
+  readonly status: 'pass' | 'fail' | 'error' | 'skip';
   readonly durationMs: number;
   readonly blocking: readonly GateFinding[];
   readonly suppressedBaselineCount: number;
   readonly command: string;
   readonly error?: string;
+  readonly skip?: CheckSkip;
 }
 
 export interface GateReport {

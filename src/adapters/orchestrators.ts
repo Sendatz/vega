@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OrchestratorKind } from '../types.js';
 import type { SkillStatus } from '../core/skill-ecosystem.js';
-import { ensureDir } from '../core/cache.js';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit, gitWorktreeRoot } from '../core/git.js';
 
 export const ALL_ORCHESTRATORS = [
@@ -71,6 +71,17 @@ export interface ExecutionRoute {
   readonly worktreeOwnership: 'external' | 'vega';
   readonly shellCliDispatch: 'headless-only' | 'cross-agent-fallback';
   readonly companionSkill?: { readonly name: string; readonly path: string };
+  readonly spawn: string;
+}
+
+export function executionSpawn(route: Omit<ExecutionRoute, 'spawn'>, cacheRoot: string): string {
+  if (route.recommendedMode === 'orchestrator-native') {
+    if (route.companionSkill !== undefined) {
+      return `Read ${route.companionSkill.path}. Start one worker per item with the orchestrator's worker command. The orchestrator creates and owns each worktree. Do not start an agent CLI from a shell in this session.`;
+    }
+    return `Start one worker per item through ${route.orchestrator}. It creates and owns each worktree. Do not start an agent CLI from a shell in this session.`;
+  }
+  return `Create one worktree per item: git worktree add -b <branch> "${cacheRoot}/worktrees/items/<id>" <base>. Start one subagent per item with this host's subagent tool and that path as its working directory. Without a subagent tool, build in that worktree yourself and report the item as unverified.`;
 }
 
 export interface ResolveExecutionRouteOptions {
@@ -101,7 +112,7 @@ export function resolveExecutionRoute(options: ResolveExecutionRouteOptions): Ex
       ? companions.find((skill): skill is { readonly name: string; readonly installed: true; readonly path: string } =>
         skill.name === 'orchestration' && skill.installed)
       : undefined;
-    return {
+    const base: Omit<ExecutionRoute, 'spawn'> = {
       recommendedMode: 'orchestrator-native',
       orchestrator: selected,
       activeSession: active === selected,
@@ -109,14 +120,16 @@ export function resolveExecutionRoute(options: ResolveExecutionRouteOptions): Ex
       shellCliDispatch: 'headless-only',
       ...(companion === undefined ? {} : { companionSkill: { name: companion.name, path: companion.path } }),
     };
+    return { ...base, spawn: executionSpawn(base, resolveCacheRoot(env)) };
   }
-  return {
+  const base: Omit<ExecutionRoute, 'spawn'> = {
     recommendedMode: 'harness-native',
     orchestrator: 'git-worktree',
     activeSession: false,
     worktreeOwnership: 'vega',
     shellCliDispatch: 'cross-agent-fallback',
   };
+  return { ...base, spawn: executionSpawn(base, resolveCacheRoot(env)) };
 }
 
 const integration: Readonly<Record<OrchestratorKind, string>> = {

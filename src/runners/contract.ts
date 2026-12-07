@@ -369,6 +369,7 @@ export async function runContractCheck(options: {
   readonly apiRoot?: string;
   readonly contract?: ContractPackConfig;
   readonly trustStatus?: TrustStatus;
+  readonly trustFix?: string;
   readonly changedFiles?: readonly string[];
   readonly cachePaths: CachePaths;
 }): Promise<ContractReport> {
@@ -378,7 +379,8 @@ export async function runContractCheck(options: {
   try {
     const command = options.contract?.routeExtractor;
     if (command !== undefined && (!command.trim() || options.trustStatus !== 'trusted')) {
-      throw new Error('Pack route extractors require trust approval and a non-empty command.');
+      const suffix = options.trustStatus !== 'trusted' && options.trustFix ? ` Run: ${options.trustFix}` : '';
+      throw new Error(`Pack route extractors require trust approval and a non-empty command.${suffix}`);
     }
     const apiRoot = options.apiRoot === undefined ? undefined : resolve(root, options.apiRoot);
     const specPath = options.openApiSpecPath ?? options.contract?.openApiSpec;
