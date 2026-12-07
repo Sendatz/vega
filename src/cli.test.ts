@@ -418,7 +418,7 @@ test('context JSON reports the repository, active policy, and discovered ecosyst
   assert.match(result.stdout, /"baseRef": "HEAD"/);
   assert.match(result.stdout, new RegExp(`"baseSha": "${git('rev-parse', 'HEAD').toString().trim()}"`));
   assert.match(result.stdout, /"changedFiles":\s*\[\s*"AGENTS.md"\s*\]/);
-  for (const key of ['repo', 'pstack', 'policy', 'conventions', 'repoSkills', 'extensions', 'skills', 'harnesses', 'routing', 'orchestrators', 'outcomes']) {
+  for (const key of ['repo', 'pstack', 'policy', 'conventions', 'repoSkills', 'extensions', 'skills', 'harnesses', 'routing', 'orchestrators', 'execution', 'outcomes']) {
     assert.match(result.stdout, new RegExp(`"${key}":`));
   }
 });
@@ -1168,4 +1168,33 @@ test('init records an absolute svega path in hooks and stays idempotent across r
   const doctor = await invoke('doctor', ...options);
   assert.equal(doctor.code, 0, doctor.stderr);
   assert.match(doctor.stdout, /"id": "harnesses",\s+"status": "ok"/);
+});
+
+test('mission prepare --worktree binds to an orchestrator worktree and preserves it on finalize', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const external = join(root, 'managed-worktree');
+  git('worktree', 'add', '-b', 'feat/managed', external, 'HEAD');
+  t.after(() => {
+    try { git('worktree', 'remove', '--force', '--', external); } catch {}
+    try { git('branch', '-D', '--', 'feat/managed'); } catch {}
+  });
+  const prepared = await invoke('mission', 'prepare', '--prompt', 'Update readme', '--worktree', external, ...options);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const run = JSON.parse(prepared.stdout);
+  assert.equal(run.executionMode, 'orchestrator-native');
+  assert.equal(run.jobs[0].worktreeOwnership, 'external');
+  assert.equal(run.jobs[0].branchName, 'feat/managed');
+
+  const badRun = await invoke('mission', 'run', '--prompt', 'Disallow', '--worktree', external, ...options);
+  assert.equal(badRun.code, 1);
+  assert.match(badRun.stderr, /--worktree is only supported with mission prepare/);
+
+  const finalized = await invoke('mission', 'finalize', run.runId, run.jobs[0].jobId,
+    '--verdict', 'reject', '--summary', 'Keep external worktree', ...options);
+  assert.equal(finalized.code, 0, finalized.stderr);
+  assert.match(finalized.stdout, /"branchRetained": true/);
+  assert.equal(git('branch', '--list', 'feat/managed').toString().trim(), '+ feat/managed');
 });

@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, resolveDefaultSvegaBin, uninstallHarnesses } from './harness-installer.js';
-import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration } from './orchestrators.js';
+import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './orchestrators.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './schedules.js';
 import { execGit } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
@@ -542,4 +542,55 @@ test('reinstalling hooks upgrades bare-name and duplicated Vega hooks in place w
   const restored = JSON.parse(await readFile(claudeSettings, 'utf8'));
   assert.deepEqual(restored.hooks.PreToolUse, [userHook]);
   await assert.rejects(readFile(openCodeHook), { code: 'ENOENT' });
+});
+
+test('resolves orchestrator-native execution when an orchestrator is available and harness-native without one', () => {
+  const orcaActive = resolveExecutionRoute({
+    orchestrators: [
+      { kind: 'git-worktree', available: true, path: '/usr/bin/git' },
+      { kind: 'orca', available: true, path: '/usr/local/bin/orca' },
+      { kind: 'conductor', available: true, path: '/usr/local/bin/conductor' },
+    ],
+    companions: [{ name: 'orchestration', installed: true, path: '/home/dev/.agents/skills/orchestration/SKILL.md' }],
+    env: { ORCA_STRUCTURED_SESSION: '1' },
+  });
+  assert.deepEqual(orcaActive, {
+    recommendedMode: 'orchestrator-native',
+    orchestrator: 'orca',
+    activeSession: true,
+    worktreeOwnership: 'external',
+    shellCliDispatch: 'headless-only',
+    companionSkill: { name: 'orchestration', path: '/home/dev/.agents/skills/orchestration/SKILL.md' },
+  });
+
+  const otherOrchestrator = resolveExecutionRoute({
+    orchestrators: [
+      { kind: 'git-worktree', available: true, path: '/usr/bin/git' },
+      { kind: 'orca', available: false },
+      { kind: 'conductor', available: true, path: '/usr/local/bin/conductor' },
+    ],
+    env: {},
+  });
+  assert.deepEqual(otherOrchestrator, {
+    recommendedMode: 'orchestrator-native',
+    orchestrator: 'conductor',
+    activeSession: false,
+    worktreeOwnership: 'external',
+    shellCliDispatch: 'headless-only',
+  });
+
+  const gitOnly = resolveExecutionRoute({
+    orchestrators: [
+      { kind: 'git-worktree', available: true, path: '/usr/bin/git' },
+      { kind: 'orca', available: false },
+    ],
+    env: {},
+  });
+  assert.deepEqual(gitOnly, {
+    recommendedMode: 'harness-native',
+    orchestrator: 'git-worktree',
+    activeSession: false,
+    worktreeOwnership: 'vega',
+    shellCliDispatch: 'cross-agent-fallback',
+  });
 });

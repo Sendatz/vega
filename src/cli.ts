@@ -9,7 +9,7 @@ import type { ParseArgsOptionsConfig } from 'node:util';
 import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent, parseHookPayload } from './adapters/hook-bridge.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './adapters/schedules.js';
-import { ALL_ORCHESTRATORS, detectOrchestrators, formatOrchestratorStatusText, renderOrchestratorIntegration } from './adapters/orchestrators.js';
+import { ALL_ORCHESTRATORS, detectOrchestrators, formatOrchestratorStatusText, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
 import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
@@ -150,8 +150,8 @@ const commands = {
   },
   agents: { usage: 'list | init | use <target> | set-role <role> <target> | set-ratio <spec>', options: {} },
   route: { usage: '[--jobs <manifest>] [--role <role>] [--target <id>]', options: jobOptions },
-  run: { usage: '[<prompt> | --prompt <text>] [--role <role>] [--target <id>] [--dry-run]', options: dispatchOptions },
-  batch: { usage: '[<manifest> | --jobs <manifest>] [--parallel | --concurrency <n>] [--dry-run]', options: dispatchOptions },
+  run: { usage: '[<prompt> | --prompt <text>] [--role <role>] [--target <id>] [--dry-run] (headless CLI dispatch)', options: dispatchOptions },
+  batch: { usage: '[<manifest> | --jobs <manifest>] [--parallel | --concurrency <n>] [--dry-run] (headless CLI batch dispatch)', options: dispatchOptions },
   scout: { usage: scoutUsage, options: scoutOptions },
   digest: { usage: '[--since <date>] [--markdown]', options: { since: option, markdown: flag } },
   schedule: {
@@ -174,10 +174,10 @@ const commands = {
   },
   mission: {
     usage: 'prepare | gate <run-id> <job-id> | finalize <run-id> <job-id> --verdict <approve|reject|escalate> --summary <text> [--owner <id>] [--verifier <id>] | run\n'
-      + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --keep-branches <verified-only|all|none>, --test-mode <name>, --require-distinct-verifier',
+      + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --worktree <path>, --keep-branches <verified-only|all|none>, --test-mode <name>, --require-distinct-verifier',
     options: {
       ...pstackOptions, ...jobOptions, base: option, mode: option, 'run-id': option, 'keep-branches': option,
-      'test-mode': option, summary: option, verdict: option, 'blocking-reason': repeated, 'open-draft-pr': flag,
+      worktree: option, 'test-mode': option, summary: option, verdict: option, 'blocking-reason': repeated, 'open-draft-pr': flag,
       'max-fix-rounds': option, 'svega-bin': option, builder: option, owner: option, verifier: option,
       'require-distinct-verifier': flag,
     },
@@ -724,20 +724,24 @@ async function context(args: Invocation): Promise<number> {
     hasBase ? computeChangedScope(root) : undefined,
   ]);
   const extensions = resolveRepoExtensions(root, loadExtensionsConfig(join(args.configDir, 'extensions.json')));
+  const skillsInfo = skillContext(args, repo);
+  const orchestrators = detectOrchestrators({ homeDir: args.home, env: args.env });
+  const execution = resolveExecutionRoute({ orchestrators, companions: skillsInfo.skills.companions, env: args.env });
   const result = {
     repo: {
       root, name, stack, org, scope, trust, worktreeId: computeWorktreeId(root),
       packageManager: detectPackageManager(root), workspaceRoots: detectWorkspaceRoots(root),
       ...(changed === undefined ? {} : { baseRef: changed.baseRef, baseSha: changed.baseSha, changedFiles: changed.changedFiles }),
     },
-    ...skillContext(args, repo),
+    ...skillsInfo,
     policy,
     conventions: { files: extensions.conventions, summary: buildConventionSummary(root, extensions.conventions) },
     repoSkills: discoverRepoSkills(root),
     extensions,
     harnesses: inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot }),
     routing,
-    orchestrators: detectOrchestrators({ homeDir: args.home, env: args.env }),
+    orchestrators,
+    execution,
     outcomes: { entries, candidates },
   };
   args.print(result);
@@ -1520,8 +1524,18 @@ ${outcome.summary}`);
     args.print({ status: 'pass', jobs: [] }, 'No eligible Scout candidates');
     return 0;
   }
-  const mode = choose(args.value('mode') ?? (action === 'run' ? 'headless' : 'harness-native'),
-    ['harness-native', 'orchestrator-native', 'headless'], 'Mission mode');
+  const externalWorktree = args.value('worktree');
+  if (externalWorktree !== undefined) {
+    if (action !== 'prepare') throw new Error('--worktree is only supported with mission prepare');
+    if (jobs.length !== 1) throw new Error('--worktree applies to a single mission job; set worktree per job in the manifest for multiple jobs');
+  }
+  const resolvedJobs = externalWorktree === undefined
+    ? jobs
+    : jobs.map((job) => ({ ...job, worktree: resolve(args.cwd, required(externalWorktree, '--worktree')) }));
+  const mode = choose(
+    args.value('mode') ?? (action === 'run' ? 'headless' : resolvedJobs.some(({ worktree }) => worktree !== undefined) ? 'orchestrator-native' : 'harness-native'),
+    ['harness-native', 'orchestrator-native', 'headless'], 'Mission mode',
+  );
   const keepBranches = choose(args.value('keep-branches') ?? 'verified-only', ['verified-only', 'all', 'none'], 'Branch retention');
   const target = args.value('target');
   const builderTarget = routing.targets.find(({ id }) => id === args.value('builder'));
@@ -1530,7 +1544,7 @@ ${outcome.summary}`);
   if (args.value('verifier') !== undefined && verifierTarget === undefined) throw new Error('Unknown verifier target');
   const test = args.value('test-mode');
   const settings = {
-    repoRoot: repo.root, cacheRoot, jobs, routing, keepBranches, pstackState: skillContext(args, repo).pstack,
+    repoRoot: repo.root, cacheRoot, jobs: resolvedJobs, routing, keepBranches, pstackState: skillContext(args, repo).pstack,
     resolveJobPolicy: async (worktreePath: string) => (await resolveMissionJobPolicy(args, repo, worktreePath, true)).resolved.policy,
     extensions: loadExtensionsConfig(join(args.configDir, 'extensions.json')),
     requireDistinctVerifier: args.flag('require-distinct-verifier'),

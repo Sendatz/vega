@@ -76,13 +76,19 @@ export function parseJobsManifest(rawJson: string): readonly AgentJobSpec[] {
   const ids = new Set<string>();
   return jobs.map((job: unknown) => {
     if (!isRecord(job) || typeof job.id !== 'string' || !job.id.trim()) throw new Error('Job ID is required');
-    const { id, role, prompt, cwd } = job;
+    const { id, role, prompt, cwd, worktree } = job;
     if (typeof role !== 'string' || !role.trim()) throw new Error(`Job ${id} requires a role`);
     if (prompt !== undefined && typeof prompt !== 'string') throw new Error(`Invalid prompt for job ${id}`);
     if (cwd !== undefined && (typeof cwd !== 'string' || !cwd.trim())) throw new Error(`Invalid cwd for job ${id}`);
+    if (worktree !== undefined && (typeof worktree !== 'string' || !worktree.trim())) throw new Error(`Invalid worktree for job ${id}`);
     if (ids.has(id)) throw new Error(`Duplicate job ID: ${id}`);
     ids.add(id);
-    return { id, role, ...(prompt === undefined ? {} : { prompt }), ...(cwd === undefined ? {} : { cwd }) };
+    return {
+      id, role,
+      ...(prompt === undefined ? {} : { prompt }),
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(worktree === undefined ? {} : { worktree }),
+    };
   });
 }
 

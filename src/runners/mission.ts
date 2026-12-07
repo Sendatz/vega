@@ -19,6 +19,7 @@ import { withoutReceiptSigningKeys } from './generic.js';
 
 export type MissionExecutionMode = 'harness-native' | 'orchestrator-native' | 'headless';
 export type BranchRetention = 'verified-only' | 'all' | 'none';
+export type WorktreeOwnership = 'vega' | 'external';
 
 export type MissionGateCommand =
   | { readonly kind: 'check' }
@@ -31,6 +32,7 @@ export interface PreparedMissionJob {
   readonly jobId: string;
   readonly branchName: string;
   readonly worktreePath: string;
+  readonly worktreeOwnership?: WorktreeOwnership;
   readonly baseSha: string;
   readonly builderTarget: AgentTarget;
   readonly verifierTarget: AgentTarget;
@@ -164,6 +166,7 @@ function isAgentTarget(value: unknown): value is AgentTarget {
 function isPreparedJob(value: unknown): value is PreparedMissionJob {
   return isRecord(value) && typeof value.jobId === 'string' && Boolean(value.jobId.trim())
     && typeof value.branchName === 'string' && typeof value.worktreePath === 'string'
+    && (value.worktreeOwnership === undefined || value.worktreeOwnership === 'vega' || value.worktreeOwnership === 'external')
     && typeof value.baseSha === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(value.baseSha)
     && typeof value.builderPrompt === 'string' && typeof value.verifierPrompt === 'string'
     && isAgentTarget(value.builderTarget) && isAgentTarget(value.verifierTarget)
@@ -190,6 +193,10 @@ export async function loadPreparedMissionRun(cacheRoot: string, runId: string): 
     || !Array.isArray(value.jobs) || !value.jobs.every(isPreparedJob)) throw new Error(`Invalid mission manifest: ${path}`);
   const { repoRoot, createdAt, executionMode, keepBranches, jobs } = value;
   if (new Set(jobs.map(({ jobId }) => jobId)).size !== jobs.length || jobs.some((job, index) => {
+    if (job.worktreeOwnership === 'external') {
+      return executionMode === 'headless' || !job.branchName.trim() || !isAbsolute(job.worktreePath)
+        || isWithin(job.worktreePath, root);
+    }
     const { branchName, worktreePath } = jobPaths(root, runId, index);
     return job.branchName !== branchName || job.worktreePath !== worktreePath || isWithin(worktreePath, repoRoot);
   })) throw new Error(`Invalid job paths or IDs in mission manifest: ${path}`);
@@ -360,10 +367,35 @@ function selectMissionVerifier(options: PrepareMissionOptions, builder: AgentTar
   return reviewer;
 }
 
+async function resolveExternalJobWorktree(
+  repoRoot: string, requestedWorktree: string, baseSha: string, jobId: string,
+): Promise<{ readonly branchName: string; readonly worktreePath: string; readonly worktreeOwnership: 'external' }> {
+  const worktreePath = await realpath(resolve(repoRoot, requestedWorktree));
+  const worktreeRoot = await realpath(await gitWorktreeRoot(worktreePath));
+  if (worktreeRoot !== worktreePath) throw new Error(`External mission worktree must be a Git worktree root: ${requestedWorktree}`);
+  const [repoGitDir, jobGitDir, branch] = await Promise.all([
+    execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    execGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    execGit(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => ''),
+  ]);
+  if (await realpath(repoGitDir.trimEnd()) !== await realpath(jobGitDir.trimEnd())) {
+    throw new Error(`External mission worktree belongs to a different repository: ${requestedWorktree}`);
+  }
+  const ref = branch.trimEnd();
+  if (!ref.startsWith('refs/heads/')) {
+    throw new Error(`External mission worktree for job ${jobId} must be checked out on a branch`);
+  }
+  await execGit(worktreePath, ['merge-base', '--is-ancestor', baseSha, 'HEAD']);
+  return { branchName: ref.slice('refs/heads/'.length), worktreePath, worktreeOwnership: 'external' };
+}
+
 export async function prepareMission(options: PrepareMissionOptions): Promise<PreparedMissionRun> {
   const { executionMode = 'headless', keepBranches = 'verified-only', baseRef = 'HEAD', routing, jobs } = options;
   if (!isExecutionMode(executionMode) || !isBranchRetention(keepBranches)) throw new Error('Invalid mission mode or branch retention');
   if (jobs.some(({ id }) => !id.trim()) || new Set(jobs.map(({ id }) => id)).size !== jobs.length) throw new Error('Invalid or duplicate mission job ID');
+  if (executionMode === 'headless' && jobs.some(({ worktree }) => worktree !== undefined)) {
+    throw new Error('External worktrees are not supported in headless mission execution');
+  }
   const repoRoot = await realpath(await gitWorktreeRoot(options.repoRoot));
   const cacheRoot = await canonicalPath(resolve(options.cacheRoot ?? resolveCacheRoot()));
   const runId = randomUUID();
@@ -377,7 +409,7 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
     : routeJobs(routing, jobs.map((job) => ({ ...job, role: 'review' }))).map(({ target }) => target);
   const preparedJobs: PreparedMissionJob[] = [];
   const created: ReturnType<typeof jobPaths>[] = [];
-  await ensureDir(worktreeDir);
+  if (jobs.some(({ worktree }) => worktree === undefined)) await ensureDir(worktreeDir);
   return withRepositoryWorktrees(cacheRoot, repoRoot, async () => {
     try {
       for (const [index, { job, target }] of builders.entries()) {
@@ -387,10 +419,16 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
         const sourceCwd = await realpath(resolve(repoRoot, job.cwd ?? '.'));
         if (!isWithin(sourceCwd, repoRoot)) throw new Error(`Mission job ${job.id} cwd is outside the repository`);
         const folder = relative(repoRoot, sourceCwd);
-        const paths = jobPaths(cacheRoot, runId, index);
-        await execGit(repoRoot, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-b', paths.branchName, paths.worktreePath, baseSha]);
-        created.push(paths);
-        const policy = await options.resolveJobPolicy?.(paths.worktreePath) ?? options.policy;
+        let jobLocation: { readonly branchName: string; readonly worktreePath: string; readonly worktreeOwnership: WorktreeOwnership };
+        if (job.worktree !== undefined) {
+          jobLocation = await resolveExternalJobWorktree(repoRoot, job.worktree, baseSha, job.id);
+        } else {
+          const paths = jobPaths(cacheRoot, runId, index);
+          await execGit(repoRoot, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-b', paths.branchName, paths.worktreePath, baseSha]);
+          created.push(paths);
+          jobLocation = { ...paths, worktreeOwnership: 'vega' };
+        }
+        const policy = await options.resolveJobPolicy?.(jobLocation.worktreePath) ?? options.policy;
         const gateCommands: MissionGateCommand[] = [{ kind: 'check' }];
         const mode = options.testMode ?? (policy?.tests.unit === undefined ? undefined : 'unit');
         if (mode !== undefined) {
@@ -398,8 +436,8 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
         }
         gateCommands.push(...requiredWorkflows(repoRoot, policy?.workflows ?? []));
         preparedJobs.push({
-          jobId: job.id, ...paths, baseSha, builderTarget: target, verifierTarget,
-          ...await preparedPrompts(job, options, policy, { repoRoot, worktreePath: paths.worktreePath }, folder ? `Focus on ${folder} within the worktree.` : ''),
+          jobId: job.id, ...jobLocation, baseSha, builderTarget: target, verifierTarget,
+          ...await preparedPrompts(job, options, policy, { repoRoot, worktreePath: jobLocation.worktreePath }, folder ? `Focus on ${folder} within the worktree.` : ''),
           gateCommands,
         });
       }
@@ -774,6 +812,7 @@ async function openDraftPullRequest(request: DraftPrRequest): Promise<string> {
 }
 
 async function removeFinalizedWorktree(run: PreparedMissionRun, job: PreparedMissionJob, retained: boolean): Promise<void> {
+  if (job.worktreeOwnership === 'external') return;
   if ((await registeredWorktreePaths(run.repoRoot)).includes(job.worktreePath)) {
     if (await canonicalPath(job.worktreePath) !== job.worktreePath) throw new Error(`Mission worktree moved: ${job.worktreePath}`);
     await execGit(run.repoRoot, ['worktree', 'remove', '--force', '--', job.worktreePath]);
@@ -833,7 +872,7 @@ export async function finalizeMissionJob(options: FinalizeMissionJobOptions): Pr
         outcome: {
           runId, jobId, branchName, baseSha, verdict: options.verdict, summary: options.summary, blockingReasons,
           gateSummary: summarizeGateChecks(gate),
-          branchRetained: run.keepBranches === 'all' || (approved && run.keepBranches === 'verified-only'),
+          branchRetained: job.worktreeOwnership === 'external' || run.keepBranches === 'all' || (approved && run.keepBranches === 'verified-only'),
           ...(commitSha === undefined ? {} : { commitSha, headSha: commitSha }),
         },
       };

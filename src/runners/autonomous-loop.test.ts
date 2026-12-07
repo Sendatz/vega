@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
@@ -541,4 +541,70 @@ test('default agent dispatcher strips receipt signing keys from child environmen
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
   assert.equal(report.jobs[0]?.attempts[0]?.execution.stdout.trim(), '[false,false,false]');
+});
+
+test('mission prepare attaches to an external orchestrator worktree without creating or removing it', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const root = dirname(repoRoot);
+  const externalWorktree = join(root, 'orca-worktree');
+  await execGit(repoRoot, ['worktree', 'add', '-b', 'feat/external-worker', externalWorktree, 'HEAD']);
+  t.after(async () => {
+    await execGit(repoRoot, ['worktree', 'remove', '--force', '--', externalWorktree]).catch(() => undefined);
+    await execGit(repoRoot, ['branch', '-D', '--', 'feat/external-worker']).catch(() => undefined);
+  });
+
+  const prepared = await prepareMission({
+    repoRoot, cacheRoot, routing, executionMode: 'orchestrator-native', keepBranches: 'none',
+    jobs: [{ id: 'ext-1', role: 'implement', prompt: 'Add feature', worktree: externalWorktree }],
+  });
+  const [job] = prepared.jobs;
+  assert.ok(job);
+  assert.equal(job.worktreeOwnership, 'external');
+  assert.equal(job.branchName, 'feat/external-worker');
+  assert.equal(job.worktreePath, await realpath(externalWorktree));
+  await assert.rejects(readdir(join(cacheRoot, 'worktrees', 'mission', prepared.runId)), { code: 'ENOENT' });
+
+  await writeFile(join(externalWorktree, 'feature.txt'), 'implemented\n');
+  const gate = await runMissionGate({
+    runId: prepared.runId, jobId: job.jobId, cacheRoot,
+    gateVerifier: async () => ({ passed: true, summary: 'clean' }),
+  });
+  assert.equal(gate.status, 'pass');
+
+  const outcome = await finalizeMissionJob({
+    runId: prepared.runId, jobId: job.jobId, cacheRoot,
+    ownerId: 'opencode', verifierId: 'claude', verdict: 'approve', summary: 'Verified externally',
+  });
+  assert.equal(outcome.branchRetained, true);
+  assert.equal(outcome.branchName, 'feat/external-worker');
+  assert.ok(outcome.commitSha);
+  assert.equal(await readFile(join(externalWorktree, 'feature.txt'), 'utf8'), 'implemented\n');
+  assert.match(await execGit(repoRoot, ['branch', '--list', 'feat/external-worker']), /feat\/external-worker/);
+
+  const rejectedRun = await prepareMission({
+    repoRoot, cacheRoot, routing, executionMode: 'orchestrator-native', keepBranches: 'none',
+    jobs: [{ id: 'ext-2', role: 'implement', prompt: 'Reject check', worktree: externalWorktree }],
+  });
+  const rejected = await finalizeMissionJob({
+    runId: rejectedRun.runId, jobId: 'ext-2', cacheRoot,
+    verdict: 'reject', summary: 'Needs rework',
+  });
+  assert.equal(rejected.branchRetained, true);
+  assert.equal(await readFile(join(externalWorktree, 'feature.txt'), 'utf8'), 'implemented\n');
+
+  await assert.rejects(prepareMission({
+    repoRoot, cacheRoot, routing, executionMode: 'headless',
+    jobs: [{ id: 'bad-headless', role: 'implement', worktree: externalWorktree }],
+  }), /headless/i);
+
+  const otherRepo = join(root, 'other-repo');
+  await mkdir(otherRepo);
+  await execGit(otherRepo, ['init', '-q', '-b', 'main']);
+  await writeFile(join(otherRepo, 'a.txt'), 'a\n');
+  await execGit(otherRepo, ['add', '.']);
+  await execGit(otherRepo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-q', '-m', 'init']);
+  await assert.rejects(prepareMission({
+    repoRoot, cacheRoot, routing, executionMode: 'orchestrator-native',
+    jobs: [{ id: 'wrong-repo', role: 'implement', worktree: otherRepo }],
+  }), /different repository/i);
 });

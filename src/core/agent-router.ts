@@ -49,6 +49,7 @@ export interface AgentJobSpec {
   readonly role: string;
   readonly prompt?: string;
   readonly cwd?: string;
+  readonly worktree?: string;
 }
 
 export interface ResolvedAgentAssignment {
