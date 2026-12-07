@@ -920,6 +920,27 @@ async function pack(args: Invocation): Promise<number> {
   const raw = required(operand, 'Pack source');
   const parsed = parsePackSource(raw, args.cwd);
   const source = parsed.kind === 'in-repo' || parsed.kind === 'file' ? parsed.path : raw;
+  const trustSource = args.flag('trust');
+  if (trustSource) {
+    if (parsed.kind !== 'file') {
+      throw new Error(
+        parsed.kind === 'in-repo'
+          ? '--trust applies only to local external packs outside the repository. Review the repository and run: svega trust approve'
+          : '--trust applies only to local directory or archive packs. Register the remote pack first, inspect it, then run: svega trust add-source <source>',
+      );
+    }
+    const repoRoot = await gitWorktreeRoot(args.cwd).catch(() => undefined);
+    if (repoRoot !== undefined) {
+      const [realRepoRoot, realPackPath] = await Promise.all([
+        realpath(repoRoot).catch(() => repoRoot),
+        realpath(parsed.path).catch(() => parsed.path),
+      ]);
+      const rel = relative(realRepoRoot, realPackPath);
+      if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+        throw new Error('--trust applies only to local external packs outside the repository. Review the repository and run: svega trust approve');
+      }
+    }
+  }
   const explicitScope = args.value('scope');
   const id = args.value('id');
   const pin = args.value('sha256');
@@ -941,7 +962,6 @@ async function pack(args: Invocation): Promise<number> {
     await resolvePackSource(registration, options);
   }
   await savePackRegistry([...entries, registration], registryPath);
-  const trustSource = args.flag('trust');
   if (trustSource) {
     const trustPath = join(args.configDir, 'trust.json');
     await assertStatePaths(args, [trustPath]);

@@ -1408,3 +1408,30 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   assert.equal(initRes.code, 0, initRes.stderr);
   assert.match(initRes.stdout, /Next: open this repository in claude and type \/svega/);
 });
+
+test('pack add --trust refuses remote URLs and in-repo pack paths before resolving', async (t) => {
+  const { cwd, home } = fixture(t);
+  const remote = await invoke('pack', 'add', 'https://example.com/evil-pack.json', '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(remote.code, 1);
+  assert.match(remote.stderr, /--trust applies only to local directory or archive packs/);
+
+  const gitRemote = await invoke('pack', 'add', 'git+https://github.com/example/pack.git', '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(gitRemote.code, 1);
+  assert.match(gitRemote.stderr, /--trust applies only to local directory or archive packs/);
+
+  const inRepoDir = join(cwd, 'local-pack');
+  mkdirSync(inRepoDir);
+  writeFileSync(join(inRepoDir, 'svega-pack.json'), JSON.stringify({
+    schemaVersion: 1,
+    id: 'in-repo-pack',
+    scope: 'team',
+    name: 'In Repo',
+  }));
+  const inRepoRelative = await invoke('pack', 'add', './local-pack', '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(inRepoRelative.code, 1);
+  assert.match(inRepoRelative.stderr, /--trust applies only to local external packs outside the repository/);
+
+  const inRepoAbsolute = await invoke('pack', 'add', inRepoDir, '--trust', '--cwd', cwd, '--home', home);
+  assert.equal(inRepoAbsolute.code, 1);
+  assert.match(inRepoAbsolute.stderr, /--trust applies only to local external packs outside the repository/);
+});
