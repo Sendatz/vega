@@ -104,7 +104,7 @@ svega verify                          # パック同梱の Playwright 検証を�
 svega formal                          # Quint モデル検証と対象ファイルのドリフト検出
 ```
 
-新しいパックの作成は `/svega-pack` スキル、保護ルールの事前テストは `svega pack test-guard` を使います。[Policy Pack テンプレート（英語）](skills/svega-pack/references/pack-templates.md)
+新しいパックの作成は `/svega set up`、保護ルールの事前テストは `svega pack test-guard` を使います。[Policy Pack テンプレート（英語）](skills/svega/references/pack-templates.md)
 
 ### Level 3 — 自律 Builder / Verifier ループ＆自己進化
 
@@ -115,7 +115,7 @@ svega formal                          # Quint モデル検証と対象ファイ�
 - **30 秒運用ブリーフ (`svega fleet ketchup`)**. ワークツリー横断で、停滞ワーカー・判定結果・リバート率・初回通過率を一覧します。
 - **自己進化 (`svega evolve`)**. リバート・修正コミット・失敗記録から再発ミスを掘り起こし、Policy Pack のルールへ定着させ、不要になった指示文を整理します。
 
-詳細は [Inverted Pyramid Autopilot 手順（英語）](skills/svega-autopilot/SKILL.md) と [自己進化手順（英語）](skills/svega-evolve/SKILL.md) を参照してください。
+詳細は [Inverted Pyramid Autopilot 手順（英語）](skills/svega/playbooks/fleet.md) と [自己進化手順（英語）](skills/svega/playbooks/evolve.md) を参照してください。
 
 ---
 
@@ -152,7 +152,7 @@ svega check     # リポジトリを汚さずに現在の Git 差分を検証
 ```
 
 ```text
-/svega-pack ~/.config/svega/packs/my-team にチーム用 Policy Pack を作成してください。.github/workflows と db/migrations の編集を enforce: locked で保護し、破壊的なデプロイコマンドを遮断するルールを提案してください。
+/svega set up ~/.config/svega/packs/my-team にチーム用 Policy Pack を作成してください。.github/workflows と db/migrations の編集を enforce: locked で保護し、破壊的なデプロイコマンドを遮断するルールを提案してください。
 ```
 
 ---
@@ -179,8 +179,8 @@ svega check     # リポジトリを汚さずに現在の Git 差分を検証
 - [セキュリティポリシーと脆弱性の非公開報告（英語）](SECURITY.md)
 - [コントリビューションガイド（英語）](CONTRIBUTING.md)
 - [変更履歴（英語）](CHANGELOG.md)
-- [Policy Pack 作成・テンプレート（英語）](skills/svega-pack/references/pack-templates.md)
-- [Inverted Pyramid Autopilot 手順（英語）](skills/svega-autopilot/SKILL.md)
-- [自己進化手順（英語）](skills/svega-evolve/SKILL.md)
+- [Policy Pack 作成・テンプレート（英語）](skills/svega/references/pack-templates.md)
+- [Inverted Pyramid Autopilot 手順（英語）](skills/svega/playbooks/fleet.md)
+- [自己進化手順（英語）](skills/svega/playbooks/evolve.md)
 
 `@sendatz/vega` は Apache License, Version 2.0 ([LICENSE](LICENSE)) で公開されています。
