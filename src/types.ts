@@ -725,3 +725,187 @@ export interface PromoteResult {
   readonly dropped: readonly string[];
   readonly warnings: readonly string[];
 }
+
+export type WorkKind = 'bug' | 'change';
+
+export type WorkStage =
+  | 'framed'
+  | 'repro-verified'
+  | 'building'
+  | 'gated'
+  | 'verified'
+  | 'merged'
+  | 'stopped';
+
+export type OpenWorkStage = Exclude<WorkStage, 'merged' | 'stopped'>;
+
+export interface WorkBinding {
+  readonly ownership: 'vega' | 'external';
+  readonly worktreeRoot: string;
+  readonly branch: string;
+  readonly baseRef: string;
+  readonly baseSha: string;
+}
+
+export interface ReproProof {
+  readonly command: readonly string[];
+  readonly exitCode: number;
+  readonly stdoutDigest: string;
+  readonly stderrDigest: string;
+  readonly baseSha: string;
+  readonly expectation: 'fail' | 'pass';
+  readonly isolated: boolean;
+  readonly durationMs: number;
+  readonly ranAt: string;
+}
+
+export interface GateProof {
+  readonly headSha: string;
+  readonly treeSha: string;
+  readonly baseSha: string;
+  readonly policyHash: string;
+  readonly summary: string;
+  readonly checks: readonly { readonly tool: string; readonly status: 'pass' | 'skip' }[];
+  readonly testMode?: string;
+  readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
+  readonly ranAt: string;
+}
+
+export interface GateFailure {
+  readonly headSha: string;
+  readonly failing: readonly string[];
+  readonly ranAt: string;
+}
+
+export interface WorkVerdictRef {
+  readonly prRef: string;
+  readonly verifierId: string;
+  readonly decision: 'pass' | 'pass-notes';
+  readonly headSha: string;
+  readonly patchId: string;
+  readonly recordedAt: string;
+}
+
+export interface WorkLanding {
+  readonly prNumber: number;
+  readonly mode: 'full' | 'stack';
+  readonly mergeCommitSha?: string;
+  readonly mergedAt: string;
+}
+
+export interface WorkEvent {
+  readonly at: string;
+  readonly from: WorkStage | 'none';
+  readonly to: WorkStage;
+  readonly cause: 'add' | 'repro' | 'gate' | 'verdict' | 'land' | 'stop' | 'observed';
+  readonly note?: string;
+}
+
+export interface WorkActiveRun {
+  readonly kind: 'repro' | 'gate';
+  readonly pid: number;
+  readonly token: string;
+  readonly startedAt: string;
+}
+
+interface WorkCore {
+  readonly id: string;
+  readonly title: string;
+  readonly contract?: string;
+  readonly ownerId: string;
+  readonly model?: string;
+  readonly binding: WorkBinding;
+  readonly pr?: number;
+  readonly rebases: number;
+  readonly failedVerdicts: number;
+  readonly reproAttempts: number;
+  readonly activeRun?: WorkActiveRun;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly history: readonly WorkEvent[];
+}
+
+type FramedWorkProof =
+  | { readonly kind: 'bug'; readonly repro: ReproProof }
+  | { readonly kind: 'change'; readonly repro?: ReproProof };
+
+export type WorkItem =
+  | (WorkCore & { readonly stage: 'framed'; readonly kind: 'bug' })
+  | (WorkCore & { readonly stage: 'framed'; readonly kind: 'change'; readonly repro?: ReproProof })
+  | (WorkCore & { readonly stage: 'repro-verified'; readonly kind: 'bug'; readonly repro: ReproProof })
+  | (WorkCore & FramedWorkProof & {
+      readonly stage: 'building';
+      readonly lastGate?: GateFailure;
+      readonly lastVerdict?: { readonly verifierId: string; readonly summary: string; readonly at: string };
+    })
+  | (WorkCore & FramedWorkProof & { readonly stage: 'gated'; readonly gate: GateProof })
+  | (WorkCore & FramedWorkProof & {
+      readonly stage: 'verified';
+      readonly gate: GateProof;
+      readonly verdict: WorkVerdictRef;
+      readonly landingPending?: { readonly status: 'queued' | 'pending-auto-merge'; readonly at: string };
+    })
+  | (WorkCore & FramedWorkProof & {
+      readonly stage: 'merged';
+      readonly gate: GateProof;
+      readonly verdict: WorkVerdictRef;
+      readonly landing: WorkLanding;
+    })
+  | (WorkCore & {
+      readonly stage: 'stopped';
+      readonly kind: WorkKind;
+      readonly stoppedFrom: OpenWorkStage;
+      readonly stop: { readonly reason: StopTheLineReason; readonly note: string; readonly at: string };
+    });
+
+export interface WorkStore {
+  readonly version: 1;
+  readonly updatedAt: string;
+  readonly nextSeq: number;
+  readonly items: readonly WorkItem[];
+}
+
+export interface WorkRemotePr {
+  readonly number: number;
+  readonly state: 'open' | 'closed' | 'merged';
+  readonly headSha: string;
+  readonly ci: 'passing' | 'failing' | 'pending' | 'none';
+  readonly mergeCommitSha?: string;
+  readonly mergedAt?: string;
+}
+
+export type WorkRemoteObservation =
+  | { readonly available: false; readonly reason: string }
+  | { readonly available: true; readonly pr?: WorkRemotePr };
+
+export interface WorkObservation {
+  readonly worktreeExists: boolean;
+  readonly branchHeadSha?: string;
+  readonly clean?: boolean;
+  readonly headIsAncestorOfTrunk?: boolean;
+  readonly verdictValid?: { readonly valid: boolean; readonly carriedByPatchId: boolean; readonly reason: string };
+  readonly remote: WorkRemoteObservation;
+}
+
+export interface WorkNext {
+  readonly id: string;
+  readonly stage: WorkStage;
+  readonly actor: 'owner' | 'verifier' | 'lander' | 'none';
+  readonly action: string;
+  readonly command?: string;
+  readonly kickoff?: string;
+}
+
+export interface WorkMetrics {
+  readonly byStage: Readonly<Record<WorkStage, number>>;
+  readonly openCount: number;
+  readonly mergedCount: number;
+  readonly stoppedCount: number;
+  readonly firstPassVerified: number;
+  readonly totalVerifiedOrMerged: number;
+  readonly firstPassVerifyRate?: number;
+  readonly strongReproCount: number;
+  readonly totalBugsPastFramed: number;
+  readonly medianFramedToMergedMs?: number;
+  readonly staleGateCount: number;
+}

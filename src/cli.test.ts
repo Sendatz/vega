@@ -1373,7 +1373,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   assert.equal(allHelpJson.code, 0, allHelpJson.stderr);
   const helpData = JSON.parse(allHelpJson.stdout);
   assert.equal(helpData.primary.length, 7);
-  assert.equal(helpData.commands.length, 36);
+  assert.equal(helpData.commands.length, 37);
 
   const allHelpText = await invoke('help', '--all', '--cwd', outside, '--home', home);
   assert.equal(allHelpText.code, 0, allHelpText.stderr);
