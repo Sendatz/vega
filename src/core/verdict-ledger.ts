@@ -667,6 +667,27 @@ async function loadLegacyVerdictRoots(path: string): Promise<readonly string[]> 
   return roots;
 }
 
+export async function loadSharedVerdictLedgerReadOnly(
+  ledgerPath: string,
+  legacyPaths: readonly { readonly root: string; readonly ledger: string }[],
+): Promise<{ readonly records: readonly VerdictRecord[]; readonly legacyRoots: readonly string[] }> {
+  const [records, legacyRoots, snapshots] = await Promise.all([
+    loadVerdictLedger(ledgerPath),
+    loadLegacyVerdictRoots(legacyVerdictRootsPath(ledgerPath)),
+    Promise.all(legacyPaths.map(async ({ root, ledger }) => ({ root, records: await loadVerdictLedger(ledger) }))),
+  ]);
+  const sourceRoots = snapshots.filter(({ records: entries }) => entries.length > 0).map(({ root }) => root);
+  const legacy = snapshots.flatMap(({ records: entries }) => entries)
+    .sort((left, right) => left.recordedAt.localeCompare(right.recordedAt));
+  const byPr = new Map(legacy.map((record) => [verdictPrKey(record.prRef), record]));
+  const existing = new Set(records.map(({ prRef }) => verdictPrKey(prRef)));
+  const additions = [...byPr].filter(([prRef]) => !existing.has(prRef)).map(([, record]) => record);
+  return {
+    records: [...records, ...additions],
+    legacyRoots: [...new Set([...legacyRoots, ...sourceRoots])],
+  };
+}
+
 export async function loadSharedVerdictLedger(ledgerPath: string, legacyPaths: readonly { root: string; ledger: string }[]) {
   const snapshots = await Promise.all(legacyPaths.map(async ({ root, ledger }) => ({ root, records: await loadVerdictLedger(ledger) })));
   const sourceRoots = snapshots.filter(({ records }) => records.length > 0).map(({ root }) => root);

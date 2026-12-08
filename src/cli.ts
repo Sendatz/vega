@@ -7,8 +7,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import type { ParseArgsOptionsConfig } from 'node:util';
-import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
-import { evaluateHookEvent, parseHookPayload } from './adapters/hook-bridge.js';
+import { ALL_HARNESSES, detectInstalledHarnesses, harnessHookEvents, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
+import { evaluateHookEvent, parseHookPayload, parseSessionStartCwd, renderHookVerdict, renderSessionStart, scopePolicyForHook } from './adapters/hook-bridge.js';
+import type { SessionStartHarness } from './adapters/hook-bridge.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './adapters/schedules.js';
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
@@ -27,15 +28,18 @@ import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaul
   saveFleetStore, transitionFleetStage, upsertFleetItem } from './core/fleet.js';
 import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, execGit, gitWorktreeRoot } from './core/git.js';
-import { evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
+import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
+import type { PullRequestSelector } from './core/guard-engine.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import { evaluateLandingGuard } from './core/landing-guard.js';
+import type { ResolvedPullRequest } from './core/landing-guard.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, formatMorningDigestText,
   loadCandidates, readOutcomeTrail, resolveOutcomeDir, saveCandidates } from './core/outcome-trail.js';
 import { buildBootstrapManifest, derivePackId, formatBootstrapText, scanRepository, validatePackId } from './core/pack-bootstrap.js';
 import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
-  resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
+  resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PolicyPackEntry } from './core/policy-pack.js';
@@ -68,7 +72,7 @@ import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
-  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
+  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
 import type { BootstrapSelection, BootstrapState, ChangedScope, GateSeverity, LandingAction, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
   RawCheckOutput, StackId, TestRunMode, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
@@ -401,7 +405,7 @@ const commands = {
     group: 'automation',
   },
   hook: {
-    usage: '<claude|codex|cursor|build|gemini>',
+    usage: '<claude|codex|cursor|build|gemini> | session-start <claude|codex|gemini>',
     options: {},
     summary: 'Harness hook entry point',
     group: 'plumbing',
@@ -514,10 +518,16 @@ async function init(args: Invocation): Promise<number> {
   const agentsPath = join(args.configDir, 'agents.json');
   const routing = detectedRouting(args);
   if (args.flag('dry-run')) {
-    args.print({ dryRun: true, config: updated, configPath, harnesses, routing },
-      `Svega init dry-run
-  Config ${configPath}
-  Harnesses ${harnesses.join(', ') || 'none detected'}`);
+    const hookEvents = Object.fromEntries(harnesses.map((harness) => [harness, harnessHookEvents(harness)]));
+    const eventLines = harnesses.map((harness) => {
+      const events = harnessHookEvents(harness);
+      return `  Hook ${harness}: ${events.join(', ') || 'provider'}`;
+    });
+    args.print({ dryRun: true, config: updated, configPath, harnesses, hookEvents, routing },
+      [`Svega init dry-run`,
+        `  Config ${configPath}`,
+        `  Harnesses ${harnesses.join(', ') || 'none detected'}`,
+        ...eventLines].join('\n'));
     return 0;
   }
   await assertStatePaths(args, [configPath, agentsPath]);
@@ -758,7 +768,8 @@ async function missionPackRegistration(registration: PackRegistration, repoRoot:
 }
 
 async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof repository>>, files?: readonly string[],
-  mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean }) {
+  mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean },
+  readOnly = false) {
   const { root, global, overlay, stack, name, org, dependencies } = repo;
   const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
   const sourceOptions = { ...packResolverOptions(args, root), offline: true };
@@ -776,7 +787,7 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
     if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
     const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
     const directory = mission?.forPreparation && repoLocal ? await readWorktreeDirectoryPack(source.source, root) : undefined;
-    const resolved = directory ?? await resolvePackSource(source, sourceOptions);
+    const resolved = directory ?? await (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions));
     return { ...resolved, registration, repoLocal };
   }));
   const matchFiles = files ?? (resolved.some(({ manifest }) => manifest.match?.files?.length)
@@ -1918,8 +1929,8 @@ function amount(value: string, label: string): number {
   return number;
 }
 
-async function autopilotState(args: Invocation) {
-  const root = await repoRoot(args.cwd);
+async function autopilotState(args: Invocation, cwd = args.cwd) {
+  const root = await repoRoot(cwd);
   const [repoCommonDir, registered] = await Promise.all([gitCommonDir(root), execGit(root, ['worktree', 'list', '--porcelain', '-z'])]);
   const checkouts = registered.split('\0').filter((field) => field.startsWith('worktree ')).map((field) => field.slice(9));
   const roots = [...new Set(await Promise.all([root, ...checkouts].map(prospectivePath)))].sort();
@@ -4095,22 +4106,212 @@ async function assertHarnessPaths(args: Invocation): Promise<void> {
   await assertStatePaths(args, paths);
 }
 
+const SESSION_START_NUDGE_LINE = 'Vega: no Policy Pack applies here. The gate covers only built-in checks. Type /svega to set one up.';
+const SESSION_START_DEADLINE_MS = 2_000;
+const LANDING_GUARD_DEADLINE_MS = 5_000;
+const GH_PR_VIEW_TIMEOUT_MS = 3_000;
+
+async function readStreamText(stream: AsyncIterable<string | Uint8Array>): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  for await (const data of stream) chunks.push(typeof data === 'string' ? Buffer.from(data) : data);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function normalizedPolicyHash(
+  root: string,
+  repoCommonDir: string,
+  resolved: PolicyResolution,
+): string {
+  const { policy, entries } = resolved;
+  const checkoutPolicy = entries.some(({ packDir }) => packDir === root);
+  const packDir = checkoutPolicy ? join(repoCommonDir, '.svega-worktree') : root;
+  return computeConfigHash(packDir === root
+    ? policy
+    : mergeResolvedPolicy(entries.map((entry) => entry.packDir === root ? { ...entry, packDir } : entry), policy.policyPreset));
+}
+
+function resolvePullRequestViaGh(
+  root: string,
+  env: NodeJS.ProcessEnv,
+): (selector: PullRequestSelector) => Promise<ResolvedPullRequest | undefined> {
+  return async (selector) => {
+    const targetArgs = selector.type === 'number'
+      ? [String(selector.number)]
+      : selector.type === 'branch'
+        ? [selector.branch]
+        : [];
+    const args = ['pr', 'view', ...targetArgs, '--json', 'number,headRefName,baseRefName,headRefOid'];
+    return new Promise((resolvePromise) => {
+      execFile('gh', args, { cwd: root, env, timeout: GH_PR_VIEW_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+        if (error !== null) {
+          resolvePromise(undefined);
+          return;
+        }
+        try {
+          const parsed: unknown = JSON.parse(stdout);
+          if (!isRecord(parsed)
+            || typeof parsed.number !== 'number' || !Number.isSafeInteger(parsed.number) || parsed.number <= 0
+            || typeof parsed.headRefName !== 'string' || !parsed.headRefName.trim()
+            || typeof parsed.baseRefName !== 'string' || !parsed.baseRefName.trim()) {
+            resolvePromise(undefined);
+            return;
+          }
+          const headSha = typeof parsed.headRefOid === 'string' && parsed.headRefOid.trim() ? parsed.headRefOid.trim() : undefined;
+          resolvePromise({
+            number: parsed.number,
+            headBranch: parsed.headRefName.trim(),
+            baseBranch: parsed.baseRefName.trim(),
+            ...(headSha === undefined ? {} : { headSha }),
+          });
+        } catch {
+          resolvePromise(undefined);
+        }
+      });
+    });
+  };
+}
+
+async function hookSessionStart(args: Invocation): Promise<number> {
+  const stdout = args.io.stdout ?? process.stdout;
+  const rawHarness = args.positionals[1];
+  const validHarness: SessionStartHarness | undefined = rawHarness === 'claude' || rawHarness === 'codex' || rawHarness === 'gemini'
+    ? rawHarness
+    : undefined;
+  const emit = (line: string | undefined): 0 => {
+    if (validHarness !== undefined) {
+      const rendered = renderSessionStart(validHarness, line);
+      if (rendered !== undefined) write(stdout, rendered);
+    }
+    return 0;
+  };
+  if (validHarness === undefined || args.env.SVEGA_SESSION_NUDGE === 'off') return emit(undefined);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<undefined>((resolvePromise) => {
+    timer = setTimeout(() => resolvePromise(undefined), SESSION_START_DEADLINE_MS);
+  });
+  try {
+    const evaluate = async (): Promise<string | undefined> => {
+      const rawJson = args.io.stdin !== undefined
+        ? await readStreamText(args.io.stdin)
+        : process.stdin.isTTY
+          ? ''
+          : await readStreamText(process.stdin);
+      const eventCwd = parseSessionStartCwd(rawJson);
+      const targetCwd = eventCwd === undefined ? args.cwd : resolve(args.cwd, eventCwd);
+      const root = await repoRoot(targetCwd).catch(() => undefined);
+      if (root === undefined) return undefined;
+      const repo = await repository(args, root);
+      const resolved = await resolvePolicy(args, repo, undefined, undefined, true);
+      const readiness = readinessFor(repo, resolved, undefined, []);
+      return readiness.level === 'bare' ? SESSION_START_NUDGE_LINE : undefined;
+    };
+    const line = await Promise.race([evaluate(), timeout]);
+    return emit(line);
+  } catch {
+    return emit(undefined);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function hook(args: Invocation): Promise<number> {
+  if (args.positionals[0] === 'session-start') return hookSessionStart(args);
   const harness = choose(required(args.positionals[0], 'Hook harness'), ['claude', 'codex', 'cursor', 'build', 'gemini'], 'Hook harness');
   const stdout = args.io.stdout ?? process.stdout;
   const stderr = args.io.stderr ?? process.stderr;
   try {
-    const chunks: Uint8Array[] = [];
-    for await (const data of args.io.stdin ?? process.stdin) chunks.push(typeof data === 'string' ? Buffer.from(data) : data);
-    const rawJson = Buffer.concat(chunks).toString('utf8');
+    const rawJson = await readStreamText(args.io.stdin ?? process.stdin);
     const event = parseHookPayload(harness, rawJson);
     const cwd = resolve(args.cwd, event?.cwd ?? '.');
     const root = event === undefined ? undefined : await repoRoot(cwd).catch(() => undefined);
     const repo = root === undefined ? undefined : await repository(args, root);
-    const policy = repo === undefined ? mergePolicyPacks([]) : (await resolvePolicy(args, repo)).policy;
+    const resolvedPolicy = repo === undefined ? undefined : await resolvePolicy(args, repo);
+    const policy = resolvedPolicy === undefined ? mergePolicyPacks([]) : resolvedPolicy.policy;
     const result = evaluateHookEvent({
       harness, rawJson, policy, fallbackCwd: args.cwd, ...(repo === undefined ? {} : { scopeConfig: repo.projects.config }),
     });
+    if (!result.allow) {
+      if (args.flag('json')) args.print(result);
+      else if (result.stdout !== undefined) write(stdout, result.stdout);
+      if (result.stderr !== undefined) write(stderr, result.stderr);
+      return result.exitCode;
+    }
+
+    if (event?.kind === 'bash') {
+      const intents = detectLandingCommands(event.command);
+      if (intents.length > 0 && (policy.landing?.enabled === true || intents.some((intent) => intent.gitDir !== undefined))) {
+        const effectivePolicy = repo === undefined || !policy.landing?.enabled
+          ? policy
+          : (scopePolicyForHook(cwd, repo.root, policy, repo.projects.config) ?? policy);
+        for (const intent of intents) {
+          let targetRepo = repo;
+          let targetResolved = resolvedPolicy;
+          let targetPolicy = effectivePolicy;
+          if (intent.gitDir !== undefined) {
+            const intentCwd = resolve(cwd, intent.gitDir);
+            const intentRoot = await repoRoot(intentCwd).catch(() => undefined);
+            if (intentRoot === undefined) continue;
+            targetRepo = await repository(args, intentRoot);
+            targetResolved = await resolvePolicy(args, targetRepo);
+            targetPolicy = scopePolicyForHook(intentCwd, targetRepo.root, targetResolved.policy, targetRepo.projects.config)
+              ?? targetResolved.policy;
+          }
+          const landingRule = targetPolicy.landing;
+          if (targetRepo === undefined || targetResolved === undefined || landingRule === undefined || !landingRule.enabled) {
+            continue;
+          }
+          let ledger: readonly VerdictRecord[];
+          let workItems: readonly WorkItem[];
+          let policyHash: string;
+          try {
+            const state = await autopilotState(args, targetRepo.root);
+            const [sharedLedger, workStore] = await Promise.all([
+              loadSharedVerdictLedgerReadOnly(state.ledger, state.legacy),
+              loadWorkStore(defaultWorkStorePath(state.evidenceDir)).catch(() => undefined),
+            ]);
+            ledger = sharedLedger.records;
+            workItems = workStore?.items ?? [];
+            policyHash = normalizedPolicyHash(targetRepo.root, state.repoCommonDir, targetResolved);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const failClosed = renderHookVerdict(harness, {
+              action: 'block',
+              reason: `Could not verify landing evidence: ${message}.`,
+              suggestedCommand: 'svega work status',
+              ruleId: 'landing/required',
+              origin: landingRule.origin,
+              locked: landingRule.enforce === 'locked',
+            });
+            if (args.flag('json')) args.print(failClosed);
+            else if (failClosed.stdout !== undefined) write(stdout, failClosed.stdout);
+            if (failClosed.stderr !== undefined) write(stderr, failClosed.stderr);
+            return failClosed.exitCode;
+          }
+          const repoSlug = targetRepo.org === undefined ? undefined : `${targetRepo.org}/${targetRepo.name}`;
+          const landingVerdict = await evaluateLandingGuard({
+            intent,
+            repoRoot: targetRepo.root,
+            ...(repoSlug === undefined ? {} : { repoSlug }),
+            rule: landingRule,
+            ledger,
+            workItems,
+            policyHash,
+            authPolicy: verdictAuthPolicy(args.env),
+            resolvePullRequest: resolvePullRequestViaGh(targetRepo.root, args.env),
+            deadlineMs: LANDING_GUARD_DEADLINE_MS,
+          });
+          if (landingVerdict.action === 'block') {
+            const blocked = renderHookVerdict(harness, landingVerdict);
+            if (args.flag('json')) args.print(blocked);
+            else if (blocked.stdout !== undefined) write(stdout, blocked.stdout);
+            if (blocked.stderr !== undefined) write(stderr, blocked.stderr);
+            return blocked.exitCode;
+          }
+        }
+      }
+    }
+
     if (args.flag('json')) args.print(result);
     else if (result.stdout !== undefined) write(stdout, result.stdout);
     if (result.stderr !== undefined) write(stderr, result.stderr);

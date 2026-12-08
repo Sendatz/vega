@@ -11,6 +11,14 @@ import { BUNDLED_SKILLS } from '../core/skill-ecosystem.js';
 
 export const ALL_HARNESSES = ['opencode', 'claude', 'codex', 'cursor', 'build', 'gemini', 'windsurf', 't3'] as const;
 export type SupportedHarness = typeof ALL_HARNESSES[number];
+export const SESSION_START_HARNESSES = ['claude', 'codex', 'gemini'] as const;
+export type SessionStartHarness = typeof SESSION_START_HARNESSES[number];
+
+const sessionStartSet: ReadonlySet<SupportedHarness> = new Set(SESSION_START_HARNESSES);
+
+export function isSessionStartHarness(harness: SupportedHarness): harness is SessionStartHarness {
+  return sessionStartSet.has(harness);
+}
 
 function harnessRoots(homeDir: string | undefined, env: NodeJS.ProcessEnv): Record<SupportedHarness, string> {
   const home = resolve(homeDir ?? (env.HOME || homedir()));
@@ -56,6 +64,7 @@ export interface HarnessStatus {
   readonly harness: SupportedHarness;
   readonly detected: boolean;
   readonly hookInstalled: boolean;
+  readonly sessionStartInstalled?: boolean;
   readonly hookMode: 'native' | 'provider';
   readonly hookPath?: string;
   readonly skillsInstalled: number;
@@ -134,9 +143,12 @@ function isSvegaExecutableName(executable: string): boolean {
 
 function isSvegaHookCommand(command: string, expectedTarget: string): boolean {
   const parsed = unquoteFirstShellToken(command);
-  if (parsed === undefined || !isSvegaExecutableName(parsed.executable)) return false;
+  if (parsed === undefined || !isSvegaExecutableName(parsed.executable) || !validHookTargets.has(expectedTarget)) {
+    return false;
+  }
   const parts = parsed.rest.split(/\s+/);
-  return parts.length === 2 && parts[0] === 'hook' && parts[1] === expectedTarget && validHookTargets.has(expectedTarget);
+  return (parts.length === 2 && parts[0] === 'hook' && parts[1] === expectedTarget)
+    || (parts.length === 3 && parts[0] === 'hook' && parts[1] === 'session-start' && parts[2] === expectedTarget);
 }
 
 function isPlainObject(value: unknown): value is JsonObject {
@@ -193,9 +205,12 @@ export const Svega = async ({ directory }) => ({
 
 function hookConfig(harness: SupportedHarness, root: string, bin: string): HookConfig | undefined {
   const command = `${quoteShell(bin)} hook ${harness === 'windsurf' ? 'claude' : harness}`;
-  const grouped = (event: string, matcher: string): HookRegistration => ({
-    event, entry: { matcher, hooks: [{ type: 'command', command }] },
+  const grouped = (event: string, matcher: string, hookCommand = command): HookRegistration => ({
+    event, entry: { matcher, hooks: [{ type: 'command', command: hookCommand }] },
   });
+  const sessionStartEvents = isSessionStartHarness(harness)
+    ? [grouped('SessionStart', 'startup', `${quoteShell(bin)} hook session-start ${harness}`)]
+    : [];
   switch (harness) {
     case 'opencode':
       return { kind: 'plugin', harness, path: join(root, 'plugins', 'svega-safety.js'), content: openCodePlugin(bin) };
@@ -206,12 +221,12 @@ function hookConfig(harness: SupportedHarness, root: string, bin: string): HookC
         kind: 'json',
         harness,
         path: join(root, harness === 'claude' ? 'settings.json' : harness === 'build' ? 'hooks/svega.json' : 'hooks.json'),
-        events: [grouped('PreToolUse', agentMatcher)],
+        events: [grouped('PreToolUse', agentMatcher), ...sessionStartEvents],
       };
     case 'gemini':
       return {
         kind: 'json', harness, path: join(root, 'settings.json'),
-        events: [grouped('BeforeTool', 'run_shell_command|write_file|replace')],
+        events: [grouped('BeforeTool', 'run_shell_command|write_file|replace'), ...sessionStartEvents],
       };
     case 'cursor':
       return {
@@ -226,6 +241,12 @@ function hookConfig(harness: SupportedHarness, root: string, bin: string): HookC
     case 't3':
       return undefined;
   }
+}
+
+export function harnessHookEvents(harness: SupportedHarness): readonly string[] {
+  const definition = hookConfig(harness, '.', 'svega');
+  if (definition === undefined) return [];
+  return definition.kind === 'plugin' ? ['tool.execute.before'] : definition.events.map(({ event }) => event);
 }
 
 function missing(error: unknown): boolean {
@@ -296,6 +317,19 @@ function installation(options: HarnessOptions) {
   };
 }
 
+function hasHookEvent(
+  config: Extract<HookConfig, { kind: 'json' }>,
+  eventName: string,
+  exactBin: boolean,
+): boolean {
+  const target = config.events.find(({ event }) => event === eventName);
+  if (target === undefined) return false;
+  const settings = readJson(config.path);
+  const hooks = object(settings?.hooks, 'hooks');
+  return entries(hooks, target.event).some((current) =>
+    isDeepStrictEqual(current, target.entry) || (!exactBin && isSvegaHookEntry(config.harness, current)));
+}
+
 function hasHook(config: HookConfig | undefined, exactBin: boolean): boolean {
   if (config === undefined) return false;
   if (config.kind === 'plugin') {
@@ -316,6 +350,9 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
       const path = join(roots[harness], 'skills', name);
       return skillOwnership(path, join(source, name)) ? [path] : [];
     });
+    const sessionStartInstalled = isSessionStartHarness(harness) && definition?.kind === 'json'
+      ? hasHookEvent(definition, 'SessionStart', exactBin)
+      : undefined;
     return {
       harness,
       detected: isInstalledHarness(harness, roots[harness], env),
@@ -323,6 +360,7 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
       hookInstalled: definition === undefined
         ? providerHarnesses.some((provider) => hasHook(config(provider), exactBin))
         : hasHook(definition, exactBin),
+      ...(sessionStartInstalled === undefined ? {} : { sessionStartInstalled }),
       ...(definition === undefined ? {} : { hookPath: definition.path }),
       skillsInstalled: skillPaths.length,
       skillPaths,
@@ -357,7 +395,8 @@ async function updateJsonHooks(
     return;
   }
 
-  const original = readJson(config.path);
+  const originalRaw = readText(config.path);
+  const original = originalRaw === undefined ? undefined : object(JSON.parse(originalRaw), config.path);
   const settings = { ...original };
   const hooks = object(settings.hooks, 'hooks');
   const owned = object(state?.events, 'installed hook events');
@@ -398,10 +437,12 @@ async function updateJsonHooks(
     const needsVersion = config.version !== undefined && settings.version === undefined;
     if (!changed && !stateChanged && !needsVersion) return;
     if (stateChanged || state !== undefined || changed) {
+      const savedOriginal = typeof state?.originalText === 'string' ? state.originalText : originalRaw;
       await writeJsonAtomic(statePath, {
         hadFile: state?.hadFile ?? (original !== undefined),
         hadHooks: state?.hadHooks ?? Object.hasOwn(settings, 'hooks'),
         addedVersion: state?.addedVersion ?? needsVersion,
+        ...(savedOriginal === undefined ? {} : { originalText: savedOriginal }),
         events: owned,
         owners: [...new Set([...owners, owner])],
       });
@@ -432,7 +473,15 @@ async function updateJsonHooks(
   if (!install && !Object.keys(settings).length && state?.hadFile === false) {
     await rm(config.path, { force: true });
   } else if ((install || original !== undefined) && !isDeepStrictEqual(original, settings)) {
-    await writeAtomic(config.path, JSON.stringify(settings, null, 2) + '\n');
+    let serialized = JSON.stringify(settings, null, 2) + '\n';
+    if (!install && typeof state?.originalText === 'string') {
+      try {
+        if (isDeepStrictEqual(settings, JSON.parse(state.originalText))) serialized = state.originalText;
+      } catch {
+        serialized = JSON.stringify(settings, null, 2) + '\n';
+      }
+    }
+    await writeAtomic(config.path, serialized);
   }
   if (!install) await rm(statePath, { force: true });
 }

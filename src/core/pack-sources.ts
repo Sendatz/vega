@@ -749,3 +749,48 @@ export async function resolvePackSource(
     await rm(stage, { recursive: true, force: true });
   }
 }
+
+export async function resolvePackSourceReadOnly(
+  registration: PackRegistration,
+  options: Pick<ResolvePackSourceOptions, 'cachePacksDir' | 'worktreeRoot'>,
+): Promise<ResolvedPackSource> {
+  const root = resolve(options.worktreeRoot ?? process.cwd());
+  const cache = await resolveProspectivePath(resolve(options.cachePacksDir));
+  if (isInside(await realpath(root), cache)) throw new Error('Pack cache must be outside the target worktree');
+  const source = parsePackSource(registration.source, root);
+  if (source.kind === 'file' || source.kind === 'in-repo') {
+    const local = await localPackPath(source, root);
+    if (isInside(local, cache)) throw new Error('Pack cache must be outside the policy pack directory');
+    const info = await lstat(local);
+    if (info.isDirectory()) {
+      const sha256 = await computeDirectorySha256(local);
+      verifyPin(registration, sha256);
+      const manifest = await readPackManifest(local);
+      return { packDir: local, manifest, sha256, cached: true };
+    }
+    if (local.toLowerCase().endsWith('.json')) {
+      const { bytes } = await readRegularFile(local);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      verifyPin(registration, sha256);
+      const manifest = validatePolicyPack(JSON.parse(bytes.toString('utf8')));
+      return { packDir: dirname(local), manifest, sha256, cached: true };
+    }
+    const sha256 = await computeFileSha256(local);
+    verifyPin(registration, sha256);
+    const snapshot = join(cache, 'snapshots', sha256);
+    if (!statSync(snapshot, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`Cached snapshot unavailable for archive pack ${registration.id}`);
+    }
+    const manifest = await readPackManifest(snapshot);
+    return { packDir: snapshot, manifest, sha256, cached: true };
+  }
+  const index = sourceIndexPath(cache, registration);
+  const cached = await cachedPayload(cache, index);
+  if (cached === undefined || cached.payload.kind !== 'directory') {
+    throw new Error(`Pack ${registration.id} is not available in offline read-only cache.`);
+  }
+  const sha256 = await computeDirectorySha256(cached.payload.path);
+  verifyPin(registration, sha256);
+  const manifest = await readPackManifest(cached.payload.path);
+  return { packDir: cached.payload.path, manifest, sha256, cached: true };
+}
