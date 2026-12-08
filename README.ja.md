@@ -59,6 +59,27 @@ svega check                  # 現在の変更に静的チェックを実行
 
 **Claude Code**・**Codex**・**Gemini CLI** では、`svega init` が読み取り専用の `SessionStart` フック（`svega hook session-start <tool>`）を登録します。標準チェックのみのリポジトリでは設定の案内を 1 行表示し、承認待ちのプロジェクトコマンドがある場合は `svega trust status` を案内します。設定済みのリポジトリや Git 外では、更新の案内が必要な場合を除き何も表示しません。セッション開始時の案内を止めるには `SVEGA_SESSION_REMINDER=off`（互換用の `SVEGA_SESSION_NUDGE=off` も有効）を設定します。
 
+### 旧バージョンからのアップデート
+
+開発ツール上で `/svega` にそのまま任せると、本体更新から設定移行まで自動で実行します。
+
+```text
+/svega Vega を最新にアップデートして
+```
+
+`/svega` は導入元（GitHub・npm・ローカルの Git クローン）に合わせて CLI を更新し、`svega upgrade --apply` でフック・スキル・ローカルのルールファイルを移行します。また、手動で CLI を更新したあとに `/svega` を使った場合も、古いフック・スキル・ルール形式が残っていれば自動で `svega upgrade --apply` を実行します。
+
+ターミナルから手動で更新する場合は以下を実行します。
+
+```sh
+npm install -g github:Sendatz/vega   # npm 公開後: npm install -g @sendatz/vega@latest
+svega upgrade                        # フック・スキル・ローカルルールの移行内容を確認
+svega upgrade --apply                # 一括更新とローカルルールのチェックサム再固定
+svega doctor                         # 最新状態になっているか確認
+```
+
+旧バージョンのコマンド名（`svega pack`・`svega work`・`svega verify`・`svega verdict`・`svega land` 等）や既存の `w1` タスクも互換エイリアスとして引き続き動作します。
+
 ---
 
 ## チェック設定の段階

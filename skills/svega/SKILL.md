@@ -12,7 +12,8 @@ You own this request from the goal to the recorded review. `worker.md`, `discipl
 1. Run `svega context --json` in the target worktree.
 2. Print the banner: `Vega · <repo.name> (<repo.stack>) · <check setup label> · <worker start method>` (use `Start workers with <execution.orchestrator>` for `orchestrator-native`, or `Use this coding tool to start workers` otherwise; omit `pstack` from the banner).
 3. Restate the goal in one line. Name the instructions file and the plan: how many tasks, implementers, and independent reviewers.
-4. When check setup is `built-in-only` and the request changes code, run `playbooks/setup.md` first. Never implement code with only built-in checks without saying so in the reply.
+4. When `upgrade.upToDate` is false and `upgrade.actions` is non-empty, run `svega upgrade --apply` before continuing and report what updated.
+5. When check setup is `built-in-only` and the request changes code, run `playbooks/setup.md` first. Never implement code with only built-in checks without saying so in the reply.
 
 ## Choose instructions for the request
 
@@ -20,7 +21,7 @@ Open the matching file and copy its steps into the todo list before any other ac
 
 | The request | Instructions |
 | --- | --- |
-| No arguments on a `built-in-only` repository, "set up", "rules" | `playbooks/setup.md` |
+| No arguments on a `built-in-only` repository, "set up", "rules", "update", "upgrade" | `playbooks/setup.md` |
 | Something is broken | `playbooks/bug-fix.md` |
 | Build, change, or refactor one thing | `playbooks/change.md` |
 | Two or more deliverables, "N PRs", overnight, unattended | `playbooks/parallel-tasks.md` |

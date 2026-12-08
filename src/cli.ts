@@ -1929,9 +1929,16 @@ async function context(args: Invocation): Promise<number> {
   const { root, name, stack, org, scope, trust } = repo;
   const dir = outcomeDir(args, repo);
   const hasBase = await execGit(root, ['rev-parse', '--verify', 'HEAD^{commit}']).then(() => true, () => false);
-  const [resolved, routing, entries, candidates, changed] = await Promise.all([
+  const [resolved, routing, entries, candidates, changed, upgradeState] = await Promise.all([
     resolvePolicy(args, repo), agentRouting(args), readOutcomeTrail(dir), loadCandidates(dir),
     hasBase ? computeChangedScope(root) : undefined,
+    inspectUpgradeState({
+      cwd: root,
+      env: args.env,
+      svegaRoot,
+      currentVersion: cliVersion(),
+      ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
+    }),
   ]);
   const { policy } = resolved;
   const extensions = resolveRepoExtensions(root, loadExtensionsConfig(join(args.configDir, 'extensions.json')));
@@ -1948,6 +1955,7 @@ async function context(args: Invocation): Promise<number> {
     ...skillsInfo,
     policy,
     readiness,
+    upgrade: upgradeState.plan,
     conventions: { files: extensions.conventions, summary: buildConventionSummary(root, extensions.conventions) },
     repoSkills: discoverRepoSkills(root),
     extensions,

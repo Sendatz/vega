@@ -59,6 +59,27 @@ svega check                  # run static checks on your current changes
 
 On **Claude Code**, **Codex**, and **Gemini CLI**, `svega init` registers a read-only `SessionStart` hook (`svega hook session-start <tool>`). When a repository uses only built-in checks, it prints a one-line setup reminder. When project commands await approval, it points to `svega trust status`. Once configured (or outside Git), it stays quiet unless an upgrade notice applies. Set `SVEGA_SESSION_REMINDER=off` (or the legacy `SVEGA_SESSION_NUDGE=off`) to disable session-start reminders.
 
+### Upgrading from an older version
+
+Let `/svega` update Vega for you in any coding tool:
+
+```text
+/svega update Vega
+```
+
+`/svega` updates the CLI (from GitHub, npm, or your local Git checkout), refreshes hooks and skills, and migrates local rule files via `svega upgrade --apply`. Whenever you run `/svega` after updating the CLI manually, it also runs `svega upgrade --apply` automatically if local hooks, skills, or rule schemas are behind.
+
+Or run the upgrade manually in a terminal:
+
+```sh
+npm install -g github:Sendatz/vega   # or: npm install -g @sendatz/vega@latest (once on npm)
+svega upgrade                        # preview hook, skill, and local rule-file migrations
+svega upgrade --apply                # apply updates and re-pin local rule checksums
+svega doctor                         # confirm Vega is up to date
+```
+
+Existing `v0.1` command names (`svega pack`, `svega work`, `svega verify`, `svega verdict`, `svega land`) and existing `w1` tasks remain supported as backwards-compatible aliases.
+
 ---
 
 ## Check setup levels
