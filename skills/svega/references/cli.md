@@ -8,7 +8,7 @@
 | `doctor` | Find problems with the installation or this repository's settings | `svega doctor` |
 | `status` | Show check settings, open tasks, and the next step | `svega status` |
 | `check` | Run static checks on the current changes | `svega check --base <base>` |
-| `rules` | Create and manage sets of rules for checks, tests, and restricted operations | `svega rules show-active` |
+| `pack` | Create and manage rule packs for checks, tests, and restricted operations | `svega pack show-active` |
 | `trust` | Manage approvals to run commands from this repository or a rule source | `svega trust status` |
 | `task` | Track a bug fix or change from creation through review and merge | `svega task status` |
 
@@ -58,8 +58,8 @@
 | --- | --- |
 | Repository configuration awaits approval (`.svega.json` or repo rules) | Review `.svega.json`, then run `svega trust approve` |
 | External rule source awaits approval | Review the source, then run `svega trust add-source <source-pattern>` |
-| SHA-256 checksum mismatch for a rule set | Review the rule file diff; run `svega rules sync --update-all-checksums` only if you intend to update every registered checksum pin |
-| Registered rule set requires a SHA-256 pin | Run `svega rules sync` |
-| A rule set applies to the wrong repositories | Add `match.repos` in its `svega-pack.json`, then review and run `svega rules sync --update-all-checksums` |
+| SHA-256 checksum mismatch for a rule set | Review the rule file diff; run `svega pack sync --update-all-checksums` only if you intend to update every registered checksum pin |
+| Registered rule set requires a SHA-256 pin | Run `svega pack sync` |
+| A rule set applies to the wrong repositories | Add `match.repos` in its `svega-pack.json`, then review and run `svega pack sync --update-all-checksums` |
 | Turn off `pstack` for one repository | Set `{"pstack":{"enabled":false}}` in `.svega.json` |
 | Turn off `pstack` everywhere | Run `svega config set pstack off` |

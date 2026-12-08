@@ -7,9 +7,9 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 ### Added
 
 - `svega task`: track each bug fix or change through recorded evidence and observed Git and pull request state (`add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop`), using `task-N` IDs and displaying titles alongside IDs.
-- `svega rules generate`: preview a project rule set from repository scripts, CI workflows, conventions, and Git history without running repository commands; `--apply` writes, pins the checksum, approves the source, and records existing findings.
-- `svega rules export-shared`: create a standalone shareable copy of a rule set for a team or organization and print teammate registration commands.
-- `filePatternChecks` and `svega rules add-pattern-check`: in-process literal and regex pattern checks on changed files with structural ReDoS validation and checksum updates.
+- `svega pack generate`: preview a project rule set from repository scripts, CI workflows, conventions, and Git history without running repository commands; `--apply` writes, pins the checksum, approves the source, and records existing findings.
+- `svega pack export-shared`: create a standalone shareable copy of a rule set for a team or organization and print teammate registration commands.
+- `filePatternChecks` and `svega pack add-pattern-check`: in-process literal and regex pattern checks on changed files with structural ReDoS validation and checksum updates.
 - `guard.requirePassingReview`: the `PreToolUse` hook blocks `gh pr merge`, `gh api .../pulls/<n>/merge -X PUT`, and direct `git push` to protected branches without a valid independent review.
 - `SessionStart` reminder (`svega hook session-start <claude|codex|gemini>`) for repositories using only built-in checks or awaiting command approval or upgrade attention (disable with `SVEGA_SESSION_REMINDER=off` or legacy `SVEGA_SESSION_NUDGE=off`).
 - `verify.targets`: declare verification targets (`web`, `api`, `cli`, `library`) with `startCommand` and `checkInstructions` for reviewers.
@@ -18,15 +18,15 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 - Built-in `node --check` syntax check (`js-syntax`) for `generic` stack repositories on changed `.js`/`.mjs`/`.cjs` files.
 - Non-blocking UI-change verification reminders in `svega check` when UI files change.
 - Grouped 7-command default `svega --help`, `svega help --all`, `svega help <command>`, `svega status` (and bare `svega` inside a Git repository), and `svega upgrade [--apply]`.
-- Explicit `svega rules register <source> --trust` option for registering and approving a reviewed local external rule source in one step.
+- Explicit `svega pack register <source> --trust` option for registering and approving a reviewed local external rule source in one step.
 - `execution.spawn` guidance in `svega context --json` and concrete next-step guidance in `svega init` and `svega doctor`.
 - Release automation: `scripts/tarball-smoke.mjs`, `scripts/release-audit.mjs`, and tag-triggered OIDC provenance `.github/workflows/release.yml`.
 
 ### Changed
 
-- Plain-language CLI vocabulary: `svega --help` shows seven primary commands (`init`, `doctor`, `status`, `check`, `rules`, `trust`, `task`). `svega help --all` groups all commands under `Setup`, `Repository`, `Checks`, `Tasks`, `Automation`, and `Advanced`.
+- Plain-language CLI vocabulary: `svega --help` shows seven primary commands (`init`, `doctor`, `status`, `check`, `pack`, `trust`, `task`). `svega help --all` groups all commands under `Setup`, `Repository`, `Checks`, `Tasks`, `Automation`, and `Advanced`.
 - Canonical v0.2 rule file keys: `guard.requirePassingReview`, `filePatternChecks` (at manifest root), `verify.targets` (`startCommand`, `checkInstructions`), and `minVegaVersion`. Existing 0.1 manifests remain valid without changes.
-- `svega rules create` defaults to `~/.config/svega/packs/<id>/svega-pack.json` and requires a repository selector for `--scope project` (inferred inside a Git repository or passed with `--match-repo`).
+- `svega pack create` defaults to `~/.config/svega/packs/<id>/svega-pack.json` and requires a repository selector for `--scope project` (inferred inside a Git repository or passed with `--match-repo`).
 - Command approval and SHA-256 mismatch errors print a copy-paste recovery command, and `svega trust status` reports unapproved rule sets alongside repository configuration approval.
 - `svega job-run prepare` and `svega job-run run` require a reviewer distinct from the implementer by default (pass `--allow-same-verifier` to opt out).
 - `svega test-ui` prints `Verify ` instead of `Playwright ` when running a custom `verify.command` without a Playwright config.
@@ -41,8 +41,8 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 | Previous command | Canonical 0.2 command |
 | --- | --- |
 | `svega work <add\|repro\|gate\|verdict\|land\|status\|next\|stop>` | `svega task <add\|reproduce\|run-checks\|record-review\|check-merge\|merge\|status\|next\|stop>` |
-| `svega pack <bootstrap\|init\|promote\|add-rule\|add\|remove\|explain\|test-guard>` | `svega rules <generate\|create\|export-shared\|add-pattern-check\|register\|unregister\|show-active\|test-restriction>` |
-| `svega evolve <mine\|apply\|audit-prose>` | `svega rules <find-recurring-issues\|add-suggestions\|find-covered-instructions>` |
+| `svega pack <bootstrap\|init\|promote\|add-rule\|add\|remove\|explain\|test-guard>` | `svega pack <generate\|create\|export-shared\|add-pattern-check\|register\|unregister\|show-active\|test-restriction>` (canonical `pack` with clearer subcommands; `svega rules` also accepted) |
+| `svega evolve <mine\|apply\|audit-prose>` | `svega pack <find-recurring-issues\|add-suggestions\|find-covered-instructions>` |
 | `svega install` | `svega integrations` |
 | `svega verify` / `svega contract` / `svega formal` | `svega test-ui` / `svega check-api` / `svega check-model` |
 | `svega scope` / `svega extend` | `svega repositories` / `svega extensions` |
@@ -60,7 +60,7 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ### Security
 
-- `svega rules generate` preview executes nothing from the repository; `--apply` is the explicit approval step.
+- `svega pack generate` preview executes nothing from the repository; `--apply` is the explicit approval step.
 - `filePatternChecks` evaluate in-process without spawning shell commands and reject unsafe regex structures (nested quantifiers, quantified alternations, backreferences, and patterns over 512 characters).
 - `svega task reproduce` commands run without review-signing keys in their environment.
 
@@ -77,5 +77,5 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 - Full and dependent-PR merge checks. Full merges confirm merge-queue status with GitHub.
 - Parallel-task tracking with shared repository state across linked worktrees.
 - Recurring-issue analysis from commit history and prose-coverage checks for existing rules.
-- Rule validation (`svega rules validate`) checking assets and path containment without executing commands.
+- Rule validation (`svega pack validate`) checking assets and path containment without executing commands.
 - English and Japanese guides, contribution and security policies, and a CI workflow for Linux and macOS (native Windows support tracked in [#6](https://github.com/Sendatz/vega/issues/6)).

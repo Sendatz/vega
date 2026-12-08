@@ -37,7 +37,7 @@ Open the matching file and copy its steps into the todo list before any other ac
 - When deliverables edit different files, track one task per deliverable in parallel on separate branches.
 - One deliverable has one implementer.
 - When two tasks edit the same file, split the target or run them in sequence.
-- When `svega rules find-recurring-issues --json` shows a recurring problem with 2+ occurrences in the paths this work touches, fix that cause first.
+- When `svega pack find-recurring-issues --json` shows a recurring problem with 2+ occurrences in the paths this work touches, fix that cause first.
 
 ## Required rules
 

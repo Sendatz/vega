@@ -262,7 +262,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
         kind = 'local-external';
       } else {
         kind = 'remote';
-        skipReason = 'Local archive or single-file rule set cannot be rewritten in place; update the source and run svega rules sync --update-all-checksums.';
+        skipReason = 'Local archive or single-file rule set cannot be rewritten in place; update the source and run svega pack sync --update-all-checksums.';
       }
     } else {
       kind = 'remote';
@@ -275,9 +275,9 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     if (localPath !== undefined && isDirectory) {
       const actualSha = await computeDirectorySha256(localPath).catch(() => undefined);
       if (registration.sha256 === undefined) {
-        pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega rules sync`;
+        pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega pack sync`;
       } else if (actualSha !== undefined && actualSha !== registration.sha256.toLowerCase()) {
-        pinMismatchError = `SHA-256 mismatch for pack ${registration.id}: expected ${registration.sha256.toLowerCase()}, got ${actualSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`;
+        pinMismatchError = `SHA-256 mismatch for pack ${registration.id}: expected ${registration.sha256.toLowerCase()}, got ${actualSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`;
       }
       rawManifest = await readJsonIfExists(join(localPath, 'svega-pack.json')).catch(() => undefined);
       if (rawManifest !== undefined) {
@@ -290,7 +290,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     } else {
       try {
         if (registration.sha256 === undefined) {
-          pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega rules sync`;
+          pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega pack sync`;
         } else {
           const resolved = await resolvePackSourceReadOnly(registration, {
             cachePacksDir: cache.packsDir,
@@ -524,7 +524,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       await assertOutsideWorktree(worktreeRoot, cache.packsDir);
       const resolvedPacks = await Promise.all(registrations.map(async (registration) => {
         try {
-          if (registration.sha256 === undefined) throw new Error('Missing SHA-256 pin. Run: svega rules sync');
+          if (registration.sha256 === undefined) throw new Error('Missing SHA-256 pin. Run: svega pack sync');
           const { manifest } = await resolvePackSource(registration, { cachePacksDir: cache.packsDir, worktreeRoot, env, offline: true });
           if (currentVersion !== undefined) assertMinVegaVersion(manifest, currentVersion);
           return { id: registration.id, valid: true as const, manifestId: manifest.id, manifest };

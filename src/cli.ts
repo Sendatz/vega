@@ -213,19 +213,19 @@ const commands = {
     group: 'checks',
     primary: true,
   },
-  rules: {
+  pack: {
     usage: 'list | generate [--apply] [--include <id,...>] [--exclude <id,...>] [--id <rule-set-id>] [--no-baseline] [--skip-history]\n'
-      + '       svega rules create <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>]\n'
-      + '       svega rules register <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust]\n'
-      + '       svega rules unregister <id> | validate <path> | show-active | bundle <dir> --out <file.tgz>\n'
-      + '       svega rules sync [--update-all-checksums] [--ttl-seconds <n>]\n'
-      + '       svega rules migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
-      + '       svega rules add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
-      + '       svega rules test-restriction <path> (--command <cmd> | --write <file>)\n'
-      + '       svega rules export-shared <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--include-checks-tests-and-verify]\n'
-      + '       svega rules find-recurring-issues [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
-      + '       svega rules add-suggestions --rules-file <dir-or-file> [--ids <id1,id2>] [--lookback <n>] [--min-occurrences <n>] [--dry-run]\n'
-      + '       svega rules find-covered-instructions',
+      + '       svega pack create <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>]\n'
+      + '       svega pack register <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust]\n'
+      + '       svega pack unregister <id> | validate <path> | show-active | bundle <dir> --out <file.tgz>\n'
+      + '       svega pack sync [--update-all-checksums] [--ttl-seconds <n>]\n'
+      + '       svega pack migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
+      + '       svega pack add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
+      + '       svega pack test-restriction <path> (--command <cmd> | --write <file>)\n'
+      + '       svega pack export-shared <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--include-checks-tests-and-verify]\n'
+      + '       svega pack find-recurring-issues [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
+      + '       svega pack add-suggestions --rules-file <dir-or-file> [--ids <id1,id2>] [--lookback <n>] [--min-occurrences <n>] [--dry-run]\n'
+      + '       svega pack find-covered-instructions',
     options: {
       scope: option, extends: repeated, out: option, id: option, sha256: option, header: repeated,
       'match-repo': repeated, 'match-org': repeated, trust: flag,
@@ -236,7 +236,7 @@ const commands = {
       'finding-scope': option, ratchet: option, severity: option, locked: flag,
       lookback: option, 'min-occurrences': option, format: option, 'rules-file': option, pack: option, ids: option, 'dry-run': flag,
     },
-    summary: 'Create and manage sets of rules for checks, tests and restricted operations.',
+    summary: 'Create and manage rule packs for checks, tests and restricted operations.',
     group: 'checks',
     primary: true,
   },
@@ -410,8 +410,8 @@ type CanonicalCommand = keyof typeof commands;
 
 const commandAliases: Readonly<Record<string, CanonicalCommand>> = {
   work: 'task',
-  pack: 'rules',
-  evolve: 'rules',
+  rules: 'pack',
+  evolve: 'pack',
   install: 'integrations',
   verify: 'test-ui',
   contract: 'check-api',
@@ -816,7 +816,7 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
   if (registrations.length || local.length) await assertOutsideWorktree(root, sourceOptions.cachePacksDir);
   const resolved = await Promise.all([...registrations, ...local].map(async (registration) => {
     const repoLocal = !registeredIds.has(registration.id);
-    if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega rules sync`);
+    if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
     const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
     const directory = mission?.forPreparation && repoLocal ? await readWorktreeDirectoryPack(source.source, root) : undefined;
     const resolved = directory ?? await (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions));
@@ -992,7 +992,7 @@ function formatShellPath(value: string): string {
 
 async function packBootstrap(args: Invocation): Promise<number> {
   const root = await repoRoot(args.cwd).catch(() => undefined);
-  if (root === undefined) throw new Error('Run svega rules generate inside a Git repository.');
+  if (root === undefined) throw new Error('Run svega pack generate inside a Git repository.');
 
   const apply = args.flag('apply');
   const explicitId = args.value('id');
@@ -1078,7 +1078,7 @@ async function packBootstrap(args: Invocation): Promise<number> {
     const sameTarget = (parsedSource.kind === 'file' || parsedSource.kind === 'in-repo')
       && await prospectivePath(parsedSource.path) === await prospectivePath(packDir);
     if (!sameTarget) {
-      throw new Error(`Pack ${packId} is registered from ${existingReg.source}. Use --id or svega rules unregister ${packId}.`);
+      throw new Error(`Pack ${packId} is registered from ${existingReg.source}. Use --id or svega pack unregister ${packId}.`);
     }
   }
 
@@ -1252,7 +1252,7 @@ async function packPromote(args: Invocation, operand: string | undefined): Promi
   const registrations = await loadPackRegistry(registryPath);
   const reg = registrations.find((entry) => entry.id === id);
   if (reg === undefined) throw new Error(`Pack is not registered: ${id}`);
-  if (reg.sha256 === undefined) throw new Error(`Pack ${id} requires a SHA-256 pin. Run: svega rules sync`);
+  if (reg.sha256 === undefined) throw new Error(`Pack ${id} requires a SHA-256 pin. Run: svega pack sync`);
 
   const parsedSource = parsePackSource(reg.source, args.cwd);
   if (parsedSource.kind !== 'file' && parsedSource.kind !== 'in-repo') {
@@ -1267,7 +1267,7 @@ async function packPromote(args: Invocation, operand: string | undefined): Promi
   const expectedSha = reg.sha256.toLowerCase();
   if (currentSha !== expectedSha) {
     throw new Error(
-      `SHA-256 mismatch for pack ${reg.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
+      `SHA-256 mismatch for pack ${reg.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`,
     );
   }
 
@@ -1324,9 +1324,9 @@ async function packPromote(args: Invocation, operand: string | undefined): Promi
 
   const installTarget = formatShellPath(outPath);
   const installCommands = [
-    `svega rules register ${installTarget} --sha256 ${sha256} --scope ${to}`,
+    `svega pack register ${installTarget} --sha256 ${sha256} --scope ${to}`,
     `svega trust add-source ${installTarget}`,
-    'svega rules show-active',
+    'svega pack show-active',
   ];
   const leftSummary = promoted.dropped.length > 0 ? promoted.dropped.join(', ') : '(nothing)';
   const text = [
@@ -1496,7 +1496,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
         throw new Error(
           parsed.kind === 'in-repo'
             ? `In-repo pack ${registration.id} cannot be rewritten by Vega; edit it in the repository.`
-            : `Remote pack ${registration.id} (${registration.source}) cannot be migrated in place; update the remote source and run svega rules sync.`,
+            : `Remote pack ${registration.id} (${registration.source}) cannot be migrated in place; update the remote source and run svega pack sync.`,
         );
       }
       packDir = await realpath(parsed.path);
@@ -1530,13 +1530,13 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
 
     if (registration !== undefined) {
       if (registration.sha256 === undefined) {
-        throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega rules sync`);
+        throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
       }
       const currentSha = await computeDirectorySha256(packDir);
       const expectedSha = registration.sha256.toLowerCase();
       if (currentSha !== expectedSha) {
         throw new Error(
-          `SHA-256 mismatch for pack ${registration.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
+          `SHA-256 mismatch for pack ${registration.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`,
         );
       }
     }
@@ -1552,7 +1552,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
         ? [
           `Migration plan for pack ${migrated.packId} (v${migrated.fromVersion} -> v${migrated.toVersion})`,
           ...migrated.changes.map((change) => `  + ${change}`),
-          `next: svega rules migrate ${operand} --apply${explicitRepo === undefined ? '' : ` --match-repo ${explicitRepo}`}`,
+          `next: svega pack migrate ${operand} --apply${explicitRepo === undefined ? '' : ` --match-repo ${explicitRepo}`}`,
         ]
         : [
           `Pack ${migrated.packId} is already up to date (v${migrated.toVersion}).`,
@@ -1614,7 +1614,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
     }
     if (inspected.kind !== 'local-external' || inspected.localPath === undefined) {
       const reason = inspected.skipReason ?? (inspected.kind === 'remote'
-        ? 'Remote pack cannot be migrated in place; run svega rules sync.'
+        ? 'Remote pack cannot be migrated in place; run svega pack sync.'
         : 'In-repo pack cannot be rewritten by Vega; edit it in the repository.');
       skipped.push({ packId: id, reason });
       continue;
@@ -1643,7 +1643,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
     if (migrated.changed) {
       if (inspected.registration.sha256 === undefined) {
         hadError = true;
-        skipped.push({ packId: id, reason: `Pack ${id} requires a SHA-256 pin. Run: svega rules sync`, error: true });
+        skipped.push({ packId: id, reason: `Pack ${id} requires a SHA-256 pin. Run: svega pack sync`, error: true });
         continue;
       }
       const currentSha = await computeDirectorySha256(inspected.localPath);
@@ -1652,7 +1652,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
         hadError = true;
         skipped.push({
           packId: id,
-          reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
+          reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`,
           error: true,
         });
         continue;
@@ -1669,9 +1669,9 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
 
   const changedCount = results.filter((entry) => entry.changed).length;
   const next = hadError
-    ? (skipped.some((entry) => entry.reason.includes('rules sync --update-all-checksums')) ? 'svega rules sync --update-all-checksums' : 'svega doctor')
+    ? (skipped.some((entry) => entry.reason.includes('pack sync --update-all-checksums')) ? 'svega pack sync --update-all-checksums' : 'svega doctor')
     : !apply && changedCount > 0
-      ? `svega rules migrate --apply${args.flag('all') ? ' --all' : ''}`
+      ? `svega pack migrate --apply${args.flag('all') ? ' --all' : ''}`
       : changedCount > 0
         ? 'svega check'
         : 'none — rule sets are up to date';
@@ -1995,7 +1995,7 @@ function executableOriginTrust(
   const entry = resolved.packs.find(({ manifest, registration }) =>
     manifest.id === origin.packId && registration.source === origin.source);
   if (entry === undefined) return { trusted: false, fix: 'svega doctor' };
-  if (entry.registration.sha256 === undefined) return { trusted: false, fix: 'svega rules sync' };
+  if (entry.registration.sha256 === undefined) return { trusted: false, fix: 'svega pack sync' };
   const parsed = parsePackSource(entry.registration.source, sourceRoot);
   const sources = parsed.kind === 'file' ? [origin.source, parsed.path, pathToFileURL(parsed.path).href] : [origin.source];
   if (!sources.some((source) => isTrustedSource(source, repo.store))) {
@@ -3942,7 +3942,7 @@ async function evolve(args: Invocation): Promise<number> {
     const repinRequired = writesPack && await isRegisteredPack(args, root, path);
     if (writesPack) await writeJsonAtomic(path, result.manifest);
     const lines = result.addedRuleIds.map((id) => `- ${id}`);
-    if (repinRequired) lines.push('Review the rule file changes, then run svega rules sync --update-all-checksums to refresh saved checksums.');
+    if (repinRequired) lines.push('Review the rule file changes, then run svega pack sync --update-all-checksums to refresh saved checksums.');
     args.print({ path, dryRun, ...result, ...(repinRequired ? { repinRequired } : {}) }, lines.length === 0
       ? 'No new rules to apply.' : [`${dryRun ? 'Would add rules to' : 'Added rules to'} ${path}`, ...lines].join('\n'));
     return 0;
@@ -5029,7 +5029,7 @@ async function upgrade(args: Invocation): Promise<number> {
     }
     if (inspected.kind !== 'local-external' || inspected.localPath === undefined) {
       const reason = inspected.skipReason ?? (inspected.kind === 'remote'
-        ? 'Remote rule set is never rewritten in place; run svega rules sync to refresh.'
+        ? 'Remote rule set is never rewritten in place; run svega pack sync to refresh.'
         : 'In-repo rule set is never rewritten by Vega; update it in the repository.');
       skipped.push({
         kind: 'skip',
@@ -5046,7 +5046,7 @@ async function upgrade(args: Invocation): Promise<number> {
         kind: 'skip',
         target: id,
         summary: `Refused unpinned pack ${id}`,
-        reason: `Pack ${id} requires a SHA-256 pin. Run: svega rules sync`,
+        reason: `Pack ${id} requires a SHA-256 pin. Run: svega pack sync`,
       });
       continue;
     }
@@ -5058,7 +5058,7 @@ async function upgrade(args: Invocation): Promise<number> {
         kind: 'skip',
         target: id,
         summary: `Refused tampered pack ${id}`,
-        reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
+        reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`,
       });
       continue;
     }
@@ -5204,8 +5204,8 @@ async function upgrade(args: Invocation): Promise<number> {
   }
 
   const next = hadError
-    ? (skipped.some((action) => action.reason?.includes('rules sync --update-all-checksums'))
-      ? 'svega rules sync --update-all-checksums'
+    ? (skipped.some((action) => action.reason?.includes('pack sync --update-all-checksums'))
+      ? 'svega pack sync --update-all-checksums'
       : 'npm install -g @sendatz/vega@latest')
     : baselineReminder
       ? 'svega baseline record'
@@ -5342,7 +5342,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
     case 'upgrade': return args.flag('apply');
     case 'config': return action === 'set' || action === 'add-resolver' || action === 'remove-resolver';
     case 'trust': return action === 'approve' || action === 'revoke' || action === 'add-source' || action === 'remove-source';
-    case 'rules': return action === 'register' || action === 'add' || action === 'unregister' || action === 'remove'
+    case 'pack': return action === 'register' || action === 'add' || action === 'unregister' || action === 'remove'
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
     case 'agents': return action !== undefined && action !== 'list';
@@ -5376,7 +5376,7 @@ async function runCommand(command: CanonicalCommand, args: Invocation, invokedAs
     case 'help': return help(args);
     case 'config': return configure(args);
     case 'trust': return trust(args);
-    case 'rules': return pack(args, invokedAs === 'evolve' ? 'find-recurring-issues' : 'list');
+    case 'pack': return pack(args, invokedAs === 'evolve' ? 'find-recurring-issues' : 'list');
     case 'context': return context(args);
     case 'check': return check(args, invokedAs === 'nightly-audit');
     case 'job-run': return mission(args);

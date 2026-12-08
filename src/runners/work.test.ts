@@ -181,7 +181,7 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
     check: async () => vacuousReport,
   });
   assert.equal(vacuous.passed, false);
-  assert.match(vacuous.reason ?? '', /Nothing exercised this change\. Run svega rules generate\./);
+  assert.match(vacuous.reason ?? '', /Nothing exercised this change\. Run svega pack generate\./);
 
   let snapCount = 0;
   const mutated = await runWorkGate({

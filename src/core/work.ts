@@ -1443,7 +1443,7 @@ export function formatWorkStatusText(input: {
   const topRecurring = [...input.recurring].sort((left, right) => right.count - left.count).slice(0, 3);
   if (topRecurring.length > 0) {
     const summary = topRecurring.map(({ id, count }) => `${id} ×${count}`).join(', ');
-    lines.push(`Recurring: ${summary}   (svega rules find-recurring-issues)`);
+    lines.push(`Recurring: ${summary}   (svega pack find-recurring-issues)`);
   }
 
   const { metrics } = input;

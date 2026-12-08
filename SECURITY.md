@@ -20,15 +20,15 @@ Command approval applies to shell commands in `checks` and `tests` (including ea
 
 Running a built-in tool with auto-detected executable repository configuration requires repository approval. Pure AST checks parse source files without executing repository JavaScript and can run before approval.
 
-Commands from repository configuration require a matching `.svega.json` approval. A registered external rule set that supplies executable commands requires both a verified SHA-256 checksum pin and a source matching `trustedSources` in the trust store. Rule sets stored inside the target repository also require repository approval. Register an external rule set with `svega rules register <source> --sha256 <hash>` using a checksum from a trusted release record. Add a reviewed source pattern with `svega trust add-source <pattern>`, and review rule file diffs before updating checksum pins. Approved commands run with the invoking user's permissions, subject to the test execution controls below.
+Commands from repository configuration require a matching `.svega.json` approval. A registered external rule set that supplies executable commands requires both a verified SHA-256 checksum pin and a source matching `trustedSources` in the trust store. Rule sets stored inside the target repository also require repository approval. Register an external rule set with `svega pack register <source> --sha256 <hash>` using a checksum from a trusted release record. Add a reviewed source pattern with `svega trust add-source <pattern>`, and review rule file diffs before updating checksum pins. Approved commands run with the invoking user's permissions, subject to the test execution controls below.
 
 `svega check-api --api-cwd <dir>` can scan backend source. When the resolved rules supply `contract.routeExtractor`, Vega requires command approval before running that extractor in the API directory.
 
 ### Rule generation and file pattern checks
 
-`svega rules generate` preview inspects repository files (`package.json`, `.github/workflows/*.yml`, and Git history) without executing any command from the repository. Passing `--apply` is the explicit approval step that writes the rule file under `~/.config/svega/packs/<id>`, pins its SHA-256 checksum, approves its source, and records existing findings.
+`svega pack generate` preview inspects repository files (`package.json`, `.github/workflows/*.yml`, and Git history) without executing any command from the repository. Passing `--apply` is the explicit approval step that writes the rule file under `~/.config/svega/packs/<id>`, pins its SHA-256 checksum, approves its source, and records existing findings.
 
-File pattern checks (`filePatternChecks`, added manually or with `svega rules add-pattern-check`) run in-process on changed files without spawning a shell command and therefore do not require executable command approval. Regular expressions are bounded to 512 characters and validated structurally to reject nested quantifiers, quantified alternations, and backreferences.
+File pattern checks (`filePatternChecks`, added manually or with `svega pack add-pattern-check`) run in-process on changed files without spawning a shell command and therefore do not require executable command approval. Regular expressions are bounded to 512 characters and validated structurally to reject nested quantifiers, quantified alternations, and backreferences.
 
 Base reproduction commands executed through `svega task reproduce` run with review-signing keys stripped from their environment.
 
