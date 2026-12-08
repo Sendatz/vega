@@ -28,9 +28,11 @@
 
 **動作要件:** Linux または macOS、Node.js 22 以上、Git。（`svega rules bundle`、`svega rules export-shared`、アーカイブ形式のルールセットには `PATH` 上の `tar` が必要です。ネイティブ Windows 対応は [#6](https://github.com/Sendatz/vega/issues/6) で追跡しています。）
 
-npm からインストールします。
+GitHub から直接インストールします（npm 公開後はパッケージ名でも導入できます）。
 
 ```sh
+npm install -g github:Sendatz/vega
+# npm 公開後:
 npm install -g @sendatz/vega
 ```
 
