@@ -1,5 +1,5 @@
 import { accessSync, constants, statSync } from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { lstat, readlink, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OrchestratorKind } from '../types.js';
@@ -169,12 +169,20 @@ function containsPath(root: string, path: string): boolean {
   return child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
-async function canonicalPath(path: string): Promise<string> {
+async function canonicalPath(path: string, depth = 0): Promise<string> {
+  if (depth > 32) throw new Error(`Symlink loop while resolving ${path}`);
   try {
     return await realpath(path);
   } catch (error) {
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    return join(await canonicalPath(dirname(path)), basename(path));
+    const stats = await lstat(path).catch(() => undefined);
+    if (stats?.isSymbolicLink()) {
+      const target = await readlink(path);
+      return canonicalPath(resolve(dirname(path), target), depth + 1);
+    }
+    const parent = dirname(path);
+    if (parent === path) return path;
+    return join(await canonicalPath(parent, depth + 1), basename(path));
   }
 }
 
@@ -183,8 +191,39 @@ async function worktrees(repoRoot: string): Promise<readonly (readonly string[])
   return result.trimEnd().split('\0\0').filter(Boolean).map((record) => record.split('\0'));
 }
 
-async function withGitWorktreeLock<T>(cacheRoot: string, fn: () => Promise<T>): Promise<T> {
-  const lock = await acquireWorkLockWithRetry(join(cacheRoot, 'locks'), 'git-worktree', 30_000);
+function nearestExistingDirectory(path: string): string {
+  let current = resolve(path);
+  for (;;) {
+    if (statSync(current, { throwIfNoEntry: false })?.isDirectory()) return current;
+    const parent = dirname(current);
+    if (parent === current) return current;
+    current = parent;
+  }
+}
+
+async function gitCommonDir(dir: string): Promise<string> {
+  const raw = (await execGit(dir, ['rev-parse', '--git-common-dir'])).trim();
+  return canonicalPath(resolve(dir, raw));
+}
+
+async function assertPathOutsideRepoWorktrees(
+  repoRoot: string,
+  repoCommonDir: string,
+  cacheRoot: string,
+  targetPath: string,
+): Promise<void> {
+  if (!containsPath(cacheRoot, targetPath) || containsPath(repoRoot, targetPath)) {
+    throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
+  }
+  const ancestor = nearestExistingDirectory(targetPath);
+  const ancestorCommonDir = await gitCommonDir(ancestor).catch(() => undefined);
+  if (ancestorCommonDir === repoCommonDir) {
+    throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
+  }
+}
+
+async function withGitWorktreeLock<T>(locksDir: string, fn: () => Promise<T>): Promise<T> {
+  const lock = await acquireWorkLockWithRetry(locksDir, 'git-worktree', 30_000);
   try {
     return await fn();
   } finally {
@@ -196,16 +235,19 @@ export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOpti
   const { jobId, baseRef = 'HEAD' } = options;
   if (!/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(jobId)) throw new Error(`Invalid worktree job ID: ${jobId}`);
   const repoRoot = await realpath(await gitWorktreeRoot(options.repoRoot));
+  const repoCommonDir = await gitCommonDir(repoRoot);
   const cacheRoot = await canonicalPath(resolve(options.cacheRoot));
   const directory = await canonicalPath(join(cacheRoot, 'worktrees'));
-  if (!containsPath(cacheRoot, directory) || containsPath(repoRoot, directory)) {
-    throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
-  }
+  const locksDir = await canonicalPath(join(cacheRoot, 'locks'));
+  await assertPathOutsideRepoWorktrees(repoRoot, repoCommonDir, cacheRoot, directory);
+  await assertPathOutsideRepoWorktrees(repoRoot, repoCommonDir, cacheRoot, locksDir);
 
-  return withGitWorktreeLock(cacheRoot, async () => {
+  return withGitWorktreeLock(locksDir, async () => {
     const existing = await worktrees(repoRoot);
     if (existing.some(([entry]) =>
-      entry?.startsWith('worktree ') && containsPath(entry.slice('worktree '.length), directory))) {
+      entry?.startsWith('worktree ')
+      && (containsPath(entry.slice('worktree '.length), directory)
+        || containsPath(entry.slice('worktree '.length), locksDir)))) {
       throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
     }
 
@@ -242,9 +284,13 @@ export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOpti
 export async function removeIsolatedWorktree(
   handle: IsolatedWorktree, { deleteBranch = false }: { readonly deleteBranch?: boolean } = {},
 ): Promise<void> {
-  const { repoRoot, worktreeRoot, branch } = handle;
-  const cacheRoot = dirname(dirname(worktreeRoot));
-  return withGitWorktreeLock(cacheRoot, async () => {
+  const { worktreeRoot, branch } = handle;
+  const repoRoot = await realpath(await gitWorktreeRoot(handle.repoRoot));
+  const repoCommonDir = await gitCommonDir(repoRoot);
+  const cacheRoot = await canonicalPath(dirname(dirname(worktreeRoot)));
+  const locksDir = await canonicalPath(join(cacheRoot, 'locks'));
+  await assertPathOutsideRepoWorktrees(repoRoot, repoCommonDir, cacheRoot, locksDir);
+  return withGitWorktreeLock(locksDir, async () => {
     const registered = (await worktrees(repoRoot)).find(([entry]) => entry === `worktree ${worktreeRoot}`);
     const ref = `refs/heads/${branch}`;
     if (registered !== undefined) {

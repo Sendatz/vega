@@ -407,6 +407,33 @@ test('creates Git worktrees under the cache and preserves dirty job files', asyn
   assert.equal(await execGit(repoRoot, ['status', '--porcelain']), ' M example.txt\n');
 });
 
+test('rejects worktree cache paths inside linked worktrees or symlinked locks without writing', async (t) => {
+  const root = await fixture(t);
+  const repoRoot = join(root, 'repo');
+  const linked = join(root, 'linked-wt');
+  const escapedCache = join(root, 'escaped-cache');
+  await mkdir(repoRoot);
+  await execGit(repoRoot, ['init', '-b', 'main']);
+  await writeFile(join(repoRoot, 'example.txt'), 'base');
+  await execGit(repoRoot, ['add', '.']);
+  await execGit(repoRoot, ['-c', 'user.name=Svega', '-c', 'user.email=svega@example.test', 'commit', '-m', 'Base']);
+  await execGit(repoRoot, ['worktree', 'add', '-b', 'feat/linked', linked]);
+
+  await assert.rejects(
+    createIsolatedWorktree({ repoRoot, cacheRoot: join(linked, '.bad-cache'), jobId: 'linked-escape' }),
+    /outside/i,
+  );
+  await assert.rejects(realpath(join(linked, '.bad-cache')), { code: 'ENOENT' });
+
+  await mkdir(escapedCache);
+  await symlink(join(repoRoot, 'escaped-locks'), join(escapedCache, 'locks'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(
+    createIsolatedWorktree({ repoRoot, cacheRoot: escapedCache, jobId: 'symlink-locks' }),
+    /outside/i,
+  );
+  await assert.rejects(realpath(join(repoRoot, 'escaped-locks')), { code: 'ENOENT' });
+});
+
 test('generates every schedule target and validates modes and calendar inputs', () => {
   const targets = ['github-actions', 'launchd', 'cron', 'systemd', 'docker'] as const;
   const canonicalModes = ['full-check', 'fix-suggestions', 'suggest-by-impact', 'suggest-tickets'] as const;
