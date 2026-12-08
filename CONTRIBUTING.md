@@ -6,31 +6,31 @@ Use the [security policy](SECURITY.md) to report vulnerabilities privately. For 
 
 Use Node.js 22 or later and Git. In your development checkout, run `npm ci` to install dependencies from the lockfile.
 
-Write down the behavior you intend to change. Add or update a test, run it to confirm the expected failure, and make the smallest change that passes it. Keep tests green while refactoring.
+Write down the behavior you intend to change. Add or update a test, run it to confirm the expected failure, and make the smallest change that passes it. Keep tests passing while refactoring.
 
 ```sh
 npm run check
 ```
 
-The gate runs strict TypeScript checks, the repository self-gate, the build, and the Node.js test suite. Include the test command and result in your pull request. Update both READMEs for changes to shared usage instructions.
+This command runs strict TypeScript type-checking (`tsc --noEmit`), architecture and AST checks (`scripts/self-gate.mjs`), the TypeScript build (`tsc`), and the Node.js test suite (`node --test`). Include the test command and result in your pull request. Update both `README.md` and `README.ja.md` when shared usage instructions change.
 
 ## Architecture
 
-The dependency rules in `.dependency-cruiser.cjs` enforce the five layers and reject cycles.
+The dependency rules in `.dependency-cruiser.cjs` enforce five layers and reject cycles.
 
 | Layer | Responsibility and import boundary |
 | --- | --- |
 | 1. `src/types.ts` | Pure domain types. This leaf has no imports from `src/`. |
-| 2. `src/core/` | Git scope, configuration, trust, policy resolution, caching, and audit. The layer has no dependencies on runners, adapters, or the CLI. `src/core/doctor.ts` is reserved for the doctor aggregation exception. |
-| 3. `src/runners/` | Static checks, tests, specialized verification, and missions. This layer can depend on core and domain types. |
-| 4. `src/adapters/` | Agent skills and hooks, orchestrator integrations, and schedule generation. This layer can depend on core and domain types. |
-| 5. `src/cli.ts` | CLI entry point. Wires core, runners, and adapters together. |
+| 2. `src/core/` | Git scope, configuration, command approval, rule resolution, caching, and audit logic. May not import from runners, adapters, or the CLI (`src/core/doctor.ts` is the single aggregation exception). |
+| 3. `src/runners/` | Static checks, tests, API and model verification, and automated job runs. May depend on `src/core/` and `src/types.ts`. |
+| 4. `src/adapters/` | Coding-tool skills and hooks, worktree manager integrations, and schedule generation. May depend on `src/core/` and `src/types.ts`. |
+| 5. `src/cli.ts` | CLI entry point wiring core, runners, and adapters together. |
 
-## Self-gate rules
+## Code checks
 
-`scripts/self-gate.mjs` runs dependency-cruiser and checks production TypeScript. It flags explicit `any`, non-null assertions, TypeScript and ESLint suppression directives, `console.*` logging, hardcoded user paths, and legacy brand references. Use strict TypeScript with `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`. Keep comments for external constraints that the code alone cannot express.
+`npm run lint:self` (`scripts/self-gate.mjs`) runs `dependency-cruiser` and checks production TypeScript files. It rejects explicit `any`, non-null assertions (`!`), TypeScript and ESLint suppression comments, `console.*` calls, hardcoded `/Users/<name>/` paths, and legacy brand references. Keep strict TypeScript enabled with `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`. Add comments only when explaining a non-obvious external constraint.
 
-Keep the core vendor-neutral. Put organization-specific behavior in external Policy Packs. Node.js and Git are the core runtime prerequisites. Keep MCP servers, orchestrators, cloud CLIs, and `pstack` optional. Store generated files outside the target repository and retain the trust check for repository-defined commands.
+Keep the core vendor-neutral. Put organization-specific rules in external rule sets (`svega-pack.json`). Node.js and Git are the only core runtime prerequisites; keep MCP servers, worktree managers, cloud CLIs, and `pstack` optional. Keep Vega's own files outside target worktrees and preserve command approval checks for repository-defined commands.
 
 ## Contribution terms
 

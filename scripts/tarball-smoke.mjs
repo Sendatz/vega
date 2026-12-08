@@ -88,6 +88,11 @@ try {
   runCli(['init', '--cwd', sample, '--home', home]);
   assertNoDanglingSymlinks(home);
 
+  const statusText = runCli(['status', '--cwd', sample, '--home', home]);
+  assert.match(statusText, /Check setup\s+Built-in checks only/, 'status must report Built-in checks only');
+  const statusJson = JSON.parse(runCli(['status', '--cwd', sample, '--home', home, '--json']));
+  assert.equal(statusJson.readiness?.level, 'built-in-only', 'status --json must report built-in-only');
+
   const checkJson = JSON.parse(runCli(['check', '--full', '--cwd', sample, '--home', home, '--json']));
   assert.equal(checkJson.status, 'pass', `Expected check pass, got ${checkJson.status}`);
 
@@ -96,10 +101,17 @@ try {
   const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: sample, encoding: 'utf8' });
   assert.equal(dirty, '', 'Sample repository must remain untouched after rules generate');
 
-  const workAdd = JSON.parse(runCli(['task', 'add', 'smoke', '--change', '--cwd', sample, '--home', home, '--json']));
-  assert.match(workAdd.item?.id ?? '', /^task-\d+$/, 'task add --json must return a task-N ID');
+  const workAdd = JSON.parse(runCli(['task', 'add', 'Fix empty search results', '--change', '--cwd', sample, '--home', home, '--json']));
+  assert.equal(workAdd.item?.id, 'task-1', 'task add --json must return task-1');
+  assert.equal(workAdd.item?.title, 'Fix empty search results', 'task add --json must preserve title');
+  const workStatusText = runCli(['task', 'status', '--cwd', sample, '--home', home]);
+  assert.match(workStatusText, /task-1/, 'task status text must show task-1');
+  assert.match(workStatusText, /Fix empty search results/, 'task status text must show task title');
   const workStatus = JSON.parse(runCli(['task', 'status', '--cwd', sample, '--home', home, '--json']));
-  assert.ok(workStatus.items.some((item) => item.title === 'smoke'), 'task status must include added item');
+  assert.ok(
+    workStatus.items.some((item) => item.id === 'task-1' && item.title === 'Fix empty search results'),
+    'task status --json must include task-1 and its title',
+  );
 
   const sessionOut = runCli(['hook', 'session-start', 'claude', '--cwd', sample, '--home', home], {
     input: '{}',

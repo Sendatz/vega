@@ -6,55 +6,76 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ### Added
 
-- `svega work`: one proof-driven state machine per piece of work (`add`, `repro`, `gate`, `verdict`, `land`, `status`, `next`, `stop`). Stages advance only through recorded proof or observed Git and pull-request state.
-- `svega pack bootstrap`: proposes a project Policy Pack from the repository's own scripts, CI workflows, conventions, and Git history; `--apply` writes, pins, trusts, and baselines it atomically.
-- `svega pack promote`: bundles a project pack for a team or organization and prints the teammate install commands.
-- `guard.patternChecks` and `svega pack add-rule`: trust-free declarative regex rules evaluated in-process on changed files with structural ReDoS checks and automatic SHA-256 re-pinning.
-- `guard.requireLandingVerdict`: the PreToolUse hook refuses `gh pr merge`, `gh api .../pulls/<n>/merge -X PUT`, and direct `git push` to protected branches without a valid independent verdict.
-- `SessionStart` nudge (`svega hook session-start <claude|codex|gemini>`) for repositories with no applicable Policy Pack on Claude Code, Codex, and Gemini CLI (disable with `SVEGA_SESSION_NUDGE=off`).
-- `verify.surfaces`: declare how to launch and smoke-test what the repository ships (`web`, `api`, `cli`, `library`).
-- Gate readiness evaluation (`bare`, `bootstrapped`, `governed`) across `svega check`, `svega context`, `svega status`, and bare `svega` inside a repository, reporting effective checks, vacuous/skipped checks, ungated `package.json`/CI commands, and the next concrete action.
-- Honest `SKIP` status for checks that ran on zero input (`tsc`/`vue-tsc` with no config, `policy` when preset is `off`, and `js-syntax` when no JS files changed).
+- `svega task`: track each bug fix or change through recorded evidence and observed Git and pull request state (`add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop`), using `task-N` IDs and displaying titles alongside IDs.
+- `svega rules generate`: preview a project rule set from repository scripts, CI workflows, conventions, and Git history without running repository commands; `--apply` writes, pins the checksum, approves the source, and records existing findings.
+- `svega rules export-shared`: create a standalone shareable copy of a rule set for a team or organization and print teammate registration commands.
+- `filePatternChecks` and `svega rules add-pattern-check`: in-process literal and regex pattern checks on changed files with structural ReDoS validation and checksum updates.
+- `guard.requirePassingReview`: the `PreToolUse` hook blocks `gh pr merge`, `gh api .../pulls/<n>/merge -X PUT`, and direct `git push` to protected branches without a valid independent review.
+- `SessionStart` reminder (`svega hook session-start <claude|codex|gemini>`) for repositories using only built-in checks or awaiting command approval or upgrade attention (disable with `SVEGA_SESSION_REMINDER=off` or legacy `SVEGA_SESSION_NUDGE=off`).
+- `verify.targets`: declare verification targets (`web`, `api`, `cli`, `library`) with `startCommand` and `checkInstructions` for reviewers.
+- Check setup levels (`built-in-only`, `custom-configured`, `shared-rules-locked`) across `svega check`, `svega context`, `svega status`, and bare `svega` inside a Git repository, reporting configured checks, skipped checks with reasons, excluded `package.json`/CI commands, and the next action.
+- Explicit `SKIP` status for checks that ran on zero input (`tsc`/`vue-tsc` with no config, code rule checks when preset is `off`, and `js-syntax` when no JS files changed).
 - Built-in `node --check` syntax check (`js-syntax`) for `generic` stack repositories on changed `.js`/`.mjs`/`.cjs` files.
-- Non-blocking UI-change visual verification advisories in `svega check` when UI files change.
-- Grouped 7-verb `svega --help`, `svega help --all`, `svega help <command>`, and `svega status` (and bare `svega` inside a Git repository).
-- Explicit `svega pack add <source> --trust` opt-in for registering and trusting a reviewed local external pack source in one operation.
-- `execution.spawn` instruction in `svega context --json` and concrete `Next:` guidance in `svega init` and `svega doctor`.
+- Non-blocking UI-change verification reminders in `svega check` when UI files change.
+- Grouped 7-command default `svega --help`, `svega help --all`, `svega help <command>`, `svega status` (and bare `svega` inside a Git repository), and `svega upgrade [--apply]`.
+- Explicit `svega rules register <source> --trust` option for registering and approving a reviewed local external rule source in one step.
+- `execution.spawn` guidance in `svega context --json` and concrete next-step guidance in `svega init` and `svega doctor`.
 - Release automation: `scripts/tarball-smoke.mjs`, `scripts/release-audit.mjs`, and tag-triggered OIDC provenance `.github/workflows/release.yml`.
 
 ### Changed
 
-- `svega --help` shows seven primary commands: `init`, `status`, `check`, `pack`, `work`, `trust`, `doctor`. `svega help --all` shows the rest.
-- `svega pack init` defaults to `~/.config/svega/packs/<id>/svega-pack.json` and requires a repository selector for `--scope project` (auto-inferred inside a Git repository, or via `--match-repo`).
-- Trust and SHA-256 pin errors now end with an actionable `Run: <command>` fix, and `svega trust status` reports blocked packs alongside repository trust.
-- `svega mission prepare` and `svega mission run` require a verifier distinct from the builder by default (pass `--allow-same-verifier` to opt out), and mission prompts inject `worker.md`, `discipline.md` / `pstack.skillPath`, and live entry-point verification guidance.
-- `svega verify` text output uses `Verify ` instead of `Playwright ` when running a custom `verify.command` without a Playwright config.
-- Rewrote `skills/svega/` into an imperative router (`SKILL.md`), worker contract (`worker.md`), standalone discipline (`discipline.md`), seven focused playbooks (`setup`, `change`, `bug-fix`, `fleet`, `verify`, `land`, `evolve`), and a concise CLI reference (`references/cli.md`).
-- Converted `svega-autopilot` and `svega-verify` into thin aliases pointing into `skills/svega/`.
+- Plain-language CLI vocabulary: `svega --help` shows seven primary commands (`init`, `doctor`, `status`, `check`, `rules`, `trust`, `task`). `svega help --all` groups all commands under `Setup`, `Repository`, `Checks`, `Tasks`, `Automation`, and `Advanced`.
+- Canonical v0.2 rule file keys: `guard.requirePassingReview`, `filePatternChecks` (at manifest root), `verify.targets` (`startCommand`, `checkInstructions`), and `minVegaVersion`. Existing 0.1 manifests remain valid without changes.
+- `svega rules create` defaults to `~/.config/svega/packs/<id>/svega-pack.json` and requires a repository selector for `--scope project` (inferred inside a Git repository or passed with `--match-repo`).
+- Command approval and SHA-256 mismatch errors print a copy-paste recovery command, and `svega trust status` reports unapproved rule sets alongside repository configuration approval.
+- `svega job-run prepare` and `svega job-run run` require a reviewer distinct from the implementer by default (pass `--allow-same-verifier` to opt out).
+- `svega test-ui` prints `Verify ` instead of `Playwright ` when running a custom `verify.command` without a Playwright config.
+- Rewrote `skills/svega/` in plain language: router (`SKILL.md`), worker rules (`worker.md`), standalone habits (`discipline.md`), seven task instruction files (`setup.md`, `bug-fix.md`, `change.md`, `parallel-tasks.md`, `review-change.md`, `merge-pr.md`, `prevent-recurring-issues.md`), CLI reference (`references/cli.md`), and rule set templates (`references/pack-templates.md`).
+- Updated `svega-autopilot` and `svega-verify` to thin aliases pointing into `skills/svega/`.
+
+### Breaking changes and command mapping
+
+- Removed the earlier 0.1 parallel-task report subcommand under `svega fleet`; use `svega parallel-tasks summary` or `svega fleet summary` instead.
+- Other 0.1 command spellings remain accepted as compatibility aliases:
+
+| Previous command | Canonical 0.2 command |
+| --- | --- |
+| `svega work <add\|repro\|gate\|verdict\|land\|status\|next\|stop>` | `svega task <add\|reproduce\|run-checks\|record-review\|check-merge\|merge\|status\|next\|stop>` |
+| `svega pack <bootstrap\|init\|promote\|add-rule\|add\|remove\|explain\|test-guard>` | `svega rules <generate\|create\|export-shared\|add-pattern-check\|register\|unregister\|show-active\|test-restriction>` |
+| `svega evolve <mine\|apply\|audit-prose>` | `svega rules <find-recurring-issues\|add-suggestions\|find-covered-instructions>` |
+| `svega install` | `svega integrations` |
+| `svega verify` / `svega contract` / `svega formal` | `svega test-ui` / `svega check-api` / `svega check-model` |
+| `svega scope` / `svega extend` | `svega repositories` / `svega extensions` |
+| `svega digest` / `svega log` | `svega run-summary` / `svega check-history` |
+| `svega route` / `svega run` / `svega batch` | `svega select-agent` / `svega run-agent` / `svega run-jobs` |
+| `svega scout` / `ticket-harvester` / `impact-scout` | `svega suggest-tasks --source <bugs\|tickets\|maintenance\|impact>` |
+| `svega nightly-audit` / `svega nightly-fix` | `svega check --full` / `svega fix-suggestions` |
+| `svega orchestrators` | `svega worker-tools` |
+| `svega verdict` / `svega land` | `svega pr <record-review\|check-review\|list-reviews\|approve-rule-change\|check-merge\|merge>` |
+| `svega mission` / `svega fleet` | `svega job-run` / `svega parallel-tasks` |
 
 ### Deprecated
 
-- `fleet`, `mission`, `verdict`, and `land` remain available as plumbing and are hidden from default help. Use `svega work`.
-- `svega-pack`, `svega-evolve`, and `svega-help` are now deprecated user-only aliases (`disable-model-invocation: true`). Use `/svega set up`, `/svega make this a rule`, or ask `/svega` directly instead.
+- `svega-pack`, `svega-evolve`, and `svega-help` are deprecated user-only aliases (`disable-model-invocation: true`). Use `/svega set up`, `/svega make this a rule`, or ask `/svega` directly instead.
 
 ### Security
 
-- `svega pack bootstrap` preview executes nothing from the repository; `--apply` is the explicit trust step.
-- `guard.patternChecks` evaluate in-process without spawning shell commands and reject unsafe regex structures (nested quantifiers, quantified alternations, backreferences, and patterns over 512 characters).
-- `svega work repro` commands run without receipt-signing keys in their environment.
+- `svega rules generate` preview executes nothing from the repository; `--apply` is the explicit approval step.
+- `filePatternChecks` evaluate in-process without spawning shell commands and reject unsafe regex structures (nested quantifiers, quantified alternations, backreferences, and patterns over 512 characters).
+- `svega task reproduce` commands run without review-signing keys in their environment.
 
 ## [0.1.0] - 2026-12-06
 
 ### Added
 
 - Initial Apache-2.0 release of the `svega` CLI.
-- External verification with Git baselines, suppression auditing, and dedicated test, browser, OpenAPI, and formal verification commands.
-- Hierarchical Policy Packs with locked governance rules, pluggable sources, and SHA-256 repository trust approvals.
-- Agent skills, safety hooks, automatic `pstack` detection, and host-native and orchestrator-native agent routing.
-- Isolated Builder/Verifier missions with scouting, headless runs, outcome digests, and schedule generation. `svega mission` runs repository procedures and resolves policy for each job worktree.
-- Verdict ledger with patch ID carry across rebases, Root countersigns for gate loosening, and opt-in signed receipts.
-- Full and stack landing. Full landing verifies merge-queue status with GitHub.
-- Fleet activity audits and KPIs, with shared repository state across linked worktrees.
-- `svega evolve` mines recurring mistakes and audits prose for instructions covered by enforceable rules.
-- `svega pack validate` checks pack assets and path containment without executing pack commands.
+- External checks with Git baselines, suppression checks, and dedicated test, browser, OpenAPI, and formal model verification commands.
+- Layered rule sets (`svega-pack.json`) with locked shared rules, pluggable sources, and SHA-256 command approvals.
+- Coding-tool skills, safety hooks, automatic `pstack` detection, and native and worktree-manager agent routing.
+- Isolated implementer/reviewer runs with task suggestions, noninteractive runs, execution summaries, and schedule generation.
+- Review history with patch ID carry across rebases, separate rule-change approvals, and optional signed review records.
+- Full and dependent-PR merge checks. Full merges confirm merge-queue status with GitHub.
+- Parallel-task tracking with shared repository state across linked worktrees.
+- Recurring-issue analysis from commit history and prose-coverage checks for existing rules.
+- Rule validation (`svega rules validate`) checking assets and path containment without executing commands.
 - English and Japanese guides, contribution and security policies, and a CI workflow for Linux and macOS (native Windows support tracked in [#6](https://github.com/Sendatz/vega/issues/6)).

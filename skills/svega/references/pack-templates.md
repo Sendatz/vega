@@ -1,16 +1,16 @@
-# Policy Pack templates
+# Rule set templates
 
-The solo, organization, and product examples are complete `svega-pack.json` manifests. Adapt the identifiers, commands, and paths to the repositories that will use the pack.
+The personal, organization, and product examples below are complete `svega-pack.json` rule files. Adapt the IDs, commands, and paths to the repositories that use the rule set. Ship every referenced script, config, spec, and model alongside the rule file.
 
-## Solo pack
+## Personal review settings
 
-Save under `~/.config/svega/packs/solo/` or the equivalent XDG config directory.
+Save under `~/.config/svega/packs/personal-review/` or the equivalent XDG config directory.
 
 ```json
 {
   "version": 1,
-  "id": "solo",
-  "name": "Solo engineering preferences",
+  "id": "personal-review",
+  "name": "Personal review settings",
   "scope": "personal",
   "reviewCriteria": [
     {
@@ -24,17 +24,23 @@ Save under `~/.config/svega/packs/solo/` or the equivalent XDG config directory.
 }
 ```
 
-## Organization pack
+## Organization safety rules
 
-The default `matchMode: "auto"` matches the plain path `ops/production` and all files below it, including `ops/production/eu/config.json`. Test the directory itself, a nested path, and an allowed path such as `ops/staging/config.json`. A project pack or repository overlay cannot override or disable the locked rule.
+The default `matchMode: "auto"` matches `ops/production` and all files beneath it, including `ops/production/eu/config.json`. Test the directory, a nested file, and an allowed path such as `ops/staging/config.json` with `svega rules test-restriction`. A project rule set or repository config cannot override or disable rules marked `"enforce": "locked"`.
 
 ```json
 {
   "version": 1,
-  "id": "org-security",
-  "name": "Organization security baseline",
+  "minVegaVersion": "0.2.0",
+  "id": "org-safety",
+  "name": "Organization safety rules",
   "scope": "org",
   "guard": {
+    "requirePassingReview": {
+      "enabled": true,
+      "enforce": "locked",
+      "branches": ["main", "release/*"]
+    },
     "protectedPaths": [
       {
         "id": "production-config",
@@ -46,9 +52,9 @@ The default `matchMode: "auto"` matches the plain path `ops/production` and all 
     ],
     "blockedCommands": [
       {
-        "id": "direct-live-release",
-        "match": "deploy --live",
-        "reason": "Run production releases through the approved release workflow.",
+        "id": "direct-production-deploy",
+        "match": "npm run deploy:production",
+        "reason": "Run production deploys through the approved release workflow.",
         "suggestedCommand": "git diff --stat",
         "enforce": "locked"
       }
@@ -57,7 +63,7 @@ The default `matchMode: "auto"` matches the plain path `ops/production` and all 
   "reviewCriteria": [
     {
       "id": "authorize-sensitive-operations",
-      "title": "Authorize sensitive operations",
+      "title": "Check authorization on sensitive operations",
       "description": "Show where the server checks authorization for each new sensitive operation.",
       "severity": "blocking",
       "enforce": "locked"
@@ -66,38 +72,39 @@ The default `matchMode: "auto"` matches the plain path `ops/production` and all 
 }
 ```
 
-## Product pack
+## Product rule set (`search-app`)
 
-Make the parent pack in `extends` available to consumers. This example assumes the target repository supplies the npm scripts and check tools used below. Ship the referenced scripts, configuration, spec, and models with the pack. Run `svega pack explain` from a matching repository to confirm the merged capabilities.
+Make the parent rule set in `extends` (`org-safety`) available to consumers. This example assumes the target `example/search-app` repository supplies the npm scripts and tools below, and that the rule set ships its own `checks/`, `tests/`, `ui/`, `api/`, and `formal/` assets. Run `svega rules show-active` from a matching repository to confirm the resolved rules.
 
 ```json
 {
   "version": 1,
-  "id": "catalog-product",
-  "name": "Catalog product policy",
+  "minVegaVersion": "0.2.0",
+  "id": "search-app",
+  "name": "Search app rules",
   "scope": "product",
-  "extends": ["org-security"],
+  "extends": ["org-safety"],
   "match": {
-    "repos": ["catalog-api", "catalog-web"]
+    "repos": ["example/search-app"]
   },
-  "checks": [
+  "filePatternChecks": [
     {
-      "id": "source-analysis",
-      "command": "node \"${packDir}/checks/analyze.mjs\"",
-      "parser": "sarif",
-      "ratchetMode": "baseline-fingerprint"
-    },
+      "id": "no-debugger-statement",
+      "pattern": "debugger;",
+      "files": "src/**/*.js",
+      "reason": "Remove the debugger statement before merging.",
+      "suggestedFix": "Delete the debugger; line.",
+      "severity": "error",
+      "ratchetMode": "diff-lines",
+      "enforce": "default"
+    }
+  ],
+  "checks": [
     {
       "id": "lint",
       "command": "npm exec --no -- eslint --format json .",
       "parser": "eslint-json",
       "ratchetMode": "diff-lines"
-    },
-    {
-      "id": "dependency-boundaries",
-      "command": "npm exec --no -- depcruise --config \"${packDir}/checks/dependencies.cjs\" --output-type json src",
-      "parser": "depcruise-json",
-      "ratchetMode": "baseline-fingerprint"
     },
     {
       "id": "types",
@@ -106,35 +113,38 @@ Make the parent pack in `extends` available to consumers. This example assumes t
       "ratchetMode": "baseline-fingerprint"
     },
     {
-      "id": "migration-layout",
+      "id": "search-migrations",
       "command": "node \"${packDir}/checks/migration-layout.mjs\"",
       "parser": "vega-json",
       "ratchetMode": "diff-files"
-    },
-    {
-      "id": "licenses",
-      "command": "npm run --silent check:licenses",
-      "parser": "exit-code",
-      "ratchetMode": "baseline-fingerprint"
     }
   ],
   "tests": {
-    "unit": { "command": "npm test" },
+    "unit": { "command": "node --test test/search.test.js" },
     "integration": {
       "command": "node --env-file=.env.test \"${packDir}/tests/integration.mjs\"",
       "isolatedCommand": "node --env-file=.env.test \"${packDir}/tests/integration.mjs\" --isolated",
       "scrubEnv": ["DATABASE_URL", "API_TOKEN"],
       "requireEnvFile": { "path": ".env.test", "equals": { "APP_ENV": "test" } },
       "readOnlyWorktree": true
-    },
-    "e2e": { "command": "npm run test:e2e" },
-    "migration-check": { "command": "npm run test:migrations" },
-    "security": { "command": "npm run test:security" }
+    }
   },
   "verify": {
     "config": "ui/playwright.config.mjs",
     "command": "npm exec --no -- playwright test --config \"$SVEGA_VERIFY_CONFIG\" --output \"$SVEGA_ARTIFACT_DIR\" --reporter=json",
-    "env": { "CI": "true" }
+    "env": { "CI": "true" },
+    "targets": [
+      {
+        "kind": "web",
+        "startCommand": "npm run dev",
+        "checkInstructions": "Open /search, enter an unmatched query, and confirm the empty-state message renders."
+      },
+      {
+        "kind": "api",
+        "startCommand": "npm start",
+        "checkInstructions": "GET /search?q=nonexistent returns HTTP 200 with an empty items array."
+      }
+    ]
   },
   "contract": {
     "openApiSpec": "api/openapi.json",
@@ -143,9 +153,9 @@ Make the parent pack in `extends` available to consumers. This example assumes t
   "formalDir": "formal",
   "reviewCriteria": [
     {
-      "id": "catalog-compatibility",
-      "title": "Preserve the catalog interface",
-      "description": "Demonstrate that existing clients still accept the changed response shape.",
+      "id": "search-response-compatibility",
+      "title": "Preserve the search API response shape",
+      "description": "Confirm existing search clients still accept the changed response shape.",
       "severity": "blocking",
       "enforce": "default"
     }
@@ -153,20 +163,30 @@ Make the parent pack in `extends` available to consumers. This example assumes t
 }
 ```
 
-### Custom check output
+### Which findings block the change (`ratchetMode`)
 
-`${packDir}` expands to the directory of the pack that defines the command. Checks run from the target worktree by default. Set `cwd` to a directory inside that worktree if a tool needs a different working directory. Emit absolute or repository-relative finding paths so the ratchet can match the Git diff.
+| Value | Meaning |
+| --- | --- |
+| `diff-lines` | Findings on changed lines block the change. |
+| `diff-files` | Findings anywhere inside changed files block the change, including pre-existing problems in touched files. |
+| `baseline-fingerprint` | Findings beyond the saved baseline counts block the change. Default for custom checks. |
 
-Resolve pack-bundled dependencies from the pack script. For target-project dependencies, use `createRequire(join(targetPackageDir, 'package.json'))` from `node:module` and `node:path`. In a monorepo, set `targetPackageDir` to the package root that owns the dependency. Some ESM-only packages need an ESM import instead of `require()`.
+Use `baseline-fingerprint` for locationless `exit-code` checks, because both diff filters drop `file: "."`. Run `svega baseline record` on a clean checkout of the base revision before introducing changes; running it after a change records the new failures as existing findings.
 
-Use `sarif` for SARIF 2.1.0, `eslint-json` for ESLint's JSON formatter, `depcruise-json` for dependency-cruiser's JSON output, and `tsc` for TypeScript diagnostics. With `vega-json`, print a findings array or an object with a `findings` array. Use `exit-code` for commands that report pass or fail by exit status. A nonzero exit then produces a single finding without a source location.
+### Custom checks and parsers
+
+`${packDir}` expands to the directory of the rule set that defines the command. Checks run from the target worktree by default. Set `cwd` to a directory inside that worktree when a tool needs a different working directory. Emit absolute or repository-relative file paths so the finding filter can match the Git diff.
+
+Resolve bundled dependencies from the rule set directory. For target-repository dependencies, use `createRequire(join(targetPackageDir, 'package.json'))` from `node:module` and `node:path`. Some ESM-only packages require dynamic `import()`.
+
+Supported parsers: `sarif` (SARIF 2.1.0), `eslint-json` (ESLint JSON), `depcruise-json` (dependency-cruiser JSON), `tsc` (TypeScript diagnostics), `vega-json`, and `exit-code` (nonzero exit produces a single locationless finding). With `vega-json`, print a findings array or an object with a `findings` array:
 
 ```json
 {
   "findings": [
     {
-      "ruleId": "migration-name",
-      "file": "db/migrations/add_item.sql",
+      "ruleId": "search-migration-name",
+      "file": "db/migrations/add_search_index.sql",
       "line": 1,
       "severity": "error",
       "message": "Prefix the migration filename with its version."
@@ -175,66 +195,50 @@ Use `sarif` for SARIF 2.1.0, `eslint-json` for ESLint's JSON formatter, `depcrui
 }
 ```
 
-If a tool crashes, write the reason to stderr, exit nonzero, and emit no valid `vega-json` findings report. Vega reports `status: "error"` in that case. A synthetic `severity: "error"` finding with a path such as `.` or `src` can be filtered by `diff-files` and yield a pass. During adoption, run a passing case, a known violation, and a tool failure such as a missing dependency.
+When a check tool crashes, write the error to stderr, exit nonzero, and emit no valid `vega-json` object so Vega reports `status: "error"`. Test each custom check with a passing case, a known failure, and a missing-dependency error.
 
-### Ratchet modes
+## Advanced configuration
 
-| Mode | Use when |
-| --- | --- |
-| `diff-lines` | A finding belongs to a specific changed line. |
-| `diff-files` | A rule is file-local in a brownfield repository. Existing violations inside a touched file still block. |
-| `baseline-fingerprint` | A check spans the whole repository, such as type, dependency, or cross-file analysis. This is the default for custom checks. |
+### Tests, environment isolation, and UI targets
 
-Use `baseline-fingerprint` for locationless `exit-code` checks. Both diff modes filter out `file: "."`. Run `svega baseline --update` on a clean checkout of the base before introducing changes. The command snapshots findings in the current worktree, so updating after a change can baseline its new failures.
+Run `svega test --mode <name> [--isolated]`. `--isolated` selects `isolatedCommand`, and the script provides the isolation. `requireEnvFile` verifies the listed values inside the worktree env file before launch; the test command loads the file itself (`--env-file`). `scrubEnv` removes listed keys from the inherited environment before `tests.<name>.env` is applied. On macOS, `readOnlyWorktree` denies writes inside the target worktree for host commands.
 
-### Tests and UI verification
+`verify.targets` documents what an independent reviewer should exercise (`startCommand` and `checkInstructions`). Vega prints target instructions for reviewers and does not auto-execute target strings. `svega test-ui` runs the actual Playwright config (`verify.config`) or custom command (`verify.command`) with `SVEGA_VERIFY_CONFIG`, `SVEGA_ARTIFACT_DIR`, `SVEGA_REPORT_PATH`, and `SVEGA_SPEC_FILTER`.
 
-Run `svega test --mode <name> [--isolated]`. Mode names are keys in `tests`. The `--isolated` flag selects `isolatedCommand`, and the script provides the isolation. Environment variable overrides alone cannot isolate tests that read `.env*` files directly.
+### API contracts and backend route extractors
 
-`requireEnvFile` checks the listed values in a worktree env file before the command starts. The command loads the file itself, as shown by `--env-file`. `scrubEnv` removes listed variables from the inherited environment before `tests.<name>.env` is applied. See `SECURITY.md` (Test execution controls).
-
-On macOS, `readOnlyWorktree` denies worktree writes for host commands. Setting it to `false` permits tools to write codegen output or temporary config bundles there. To keep the worktree untouched, direct tool output and caches to external paths or run in external scratch space.
-
-`svega verify` uses `verify.config` as its Playwright configuration. Validate pack-relative configs with `svega pack validate <dir-or-archive>`. For compatibility, external absolute configs are accepted by pack validation and resolved when you run verification. When `verify.command` is present, it runs from the worktree with `verify.env` and the external evidence paths. Use `SVEGA_VERIFY_CONFIG`, `SVEGA_ARTIFACT_DIR`, and `SVEGA_REPORT_PATH` in a custom runner. Handle `SVEGA_SPEC_FILTER` if the command supports `--spec` selection.
-
-### Static and backend API contracts
-
-`contract.openApiSpec` resolves relative to the declaring pack directory. Run `svega pack validate <dir-or-archive>` to check the asset. Standalone manifest distributions contain only the manifest, so bundle pack-relative specs and verify configs with the pack directory. To check the target repository's `swagger.json` under `clientRoot`, omit `contract.openApiSpec`. To select another file, run `svega contract --spec <file>` with a path relative to the caller's working directory or an absolute path.
-
-Run `svega contract --api-cwd <dir>` to scan backend source. If `contract.routeExtractor` is configured, the command runs from the API directory, or from the client root when no API directory is given. Have it print a JSON route array such as `[{"method":"GET","path":"/catalog/{id}"}]`. With backend routes and a spec, the runner reports routes missing on either side. Executable pack commands require Repository Trust approval. See `SECURITY.md` (Repository Trust).
+`contract.openApiSpec` resolves relative to the declaring rule set directory. Validate assets with `svega rules validate <dir-or-archive>`. Run `svega check-api --api-cwd <dir>` to scan backend source. When `contract.routeExtractor` is configured, it runs in the API directory and prints a JSON array such as `[{"method":"GET","path":"/search"}]`. Executable commands require command approval (see `SECURITY.md`).
 
 ### Quint model drift
 
-Place each model under `formalDir`. Save this example as `formal/manifest.json` next to `catalog.qnt`. Set `syncedCommitSha` to the target repository commit that the model describes. Paths in `coveredFiles` are relative to that repository's root.
+Place models under `formalDir`. Save `formal/manifest.json` next to `search.qnt` with `syncedCommitSha` set to the target commit the model describes:
 
 ```json
 {
   "specs": [
     {
-      "id": "catalog",
-      "file": "catalog.qnt",
-      "coveredFiles": ["src/catalog", "src/inventory.ts"],
+      "id": "search",
+      "file": "search.qnt",
+      "coveredFiles": ["src/search.js", "src/index.js"],
       "syncedCommitSha": "0123456789abcdef0123456789abcdef01234567"
     }
   ]
 }
 ```
 
-Run `svega formal --spec catalog`. When both drift fields are set, `svega` compares covered paths with the synced commit and includes staged, unstaged, and untracked changes. Review the drift, update the model as needed, then record the commit it now covers.
+Run `svega check-model --spec search`. When both drift fields are set, Vega compares `coveredFiles` against `syncedCommitSha` including staged, unstaged, and untracked changes.
 
-## Distribution sources
+### Distribution sources and custom resolvers
 
 | Storage | Example source |
 | --- | --- |
-| Repository directory | `.svega/packs/catalog` |
-| Local config directory | An absolute path such as `"${XDG_CONFIG_HOME:-$HOME/.config}/svega/packs/solo"` |
-| Public or private Git | `'git+https://git.example.org/platform/policy.git#ref=v1.2.0&path=packs/org'` |
-| npm | `npm:@example/catalog-policy@1.2.0` |
-| HTTPS | `https://packages.example.org/policy/org-security-v1.2.0.tgz` |
-| S3 | `s3://example-policy/packs/org-security-v1.2.0.tgz` |
-| GCS | `gs://example-policy/packs/org-security-v1.2.0.tgz` |
-| Custom resolver | `policy:catalog/v1.2.0` with `policy` configured in `packResolvers` |
+| Repository directory | `.svega/packs/search-app` |
+| Local config directory | `"${XDG_CONFIG_HOME:-$HOME/.config}/svega/packs/personal-review"` |
+| Public or private Git | `'git+https://git.example.org/example/vega-rules.git#ref=v1.0.0&path=packs/search-app'` |
+| npm | `npm:@example/search-app-rules@1.0.0` |
+| HTTPS | `https://packages.example.org/rules/org-safety-v1.0.0.tgz` |
+| S3 | `s3://example-rules/packs/org-safety-v1.0.0.tgz` |
+| GCS | `gs://example-rules/packs/org-safety-v1.0.0.tgz` |
+| Custom resolver | `rules:search-app/v1.0.0` with `rules` configured in `packResolvers` |
 
-Use `svega pack bundle` with the source directory and a `.tgz` output path outside that directory. Publish the generated archive and its `.sha256` sidecar to the release location. Register the versioned URI with `svega pack add <source> --sha256 <hash>` using the hash from a trusted release record. HTTPS, S3, and GCS sources use the same bundle format. S3 and GCS need the corresponding cloud CLI and credentials. Private HTTPS headers can refer to environment variables using `env:VARIABLE_NAME`.
-
-For a custom resolver, configure the scheme and command argument array in the global config. Review the resolver executable and keep credentials in the environment or the platform credential store.
+Archive a rule set with `svega rules bundle <dir> --out <file.tgz>` outside the source directory. Publish the archive and its `.sha256` sidecar, then register the versioned URI with `svega rules register <source> --sha256 <hash>`. S3 and GCS sources require their cloud CLI and credentials. For private HTTPS headers, reference environment variables with `env:VARIABLE_NAME` instead of hardcoding secrets. Configure custom resolvers with `svega config add-resolver <scheme> --command <cmd...>` and keep credentials in the environment or platform credential store.

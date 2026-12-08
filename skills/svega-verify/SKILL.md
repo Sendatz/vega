@@ -1,6 +1,6 @@
 ---
 name: svega-verify
-description: Verify an existing change under Vega with the gate, the policy's test modes, and an independent verdict. Alias for the Verify playbook of /svega.
+description: Review an existing change with Vega using static checks, configured tests, and an independent review. Alias for the Review change instructions of /svega.
 ---
 
-Read `../svega/SKILL.md` in full. Then run `../svega/playbooks/verify.md` for this request.
+Read `../svega/SKILL.md` in full. Then follow `../svega/playbooks/review-change.md` for this request.

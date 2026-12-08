@@ -1,14 +1,14 @@
 ### Change
 
-**You own the finish contract and the verdict. A builder owns the diff. A verifier that did not write it owns the proof.**
+**You own the expected result and recorded review. One implementer owns the diff. A different reviewer who did not write it owns the review.**
 
-1. Write the finish contract: the entry point a user runs, the observable result, the evidence the verifier will collect. More than one deliverable → `fleet.md`.
-2. Register: `svega work add "<title>" --change --contract "<contract>" --owner <builder>`.
-3. Design. pstack on: poteto-mode's feature playbook, design steps. Off: `discipline.md`.
-4. Spawn one builder per the router's Delegation with the worktree, branch, base, finish contract, and scope. It commits on its branch.
-5. Gate: `svega work gate <id>`. Fail → a fresh builder with the output. Third builder fails → `svega work stop <id> --reason high-risk --note "max retries"`, report, stop.
-6. Spawn one verifier, a different agent from the builder, with the verifier kickoff printed by `svega work gate <id>`. It exercises the entry point in the contract and one neighbouring case, and reports command, expected, observed.
-7. Open the PR from the builder's branch and record the verdict: `svega work verdict <id> --pass|--pass-notes|--fail --by <verifier> --evidence "<command → observed>" --summary "<summary>"`. Decision `--fail` → a fresh builder with the verifier's report, then step 5 (three fails stop the item automatically).
-8. Stop here unless the request granted merge. Granted → `land.md`.
+1. Write the expected result: the entry point a user runs, the observable result, and the evidence the reviewer will collect. For two or more deliverables, use `playbooks/parallel-tasks.md`.
+2. Register the task: `svega task add "<title>" --change --expected-result "<expected result>" --owner <implementer>`.
+3. Plan the change using `pstack.skillPath` (when active) or `discipline.md`.
+4. Start one implementer per Worker delegation with the worktree, branch, base, expected result, and scope. The implementer implements the change, runs local checks, and commits on the task branch.
+5. Run checks on the committed change: `svega task run-checks <id>`. On failure, start a fresh implementer with the failure output. After three failed implementation attempts, run `svega task stop <id> --reason high-risk --note "implementation retry limit reached"`, report, and stop.
+6. Start one independent reviewer (a different agent from the implementer) with the reviewer instructions printed by `svega task run-checks <id>`. The reviewer exercises the entry point in the expected result plus one neighboring case, and reports the command, expected result, and observed result.
+7. Open the pull request from the task branch and record the review: `svega task record-review <id> --pass --by <reviewer> --evidence "<command -> observed>" --summary "<summary>"` (or `--pass-with-notes` / `--fail`). On `--fail`, start a fresh implementer with the reviewer's report and return to step 5 (three failed reviews stop the task automatically).
+8. Stop here unless the request explicitly included merging. When merging is included, continue with `playbooks/merge-pr.md`.
 
-**Reply:** what changed for the user, the finish contract, the last lines of the gate output, the verdict and who gave it, the PR, what was not verified.
+**Reply:** what changed for the user, the expected result, the last lines of the check output, the review result and reviewer, the pull request, and what was not verified.

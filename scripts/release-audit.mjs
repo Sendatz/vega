@@ -80,18 +80,24 @@ const CONTENT_RULES = [
   },
 ];
 
+const RETIRED_PUN_RULE = {
+  id: 'release/retired-pun',
+  regex: new RegExp(`\\b${['ket', 'chup'].join('')}\\b`, 'i'),
+  message: 'Retired condiment pun found in release surface',
+};
+
 function isAllowedTarballPath(relPath) {
   if (FORBIDDEN_FILES.some((pattern) => pattern.test(relPath))) return false;
   if (ALLOWED_EXACT.has(relPath)) return true;
   return ALLOWED_PREFIXES.some((prefix) => relPath.startsWith(prefix));
 }
 
-function scanText(label, text, findings) {
+function scanText(label, text, findings, rules = CONTENT_RULES) {
   if (text.includes('\0')) return;
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    for (const rule of CONTENT_RULES) {
+    for (const rule of rules) {
       if (rule.regex.test(line)) {
         findings.push(`${label}:${i + 1} [${rule.id}] ${rule.message}`);
       }
@@ -156,12 +162,20 @@ function auditRepoMetadata(findings) {
 
   for (const dir of ['skills', 'docs']) {
     for (const file of collectFiles(join(repoRoot, dir))) {
-      scanText(relative(repoRoot, file), readFileSync(file, 'utf8'), findings);
+      const content = readFileSync(file, 'utf8');
+      const label = relative(repoRoot, file);
+      scanText(label, content, findings);
+      if (dir === 'skills') scanText(label, content, findings, [RETIRED_PUN_RULE]);
     }
   }
+  const retiredPunDocs = new Set(['README.md', 'README.ja.md', 'SECURITY.md', 'CHANGELOG.md']);
   for (const file of ['README.md', 'README.ja.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md', 'package.json']) {
     const full = join(repoRoot, file);
-    if (existsSync(full)) scanText(file, readFileSync(full, 'utf8'), findings);
+    if (existsSync(full)) {
+      const content = readFileSync(full, 'utf8');
+      scanText(file, content, findings);
+      if (retiredPunDocs.has(file)) scanText(file, content, findings, [RETIRED_PUN_RULE]);
+    }
   }
   return version;
 }
@@ -187,7 +201,9 @@ function auditTarball(tarballPath, findings) {
       if (!isAllowedTarballPath(rel)) {
         findings.push(`tarball:${rel}:1 [release/disallowed-file] Disallowed file in tarball: ${rel}`);
       }
-      scanText(`tarball:${rel}`, readFileSync(full, 'utf8'), findings);
+      const content = readFileSync(full, 'utf8');
+      scanText(`tarball:${rel}`, content, findings);
+      scanText(`tarball:${rel}`, content, findings, [RETIRED_PUN_RULE]);
     }
     return files.length;
   } finally {

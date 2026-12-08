@@ -2,67 +2,64 @@
 
 ## Primary commands
 
-| Command | What it decides | Copy |
+| Command | What it does | Example |
 | --- | --- | --- |
-| `init` | Install guards and skills into your agent harnesses | `svega init` |
-| `status` | Show this repository's gate, open work, and next step | `svega status` |
-| `doctor` | Diagnose the installation and this repository | `svega doctor` |
-| `context` | Inspect detected stack, policy, and execution route | `svega context --json` |
-| `check` | Run the gate on the current diff | `svega check --base <base>` |
-| `test` | Run a test mode the policy defines | `svega test --mode unit` |
-| `pack` | Create, register, and inspect Policy Packs | `svega pack explain` |
-| `trust` | Approve the commands the gate may run | `svega trust status` |
-| `work` | Track work from framing and repro through gate, verdict, and landing | `svega work status` |
-| `evolve` | Turn repeated mistakes into enforced rules | `svega evolve mine --json` |
+| `init` | Set up Vega and install its integration in detected coding tools | `svega init` |
+| `doctor` | Find problems with the installation or this repository's settings | `svega doctor` |
+| `status` | Show check settings, open tasks, and the next step | `svega status` |
+| `check` | Run static checks on the current changes | `svega check --base <base>` |
+| `rules` | Create and manage sets of rules for checks, tests, and restricted operations | `svega rules show-active` |
+| `trust` | Manage approvals to run commands from this repository or a rule source | `svega trust status` |
+| `task` | Track a bug fix or change from creation through review and merge | `svega task status` |
 
 ## Everything else
 
-**Start**
+**Setup**
+- `integrations`: Install or remove integrations for chosen coding tools
 - `config`: Show or change user settings
-- `install`: Install or remove guards and skills for chosen harnesses
-- `upgrade`: Detect and apply harness, skill, and policy pack upgrades
-- `help`: Show commands
+- `upgrade`: Preview or apply updates to installed integrations and rule files
+- `help`: Show commands and options
 
-**Gate**
-- `verify`: Run the policy's browser verification
-- `contract`: Check API clients against the server contract
-- `formal`: Run formal models
-- `baseline`: Show or record the baseline of existing findings
-- `scope`: Choose which organizations and folders Vega acts in
-- `extend`: Register repository skills, workflows, and conventions
+**Repository**
+- `context`: Print machine-readable repository settings and execution route
+- `repositories`: Choose which organizations and folders Vega applies to
+- `extensions`: Register repository instructions, procedures, and conventions
 
-**Work**
-- `digest`: Summarize outcomes since a date
-- `log`: Show recent gate runs
+**Checks**
+- `test`: Run a configured test suite (`svega test --mode <name>`)
+- `test-ui`: Run configured UI or custom verification
+- `check-api`: Check API clients against OpenAPI and server routes
+- `check-model`: Verify Quint models (`svega check-model --spec <id>`)
+- `baseline`: Show or record saved existing findings (`svega baseline record`)
+
+**Tasks**
+- `run-summary`: Summarize past runs and suggested tasks since a date
+- `check-history`: Show recent static check runs
 
 **Automation**
-- `agents`: Choose which agent takes which role
-- `route`: Show which agent a job would go to
-- `run`: Dispatch one prompt to an agent CLI, headless
-- `batch`: Dispatch a manifest of prompts, headless
-- `scout`: Find candidate work
-- `schedule`: Emit a scheduler entry for a nightly mode
-- `nightly-audit`: Run the full gate and report
-- `nightly-fix`: Fix what the nightly audit found
-- `ticket-harvester`: Find candidate work in tickets
-- `impact-scout`: Find candidate work ranked by impact
-- `orchestrators`: List detected orchestrators
+- `agents`: Configure which coding tool handles each role
+- `select-agent`: Preview which coding tool would handle a job
+- `run-agent`: Run one prompt noninteractively with a coding tool
+- `run-jobs`: Run a manifest of prompt jobs noninteractively
+- `suggest-tasks`: Suggest tasks from bugs, tickets, maintenance, or impact
+- `schedule`: Print scheduler configuration for recurring checks or jobs
+- `fix-suggestions`: Run noninteractive fixes for suggested tasks
+- `worker-tools`: List detected worktree and agent managers or print setup examples
 
-**Plumbing**
-- `fleet`: Track parallel work from reproduction to merge
-- `verdict`: Record and check independent verdicts
-- `land`: Decide whether a verified PR may merge, and merge it
-- `mission`: Run a headless build, gate, and verify loop
-- `hook`: Harness hook entry point
+**Advanced**
+- `pr`: Record and check PR reviews, rule-change approvals, and merges
+- `job-run`: Run an automated implementation, check, and review cycle
+- `parallel-tasks`: Existing parallel-task records
+- `hook`: Coding-tool hook callback entry point
 
 ## Troubleshooting
 
 | Symptom | Next step |
 | --- | --- |
-| `requires trust approval for <pack>` | `svega trust add-source <pack source>` |
-| `requires trust approval for .svega.json` | `svega trust approve` |
-| `SHA-256 mismatch for pack <id>` | Review the pack diff, then `svega pack sync --force` |
-| `requires a SHA-256 pin` | `svega pack sync` |
-| A pack applies to the wrong repositories | Add `match.repos` to its manifest, then `svega pack sync --force` |
-| pstack must be off for one repository | `{"pstack":{"enabled":false}}` in `.svega.json` |
-| pstack must be off everywhere | `svega config set pstack off` |
+| Repository configuration awaits approval (`.svega.json` or repo rules) | Review `.svega.json`, then run `svega trust approve` |
+| External rule source awaits approval | Review the source, then run `svega trust add-source <source-pattern>` |
+| SHA-256 checksum mismatch for a rule set | Review the rule file diff; run `svega rules sync --update-all-checksums` only if you intend to update every registered checksum pin |
+| Registered rule set requires a SHA-256 pin | Run `svega rules sync` |
+| A rule set applies to the wrong repositories | Add `match.repos` in its `svega-pack.json`, then review and run `svega rules sync --update-all-checksums` |
+| Turn off `pstack` for one repository | Set `{"pstack":{"enabled":false}}` in `.svega.json` |
+| Turn off `pstack` everywhere | Run `svega config set pstack off` |

@@ -1,0 +1,17 @@
+### Parallel tasks
+
+**You own task decomposition, supervision, and every recorded review. Each pull request has one implementer. No implementer reviews its own pull request.**
+
+1. When check setup is `built-in-only`, run `playbooks/setup.md` first and finish it before starting any parallel task.
+2. When no tasks are named, run `svega suggest-tasks --json`. Select tasks with clear value and small scope. Split or sequence any two tasks that edit the same file.
+3. Register each task and verify it before implementing: bugs follow `playbooks/bug-fix.md` steps 1-2, and planned changes follow `playbooks/change.md` steps 1-2. A task that stops there stays stopped.
+4. Start all independent implementers in one message per Worker delegation: one worktree and one branch each from the target branch. Base a branch on another task only when it directly depends on that task.
+5. Loop on `svega task next` until every task reaches `merged`, terminal `stopped`, or waiting for user approval:
+   - `svega task status` and `svega task next` refresh remote branches, CI, and pull request state automatically.
+   - Stalled task → start a fresh implementer from its last commit.
+   - Implementer finished → run `playbooks/change.md` steps 5-7 (`svega task run-checks <id>`, independent reviewer, pull request, `svega task record-review <id>`).
+   - A diff deletes a test, adds a suppression, or weakens rules → record `--fail`, leave the task open and waiting for approval, and ask the user for `svega pr approve-rule-change`.
+6. When merging was included in the request, run `playbooks/merge-pr.md` for each task in `review-passed`. Otherwise stop at `review-passed`.
+7. Run `svega task status`. When `svega rules find-recurring-issues --json` shows a recurring problem with 2+ occurrences, name it in the reply as the next task.
+
+**Reply:** one row per task (stage, check result, review decision and reviewer, pull request, merge status), merged count, first-review pass rate with denominator, base-failure reproduction rate with denominator, waiting approvals, and every terminal stop with its reason.

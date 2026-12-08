@@ -1,6 +1,6 @@
 ---
 name: svega-autopilot
-description: Run parallel PRs under Vega. Reproduce first, one builder per PR, an independent verdict for each, land what verifies. Alias for the Fleet playbook of /svega.
+description: Run parallel pull requests with Vega. Reproduce first, assign one implementer and one independent reviewer per task, and merge verified changes. Alias for the Parallel tasks instructions of /svega.
 ---
 
-Read `../svega/SKILL.md` in full. Then run `../svega/playbooks/fleet.md` for this request.
+Read `../svega/SKILL.md` in full. Then follow `../svega/playbooks/parallel-tasks.md` for this request.
