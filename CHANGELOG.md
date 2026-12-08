@@ -2,6 +2,19 @@
 
 This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog format](https://keepachangelog.com/en/1.1.0/)
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- Practical Quint formal verification (Spec 08): zero-exec model catalog (`src/core/model-catalog.ts`) unioning repository `formal/`, `repositoryModelDirs`, and pack `formalDir`; automatic model selection on covered files in `svega check` and `svega task run-checks`; advisory vs `requiredModelChecks` enforcement; positive `witnessTest` + `*.broken.qnt` mutant verification; safe external `quint` resolution; zero-noise `doctor` and `status` reporting; `svega pack generate --model-hints`; and `skills/svega/references/model-checks.md`.
+- AI-driven automatic upgrades: `svega context --json` exposes `upgrade` status so `/svega` auto-applies `svega upgrade --apply` when local hooks, skills, or rule files are behind, and `/svega update` updates the CLI, runs `svega upgrade --apply`, and runs `svega doctor`.
+- Direct GitHub npm install support via `"prepare": "npm run build"` (`npm install -g github:Sendatz/vega`).
+
+### Changed
+
+- Plain-language CLI and docs overhaul (Spec 07): 7 canonical primary commands (`init`, `doctor`, `status`, `check`, `pack`, `trust`, `task`), `task-N` IDs with titles, plain-language stages and stop reasons, canonical `pack` command aligned with `~/.config/svega/packs/` and `svega-pack.json` (with `rules` and v0.1 names kept as compatibility aliases), and lockstep bilingual `README.md` / `README.ja.md`.
+- Serialized concurrent `git worktree` mutations per repository cache with linked-worktree and dangling-symlink zero-write guards.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
