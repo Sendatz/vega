@@ -73,13 +73,13 @@ try {
   assert.equal(version, `svega ${expectedVersion}`, `Expected --version svega ${expectedVersion}, got ${version}`);
 
   const helpText = runCli(['--help']);
-  for (const primary of ['init', 'status', 'check', 'pack', 'work', 'trust', 'doctor']) {
+  for (const primary of ['init', 'doctor', 'status', 'check', 'rules', 'trust', 'task']) {
     assert.match(helpText, new RegExp(`\\b${primary}\\b`), `Primary command missing from --help: ${primary}`);
   }
 
   const allHelpText = runCli(['help', '--all']);
-  for (const plumbing of ['hook', 'verdict', 'land', 'fleet', 'mission']) {
-    assert.match(allHelpText, new RegExp(`\\b${plumbing}\\b`), `Plumbing command missing from help --all: ${plumbing}`);
+  for (const advanced of ['hook', 'pr', 'parallel-tasks', 'job-run']) {
+    assert.match(allHelpText, new RegExp(`\\b${advanced}\\b`), `Advanced command missing from help --all: ${advanced}`);
   }
 
   const doctorJson = JSON.parse(runCli(['doctor', '--cwd', sample, '--home', home, '--json']));
@@ -91,15 +91,15 @@ try {
   const checkJson = JSON.parse(runCli(['check', '--full', '--cwd', sample, '--home', home, '--json']));
   assert.equal(checkJson.status, 'pass', `Expected check pass, got ${checkJson.status}`);
 
-  const bootstrapJson = JSON.parse(runCli(['pack', 'bootstrap', '--cwd', sample, '--home', home, '--json']));
-  assert.ok(bootstrapJson.proposal, 'pack bootstrap --json must return proposal');
+  const bootstrapJson = JSON.parse(runCli(['rules', 'generate', '--cwd', sample, '--home', home, '--json']));
+  assert.ok(bootstrapJson.proposal, 'rules generate --json must return proposal');
   const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: sample, encoding: 'utf8' });
-  assert.equal(dirty, '', 'Sample repository must remain untouched after pack bootstrap');
+  assert.equal(dirty, '', 'Sample repository must remain untouched after rules generate');
 
-  const workAdd = JSON.parse(runCli(['work', 'add', 'smoke', '--change', '--cwd', sample, '--home', home, '--json']));
-  assert.ok(workAdd.item?.id, 'work add --json must return an item ID');
-  const workStatus = JSON.parse(runCli(['work', 'status', '--cwd', sample, '--home', home, '--json']));
-  assert.ok(workStatus.items.some((item) => item.title === 'smoke'), 'work status must include added item');
+  const workAdd = JSON.parse(runCli(['task', 'add', 'smoke', '--change', '--cwd', sample, '--home', home, '--json']));
+  assert.match(workAdd.item?.id ?? '', /^task-\d+$/, 'task add --json must return a task-N ID');
+  const workStatus = JSON.parse(runCli(['task', 'status', '--cwd', sample, '--home', home, '--json']));
+  assert.ok(workStatus.items.some((item) => item.title === 'smoke'), 'task status must include added item');
 
   const sessionOut = runCli(['hook', 'session-start', 'claude', '--cwd', sample, '--home', home], {
     input: '{}',

@@ -561,10 +561,18 @@ export type FleetStage =
   | 'stopped'
   | 'failed';
 
-export type StopTheLineReason =
-  | 'not-reproduced'
+export type TaskStopReason =
+  | 'cannot-reproduce'
   | 'expected-behavior'
   | 'high-risk'
+  | 'user-requested-stop'
+  | 'retry-limit-reached';
+
+export type StopTheLineReason = TaskStopReason;
+
+export type FleetStopReason =
+  | TaskStopReason
+  | 'not-reproduced'
   | 'operator-hold'
   | 'max-retries';
 
@@ -576,7 +584,7 @@ export interface FleetItem {
   readonly ownerId: string;
   readonly ownerModel?: string;
   readonly stage: FleetStage;
-  readonly stopReason?: StopTheLineReason;
+  readonly stopReason?: FleetStopReason;
   readonly reproEvidence?: string;
   readonly lastPushedSha?: string;
   readonly lastPushedAt?: string;
@@ -747,15 +755,17 @@ export interface PromoteResult {
 export type WorkKind = 'bug' | 'change';
 
 export type WorkStage =
-  | 'framed'
-  | 'repro-verified'
-  | 'building'
-  | 'gated'
-  | 'verified'
+  | 'created'
+  | 'base-result-recorded'
+  | 'in-progress'
+  | 'checks-passed'
+  | 'review-passed'
   | 'merged'
   | 'stopped';
 
 export type OpenWorkStage = Exclude<WorkStage, 'merged' | 'stopped'>;
+export type TaskStage = WorkStage;
+export type ActiveTaskStage = OpenWorkStage;
 
 export interface WorkBinding {
   readonly ownership: 'vega' | 'external';
@@ -807,6 +817,7 @@ export interface WorkVerdictRef {
 export interface WorkLanding {
   readonly prNumber: number;
   readonly mode: 'full' | 'stack';
+  readonly source?: 'github' | 'local-git';
   readonly mergeCommitSha?: string;
   readonly mergedAt: string;
 }
@@ -848,17 +859,17 @@ type FramedWorkProof =
   | { readonly kind: 'change'; readonly repro?: ReproProof };
 
 export type WorkItem =
-  | (WorkCore & { readonly stage: 'framed'; readonly kind: 'bug' })
-  | (WorkCore & { readonly stage: 'framed'; readonly kind: 'change'; readonly repro?: ReproProof })
-  | (WorkCore & { readonly stage: 'repro-verified'; readonly kind: 'bug'; readonly repro: ReproProof })
+  | (WorkCore & { readonly stage: 'created'; readonly kind: 'bug' })
+  | (WorkCore & { readonly stage: 'created'; readonly kind: 'change'; readonly repro?: ReproProof })
+  | (WorkCore & { readonly stage: 'base-result-recorded'; readonly kind: 'bug'; readonly repro: ReproProof })
   | (WorkCore & FramedWorkProof & {
-      readonly stage: 'building';
+      readonly stage: 'in-progress';
       readonly lastGate?: GateFailure;
       readonly lastVerdict?: { readonly verifierId: string; readonly summary: string; readonly at: string };
     })
-  | (WorkCore & FramedWorkProof & { readonly stage: 'gated'; readonly gate: GateProof })
+  | (WorkCore & FramedWorkProof & { readonly stage: 'checks-passed'; readonly gate: GateProof })
   | (WorkCore & FramedWorkProof & {
-      readonly stage: 'verified';
+      readonly stage: 'review-passed';
       readonly gate: GateProof;
       readonly verdict: WorkVerdictRef;
       readonly landingPending?: { readonly status: 'queued' | 'pending-auto-merge'; readonly at: string };
@@ -907,7 +918,9 @@ export interface WorkObservation {
 
 export interface WorkNext {
   readonly id: string;
+  readonly title: string;
   readonly stage: WorkStage;
+  readonly stageLabel?: string;
   readonly actor: 'owner' | 'verifier' | 'lander' | 'none';
   readonly action: string;
   readonly command?: string;

@@ -230,7 +230,7 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
       target,
       message: pinMismatchError,
       autoFixable: false,
-      fixCommand: 'svega pack sync --force',
+      fixCommand: 'svega rules sync --update-all-checksums',
     });
   }
 
@@ -263,7 +263,7 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
         target,
         message,
         autoFixable: isLocalExternal,
-        fixCommand: `svega pack migrate ${target} --apply`,
+        fixCommand: `svega rules migrate ${target} --apply`,
       });
     }
   }
@@ -300,7 +300,7 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
       target,
       message: `Project pack ${target} has no match.repos selector.`,
       autoFixable: isLocalExternal && repoIdentity !== undefined,
-      fixCommand: `svega pack migrate ${target} --apply --match-repo ${repoArg}`,
+      fixCommand: `svega rules migrate ${target} --apply --match-repo ${repoArg}`,
     });
   }
 

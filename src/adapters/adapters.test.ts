@@ -409,48 +409,53 @@ test('creates Git worktrees under the cache and preserves dirty job files', asyn
 
 test('generates every schedule target and validates modes and calendar inputs', () => {
   const targets = ['github-actions', 'launchd', 'cron', 'systemd', 'docker'] as const;
-  const modes = ['nightly-audit', 'nightly-fix', 'impact-scout', 'ticket-harvester'] as const;
+  const canonicalModes = ['full-check', 'fix-suggestions', 'suggest-by-impact', 'suggest-tickets'] as const;
+  const legacyModes = ['nightly-audit', 'nightly-fix', 'impact-scout', 'ticket-harvester'] as const;
   assert.equal(isScheduleTarget('kubernetes'), false);
   assert.equal(isScheduleMode('audit'), false);
   const options = { repoRoot: '/data/Space & Co', slug: 'Space & Co', hour: 3, minute: 15 };
   for (const target of targets) {
     assert.equal(isScheduleTarget(target), true);
-    for (const mode of modes) {
+    for (const mode of canonicalModes) {
       assert.equal(isScheduleMode(mode), true);
       const artifact = generateScheduleArtifact({ ...options, target, mode });
       assert.ok(artifact.filename.includes(mode));
       const content = artifact.files.map((file) => file.content).join('\n');
-      assert.match(content, new RegExp(mode));
       assert.match(content, /SVEGA_CACHE_DIR/);
     }
+    for (const mode of legacyModes) {
+      assert.equal(isScheduleMode(mode), true);
+      const artifact = generateScheduleArtifact({ ...options, target, mode });
+      assert.ok(canonicalModes.includes(artifact.mode));
+    }
   }
-  const render = (target: typeof targets[number]) => generateScheduleArtifact({ ...options, target, mode: 'nightly-audit' });
+  const render = (target: typeof targets[number]) => generateScheduleArtifact({ ...options, target, mode: 'full-check' });
   assert.match(render('github-actions').content,
-    /cron: "15 3 \* \* \*"[\s\S]*fetch-depth: 0[\s\S]*npm install --global @sendatz\/vega/);
+    /cron: "15 3 \* \* \*"[\s\S]*fetch-depth: 0[\s\S]*npm install --global @sendatz\/vega[\s\S]*svega check --full/);
   assert.match(generateScheduleArtifact({
     ...options, target: 'github-actions', mode: 'impact-scout', cacheRoot: '/runner/cache dir',
-  }).content, /SVEGA_CACHE_DIR='\/runner\/cache dir'/);
-  assert.match(render('launchd').content, /com\.sendatz\.vega\.space-co\.nightly-audit/);
-  assert.match(render('launchd').content, /caffeinate<\/string>\s*<string>-i<\/string>/);
+  }).content, /SVEGA_CACHE_DIR='\/runner\/cache dir'[\s\S]*svega suggest-tasks --source impact/);
+  assert.match(render('launchd').content, /com\.sendatz\.vega\.space-co\.full-check/);
+  assert.match(render('launchd').content, /caffeinate<\/string>\s*<string>-i<\/string>\s*<string>svega<\/string>\s*<string>check<\/string>\s*<string>--full<\/string>/);
   assert.match(render('launchd').content, /Space &amp; Co/);
-  assert.match(render('cron').content, /15 3 \* \* \* .* '([^']*\/)?Space & Co'/);
+  assert.match(render('cron').content, /15 3 \* \* \* .* '([^']*\/)?Space & Co'.*svega check --full/);
   const systemd = render('systemd');
   assert.match(systemd.content, /OnCalendar=\*-\*-\* 03:15:00/);
-  assert.ok(systemd.files.some(({ filename, content }) => filename.endsWith('.service') && content.includes('ExecStart=svega nightly-audit')));
+  assert.ok(systemd.files.some(({ filename, content }) => filename.endsWith('.service') && content.includes('ExecStart=svega check --full')));
   assert.match(render('docker').content, /node:22-alpine[\s\S]*@sendatz\/vega[\s\S]*crond/);
-  assert.throws(() => generateScheduleArtifact({ ...options, target: 'cron', mode: 'nightly-audit', hour: 24 }), /hour/i);
+  assert.throws(() => generateScheduleArtifact({ ...options, target: 'cron', mode: 'full-check', hour: 24 }), /hour/i);
 });
 
 test('Docker setup emits a runnable crontab line without literal shell quotes', async (t) => {
   const root = await fixture(t);
   const { content } = generateScheduleArtifact({
-    target: 'docker', mode: 'nightly-audit', repoRoot: root, hour: 3, minute: 15,
+    target: 'docker', mode: 'full-check', repoRoot: root, hour: 3, minute: 15,
   });
   const setup = content.split('\n').find((line) => line.trimStart().startsWith('printf '));
   assert.ok(setup);
   const line = setup.trim().replace(' > /etc/crontabs/root', '');
   const crontab = execFileSync('sh', ['-ec', line], { cwd: root, encoding: 'utf8' });
-  assert.equal(crontab, '15 3 * * * cd /repo && SVEGA_CACHE_DIR=/var/cache/svega svega nightly-audit\n');
+  assert.equal(crontab, '15 3 * * * cd /repo && SVEGA_CACHE_DIR=/var/cache/svega svega check --full\n');
 });
 
 test('installing T3 alone registers the detected provider hook and tracks its ownership', async (t) => {

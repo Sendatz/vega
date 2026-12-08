@@ -656,7 +656,7 @@ test('fleet audits live side effects, suppresses quiet ticks, and reports yield,
   });
   const removedAlias = cli('fleet', 'ketchup', ...options);
   assert.equal(removedAlias.status, 1);
-  assert.match(removedAlias.stderr, /Fleet action/);
+  assert.match(removedAlias.stderr, /Parallel-tasks action/);
   assert.equal(git('status', '--porcelain'), '');
 });
 

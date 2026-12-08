@@ -53,9 +53,10 @@ import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './c
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
-  clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, defaultWorkStorePath, formatWorkNextText,
-  formatWorkStatusText, isOpenWorkItem, loadWorkStore, markLandingPending, nextAction, reconcile, stopWork,
-  stuckFindings, updateWorkStore, verifierKickoff, workArtifactsDir } from './core/work.js';
+  clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
+  formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
+  loadWorkStore, markLandingPending, nextAction, reconcile, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
+  verifierKickoff, workArtifactsDir } from './core/work.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
@@ -111,12 +112,12 @@ const globalOptions = {
 const pstackOptions = { pstack: flag, 'no-pstack': flag };
 const repeated = { ...option, multiple: true } as const;
 const jobOptions = { jobs: option, prompt: option, 'job-id': option, role: option, target: option };
-const scoutOptions = { lens: repeated, base: option, backlog: option, 'business-context': option, 'dry-run': flag };
-const scoutUsage = '[--lens <bugs|tickets|tech-debt|impact>] [--base <ref>] [--backlog <path>] [--business-context <text>] [--dry-run]';
+const scoutOptions = { source: repeated, lens: repeated, base: option, backlog: option, 'business-context': option, 'dry-run': flag };
+const scoutUsage = '[--source <bugs|tickets|maintenance|impact>] [--base <ref>] [--backlog <path>] [--business-context <text>] [--dry-run]';
 const dispatchOptions = { ...jobOptions, 'dry-run': flag, base: option, parallel: flag, concurrency: option, 'keep-branches': option };
 const prOptions = { pr: option, base: option, head: option };
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
-type CommandGroup = 'start' | 'gate' | 'work' | 'automation' | 'plumbing';
+type CommandGroup = 'setup' | 'repository' | 'checks' | 'tasks' | 'automation' | 'advanced';
 
 interface CommandDefinition {
   readonly usage: string;
@@ -127,301 +128,324 @@ interface CommandDefinition {
 }
 
 const commandGroupOrder: readonly { readonly id: CommandGroup; readonly heading: string }[] = [
-  { id: 'start', heading: 'Start' },
-  { id: 'gate', heading: 'Gate' },
-  { id: 'work', heading: 'Work' },
+  { id: 'setup', heading: 'Setup' },
+  { id: 'repository', heading: 'Repository' },
+  { id: 'checks', heading: 'Checks' },
+  { id: 'tasks', heading: 'Tasks' },
   { id: 'automation', heading: 'Automation' },
-  { id: 'plumbing', heading: 'Plumbing' },
+  { id: 'advanced', heading: 'Advanced' },
 ];
 
 const commands = {
   init: {
     usage: '[--pstack | --no-pstack] [--preset <strict|standard|off>] [--svega-bin <path>] [--dry-run] [--yes]',
     options: { ...pstackOptions, preset: option, 'svega-bin': option, 'dry-run': flag, yes: flag },
-    summary: 'Install guards and skills into your agent harnesses',
-    group: 'start',
-    primary: true,
-  },
-  status: {
-    usage: '',
-    options: {},
-    summary: "Show this repository's gate, open work, and next step",
-    group: 'start',
+    summary: 'Set up Vega and install its integration in detected coding tools.',
+    group: 'setup',
     primary: true,
   },
   doctor: {
     usage: '[--pstack | --no-pstack] [--svega-bin <path>]',
     options: { ...pstackOptions, 'svega-bin': option },
-    summary: 'Diagnose the installation and this repository',
-    group: 'start',
+    summary: 'Find problems with the installation or this repository’s settings.',
+    group: 'setup',
+    primary: true,
+  },
+  integrations: {
+    usage: '[install | remove] [--tool <name|all>] [--svega-bin <path>] [--dry-run]',
+    options: { tool: repeated, harness: repeated, uninstall: flag, 'svega-bin': option, 'dry-run': flag },
+    summary: 'Install or remove integrations for chosen coding tools.',
+    group: 'setup',
+  },
+  config: {
+    usage: 'show | set pstack <auto|on|off> | set policy-preset <strict|standard|off> | add-resolver <scheme> --command <cmd...> | remove-resolver <scheme>',
+    options: {},
+    summary: 'Show or change user settings.',
+    group: 'setup',
+  },
+  upgrade: {
+    usage: '[--apply] [--all-packs] [--skip-generated-rules] [--skip-integrations] [--svega-bin <path>]',
+    options: {
+      apply: flag, 'all-packs': flag, 'skip-generated-rules': flag, 'no-bootstrap': flag,
+      'skip-integrations': flag, 'no-harnesses': flag, 'svega-bin': option,
+    },
+    summary: 'Preview or apply updates to installed integrations and rule files.',
+    group: 'setup',
+  },
+  help: {
+    usage: '[<command>] [--all]',
+    options: { all: flag },
+    summary: 'Show commands and options.',
+    group: 'setup',
+  },
+  status: {
+    usage: '',
+    options: {},
+    summary: 'Show check settings, open tasks and the next step.',
+    group: 'repository',
     primary: true,
   },
   context: {
     usage: '[--pstack | --no-pstack]',
     options: pstackOptions,
-    summary: 'Print everything an agent needs to know about this repository as JSON',
-    group: 'start',
+    summary: 'Print machine-readable repository settings and execution route.',
+    group: 'repository',
   },
-  config: {
-    usage: 'show | set pstack <auto|on|off> | set policy-preset <strict|standard|off> | add-resolver <scheme> --command <cmd...> | remove-resolver <scheme>',
+  repositories: {
+    usage: 'show | init | add-org <org> | add-dir <dir> | exclude-dir <dir>',
     options: {},
-    summary: 'Show or change user settings',
-    group: 'start',
+    summary: 'Choose which organizations and folders Vega applies to.',
+    group: 'repository',
   },
-  install: {
-    usage: '[--harness <name|all>] [--uninstall] [--svega-bin <path>] [--dry-run]',
-    options: { harness: repeated, uninstall: flag, 'svega-bin': option, 'dry-run': flag },
-    summary: 'Install or remove guards and skills for chosen harnesses',
-    group: 'start',
-  },
-  upgrade: {
-    usage: '[--apply] [--all-packs] [--no-bootstrap] [--no-harnesses] [--svega-bin <path>]',
-    options: { apply: flag, 'all-packs': flag, 'no-bootstrap': flag, 'no-harnesses': flag, 'svega-bin': option },
-    summary: 'Detect and apply harness, skill, and policy pack upgrades',
-    group: 'start',
-  },
-  help: {
-    usage: '[<command>] [--all]',
-    options: { all: flag },
-    summary: 'Show commands',
-    group: 'start',
+  extensions: {
+    usage: 'list | suggest [--apply | --print-repo-config] | init | add-skill <id> <path> | add-workflow <id> --command <cmd> | add-convention <id> <path> | remove <id>',
+    options: {
+      apply: flag, 'print-repo-config': flag, 'emit-overlay': flag, command: option, path: option,
+      stage: option, description: option, 'repo-match': option, required: flag,
+    },
+    summary: 'Register repository instructions, procedures and conventions.',
+    group: 'repository',
   },
   check: {
     usage: '[--base <ref>] [--files <file...>] [--full] [--preset <strict|standard|off>]',
     options: { base: option, files: repeated, full: flag, preset: option },
-    summary: 'Run the gate on the current diff',
-    group: 'gate',
+    summary: 'Run static checks on the current changes.',
+    group: 'checks',
     primary: true,
   },
-  test: {
-    usage: '--mode <name> [--isolated] [--file <file>] [--dry-run]',
-    options: { mode: option, isolated: flag, file: option, 'dry-run': flag },
-    summary: 'Run a test mode the policy defines',
-    group: 'gate',
-  },
-  verify: {
-    usage: '[--config <path>] [--spec <filter>] [--dry-run]',
-    options: { config: option, spec: option, 'dry-run': flag },
-    summary: "Run the policy's browser verification",
-    group: 'gate',
-  },
-  contract: {
-    usage: '[--spec <path>] [--api-cwd <dir>] [--route-extractor <cmd>] [--client-root <dir>] [--base <ref>] [--changed]',
-    options: { spec: option, 'api-cwd': option, 'route-extractor': option, 'client-root': option, base: option, changed: flag },
-    summary: 'Check API clients against the server contract',
-    group: 'gate',
-  },
-  formal: {
-    usage: '[--dir <path>] [--spec <id> | --all] [--verify-mutants]',
-    options: { dir: repeated, spec: option, all: flag, 'verify-mutants': flag },
-    summary: 'Run formal models',
-    group: 'gate',
-  },
-  baseline: {
-    usage: '[--update] [--dry-run] [--base <ref>]',
-    options: { update: flag, 'dry-run': flag, base: option },
-    summary: 'Show or record the baseline of existing findings',
-    group: 'gate',
-  },
-  pack: {
-    usage: 'list | bootstrap [--apply] [--include <id,...>] [--exclude <id,...>] [--id <pack-id>] [--no-baseline] [--no-mine] | migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all] | promote <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--keep-executables] | add-rule <pack-id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--ratchet <mode>] [--locked] | init <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>] | add <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust] | remove <id> | validate <path> | sync [--force] [--ttl-seconds <n>] (--force re-pins every registered pack) | bundle <dir> --out <file.tgz> | explain | test-guard <path> (--command <cmd> | --write <file>)',
+  rules: {
+    usage: 'list | generate [--apply] [--include <id,...>] [--exclude <id,...>] [--id <rule-set-id>] [--no-baseline] [--skip-history]\n'
+      + '       svega rules create <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>]\n'
+      + '       svega rules register <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust]\n'
+      + '       svega rules unregister <id> | validate <path> | show-active | bundle <dir> --out <file.tgz>\n'
+      + '       svega rules sync [--update-all-checksums] [--ttl-seconds <n>]\n'
+      + '       svega rules migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
+      + '       svega rules add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
+      + '       svega rules test-restriction <path> (--command <cmd> | --write <file>)\n'
+      + '       svega rules export-shared <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--include-checks-tests-and-verify]\n'
+      + '       svega rules find-recurring-issues [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
+      + '       svega rules add-suggestions --rules-file <dir-or-file> [--ids <id1,id2>] [--lookback <n>] [--min-occurrences <n>] [--dry-run]\n'
+      + '       svega rules find-covered-instructions',
     options: {
       scope: option, extends: repeated, out: option, id: option, sha256: option, header: repeated,
       'match-repo': repeated, 'match-org': repeated, trust: flag,
-      force: flag, 'ttl-seconds': option, command: option, write: option,
-      apply: flag, all: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'no-mine': flag,
-      to: option, 'keep-executables': flag,
+      'update-all-checksums': flag, force: flag, 'ttl-seconds': option, command: option, write: option,
+      apply: flag, all: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'skip-history': flag, 'no-mine': flag,
+      to: option, 'include-checks-tests-and-verify': flag, 'keep-executables': flag,
       pattern: option, regex: flag, files: repeated, reason: option, message: option, fix: option,
-      ratchet: option, severity: option, locked: flag,
+      'finding-scope': option, ratchet: option, severity: option, locked: flag,
+      lookback: option, 'min-occurrences': option, format: option, 'rules-file': option, pack: option, ids: option, 'dry-run': flag,
     },
-    summary: 'Create, register, and inspect Policy Packs',
-    group: 'gate',
+    summary: 'Create and manage sets of rules for checks, tests and restricted operations.',
+    group: 'checks',
     primary: true,
   },
   trust: {
     usage: 'status | approve | revoke | add-source <pattern> | remove-source <pattern>',
     options: {},
-    summary: 'Approve the commands the gate may run',
-    group: 'gate',
+    summary: 'Manage approvals to run commands from this repository or a rule source.',
+    group: 'checks',
     primary: true,
   },
-  scope: {
-    usage: 'show | init | add-org <org> | add-dir <dir> | exclude-dir <dir>',
+  test: {
+    usage: '--mode <name> [--isolated] [--file <file>] [--dry-run]',
+    options: { mode: option, isolated: flag, file: option, 'dry-run': flag },
+    summary: 'Run a configured test suite.',
+    group: 'checks',
+  },
+  'test-ui': {
+    usage: '[--config <path>] [--spec <filter>] [--dry-run]',
+    options: { config: option, spec: option, 'dry-run': flag },
+    summary: 'Run configured UI or custom verification.',
+    group: 'checks',
+  },
+  'check-api': {
+    usage: '[--spec <path>] [--api-cwd <dir>] [--route-extractor <cmd>] [--client-root <dir>] [--base <ref>] [--changed]',
+    options: { spec: option, 'api-cwd': option, 'route-extractor': option, 'client-root': option, base: option, changed: flag },
+    summary: 'Check API clients against OpenAPI and server routes.',
+    group: 'checks',
+  },
+  'check-model': {
+    usage: '[--dir <path>] [--spec <id> | --all] [--verify-mutants]',
+    options: { dir: repeated, spec: option, all: flag, 'verify-mutants': flag },
+    summary: 'Verify Quint models.',
+    group: 'checks',
+  },
+  baseline: {
+    usage: '[show | record] [--dry-run] [--base <ref>]',
+    options: { update: flag, 'dry-run': flag, base: option },
+    summary: 'Show or record saved existing findings.',
+    group: 'checks',
+  },
+  task: {
+    usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--model <m>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
+      + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
+      + '       svega task run-checks <id> [--test-mode <name>]\n'
+      + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
+      + '       svega task check-merge <id> [--stacked] [--trunk <ref>]\n'
+      + '       svega task merge <id> [--auto-merge] [--trunk <ref>]\n'
+      + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
+      + '       svega task status\n'
+      + '       svega task next',
+    options: {
+      bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
+      base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option,
+      pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
+      stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, reason: option, note: option,
+    },
+    summary: 'Track a bug fix or change from creation through review and merge.',
+    group: 'tasks',
+    primary: true,
+  },
+  'run-summary': {
+    usage: '[--since <date>] [--markdown]',
+    options: { since: option, markdown: flag },
+    summary: 'Summarize past runs and suggested tasks since a date.',
+    group: 'tasks',
+  },
+  'check-history': {
+    usage: '[--limit <n>]',
+    options: { limit: option },
+    summary: 'Show recent static check runs.',
+    group: 'tasks',
+  },
+  agents: {
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec>',
     options: {},
-    summary: 'Choose which organizations and folders Vega acts in',
-    group: 'gate',
+    summary: 'Configure which coding tool handles each role.',
+    group: 'automation',
   },
-  extend: {
-    usage: 'list | suggest [--apply | --emit-overlay] | init | add-skill <id> <path> | add-workflow <id> --command <cmd> | add-convention <id> <path> | remove <id>',
-    options: { apply: flag, 'emit-overlay': flag, command: option, path: option, stage: option, description: option, 'repo-match': option, required: flag },
-    summary: 'Register repository skills, workflows, and conventions',
-    group: 'gate',
+  'select-agent': {
+    usage: '[--jobs <manifest>] [--role <role>] [--target <id>]',
+    options: jobOptions,
+    summary: 'Preview which coding tool would handle a job.',
+    group: 'automation',
   },
-  work: {
-    usage: 'add "<title>" [--bug | --change] [--contract <text>] [--owner <id>] [--model <m>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
-      + '       svega work repro <id> [--allow-pass] [--timeout-ms <n>] -- <command...>\n'
-      + '       svega work gate <id> [--test-mode <name>]\n'
-      + '       svega work verdict <id> (--pass | --pass-notes | --fail) --by <verifierId> --evidence <ref> [--evidence <ref> ...] [--summary <text>]\n'
-      + '       svega work land <id> [--merge] [--mode <full|stack>] [--trunk <ref>] [--merge-queue]\n'
-      + '       svega work stop <id> --reason <not-reproduced|expected-behavior|high-risk|operator-hold> [--note <text>]\n'
-      + '       svega work status\n'
-      + '       svega work next',
-    options: {
-      bug: flag, change: flag, contract: option, owner: option, model: option, branch: option, worktree: option,
-      base: option, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, pass: flag, 'pass-notes': flag,
-      fail: flag, by: option, evidence: repeated, summary: option, merge: flag, mode: option, trunk: option,
-      'merge-queue': flag, reason: option, note: option,
-    },
-    summary: 'Track work from framing and repro through gate, verdict, and landing',
-    group: 'work',
-    primary: true,
+  'run-agent': {
+    usage: '[<prompt> | --prompt <text>] [--role <role>] [--target <id>] [--dry-run]',
+    options: dispatchOptions,
+    summary: 'Run one prompt noninteractively with a coding tool.',
+    group: 'automation',
   },
-  fleet: {
-    usage: 'list | metrics\n'
-      + '       svega fleet add --id <id> --title <text> --branch <branch> --owner <id> [--model <m>] [--pr <n>] [--stage <stage>] [--stuck-after-ms <ms>]\n'
-      + '       svega fleet update --id <id> [--owner <id>] [--model <name>] [--stage <stage>] [--stop-reason <reason>] [--repro <text>] [--non-bug] [--pushed-sha <sha>] [--trail-at <iso>] [--pr <n>] [--attempts <n>] [--rebased <n>] [--cost <usd>] [--duration-ms <ms>] [--reverted]\n'
-      + '       svega fleet audit [--observations <file.json>] [--now <iso>]\n'
-      + '       svega fleet summary [--observations <file.json>]\n'
-      + 'Observations map fleet IDs to optional pushedSha, trailAt, ciState, waitingOnHuman, and error fields.',
-    options: {
-      ...measurementOptions, id: option, title: option, branch: option, owner: option, model: option,
-      pr: option, stage: option, 'stuck-after-ms': option, 'stop-reason': option, repro: option, 'non-bug': flag,
-      'pushed-sha': option, 'trail-at': option, rebased: option, reverted: flag, observations: option, now: option,
-    },
-    summary: 'Track parallel work from reproduction to merge',
-    group: 'plumbing',
+  'run-jobs': {
+    usage: '[<manifest> | --jobs <manifest>] [--parallel | --concurrency <n>] [--dry-run]',
+    options: dispatchOptions,
+    summary: 'Run a manifest of prompt jobs noninteractively.',
+    group: 'automation',
   },
-  verdict: {
-    usage: 'record --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>] [--fleet-id <id>]\n'
-      + '       svega verdict record --from-mission <runId> --job-id <jobId> --pr <ref> [record options]\n'
-      + '       svega verdict check --pr <ref> [--base <ref>] [--head <ref>]\n'
-      + '       svega verdict countersign --pr <ref> --by <rootId> --reason <text> --proof <ref> [--signature <hex>]\n'
-      + '       svega verdict list\n'
-      + 'For gate loosening, record a failing verdict, obtain a countersign, then record the passing verdict for the same patch.',
+  'suggest-tasks': {
+    usage: scoutUsage,
+    options: scoutOptions,
+    summary: 'Suggest tasks from bugs, tickets, maintenance or impact.',
+    group: 'automation',
+  },
+  schedule: {
+    usage: '[generate] --target <github-actions|launchd|cron|systemd|docker> --mode <full-check|fix-suggestions|suggest-tickets|suggest-by-impact> [--hour <n>] [--minute <n>]',
+    options: { target: option, mode: option, slug: option, hour: option, minute: option, 'svega-bin': option, 'cache-root': option },
+    summary: 'Print scheduler configuration for recurring checks or jobs.',
+    group: 'automation',
+  },
+  'fix-suggestions': {
+    usage: '[--base <ref>]',
+    options: { base: option },
+    summary: 'Run noninteractive fixes for suggested tasks.',
+    group: 'automation',
+  },
+  'worker-tools': {
+    usage: 'list | setup-example <kind> [--svega-bin <path>]',
+    options: { 'svega-bin': option },
+    summary: 'List detected worktree and agent managers or print setup examples.',
+    group: 'automation',
+  },
+  pr: {
+    usage: 'record-review --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>]\n'
+      + '       svega pr check-review --pr <ref> [--base <ref>] [--head <ref>]\n'
+      + '       svega pr list-reviews\n'
+      + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
+      + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
+      + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
       'from-mission': option, 'job-id': option, 'fleet-id': option,
-      evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option, by: option, reason: option, proof: option,
+      evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option,
+      by: option, reason: option, proof: option,
+      trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
     },
-    summary: 'Record and check independent verdicts',
-    group: 'plumbing',
+    summary: 'Record and check PR reviews, rule-change approvals and merges.',
+    group: 'advanced',
   },
-  land: {
-    usage: 'check --pr <ref> [--mode <full|stack>] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
-      + '       svega land merge --pr <n> [--mode <full|stack>] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--merge-queue] [--dry-run]\n'
-      + 'Checks default to full mode. Merges default to stack handoff. In full mode, --merge-queue requests automatic merge and verifies it on GitHub.',
-    options: { ...prOptions, trunk: option, rebased: option, mode: option, 'merge-queue': flag, 'dry-run': flag },
-    summary: 'Decide whether a verified PR may merge, and merge it',
-    group: 'plumbing',
-  },
-  mission: {
-    usage: 'prepare | gate <run-id> <job-id> | finalize <run-id> <job-id> --verdict <approve|reject|escalate> --summary <text> [--owner <id>] [--verifier <id>] | run\n'
-      + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --worktree <path>, --keep-branches <verified-only|all|none>, --test-mode <name>, [--allow-same-verifier], --require-distinct-verifier (default, accepted for compatibility)',
+  'job-run': {
+    usage: 'prepare | run-checks <run-id> <job-id> | finish <run-id> <job-id> --verdict <approve|reject|escalate> --summary <text> [--owner <id>] [--verifier <id>] | run\n'
+      + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --worktree <path>, --keep-branches <verified-only|all|none>, --test-mode <name>, [--allow-same-verifier], [--open-draft-pr]',
     options: {
       ...pstackOptions, ...jobOptions, base: option, mode: option, 'run-id': option, 'keep-branches': option,
       worktree: option, 'test-mode': option, summary: option, verdict: option, 'blocking-reason': repeated, 'open-draft-pr': flag,
       'max-fix-rounds': option, 'svega-bin': option, builder: option, owner: option, verifier: option,
       'allow-same-verifier': flag, 'require-distinct-verifier': flag,
     },
-    summary: 'Run a headless build, gate, and verify loop',
-    group: 'plumbing',
+    summary: 'Run an automated implementation, check and review cycle.',
+    group: 'advanced',
   },
-  evolve: {
-    usage: 'mine [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
-      + '       svega evolve apply --pack <dir-or-file> [--ids <id1,id2>] [--lookback <n>] [--min-occurrences <n>] [--dry-run]\n'
-      + '       svega evolve audit-prose',
-    options: { lookback: option, 'min-occurrences': option, format: option, pack: option, ids: option, 'dry-run': flag },
-    summary: 'Turn repeated mistakes into enforced rules',
-    group: 'work',
-  },
-  digest: {
-    usage: '[--since <date>] [--markdown]',
-    options: { since: option, markdown: flag },
-    summary: 'Summarize outcomes since a date',
-    group: 'work',
-  },
-  log: {
-    usage: '[--limit <n>]',
-    options: { limit: option },
-    summary: 'Show recent gate runs',
-    group: 'work',
-  },
-  agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-ratio <spec>',
-    options: {},
-    summary: 'Choose which agent takes which role',
-    group: 'automation',
-  },
-  route: {
-    usage: '[--jobs <manifest>] [--role <role>] [--target <id>]',
-    options: jobOptions,
-    summary: 'Show which agent a job would go to',
-    group: 'automation',
-  },
-  run: {
-    usage: '[<prompt> | --prompt <text>] [--role <role>] [--target <id>] [--dry-run] (headless CLI dispatch)',
-    options: dispatchOptions,
-    summary: 'Dispatch one prompt to an agent CLI, headless',
-    group: 'automation',
-  },
-  batch: {
-    usage: '[<manifest> | --jobs <manifest>] [--parallel | --concurrency <n>] [--dry-run] (headless CLI batch dispatch)',
-    options: dispatchOptions,
-    summary: 'Dispatch a manifest of prompts, headless',
-    group: 'automation',
-  },
-  scout: {
-    usage: scoutUsage,
-    options: scoutOptions,
-    summary: 'Find candidate work',
-    group: 'automation',
-  },
-  schedule: {
-    usage: '--target <github-actions|launchd|cron|systemd|docker> --mode <nightly-audit|nightly-fix|impact-scout|ticket-harvester> [--hour <n>] [--minute <n>]',
-    options: { target: option, mode: option, slug: option, hour: option, minute: option, 'svega-bin': option, 'cache-root': option },
-    summary: 'Emit a scheduler entry for a nightly mode',
-    group: 'automation',
-  },
-  'nightly-audit': {
-    usage: '[--base <ref>] [--full]',
-    options: { base: option, full: flag },
-    summary: 'Run the full gate and report',
-    group: 'automation',
-  },
-  'nightly-fix': {
-    usage: '[--base <ref>]',
-    options: { base: option },
-    summary: 'Fix what the nightly audit found',
-    group: 'automation',
-  },
-  'ticket-harvester': {
-    usage: scoutUsage,
-    options: scoutOptions,
-    summary: 'Find candidate work in tickets',
-    group: 'automation',
-  },
-  'impact-scout': {
-    usage: scoutUsage,
-    options: scoutOptions,
-    summary: 'Find candidate work ranked by impact',
-    group: 'automation',
-  },
-  orchestrators: {
-    usage: 'list | snippet <kind> [--svega-bin <path>]',
-    options: { 'svega-bin': option },
-    summary: 'List detected orchestrators',
-    group: 'automation',
+  'parallel-tasks': {
+    usage: 'list | metrics | refresh [--observations <file.json>] [--now <iso>] | summary [--observations <file.json>]\n'
+      + '       svega parallel-tasks add --id <id> --title <text> --branch <branch> --owner <id> [--model <m>] [--pr <n>] [--stage <stage>] [--stuck-after-ms <ms>]\n'
+      + '       svega parallel-tasks update --id <id> [--owner <id>] [--model <name>] [--stage <stage>] [--stop-reason <reason>] [--repro <text>] [--non-bug] [--pushed-sha <sha>] [--trail-at <iso>] [--pr <n>] [--attempts <n>] [--rebased <n>] [--cost <usd>] [--duration-ms <ms>] [--reverted]',
+    options: {
+      ...measurementOptions, id: option, title: option, branch: option, owner: option, model: option,
+      pr: option, stage: option, 'stuck-after-ms': option, 'stop-reason': option, repro: option, 'non-bug': flag,
+      'pushed-sha': option, 'trail-at': option, rebased: option, reverted: flag, observations: option, now: option,
+    },
+    summary: 'Existing parallel-task records.',
+    group: 'advanced',
   },
   hook: {
     usage: '<claude|codex|cursor|build|gemini> | session-start <claude|codex|gemini>',
     options: {},
-    summary: 'Harness hook entry point',
-    group: 'plumbing',
+    summary: 'Coding-tool hook callback entry point.',
+    group: 'advanced',
   },
 } satisfies Record<string, CommandDefinition>;
 
-function isCommand(command: string): command is keyof typeof commands {
+type CanonicalCommand = keyof typeof commands;
+
+const commandAliases: Readonly<Record<string, CanonicalCommand>> = {
+  work: 'task',
+  pack: 'rules',
+  evolve: 'rules',
+  install: 'integrations',
+  verify: 'test-ui',
+  contract: 'check-api',
+  formal: 'check-model',
+  scope: 'repositories',
+  extend: 'extensions',
+  digest: 'run-summary',
+  log: 'check-history',
+  route: 'select-agent',
+  run: 'run-agent',
+  batch: 'run-jobs',
+  scout: 'suggest-tasks',
+  'ticket-harvester': 'suggest-tasks',
+  'impact-scout': 'suggest-tasks',
+  'nightly-audit': 'check',
+  'nightly-fix': 'fix-suggestions',
+  orchestrators: 'worker-tools',
+  fleet: 'parallel-tasks',
+  verdict: 'pr',
+  land: 'pr',
+  mission: 'job-run',
+};
+
+function isCommand(command: string): command is CanonicalCommand {
   return Object.hasOwn(commands, command);
+}
+
+function resolveCommand(name: string): { readonly canonical: CanonicalCommand; readonly invokedAs: string } | undefined {
+  if (isCommand(name)) return { canonical: name, invokedAs: name };
+  if (Object.hasOwn(commandAliases, name)) {
+    const target = commandAliases[name];
+    if (target !== undefined) return { canonical: target, invokedAs: name };
+  }
+  return undefined;
 }
 
 function choose<const T extends string>(value: string, choices: readonly T[], label: string): T {
@@ -792,7 +816,7 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
   if (registrations.length || local.length) await assertOutsideWorktree(root, sourceOptions.cachePacksDir);
   const resolved = await Promise.all([...registrations, ...local].map(async (registration) => {
     const repoLocal = !registeredIds.has(registration.id);
-    if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
+    if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega rules sync`);
     const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
     const directory = mission?.forPreparation && repoLocal ? await readWorktreeDirectoryPack(source.source, root) : undefined;
     const resolved = directory ?? await (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions));
@@ -968,7 +992,7 @@ function formatShellPath(value: string): string {
 
 async function packBootstrap(args: Invocation): Promise<number> {
   const root = await repoRoot(args.cwd).catch(() => undefined);
-  if (root === undefined) throw new Error('Run svega pack bootstrap inside a Git repository.');
+  if (root === undefined) throw new Error('Run svega rules generate inside a Git repository.');
 
   const apply = args.flag('apply');
   const explicitId = args.value('id');
@@ -995,7 +1019,7 @@ async function packBootstrap(args: Invocation): Promise<number> {
   const applied = parseBootstrapState(stateRaw);
   const stack = detectStack(root);
   const cachePaths = resolveCachePaths(stack, computeWorktreeId(root), args.env);
-  const mined = args.flag('no-mine')
+  const mined = args.flag('skip-history') || args.flag('no-mine')
     ? []
     : await mineMistakeClasses({ worktreeRoot: root, cachePaths }).catch(() => []);
 
@@ -1054,7 +1078,7 @@ async function packBootstrap(args: Invocation): Promise<number> {
     const sameTarget = (parsedSource.kind === 'file' || parsedSource.kind === 'in-repo')
       && await prospectivePath(parsedSource.path) === await prospectivePath(packDir);
     if (!sameTarget) {
-      throw new Error(`Pack ${packId} is registered from ${existingReg.source}. Use --id or svega pack remove ${packId}.`);
+      throw new Error(`Pack ${packId} is registered from ${existingReg.source}. Use --id or svega rules unregister ${packId}.`);
     }
   }
 
@@ -1215,7 +1239,7 @@ async function packBootstrap(args: Invocation): Promise<number> {
       ...(commandLines.length > 0 ? ['Will run on `svega check`:', ...commandLines] : []),
       baselineNote,
     ];
-  textLines.push(baselineStatus === 'failed' ? 'next: svega baseline --update' : 'next: svega check');
+  textLines.push(baselineStatus === 'failed' ? 'next: svega baseline record' : 'next: svega check');
 
   args.print(payload, textLines.join('\n'));
   return baselineStatus === 'failed' ? 1 : 0;
@@ -1228,7 +1252,7 @@ async function packPromote(args: Invocation, operand: string | undefined): Promi
   const registrations = await loadPackRegistry(registryPath);
   const reg = registrations.find((entry) => entry.id === id);
   if (reg === undefined) throw new Error(`Pack is not registered: ${id}`);
-  if (reg.sha256 === undefined) throw new Error(`Pack ${id} requires a SHA-256 pin. Run: svega pack sync`);
+  if (reg.sha256 === undefined) throw new Error(`Pack ${id} requires a SHA-256 pin. Run: svega rules sync`);
 
   const parsedSource = parsePackSource(reg.source, args.cwd);
   if (parsedSource.kind !== 'file' && parsedSource.kind !== 'in-repo') {
@@ -1243,7 +1267,7 @@ async function packPromote(args: Invocation, operand: string | undefined): Promi
   const expectedSha = reg.sha256.toLowerCase();
   if (currentSha !== expectedSha) {
     throw new Error(
-      `SHA-256 mismatch for pack ${reg.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+      `SHA-256 mismatch for pack ${reg.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
     );
   }
 
@@ -1254,7 +1278,7 @@ async function packPromote(args: Invocation, operand: string | undefined): Promi
     ...(explicitNewId === undefined ? {} : { id: explicitNewId }),
     matchOrgs: splitCommaValues(args.list('match-org')),
     matchRepos: splitCommaValues(args.list('match-repo')),
-    keepExecutables: args.flag('keep-executables'),
+    keepExecutables: args.flag('include-checks-tests-and-verify') || args.flag('keep-executables'),
     packDir: sourceDir,
   });
 
@@ -1300,9 +1324,9 @@ async function packPromote(args: Invocation, operand: string | undefined): Promi
 
   const installTarget = formatShellPath(outPath);
   const installCommands = [
-    `svega pack add ${installTarget} --sha256 ${sha256} --scope ${to}`,
+    `svega rules register ${installTarget} --sha256 ${sha256} --scope ${to}`,
     `svega trust add-source ${installTarget}`,
-    'svega pack explain',
+    'svega rules show-active',
   ];
   const leftSummary = promoted.dropped.length > 0 ? promoted.dropped.join(', ') : '(nothing)';
   const text = [
@@ -1340,10 +1364,10 @@ async function packAddRule(args: Invocation, operand: string | undefined): Promi
   const filesList = splitCommaValues(args.list('files'));
   const files = filesList.length > 0 ? filesList.join(',') : undefined;
   const suggestedFix = args.value('fix');
-  const rawRatchet = args.value('ratchet');
+  const rawRatchet = args.value('finding-scope') ?? args.value('ratchet');
   const ratchetMode: RatchetMode | undefined = rawRatchet === undefined
     ? undefined
-    : choose(rawRatchet, ['diff-lines', 'diff-files', 'baseline-fingerprint'], '--ratchet');
+    : choose(rawRatchet, ['diff-lines', 'diff-files', 'baseline-fingerprint'], '--finding-scope');
   const rawSeverity = args.value('severity');
   const severity: GateSeverity | undefined = rawSeverity === undefined
     ? undefined
@@ -1472,7 +1496,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
         throw new Error(
           parsed.kind === 'in-repo'
             ? `In-repo pack ${registration.id} cannot be rewritten by Vega; edit it in the repository.`
-            : `Remote pack ${registration.id} (${registration.source}) cannot be migrated in place; update the remote source and run svega pack sync.`,
+            : `Remote pack ${registration.id} (${registration.source}) cannot be migrated in place; update the remote source and run svega rules sync.`,
         );
       }
       packDir = await realpath(parsed.path);
@@ -1506,13 +1530,13 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
 
     if (registration !== undefined) {
       if (registration.sha256 === undefined) {
-        throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
+        throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega rules sync`);
       }
       const currentSha = await computeDirectorySha256(packDir);
       const expectedSha = registration.sha256.toLowerCase();
       if (currentSha !== expectedSha) {
         throw new Error(
-          `SHA-256 mismatch for pack ${registration.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+          `SHA-256 mismatch for pack ${registration.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
         );
       }
     }
@@ -1528,7 +1552,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
         ? [
           `Migration plan for pack ${migrated.packId} (v${migrated.fromVersion} -> v${migrated.toVersion})`,
           ...migrated.changes.map((change) => `  + ${change}`),
-          `next: svega pack migrate ${operand} --apply${explicitRepo === undefined ? '' : ` --match-repo ${explicitRepo}`}`,
+          `next: svega rules migrate ${operand} --apply${explicitRepo === undefined ? '' : ` --match-repo ${explicitRepo}`}`,
         ]
         : [
           `Pack ${migrated.packId} is already up to date (v${migrated.toVersion}).`,
@@ -1590,7 +1614,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
     }
     if (inspected.kind !== 'local-external' || inspected.localPath === undefined) {
       const reason = inspected.skipReason ?? (inspected.kind === 'remote'
-        ? 'Remote pack cannot be migrated in place; run svega pack sync.'
+        ? 'Remote pack cannot be migrated in place; run svega rules sync.'
         : 'In-repo pack cannot be rewritten by Vega; edit it in the repository.');
       skipped.push({ packId: id, reason });
       continue;
@@ -1619,7 +1643,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
     if (migrated.changed) {
       if (inspected.registration.sha256 === undefined) {
         hadError = true;
-        skipped.push({ packId: id, reason: `Pack ${id} requires a SHA-256 pin. Run: svega pack sync`, error: true });
+        skipped.push({ packId: id, reason: `Pack ${id} requires a SHA-256 pin. Run: svega rules sync`, error: true });
         continue;
       }
       const currentSha = await computeDirectorySha256(inspected.localPath);
@@ -1628,7 +1652,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
         hadError = true;
         skipped.push({
           packId: id,
-          reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+          reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
           error: true,
         });
         continue;
@@ -1645,12 +1669,12 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
 
   const changedCount = results.filter((entry) => entry.changed).length;
   const next = hadError
-    ? (skipped.some((entry) => entry.reason.includes('pack sync --force')) ? 'svega pack sync --force' : 'svega doctor')
+    ? (skipped.some((entry) => entry.reason.includes('rules sync --update-all-checksums')) ? 'svega rules sync --update-all-checksums' : 'svega doctor')
     : !apply && changedCount > 0
-      ? `svega pack migrate --apply${args.flag('all') ? ' --all' : ''}`
+      ? `svega rules migrate --apply${args.flag('all') ? ' --all' : ''}`
       : changedCount > 0
         ? 'svega check'
-        : 'none — packs are up to date';
+        : 'none — rule sets are up to date';
   const lines = [
     apply ? `Pack migration applied (${changedCount} updated, ${skipped.length} skipped)` : `Pack migration preview (${changedCount} to update, ${skipped.length} skipped)`,
     ...results.map((entry) => entry.changed
@@ -1663,8 +1687,41 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
   return apply && hadError ? 1 : 0;
 }
 
-async function pack(args: Invocation): Promise<number> {
-  const [action = 'list', operand] = args.positionals;
+async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
+  const [rawAction = defaultAction, operand] = args.positionals;
+  const actionMap: Readonly<Record<string, string>> = {
+    list: 'list',
+    generate: 'bootstrap',
+    bootstrap: 'bootstrap',
+    create: 'init',
+    init: 'init',
+    register: 'add',
+    add: 'add',
+    unregister: 'remove',
+    remove: 'remove',
+    validate: 'validate',
+    sync: 'sync',
+    'show-active': 'explain',
+    explain: 'explain',
+    migrate: 'migrate',
+    'add-pattern-check': 'add-rule',
+    'add-rule': 'add-rule',
+    'test-restriction': 'test-guard',
+    'test-guard': 'test-guard',
+    'export-shared': 'promote',
+    promote: 'promote',
+    bundle: 'bundle',
+    'find-recurring-issues': 'mine',
+    mine: 'mine',
+    'add-suggestions': 'apply',
+    apply: 'apply',
+    'find-covered-instructions': 'audit-prose',
+    'audit-prose': 'audit-prose',
+  };
+  const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : rawAction;
+  if (action === 'mine' || action === 'apply' || action === 'audit-prose') {
+    return evolve({ ...args, positionals: [action, ...args.positionals.slice(1)] });
+  }
   const registryPath = join(args.configDir, 'packs.json');
   const registries = () => loadPackRegistry(registryPath);
   if (action === 'bootstrap') return packBootstrap(args);
@@ -1770,7 +1827,7 @@ async function pack(args: Invocation): Promise<number> {
   const entries = await registries();
   const now = new Date().toISOString();
   if (action === 'sync') {
-    const force = args.flag('force');
+    const force = args.flag('update-all-checksums') || args.flag('force');
     const ttl = args.value('ttl-seconds');
     const ttlSeconds = ttl === undefined ? undefined : integer(ttl, '--ttl-seconds');
     const syncOptions = force || ttlSeconds === undefined ? options : { ...options, ttlSeconds };
@@ -1930,7 +1987,7 @@ function executableOriginTrust(
   const entry = resolved.packs.find(({ manifest, registration }) =>
     manifest.id === origin.packId && registration.source === origin.source);
   if (entry === undefined) return { trusted: false, fix: 'svega doctor' };
-  if (entry.registration.sha256 === undefined) return { trusted: false, fix: 'svega pack sync' };
+  if (entry.registration.sha256 === undefined) return { trusted: false, fix: 'svega rules sync' };
   const parsed = parsePackSource(entry.registration.source, sourceRoot);
   const sources = parsed.kind === 'file' ? [origin.source, parsed.path, pathToFileURL(parsed.path).href] : [origin.source];
   if (!sources.some((source) => isTrustedSource(source, repo.store))) {
@@ -2360,12 +2417,23 @@ async function missionVerdictDefaults(args: Invocation, root: string, repoCommon
 }
 
 async function verdict(args: Invocation): Promise<number> {
-  const [action = 'list'] = args.positionals;
+  const [rawAction = 'list'] = args.positionals;
+  const actionMap: Readonly<Record<string, string>> = {
+    list: 'list',
+    'list-reviews': 'list',
+    record: 'record',
+    'record-review': 'record',
+    check: 'check',
+    'check-review': 'check',
+    countersign: 'countersign',
+    'approve-rule-change': 'countersign',
+  };
+  const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : rawAction;
   const state = await autopilotState(args);
   const { root, repoCommonDir, ledger, legacy } = state;
   const { records, legacyRoots } = await loadSharedVerdictLedger(ledger, legacy);
   if (action === 'list') {
-    args.print(records, records.map(({ prRef, decision, summary }) => `${prRef} ${decision} — ${summary}`).join('\n') || 'No verdicts recorded.');
+    args.print(records, records.map(({ prRef, decision, summary }) => `${prRef} ${decision} — ${summary}`).join('\n') || 'No reviews recorded.');
     return 0;
   }
   const prRef = required(args.value('pr'), '--pr');
@@ -2379,7 +2447,9 @@ async function verdict(args: Invocation): Promise<number> {
       const mission = missionId === undefined ? undefined : await missionVerdictDefaults(args, root, repoCommonDir, missionId);
       const ownerId = required(args.value('owner') ?? mission?.ownerId, '--owner');
       const verifierId = required(args.value('verifier') ?? mission?.verifierId, '--verifier');
-      const decision = choose(required(args.value('decision') ?? mission?.decision, '--decision'), ['pass', 'pass-notes', 'fail'], '--decision');
+      const rawDecision = required(args.value('decision') ?? mission?.decision, '--decision');
+      const normalizedDecision = rawDecision === 'pass-with-notes' ? 'pass-notes' : rawDecision;
+      const decision = choose(normalizedDecision, ['pass', 'pass-notes', 'fail'], '--decision');
       const summary = required(args.value('summary') ?? mission?.summary, '--summary');
       const evidence = args.list('evidence');
       const liveEvidence = mission !== undefined && evidence.length === 0 ? mission.evidence : evidence.map((entry) => entry.trim()).filter(Boolean);
@@ -2444,9 +2514,18 @@ async function verdict(args: Invocation): Promise<number> {
   }
 }
 
-async function land(args: Invocation): Promise<number> {
-  const action = choose(required(args.positionals[0], 'Land action'), ['check', 'merge'], 'Land action');
-  const mode = choose(args.value('mode') ?? (action === 'check' ? 'full' : 'stack'), ['full', 'stack'], '--mode');
+async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<number> {
+  const rawAction = required(args.positionals[0], 'PR merge action');
+  const action = rawAction === 'check-merge'
+    ? 'check'
+    : choose(rawAction, ['check', 'merge'], 'PR merge action');
+  const stacked = args.flag('stacked');
+  if (!legacyDefaultMergeStack && action === 'merge' && (stacked || args.value('mode') === 'stack')) {
+    const prHint = args.value('pr') ?? '<number>';
+    throw new Error(`svega pr merge does not support --stacked. Preview a dependent PR with: svega pr check-merge --pr ${prHint} --stacked`);
+  }
+  const defaultMode = action === 'check' ? 'full' : (legacyDefaultMergeStack ? 'stack' : 'full');
+  const mode = stacked ? 'stack' : choose(args.value('mode') ?? defaultMode, ['full', 'stack'], '--mode');
   const prRef = required(args.value('pr'), '--pr');
   const rebasedCount = integer(args.value('rebased') ?? '0', '--rebased');
   const state = await autopilotState(args);
@@ -2466,19 +2545,35 @@ async function land(args: Invocation): Promise<number> {
     authPolicy: verdictAuthPolicy(args.env), stackMode: mode === 'stack',
   });
   if (action === 'check') {
-    args.print(impact, formatLandingReportText(impact));
+    const text = mode === 'stack' && impact.action === 'merge'
+      ? `Review valid for dependent PR.\n${formatLandingReportText(impact)}`
+      : formatLandingReportText(impact);
+    args.print(impact, text);
     return impact.action === 'merge' ? 0 : 1;
   }
   const result = await executeSafeLanding({
     repoRoot: root, prNumber: integer(prRef, '--pr', 1), impact, mode,
-    dryRun: args.flag('dry-run'), mergeQueue: args.flag('merge-queue'),
+    dryRun: args.flag('dry-run'), mergeQueue: args.flag('auto-merge') || args.flag('merge-queue'),
   });
   args.print({ impact, result }, formatLandingReportText(impact, result));
   return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
 }
 
+async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
+  if (invokedAs === 'verdict') return verdict(args);
+  if (invokedAs === 'land') return land(args, true);
+  const action = args.positionals[0] ?? 'list-reviews';
+  if (action === 'check-merge' || action === 'merge') {
+    return land(args, false);
+  }
+  return verdict(args);
+}
+
 const fleetStages = ['triage', 'repro', 'build', 'verify', 'land', 'merged', 'stopped', 'failed'] as const;
-const stopReasons = ['not-reproduced', 'expected-behavior', 'high-risk', 'operator-hold', 'max-retries'] as const;
+const stopReasons = [
+  'cannot-reproduce', 'expected-behavior', 'high-risk', 'user-requested-stop', 'retry-limit-reached',
+  'not-reproduced', 'operator-hold', 'max-retries',
+] as const;
 
 function timestamp(value: string, label: string): number {
   const date = Date.parse(value);
@@ -2588,7 +2683,10 @@ async function withFleetStore<T>(
 }
 
 async function fleet(args: Invocation): Promise<number> {
-  const action = choose(args.positionals[0] ?? 'list', ['list', 'add', 'update', 'audit', 'metrics', 'summary'], 'Fleet action');
+  const rawAction = args.positionals[0] ?? 'list';
+  const action = rawAction === 'refresh' || rawAction === 'audit'
+    ? 'audit'
+    : choose(rawAction, ['list', 'add', 'update', 'refresh', 'metrics', 'summary'], 'Parallel-tasks action');
   const state = await autopilotState(args);
   const mutates = action === 'add' || action === 'update' || action === 'audit';
   return withFleetStore(state, mutates, async (path, store) => {
@@ -2630,7 +2728,7 @@ async function workState(args: Invocation) {
   try {
     await gitWorktreeRoot(args.cwd);
   } catch {
-    throw new Error('Run svega work inside a Git repository.');
+    throw new Error('Run svega task inside a Git repository.');
   }
   const state = await autopilotState(args);
   const storePath = defaultWorkStorePath(state.evidenceDir);
@@ -2668,11 +2766,11 @@ async function resolveWorkBase(root: string, explicitRef?: string): Promise<{ re
 }
 
 function findWorkItemOrThrow(store: WorkStore, id: string): WorkItem {
-  const found = store.items.find((entry) => entry.id === id);
+  const found = resolveWorkItem(store, id);
   if (found !== undefined) return found;
-  const openIds = store.items.filter(isOpenWorkItem).map(({ id: openId }) => openId);
-  const suffix = openIds.length > 0 ? ` Open items: ${openIds.join(', ')}.` : '';
-  throw new Error(`No work item ${id}.${suffix}`);
+  const openIds = store.items.filter(isOpenWorkItem).map(({ id: openId }) => formatTaskDisplayId(openId));
+  const suffix = openIds.length > 0 ? ` Open tasks: ${openIds.join(', ')}.` : '';
+  throw new Error(`No task ${id}.${suffix}`);
 }
 
 async function computeWorktreePolicyHash(args: Invocation, worktreeRoot: string, repoCommonDir: string): Promise<string> {
@@ -2815,8 +2913,8 @@ async function observeAndReconcileAll(
   const observations: Record<string, WorkObservation> = {};
 
   for (const item of openItems) {
-    const ledgerRecord = item.stage === 'verified' ? findVerdict(sharedLedger.records, item.verdict.prRef) : undefined;
-    const currentPolicyHash = item.stage === 'verified'
+    const ledgerRecord = item.stage === 'review-passed' ? findVerdict(sharedLedger.records, item.verdict.prRef) : undefined;
+    const currentPolicyHash = item.stage === 'review-passed'
       ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir).catch(() => undefined)
       : undefined;
     observations[item.id] = await observeWork({
@@ -2875,10 +2973,10 @@ async function clearActiveRunSafe(storePath: string, id: string, token: string):
 }
 
 async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const title = required(args.positionals[1], 'Work title');
+  const title = required(args.positionals[1], 'Task title');
   if (args.flag('bug') && args.flag('change')) throw new Error('Choose either --bug or --change');
   const kind: WorkKind = args.flag('bug') ? 'bug' : 'change';
-  const contract = args.value('contract');
+  const contract = args.value('expected-result') ?? args.value('contract');
   const model = args.value('model');
   const requestedBranch = args.value('branch')?.trim();
   const requestedWorktree = args.value('worktree');
@@ -2892,7 +2990,7 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
     const binding = await resolveExternalWorkBinding(state.root, args.cwd, requestedWorktree, requestedBranch, baseRef, baseSha);
     item = await updateWorkStore(state.storePath, (store) => {
       const conflict = store.items.find((entry) => isOpenWorkItem(entry) && entry.binding.branch === binding.branch);
-      if (conflict !== undefined) throw new Error(`Branch ${binding.branch} is bound to ${conflict.id}.`);
+      if (conflict !== undefined) throw new Error(`Branch ${binding.branch} is bound to ${formatTaskDisplayId(conflict.id)}.`);
       const { id, nextSeq } = allocateWorkId(store);
       const now = new Date().toISOString();
       const created = createWork({
@@ -2909,7 +3007,7 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
     const reservedId = await updateWorkStore(state.storePath, (store) => {
       if (requestedBranch !== undefined) {
         const conflict = store.items.find((entry) => isOpenWorkItem(entry) && entry.binding.branch === requestedBranch);
-        if (conflict !== undefined) throw new Error(`Branch ${requestedBranch} is bound to ${conflict.id}.`);
+        if (conflict !== undefined) throw new Error(`Branch ${requestedBranch} is bound to ${formatTaskDisplayId(conflict.id)}.`);
       }
       const { id, nextSeq } = allocateWorkId(store);
       return {
@@ -2920,7 +3018,7 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
     const isolated = await createIsolatedWorktree({
       repoRoot: state.root,
       cacheRoot: state.repoCacheRoot,
-      jobId: `work-${reservedId}`,
+      jobId: reservedId,
       baseRef: baseSha,
       ...(requestedBranch === undefined ? {} : { branch: requestedBranch }),
     });
@@ -2934,7 +3032,7 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
     try {
       item = await updateWorkStore(state.storePath, (store) => {
         const conflict = store.items.find((entry) => isOpenWorkItem(entry) && entry.binding.branch === binding.branch);
-        if (conflict !== undefined) throw new Error(`Branch ${binding.branch} is bound to ${conflict.id}.`);
+        if (conflict !== undefined) throw new Error(`Branch ${binding.branch} is bound to ${formatTaskDisplayId(conflict.id)}.`);
         const now = new Date().toISOString();
         const created = createWork({
           title, kind, ownerId, binding,
@@ -2954,17 +3052,25 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
 
   const next = nextAction(item, { worktreeExists: true, branchHeadSha: item.binding.baseSha, clean: true, remote: { available: true } }, { svegaRoot });
   const nextLine = next.command ?? next.action;
-  args.print({ item, next }, `${item.id} framed (${item.kind}) on ${item.binding.branch} at ${item.binding.worktreeRoot}\nnext: ${nextLine}`);
+  args.print(
+    { item, next },
+    [
+      `Created ${formatTaskLabel(item)} (${item.kind})`,
+      `Branch  ${item.binding.branch}`,
+      `Worktree  ${item.binding.worktreeRoot}`,
+      `next: ${nextLine}`,
+    ].join('\n'),
+  );
   return 0;
 }
 
 async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const id = required(args.positionals[1], 'Work ID');
+  const rawId = required(args.positionals[1], 'Task ID');
   const argv = args.commandArgs;
   if (argv.length === 0) {
-    throw new Error(`Provide a command after --: svega work repro ${id} -- <command...>`);
+    throw new Error(`Provide a command after --: svega task reproduce ${rawId} -- <command...>`);
   }
-  const allowPass = args.flag('allow-pass');
+  const allowPass = args.flag('accept-passing-base') || args.flag('allow-pass');
   const rawTimeout = args.value('timeout-ms');
   const timeoutMs = rawTimeout === undefined ? 600_000 : integer(rawTimeout, '--timeout-ms', 1);
   const stderr = args.io.stderr ?? process.stderr;
@@ -2974,19 +3080,21 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
   };
 
   const preStore = await loadWorkStore(state.storePath);
-  const preItem = findWorkItemOrThrow(preStore, id);
-  if (preItem.stage !== 'framed') {
-    return refuse(`Cannot run repro on ${id} in stage ${preItem.stage}. Repro is only legal in stage framed.`);
+  const preItem = findWorkItemOrThrow(preStore, rawId);
+  const storedId = preItem.id;
+  const displayId = formatTaskDisplayId(storedId);
+  if (preItem.stage !== 'created') {
+    return refuse(`Cannot reproduce ${displayId} in stage ${preItem.stage}. Reproduction is only legal in stage created.`);
   }
   if (preItem.kind === 'change' && !allowPass) {
-    return refuse(`Cannot run repro on change item ${id} without --allow-pass. Run svega work repro ${id} --allow-pass -- <command>.`);
+    return refuse(`Cannot record a base command on change task ${displayId} without --accept-passing-base. Run svega task reproduce ${displayId} --accept-passing-base -- <command>.`);
   }
 
   const repo = await repository(args, state.root);
   const { policy } = await resolvePolicy(args, repo);
   const guardVerdict = checkReproCommandGuard(argv, policy);
   if (guardVerdict.action === 'block') {
-    return refuse(`Repro command blocked (${guardVerdict.ruleId ?? 'policy'}): ${guardVerdict.reason}`);
+    return refuse(`Base command blocked (${guardVerdict.ruleId ?? 'policy'}): ${guardVerdict.reason}`);
   }
 
   let validatedWorktree: string;
@@ -2994,32 +3102,32 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     validatedWorktree = await realpath(preItem.binding.worktreeRoot);
     const resolvedGitRoot = await realpath(await gitWorktreeRoot(validatedWorktree));
     if (validatedWorktree !== preItem.binding.worktreeRoot || resolvedGitRoot !== validatedWorktree) {
-      return refuse(`Bound worktree for ${id} was moved or redirected: ${preItem.binding.worktreeRoot}`);
+      return refuse(`Bound worktree for ${displayId} was moved or redirected: ${preItem.binding.worktreeRoot}`);
     }
     const wtCommon = await gitCommonDir(validatedWorktree);
     if (wtCommon !== state.repoCommonDir) {
-      return refuse(`Bound worktree for ${id} belongs to a different repository.`);
+      return refuse(`Bound worktree for ${displayId} belongs to a different repository.`);
     }
   } catch {
-    return refuse(`Bound worktree for ${id} is missing or not a valid Git worktree: ${preItem.binding.worktreeRoot}`);
+    return refuse(`Bound worktree for ${displayId} is missing or not a valid Git worktree: ${preItem.binding.worktreeRoot}`);
   }
 
   const token = randomUUID();
   const claimed = await updateWorkStore(state.storePath, (store) => {
-    const current = findWorkItemOrThrow(store, id);
-    if (current.stage !== 'framed') {
-      throw new Error(`Cannot run repro on ${id} in stage ${current.stage}. Repro is only legal in stage framed.`);
+    const current = findWorkItemOrThrow(store, storedId);
+    if (current.stage !== 'created') {
+      throw new Error(`Cannot reproduce ${displayId} in stage ${current.stage}. Reproduction is only legal in stage created.`);
     }
     const now = new Date().toISOString();
     const updated = claimActiveRun(current, 'repro', process.pid, token, now);
     return {
-      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? updated : entry) },
+      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? updated : entry) },
       result: updated,
     };
   });
 
   const attempt = claimed.reproAttempts + 1;
-  const scratchRoot = join(state.cacheRoot, 'scratch', `repro-${id}-${attempt}-${randomUUID().slice(0, 8)}`);
+  const scratchRoot = join(state.cacheRoot, 'scratch', `repro-${storedId}-${attempt}-${randomUUID().slice(0, 8)}`);
   try {
     await ensureDir(scratchRoot);
     const [currentHead, dirty] = await Promise.all([
@@ -3033,7 +3141,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
           state.root,
           state.repoCacheRoot,
           state.cacheRoot,
-          `repro-${id}-${attempt}-${randomUUID().slice(0, 8)}`,
+          `repro-${storedId}-${attempt}-${randomUUID().slice(0, 8)}`,
           claimed.binding.baseSha,
           (detachedPath) => runReproCommand({
             argv, cwd: detachedPath, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: true,
@@ -3043,62 +3151,62 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
           argv, cwd: validatedWorktree, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: false,
         });
 
-    const artifacts = await writeReproArtifacts(workArtifactsDir(state.evidenceDir, id), attempt, output);
+    const artifacts = await writeReproArtifacts(workArtifactsDir(state.evidenceDir, storedId), attempt, output);
 
     if (!isolated) {
       const afterStatus = await execGit(validatedWorktree, ['status', '--porcelain', '-z']);
       if (afterStatus.length > 0) {
         const paths = afterStatus.split('\0').filter(Boolean).map((entry) => entry.slice(3));
-        await clearActiveRunSafe(state.storePath, id, token);
-        const message = `The repro command modified tracked files: ${paths.join(', ')}`;
-        const nextLine = `discard or isolate the repro side effects, then re-run svega work repro ${id} -- <command>`;
-        args.print({ id, error: message, modifiedPaths: paths, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
+        await clearActiveRunSafe(state.storePath, storedId, token);
+        const message = `The base command modified tracked files: ${paths.join(', ')}`;
+        const nextLine = `discard or isolate the command side effects, then re-run svega task reproduce ${displayId} -- <command>`;
+        args.print({ id: storedId, error: message, modifiedPaths: paths, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
         return 1;
       }
     }
 
     let applyError: Error | undefined;
     const updated = await updateWorkStore(state.storePath, (store) => {
-      const current = findWorkItemOrThrow(store, id);
+      const current = findWorkItemOrThrow(store, storedId);
       assertActiveRunToken(current, token);
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
       try {
         const nextItem = applyRepro(cleaned, output.run, allowPass, now);
         return {
-          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
           result: nextItem,
         };
       } catch (error) {
         applyError = error instanceof Error ? error : new Error(String(error));
         return {
-          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? cleaned : entry) },
+          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? cleaned : entry) },
           result: cleaned,
         };
       }
     });
 
     if (applyError !== undefined) {
-      const nextLine = `fix the command and re-run svega work repro ${id} -- <failing command>`;
+      const nextLine = `fix the command and re-run svega task reproduce ${displayId} -- <failing command>`;
       args.print({ item: updated, error: applyError.message, artifacts, next: nextLine }, `${applyError.message}\nnext: ${nextLine}`);
       return 1;
     }
 
-    if (updated.kind === 'bug' && updated.stage === 'framed') {
-      const message = `Repro command exited 0 on base; no proof recorded (attempt ${updated.reproAttempts}).`;
-      const nextLine = `fix the command or run svega work stop ${id} --reason not-reproduced`;
+    if (updated.kind === 'bug' && updated.stage === 'created') {
+      const message = `The command passed on the base revision. The failure was not reproduced (attempt ${updated.reproAttempts}).`;
+      const nextLine = `fix the command or run svega task stop ${displayId} --reason cannot-reproduce`;
       args.print({ item: updated, run: output.run, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
       return 1;
     }
     if (updated.kind === 'change' && output.run.exitCode !== 0) {
-      const message = `Characterization command exited ${output.run.exitCode ?? 'unknown'} on base; expected 0.`;
-      const nextLine = `fix the command and re-run svega work repro ${id} --allow-pass -- <command>`;
+      const message = `Base command exited ${output.run.exitCode ?? 'unknown'} on base; expected 0.`;
+      const nextLine = `fix the command and re-run svega task reproduce ${displayId} --accept-passing-base -- <command>`;
       args.print({ item: updated, run: output.run, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
       return 1;
     }
 
     const lines = [
-      `${updated.id} ${updated.stage} (exit ${output.run.exitCode ?? 0}, ${output.run.isolated ? 'isolated' : 'in-place'})`,
+      `${formatTaskLabel(updated)} · ${formatTaskStageLabel(updated)} (exit ${output.run.exitCode ?? 0}, ${output.run.isolated ? 'isolated' : 'in-place'})`,
     ];
     if (output.run.isolated) {
       lines.push(`Note: ran in a fresh detached worktree at ${claimed.binding.baseSha.slice(0, 7)}; install dependencies in the command if required.`);
@@ -3106,8 +3214,8 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     if (output.missingDependencyWarning) {
       lines.push('Warning: stderr matches a missing-dependency signature; the failure may not be the bug.');
     }
-    if (updated.kind === 'bug' && updated.stage === 'repro-verified' && updated.repro.expectation === 'pass') {
-      lines.push('Warning: recorded weak repro (--allow-pass).');
+    if (updated.kind === 'bug' && updated.stage === 'base-result-recorded' && updated.repro.expectation === 'pass') {
+      lines.push('Note: command passed on the base revision (--accept-passing-base); failure was not reproduced.');
     }
     const next = nextAction(
       updated,
@@ -3122,7 +3230,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     );
     return 0;
   } catch (error) {
-    await clearActiveRunSafe(state.storePath, id, token);
+    await clearActiveRunSafe(state.storePath, storedId, token);
     if (error instanceof GuardRefusalError) return refuse(error.message);
     throw error;
   } finally {
@@ -3131,18 +3239,20 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
 }
 
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const id = required(args.positionals[1], 'Work ID');
-  const { store: reconciledStore } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: id });
-  const preItem = findWorkItemOrThrow(reconciledStore, id);
-  if (preItem.stage !== 'building' && preItem.stage !== 'gated') {
-    const fix = preItem.stage === 'framed' && preItem.kind === 'bug'
-      ? `Run svega work repro ${id} -- <failing command> first.`
-      : preItem.stage === 'framed' || preItem.stage === 'repro-verified'
-        ? `Commit changes on ${preItem.binding.branch} before running svega work gate ${id}.`
-        : preItem.stage === 'verified'
-          ? `Run svega work land ${id}.`
-          : 'Add a new item with svega work add.';
-    throw new Error(`Cannot run gate on ${id} in stage ${preItem.stage}. ${fix}`);
+  const rawId = required(args.positionals[1], 'Task ID');
+  const { store: reconciledStore } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: rawId });
+  const preItem = findWorkItemOrThrow(reconciledStore, rawId);
+  const storedId = preItem.id;
+  const displayId = formatTaskDisplayId(storedId);
+  if (preItem.stage !== 'in-progress' && preItem.stage !== 'checks-passed') {
+    const fix = preItem.stage === 'created' && preItem.kind === 'bug'
+      ? `Run svega task reproduce ${displayId} -- <failing command> first.`
+      : preItem.stage === 'created' || preItem.stage === 'base-result-recorded'
+        ? `Commit changes on ${preItem.binding.branch} before running svega task run-checks ${displayId}.`
+        : preItem.stage === 'review-passed'
+          ? `Run svega task check-merge ${displayId}.`
+          : 'Add a new task with svega task add.';
+    throw new Error(`Cannot run checks on ${displayId} in stage ${preItem.stage}. ${fix}`);
   }
 
   const worktreeRoot = await realpath(preItem.binding.worktreeRoot);
@@ -3152,10 +3262,10 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     resolveCommit(worktreeRoot, 'HEAD'),
   ]);
   if (branchRef.trimEnd() !== `refs/heads/${preItem.binding.branch}`) {
-    throw new Error(`Bound worktree for ${id} is not on branch ${preItem.binding.branch}.`);
+    throw new Error(`Bound worktree for ${displayId} is not on branch ${preItem.binding.branch}.`);
   }
   if (dirty.trim().length > 0) {
-    throw new Error(`Bound worktree for ${id} has uncommitted changes. Commit them before running svega work gate ${id}.`);
+    throw new Error(`Bound worktree for ${displayId} has uncommitted changes. Commit them before running svega task run-checks ${displayId}.`);
   }
   if (headSha === preItem.binding.baseSha) {
     throw new Error(`No commits past base ${preItem.binding.baseSha.slice(0, 7)} on ${preItem.binding.branch}.`);
@@ -3163,16 +3273,16 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
 
   const token = randomUUID();
   const claimed = await updateWorkStore(state.storePath, (store) => {
-    const current = findWorkItemOrThrow(store, id);
+    const current = findWorkItemOrThrow(store, storedId);
     const now = new Date().toISOString();
     const updated = claimActiveRun(current, 'gate', process.pid, token, now);
     return {
-      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? updated : entry) },
+      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? updated : entry) },
       result: updated,
     };
   });
 
-  const scratchRoot = join(state.cacheRoot, 'scratch', `gate-${id}-${randomUUID().slice(0, 8)}`);
+  const scratchRoot = join(state.cacheRoot, 'scratch', `gate-${storedId}-${randomUUID().slice(0, 8)}`);
   try {
     await ensureDir(scratchRoot);
     const baseIsAncestor = await execGit(worktreeRoot, ['merge-base', '--is-ancestor', claimed.binding.baseSha, headSha])
@@ -3196,7 +3306,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
               state.root,
               state.repoCacheRoot,
               state.cacheRoot,
-              `gate-repro-${id}-${randomUUID().slice(0, 8)}`,
+              `gate-repro-${storedId}-${randomUUID().slice(0, 8)}`,
               headSha,
               (detachedPath) => runReproCommand({
                 argv: reproProof.command,
@@ -3236,32 +3346,32 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       ...(rerunRepro === undefined ? {} : { rerunRepro }),
     });
 
-    const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, id), 'gate.json');
+    const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
     await writeJsonAtomic(gateArtifactPath, outcome);
 
     const updated = await updateWorkStore(state.storePath, (store) => {
-      const current = findWorkItemOrThrow(store, id);
+      const current = findWorkItemOrThrow(store, storedId);
       assertActiveRunToken(current, token);
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
       const nextItem = applyGate(cleaned, outcome, now);
       return {
-        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
       };
     });
 
-    if (outcome.passed && updated.stage === 'gated') {
+    if (outcome.passed && updated.stage === 'checks-passed') {
       const verifySurface = await resolveVerifySurface(args, worktreeRoot);
       const kickoff = verifierKickoff(updated, {
         svegaRoot,
         ...(verifySurface === undefined ? {} : { verifySurface }),
       });
-      const nextLine = `svega work verdict ${updated.id} --pass|--pass-notes|--fail --by <verifier-id> --evidence "<ref>"`;
+      const nextLine = `svega task record-review ${displayId} --pass --by <reviewer-id> --evidence "<observed result>"`;
       const text = [
-        `${updated.id} gated (${updated.gate.summary})`,
+        `${formatTaskLabel(updated)} · Checks passed (${updated.gate.summary})`,
         '',
-        `Verifier kickoff — paste into a fresh agent that is not ${updated.ownerId}:`,
+        `Independent reviewer instructions — paste into a fresh agent that is not ${updated.ownerId}:`,
         '',
         kickoff,
         '',
@@ -3271,16 +3381,16 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       return 0;
     }
 
-    const reason = outcome.passed ? 'gate failed' : (outcome.reason ?? outcome.failure.failing.join('; '));
+    const reason = outcome.passed ? 'checks failed' : (outcome.reason ?? outcome.failure.failing.join('; '));
     const failing = outcome.passed ? [] : outcome.failure.failing;
-    const nextLine = `fix ${failing.join(', ')}, then run svega work gate ${updated.id}`;
-    args.print({ item: updated, outcome, next: nextLine }, `Gate failed for ${updated.id}: ${reason}\nnext: ${nextLine}`);
+    const nextLine = `fix ${failing.join(', ')}, then run svega task run-checks ${displayId}`;
+    args.print({ item: updated, outcome, next: nextLine }, `Checks failed for ${formatTaskLabel(updated)}: ${reason}\nnext: ${nextLine}`);
     return 1;
   } catch (error) {
-    await clearActiveRunSafe(state.storePath, id, token);
+    await clearActiveRunSafe(state.storePath, storedId, token);
     if (error instanceof GuardRefusalError) {
-      const nextLine = `resolve the guard refusal before running svega work gate ${id}`;
-      args.print({ id, blocked: true, reason: error.message, next: nextLine }, `${error.message}\nnext: ${nextLine}`);
+      const nextLine = `resolve the restriction refusal before running svega task run-checks ${displayId}`;
+      args.print({ id: storedId, blocked: true, reason: error.message, next: nextLine }, `${error.message}\nnext: ${nextLine}`);
       return 2;
     }
     throw error;
@@ -3290,32 +3400,34 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
 }
 
 async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const id = required(args.positionals[1], 'Work ID');
+  const rawId = required(args.positionals[1], 'Task ID');
   const decisions = [
     ...(args.flag('pass') ? ['pass' as const] : []),
-    ...(args.flag('pass-notes') ? ['pass-notes' as const] : []),
+    ...(args.flag('pass-with-notes') || args.flag('pass-notes') ? ['pass-notes' as const] : []),
     ...(args.flag('fail') ? ['fail' as const] : []),
   ];
   if (decisions.length !== 1 || decisions[0] === undefined) {
-    throw new Error('Choose exactly one of --pass, --pass-notes, or --fail.');
+    throw new Error('Choose exactly one of --pass, --pass-with-notes, or --fail.');
   }
   const decision = decisions[0];
   const verifierId = required(args.value('by'), '--by');
   const liveEvidence = args.list('evidence').map((entry) => entry.trim()).filter(Boolean);
-  if (liveEvidence.length === 0) throw new Error('A verdict requires --evidence.');
+  if (liveEvidence.length === 0) throw new Error('A review requires --evidence.');
 
-  const { store: reconciledStore, sharedLedger } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: id });
-  const item = findWorkItemOrThrow(reconciledStore, id);
-  if (item.stage !== 'gated') {
-    const fix = item.stage === 'framed' && item.kind === 'bug'
-      ? `Run svega work repro ${id} -- <failing command> first.`
-      : item.stage === 'verified'
-        ? `Run svega work land ${id}.`
-        : `Run svega work gate ${id} first.`;
-    throw new Error(`Cannot record verdict on ${id} in stage ${item.stage}. ${fix}`);
+  const { store: reconciledStore, sharedLedger } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: rawId });
+  const item = findWorkItemOrThrow(reconciledStore, rawId);
+  const storedId = item.id;
+  const displayId = formatTaskDisplayId(storedId);
+  if (item.stage !== 'checks-passed') {
+    const fix = item.stage === 'created' && item.kind === 'bug'
+      ? `Run svega task reproduce ${displayId} -- <failing command> first.`
+      : item.stage === 'review-passed'
+        ? `Run svega task check-merge ${displayId}.`
+        : `Run svega task run-checks ${displayId} first.`;
+    throw new Error(`Cannot record review on ${displayId} in stage ${item.stage}. ${fix}`);
   }
   if (verifierId.trim() === item.ownerId.trim()) {
-    throw new Error(`Verifier must differ from the owner (${item.ownerId}).`);
+    throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
   }
 
   const worktreeRoot = await realpath(item.binding.worktreeRoot);
@@ -3324,7 +3436,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']),
   ]);
   if (headSha !== item.gate.headSha || dirty.trim().length > 0) {
-    throw new Error(`The gate is stale. Run svega work gate ${id}.`);
+    throw new Error(`Checks are stale. Run svega task run-checks ${displayId}.`);
   }
 
   const prRef = item.pr !== undefined ? String(item.pr) : `work:${item.id}`;
@@ -3356,7 +3468,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (/countersign|loosening/i.test(message)) {
-      throw new Error(`${message}\nnext: svega verdict countersign --pr ${input.prRef}`);
+      throw new Error(`${message}\nnext: svega pr approve-rule-change --pr ${input.prRef}`);
     }
     throw error;
   }
@@ -3365,7 +3477,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   let updated: WorkItem;
   try {
     updated = await updateWorkStore(state.storePath, (store) => {
-      const current = findWorkItemOrThrow(store, id);
+      const current = findWorkItemOrThrow(store, storedId);
       const nextItem = decision === 'fail'
         ? applyVerdict(current, { decision: 'fail', verifierId, summary }, now)
         : applyVerdict(current, {
@@ -3377,14 +3489,15 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
             recordedAt: record.recordedAt,
           }, now);
       return {
-        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
       };
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    const rerun = `svega work verdict ${id} --${decision} --by ${verifierId} ${liveEvidence.map((e) => `--evidence ${quoteShellArg(e)}`).join(' ')}`;
-    throw new Error(`Verdict recorded in ledger (${record.prRef}), but work store update failed: ${detail}. Re-run: ${rerun}`);
+    const decisionFlag = decision === 'pass-notes' ? '--pass-with-notes' : `--${decision}`;
+    const rerun = `svega task record-review ${displayId} ${decisionFlag} --by ${verifierId} ${liveEvidence.map((e) => `--evidence ${quoteShellArg(e)}`).join(' ')}`;
+    throw new Error(`Review recorded in ledger (${record.prRef}), but task store update failed: ${detail}. Re-run: ${rerun}`);
   }
 
   const next = nextAction(
@@ -3394,7 +3507,10 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   );
   const nextLine = next.command ?? next.action;
   const note = updated.stage === 'stopped' ? ` (stopped: ${updated.stop.reason})` : '';
-  args.print({ item: updated, verdict: record, next }, `${updated.id} ${updated.stage}${note} (${decision} by ${verifierId})\nnext: ${nextLine}`);
+  args.print(
+    { item: updated, verdict: record, next },
+    `${formatTaskLabel(updated)} · ${formatTaskStageLabel(updated)}${note} (${decision} by ${verifierId})\nnext: ${nextLine}`,
+  );
   return 0;
 }
 
@@ -3416,22 +3532,37 @@ async function resolvePrNumberForWork(
   }
 }
 
-async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const id = required(args.positionals[1], 'Work ID');
-  const mode = choose(args.value('mode') ?? 'full', ['full', 'stack'], '--mode');
-  const doMerge = args.flag('merge');
+async function workLand(
+  args: Invocation,
+  state: Awaited<ReturnType<typeof workState>>,
+  landAction: 'check-merge' | 'merge' | 'land',
+): Promise<number> {
+  const rawId = required(args.positionals[1], 'Task ID');
+  const stacked = args.flag('stacked');
+  if (landAction === 'merge' && (stacked || args.value('mode') === 'stack')) {
+    throw new Error(`svega task merge does not support --stacked. Preview a dependent PR with: svega task check-merge ${rawId} --stacked`);
+  }
+  const mode = stacked
+    ? 'stack'
+    : landAction === 'merge'
+      ? 'full'
+      : choose(args.value('mode') ?? 'full', ['full', 'stack'], '--mode');
+  const doMerge = landAction === 'merge' || (landAction === 'land' && args.flag('merge'));
+  const mergeQueue = args.flag('auto-merge') || args.flag('merge-queue');
 
-  const { store: reconciledStore, observations, sharedLedger } = await observeAndReconcileAll(args, state, { targetId: id });
-  const item = findWorkItemOrThrow(reconciledStore, id);
-  if (item.stage !== 'verified') {
-    const fix = item.stage === 'gated'
-      ? `Run svega work verdict ${id} first.`
-      : item.stage === 'building'
-        ? `Run svega work gate ${id}, then svega work verdict ${id}.`
-        : item.stage === 'framed' && item.kind === 'bug'
-          ? `Run svega work repro ${id} -- <failing command> first.`
-          : 'Run svega work status.';
-    throw new Error(`Cannot land ${id} in stage ${item.stage}. ${fix}`);
+  const { store: reconciledStore, observations, sharedLedger } = await observeAndReconcileAll(args, state, { targetId: rawId });
+  const item = findWorkItemOrThrow(reconciledStore, rawId);
+  const storedId = item.id;
+  const displayId = formatTaskDisplayId(storedId);
+  if (item.stage !== 'review-passed') {
+    const fix = item.stage === 'checks-passed'
+      ? `Run svega task record-review ${displayId} first.`
+      : item.stage === 'in-progress'
+        ? `Run svega task run-checks ${displayId}, then svega task record-review ${displayId}.`
+        : item.stage === 'created' && item.kind === 'bug'
+          ? `Run svega task reproduce ${displayId} -- <failing command> first.`
+          : 'Run svega task status.';
+    throw new Error(`Cannot ${doMerge ? 'merge' : 'check merge for'} ${displayId} in stage ${item.stage}. ${fix}`);
   }
 
   const worktreeRoot = await realpath(item.binding.worktreeRoot);
@@ -3439,7 +3570,7 @@ async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workS
   const prNumber = await resolvePrNumberForWork(item, worktreeRoot, ghExecutor);
   if (prNumber === undefined) {
     const nextLine = `gh pr create --head ${item.binding.branch}`;
-    args.print({ id, error: `No pull request found for branch ${item.binding.branch}.`, next: nextLine },
+    args.print({ id: storedId, error: `No pull request found for branch ${item.binding.branch}.`, next: nextLine },
       `No pull request found for branch ${item.binding.branch}.\nnext: ${nextLine}`);
     return 1;
   }
@@ -3470,10 +3601,15 @@ async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workS
   });
 
   if (!doMerge) {
-    const seen = observations[id] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
+    const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
     const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
-    const nextLine = impact.action === 'merge' ? `svega work land ${id} --merge` : (next.command ?? next.action);
-    args.print({ item, prNumber, impact, next: nextLine }, `${formatLandingReportText(impact)}\nnext: ${nextLine}`);
+    const nextLine = mode === 'stack' && impact.action === 'merge'
+      ? `merge the parent PR, then run svega task check-merge ${displayId}`
+      : impact.action === 'merge'
+        ? `svega task merge ${displayId}`
+        : (next.command ?? next.action);
+    const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
+    args.print({ item, prNumber, impact, next: nextLine }, `${header}${formatLandingReportText(impact)}\nnext: ${nextLine}`);
     return impact.action === 'merge' ? 0 : 1;
   }
 
@@ -3483,7 +3619,7 @@ async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workS
     mode,
     impact,
     executor: ghExecutor,
-    mergeQueue: args.flag('merge-queue'),
+    mergeQueue,
   });
 
   const now = new Date().toISOString();
@@ -3507,7 +3643,7 @@ async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workS
       confirmed = false;
     }
     if (!confirmed) {
-      const nextLine = 'svega work status';
+      const nextLine = 'svega task status';
       args.print({ item, impact, result, error: 'GitHub did not confirm the merge.', next: nextLine },
         `GitHub did not confirm the merge.\nnext: ${nextLine}`);
       return 1;
@@ -3515,14 +3651,15 @@ async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workS
     const landing = {
       prNumber,
       mode,
+      source: 'github' as const,
       ...(mergeCommitSha === undefined ? {} : { mergeCommitSha }),
       mergedAt,
     };
     const updated = await updateWorkStore(state.storePath, (store) => {
-      const current = findWorkItemOrThrow(store, id);
+      const current = findWorkItemOrThrow(store, storedId);
       const nextItem = applyLanding(current, landing, now);
       return {
-        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
       };
     });
@@ -3532,56 +3669,58 @@ async function workLand(args: Invocation, state: Awaited<ReturnType<typeof workS
         await removeIsolatedWorktree({
           repoRoot: state.root,
           worktreeRoot,
-          jobId: `work-${id}`,
+          jobId: basename(worktreeRoot),
           branch: updated.binding.branch,
           baseSha: updated.binding.baseSha,
         }, { deleteBranch: false }).catch(() => undefined);
       }
     }
-    const nextLine = 'svega work status';
+    const nextLine = 'svega task status';
     args.print({ item: updated, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   if (result.status === 'queued' || result.status === 'pending-auto-merge') {
     const updated = await updateWorkStore(state.storePath, (store) => {
-      const current = findWorkItemOrThrow(store, id);
+      const current = findWorkItemOrThrow(store, storedId);
       const nextItem = markLandingPending(current, result.status, now);
       return {
-        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+        store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
       };
     });
-    const nextLine = 'svega work status';
+    const nextLine = 'svega task status';
     args.print({ item: updated, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   if (result.status === 'verified') {
-    const nextLine = `land the stack parent before merging ${id}`;
-    args.print({ item, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    const nextLine = `merge the parent PR before merging ${displayId}`;
+    args.print({ item, impact, result, next: nextLine }, `Review valid for dependent PR.\n${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
-  const nextLine = 'svega work status';
+  const nextLine = 'svega task status';
   args.print({ item, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
   return 1;
 }
 
 async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const id = required(args.positionals[1], 'Work ID');
-  const reason = choose(
-    required(args.value('reason'), '--reason'),
-    ['not-reproduced', 'expected-behavior', 'high-risk', 'operator-hold'],
-    '--reason',
-  );
+  const rawId = required(args.positionals[1], 'Task ID');
+  const rawReason = required(args.value('reason'), '--reason');
+  const decodedReason = decodeStopReason(rawReason);
+  if (decodedReason === undefined || decodedReason === 'retry-limit-reached') {
+    throw new Error('--reason must be one of cannot-reproduce, expected-behavior, high-risk, user-requested-stop');
+  }
+  const reason = decodedReason;
   const note = args.value('note') ?? '';
   const now = new Date().toISOString();
   const stopped = await updateWorkStore(state.storePath, (store) => {
-    const current = findWorkItemOrThrow(store, id);
+    const current = findWorkItemOrThrow(store, rawId);
+    const storedId = current.id;
     const nextItem = stopWork(current, reason, note, now);
     return {
-      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === id ? nextItem : entry) },
+      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
       result: nextItem,
     };
   });
@@ -3597,7 +3736,7 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
       await removeIsolatedWorktree({
         repoRoot: state.root,
         worktreeRoot: wtRoot,
-        jobId: `work-${id}`,
+        jobId: basename(wtRoot),
         branch: stopped.binding.branch,
         baseSha: stopped.binding.baseSha,
       }, { deleteBranch: false }).catch(() => undefined);
@@ -3607,11 +3746,11 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
   }
 
   const lines = [
-    `${stopped.id} stopped (${reason})`,
+    `${formatTaskLabel(stopped)} · Stopped (${reason})`,
     ...(keptWorktree === undefined ? [] : [`Kept worktree: ${keptWorktree}`]),
-    'next: svega work status',
+    'next: svega task status',
   ];
-  args.print({ item: stopped, ...(keptWorktree === undefined ? {} : { keptWorktree }), next: 'svega work status' }, lines.join('\n'));
+  args.print({ item: stopped, ...(keptWorktree === undefined ? {} : { keptWorktree }), next: 'svega task status' }, lines.join('\n'));
   return 0;
 }
 
@@ -3659,10 +3798,10 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
   const actions: WorkNext[] = [];
   for (const item of open) {
     const seen = observations[item.id] ?? { worktreeExists: false, remote: { available: false, reason: 'not observed' } };
-    const verifySurface = item.stage === 'gated' ? await resolveVerifySurface(args, item.binding.worktreeRoot) : undefined;
+    const verifySurface = item.stage === 'checks-passed' ? await resolveVerifySurface(args, item.binding.worktreeRoot) : undefined;
     let landingAction: LandingAction | undefined;
     if (
-      item.stage === 'verified'
+      item.stage === 'review-passed'
       && item.landingPending === undefined
       && seen.worktreeExists
       && seen.clean === true
@@ -3710,18 +3849,35 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
 }
 
 async function work(args: Invocation): Promise<number> {
-  const action = choose(
-    args.positionals[0] ?? 'status',
-    ['add', 'repro', 'gate', 'verdict', 'land', 'stop', 'status', 'next'],
-    'Work action',
-  );
+  const rawAction = args.positionals[0] ?? 'status';
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next'>> = {
+    add: 'add',
+    reproduce: 'reproduce',
+    repro: 'reproduce',
+    'run-checks': 'run-checks',
+    gate: 'run-checks',
+    'record-review': 'record-review',
+    verdict: 'record-review',
+    'check-merge': 'check-merge',
+    merge: 'merge',
+    land: 'land',
+    stop: 'stop',
+    status: 'status',
+    next: 'next',
+  };
+  const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
+  if (action === undefined) {
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next');
+  }
   const state = await workState(args);
   switch (action) {
     case 'add': return workAdd(args, state);
-    case 'repro': return workRepro(args, state);
-    case 'gate': return workGate(args, state);
-    case 'verdict': return workVerdict(args, state);
-    case 'land': return workLand(args, state);
+    case 'reproduce': return workRepro(args, state);
+    case 'run-checks': return workGate(args, state);
+    case 'record-review': return workVerdict(args, state);
+    case 'check-merge': return workLand(args, state, 'check-merge');
+    case 'merge': return workLand(args, state, 'merge');
+    case 'land': return workLand(args, state, 'land');
     case 'stop': return workStop(args, state);
     case 'status': return workStatus(args, state);
     case 'next': return workNext(args, state);
@@ -3762,7 +3918,7 @@ async function evolve(args: Invocation): Promise<number> {
     args.print(report, format === 'markdown' ? formatEvolveReportMarkdown(report) : formatEvolveReportText(report));
     return 0;
   }
-  const pack = resolve(args.cwd, required(args.value('pack'), '--pack'));
+  const pack = resolve(args.cwd, required(args.value('rules-file') ?? args.value('pack'), '--rules-file'));
   const path = await realpath(statSync(pack).isDirectory() ? join(pack, 'svega-pack.json') : pack);
   const dryRun = args.flag('dry-run');
   const ids = args.value('ids')?.split(',').map((id) => required(id.trim(), 'Rule ID'));
@@ -3778,7 +3934,7 @@ async function evolve(args: Invocation): Promise<number> {
     const repinRequired = writesPack && await isRegisteredPack(args, root, path);
     if (writesPack) await writeJsonAtomic(path, result.manifest);
     const lines = result.addedRuleIds.map((id) => `- ${id}`);
-    if (repinRequired) lines.push('Review the pack changes, then run svega pack sync --force to refresh its SHA-256 pin.');
+    if (repinRequired) lines.push('Review the rule file changes, then run svega rules sync --update-all-checksums to refresh saved checksums.');
     args.print({ path, dryRun, ...result, ...(repinRequired ? { repinRequired } : {}) }, lines.length === 0
       ? 'No new rules to apply.' : [`${dryRun ? 'Would add rules to' : 'Added rules to'} ${path}`, ...lines].join('\n'));
     return 0;
@@ -3856,7 +4012,8 @@ function missionWorkflowAuthorization(args: Invocation, source: Repository): Non
 }
 
 async function mission(args: Invocation, useCandidates = false): Promise<number> {
-  const [action = 'run', first, second] = args.positionals;
+  const [rawAction = 'run', first, second] = args.positionals;
+  const action = rawAction === 'run-checks' ? 'gate' : rawAction === 'finish' ? 'finalize' : rawAction;
   const cacheRoot = resolve(resolveCacheRoot(args.env));
   const executable = args.value('svega-bin');
   const invocation = executable === undefined
@@ -3873,14 +4030,22 @@ async function mission(args: Invocation, useCandidates = false): Promise<number>
         cacheRoot, runId, jobId, ...invocation, executor, gateVerifier: gateVerifier(args, repo.root),
         runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
       });
-      args.print(report, `Mission gate ${jobId} — ${report.status}
+      args.print(report, `Job checks ${jobId} — ${report.status}
 ${report.checks.map(({ id, status, summary }) =>
         `  ${id} ${status}${summary ? ` — ${summary}` : ''}`).join('\n')}`);
       return report.status === 'pass' ? 0 : 1;
     }
     const dir = outcomeDir(args, repo);
     await assertOutsideWorktree(repo.root, dir);
-    const verdict = choose(required(args.value('verdict'), '--verdict'), ['approve', 'reject', 'escalate'], 'Verdict');
+    const rawVerdict = required(args.value('verdict'), '--verdict');
+    const normalizedVerdict = rawVerdict === 'accepted'
+      ? 'approve'
+      : rawVerdict === 'changes-needed'
+        ? 'reject'
+        : rawVerdict === 'decision-needed'
+          ? 'escalate'
+          : rawVerdict;
+    const verdict = choose(normalizedVerdict, ['approve', 'reject', 'escalate'], 'Verdict');
     const summary = required(args.value('summary'), '--summary');
     const owner = args.value('owner');
     const verifier = args.value('verifier');
@@ -3890,7 +4055,8 @@ ${report.checks.map(({ id, status, summary }) =>
       ...(verifier === undefined ? {} : { verifierId: required(verifier, '--verifier') }),
       openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
     });
-    args.print(outcome, `Mission job ${jobId} — ${outcome.verdict}
+    const verdictLabel = outcome.verdict === 'approve' ? 'Accepted' : outcome.verdict === 'reject' ? 'Changes needed' : 'Decision needed';
+    args.print(outcome, `Job ${jobId} — ${verdictLabel}
 ${outcome.summary}`);
     return 0;
   }
@@ -4112,8 +4278,16 @@ async function formal(args: Invocation): Promise<number> {
 async function scout(args: Invocation, defaults?: readonly ScoutLens[]): Promise<number> {
   const repo = await repository(args);
   const { policy } = await resolvePolicy(args, repo);
-  const selected = [...args.positionals, ...args.list('lens')].flatMap((value) => value.split(','));
-  const lenses = selected.length ? selected.map((value) => choose(value, ['bugs', 'tickets', 'tech-debt', 'impact'], 'Scout lens')) : defaults;
+  const selected = [...args.positionals, ...args.list('source'), ...args.list('lens')]
+    .flatMap((value) => value.split(','))
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const lenses = selected.length
+    ? selected.map((value): ScoutLens => {
+        const normalized = value === 'maintenance' ? 'tech-debt' : value;
+        return choose(normalized, ['bugs', 'tickets', 'tech-debt', 'impact'], 'Source');
+      })
+    : defaults;
   const baseRef = args.value('base');
   const backlogPath = args.value('backlog');
   const businessContext = args.value('business-context');
@@ -4145,8 +4319,9 @@ async function digest(args: Invocation): Promise<number> {
 }
 
 async function schedule(args: Invocation): Promise<number> {
-  const target = args.value('target') ?? args.positionals[0];
-  const mode = args.value('mode') ?? args.positionals[1];
+  const positionals = args.positionals[0] === 'generate' ? args.positionals.slice(1) : args.positionals;
+  const target = args.value('target') ?? positionals[0];
+  const mode = args.value('mode') ?? positionals[1];
   if (!isScheduleTarget(target)) throw new Error('Choose a supported schedule target');
   if (!isScheduleMode(mode)) throw new Error('Choose a supported schedule mode');
   const slug = args.value('slug');
@@ -4192,8 +4367,9 @@ async function agents(args: Invocation): Promise<number> {
       updated = { ...routing, strategy: { kind: 'by-role', roles: { ...roles, [key]: target }, fallback } };
       break;
     }
+    case 'set-weights':
     case 'set-ratio':
-      updated = { ...routing, strategy: { kind: 'ratio', targets: parseRatioSpec(required(first, 'Ratio spec')) } };
+      updated = { ...routing, strategy: { kind: 'ratio', targets: parseRatioSpec(required(first, 'Weight spec')) } };
       break;
     default: throw new Error(`Unknown agents action: ${action}`);
   }
@@ -4276,13 +4452,14 @@ async function extend(args: Invocation): Promise<number> {
     return 0;
   }
   if (action === 'suggest') {
-    if (root === undefined) throw new Error('Run extend suggest in a Git worktree');
-    if (args.flag('apply') && args.flag('emit-overlay')) throw new Error('Choose --apply or --emit-overlay');
+    if (root === undefined) throw new Error('Run extensions suggest in a Git worktree');
+    const printRepoConfig = args.flag('print-repo-config') || args.flag('emit-overlay');
+    if (args.flag('apply') && printRepoConfig) throw new Error('Choose --apply or --print-repo-config');
     const suggestion = suggestRepoExtensions(root);
     if (args.flag('apply')) updated = applyWorkflowSuggestion(config, suggestion);
     else {
       const overlay = { workflows: suggestion.workflows.map(({ id, command, stage, required }) => ({ id, command, stage, required })) };
-      if (args.flag('emit-overlay')) args.print(overlay);
+      if (printRepoConfig) args.print(overlay);
       else args.print(suggestion, formatWorkflowSuggestionText(suggestion));
       return 0;
     }
@@ -4330,11 +4507,15 @@ async function extend(args: Invocation): Promise<number> {
 }
 
 async function install(args: Invocation): Promise<number> {
-  const selected = args.list('harness').flatMap((value) => value.split(','));
-  const uninstall = args.flag('uninstall');
+  const rawAction = args.positionals[0];
+  if (rawAction !== undefined && rawAction !== 'install' && rawAction !== 'remove') {
+    throw new Error(`Unknown integrations action: ${rawAction}. Use install or remove.`);
+  }
+  const selected = [...args.list('tool'), ...args.list('harness')].flatMap((value) => value.split(',')).filter(Boolean);
+  const uninstall = rawAction === 'remove' || args.flag('uninstall');
   const dryRun = args.flag('dry-run');
   const harnesses = selected.includes('all') || (uninstall && !selected.length) ? ALL_HARNESSES
-    : selected.length ? [...new Set(selected.map((value) => choose(value, ALL_HARNESSES, 'Harness')))]
+    : selected.length ? [...new Set(selected.map((value) => choose(value, ALL_HARNESSES, 'Tool')))]
     : detectInstalledHarnesses(args.home, args.env);
   const svegaBin = args.value('svega-bin');
   const options = { harnesses, homeDir: args.home, env: args.env, svegaRoot, dryRun, currentVersion: cliVersion(),
@@ -4342,9 +4523,9 @@ async function install(args: Invocation): Promise<number> {
   if (!dryRun) await assertHarnessPaths(args);
   const statuses = await (uninstall ? uninstallHarnesses : installHarnesses)(options);
   args.print({ dryRun, uninstall, harnesses: statuses }, [
-    dryRun ? 'Install dry-run' : uninstall ? 'Harness integrations removed' : 'Harness integrations installed',
+    dryRun ? 'Integrations dry-run' : uninstall ? 'Coding tool integrations removed' : 'Coding tool integrations installed',
     ...statuses.map(({ harness, hookInstalled, skillsInstalled }) =>
-      `  ${harness} — ${hookInstalled ? 'hook installed' : 'hook missing'}, ${skillsInstalled} linked skills`),
+      `  ${harness} — ${hookInstalled ? 'hook installed' : 'hook missing'}, ${skillsInstalled} linked instructions`),
   ].join('\n'));
   return 0;
 }
@@ -4552,8 +4733,8 @@ async function hook(args: Invocation): Promise<number> {
             const message = error instanceof Error ? error.message : String(error);
             const failClosed = renderHookVerdict(harness, {
               action: 'block',
-              reason: `Could not verify landing evidence: ${message}.`,
-              suggestedCommand: 'svega work status',
+              reason: `Could not verify review evidence: ${message}.`,
+              suggestedCommand: 'svega task status',
               ruleId: 'landing/required',
               origin: landingRule.origin,
               locked: landingRule.enforce === 'locked',
@@ -4605,11 +4786,11 @@ function orchestrators(args: Invocation): number {
   if (action === 'list') {
     const statuses = detectOrchestrators({ homeDir: args.home, env: args.env });
     args.print(statuses, formatOrchestratorStatusText(statuses));
-  } else if (action === 'snippet') {
-    const selected = choose(required(kind, 'Orchestrator'), ALL_ORCHESTRATORS, 'Orchestrator');
+  } else if (action === 'setup-example' || action === 'snippet') {
+    const selected = choose(required(kind, 'Worker tool'), ALL_ORCHESTRATORS, 'Worker tool');
     const snippet = renderOrchestratorIntegration(selected, args.value('svega-bin'));
     args.print({ kind: selected, snippet }, snippet);
-  } else throw new Error(`Unknown orchestrators action: ${action}`);
+  } else throw new Error(`Unknown worker-tools action: ${action}`);
   return 0;
 }
 
@@ -4628,12 +4809,16 @@ async function updateBaselineForCommit(args: Invocation, repo: Repository, sha: 
 }
 
 async function baseline(args: Invocation): Promise<number> {
+  const rawAction = args.positionals[0];
+  if (rawAction !== undefined && rawAction !== 'show' && rawAction !== 'record') {
+    throw new Error(`Unknown baseline action: ${rawAction}. Use show or record.`);
+  }
   const repo = await repository(args);
   const base = args.value('base') ?? 'HEAD';
   const sha = (await execGit(repo.root, ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`])).trim();
   const path = join(cacheFor(args, repo).baselineDir, `${sha}.json`);
   const dryRun = args.flag('dry-run');
-  const update = args.flag('update');
+  const update = rawAction === 'record' || args.flag('update');
   let snapshot = await loadBaseline(path);
   if (update && !dryRun) {
     snapshot = (await updateBaselineForCommit(args, repo, sha)).snapshot;
@@ -4652,7 +4837,7 @@ async function log(args: Invocation): Promise<number> {
   return 0;
 }
 
-function formatCommandUsage(command: keyof typeof commands): string {
+function formatCommandUsage(command: CanonicalCommand): string {
   const { usage } = commands[command];
   return `Usage: svega ${command}${usage ? ` ${usage}` : ''} [--cwd <dir>] [--home <dir>] [--json]`;
 }
@@ -4670,7 +4855,7 @@ function formatHelpText(all: boolean): string {
     .filter(([, def]) => all || def.primary === true);
   const width = Math.max(10, ...entries.map(([name]) => name.length + 2));
   const lines = [
-    'Vega: a deterministic gate and verified landing for agent-written code.',
+    'Vega checks code changes and tracks tasks through review and merge.',
     '',
     'Usage: svega <command> [options]',
   ];
@@ -4683,7 +4868,7 @@ function formatHelpText(all: boolean): string {
     }
   }
   if (!all) {
-    lines.push('', 'In an agent, type /svega and say what you want built or fixed.');
+    lines.push('', 'In a coding tool, type /svega and say what you want built or fixed.');
   } else {
     lines.push('');
   }
@@ -4698,8 +4883,9 @@ function help(args: Invocation): number {
   }
   const target = args.positionals[0];
   if (target !== undefined) {
-    if (!isCommand(target)) throw new Error(`Unknown command: ${target}. Run: svega help --all`);
-    args.print(helpJson(), formatCommandUsage(target));
+    const resolved = resolveCommand(target);
+    if (resolved === undefined) throw new Error(`Unknown command: ${target}. Run: svega help --all`);
+    args.print(helpJson(), formatCommandUsage(resolved.canonical));
     return 0;
   }
   args.print(helpJson(), formatHelpText(false));
@@ -4724,20 +4910,20 @@ async function readFleetItemsReadOnly(args: Invocation) {
   return [...store.items, ...additions.values()];
 }
 
-async function readWorkItemsReadOnly(args: Invocation): Promise<readonly WorkItem[]> {
+async function readWorkItemsReadOnly(args: Invocation): Promise<{ readonly items: readonly WorkItem[]; readonly warning?: string }> {
   try {
     const { evidenceDir } = await autopilotState(args);
-    return (await loadWorkStore(defaultWorkStorePath(evidenceDir))).items;
-  } catch {
-    return [];
+    return { items: (await loadWorkStore(defaultWorkStorePath(evidenceDir))).items };
+  } catch (error) {
+    return { items: [], warning: error instanceof Error ? error.message : String(error) };
   }
 }
 
 async function upgrade(args: Invocation): Promise<number> {
   const apply = args.flag('apply');
   const allPacks = args.flag('all-packs');
-  const noBootstrap = args.flag('no-bootstrap');
-  const noHarnesses = args.flag('no-harnesses');
+  const noBootstrap = args.flag('skip-generated-rules') || args.flag('no-bootstrap');
+  const noHarnesses = args.flag('skip-integrations') || args.flag('no-harnesses');
   const svegaBin = args.value('svega-bin');
   const currentVersion = cliVersion();
 
@@ -4801,9 +4987,9 @@ async function upgrade(args: Invocation): Promise<number> {
   } else if (initDrift || harnessesOutdated) {
     skipped.push({
       kind: 'skip',
-      target: 'harnesses',
-      summary: 'Skipped harness and init-version refresh',
-      reason: '--no-harnesses specified',
+      target: 'integrations',
+      summary: 'Skipped integrations and init-version refresh',
+      reason: '--skip-integrations specified',
     });
   }
 
@@ -4835,8 +5021,8 @@ async function upgrade(args: Invocation): Promise<number> {
     }
     if (inspected.kind !== 'local-external' || inspected.localPath === undefined) {
       const reason = inspected.skipReason ?? (inspected.kind === 'remote'
-        ? 'Remote pack is never rewritten in place; run svega pack sync to refresh.'
-        : 'In-repo pack is never rewritten by Vega; update it in the repository.');
+        ? 'Remote rule set is never rewritten in place; run svega rules sync to refresh.'
+        : 'In-repo rule set is never rewritten by Vega; update it in the repository.');
       skipped.push({
         kind: 'skip',
         target: id,
@@ -4852,7 +5038,7 @@ async function upgrade(args: Invocation): Promise<number> {
         kind: 'skip',
         target: id,
         summary: `Refused unpinned pack ${id}`,
-        reason: `Pack ${id} requires a SHA-256 pin. Run: svega pack sync`,
+        reason: `Pack ${id} requires a SHA-256 pin. Run: svega rules sync`,
       });
       continue;
     }
@@ -4864,7 +5050,7 @@ async function upgrade(args: Invocation): Promise<number> {
         kind: 'skip',
         target: id,
         summary: `Refused tampered pack ${id}`,
-        reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+        reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega rules sync --update-all-checksums`,
       });
       continue;
     }
@@ -5010,11 +5196,11 @@ async function upgrade(args: Invocation): Promise<number> {
   }
 
   const next = hadError
-    ? (skipped.some((action) => action.reason?.includes('pack sync --force'))
-      ? 'svega pack sync --force'
+    ? (skipped.some((action) => action.reason?.includes('rules sync --update-all-checksums'))
+      ? 'svega rules sync --update-all-checksums'
       : 'npm install -g @sendatz/vega@latest')
     : baselineReminder
-      ? 'svega baseline --update'
+      ? 'svega baseline record'
       : applied.length > 0
         ? 'svega doctor'
         : 'none — Vega is up to date';
@@ -5027,7 +5213,7 @@ async function upgrade(args: Invocation): Promise<number> {
 async function status(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const hasBase = await execGit(repo.root, ['rev-parse', '--verify', 'HEAD^{commit}']).then(() => true, () => false);
-  const [resolved, changed, fleetItems, workItems, upgradeState] = await Promise.all([
+  const [resolved, changed, fleetItems, workRead, upgradeState] = await Promise.all([
     resolvePolicy(args, repo),
     hasBase ? computeChangedScope(repo.root) : undefined,
     readFleetItemsReadOnly(args),
@@ -5040,21 +5226,34 @@ async function status(args: Invocation): Promise<number> {
       ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
     }),
   ]);
+  const workItems = workRead.items;
   const readiness = readinessFor(repo, resolved, undefined, changed?.changedFiles ?? []);
   const openWork = workItems.filter(isOpenWorkItem);
   const openFleet = fleetItems.filter(({ stage }) => stage !== 'merged' && stage !== 'stopped' && stage !== 'failed');
   const openSummary = openWork.length > 0
-    ? openWork.map(({ id, title, stage, pr }) => ({ id, title, stage, ...(pr === undefined ? {} : { pr }) }))
-    : openFleet.map(({ id, title, stage, prNumber }) => ({ id, title, stage, ...(prNumber === undefined ? {} : { pr: prNumber }) }));
+    ? openWork.map((item) => ({
+        id: item.id,
+        displayId: formatTaskDisplayId(item.id),
+        title: item.title,
+        stage: item.stage,
+        stageLabel: formatTaskStageLabel(item),
+        ...(item.pr !== undefined && item.pr > 0 ? { pr: item.pr } : {}),
+      }))
+    : openFleet.map(({ id, title, stage, prNumber }) => ({
+        id,
+        title,
+        stage,
+        ...(prNumber !== undefined && prNumber > 0 ? { pr: prNumber } : {}),
+      }));
   const next = readiness.level === 'built-in-only' || readiness.gaps[0]?.id === 'checks-untrusted'
     ? (readiness.next ?? SETUP_NEXT_STEP)
     : openWork.length > 0
-      ? 'svega work next'
+      ? 'svega task next'
       : openFleet.length > 0
-        ? 'svega fleet summary'
+        ? 'svega parallel-tasks summary'
         : readiness.gaps[0] !== undefined
           ? readiness.gaps[0].fix
-          : 'In your agent: /svega <what you want built or fixed>';
+          : 'In your coding tool: /svega <what you want built or fixed>';
 
   const repoLabel = repo.org === undefined ? repo.name : `${repo.org}/${repo.name}`;
   const setupLabel = formatReadinessLevelLabel(readiness.level);
@@ -5065,15 +5264,33 @@ async function status(args: Invocation): Promise<number> {
     .filter(({ kind }) => kind === 'no-input' || kind === 'misconfigured')
     .map(({ id, reason }) => `  Skipped ${id}: ${reason}`);
   const ungatedLines = readiness.gate.ungated.length > 0
-    ? [`  Not gated: ${formatUngatedList(readiness.gate.ungated)}`]
+    ? [`  Outside the configured checks  ${formatUngatedList(readiness.gate.ungated)}`]
     : [];
-  const openLine = openSummary.length === 0
-    ? '  Open   none'
-    : (() => {
-      const shown = openSummary.slice(0, 5).map(({ id, stage, pr }) => `${id} (${stage}${pr === undefined ? '' : `, PR ${pr}`})`);
-      const extra = openSummary.length - shown.length;
-      return `  Open   ${openSummary.length} ${openSummary.length === 1 ? 'item' : 'items'}: ${shown.join(', ')}${extra > 0 ? `, and ${extra} more` : ''}`;
-    })();
+  const warningLines = workRead.warning === undefined
+    ? []
+    : [`  Warning  Could not read task store: ${workRead.warning}`];
+  const openLine = openWork.length > 0
+    ? (() => {
+      if (openWork.length === 1 && openWork[0] !== undefined) {
+        const only = openWork[0];
+        const prSuffix = only.pr !== undefined && only.pr > 0 ? ` · PR #${only.pr}` : '';
+        return `  Open task  ${formatTaskLabel(only)} · ${formatTaskStageLabel(only)}${prSuffix}`;
+      }
+      const shown = openWork.slice(0, 5).map((item) => {
+        const prSuffix = item.pr !== undefined && item.pr > 0 ? ` (PR #${item.pr})` : '';
+        return `${formatTaskLabel(item)} · ${formatTaskStageLabel(item)}${prSuffix}`;
+      });
+      const extra = openWork.length - shown.length;
+      return `  Open tasks  ${openWork.length}: ${shown.join(', ')}${extra > 0 ? `, and ${extra} more` : ''}`;
+    })()
+    : openFleet.length > 0
+      ? (() => {
+        const shown = openFleet.slice(0, 5).map(({ id, title, stage, prNumber }) =>
+          `${id}  ${title} · ${stage}${prNumber !== undefined && prNumber > 0 ? ` (PR #${prNumber})` : ''}`);
+        const extra = openFleet.length - shown.length;
+        return `  Open   ${openFleet.length} ${openFleet.length === 1 ? 'record' : 'records'}: ${shown.join(', ')}${extra > 0 ? `, and ${extra} more` : ''}`;
+      })()
+      : '  Open   none';
   const upgradePlan = upgradeState.plan;
   const upgradeLines = upgradePlan.upToDate
     ? []
@@ -5092,6 +5309,7 @@ async function status(args: Invocation): Promise<number> {
     },
     readiness,
     open: openSummary,
+    ...(workRead.warning === undefined ? {} : { workStoreWarning: workRead.warning }),
     upgrade: upgradePlan,
     next,
   };
@@ -5100,6 +5318,7 @@ async function status(args: Invocation): Promise<number> {
     gateLine,
     ...skippedLines,
     ...ungatedLines,
+    ...warningLines,
     openLine,
     ...upgradeLines,
     `  Next   ${next}`,
@@ -5108,35 +5327,36 @@ async function status(args: Invocation): Promise<number> {
   return 0;
 }
 
-function updatesConfig(command: keyof typeof commands, args: Invocation): boolean {
+function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
   const [action] = args.positionals;
   switch (command) {
     case 'init': return !args.flag('dry-run');
     case 'upgrade': return args.flag('apply');
     case 'config': return action === 'set' || action === 'add-resolver' || action === 'remove-resolver';
     case 'trust': return action === 'approve' || action === 'revoke' || action === 'add-source' || action === 'remove-source';
-    case 'pack': return action === 'add' || action === 'remove' || action === 'sync' || action === 'add-rule'
-      || ((action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
+    case 'rules': return action === 'register' || action === 'add' || action === 'unregister' || action === 'remove'
+      || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
+      || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
     case 'agents': return action !== undefined && action !== 'list';
-    case 'scope': return action !== undefined && action !== 'show';
-    case 'extend': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
+    case 'repositories': return action !== undefined && action !== 'show';
+    case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
   }
 }
 
-async function execute(command: keyof typeof commands, args: Invocation): Promise<number> {
-  if (!updatesConfig(command, args)) return runCommand(command, args);
+async function execute(command: CanonicalCommand, args: Invocation, invokedAs: string): Promise<number> {
+  if (!updatesConfig(command, args)) return runCommand(command, args, invokedAs);
   const dir = join(args.configDir, 'locks');
   await assertStatePaths(args, [dir]);
   const lock = await acquireLock(dir, 'cli-config');
   try {
-    return await runCommand(command, args);
+    return await runCommand(command, args, invokedAs);
   } finally {
     await releaseLock(lock);
   }
 }
 
-async function runCommand(command: keyof typeof commands, args: Invocation): Promise<number> {
+async function runCommand(command: CanonicalCommand, args: Invocation, invokedAs: string): Promise<number> {
   switch (command) {
     case 'doctor': {
       const report = await inspectDoctor(args);
@@ -5148,38 +5368,37 @@ async function runCommand(command: keyof typeof commands, args: Invocation): Pro
     case 'help': return help(args);
     case 'config': return configure(args);
     case 'trust': return trust(args);
-    case 'pack': return pack(args);
+    case 'rules': return pack(args, invokedAs === 'evolve' ? 'find-recurring-issues' : 'list');
     case 'context': return context(args);
-    case 'check': return check(args);
-    case 'mission': return mission(args);
+    case 'check': return check(args, invokedAs === 'nightly-audit');
+    case 'job-run': return mission(args);
     case 'test': return runTests(args);
-    case 'verify': return verify(args);
-    case 'contract': return contract(args);
-    case 'formal': return formal(args);
-    case 'scout': return scout(args);
-    case 'digest': return digest(args);
+    case 'test-ui': return verify(args);
+    case 'check-api': return contract(args);
+    case 'check-model': return formal(args);
+    case 'suggest-tasks': {
+      if (invokedAs === 'ticket-harvester') return scout(args, ['tickets']);
+      if (invokedAs === 'impact-scout') return scout(args, ['impact']);
+      return scout(args);
+    }
+    case 'run-summary': return digest(args);
     case 'schedule': return schedule(args);
     case 'agents': return agents(args);
-    case 'scope': return scope(args);
-    case 'extend': return extend(args);
-    case 'install': return install(args);
+    case 'repositories': return scope(args);
+    case 'extensions': return extend(args);
+    case 'integrations': return install(args);
     case 'upgrade': return upgrade(args);
     case 'hook': return hook(args);
-    case 'orchestrators': return orchestrators(args);
+    case 'worker-tools': return orchestrators(args);
     case 'baseline': return baseline(args);
-    case 'log': return log(args);
-    case 'verdict': return verdict(args);
-    case 'land': return land(args);
-    case 'fleet': return fleet(args);
-    case 'work': return work(args);
-    case 'evolve': return evolve(args);
-    case 'route':
-    case 'run':
-    case 'batch': return dispatch(args, command);
-    case 'nightly-audit': return check(args, true);
-    case 'nightly-fix': return mission(args, true);
-    case 'ticket-harvester': return scout(args, ['tickets']);
-    case 'impact-scout': return scout(args, ['impact']);
+    case 'check-history': return log(args);
+    case 'pr': return prCommand(args, invokedAs === 'verdict' ? 'verdict' : invokedAs === 'land' ? 'land' : 'pr');
+    case 'parallel-tasks': return fleet(args);
+    case 'task': return work(args);
+    case 'select-agent': return dispatch(args, 'route');
+    case 'run-agent': return dispatch(args, 'run');
+    case 'run-jobs': return dispatch(args, 'batch');
+    case 'fix-suggestions': return mission(args, true);
   }
 }
 
@@ -5195,8 +5414,8 @@ function splitCommand(argv: readonly string[]) {
   return { command: argv[index], args: [...argv.slice(0, index), ...argv.slice(index + 1)] };
 }
 
-function splitResolverArgs(command: keyof typeof commands, args: readonly string[]) {
-  if (command === 'work') {
+function splitResolverArgs(command: CanonicalCommand, args: readonly string[]) {
+  if (command === 'task') {
     const separator = args.indexOf('--');
     if (separator >= 0) {
       return { options: args.slice(0, separator), commandArgs: args.slice(separator + 1) };
@@ -5256,16 +5475,18 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       }
       command = 'status';
     }
-    if (!isCommand(command)) throw new Error(`Unknown command: ${command}. Run: svega help --all`);
-    const definition = commands[command];
+    const resolved = resolveCommand(command);
+    if (resolved === undefined) throw new Error(`Unknown command: ${command}. Run: svega help --all`);
+    const { canonical, invokedAs } = resolved;
+    const definition = commands[canonical];
     const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
-    const parsed = splitResolverArgs(command, args);
+    const parsed = splitResolverArgs(canonical, args);
     const { values, positionals } = parseArgs({
-      args: command === 'check' ? expandFileOptions(parsed.options) : parsed.options,
+      args: canonical === 'check' ? expandFileOptions(parsed.options) : parsed.options,
       options, allowPositionals: true,
     });
     if (values.help) {
-      write(stdout, values.json ? JSON.stringify(helpJson(), null, 2) : formatCommandUsage(command));
+      write(stdout, values.json ? JSON.stringify(helpJson(), null, 2) : formatCommandUsage(canonical));
       return 0;
     }
     const base = resolve(io.cwd ?? process.cwd());
@@ -5274,7 +5495,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const env = environmentForHome(homeOverride, io.env ?? process.env);
     const home = resolve(homeOverride ?? env.HOME ?? homedir());
     const configDir = defaultSvegaConfigDir(homeOverride ?? (env.XDG_CONFIG_HOME ? undefined : home), env);
-    return await execute(command, {
+    return await execute(canonical, {
       cwd, home, env, configDir, positionals, io, commandArgs: parsed.commandArgs,
       ...(homeOverride === undefined ? {} : { homeOverride }),
       value: (name) => typeof values[name] === 'string' ? values[name] : undefined,
@@ -5284,7 +5505,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
         return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
       },
       print: (data, text) => write(stdout, values.json || text === undefined ? JSON.stringify(data, null, 2) : text),
-    });
+    }, invokedAs);
   } catch (error) {
     write(stderr, `svega: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
