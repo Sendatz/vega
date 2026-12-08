@@ -226,17 +226,36 @@ function isReproProof(value: unknown): value is ReproProof {
     && isTimestamp(ranAt);
 }
 
+function isFormalModelGateOutcome(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { id, origin, policy, blocking, solverStatus, mutantStatus, witnessStatus, driftStatus, durationMs } = value;
+  if (!isText(id) || !isRecord(origin) || (origin.source !== 'repository' && origin.source !== 'pack') || !isText(origin.root)) {
+    return false;
+  }
+  return (policy === 'advisory' || policy === 'required')
+    && typeof blocking === 'boolean'
+    && (solverStatus === 'pass' || solverStatus === 'fail' || solverStatus === 'inconclusive' || solverStatus === 'error' || solverStatus === 'skipped')
+    && (mutantStatus === 'pass' || mutantStatus === 'fail' || mutantStatus === 'inconclusive' || mutantStatus === 'not-run')
+    && (witnessStatus === 'pass' || witnessStatus === 'fail' || witnessStatus === 'inconclusive' || witnessStatus === 'not-run')
+    && (driftStatus === 'current' || driftStatus === 'drift' || driftStatus === 'unmapped' || driftStatus === 'unverifiable')
+    && isNonnegative(durationMs);
+}
+
 function isGateProof(value: unknown): value is GateProof {
   if (!isRecord(value)) return false;
-  const { headSha, treeSha, baseSha, policyHash, summary, checks, testMode, reproRerun, ranAt } = value;
+  const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, reproRerun, ranAt } = value;
   const validChecks = Array.isArray(checks) && checks.every((entry) =>
     isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip'));
+  const validModels = models === undefined || (Array.isArray(models) && models.every(isFormalModelGateOutcome));
+  const validWarnings = modelWarnings === undefined || (Array.isArray(modelWarnings) && modelWarnings.every(isText));
   const validRepro = reproRerun === undefined || (
     isRecord(reproRerun) && reproRerun.exitCode === 0
     && isText(reproRerun.stdoutDigest) && isText(reproRerun.stderrDigest)
   );
   return [headSha, treeSha, baseSha, policyHash, summary].every(isText)
     && validChecks
+    && validModels
+    && validWarnings
     && (testMode === undefined || isText(testMode))
     && validRepro
     && isTimestamp(ranAt);
@@ -244,8 +263,9 @@ function isGateProof(value: unknown): value is GateProof {
 
 function isGateFailure(value: unknown): value is GateFailure {
   if (!isRecord(value)) return false;
-  const { headSha, failing, ranAt } = value;
-  return isText(headSha) && Array.isArray(failing) && failing.every(isText) && isTimestamp(ranAt);
+  const { headSha, failing, models, ranAt } = value;
+  const validModels = models === undefined || (Array.isArray(models) && models.every(isFormalModelGateOutcome));
+  return isText(headSha) && Array.isArray(failing) && failing.every(isText) && validModels && isTimestamp(ranAt);
 }
 
 function isWorkVerdictRef(value: unknown): value is WorkVerdictRef {
@@ -1059,6 +1079,9 @@ export function verifierKickoff(
     `Expected result: ${item.contract ?? 'none recorded'}`,
     reproLine,
     `Checks: ${item.gate.summary}`,
+    ...((item.gate.modelWarnings?.length ?? 0) > 0
+      ? [`Model warnings: ${(item.gate.modelWarnings ?? []).join('; ')}`]
+      : []),
     ...(context.verifySurface === undefined ? [] : [`What to test: ${context.verifySurface}`]),
     `Inspect \`git diff ${item.gate.baseSha}...${item.gate.headSha}\` and exercise the behavior yourself. Do not rely on the implementer's account.`,
     'When done, run one of:',

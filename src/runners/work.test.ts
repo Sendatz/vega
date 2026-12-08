@@ -280,3 +280,105 @@ test('observeWork handles offline gh, no PR, PR states with CI rollup, invalid J
   });
   assert.deepEqual(expiredBudget.remote, { available: false, reason: 'remote budget exceeded' });
 });
+
+test('runWorkGate blocks on failing model outcomes, persists model evidence, and never lets a model alone satisfy exercising checks', async () => {
+  const item = sampleItem('/tmp/wt');
+  const policyHash = 'a'.repeat(64);
+  const baseCheck = {
+    tool: 'tsc' as const,
+    mode: 'diff-lines' as const,
+    status: 'pass' as const,
+    durationMs: 10,
+    blocking: [],
+    suppressedBaselineCount: 0,
+    command: 'tsc --noEmit',
+  };
+  const blockingModel = {
+    id: 'retry-once',
+    origin: { source: 'repository' as const, root: '/tmp/wt/formal' },
+    policy: 'advisory' as const,
+    blocking: true,
+    solverStatus: 'fail' as const,
+    mutantStatus: 'not-run' as const,
+    witnessStatus: 'not-run' as const,
+    driftStatus: 'current' as const,
+    invariant: 'atMostOnce',
+    detail: 'Quint produced a counterexample for invariant atMostOnce.',
+    durationMs: 15,
+  };
+
+  const failed = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash,
+    snapshot: async () => 'tree-1',
+    check: async () => ({
+      stack: 'node-ts',
+      worktreeRoot: item.binding.worktreeRoot,
+      baseSha: BASE_SHA,
+      status: 'fail',
+      checks: [baseCheck],
+      models: [blockingModel],
+      totalDurationMs: 25,
+    }),
+  });
+  assert.equal(failed.passed, false);
+  assert.equal(failed.failure.models?.length, 1);
+  assert.equal(failed.failure.models?.[0]?.id, 'retry-once');
+  assert.match(failed.failure.failing[0] ?? '', /model:retry-once/);
+
+  const advisoryModel = {
+    ...blockingModel,
+    blocking: false,
+    solverStatus: 'inconclusive' as const,
+    detail: 'Quint did not run: Quint CLI was not found on PATH.',
+  };
+  const passedWithWarning = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash,
+    snapshot: async () => 'tree-1',
+    check: async () => ({
+      stack: 'node-ts',
+      worktreeRoot: item.binding.worktreeRoot,
+      baseSha: BASE_SHA,
+      status: 'pass',
+      checks: [baseCheck],
+      models: [advisoryModel],
+      modelWarnings: ['Model retry-once (advisory): Quint did not run. Run `svega doctor`.'],
+      totalDurationMs: 15,
+    }),
+  });
+  assert.equal(passedWithWarning.passed, true);
+  assert.equal(passedWithWarning.proof.models?.length, 1);
+  assert.equal(passedWithWarning.proof.modelWarnings?.length, 1);
+
+  const vacuousWithModel = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash,
+    snapshot: async () => 'tree-1',
+    check: async () => ({
+      stack: 'generic',
+      worktreeRoot: item.binding.worktreeRoot,
+      baseSha: BASE_SHA,
+      status: 'pass',
+      checks: [{
+        tool: 'suppression',
+        mode: 'diff-lines',
+        status: 'pass',
+        durationMs: 1,
+        blocking: [],
+        suppressedBaselineCount: 0,
+        command: 'suppression',
+      }],
+      models: [{ ...advisoryModel, solverStatus: 'pass' }],
+      totalDurationMs: 5,
+    }),
+  });
+  assert.equal(vacuousWithModel.passed, false);
+  assert.match(vacuousWithModel.reason ?? '', /Nothing exercised this change/);
+});

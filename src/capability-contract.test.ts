@@ -179,7 +179,7 @@ test('formal reads a pack array manifest and fails on drift since the synced com
   mkdirSync(formal);
   writeFileSync(join(formal, 'model.qnt'), 'module model {}\n');
   writeFileSync(join(formal, 'manifest.json'), JSON.stringify([{
-    id: 'core-invariant', file: './model.qnt', coveredFiles: ['core.txt'], syncedCommitSha: git('rev-parse', 'HEAD'),
+    id: 'core-invariant', file: './model.qnt', invariant: 'safe', coveredFiles: ['core.txt'], syncedCommitSha: git('rev-parse', 'HEAD'),
   }]));
   const bin = join(root, 'bin');
   mkdirSync(bin);

@@ -5,11 +5,14 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectHarnessStatuses } from '../adapters/harness-installer.js';
 import { detectOrchestrators } from '../adapters/orchestrators.js';
+import { probeQuintTool } from '../runners/formal.js';
 import type {
   BootstrapProposal,
   BootstrapState,
   DoctorCheck,
   HarnessStatus,
+  ModelRequirementSelector,
+  PackLayer,
   PackRegistration,
   PolicyPackManifest,
   PstackMode,
@@ -21,6 +24,7 @@ import { readJsonIfExists, resolveCachePaths } from './cache.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
 import { execGit, gitWorktreeRoot } from './git.js';
 import { listStaleLocks } from './lock.js';
+import { discoverModelCatalog } from './model-catalog.js';
 import { isValidBootstrapPackId, parseBootstrapState, scanRepository } from './pack-bootstrap.js';
 import { diagnosePackUpgrade } from './pack-migrate.js';
 import {
@@ -438,7 +442,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       return { id, status: 'error', message: error instanceof Error ? error.message : String(error) };
     }
   };
-  const checks = await Promise.all([
+  const baseChecks = await Promise.all([
     check('baseline', async () => {
       if (worktree === undefined) return { status: 'warn', message: 'Run inside a Git worktree to check baseline readiness.' };
       const sha = await execGit(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim()).catch(() => undefined);
@@ -615,9 +619,161 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       };
     }),
   ]);
+  const modelCheck = await inspectDoctorModels({
+    worktreeRoot,
+    worktree,
+    configDir,
+    cachePacksDir: cache.packsDir,
+    stack,
+    remoteUrl,
+    env,
+  });
+  const checks = modelCheck === undefined ? baseChecks : [...baseChecks, modelCheck];
   const status = checks.some((result) => result.status === 'error') ? 'error'
     : checks.some((result) => result.status === 'warn') ? 'warn' : 'ok';
   return { worktreeRoot, checks, status };
+}
+
+async function inspectDoctorModels(params: {
+  readonly worktreeRoot: string;
+  readonly worktree: string | undefined;
+  readonly configDir: string;
+  readonly cachePacksDir: string;
+  readonly stack: ReturnType<typeof detectStack>;
+  readonly remoteUrl: string;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<DoctorCheck | undefined> {
+  const { worktreeRoot, worktree, configDir, cachePacksDir, stack, remoteUrl, env } = params;
+  const registrations = await loadPackRegistry(join(configDir, 'packs.json')).catch(() => [] as readonly PackRegistration[]);
+  const repositoryModelDirs: string[] = [];
+  const packFormalDirs: { readonly dir: string; readonly packId?: string; readonly packScope?: PackLayer }[] = [];
+  const requiredModelChecks: { readonly selector: ModelRequirementSelector; readonly packId: string }[] = [];
+
+  if (registrations.length > 0) {
+    const manifestJson = worktree === undefined
+      ? undefined
+      : await readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined);
+    const manifestRecord = isRecord(manifestJson) ? manifestJson : undefined;
+    const packageName = typeof manifestRecord?.name === 'string' ? manifestRecord.name : undefined;
+    const dependencies = manifestRecord === undefined ? [] : ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
+      .flatMap((key) => {
+        const group = manifestRecord[key];
+        return isRecord(group) ? Object.keys(group) : [];
+      });
+    const identity = worktree === undefined
+      ? undefined
+      : repoIdentity({ root: worktree, remoteUrl, ...(packageName === undefined ? {} : { packageName }) });
+    let matchFiles: readonly string[] | undefined;
+
+    for (const registration of registrations) {
+      if (registration.sha256 === undefined) continue;
+      const resolved = await resolvePackSourceReadOnly(registration, { cachePacksDir, worktreeRoot }).catch(() => undefined);
+      if (resolved === undefined) continue;
+      if (worktree !== undefined && identity !== undefined) {
+        if (resolved.manifest.match?.files?.length && matchFiles === undefined) {
+          matchFiles = (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => ''))
+            .split('\0').filter(Boolean);
+        }
+        const matchContext = {
+          cwd: worktree,
+          stack,
+          repoName: identity.repoName,
+          dependencies,
+          files: matchFiles ?? [],
+          ...(identity.org === undefined ? {} : { org: identity.org }),
+        };
+        if (!matchesPack(resolved.manifest, matchContext)) continue;
+      }
+      for (const dir of resolved.manifest.repositoryModelDirs ?? []) {
+        if (!repositoryModelDirs.includes(dir)) repositoryModelDirs.push(dir);
+      }
+      if (resolved.manifest.formalDir !== undefined && resolved.packDir !== undefined) {
+        packFormalDirs.push({
+          dir: resolve(resolved.packDir, resolved.manifest.formalDir),
+          packId: resolved.manifest.id,
+          packScope: resolved.manifest.scope,
+        });
+      }
+      for (const req of resolved.manifest.requiredModelChecks ?? []) {
+        requiredModelChecks.push({ selector: req, packId: resolved.manifest.id });
+      }
+    }
+  }
+
+  const catalog = discoverModelCatalog({
+    worktreeRoot,
+    repositoryModelDirs,
+    packFormalDirs,
+  });
+
+  if (
+    catalog.entries.length === 0
+    && catalog.roots.length === 0
+    && catalog.diagnostics.length === 0
+    && requiredModelChecks.length === 0
+  ) {
+    return undefined;
+  }
+
+  const mappedCount = catalog.entries.filter((entry) => entry.coveredFiles.length > 0).length;
+  const manualCount = catalog.entries.length - mappedCount;
+  const incompleteCount = catalog.entries.filter((entry) => entry.incompleteReasons.length > 0).length;
+  const missingRequired = requiredModelChecks.filter(({ selector, packId }) =>
+    !catalog.entries.some((entry) =>
+      entry.origin.source === selector.source
+      && entry.id === selector.id
+      && (selector.source !== 'pack' || entry.origin.packId === undefined || entry.origin.packId === packId)),
+  );
+  const catalogErrors = catalog.diagnostics.filter((diag) => diag.severity === 'error');
+  const probe = await probeQuintTool({
+    worktreeRoot,
+    packDirs: packFormalDirs.map((pack) => pack.dir),
+    env,
+  });
+
+  const hasRequired = requiredModelChecks.length > 0;
+  const quintSummary = probe.available
+    ? `quint ${probe.version ?? 'available'} (${probe.path ?? 'PATH'}, backend not exercised)`
+    : 'quint missing — install with: npm install -g @informalsystems/quint';
+  const countParts = [
+    `${mappedCount} mapped`,
+    ...(manualCount > 0 ? [`${manualCount} manual`] : []),
+    ...(hasRequired ? [`${requiredModelChecks.length} required`] : []),
+    ...(incompleteCount > 0 ? [`${incompleteCount} incomplete`] : []),
+  ];
+  const issueParts: string[] = [];
+  if (missingRequired.length > 0) {
+    issueParts.push(`missing required selectors: ${missingRequired.map(({ selector }) => `${selector.source}:${selector.id}`).join(', ')}`);
+  }
+  if (catalogErrors.length > 0) {
+    issueParts.push(`${catalogErrors.length} catalog error${catalogErrors.length === 1 ? '' : 's'}`);
+  }
+  if (probe.skippedLocal.length > 0) {
+    issueParts.push(`skipped unapproved local quint binary`);
+  }
+
+  const isError = hasRequired && (!probe.available || missingRequired.length > 0 || catalogErrors.length > 0);
+  const isWarn = !isError && (!probe.available || incompleteCount > 0 || catalogErrors.length > 0 || probe.skippedLocal.length > 0);
+  const status: DoctorCheck['status'] = isError ? 'error' : isWarn ? 'warn' : 'ok';
+  const message = [
+    `${countParts.join(', ')} · ${quintSummary}`,
+    ...issueParts,
+  ].join('; ');
+
+  return {
+    id: 'models',
+    status,
+    message,
+    details: {
+      mapped: mappedCount,
+      manual: manualCount,
+      required: requiredModelChecks.length,
+      incomplete: incompleteCount,
+      missingRequired: missingRequired.map(({ selector }) => `${selector.source}:${selector.id}`),
+      diagnostics: catalog.diagnostics,
+      quint: probe,
+    },
+  };
 }
 
 export function formatDoctorReportText(report: DoctorReport): string {

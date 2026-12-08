@@ -1,4 +1,4 @@
-import type { GateReport, ReadinessReport } from '../types.js';
+import type { FormalModelGateOutcome, GateReport, ReadinessReport } from '../types.js';
 import { formatReadinessLevelLabel } from './readiness.js';
 
 const uiFilePattern = /\.(?:css|scss|sass|less|html|htm|tsx|jsx|vue|svelte)$/i;
@@ -18,6 +18,22 @@ export function formatUngatedList(commands: readonly { readonly command: string 
   return extra > 0 ? `${shown.join(', ')}, and ${extra} more` : shown.join(', ');
 }
 
+function formatModelOutcomeLine(model: FormalModelGateOutcome): string {
+  const parts = [
+    `solver=${model.solverStatus}`,
+    ...(model.mutantStatus === 'not-run' ? [] : [`mutant=${model.mutantStatus}`]),
+    ...(model.witnessStatus === 'not-run' ? [] : [`witness=${model.witnessStatus}`]),
+    `sync=${model.driftStatus}`,
+  ];
+  const meta = [
+    ...(model.invariant === undefined ? [] : [`invariant=${model.invariant}`]),
+    ...(model.bounds === undefined ? [] : [`max-steps=${model.bounds}`]),
+  ];
+  const label = model.blocking ? 'BLOCK' : model.solverStatus === 'pass' && model.driftStatus === 'current' ? 'PASS' : 'WARN';
+  const metaSuffix = meta.length > 0 ? ` [${meta.join(', ')}]` : '';
+  return `  model:${model.id} (${model.policy}) ${label} (${Math.round(model.durationMs)} ms) — ${parts.join(', ')}${metaSuffix}`;
+}
+
 export function formatGateReportText(
   report: GateReport,
   readiness?: ReadinessReport,
@@ -28,8 +44,12 @@ export function formatGateReportText(
     : `  Check setup  ${formatReadinessLevelLabel(readiness.level)} (${readiness.level === 'built-in-only'
       ? (readiness.gaps[0]?.why ?? 'no rule set defines a check or test for this repository')
       : `${readiness.gate.effective.length} configured checks`})`;
+  const hasModelWarnings = (report.modelWarnings?.length ?? 0) > 0;
+  const headerStatus = report.status === 'pass' && hasModelWarnings
+    ? 'PASS (with model warnings)'
+    : report.status.toUpperCase();
   const lines = [
-    `[svega] ${report.stack} ${report.status.toUpperCase()} (${Math.round(report.totalDurationMs)} ms)`,
+    `[svega] ${report.stack} ${headerStatus} (${Math.round(report.totalDurationMs)} ms)`,
     ...(setupLine === undefined ? [] : [setupLine]),
     `  Worktree ${report.worktreeRoot}`,
     `  Base ${report.baseSha}`,
@@ -48,6 +68,20 @@ export function formatGateReportText(
       lines.push(`    ${finding.file}:${finding.line}${column} [${finding.severity} ${finding.ruleId}] ${finding.message}`);
       if (finding.fixHint !== undefined) lines.push(`      ${finding.fixHint}`);
     }
+  }
+  for (const model of report.models ?? []) {
+    lines.push(formatModelOutcomeLine(model));
+    if (model.detail !== undefined && model.detail.trim() !== '') {
+      for (const detailLine of model.detail.split('\n')) {
+        lines.push(`    ${detailLine}`);
+      }
+    }
+    if (model.driftedFiles !== undefined && model.driftedFiles.length > 0) {
+      lines.push(`    Drifted files: ${model.driftedFiles.join(', ')}`);
+    }
+  }
+  for (const warning of report.modelWarnings ?? []) {
+    lines.push(`  Model warning: ${warning}`);
   }
   if (readiness !== undefined && readiness.gate.ungated.length > 0) {
     lines.push(`  Not gated: ${formatUngatedList(readiness.gate.ungated)}`);
