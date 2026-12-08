@@ -1,14 +1,14 @@
 ### Bug fix
 
-**You own the proof. A builder owns the fix. A verifier you did not brief on the fix owns the verdict.**
+**You own the reproduction and recorded review. One implementer owns the fix. A different reviewer who did not write the fix owns the review.**
 
-1. Register: `svega work add "<title>" --bug --owner <builder>`.
-2. Reproduce on the base through the real entry point: `svega work repro <id> -- <command...>`. Not reproduced → `svega work stop <id> --reason not-reproduced`, report, stop.
-3. Find the root cause. pstack on: poteto-mode's bug-fix playbook, diagnosis steps. Off: `discipline.md`.
-4. Spawn one builder per the router's Delegation with the worktree, branch, base, repro command, root cause, and scope. Its first commit is a regression test that fails. Its second is the fix.
-5. Gate: `svega work gate <id>`. Fail → a fresh builder with the output. Third builder fails → `svega work stop <id> --reason high-risk --note "max retries"`, report, stop.
-6. Spawn one verifier, a different agent from the builder, with the verifier kickoff printed by `svega work gate <id>` and nothing about the fix. It reruns the repro and one neighbouring case, and reports command, expected, observed.
-7. Open the PR from the builder's branch and record the verdict: `svega work verdict <id> --pass|--pass-notes|--fail --by <verifier> --evidence "<repro command → observed>" --summary "<summary>"`. Decision `--fail` → a fresh builder with the verifier's report, then step 5 (three fails stop the item automatically).
-8. Stop here unless the request granted merge. Granted → `land.md`.
+1. Register the task: `svega task add "<title>" --bug --owner <implementer>`.
+2. First reproduce the failure on the base revision through the real entry point: `svega task reproduce <id> -- <command...>`. Not reproduced → run `svega task stop <id> --reason cannot-reproduce`, report, and stop.
+3. Find the root cause using `pstack.skillPath` (when active) or `discipline.md`.
+4. Start one implementer per Worker delegation with the worktree, branch, base, reproduction command, root cause, and scope. The implementer writes a failing regression test, implements the fix, and commits both on the task branch.
+5. Run checks on the committed change: `svega task run-checks <id>`. On failure, start a fresh implementer with the failure output. After three failed implementation attempts, run `svega task stop <id> --reason high-risk --note "implementation retry limit reached"`, report, and stop.
+6. Start one independent reviewer (a different agent from the implementer) with the reviewer instructions printed by `svega task run-checks <id>` and nothing about how the fix works. The reviewer checks out the commit, reruns the reproduction command and one neighboring case, and reports the command, expected result, and observed result.
+7. Open the pull request from the task branch and record the review: `svega task record-review <id> --pass --by <reviewer> --evidence "<command -> observed>" --summary "<summary>"` (or `--pass-with-notes` / `--fail`). On `--fail`, start a fresh implementer with the reviewer's report and return to step 5 (three failed reviews stop the task automatically).
+8. Stop here unless the request explicitly included merging. When merging is included, continue with `playbooks/merge-pr.md`.
 
-**Reply:** what was broken, the root cause, the fix, the failing-then-passing repro output verbatim, the verdict and who gave it, the PR.
+**Reply:** what failed, the root cause, the fix, the failing-then-passing reproduction output verbatim, the review result and reviewer, and the pull request.

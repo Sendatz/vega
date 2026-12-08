@@ -29,12 +29,31 @@ const ALIAS_SKILLS = ['svega-autopilot', 'svega-verify', 'svega-pack', 'svega-ev
 const EXPECTED_PLAYBOOKS = [
   'bug-fix.md',
   'change.md',
-  'evolve.md',
-  'fleet.md',
-  'land.md',
+  'merge-pr.md',
+  'parallel-tasks.md',
+  'prevent-recurring-issues.md',
+  'review-change.md',
   'setup.md',
-  'verify.md',
 ] as const;
+
+const RETIRED_JARGON_PATTERN = new RegExp(
+  [
+    ['ket', 'chup'].join(''),
+    '\\bw1\\b',
+    '\\bPlumbing\\b',
+    'Inverted Pyramid',
+    'stop-the-line',
+    '\\bframed\\b',
+    'repro-verified',
+    '\\bbootstrapped\\b',
+    '\\bgoverned\\b',
+    '\\bget green\\b',
+    '\\bitem 0\\b',
+    '\\boff trunk\\b',
+    '\\bfan-out\\b',
+  ].join('|'),
+  'i',
+);
 
 const HEDGE_PATTERN =
   /\b(?:should|could|might|consider|try to|if possible|when practical|as needed|when present|where appropriate|as appropriate|authorized)\b/i;
@@ -233,5 +252,37 @@ test('skills contract: every svega <command> mention under skills/ is a valid CL
 
   for (const command of [...commands].sort()) {
     await execFileAsync(process.execPath, [cli, command, '--help'], { cwd: project, timeout: 30_000 });
+  }
+});
+
+test('skills contract: references/cli.md primary table matches svega help --all --json primary commands', async () => {
+  const { stdout } = await execFileAsync(process.execPath, [cli, 'help', '--all', '--json'], {
+    cwd: project,
+    timeout: 30_000,
+  });
+  const parsed: unknown = JSON.parse(stdout);
+  assert.ok(typeof parsed === 'object' && parsed !== null && 'primary' in parsed && Array.isArray(parsed.primary));
+  const expectedPrimary = parsed.primary.filter((entry): entry is string => typeof entry === 'string');
+
+  const cliRef = await readFile(join(routerRoot, 'references', 'cli.md'), 'utf8');
+  const sectionMatch = /## Primary commands\n([\s\S]*?)(?:\n## |\n?$)/.exec(cliRef);
+  assert.ok(sectionMatch !== null && sectionMatch[1] !== undefined, 'references/cli.md must have a Primary commands section');
+
+  const documentedPrimary: string[] = [];
+  for (const line of sectionMatch[1].split('\n')) {
+    const rowMatch = /^\|\s*`([a-z][a-z0-9-]*)`\s*\|/.exec(line.trim());
+    if (rowMatch?.[1] !== undefined) {
+      documentedPrimary.push(rowMatch[1]);
+    }
+  }
+  assert.deepEqual(documentedPrimary, expectedPrimary);
+});
+
+test('skills contract: zero retired puns or jargon appear anywhere under skills/', async () => {
+  const files = await collectSkillFiles(false);
+  for (const file of files) {
+    const text = await readFile(file, 'utf8');
+    const match = RETIRED_JARGON_PATTERN.exec(text);
+    assert.equal(match, null, `Found retired term "${match?.[0] ?? ''}" in ${relative(project, file)}`);
   }
 });

@@ -1,7 +1,7 @@
 ---
 name: svega-evolve
-description: Deprecated alias. Use /svega make this a rule. Turns one recurring mistake into an enforced Policy Pack rule.
+description: Deprecated alias. Use /svega make this a rule. Turns one observed recurring problem into an enforceable Vega rule.
 disable-model-invocation: true
 ---
 
-Read `../svega/SKILL.md` in full. Then run `../svega/playbooks/evolve.md` for this request.
+Read `../svega/SKILL.md` in full. Then follow `../svega/playbooks/prevent-recurring-issues.md` for this request.

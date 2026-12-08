@@ -2,84 +2,31 @@
 
 [日本語](README.ja.md)
 
-**Keep AI coding agents fast without letting them break your codebase, weaken your guardrails, or burn frontier-model tokens on lint errors.**
+**Vega checks code changes and tracks tasks through review and merge.**
 
-`@sendatz/vega` (`svega`) is an external, zero-touch verification gate, safety guard, and Builder/Verifier workflow for AI-assisted software engineering. It runs **outside** your target repositories, leaves zero config files behind, and works with any coding agent or plain terminal.
-
----
-
-## Why Vega?
-
-AI coding agents write code fast, and they fail in predictable ways:
-
-- **They quietly cheat around checks** by adding `eslint-disable`, `@ts-ignore`, or `any` instead of fixing the root cause.
-- **They ignore prose rules** buried in long `AGENTS.md` or `CLAUDE.md` files once context fills up.
-- **They run unsafe commands** (`git push --force`, `terraform apply`, raw DB resets) or edit human-owned files like `db/migrations`.
-- **They burn expensive tokens on cheap bugs**, using high-reasoning models to discover type errors or missing imports that a deterministic check catches in two seconds for $0.
-- **They pollute brownfield repos** when you try to add agent-specific configs, caches, or harnesses inside the repo itself.
-
-Vega solves this by moving verification, guardrails, and policy **outside the repository** and enforcing them deterministically before an expensive model ever reviews the code.
+`@sendatz/vega` (`svega`) is a CLI and rule engine for AI-assisted software engineering. Vega stores its own configuration, caches, locks, and results outside the target working tree, runs static checks before agent review, and works with any coding tool or a plain terminal.
 
 ---
 
-## Four Core Ideas
+## How Vega checks a change
 
-### 1. Zero-touch, outside the worktree
+Check changes → record an independent review → check whether the PR can merge.
 
-Vega never writes configs, caches, lockfiles, or evidence into your target repository. All state lives under `~/.cache/svega` (or `SVEGA_CACHE_DIR`) and `~/.config/svega`.
+1. **Static checks and operation restrictions.** Before an agent reviews a change, Vega runs built-in and configured static checks, catches new check suppressions, evaluates `filePatternChecks`, and blocks restricted commands or protected file writes through coding-tool hooks.
+2. **Independent review.** A reviewer who did not write the change exercises the real entry point and records the observed result against the commit. A clean rebase carries a valid review forward when the patch ID and rule hash match.
+3. **Merge checks and recurring-issue rules.** Before a merge, Vega checks the pull request against the target branch and rule requirements. When the same problem recurs in Git or run history, you can turn it into a check or restriction.
 
-- Adopt it in any brownfield repository today without opening a tooling PR.
-- Keep your working tree clean (`git status` stays untouched).
-- Prevent agents from weakening or deleting their own guardrails.
+### External storage and shared rules
 
-### 2. The Inverted Pyramid (deterministic first, reasoning last)
-
-Spend zero tokens on what compilers, linters, and contract checks can decide deterministically. Save expensive reasoning models for verifying live, observable behavior.
-
-```text
-  ┌──────────────────────────────────────────────────────────┐
-  │  1. Deterministic Gate & Safety Guards   (0 LLM tokens)  │
-  │     diff ratchet · suppression audit · path/cmd blocks   │
-  │     pattern checks · isolated tests · contracts · Quint  │
-  └────────────────────────────┬─────────────────────────────┘
-                               │ only when the gate is green
-                               ▼
-  ┌──────────────────────────────────────────────────────────┐
-  │  2. Independent Verifier               (high reasoning)  │
-  │     exercises real behavior · records signed verdict     │
-  └────────────────────────────┬─────────────────────────────┘
-                               │ verdict carries across clean rebase
-                               ▼
-  ┌──────────────────────────────────────────────────────────┐
-  │  3. Safe Landing & Self-Evolution                        │
-  │     landing guard · trunk impact · mistake -> policy     │
-  └──────────────────────────────────────────────────────────┘
-```
-
-### 3. Prose → Locked Policy Packs
-
-Markdown instructions are polite suggestions. Vega lets you layer enforceable **Policy Packs** on top of built-in defaults:
-
-```text
-personal → org → team → product → project → repo
-```
-
-- Mark non-negotiable org or team rules `enforce: "locked"` so downstream repos cannot override or disable them.
-- Distribute packs from local paths, Git, npm, HTTPS, S3, GCS, or a custom scheme—pinned by SHA-256 and gated by explicit [Repository Trust](SECURITY.md#repository-trust-model).
-- Add trust-free declarative regex rules with `svega pack add-rule`, promote a project pack to a team or org pack with `svega pack promote`, or mine recurring mistakes from Git history with `svega evolve`.
-
-### 4. Zero-MCP, Harness-Agnostic
-
-Always-on MCP servers bloat every agent's context window from turn 1. Vega ships lightweight skills, native safety hooks, and an on-demand CLI instead—zero MCP servers required.
-
-- Works with **Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode, Grok Build, T3**, or plain terminals.
-- Works with **Node.js ≥ 22 and Git alone**; orchestrators (Git worktrees, Orca, T3, Conductor, Superset, Vibe Kanban) and `pstack` are strictly optional.
+- **Outside the working tree.** Vega keeps its configuration in `~/.config/svega` (or `$XDG_CONFIG_HOME/svega`) and its caches, worktrees, locks, and evidence in `~/.cache/svega` (or `SVEGA_CACHE_DIR`). Approved project commands write wherever their execution environment permits.
+- **Layered rule sets.** Rules resolve from general to specific: `personal → org → team → product → project → repo`. Rules marked `enforce: "locked"` in shared rule sets cannot be overridden or disabled by repository settings.
+- **Optional integrations.** Core features require only **Node.js 22+ and Git**. Coding-tool integrations support **Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode, Grok Build, and T3** with skills, native hooks, and an on-demand CLI (an MCP server is optional). Worktree managers (Git worktrees, Orca, T3, Conductor, Superset, Vibe Kanban) and `pstack` are optional.
 
 ---
 
 ## Quickstart
 
-**Requirements:** Linux or macOS, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega pack bundle`, `svega pack promote`, and archive packs. Native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6).)
+**Requirements:** Linux or macOS, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega rules bundle`, `svega rules export-shared`, and archived rule sets. Native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6).)
 
 Install from npm:
 
@@ -87,99 +34,125 @@ Install from npm:
 npm install -g @sendatz/vega
 ```
 
-Set up Vega and bootstrap a project Policy Pack inside any Git repository:
+Set up Vega and preview project rules inside any Git repository:
 
 ```sh
-svega init                    # install skills and safety hooks into detected coding agents
-svega pack bootstrap          # preview a project Policy Pack from scripts, CI, and history (executes nothing)
-svega pack bootstrap --apply  # write, SHA-256 pin, trust, and baseline the pack
-svega check                   # verify your current Git diff without modifying the repo
+svega init                   # install skills and safety hooks in detected coding tools
+svega rules generate         # preview a project rule set from scripts, CI, and history (runs nothing)
+svega rules generate --apply # write, pin checksum, approve source, and record existing findings
+svega check                  # run static checks on your current changes
 ```
 
-### Skills & SessionStart nudge
+### `/svega` skill and session-start reminder
 
-`/svega` is the single skill entry point across all installed harnesses. Type `/svega` followed by what you want built, fixed, verified, or configured:
+`/svega` is the single skill entry point across installed coding tools. Describe the setup or task directly:
 
 ```text
-/svega set up
+/svega set up checks for this repository
 ```
 
 ```text
-/svega Fix the timeout bug in the retry loop and verify it end-to-end.
+/svega Search shows a blank screen when there are no results. Reproduce and fix it.
 ```
 
-On **Claude Code**, **Codex**, and **Gemini CLI**, `svega init` also registers a lightweight read-only `SessionStart` hook (`svega hook session-start <harness>`). When you start a session in a `bare` repository with no applicable Policy Pack, it emits a single-line reminder to type `/svega` to set one up. Once the repository is `bootstrapped` or `governed` (or outside Git), it stays completely silent. Set `SVEGA_SESSION_NUDGE=off` to disable the nudge.
+On **Claude Code**, **Codex**, and **Gemini CLI**, `svega init` registers a read-only `SessionStart` hook (`svega hook session-start <tool>`). When a repository uses only built-in checks, it prints a one-line setup reminder. When project commands await approval, it points to `svega trust status`. Once configured (or outside Git), it stays quiet unless an upgrade notice applies. Set `SVEGA_SESSION_REMINDER=off` (or the legacy `SVEGA_SESSION_NUDGE=off`) to disable session-start reminders.
 
 ---
 
-## Adopt at Your Own Pace
+## Check setup levels
 
-Vega reports your repository's readiness level in `svega status` and `svega check`:
+`svega status` and `svega check` report the repository's check setup level:
 
-### `bare` — Built-in checks in 1 minute (zero config)
+### `built-in-only` — Built-in checks only
 
-Run `svega check` or `svega status` in any Git repository. Vega detects the stack, runs built-in diff-scoped checks (`tsc`/`vue-tsc`, `js-syntax`, policy audit, suppression audit), flags vacuous or skipped checks honestly, and lists ungated `package.json` and CI commands.
-
-```sh
-svega status   # inspect readiness level, effective checks, open work, and next step
-svega check    # fail only on new issues or new suppressions in your diff
-```
-
-### `bootstrapped` — Project Policy Pack, pattern rules, and verify surfaces
-
-Generate a project pack outside the repository with `svega pack bootstrap --apply`, then add trust-free declarative regex rules (`guard.patternChecks`) and runtime `verify.surfaces` as you learn what breaks:
+Run `svega status` or `svega check` in any Git repository without creating a rule file. Vega detects the project stack, runs built-in checks (`tsc`/`vue-tsc`, `js-syntax`, code rule checks, suppression checks), reports skipped checks with their reasons, and lists `package.json` and CI commands outside the configured checks.
 
 ```sh
-svega pack bootstrap --apply
-svega pack add-rule my-repo --id no-raw-sql --pattern "queryRawUnsafe" --files "src/**/*.ts" --reason "Use parameterized queries"
-svega pack explain             # see every active rule and which pack owns it
-svega test --mode unit         # run named test modes (add --isolated when configured)
-svega verify                   # run pack-bundled browser or surface verification
+svega status   # show check setup, excluded commands, open tasks, and next step
+svega check    # fail on new findings or new check suppressions in the current diff
 ```
 
-### `governed` — Locked team/org packs, landing guard, and autonomous verification
+### `custom-configured` — Custom checks, tests, or workflows configured
 
-Promote a proven project pack to your team or organization and lock non-negotiable rules (`enforce: "locked"`):
+Generate a project rule set outside the repository with `svega rules generate --apply`. Add literal or regex pattern checks (`filePatternChecks`) and reviewer verification targets (`verify.targets`) as needed. The example below uses a rule set ID of `search-app` (replace it with the ID printed by `svega rules generate`):
 
 ```sh
-svega pack promote my-repo --to org --match-org my-org
+svega rules generate --apply
+svega rules add-pattern-check search-app --id no-debugger-statement --pattern 'debugger;' --files 'src/**/*.js' --reason 'Remove the debugger statement before merging.'
+svega rules show-active        # list resolved rules and the file or source that defines each one
+svega test --mode unit         # run a configured test suite (add --isolated when defined)
+svega test-ui                  # run configured Playwright or custom UI verification
 ```
 
-Combine locked governance packs with `guard.requireLandingVerdict`, `svega work`, and `svega evolve` to enforce independent verification across every repository and agent harness. See the [Fleet playbook](skills/svega/playbooks/fleet.md) and [Self-evolution playbook](skills/svega/playbooks/evolve.md).
+`filePatternChecks` match file text in-process without running a shell command. Literal patterns such as `debugger;` match anywhere in the target files, including comments, filtered by changed lines by default.
+
+### `shared-rules-locked` — Includes shared rules that cannot be overridden
+
+Export a proven project rule set into a separate shareable copy for your team or organization and mark required rules `enforce: "locked"`:
+
+```sh
+svega rules export-shared search-app --to team --match-repo example/search-app
+```
+
+Exporting creates a standalone rule file (or archive) and prints the teammate registration commands. It removes executable `checks`, `tests`, and `verify` sections by default unless you pass `--include-checks-tests-and-verify`, and it does not deploy or activate anything for colleagues automatically.
+
+Combine locked shared rules with `guard.requirePassingReview`, `svega task`, and `svega rules find-recurring-issues` across repositories. See [Parallel tasks instructions](skills/svega/playbooks/parallel-tasks.md) and [Prevent recurring issues instructions](skills/svega/playbooks/prevent-recurring-issues.md).
 
 ---
 
-## One item, one path
+## Track a bug fix
 
-`svega work` tracks every bug fix or change through a single proof-driven state machine. Stages advance only through recorded command output, gate proofs, independent verdicts, or observed Git/PR state—never by editing a stage flag by hand.
+`svega task` tracks each bug fix or planned change through recorded evidence and observed Git and pull request state:
 
 ```text
-framed ─► repro-verified ─► building ─► gated ─► verified ─► merged
-                                                               │
-                                         (stop-the-line) ──────┴─► stopped
+created ─► (bug: base-result-recorded) ─► in-progress ─► checks-passed ─► review-passed ─► merged
+   ▲                                           ▲  │             │               │
+   │                                           └──┴─────────────┴───────────────┘ (new commit or failed review)
+   └────────── stopped (can occur from any open stage) ─────────────────────────┘
 ```
 
-A six-step bug fix from reproduction to verified merge:
+For a planned change, the path is `created → in-progress → checks-passed → review-passed → merged`. A bug fix normally records a failing base result first. A stop can occur from any open stage.
+
+**Example prerequisite:** the `search-app` repository already has a Node test at `test/search.test.js` that fails when a search returns no matches. Use the task ID printed by `svega task add` (shown as `task-1` below):
 
 ```sh
-svega work add "Fix retry timeout on 503" --bug
-svega work repro w1 -- npm test -- retry.test.ts
-svega work gate w1
-svega work verdict w1 --pass --by verifier-1 --evidence "npm test retry.test.ts passed"
-svega work land w1 --merge
-svega work status
+svega task add "Fix empty search results" --bug --owner implementer
+# Created task-1 · Fix empty search results
+svega task reproduce task-1 -- node --test test/search.test.js
+```
+
+The implementer fixes the bug and commits the change on the printed branch (`svega/task-1`) in its worktree. Next, run the task checks and have an independent reviewer exercise the change in that worktree and record the actual result:
+
+```sh
+svega task run-checks task-1
+# The independent reviewer now exercises the change.
+node --test test/search.test.js
+svega task record-review task-1 --pass --by reviewer --evidence "The empty search test passed."
+```
+
+Open a pull request from that branch if one does not exist, then inspect merge eligibility:
+
+```sh
+svega task check-merge task-1
+```
+
+When the pull request is eligible and you explicitly choose to merge it, request the squash merge and inspect final task status:
+
+```sh
+svega task merge task-1
+svega task status
 ```
 
 ---
 
-## Landing guard
+## Checks before protected branch updates
 
-Enable `guard.requireLandingVerdict` in any Policy Pack to make the installed PreToolUse hook refuse unverified landings—even when an agent never invokes `/svega`:
+Enable `guard.requirePassingReview` in any rule set to make the installed `PreToolUse` hook block unreviewed merges and direct pushes to protected branches, even when an agent is not running `/svega`:
 
 ```json
 {
   "guard": {
-    "requireLandingVerdict": {
+    "requirePassingReview": {
       "enabled": true,
       "enforce": "locked",
       "branches": ["main", "release/*"]
@@ -188,50 +161,52 @@ Enable `guard.requireLandingVerdict` in any Policy Pack to make the installed Pr
 }
 ```
 
-- **Blocked without a valid independent verdict:** `gh pr merge` (by number, URL, branch, or current branch), `gh api repos/<org>/<repo>/pulls/<n>/merge -X PUT`, and direct `git push` (including refspecs, `--all`/`--mirror`, deletes, `git -C`, wrappers, and nested `sh -c`) targeting protected branches. If `branches` is omitted, Vega resolves the repository's default branch automatically.
-- **Allowed:** pushes to non-protected feature branches, tag pushes, `gh pr view`/`gh pr create`, merges with a valid passing independent verdict whose trunk impact is `merge`, and Vega's own `svega work land <id> --merge`.
-- **Not intercepted:** merges via the GitHub web UI, direct HTTP clients (`curl`), or merge tools exposed by MCP servers. The PreToolUse hook is a seatbelt for shell-based agents; server-side branch protection and rulesets remain the control that cannot be bypassed.
+- **Blocked without a valid independent review:** `gh pr merge` (by number, URL, branch, or current branch), `gh api repos/<org>/<repo>/pulls/<n>/merge -X PUT`, and direct `git push` targeting protected branches (including refspecs, `--all`/`--mirror`, deletes, `git -C`, wrappers, and nested `sh -c`). When `branches` is omitted, Vega resolves the repository default branch automatically.
+- **Allowed:** pushes to non-protected branches, tag pushes, `gh pr view`/`gh pr create`, merges with a valid passing independent review whose merge assessment is eligible to merge, and `svega task merge <id>`.
+- **Not intercepted:** merges through the GitHub web UI, direct HTTP clients (`curl`), or merge tools exposed by MCP servers. The hook acts only in supported shell tools; server-side branch protection and repository rulesets remain the control that cannot be bypassed.
 
 ---
 
-## Command Map
+## Command map
 
-`svega --help` shows the seven primary commands. Run `svega help --all` for every command, or `svega <command> --help` for options.
+`svega --help` lists the seven primary commands. Run `svega help --all` for every command, or `svega <command> --help` for options.
 
 | Command | Key subcommands | What it does |
 | --- | --- | --- |
-| `init` | `--dry-run`, `--preset`, `--no-pstack` | Install skills, PreToolUse hooks, and `SessionStart` nudges into detected harnesses. |
-| `status` | *(default inside a Git repo)* | Show readiness level (`bare`/`bootstrapped`/`governed`), ungated commands, open work, and next step. |
-| `check` | `--base`, `--files`, `--full` | Run the diff-ratcheted deterministic gate, suppression audit, and `guard.patternChecks`. |
-| `pack` | `bootstrap [--apply]`, `promote`, `add-rule`, `add`, `sync`, `explain`, `validate`, `test-guard` | Create, bootstrap, promote, pin, explain, and test hierarchical Policy Packs. |
-| `work` | `add`, `repro`, `gate`, `verdict`, `land`, `status`, `next`, `stop` | Drive work through the proof-driven Builder/Verifier/Landing state machine. |
-| `trust` | `status`, `approve`, `revoke`, `add-source`, `remove-source` | Manage SHA-256 Repository Trust approvals and trusted pack sources. |
-| `doctor` | `--pstack`, `--no-pstack` | Diagnose Node, Git, harnesses, locks, trust, packs, and baseline status. |
+| `init` | `--dry-run`, `--preset`, `--no-pstack` | Set up Vega and install its integration in detected coding tools. |
+| `doctor` | `--pstack`, `--no-pstack` | Find problems with the installation or this repository's settings. |
+| `status` | *(default inside a Git repo)* | Show check settings, open tasks, and the next step. |
+| `check` | `--base`, `--files`, `--full` | Run static checks on the current changes, including `filePatternChecks`. |
+| `rules` | `generate [--apply]`, `export-shared`, `add-pattern-check`, `register`, `sync`, `show-active`, `validate`, `test-restriction` | Create and manage sets of rules for checks, tests, and restricted operations. |
+| `trust` | `status`, `approve`, `revoke`, `add-source`, `remove-source` | Manage approvals to run commands from this repository or a rule source. |
+| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop` | Track a bug fix or change from creation through review and merge. |
 
 <details>
-<summary>Additional &amp; plumbing commands (<code>svega help --all</code>)</summary>
+<summary>All commands (<code>svega help --all</code>)</summary>
 
-- **Gate &amp; configuration:** `context`, `config`, `install`, `test`, `verify`, `contract`, `formal`, `baseline`, `scope`, `extend`
-- **Evolution &amp; history:** `evolve`, `digest`, `log`
-- **Automation:** `agents`, `route`, `run`, `batch`, `scout`, `schedule`, `nightly-audit`, `nightly-fix`, `ticket-harvester`, `impact-scout`, `orchestrators`
-- **Plumbing:** `hook` (`<harness>` and `session-start <claude|codex|gemini>`), `fleet`, `verdict`, `land`, `mission`
+- **Setup:** `init`, `doctor`, `integrations`, `config`, `upgrade`, `help`
+- **Repository:** `status`, `context`, `repositories`, `extensions`
+- **Checks:** `check`, `rules`, `trust`, `test`, `test-ui`, `check-api`, `check-model`, `baseline`
+- **Tasks:** `task`, `run-summary`, `check-history`
+- **Automation:** `agents`, `select-agent`, `run-agent`, `run-jobs`, `suggest-tasks`, `schedule`, `fix-suggestions`, `worker-tools`
+- **Advanced:** `pr`, `job-run`, `parallel-tasks`, `hook`
 
 </details>
 
 ---
 
-## Security & Trust Model
+## Security and command approval
 
-Vega never executes repository-local executable configs, custom check commands, test runners, or route extractors from an untrusted repository without explicit SHA-256 approval via `svega trust approve`. `svega pack bootstrap` preview executes nothing from the repository (`--apply` is the explicit trust step), and `guard.patternChecks` run in-process without shell execution. Read [SECURITY.md](SECURITY.md) for full details on Repository Trust, bootstrap and pattern-check boundaries, landing-guard limits, opt-in signed receipts, and private vulnerability reporting.
+Vega does not execute repository-local executable configs, custom check commands, test runners, or route extractors from an unapproved repository without SHA-256 approval through `svega trust approve`. `svega rules generate` executes nothing during preview (`--apply` is the explicit approval step), and `filePatternChecks` run in-process without shell execution. Read [SECURITY.md](SECURITY.md#approving-commands) for details on command approvals, protected branch hook limits, optional HMAC review signing, read-only review, and vulnerability reporting.
 
-## Further Reading
+## Further reading
 
-- [Inverted Pyramid architecture redesign](docs/architecture/inverted-pyramid-redesign.md)
-- [Security policy & vulnerability reporting](SECURITY.md)
+- [Architecture overview](docs/architecture/inverted-pyramid-redesign.md)
+- [Security policy and vulnerability reporting](SECURITY.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
-- [Policy Pack authoring & templates](skills/svega/references/pack-templates.md)
-- [Fleet playbook](skills/svega/playbooks/fleet.md)
-- [Self-evolution playbook](skills/svega/playbooks/evolve.md)
+- [Rule set authoring and templates](skills/svega/references/pack-templates.md)
+- [Parallel tasks instructions](skills/svega/playbooks/parallel-tasks.md)
+- [Prevent recurring issues instructions](skills/svega/playbooks/prevent-recurring-issues.md)
 
 Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).

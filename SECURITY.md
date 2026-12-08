@@ -12,87 +12,87 @@ If the private form is unavailable, open a GitHub issue asking the maintainers f
 
 We aim to send an initial triage response within 5 business days.
 
-## Repository Trust Model
+## Approving commands
 
-Review `.svega.json` and its executable settings before approving a repository. `svega` stores approval for the resolved repository path and the SHA-256 hash of the approved configuration in `~/.config/svega/trust.json`. If `XDG_CONFIG_HOME` is set, the store is `$XDG_CONFIG_HOME/svega/trust.json`. A change to `.svega.json` that changes the hash invalidates the approval. Review the new configuration before approving it again.
+Review `.svega.json` and its executable settings before approving a repository configuration. `svega` stores approval for the resolved repository path and the SHA-256 hash of the approved configuration in `~/.config/svega/trust.json` (or `$XDG_CONFIG_HOME/svega/trust.json`). Any change to `.svega.json` that changes its hash invalidates the approval and reports that the configuration changed since approval. Review the new configuration before approving it again with `svega trust approve`.
 
-Repository Trust applies to shell commands in `checks` and `tests`, including each mode's `isolatedCommand`, as well as `verify.command`, `contract.routeExtractor`, and required workflow commands. A structured check parser such as `sarif`, `eslint-json`, or `vega-json` feeds findings into the ratchet. The check command still requires trust. Review any executable scripts or configuration those commands load, including Playwright config files.
+Command approval applies to shell commands in `checks` and `tests` (including each mode's `isolatedCommand`), `verify.command`, `contract.routeExtractor`, and required workflow commands. A structured parser such as `sarif`, `eslint-json`, or `vega-json` formats findings for the finding filter, and the check command still requires approval. Review any scripts or configuration files those commands load, including Playwright config files.
 
-Running a built-in tool with auto-detected executable repository configuration requires Repository Trust. Pure AST checks parse source without executing repository JavaScript and can run before approval.
+Running a built-in tool with auto-detected executable repository configuration requires repository approval. Pure AST checks parse source files without executing repository JavaScript and can run before approval.
 
-Commands from the repository overlay require a matching `.svega.json` approval. A registered pack that supplies executable capabilities needs a verified SHA-256 pin and a source that matches `trustedSources` in the trust store. Packs inside the target repository also require repository approval. Run `svega pack add <source> --sha256 <hash>` with a checksum from a trusted release record. Add a reviewed source with `svega trust add-source <pattern>` and review pack updates before changing a pin. Approved commands run with the invoking user's permissions, subject to the execution controls below.
+Commands from repository configuration require a matching `.svega.json` approval. A registered external rule set that supplies executable commands requires both a verified SHA-256 checksum pin and a source matching `trustedSources` in the trust store. Rule sets stored inside the target repository also require repository approval. Register an external rule set with `svega rules register <source> --sha256 <hash>` using a checksum from a trusted release record. Add a reviewed source pattern with `svega trust add-source <pattern>`, and review rule file diffs before updating checksum pins. Approved commands run with the invoking user's permissions, subject to the test execution controls below.
 
-`svega contract --api-cwd <dir>` can scan backend source. If the resolved policy supplies `contract.routeExtractor`, the runner requires trust for that command before it can execute in the API directory.
+`svega check-api --api-cwd <dir>` can scan backend source. When the resolved rules supply `contract.routeExtractor`, Vega requires command approval before running that extractor in the API directory.
 
-### Bootstrap and declarative pattern checks
+### Rule generation and file pattern checks
 
-`svega pack bootstrap` preview inspects repository files (`package.json`, `.github/workflows/*.yml`, and Git history) without executing any command from the repository. Passing `--apply` is the explicit trust boundary that writes the pack under `~/.config/svega/packs/<id>`, records its SHA-256 pin, trusts its source, and seeds the initial baseline.
+`svega rules generate` preview inspects repository files (`package.json`, `.github/workflows/*.yml`, and Git history) without executing any command from the repository. Passing `--apply` is the explicit approval step that writes the rule file under `~/.config/svega/packs/<id>`, pins its SHA-256 checksum, approves its source, and records existing findings.
 
-Declarative pattern checks (`guard.patternChecks`, added manually or via `svega pack add-rule`) are evaluated in-process on changed files without spawning subprocesses and therefore do not require executable trust approval. Regex patterns are bounded to 512 characters and structurally validated to reject nested quantifiers, quantified alternations, and backreferences.
+File pattern checks (`filePatternChecks`, added manually or with `svega rules add-pattern-check`) run in-process on changed files without spawning a shell command and therefore do not require executable command approval. Regular expressions are bounded to 512 characters and validated structurally to reject nested quantifiers, quantified alternations, and backreferences.
 
-Repro commands executed via `svega work repro` run with receipt-signing keys stripped from their environment.
+Base reproduction commands executed through `svega task reproduce` run with review-signing keys stripped from their environment.
 
 ## Test execution controls
 
-`svega test --mode <name> [--isolated]` runs the test mode's declared command. With `--isolated` it requires and uses `isolatedCommand`. That command provides the actual isolation, such as a disposable test service or a container.
+`svega test --mode <name> [--isolated]` runs the test mode's configured command. Passing `--isolated` requires and runs `isolatedCommand`, and that command supplies the actual isolation (such as a disposable container or test service).
 
-- `requireEnvFile` stops the run before launch if the file cannot be read inside the worktree or a required key is missing or has a different value. The test command is responsible for loading the file if it needs those values.
-- `scrubEnv` deletes listed keys from the inherited process environment before applying the mode's `env` overrides. Keep scrubbed credentials out of the mode's environment and test inputs.
-- `readOnlyWorktree` denies writes inside the target worktree for host commands on macOS. For direct Docker commands, use a read-only bind mount. On other platforms, supply the filesystem isolation in the command or its execution environment.
+- `requireEnvFile` stops the run before launch if the listed file cannot be read inside the worktree or if a required key is missing or has a different value. The test command is responsible for loading the file itself.
+- `scrubEnv` removes listed keys from the inherited process environment before applying the mode's `env` overrides. Keep scrubbed credentials out of the mode's environment and test inputs.
+- `readOnlyWorktree` denies writes inside the target worktree for host commands on macOS. For direct Docker commands, mount the worktree read-only. On other platforms, provide filesystem isolation in the command or its execution environment.
 
-## Credentials for pack downloads
+## Credentials for rule downloads
 
-Store secret header values only in environment variables. In an HTTPS pack registration, reference the variable with `env:VAR_NAME`. For example, set the `Authorization` header to `env:SVEGA_PACK_AUTH` and supply the complete header value, including its scheme, in `SVEGA_PACK_AUTH`. The resolver expands the reference at request time and fails if the variable is missing. Keep raw credentials out of manifests, registrations, CLI arguments, and logs.
+Store secret header values only in environment variables. In an HTTPS rule set registration, reference the variable with `env:VAR_NAME`. For example, set the `Authorization` header to `env:SVEGA_PACK_AUTH` and provide the complete header value (including its scheme) in `SVEGA_PACK_AUTH`. Vega expands the reference at request time and fails if the variable is missing. Keep raw credentials out of rule files, registrations, CLI arguments, and logs.
 
-## Verdict and landing authentication
+## Checks before protected branch updates
 
-By default, `owner`, `verifier`, and `--by` are trusted local identity strings supplied by the caller. A caller can supply someone else's identity string.
+When a rule set enables `guard.requirePassingReview`, the installed `PreToolUse` hook refuses `gh pr merge`, `gh api repos/<org>/<repo>/pulls/<n>/merge -X PUT`, and direct `git push` targeting protected branches unless a valid independent passing review exists for the current patch ID and rule hash. The hook fails closed if the review store is unreadable or a check times out.
 
-HMAC receipt signing and issuer allowlists are opt-in. Set `SVEGA_VERIFIER_SIGNING_KEY` and `SVEGA_ROOT_SIGNING_KEY` for separate signing roles. `SVEGA_SIGNING_KEY` is the shared fallback. Set `SVEGA_REQUIRE_SIGNED_RECEIPTS=1` to require valid signatures, and use `SVEGA_AUTHORIZED_VERIFIERS` and `SVEGA_AUTHORIZED_ROOTS` to restrict issuers by role.
+This hook acts only in supported coding tools that run shell commands through `PreToolUse`. It does not intercept merges performed through the GitHub web UI, direct HTTP clients (`curl`), or merge tools exposed by MCP servers. Server-side branch protection and repository rulesets remain separate and are required as the control that cannot be bypassed.
 
-Receipt signing keys are stripped from Builder and test subprocess environments. Anyone who can verify an HMAC receipt with its key can also sign receipts. Keep the keys in trusted signing and landing environments and keep them out of untrusted workers' reach.
+## Review records and signing
 
-Merge authority depends on GitHub token scopes and the repository's branch protection and rulesets.
+By default, `--owner`, `--verifier`, and `--by` are local identity strings supplied by the caller. A caller can supply someone else's identity string without cryptographic authentication.
 
-### Landing guard limits
+HMAC signing for review records and issuer allowlists are optional. Set `SVEGA_VERIFIER_SIGNING_KEY` for independent reviewers and `SVEGA_ROOT_SIGNING_KEY` for rule-change approvers (`SVEGA_SIGNING_KEY` is the shared fallback). Set `SVEGA_REQUIRE_SIGNED_RECEIPTS=1` to require valid signatures, and use `SVEGA_AUTHORIZED_VERIFIERS` and `SVEGA_AUTHORIZED_ROOTS` to restrict allowed reviewers and rule-change approvers by role.
 
-When a Policy Pack enables `guard.requireLandingVerdict`, the installed PreToolUse hook refuses `gh pr merge`, `gh api repos/<org>/<repo>/pulls/<n>/merge -X PUT`, and direct `git push` to protected branches unless a valid independent passing verdict exists for the current patch ID and policy hash. The hook fails closed on unreadable verdict ledgers or timeouts.
+Signing keys are stripped from implementer, reproduction, and test subprocess environments. Anyone who holds a shared HMAC key to verify a signature can also create signatures. Keep signing keys in trusted signing and merge environments, out of reach of untrusted workers.
 
-This hook is a client-side seatbelt for agents operating through shell tools. It does not intercept merges performed through a web UI, direct HTTP clients (`curl`), or merge tools exposed by MCP servers. Server-side branch protection and repository rulesets remain the hard control that cannot be bypassed.
+Merge confirmation and local Git reconciliation are distinct facts. GitHub confirms a pull request merge; offline reconciliation can only establish that a commit is an ancestor of the target branch in local Git. Merge authority depends on GitHub token scopes and the repository's branch protection and rulesets.
 
-## Read-only verification
+## Read-only review
 
-For a Codex Verifier, `svega mission` passes `--sandbox read-only`. Other harnesses rely on a post-run check that compares the worktree tree to the one recorded before review. That comparison detects changes present at the end of the run and provides no OS filesystem sandbox.
+For a Codex reviewer, `svega job-run` passes `--sandbox read-only`. Other coding tools rely on a post-run check that compares the worktree tree against the state recorded before review. That comparison detects changes present at the end of the run and does not provide an OS filesystem sandbox.
 
 ## Worktrees and Git history
 
-`svega` keeps its generated configuration, temporary files, caches, locks, and evidence outside the target worktree. Missions create isolated job worktrees under the external cache. Commands you authorize can write to locations that their execution environment permits.
+`svega` keeps its own configuration, temporary files, caches, locks, and evidence outside the target worktree. Automated runs create isolated worktrees under the external cache. Approved project commands can still write to locations permitted by their execution environment.
 
-`svega` uses non-force pushes. Replace the angle-bracket placeholders with your values. For landing, fetch trunk and use a clean checkout of the pull request branch.
+`svega` uses non-force pushes. Replace the angle-bracket placeholders with your values. Before checking or requesting a merge, fetch the target branch and use a clean checkout of the pull request branch.
 
-- **Mission draft PR.** With `--open-draft-pr`, finalization pushes the approved job branch and opens a draft pull request for review. Finalization requires a passing gate for the exact tree it commits. To finalize a prepared job, use its run and job IDs.
+- **Automated draft PR.** Passing `--open-draft-pr` pushes the accepted job branch and opens a draft pull request for review. Finishing requires passing checks for the exact tree being committed.
 
   ```sh
-  svega mission finalize --run-id "<run-id>" --job-id "<job-id>" \
+  svega job-run finish --run-id "<run-id>" --job-id "<job-id>" \
     --verdict approve --summary "<review-summary>" --open-draft-pr
   ```
 
-  For a headless mission, supply the job manifest.
+  For a noninteractive batch run, supply the job manifest:
 
   ```sh
-  svega mission run --jobs "<manifest-path>" --open-draft-pr
+  svega job-run run --jobs "<manifest-path>" --open-draft-pr
   ```
 
-- **Stack handoff.** This mode evaluates trunk impact and validates the independent verdict for handoff. Supply the pull request number and the Git ref of its parent branch.
+- **Dependent PR assessment (read-only).** Evaluating a pull request based on another pull request checks the change against its parent branch and target branch without merging:
 
   ```sh
-  svega land merge --mode stack --pr "<pr-number>" --base "<parent-ref>"
+  svega pr check-merge --stacked --pr "<pr-number>" --base "<parent-ref>"
   ```
 
-- **Full landing.** Only an explicit full landing invocation by an authorized operator or authorized automation can merge a pull request. Full landing requires a valid independent verdict, clean trunk impact, and a pinned head commit SHA.
+- **Explicit merge request.** Only an explicit merge command run by an authorized user or automation requests a pull request merge. Merging requires a valid independent review, a passing merge assessment, and a pinned head commit SHA:
 
   ```sh
-  svega land merge --mode full --pr "<pr-number>"
+  svega pr merge --pr "<pr-number>"
   ```
 
-  `svega` uses `gh pr merge <pr-number> --squash --match-head-commit <head-sha>` to bind the squash merge to that SHA. Add `--merge-queue` to the `svega` command to pass `--auto` to the GitHub CLI and request auto-merge. `svega` reads the state back from GitHub to verify the merge, queue entry, or pending auto-merge request.
+  `svega` invokes `gh pr merge <pr-number> --squash --match-head-commit <head-sha>` to bind the squash merge to that commit SHA. Add `--auto-merge` to pass `--auto` to the GitHub CLI when the repository uses auto-merge or a merge queue. `svega` reads state back from GitHub to report whether the PR was merged, added to a queue, or had auto-merge enabled.

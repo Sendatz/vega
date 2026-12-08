@@ -321,7 +321,7 @@ test('the skill ecosystem checks both plugin and loose skills and reports the ps
   const paths = new Map([
     ['svega', 'package/skills/svega/SKILL.md'], ['poteto-mode', poteto],
     ['architect', '.cursor/plugins/pstack/skills/architect/SKILL.md'],
-    ['blast-radius', '.agents/skills/blast-radius/SKILL.md'], ['ketchup', '.claude/skills/ketchup/SKILL.md'],
+    ['blast-radius', '.agents/skills/blast-radius/SKILL.md'], ['tdd', '.claude/skills/tdd/SKILL.md'],
     ['orca-cli', '.agents/skills/orca-cli/SKILL.md'], ['orchestration', '.claude/skills/orchestration/SKILL.md'],
     ['figma-design-to-code', '.cursor/skills/figma-design-to-code/SKILL.md'],
     ['notion-spec-to-implementation', '.gemini/skills/notion-spec-to-implementation/SKILL.md'],
