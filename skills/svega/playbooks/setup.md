@@ -1,6 +1,8 @@
 ### Setup
 
-**You own the repository check setup. The user owns one decision: approving the commands Vega will run.**
+**You own Vega updates and repository check setup. The user owns one decision: approving the commands Vega will run.**
+
+- **Update Vega (when the user asks to update or upgrade Vega):** Check the real path of `which svega`. Inside a Git clone, run `git pull --ff-only && npm ci && npm run build`; otherwise run `npm install -g github:Sendatz/vega` (or `npm install -g @sendatz/vega@latest` when installed from npm). Then run `svega upgrade --apply` and `svega doctor`. Report old and new versions, updated integrations or rule files, and any skipped repository-local or remote rule sets. Stop unless the user also asked for repository setup.
 
 1. Run `svega rules generate` (or `svega rules generate --json`). Inspect the proposed checks, tests, restrictions, verification targets, skipped items, and instructions to review.
 2. Show the user the exact commands that will run, which optional items can be added with `--include`, what `--apply` will write, pin, trust, and baseline, and any instructions that belong as restrictions or pattern checks. Ask once: "Apply this rule set and approve these commands?" No → stop and report check setup as `built-in-only`.
