@@ -28,9 +28,11 @@ Check changes → record an independent review → check whether the PR can merg
 
 **Requirements:** Linux or macOS, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega rules bundle`, `svega rules export-shared`, and archived rule sets. Native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6).)
 
-Install from npm:
+Install from GitHub (or from npm once published):
 
 ```sh
+npm install -g github:Sendatz/vega
+# or, once published to npm:
 npm install -g @sendatz/vega
 ```
 

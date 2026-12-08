@@ -40,6 +40,7 @@
     "typecheck": "tsc --noEmit",
     "lint:self": "node scripts/self-gate.mjs",
     "build": "tsc",
+    "prepare": "npm run build",
     "prepack": "npm run build",
     "test": "node --test \"dist/**/*.test.js\"",
     "check": "npm run typecheck && npm run lint:self && npm run build && npm test"
