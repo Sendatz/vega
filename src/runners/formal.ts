@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { access, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify, stripVTControlCharacters } from 'node:util';
-import { ensureDir, readJsonIfExists, resolveCacheRoot } from '../core/cache.js';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
+import { discoverModelCatalog } from '../core/model-catalog.js';
+import type { FormalModelCatalogEntry, PackLayer } from '../types.js';
 
 type Executor = (command: string, args: readonly string[], cwd: string) => Promise<{
   readonly exitCode: number;
@@ -72,82 +74,36 @@ const execute: Executor = async (command, args, worktreeRoot) => {
   }
 };
 
-async function discoverModels(dirs: readonly string[]) {
-  const visited = new Set<string>();
-  const models = new Set<string>();
-  const manifests = new Set<string>();
-  async function visit(dir: string): Promise<void> {
-    if (visited.has(dir)) return;
-    visited.add(dir);
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory() && entry.name !== '.git' && entry.name !== 'node_modules') await visit(path);
-      if (!entry.isFile()) continue;
-      if (entry.name.endsWith('.qnt')) models.add(path);
-      if (entry.name === 'manifest.json') manifests.add(path);
-    }
+function buildVerifyArgs(entry: FormalModelCatalogEntry): readonly string[] {
+  const args: string[] = [];
+  if (entry.main !== undefined) args.push('--main', entry.main);
+  if (entry.init !== undefined) args.push('--init', entry.init);
+  if (entry.step !== undefined) args.push('--step', entry.step);
+  if (entry.invariant !== undefined) args.push('--invariant', entry.invariant);
+  if (entry.bounds !== undefined) args.push('--max-steps', entry.bounds);
+  args.push(...entry.args);
+  return args;
+}
+
+function toFormalSpec(entry: FormalModelCatalogEntry): FormalSpec {
+  return {
+    id: entry.id,
+    file: entry.file,
+    args: buildVerifyArgs(entry),
+    ...(entry.coveredFiles.length > 0 ? { coveredFiles: entry.coveredFiles } : {}),
+    ...(entry.syncedCommitSha === undefined ? {} : { syncedCommitSha: entry.syncedCommitSha }),
+  };
+}
+
+function formatCollisionError(id: string, matches: readonly FormalModelCatalogEntry[]): string {
+  const lines = [`Ambiguous Quint spec ${id} matches ${matches.length} models across origins:`];
+  for (const match of matches) {
+    const originLabel = match.origin.source === 'pack'
+      ? `pack:${match.origin.packId ?? 'external'}`
+      : 'repository';
+    lines.push(`  - ${originLabel} (${match.file}) -> svega check-model --dir ${match.origin.root} --spec ${id}`);
   }
-  for (const dir of dirs) await visit(await realpath(dir));
-  return { models, manifests };
-}
-
-function manifestSpecs(data: unknown, path: string, models: ReadonlySet<string>): FormalSpec[] {
-  const invalid = (detail: string) => new Error(path + ': ' + detail);
-  const manifest = typeof data === 'object' && data !== null && 'specs' in data ? data.specs : data;
-  if (!Array.isArray(manifest)) throw invalid('Expected a specs array.');
-  const entries: unknown[] = manifest;
-  const root = dirname(path);
-  return entries.map((entry) => {
-    if (typeof entry !== 'object' || entry === null || !('id' in entry) || typeof entry.id !== 'string' || !entry.id.trim()
-      || !('file' in entry) || typeof entry.file !== 'string') {
-      throw invalid('Each spec needs an id and a file.');
-    }
-    const file = resolve(root, entry.file);
-    const rel = relative(root, file);
-    if (rel.startsWith('..' + sep) || isAbsolute(rel) || !models.has(file) || file.endsWith('.broken.qnt')) {
-      throw invalid('Invalid model file ' + entry.file);
-    }
-    const args: string[] = [];
-    for (const [flag, value] of [
-      ['--main', 'main' in entry ? entry.main : undefined],
-      ['--init', 'init' in entry ? entry.init : undefined],
-      ['--step', 'step' in entry ? entry.step : undefined],
-      ['--invariant', 'invariant' in entry ? entry.invariant : undefined],
-    ] satisfies [string, unknown][]) {
-      if (value === undefined) continue;
-      if (typeof value !== 'string' || !value.trim() || value.startsWith('-') || value.includes('\0')) {
-        throw invalid('Invalid value for ' + flag + ' in ' + entry.id);
-      }
-      args.push(flag, value);
-    }
-    if ('bounds' in entry) {
-      if (typeof entry.bounds !== 'string' || !/^\d+$/.test(entry.bounds) || !Number.isSafeInteger(Number(entry.bounds))) {
-        throw invalid('Invalid bounds in ' + entry.id);
-      }
-      args.push('--max-steps', entry.bounds);
-    }
-    if ('args' in entry) {
-      if (!isStringArray(entry.args) || !entry.args.every(isVerificationArgument)) {
-        throw invalid('Expected read-only Quint verification arguments in ' + entry.id);
-      }
-      args.push(...entry.args);
-    }
-    const coveredFiles = 'coveredFiles' in entry ? entry.coveredFiles : undefined;
-    const syncedCommitSha = 'syncedCommitSha' in entry ? entry.syncedCommitSha : undefined;
-    if (coveredFiles !== undefined && !isStringArray(coveredFiles)) throw invalid('Invalid coveredFiles in ' + entry.id);
-    if (syncedCommitSha !== undefined && typeof syncedCommitSha !== 'string') throw invalid('Invalid syncedCommitSha in ' + entry.id);
-    return { id: entry.id, file, args,
-      ...(coveredFiles === undefined ? {} : { coveredFiles }),
-      ...(syncedCommitSha === undefined ? {} : { syncedCommitSha }) };
-  });
-}
-
-function isStringArray(value: unknown): value is readonly string[] {
-  return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string' && item.trim() !== '' && !item.includes('\0'));
-}
-
-function isVerificationArgument(argument: string): boolean {
-  return !argument.startsWith('-') || /^--(?:main|init|step|backend|invariants?|inductive-invariant|temporal|no-invariant|observation|search-observations|max-steps|random-transitions|verbosity)(?:=|$)/.test(argument);
+  return lines.join('\n');
 }
 
 const nameDiff = ['-c', 'diff.autoRefreshIndex=false', 'diff', '--name-only', '--no-renames', '--no-ext-diff', '-z'];
@@ -229,7 +185,14 @@ async function runSpec(spec: FormalSpec, mutant: boolean, worktreeRoot: string, 
 
 export async function runFormalChecks(options: {
   readonly worktreeRoot: string;
-  readonly formalDirs: readonly (string | { readonly dir: string })[];
+  readonly formalDirs?: readonly (string | { readonly dir: string })[];
+  readonly explicitDirs?: readonly string[];
+  readonly repositoryModelDirs?: readonly string[];
+  readonly packFormalDirs?: readonly {
+    readonly dir: string;
+    readonly packId?: string;
+    readonly packScope?: PackLayer;
+  }[];
   readonly specId?: string;
   readonly all?: boolean;
   readonly verifyMutants?: boolean;
@@ -237,25 +200,60 @@ export async function runFormalChecks(options: {
 }): Promise<FormalRunReport> {
   const root = resolve(options.worktreeRoot);
   try {
-    const { models, manifests } = await discoverModels(options.formalDirs.map((dir) =>
-      resolve(root, typeof dir === 'string' ? dir : dir.dir)));
-    const configured: FormalSpec[] = [];
-    for (const path of [...manifests].sort()) configured.push(...manifestSpecs(await readJsonIfExists(path), path, models));
-    const configuredFiles = new Set(configured.map(({ file }) => file));
-    const specs: FormalSpec[] = [...configured, ...[...models].sort()
-      .filter((file) => !file.endsWith('.broken.qnt') && !configuredFiles.has(file))
-      .map((file) => ({ id: basename(file, '.qnt'), file, args: [] }))];
-    const id = options.all ? undefined : options.specId;
-    const selected = id === undefined ? specs : specs.filter((spec) => spec.id === id);
-    if (id !== undefined && selected.length !== 1) {
-      return { status: 'error', results: [], detail: selected.length === 0 ? 'Unknown Quint spec ' + id
-        : 'Ambiguous Quint spec ' + id };
+    const useUnionDiscovery = (options.explicitDirs === undefined || options.explicitDirs.length === 0)
+      && (options.repositoryModelDirs !== undefined || options.packFormalDirs !== undefined);
+    const catalog = useUnionDiscovery
+      ? discoverModelCatalog({
+        worktreeRoot: root,
+        repositoryModelDirs: options.repositoryModelDirs ?? [],
+        packFormalDirs: options.packFormalDirs ?? [],
+      })
+      : discoverModelCatalog({
+        worktreeRoot: root,
+        explicitDirs: options.explicitDirs !== undefined && options.explicitDirs.length > 0
+          ? options.explicitDirs
+          : (options.formalDirs ?? []).map((dir) => (typeof dir === 'string' ? dir : dir.dir)),
+      });
+
+    const catalogErrors = catalog.diagnostics.filter((diag) => diag.severity === 'error');
+    if (catalogErrors.length > 0) {
+      return {
+        status: 'error',
+        results: [],
+        detail: catalogErrors.map((diag) => `${diag.path}: ${diag.message}`).join('\n'),
+      };
     }
-    if (selected.length === 0) return { status: 'inconclusive', results: [], detail: 'No Quint models found.' };
+
+    const id = options.all ? undefined : options.specId;
+    const selectedEntries = id === undefined
+      ? catalog.entries
+      : catalog.entries.filter((entry) => entry.id === id);
+    if (id !== undefined && selectedEntries.length === 0) {
+      return { status: 'error', results: [], detail: 'Unknown Quint spec ' + id };
+    }
+    if (id !== undefined && selectedEntries.length > 1) {
+      return { status: 'error', results: [], detail: formatCollisionError(id, selectedEntries) };
+    }
+    if (selectedEntries.length === 0) {
+      return { status: 'inconclusive', results: [], detail: 'No Quint models found.' };
+    }
+
+    const entryErrors = selectedEntries.flatMap((entry) =>
+      entry.diagnostics.filter((diag) => diag.severity === 'error'),
+    );
+    if (entryErrors.length > 0) {
+      return {
+        status: 'error',
+        results: [],
+        detail: entryErrors.map((diag) => `${diag.path}: ${diag.message}`).join('\n'),
+      };
+    }
+
     const results: FormalSpecResult[] = [];
     const executor = options.executor ?? execute;
     let pending: Promise<string[]> | undefined;
-    for (const spec of selected) {
+    for (const entry of selectedEntries) {
+      const spec = toFormalSpec(entry);
       const drift = spec.coveredFiles === undefined || spec.syncedCommitSha === undefined ? undefined
         : await specDrift(root, spec.coveredFiles, spec.syncedCommitSha, () => pending ??= workingFiles(root));
       const binary = await findQuint(root, dirname(spec.file));
@@ -264,9 +262,8 @@ export async function runFormalChecks(options: {
         ...result, ...drift, status: result.status === 'fail' ? 'fail' : 'drift',
         detail: [result.detail, drift.detail].filter(Boolean).join('\n'),
       });
-      const mutant = spec.file.slice(0, -'.qnt'.length) + '.broken.qnt';
-      if (options.verifyMutants && models.has(mutant)) {
-        results.push(await runSpec({ ...spec, file: mutant }, true, root, binary, executor));
+      if (options.verifyMutants && entry.mutantFile !== undefined) {
+        results.push(await runSpec({ ...spec, file: entry.mutantFile }, true, root, binary, executor));
       }
     }
     if (results.some((result) => result.status === 'fail')) return { status: 'fail', results };

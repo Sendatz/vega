@@ -1,9 +1,11 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
-  BlockedCommandRule, EnforcementLevel, LandingVerdictRule, PackLayer, PackMatch, PackOrigin, PatternCheckDefinition,
-  PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifyTarget, WithOrigin,
+  BlockedCommandRule, EnforcementLevel, LandingVerdictRule, ModelRequirementSelector, PackLayer, PackMatch, PackOrigin,
+  PatternCheckDefinition, PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifyTarget,
+  WithOrigin,
 } from '../types.js';
+import { normalizeRepoRelativePath } from './model-catalog.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
 
@@ -132,6 +134,17 @@ function recordOf(validate: Validator, validateKey?: Validator): Validator {
   };
 }
 
+const repoRelativeDir: Validator = (value, field) => {
+  if (typeof value !== 'string') throw new Error(`${field} must be a non-empty string`);
+  const normalized = normalizeRepoRelativePath(value);
+  if (!normalized.ok) throw new Error(`${field} is invalid: ${normalized.reason}`);
+};
+
+const modelRequirementSelector = object({
+  source: oneOf('repository', 'pack'),
+  id: nonEmpty,
+});
+
 const enforcement = oneOf('default', 'locked');
 const guardFields = { id: nonEmpty, reason: nonEmpty, suggestedCommand: nonEmpty };
 const enforceable = { enforce: enforcement, disabled: boolean };
@@ -201,6 +214,8 @@ const capabilityFields = {
     id: nonEmpty, title: nonEmpty, description: string, severity: oneOf('blocking', 'advisory'),
   }, { enforce: enforcement })),
   formalDir: nonEmpty,
+  repositoryModelDirs: arrayOf(repoRelativeDir),
+  requiredModelChecks: arrayOf(modelRequirementSelector),
 };
 
 export type PolicyPackCapabilities = Pick<PolicyPackManifest, keyof typeof capabilityFields>;
@@ -702,6 +717,47 @@ function mergeVerifyTargets(
   return [...merged.values()];
 }
 
+function mergeRepositoryModelDirs(
+  existing: readonly WithOrigin<{ readonly dir: string }>[],
+  incoming: readonly string[] | undefined,
+  origin: PackOrigin,
+): readonly WithOrigin<{ readonly dir: string }>[] {
+  if (incoming === undefined || incoming.length === 0) return existing;
+  const seen = new Set(existing.map((entry) => entry.dir));
+  const next = [...existing];
+  for (const rawDir of incoming) {
+    const normalized = normalizeRepoRelativePath(rawDir);
+    if (!normalized.ok || seen.has(normalized.path)) continue;
+    seen.add(normalized.path);
+    next.push({ dir: normalized.path, origin });
+  }
+  return next;
+}
+
+function mergeRequiredModelChecks(
+  existing: readonly WithOrigin<ModelRequirementSelector>[],
+  incoming: readonly ModelRequirementSelector[] | undefined,
+  origin: PackOrigin,
+): readonly WithOrigin<ModelRequirementSelector>[] {
+  if (incoming === undefined || incoming.length === 0) return existing;
+  const keyOf = (entry: WithOrigin<ModelRequirementSelector>): string =>
+    entry.source === 'pack' ? `pack:${entry.origin.packId}:${entry.id}` : `repository:${entry.id}`;
+  const seen = new Set(existing.map(keyOf));
+  const next = [...existing];
+  for (const selector of incoming) {
+    const withOrigin: WithOrigin<ModelRequirementSelector> = {
+      source: selector.source,
+      id: selector.id.trim(),
+      origin,
+    };
+    const key = keyOf(withOrigin);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    next.push(withOrigin);
+  }
+  return next;
+}
+
 export function mergePolicyPacks(
   entries: readonly PolicyPackEntry[],
   options: MergePolicyPackOptions = {},
@@ -721,6 +777,8 @@ export function mergePolicyPacks(
     reviewCriteria: [],
     lockedRuleIds: [],
     formalDirs: [],
+    repositoryModelDirs: [],
+    requiredModelChecks: [],
   };
   const ordered = entries.map((entry) => ({
     ...entry, manifest: validatePolicyPack(entry.manifest), layer: entry.layer ?? entry.manifest.scope,
@@ -782,6 +840,8 @@ export function mergePolicyPacks(
       conventions: mergeItems(resolved.conventions, manifest.conventions?.map((item) => ({ ...item, path: asset(item.path) })), origin),
       reviewCriteria: mergeItems(resolved.reviewCriteria, manifest.reviewCriteria, origin),
       formalDirs: manifest.formalDir === undefined ? resolved.formalDirs : [...resolved.formalDirs, { dir: asset(manifest.formalDir), origin }],
+      repositoryModelDirs: mergeRepositoryModelDirs(resolved.repositoryModelDirs, manifest.repositoryModelDirs, origin),
+      requiredModelChecks: mergeRequiredModelChecks(resolved.requiredModelChecks, manifest.requiredModelChecks, origin),
     };
   }, base);
   for (const rule of merged.blockedCommands) validateRegex(rule);
@@ -854,6 +914,8 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     ['Conventions:', resolved.conventions.map((item) => describe(`${item.id} ${item.path}`, item))],
     ['Review criteria:', resolved.reviewCriteria.map((criterion) => describe(`${criterion.id} ${criterion.title}`, criterion))],
     ['Formal directories:', resolved.formalDirs.map((dir) => describe(dir.dir, dir))],
+    ['Repository model directories:', resolved.repositoryModelDirs.map((dir) => describe(dir.dir, dir))],
+    ['Required model checks:', resolved.requiredModelChecks.map((req) => describe(`${req.source}:${req.id}`, req))],
   ] satisfies readonly (readonly [string, readonly string[]])[];
   for (const [heading, items] of sections) if (items.length) lines.push(heading, ...items);
   if (resolved.landing !== undefined) {

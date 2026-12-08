@@ -1,13 +1,15 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
-  BootstrapProposal, BootstrapSelection, BootstrapState, CustomCheckDefinition, InstructionCandidate,
-  MistakeClass, PackageManager, PolicyPackManifest, ProposalDisposition, ProposalItem, ProtectedPathRule,
-  ReviewCriterion, SkillExtensionDefinition, TestModeSpec, VerifyPackConfig, VerifyTarget, VerifyTargetKind,
+  BootstrapProposal, BootstrapSelection, BootstrapState, CustomCheckDefinition, FormalModelCatalog,
+  FormalModelHint, InstructionCandidate, MistakeClass, PackLayer, PackageManager, PolicyPackManifest,
+  ProposalDisposition, ProposalItem, ProtectedPathRule, ReviewCriterion, SkillExtensionDefinition, TestModeSpec,
+  VerifyPackConfig, VerifyTarget, VerifyTargetKind,
 } from '../types.js';
 import { applyEvolvedRulesToPack } from './evolve.js';
 import { discoverRepoConventions, discoverRepoSkills } from './extensions.js';
-import { assertPolicyPackCapabilities, validatePolicyPack } from './policy-pack.js';
+import { discoverModelCatalog, scanModelHints } from './model-catalog.js';
+import { assertPolicyPackCapabilities, compareSemver, validatePolicyPack } from './policy-pack.js';
 import { detectPackageManager, detectWorkspaceRoots, playwrightConfigs } from './stack-detector.js';
 
 export type {
@@ -23,6 +25,12 @@ export interface BootstrapInput {
   readonly mined?: readonly MistakeClass[];
   readonly pstackEnabled: boolean;
   readonly packId?: string;
+  readonly packFormalDirs?: readonly {
+    readonly dir: string;
+    readonly packId?: string;
+    readonly packScope?: PackLayer;
+  }[];
+  readonly modelHints?: boolean;
 }
 
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -63,6 +71,7 @@ const KIND_ORDER: Readonly<Record<ProposalItem['kind'], number>> = {
   'verify-surface': 4,
   skill: 5,
   'mined-rule': 6,
+  'model-dir': 7,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -477,6 +486,8 @@ function keyExistsInExisting(item: ProposalDraft, existing: PolicyPackManifest |
           && existing.policyPreset === 'strict'),
       );
     }
+    case 'model-dir':
+      return existing.repositoryModelDirs?.includes(item.value) ?? false;
   }
 }
 
@@ -509,6 +520,8 @@ function existingDiffersFromProposal(item: ProposalItem, existing: PolicyPackMan
       return current !== undefined && current.path !== item.value.path;
     }
     case 'mined-rule':
+      return false;
+    case 'model-dir':
       return false;
   }
 }
@@ -1020,6 +1033,50 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     });
   }
 
+  const modelCatalog = discoverModelCatalog({
+    worktreeRoot: rootReal,
+    repositoryModelDirs: input.existing?.repositoryModelDirs ?? [],
+    packFormalDirs: input.packFormalDirs ?? [],
+    includeBroadRepoScan: true,
+  });
+
+  if (modelCatalog.truncated) {
+    warnings.push(
+      `Model inventory incomplete (stopped at ${modelCatalog.truncatedAt ?? 'scan limit'}).`,
+    );
+  }
+
+  const seenModelDirSlugs = new Set<string>();
+  for (const modelRoot of modelCatalog.roots) {
+    if (
+      modelRoot.origin.source !== 'repository'
+      || !modelRoot.exists
+      || modelRoot.relativeRoot === undefined
+      || modelRoot.relativeRoot === 'formal'
+    ) {
+      continue;
+    }
+    const slug = uniqueSlug(slugify(modelRoot.relativeRoot), seenModelDirSlugs);
+    addItem({
+      kind: 'model-dir',
+      id: `model-dir:${slug}`,
+      sourceFile: modelRoot.relativeRoot,
+      reason: 'Include nondefault Quint model root in repositoryModelDirs.',
+      tier: 'review',
+      executes: false,
+      value: modelRoot.relativeRoot,
+    });
+  }
+
+  const hasModelInventory = modelCatalog.entries.length > 0
+    || modelCatalog.roots.length > 0
+    || modelCatalog.diagnostics.length > 0
+    || modelCatalog.truncated;
+  const models: FormalModelCatalog | undefined = hasModelInventory ? modelCatalog : undefined;
+  const modelHints: readonly FormalModelHint[] | undefined = input.modelHints
+    ? scanModelHints(rootReal, modelCatalog)
+    : undefined;
+
   const instructionCandidates = scanInstructionCandidates(rootReal, warnings);
 
   items.sort((a, b) => {
@@ -1039,6 +1096,8 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     items,
     instructionCandidates,
     warnings,
+    ...(models === undefined ? {} : { models }),
+    ...(modelHints === undefined ? {} : { modelHints }),
   };
 }
 
@@ -1121,6 +1180,7 @@ export function buildBootstrapManifest(
   let verifyConfigFromProposal: string | undefined;
   const newSkills: SkillExtensionDefinition[] = [];
   const selectedMined: MistakeClass[] = [];
+  const newModelDirs: string[] = [];
   const written: string[] = [];
 
   for (const item of selected) {
@@ -1149,6 +1209,9 @@ export function buildBootstrapManifest(
         break;
       case 'mined-rule':
         selectedMined.push(item.value);
+        break;
+      case 'model-dir':
+        newModelDirs.push(item.value);
         break;
     }
   }
@@ -1194,6 +1257,16 @@ export function buildBootstrapManifest(
 
   if (selectedMined.length > 0) {
     manifest = applyEvolvedRulesToPack(manifest, selectedMined).manifest;
+  }
+  if (newModelDirs.length > 0) {
+    const mergedModelDirs = [...new Set([...(manifest.repositoryModelDirs ?? []), ...newModelDirs])];
+    manifest = {
+      ...manifest,
+      repositoryModelDirs: mergedModelDirs,
+      ...(manifest.minVegaVersion === undefined || compareSemver(manifest.minVegaVersion, '0.2.0') < 0
+        ? { minVegaVersion: '0.2.0' }
+        : {}),
+    };
   }
 
   const { version: _v, minVegaVersion: _mv, id: _id, name: _n, description: _d, scope: _s, extends: _e, match: _m, ...caps } = manifest;
@@ -1246,6 +1319,8 @@ function describeItemSummary(item: ProposalItem): string {
       return `${item.value.path}   ${item.reason}`;
     case 'mined-rule':
       return `${item.value.title}   ${item.reason}`;
+    case 'model-dir':
+      return `${item.value}   ${item.reason}`;
   }
 }
 
@@ -1314,6 +1389,54 @@ export function formatBootstrapText(
     if (options.pstackEnabled && primary?.kind === 'verify-surface' && primary.value.skill === undefined) {
       const startHint = primary.value.startCommand === undefined ? '' : ` (startCommand: ${primary.value.startCommand})`;
       lines.push(`  handoff: /create-verification-skill for the ${primary.value.kind} target${startHint}`);
+    }
+  }
+
+  const modelDirs = proposal.items.filter((item) =>
+    item.kind === 'model-dir' && (selected.has(item.id) || item.disposition !== 'new'),
+  );
+  if (modelDirs.length > 0) {
+    lines.push('', 'Model roots');
+    for (const item of modelDirs) lines.push(formatLine(item));
+  }
+
+  if (
+    proposal.models !== undefined
+    && (proposal.models.entries.length > 0 || proposal.models.diagnostics.length > 0 || proposal.models.truncated)
+  ) {
+    lines.push('', 'Models (advisory inventory)');
+    for (const entry of proposal.models.entries) {
+      const sourceLabel = entry.origin.source === 'pack'
+        ? `pack:${entry.origin.packId ?? 'external'}`
+        : 'repository';
+      const coverageLabel = entry.coveredFiles.length > 0
+        ? `covers ${entry.coveredFiles.join(', ')}`
+        : 'unmapped';
+      const mutantLabel = entry.mutantFile === undefined ? '' : ', broken mutant detected';
+      lines.push(`  ${entry.id} (${sourceLabel}, ${entry.relativeFile}) — ${coverageLabel}${mutantLabel}`);
+      if (entry.manifestPath === undefined) {
+        lines.push(`    next: add a property and covered paths; inspect with \`svega check-model --spec ${entry.id}\``);
+      } else if (entry.incompleteReasons.length > 0) {
+        lines.push(`    missing: ${entry.incompleteReasons.join(', ')}`);
+      }
+      for (const diag of entry.diagnostics) {
+        lines.push(`    diagnostic [${diag.severity}]: ${diag.message}`);
+      }
+    }
+    for (const diag of proposal.models.diagnostics) {
+      lines.push(`  diagnostic [${diag.severity}] ${diag.path}: ${diag.message}`);
+    }
+    if (proposal.models.truncated) {
+      lines.push(`  note: inventory incomplete (stopped at ${proposal.models.truncatedAt ?? 'scan limit'})`);
+    }
+  }
+
+  if (proposal.modelHints !== undefined && proposal.modelHints.length > 0) {
+    lines.push('', 'Model hints (preview only, not written to the pack)');
+    for (const hint of proposal.modelHints) {
+      lines.push(`  ${hint.area} (${hint.files.join(', ')})`);
+      lines.push(`    signals: ${hint.signals.join('; ')}`);
+      lines.push(`    question: ${hint.question}`);
     }
   }
 

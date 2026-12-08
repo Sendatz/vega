@@ -110,7 +110,9 @@ const MIN_V02_VEGA_VERSION = '0.2.0';
 function usesV02ManifestFeatures(manifest: PolicyPackManifest): boolean {
   return manifest.filePatternChecks !== undefined
     || manifest.guard?.requirePassingReview !== undefined
-    || manifest.verify?.targets !== undefined;
+    || manifest.verify?.targets !== undefined
+    || manifest.repositoryModelDirs !== undefined
+    || manifest.requiredModelChecks !== undefined;
 }
 
 export function promotePolicyPack(manifest: PolicyPackManifest, options: PromoteOptions): PromoteResult {
