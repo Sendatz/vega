@@ -7,7 +7,8 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 ### Added
 
 - `svega task`: track each bug fix or change through recorded evidence and observed Git and pull request state (`add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop`), using `task-N` IDs and displaying titles alongside IDs.
-- `svega pack generate`: preview a project rule set from repository scripts, CI workflows, conventions, and Git history without running repository commands; `--apply` writes, pins the checksum, approves the source, and records existing findings.
+- `svega pack generate`: preview a project rule set from repository scripts, CI workflows, conventions, and Git history without running repository commands (with optional `--model-hints` for review-only model suggestions); `--apply` writes, pins the checksum, approves the source, and records existing findings.
+- Automatic Quint model selection on covered files across `svega check` and `svega task run-checks`, with `repositoryModelDirs`, `requiredModelChecks`, and per-spec `witnessTest` support plus the authoring and review guide in `skills/svega/references/model-checks.md`.
 - `svega pack export-shared`: create a standalone shareable copy of a rule set for a team or organization and print teammate registration commands.
 - `filePatternChecks` and `svega pack add-pattern-check`: in-process literal and regex pattern checks on changed files with structural ReDoS validation and checksum updates.
 - `guard.requirePassingReview`: the `PreToolUse` hook blocks `gh pr merge`, `gh api .../pulls/<n>/merge -X PUT`, and direct `git push` to protected branches without a valid independent review.
@@ -30,7 +31,7 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 - Command approval and SHA-256 mismatch errors print a copy-paste recovery command, and `svega trust status` reports unapproved rule sets alongside repository configuration approval.
 - `svega job-run prepare` and `svega job-run run` require a reviewer distinct from the implementer by default (pass `--allow-same-verifier` to opt out).
 - `svega test-ui` prints `Verify ` instead of `Playwright ` when running a custom `verify.command` without a Playwright config.
-- Rewrote `skills/svega/` in plain language: router (`SKILL.md`), worker rules (`worker.md`), standalone habits (`discipline.md`), seven task instruction files (`setup.md`, `bug-fix.md`, `change.md`, `parallel-tasks.md`, `review-change.md`, `merge-pr.md`, `prevent-recurring-issues.md`), CLI reference (`references/cli.md`), and rule set templates (`references/pack-templates.md`).
+- Rewrote `skills/svega/` in plain language: router (`SKILL.md`), worker rules (`worker.md`), standalone habits (`discipline.md`), seven task instruction files (`setup.md`, `bug-fix.md`, `change.md`, `parallel-tasks.md`, `review-change.md`, `merge-pr.md`, `prevent-recurring-issues.md`), CLI reference (`references/cli.md`), model checks guide (`references/model-checks.md`), and rule set templates (`references/pack-templates.md`).
 - Updated `svega-autopilot` and `svega-verify` to thin aliases pointing into `skills/svega/`.
 
 ### Breaking changes and command mapping

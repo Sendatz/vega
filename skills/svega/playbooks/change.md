@@ -4,7 +4,7 @@
 
 1. Write the expected result: the entry point a user runs, the observable result, and the evidence the reviewer will collect. For two or more deliverables, use `playbooks/parallel-tasks.md`.
 2. Register the task: `svega task add "<title>" --change --expected-result "<expected result>" --owner <implementer>`.
-3. Plan the change using `pstack.skillPath` (when active) or `discipline.md`.
+3. Plan the change using `pstack.skillPath` (when active) or `discipline.md`. Name the rule and the sequence that can break it. For mapped paths or a concrete sequence, follow `references/model-checks.md`.
 4. Start one implementer per Worker delegation with the worktree, branch, base, expected result, and scope. The implementer implements the change, runs local checks, and commits on the task branch.
 5. Run checks on the committed change: `svega task run-checks <id>`. On failure, start a fresh implementer with the failure output. After three failed implementation attempts, run `svega task stop <id> --reason high-risk --note "implementation retry limit reached"`, report, and stop.
 6. Start one independent reviewer (a different agent from the implementer) with the reviewer instructions printed by `svega task run-checks <id>`. The reviewer exercises the entry point in the expected result plus one neighboring case, and reports the command, expected result, and observed result.
