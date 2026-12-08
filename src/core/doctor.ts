@@ -446,7 +446,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       const path = join(cache.baselineDir, `${sha}.json`);
       const baseline = await loadBaseline(path);
       return baseline === undefined
-        ? { status: 'warn', message: 'No baseline for HEAD. Run svega baseline --update.', details: { path } }
+        ? { status: 'warn', message: 'No baseline for HEAD. Run svega baseline record.', details: { path } }
         : { status: 'ok', message: `${baseline.fingerprints.length} baseline fingerprints`, details: { path } };
     }),
     check('harnesses', async () => {

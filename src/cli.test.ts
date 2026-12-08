@@ -1191,7 +1191,7 @@ test('mission prepare --worktree binds to an orchestrator worktree and preserves
 
   const badRun = await invoke('mission', 'run', '--prompt', 'Disallow', '--worktree', external, ...options);
   assert.equal(badRun.code, 1);
-  assert.match(badRun.stderr, /--worktree is only supported with mission prepare/);
+  assert.match(badRun.stderr, /--worktree is only supported with job-run prepare/);
 
   const finalized = await invoke('mission', 'finalize', run.runId, run.jobs[0].jobId,
     '--verdict', 'reject', '--summary', 'Keep external worktree', ...options);

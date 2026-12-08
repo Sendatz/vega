@@ -3068,7 +3068,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
   const rawId = required(args.positionals[1], 'Task ID');
   const argv = args.commandArgs;
   if (argv.length === 0) {
-    throw new Error(`Provide a command after --: svega task reproduce ${rawId} -- <command...>`);
+    throw new Error(`Provide a command after --: svega task reproduce ${formatTaskDisplayId(rawId)} -- <command...>`);
   }
   const allowPass = args.flag('accept-passing-base') || args.flag('allow-pass');
   const rawTimeout = args.value('timeout-ms');
@@ -3540,7 +3540,7 @@ async function workLand(
   const rawId = required(args.positionals[1], 'Task ID');
   const stacked = args.flag('stacked');
   if (landAction === 'merge' && (stacked || args.value('mode') === 'stack')) {
-    throw new Error(`svega task merge does not support --stacked. Preview a dependent PR with: svega task check-merge ${rawId} --stacked`);
+    throw new Error(`svega task merge does not support --stacked. Preview a dependent PR with: svega task check-merge ${formatTaskDisplayId(rawId)} --stacked`);
   }
   const mode = stacked
     ? 'stack'
@@ -4070,7 +4070,7 @@ ${outcome.summary}`);
   }
   const externalWorktree = args.value('worktree');
   if (externalWorktree !== undefined) {
-    if (action !== 'prepare') throw new Error('--worktree is only supported with mission prepare');
+    if (action !== 'prepare') throw new Error('--worktree is only supported with job-run prepare');
     if (jobs.length !== 1) throw new Error('--worktree applies to a single mission job; set worktree per job in the manifest for multiple jobs');
   }
   const resolvedJobs = externalWorktree === undefined
@@ -4105,7 +4105,7 @@ ${outcome.summary}`);
     args.print(report);
     return 0;
   }
-  if (mode !== 'headless') throw new Error('Use mission prepare for harness-native or orchestrator-native execution');
+  if (mode !== 'headless') throw new Error('Use job-run prepare for harness-native or orchestrator-native execution');
   const dir = outcomeDir(args, repo);
   await assertOutsideWorktree(repo.root, dir);
   const report = await runMission({
