@@ -7,10 +7,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { isAgentHarness, resolveExecutable, resolveHarnessBinary } from '../core/agent-router.js';
 import { ensureDir, writeJsonAtomic } from '../core/cache.js';
 import { acquireLock, releaseLock } from '../core/lock.js';
-import { BUNDLED_SKILLS } from '../core/skill-ecosystem.js';
+import { BUNDLED_SKILLS, RETIRED_SKILLS } from '../core/skill-ecosystem.js';
+import type { HarnessStatus, SupportedHarness } from '../types.js';
 
-export const ALL_HARNESSES = ['opencode', 'claude', 'codex', 'cursor', 'build', 'gemini', 'windsurf', 't3'] as const;
-export type SupportedHarness = typeof ALL_HARNESSES[number];
+export type { HarnessStatus, SupportedHarness };
+
+export const ALL_HARNESSES: readonly SupportedHarness[] = ['opencode', 'claude', 'codex', 'cursor', 'build', 'gemini', 'windsurf', 't3'];
 export const SESSION_START_HARNESSES = ['claude', 'codex', 'gemini'] as const;
 export type SessionStartHarness = typeof SESSION_START_HARNESSES[number];
 
@@ -52,23 +54,14 @@ export interface HarnessOptions {
   readonly homeDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly svegaBin?: string;
+  readonly currentVersion?: string;
+  readonly retiredSkills?: readonly string[];
 }
 
 export interface HarnessInstallOptions extends HarnessOptions {
   readonly harnesses: readonly SupportedHarness[];
   readonly dryRun?: boolean;
   readonly createSkillLink?: typeof symlink;
-}
-
-export interface HarnessStatus {
-  readonly harness: SupportedHarness;
-  readonly detected: boolean;
-  readonly hookInstalled: boolean;
-  readonly sessionStartInstalled?: boolean;
-  readonly hookMode: 'native' | 'provider';
-  readonly hookPath?: string;
-  readonly skillsInstalled: number;
-  readonly skillPaths: readonly string[];
 }
 
 type JsonObject = Record<string, unknown>;
@@ -282,26 +275,60 @@ function entries(hooks: JsonObject, event: string): readonly unknown[] {
 
 const skillMarker = '.svega-managed-skill';
 
-function skillMarkerContent(path: string, source: string): string {
-  return JSON.stringify([path, source]) + '\n';
+interface SkillOwnershipInfo {
+  readonly kind: 'link' | 'copy';
+  readonly version?: string;
 }
 
-function skillOwnership(path: string, source: string): 'link' | 'copy' | undefined {
+function skillMarkerContent(path: string, source: string, version?: string): string {
+  return JSON.stringify({ path, source, ...(version === undefined ? {} : { version }) }) + '\n';
+}
+
+function parseSkillMarker(
+  text: string | undefined,
+  expectedPath: string,
+  expectedSource: string,
+): { readonly owned: boolean; readonly version?: string } {
+  if (text === undefined) return { owned: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { owned: false };
+  }
+  if (Array.isArray(parsed) && parsed.length === 2 && parsed[0] === expectedPath && parsed[1] === expectedSource) {
+    return { owned: true };
+  }
+  if (isPlainObject(parsed) && parsed.path === expectedPath && parsed.source === expectedSource) {
+    const version = typeof parsed.version === 'string' && parsed.version.trim() !== '' ? parsed.version : undefined;
+    return { owned: true, ...(version === undefined ? {} : { version }) };
+  }
+  return { owned: false };
+}
+
+function inspectSkillOwnership(path: string, source: string): SkillOwnershipInfo | undefined {
   const status = lstatSync(path, { throwIfNoEntry: false });
   if (status?.isSymbolicLink()) {
     const target = readlinkSync(path);
     const normalized = process.platform === 'win32'
       ? target.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
       : target;
-    return relative(source, resolve(dirname(path), normalized)) === '' ? 'link' : undefined;
+    return relative(source, resolve(dirname(path), normalized)) === '' ? { kind: 'link' } : undefined;
   }
   if (status?.isDirectory()) {
     const marker = join(path, skillMarker);
-    if (lstatSync(marker, { throwIfNoEntry: false })?.isFile() && readText(marker) === skillMarkerContent(path, source)) {
-      return 'copy';
+    if (lstatSync(marker, { throwIfNoEntry: false })?.isFile()) {
+      const parsed = parseSkillMarker(readText(marker), path, source);
+      if (parsed.owned) {
+        return { kind: 'copy', ...(parsed.version === undefined ? {} : { version: parsed.version }) };
+      }
     }
   }
   return undefined;
+}
+
+function skillOwnership(path: string, source: string): 'link' | 'copy' | undefined {
+  return inspectSkillOwnership(path, source)?.kind;
 }
 
 function installation(options: HarnessOptions) {
@@ -344,12 +371,28 @@ function hasHook(config: HookConfig | undefined, exactBin: boolean): boolean {
 
 export function inspectHarnessStatuses(options: HarnessOptions): readonly HarnessStatus[] {
   const { roots, env, config, source, exactBin } = installation(options);
+  const retiredNames = options.retiredSkills ?? RETIRED_SKILLS;
   return ALL_HARNESSES.map((harness) => {
     const definition = config(harness);
-    const skillPaths = BUNDLED_SKILLS.flatMap((name) => {
+    const skillPaths: string[] = [];
+    const staleSkills: string[] = [];
+    for (const name of BUNDLED_SKILLS) {
       const path = join(roots[harness], 'skills', name);
-      return skillOwnership(path, join(source, name)) ? [path] : [];
-    });
+      const ownership = inspectSkillOwnership(path, join(source, name));
+      if (ownership !== undefined) {
+        skillPaths.push(path);
+        if (
+          ownership.kind === 'copy'
+          && options.currentVersion !== undefined
+          && ownership.version !== options.currentVersion
+        ) {
+          staleSkills.push(name);
+        }
+      }
+    }
+    const retiredSkills = retiredNames.filter((name) =>
+      inspectSkillOwnership(join(roots[harness], 'skills', name), join(source, name)) !== undefined,
+    );
     const sessionStartInstalled = isSessionStartHarness(harness) && definition?.kind === 'json'
       ? hasHookEvent(definition, 'SessionStart', exactBin)
       : undefined;
@@ -364,6 +407,8 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
       ...(definition === undefined ? {} : { hookPath: definition.path }),
       skillsInstalled: skillPaths.length,
       skillPaths,
+      ...(staleSkills.length > 0 ? { staleSkills } : {}),
+      ...(retiredSkills.length > 0 ? { retiredSkills } : {}),
     };
   });
 }
@@ -506,7 +551,12 @@ async function updateHook(
   }
 }
 
-async function installSkill(source: string, path: string, createLink: typeof symlink): Promise<boolean> {
+async function installSkill(
+  source: string,
+  path: string,
+  createLink: typeof symlink,
+  currentVersion?: string,
+): Promise<boolean> {
   if (process.platform !== 'win32') {
     await createLink(source, path, 'dir');
     return true;
@@ -521,10 +571,31 @@ async function installSkill(source: string, path: string, createLink: typeof sym
   try {
     const copy = join(stage, 'skill');
     await cp(source, copy, { recursive: true });
-    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source), { flag: 'wx' });
+    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, currentVersion), { flag: 'wx' });
     if (lstatSync(path, { throwIfNoEntry: false })) return false;
     await rename(copy, path);
     return true;
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
+async function refreshCopySkill(source: string, path: string, currentVersion: string): Promise<void> {
+  const stage = await mkdtemp(join(dirname(path), '.svega-skill-'));
+  const backup = join(stage, 'backup');
+  let movedOld = false;
+  try {
+    const copy = join(stage, 'skill');
+    await cp(source, copy, { recursive: true });
+    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, currentVersion), { flag: 'wx' });
+    await rename(path, backup);
+    movedOld = true;
+    await rename(copy, path);
+  } catch (error) {
+    if (movedOld && !lstatSync(path, { throwIfNoEntry: false })) {
+      await rename(backup, path).catch(() => undefined);
+    }
+    throw error;
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
@@ -540,24 +611,53 @@ async function removeSkill({ path, source }: InstalledSkill): Promise<void> {
   if (ownership !== undefined) await rm(path, { recursive: ownership === 'copy' });
 }
 
+interface UpdateSkillsOptions {
+  readonly createLink?: typeof symlink;
+  readonly created?: InstalledSkill[];
+  readonly currentVersion?: string;
+  readonly retiredSkills?: readonly string[];
+}
+
 async function updateSkills(
-  directory: string, sourceRoot: string, install: boolean, createLink = symlink, created?: InstalledSkill[],
+  directory: string,
+  sourceRoot: string,
+  install: boolean,
+  options: UpdateSkillsOptions = {},
 ): Promise<void> {
+  const createLink = options.createLink ?? symlink;
+  const retired = options.retiredSkills ?? RETIRED_SKILLS;
   if (install) await ensureDir(directory);
   for (const name of BUNDLED_SKILLS) {
     const path = join(directory, name);
     const source = join(sourceRoot, name);
-    if (!install) await removeSkill({ path, source });
-    else if (!lstatSync(path, { throwIfNoEntry: false }) && await installSkill(source, path, createLink)) {
-      created?.push({ path, source });
+    if (!install) {
+      await removeSkill({ path, source });
+      continue;
     }
+    if (!lstatSync(path, { throwIfNoEntry: false })) {
+      if (await installSkill(source, path, createLink, options.currentVersion)) {
+        options.created?.push({ path, source });
+      }
+    } else if (options.currentVersion !== undefined) {
+      const ownership = inspectSkillOwnership(path, source);
+      if (ownership?.kind === 'copy' && ownership.version !== options.currentVersion) {
+        await refreshCopySkill(source, path, options.currentVersion);
+      }
+    }
+  }
+  for (const name of retired) {
+    await removeSkill({ path: join(directory, name), source: join(sourceRoot, name) });
   }
 }
 
-async function installWindowsSkills(directories: readonly string[], source: string, createLink?: typeof symlink): Promise<void> {
+async function installWindowsSkills(
+  directories: readonly string[],
+  source: string,
+  options: Omit<UpdateSkillsOptions, 'created'> = {},
+): Promise<void> {
   const created: InstalledSkill[] = [];
   try {
-    for (const dir of directories) await updateSkills(dir, source, true, createLink, created);
+    for (const dir of directories) await updateSkills(dir, source, true, { ...options, created });
   } catch (cause) {
     const results = await Promise.allSettled(created.map(removeSkill));
     const failures = results.flatMap((result) => result.status === 'rejected' ? [result.reason as unknown] : []);
@@ -569,17 +669,22 @@ async function installWindowsSkills(directories: readonly string[], source: stri
 async function updateHarnesses(options: HarnessInstallOptions, install: boolean): Promise<readonly HarnessStatus[]> {
   const { roots, configRoot, shared, source, config } = installation(options);
   const selected = new Set(options.harnesses);
+  const skillOptions: Omit<UpdateSkillsOptions, 'created'> = {
+    ...(options.createSkillLink === undefined ? {} : { createLink: options.createSkillLink }),
+    ...(options.currentVersion === undefined ? {} : { currentVersion: options.currentVersion }),
+    ...(options.retiredSkills === undefined ? {} : { retiredSkills: options.retiredSkills }),
+  };
   if (!options.dryRun && selected.size) {
     const lock = await acquireLock(configRoot, 'update');
     try {
       const windowsInstall = install && process.platform === 'win32';
       if (windowsInstall) {
         const directories = [...selected].map((harness) => join(roots[harness], 'skills'));
-        await installWindowsSkills([...directories, shared], source, options.createSkillLink);
+        await installWindowsSkills([...directories, shared], source, skillOptions);
       }
       for (const harness of selected) {
         await updateHook(config(harness), configRoot, install);
-        if (!windowsInstall) await updateSkills(join(roots[harness], 'skills'), source, install, options.createSkillLink);
+        if (!windowsInstall) await updateSkills(join(roots[harness], 'skills'), source, install, skillOptions);
       }
       if (selected.has('t3')) {
         const detected = detectInstalledHarnesses(options.homeDir, options.env);
@@ -590,7 +695,7 @@ async function updateHarnesses(options: HarnessInstallOptions, install: boolean)
       if (!windowsInstall) {
         const hasHarnessSkills = ALL_HARNESSES.some((harness) =>
           BUNDLED_SKILLS.some((name) => skillOwnership(join(roots[harness], 'skills', name), join(source, name))));
-        if (install || !hasHarnessSkills) await updateSkills(shared, source, install, options.createSkillLink);
+        if (install || !hasHarnessSkills) await updateSkills(shared, source, install, skillOptions);
       }
     } finally {
       await releaseLock(lock);

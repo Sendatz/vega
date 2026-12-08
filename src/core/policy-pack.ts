@@ -7,6 +7,50 @@ import type {
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
 
+const SEMVER_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+
+export function isValidSemver(value: string): boolean {
+  return SEMVER_PATTERN.test(value);
+}
+
+export function compareSemver(a: string, b: string): number {
+  const matchA = SEMVER_PATTERN.exec(a);
+  const matchB = SEMVER_PATTERN.exec(b);
+  if (matchA === null) throw new Error(`Invalid semver: ${a}`);
+  if (matchB === null) throw new Error(`Invalid semver: ${b}`);
+  for (const index of [1, 2, 3] as const) {
+    const diff = Number(matchA[index]) - Number(matchB[index]);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  const preA = matchA[4];
+  const preB = matchB[4];
+  if (preA === undefined && preB === undefined) return 0;
+  if (preA === undefined) return 1;
+  if (preB === undefined) return -1;
+  const idsA = preA.split('.');
+  const idsB = preB.split('.');
+  const len = Math.min(idsA.length, idsB.length);
+  for (let i = 0; i < len; i++) {
+    const idA = idsA[i];
+    const idB = idsB[i];
+    if (idA === undefined || idB === undefined || idA === idB) continue;
+    const numA = /^\d+$/.test(idA);
+    const numB = /^\d+$/.test(idB);
+    if (numA && numB) return Number(idA) < Number(idB) ? -1 : 1;
+    if (numA !== numB) return numA ? -1 : 1;
+    return idA < idB ? -1 : 1;
+  }
+  return idsA.length < idsB.length ? -1 : idsA.length > idsB.length ? 1 : 0;
+}
+
+export function assertMinVegaVersion(manifest: PolicyPackManifest, currentVersion: string): void {
+  if (manifest.minVegaVersion !== undefined && compareSemver(currentVersion, manifest.minVegaVersion) < 0) {
+    throw new Error(
+      `Pack ${manifest.id} requires svega >= ${manifest.minVegaVersion} (running ${currentVersion}). Upgrade @sendatz/vega.`,
+    );
+  }
+}
+
 type Validator = (value: unknown, field: string) => void;
 
 const string: Validator = (value, field) => {
@@ -24,6 +68,12 @@ const boolean: Validator = (value, field) => {
 const positiveInteger: Validator = (value, field) => {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`${field} must be a positive integer`);
+  }
+};
+
+const semverString: Validator = (value, field) => {
+  if (typeof value !== 'string' || !isValidSemver(value)) {
+    throw new Error(`${field} must be a valid semver string`);
   }
 };
 
@@ -157,6 +207,7 @@ const manifestRequired = {
 };
 const manifestOptional = {
   ...capabilityFields,
+  minVegaVersion: semverString,
   description: string,
   extends: arrayOf(nonEmpty),
   match: object({}, {
@@ -448,6 +499,7 @@ export interface MergePolicyPackOptions {
   readonly context?: PackMatchContext;
   readonly policyPreset?: ResolvedPolicySet['policyPreset'];
   readonly overlay?: Partial<Omit<PolicyPackManifest, 'version' | 'scope'>> & { readonly source?: string };
+  readonly currentVersion?: string;
 }
 
 const coreOrigin: PackOrigin = { packId: 'core', scope: 'core', source: 'builtin:core' };
@@ -550,6 +602,9 @@ export function mergePolicyPacks(
   }))
     .filter(({ manifest }) => options.context === undefined || matchesPack(manifest, options.context))
     .sort((a, b) => PACK_LAYER_ORDER.indexOf(a.layer) - PACK_LAYER_ORDER.indexOf(b.layer));
+  if (options.currentVersion !== undefined) {
+    for (const { manifest } of ordered) assertMinVegaVersion(manifest, options.currentVersion);
+  }
   if (options.overlay) {
     const { source = 'repo:overlay', ...overlay } = options.overlay;
     const fields = Object.entries(overlay)

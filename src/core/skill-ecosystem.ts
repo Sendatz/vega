@@ -17,6 +17,7 @@ export interface SkillEcosystemReport {
 }
 
 export const BUNDLED_SKILLS = ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve'] as const;
+export const RETIRED_SKILLS: readonly string[] = [];
 const pstackSkills = ['poteto-mode', 'architect', 'blast-radius', 'ketchup', 'interrogate', 'arena', 'no-comments', 'correct'];
 const companionSkills = ['orca-cli', 'orchestration', 'figma-design-to-code', 'notion-spec-to-implementation'];
 

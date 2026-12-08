@@ -44,6 +44,7 @@ export interface SvegaGlobalConfig {
   };
   readonly policyPreset: PolicyPreset;
   readonly packResolvers: readonly CustomResolverConfig[];
+  readonly lastInitVersion?: string;
 }
 
 export interface LineRange {
@@ -232,6 +233,7 @@ export interface ReviewCriterion {
 
 export interface PolicyPackManifest {
   readonly version: 1;
+  readonly minVegaVersion?: string;
   readonly id: string;
   readonly name: string;
   readonly description?: string;
@@ -719,6 +721,7 @@ export interface BootstrapSelection {
 export interface BootstrapState {
   readonly version: 1;
   readonly packId: string;
+  readonly bootstrapVersion?: string;
   readonly applied: Readonly<Record<string, { readonly appliedAt: string }>>;
 }
 
@@ -920,4 +923,85 @@ export interface WorkMetrics {
   readonly totalBugsPastFramed: number;
   readonly medianFramedToMergedMs?: number;
   readonly staleGateCount: number;
+}
+
+export type SupportedHarness = 'opencode' | 'claude' | 'codex' | 'cursor' | 'build' | 'gemini' | 'windsurf' | 't3';
+
+export interface HarnessStatus {
+  readonly harness: SupportedHarness;
+  readonly detected: boolean;
+  readonly hookInstalled: boolean;
+  readonly sessionStartInstalled?: boolean;
+  readonly hookMode: 'native' | 'provider';
+  readonly hookPath?: string;
+  readonly skillsInstalled: number;
+  readonly skillPaths: readonly string[];
+  readonly staleSkills?: readonly string[];
+  readonly retiredSkills?: readonly string[];
+}
+
+export interface DoctorCheck {
+  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs' | 'upgrade';
+  readonly status: 'ok' | 'warn' | 'error';
+  readonly message: string;
+  readonly details?: unknown;
+}
+
+export interface PackMigrationStep {
+  readonly fromVersion: number;
+  readonly toVersion: number;
+  readonly description: string;
+  readonly migrate: (manifest: Record<string, unknown>) => Record<string, unknown>;
+}
+
+export interface PackMigrationResult {
+  readonly packId: string;
+  readonly fromVersion: number;
+  readonly toVersion: number;
+  readonly changed: boolean;
+  readonly changes: readonly string[];
+  readonly manifest: PolicyPackManifest;
+}
+
+export type UpgradeFindingCode =
+  | 'init-version-drift'
+  | 'harnesses-outdated'
+  | 'skills-stale'
+  | 'retired-skills-present'
+  | 'pack-schema-outdated'
+  | 'pack-missing-match'
+  | 'pack-bootstrap-drift'
+  | 'pack-pin-mismatch'
+  | 'pack-min-version-unsatisfied';
+
+export interface UpgradeFinding {
+  readonly code: UpgradeFindingCode;
+  readonly severity: 'warn' | 'error';
+  readonly target: string;
+  readonly message: string;
+  readonly autoFixable: boolean;
+  readonly fixCommand: string;
+}
+
+export type UpgradeActionKind =
+  | 'refresh-harnesses'
+  | 'migrate-pack'
+  | 'refresh-bootstrap'
+  | 'update-init-version'
+  | 'skip';
+
+export interface UpgradeAction {
+  readonly kind: UpgradeActionKind;
+  readonly target: string;
+  readonly summary: string;
+  readonly reason?: string;
+}
+
+export interface UpgradePlan {
+  readonly currentVersion: string;
+  readonly lastInitVersion?: string;
+  readonly upToDate: boolean;
+  readonly findings: readonly UpgradeFinding[];
+  readonly actions: readonly UpgradeAction[];
+  readonly next: string;
 }

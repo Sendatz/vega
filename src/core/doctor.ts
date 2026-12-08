@@ -1,30 +1,45 @@
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectHarnessStatuses } from '../adapters/harness-installer.js';
 import { detectOrchestrators } from '../adapters/orchestrators.js';
-import type { PstackMode } from '../types.js';
+import type {
+  BootstrapProposal,
+  BootstrapState,
+  DoctorCheck,
+  HarnessStatus,
+  PackRegistration,
+  PolicyPackManifest,
+  PstackMode,
+  SvegaGlobalConfig,
+  UpgradeFinding,
+  UpgradePlan,
+} from '../types.js';
 import { readJsonIfExists, resolveCachePaths } from './cache.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
 import { execGit, gitWorktreeRoot } from './git.js';
 import { listStaleLocks } from './lock.js';
-import { loadPackRegistry, resolvePackSource } from './pack-sources.js';
-import { matchesPack } from './policy-pack.js';
+import { isValidBootstrapPackId, parseBootstrapState, scanRepository } from './pack-bootstrap.js';
+import { diagnosePackUpgrade } from './pack-migrate.js';
+import {
+  computeDirectorySha256,
+  loadPackRegistry,
+  parsePackSource,
+  resolvePackSource,
+  resolvePackSourceReadOnly,
+} from './pack-sources.js';
+import { assertMinVegaVersion, matchesPack, validatePolicyPack } from './policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, repoIdentity } from './project-config.js';
 import { loadBaseline } from './ratchet.js';
 import { SETUP_NEXT_STEP } from './readiness.js';
 import { discoverSkillEcosystem } from './skill-ecosystem.js';
 import { computeWorktreeId, detectStack } from './stack-detector.js';
 import { computeConfigHash, evaluateRepoTrust, loadTrustStore } from './trust.js';
+import { buildUpgradePlan, type UpgradePackSummary } from './upgrade.js';
 
-export interface DoctorCheck {
-  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs';
-  readonly status: 'ok' | 'warn' | 'error';
-  readonly message: string;
-  readonly details?: unknown;
-}
+export type { DoctorCheck };
 
 export interface DoctorReport {
   readonly worktreeRoot: string;
@@ -39,6 +54,60 @@ export interface DoctorOptions {
   readonly svegaRoot?: string;
   readonly svegaBin?: string;
   readonly pstackMode?: PstackMode;
+  readonly currentVersion?: string;
+}
+
+export interface InspectUpgradeOptions {
+  readonly cwd?: string;
+  readonly homeDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly svegaRoot?: string;
+  readonly svegaBin?: string;
+  readonly currentVersion: string;
+  readonly allPacks?: boolean;
+  readonly skipHarnesses?: boolean;
+  readonly skipBootstrap?: boolean;
+}
+
+export interface InspectedUpgradePack {
+  readonly registration: PackRegistration;
+  readonly kind: 'local-external' | 'in-repo' | 'remote';
+  readonly localPath?: string;
+  readonly isDirectory: boolean;
+  readonly rawManifest?: unknown;
+  readonly manifest?: PolicyPackManifest;
+  readonly pinMismatchError?: string;
+  readonly bootstrapState?: BootstrapState;
+  readonly bootstrapProposal?: BootstrapProposal;
+  readonly findings: readonly UpgradeFinding[];
+  readonly skipReason?: string;
+}
+
+export interface UpgradeInspectionState {
+  readonly plan: UpgradePlan;
+  readonly packs: readonly InspectedUpgradePack[];
+  readonly harnesses: readonly HarnessStatus[];
+  readonly config: SvegaGlobalConfig;
+  readonly configSource: 'file' | 'default';
+  readonly configPath: string;
+  readonly inRepo: boolean;
+  readonly worktreeRoot: string;
+  readonly repoInfo?: { readonly org?: string; readonly name: string };
+  readonly repoIdentity?: string;
+  readonly pstackEnabled: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function resolvePackageVersion(svegaRoot: string): string | undefined {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(join(svegaRoot, 'package.json'), 'utf8'));
+    return isRecord(raw) && typeof raw.version === 'string' && raw.version.trim() !== '' ? raw.version.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function readRepoConfigText(root: string): Promise<string | undefined> {
@@ -69,19 +138,277 @@ export async function prospectivePath(path: string): Promise<string> {
   }
 }
 
-export async function assertOutsideWorktree(root: string, ...paths: readonly string[]): Promise<void> {
-  if (paths.length === 0) return;
+function isPathInsideRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+async function listWorktreeRoots(root: string): Promise<readonly string[]> {
   const registered = await execGit(root, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
   const worktrees = new Set([root, ...registered.split('\0').filter((row) => row.startsWith('worktree '))
     .map((row) => row.slice('worktree '.length))]);
-  const roots = await Promise.all([...worktrees].map((path) => prospectivePath(resolve(path))));
+  return Promise.all([...worktrees].map((path) => prospectivePath(resolve(path))));
+}
+
+export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolean> {
+  const candidate = await prospectivePath(resolve(targetPath)).catch(() => resolve(targetPath));
+  const probeDir = statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ? candidate : dirname(candidate);
+  const wt = await gitWorktreeRoot(probeDir).catch(() => undefined);
+  return wt !== undefined;
+}
+
+export async function assertOutsideWorktree(root: string, ...paths: readonly string[]): Promise<void> {
+  if (paths.length === 0) return;
+  const roots = await listWorktreeRoots(root);
   for (const path of paths) {
     const resolvedPath = await prospectivePath(resolve(path));
-    if (roots.some((worktree) => {
-      const rel = relative(worktree, resolvedPath);
-      return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-    })) throw new Error(`Svega state must be outside the target repository worktrees: ${path}`);
+    if (roots.some((worktree) => isPathInsideRoot(worktree, resolvedPath))) {
+      throw new Error(`Svega state must be outside the target repository worktrees: ${path}`);
+    }
   }
+}
+
+export async function inspectUpgradeState(options: InspectUpgradeOptions): Promise<UpgradeInspectionState> {
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const env = environmentForHome(options.homeDir, options.env ?? process.env);
+  const homeDir = options.homeDir ?? env.HOME ?? homedir();
+  const svegaRoot = options.svegaRoot ?? fileURLToPath(new URL('../../', import.meta.url));
+  const configDir = defaultSvegaConfigDir(options.homeDir ?? (env.XDG_CONFIG_HOME ? undefined : homeDir), env);
+  const configPath = join(configDir, 'config.json');
+  const worktree = await gitWorktreeRoot(cwd).then((root) => realpath(root)).catch(() => undefined);
+  const worktreeRoot = worktree ?? await realpath(cwd);
+  const worktreeRoots = worktree === undefined ? [] : await listWorktreeRoots(worktree);
+
+  const [global, registrations, overlay, remoteUrl, pkgRaw] = await Promise.all([
+    loadSvegaConfig(configPath),
+    loadPackRegistry(join(configDir, 'packs.json')).catch(() => [] as readonly PackRegistration[]),
+    worktree === undefined ? undefined : readRepoOverlayConfig(worktree).catch(() => undefined),
+    worktree === undefined ? '' : execGit(worktree, ['config', '--get', 'remote.origin.url']).then((url) => url.trim()).catch(() => ''),
+    worktree === undefined ? undefined : readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined),
+  ]);
+
+  const packageName = isRecord(pkgRaw) && typeof pkgRaw.name === 'string' ? pkgRaw.name : undefined;
+  const identity = worktree === undefined
+    ? undefined
+    : repoIdentity({ root: worktree, remoteUrl, ...(packageName === undefined ? {} : { packageName }) });
+  const repoInfo = identity === undefined
+    ? undefined
+    : { ...(identity.org === undefined ? {} : { org: identity.org }), name: identity.repoName };
+  const repoSlug = identity === undefined
+    ? undefined
+    : identity.org !== undefined
+      ? `${identity.org}/${identity.repoName}`
+      : identity.repoName;
+
+  const stack = overlay?.stack ?? detectStack(worktreeRoot);
+  const cache = resolveCachePaths(stack, computeWorktreeId(worktreeRoot), env);
+  const dependencies = isRecord(pkgRaw)
+    ? ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].flatMap((key) => {
+      const group = pkgRaw[key];
+      return isRecord(group) ? Object.keys(group) : [];
+    })
+    : [];
+
+  const skills = discoverSkillEcosystem({ homeDir, env, svegaRoot });
+  const pstack = resolvePstackConfig({
+    detected: skills.hasPstack,
+    env,
+    ...(global.source === 'file' ? { globalMode: global.config.pstack.mode } : {}),
+    ...(overlay?.pstack === undefined ? {} : { repoEnabled: overlay.pstack.enabled }),
+    ...(skills.pstackSkillPath === undefined ? {} : { skillPath: skills.pstackSkillPath }),
+    ...(skills.pstackAdapterPath === undefined ? {} : { adapterPath: skills.pstackAdapterPath }),
+  });
+
+  const harnesses = inspectHarnessStatuses({
+    homeDir,
+    env,
+    svegaRoot,
+    currentVersion: options.currentVersion,
+    ...(options.svegaBin === undefined ? {} : { svegaBin: options.svegaBin }),
+  });
+
+  let cachedMatchFiles: readonly string[] | undefined;
+  const getMatchFiles = async (): Promise<readonly string[]> => {
+    if (cachedMatchFiles !== undefined) return cachedMatchFiles;
+    cachedMatchFiles = worktree === undefined
+      ? []
+      : (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => ''))
+        .split('\0').filter(Boolean);
+    return cachedMatchFiles;
+  };
+
+  const inspectedPacks: InspectedUpgradePack[] = [];
+  for (const registration of registrations) {
+    const parsed = parsePackSource(registration.source, worktreeRoot);
+    let kind: 'local-external' | 'in-repo' | 'remote';
+    let localPath: string | undefined;
+    let isDirectory = false;
+    let skipReason: string | undefined;
+
+    if (parsed.kind === 'in-repo') {
+      kind = 'in-repo';
+      localPath = parsed.path;
+      isDirectory = statSync(parsed.path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+    } else if (parsed.kind === 'file') {
+      localPath = parsed.path;
+      const resolvedLocal = await prospectivePath(resolve(parsed.path)).catch(() => resolve(parsed.path));
+      isDirectory = statSync(resolvedLocal, { throwIfNoEntry: false })?.isDirectory() ?? false;
+      const insideRepo = worktreeRoots.some((wt) => isPathInsideRoot(wt, resolvedLocal))
+        || await isInsideAnyGitWorktree(resolvedLocal)
+        || (isDirectory && await isInsideAnyGitWorktree(join(resolvedLocal, 'svega-pack.json')));
+      if (insideRepo) {
+        kind = 'in-repo';
+      } else if (isDirectory) {
+        kind = 'local-external';
+      } else {
+        kind = 'remote';
+        skipReason = 'Local archive or single-file pack cannot be rewritten in place; update the source and run svega pack sync --force.';
+      }
+    } else {
+      kind = 'remote';
+    }
+
+    let rawManifest: unknown;
+    let manifest: PolicyPackManifest | undefined;
+    let pinMismatchError: string | undefined;
+
+    if (localPath !== undefined && isDirectory) {
+      const actualSha = await computeDirectorySha256(localPath).catch(() => undefined);
+      if (registration.sha256 === undefined) {
+        pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega pack sync`;
+      } else if (actualSha !== undefined && actualSha !== registration.sha256.toLowerCase()) {
+        pinMismatchError = `SHA-256 mismatch for pack ${registration.id}: expected ${registration.sha256.toLowerCase()}, got ${actualSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`;
+      }
+      rawManifest = await readJsonIfExists(join(localPath, 'svega-pack.json')).catch(() => undefined);
+      if (rawManifest !== undefined) {
+        try {
+          manifest = validatePolicyPack(rawManifest);
+        } catch {
+          manifest = undefined;
+        }
+      }
+    } else {
+      try {
+        if (registration.sha256 === undefined) {
+          pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega pack sync`;
+        } else {
+          const resolved = await resolvePackSourceReadOnly(registration, {
+            cachePacksDir: cache.packsDir,
+            worktreeRoot,
+          });
+          manifest = resolved.manifest;
+          rawManifest = resolved.manifest;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes('SHA-256 mismatch')) {
+          pinMismatchError = message;
+        }
+      }
+    }
+
+    if (worktree !== undefined && identity !== undefined && !options.allPacks && manifest !== undefined && pinMismatchError === undefined) {
+      const matchFiles = manifest.match?.files?.length ? await getMatchFiles() : [];
+      const matchContext = {
+        cwd: worktree,
+        stack,
+        repoName: identity.repoName,
+        dependencies,
+        files: matchFiles,
+        ...(identity.org === undefined ? {} : { org: identity.org }),
+      };
+      if (!matchesPack(manifest, matchContext)) continue;
+    }
+
+    const effectiveScope = registration.scope ?? manifest?.scope;
+    const matchesCurrentRepoExplicitly = repoSlug !== undefined
+      && (manifest?.match?.repos?.includes(repoSlug) === true
+        || (repoInfo !== undefined && manifest?.match?.repos?.includes(repoInfo.name) === true));
+    let bootstrapState: BootstrapState | undefined;
+    let bootstrapProposal: BootstrapProposal | undefined;
+
+    if (
+      worktree !== undefined
+      && repoInfo !== undefined
+      && !options.skipBootstrap
+      && kind === 'local-external'
+      && manifest !== undefined
+      && pinMismatchError === undefined
+      && effectiveScope === 'project'
+      && isValidBootstrapPackId(manifest.id)
+      && (!options.allPacks || matchesCurrentRepoExplicitly)
+    ) {
+      const rawState = await readJsonIfExists(join(configDir, 'bootstrap', `${manifest.id}.json`)).catch(() => undefined);
+      bootstrapState = parseBootstrapState(rawState);
+      bootstrapProposal = scanRepository({
+        worktreeRoot: worktree,
+        repo: repoInfo,
+        existing: manifest,
+        ...(bootstrapState === undefined ? {} : { applied: bootstrapState }),
+        pstackEnabled: pstack.enabled,
+        packId: manifest.id,
+      });
+    }
+
+    const inferredRepoSlug = options.allPacks ? undefined : repoSlug;
+    const findings = diagnosePackUpgrade({
+      registration,
+      isLocalExternal: kind === 'local-external',
+      ...(rawManifest === undefined ? {} : { rawManifest }),
+      ...(manifest === undefined ? {} : { manifest }),
+      ...(pinMismatchError === undefined ? {} : { pinMismatchError }),
+      currentVersion: options.currentVersion,
+      ...(inferredRepoSlug === undefined ? {} : { repoIdentity: inferredRepoSlug }),
+      ...(bootstrapProposal === undefined ? {} : { bootstrapProposal }),
+      ...(bootstrapState === undefined ? {} : { bootstrapState }),
+    });
+
+    inspectedPacks.push({
+      registration,
+      kind,
+      ...(localPath === undefined ? {} : { localPath }),
+      isDirectory,
+      ...(rawManifest === undefined ? {} : { rawManifest }),
+      ...(manifest === undefined ? {} : { manifest }),
+      ...(pinMismatchError === undefined ? {} : { pinMismatchError }),
+      ...(bootstrapState === undefined ? {} : { bootstrapState }),
+      ...(bootstrapProposal === undefined ? {} : { bootstrapProposal }),
+      findings,
+      ...(skipReason === undefined ? {} : { skipReason }),
+    });
+  }
+
+  const summaries: readonly UpgradePackSummary[] = inspectedPacks.map((pack) => ({
+    id: pack.registration.id,
+    source: pack.registration.source,
+    kind: pack.kind,
+    findings: pack.findings,
+    ...(pack.skipReason === undefined ? {} : { skipReason: pack.skipReason }),
+  }));
+
+  const plan = buildUpgradePlan({
+    currentVersion: options.currentVersion,
+    configExists: global.source === 'file',
+    ...(global.config.lastInitVersion === undefined ? {} : { lastInitVersion: global.config.lastInitVersion }),
+    harnesses,
+    packs: summaries,
+    ...(options.skipHarnesses === undefined ? {} : { skipHarnesses: options.skipHarnesses }),
+    ...(options.skipBootstrap === undefined ? {} : { skipBootstrap: options.skipBootstrap }),
+  });
+
+  return {
+    plan,
+    packs: inspectedPacks,
+    harnesses,
+    config: global.config,
+    configSource: global.source,
+    configPath,
+    inRepo: worktree !== undefined,
+    worktreeRoot,
+    ...(repoInfo === undefined ? {} : { repoInfo }),
+    ...(repoSlug === undefined ? {} : { repoIdentity: repoSlug }),
+    pstackEnabled: pstack.enabled,
+  };
 }
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
@@ -89,6 +416,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const env = environmentForHome(options.homeDir, options.env ?? process.env);
   const homeDir = options.homeDir ?? env.HOME ?? homedir();
   const svegaRoot = options.svegaRoot ?? fileURLToPath(new URL('../../', import.meta.url));
+  const currentVersion = options.currentVersion ?? resolvePackageVersion(svegaRoot);
   const configDir = defaultSvegaConfigDir(options.homeDir ?? (env.XDG_CONFIG_HOME ? undefined : homeDir), env);
   const worktree = await gitWorktreeRoot(cwd).then((root) => realpath(root)).catch(() => undefined);
   const worktreeRoot = worktree ?? await realpath(cwd);
@@ -122,10 +450,20 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         : { status: 'ok', message: `${baseline.fingerprints.length} baseline fingerprints`, details: { path } };
     }),
     check('harnesses', async () => {
-      const details = inspectHarnessStatuses({ homeDir, env, svegaRoot, ...(options.svegaBin && { svegaBin: options.svegaBin }) });
+      const details = inspectHarnessStatuses({
+        homeDir,
+        env,
+        svegaRoot,
+        ...(options.svegaBin === undefined ? {} : { svegaBin: options.svegaBin }),
+        ...(currentVersion === undefined ? {} : { currentVersion }),
+      });
       const detected = details.filter((status) => status.detected);
-      const ready = detected.filter(({ hookInstalled, skillPaths }) => hookInstalled && skillPaths.length > 0
-        && skillPaths.every((path) => statSync(join(path, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()));
+      const ready = detected.filter(({ hookInstalled, skillPaths, staleSkills, retiredSkills }) =>
+        hookInstalled
+        && skillPaths.length > 0
+        && skillPaths.every((path) => statSync(join(path, 'SKILL.md'), { throwIfNoEntry: false })?.isFile())
+        && (staleSkills?.length ?? 0) === 0
+        && (retiredSkills?.length ?? 0) === 0);
       return {
         status: detected.length && ready.length === detected.length ? 'ok' : 'warn',
         message: `${ready.length} of ${detected.length} detected harnesses have hooks and skills`, details,
@@ -154,12 +492,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     check('pstack', async () => {
       const skills = discoverSkillEcosystem({ homeDir, env, svegaRoot });
       const global = await loadSvegaConfig(join(configDir, 'config.json'));
-      const overlay = worktree === undefined ? undefined : await readRepoOverlayConfig(worktree);
+      const repoOverlay = worktree === undefined ? undefined : await readRepoOverlayConfig(worktree);
       const details = resolvePstackConfig({
         detected: skills.hasPstack, env,
         ...(global.source === 'file' && { globalMode: global.config.pstack.mode }),
         ...(options.pstackMode !== undefined && { cliMode: options.pstackMode }),
-        ...(overlay?.pstack !== undefined && { repoEnabled: overlay.pstack.enabled }),
+        ...(repoOverlay?.pstack !== undefined && { repoEnabled: repoOverlay.pstack.enabled }),
         ...(skills.pstackSkillPath !== undefined && { skillPath: skills.pstackSkillPath }),
         ...(skills.pstackAdapterPath !== undefined && { adapterPath: skills.pstackAdapterPath }),
       });
@@ -188,6 +526,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         try {
           if (registration.sha256 === undefined) throw new Error('Missing SHA-256 pin. Run: svega pack sync');
           const { manifest } = await resolvePackSource(registration, { cachePacksDir: cache.packsDir, worktreeRoot, env, offline: true });
+          if (currentVersion !== undefined) assertMinVegaVersion(manifest, currentVersion);
           return { id: registration.id, valid: true as const, manifestId: manifest.id, manifest };
         } catch (error) {
           return { id: registration.id, valid: false as const, error: error instanceof Error ? error.message : String(error) };
@@ -207,8 +546,6 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
           details,
         };
       }
-      const isRecord = (value: unknown): value is Record<string, unknown> =>
-        typeof value === 'object' && value !== null && !Array.isArray(value);
       const manifestJson = await readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined);
       const manifestRecord = isRecord(manifestJson) ? manifestJson : undefined;
       const packageName = typeof manifestRecord?.name === 'string' ? manifestRecord.name : undefined;
@@ -254,6 +591,27 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         status: 'ok',
         message: `${valid} of ${registrations.length} registered policy packs valid, ${applied} apply to this repository`,
         details,
+      };
+    }),
+    check('upgrade', async () => {
+      if (currentVersion === undefined) return { status: 'ok', message: 'version unknown' };
+      const { plan } = await inspectUpgradeState({
+        cwd,
+        env,
+        svegaRoot,
+        currentVersion,
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        ...(options.svegaBin === undefined ? {} : { svegaBin: options.svegaBin }),
+      });
+      if (plan.upToDate) {
+        return { status: 'ok', message: `up to date (${currentVersion})`, details: plan };
+      }
+      const status = plan.findings.some((finding) => finding.severity === 'error') ? 'error' : 'warn';
+      const count = plan.findings.length;
+      return {
+        status,
+        message: `${count} ${count === 1 ? 'item' : 'items'} behind ${currentVersion}. Run: ${plan.next}`,
+        details: plan,
       };
     }),
   ]);

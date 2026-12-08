@@ -18,7 +18,7 @@ import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, readGateLog } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
-import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
+import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
 import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
   formatEvolveReportText, mineMistakeClasses } from './core/evolve.js';
@@ -36,7 +36,8 @@ import type { ResolvedPullRequest } from './core/landing-guard.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, formatMorningDigestText,
   loadCandidates, readOutcomeTrail, resolveOutcomeDir, saveCandidates } from './core/outcome-trail.js';
-import { buildBootstrapManifest, derivePackId, formatBootstrapText, scanRepository, validatePackId } from './core/pack-bootstrap.js';
+import { buildBootstrapManifest, derivePackId, formatBootstrapText, isValidBootstrapPackId, parseBootstrapState, scanRepository, validatePackId } from './core/pack-bootstrap.js';
+import { migratePackManifest } from './core/pack-migrate.js';
 import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
@@ -73,9 +74,10 @@ import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrus
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
   hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
+import { formatUpgradeApplyText, formatUpgradePlanText } from './core/upgrade.js';
 import type { BootstrapSelection, BootstrapState, ChangedScope, GateSeverity, LandingAction, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
-  RawCheckOutput, StackId, TestRunMode, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
+  RawCheckOutput, StackId, TestRunMode, UpgradeAction, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
 export function cliVersion(): string {
@@ -172,6 +174,12 @@ const commands = {
     summary: 'Install or remove guards and skills for chosen harnesses',
     group: 'start',
   },
+  upgrade: {
+    usage: '[--apply] [--all-packs] [--no-bootstrap] [--no-harnesses] [--svega-bin <path>]',
+    options: { apply: flag, 'all-packs': flag, 'no-bootstrap': flag, 'no-harnesses': flag, 'svega-bin': option },
+    summary: 'Detect and apply harness, skill, and policy pack upgrades',
+    group: 'start',
+  },
   help: {
     usage: '[<command>] [--all]',
     options: { all: flag },
@@ -216,12 +224,12 @@ const commands = {
     group: 'gate',
   },
   pack: {
-    usage: 'list | bootstrap [--apply] [--include <id,...>] [--exclude <id,...>] [--id <pack-id>] [--no-baseline] [--no-mine] | promote <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--keep-executables] | add-rule <pack-id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--ratchet <mode>] [--locked] | init <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>] | add <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust] | remove <id> | validate <path> | sync [--force] [--ttl-seconds <n>] (--force re-pins every registered pack) | bundle <dir> --out <file.tgz> | explain | test-guard <path> (--command <cmd> | --write <file>)',
+    usage: 'list | bootstrap [--apply] [--include <id,...>] [--exclude <id,...>] [--id <pack-id>] [--no-baseline] [--no-mine] | migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all] | promote <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--keep-executables] | add-rule <pack-id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--ratchet <mode>] [--locked] | init <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>] | add <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust] | remove <id> | validate <path> | sync [--force] [--ttl-seconds <n>] (--force re-pins every registered pack) | bundle <dir> --out <file.tgz> | explain | test-guard <path> (--command <cmd> | --write <file>)',
     options: {
       scope: option, extends: repeated, out: option, id: option, sha256: option, header: repeated,
       'match-repo': repeated, 'match-org': repeated, trust: flag,
       force: flag, 'ttl-seconds': option, command: option, write: option,
-      apply: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'no-mine': flag,
+      apply: flag, all: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'no-mine': flag,
       to: option, 'keep-executables': flag,
       pattern: option, regex: flag, files: repeated, reason: option, message: option, fix: option,
       ratchet: option, severity: option, locked: flag,
@@ -450,7 +458,7 @@ function doctorOptions(args: Invocation) {
   const mode = pstackOverride(args);
   const svegaBin = args.value('svega-bin');
   return {
-    cwd: args.cwd, env: args.env, svegaRoot,
+    cwd: args.cwd, env: args.env, svegaRoot, currentVersion: cliVersion(),
     ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
     ...(mode === undefined ? {} : { pstackMode: mode }),
     ...(svegaBin === undefined ? {} : { svegaBin }),
@@ -509,10 +517,12 @@ async function init(args: Invocation): Promise<number> {
   const configPath = join(args.configDir, 'config.json');
   const { config } = await loadSvegaConfig(configPath);
   const selectedPreset = args.value('preset');
+  const currentVersion = cliVersion();
   const updated = {
     ...config,
     pstack: { mode: pstackOverride(args) ?? config.pstack.mode },
     policyPreset: selectedPreset === undefined ? config.policyPreset : preset(selectedPreset),
+    lastInitVersion: currentVersion,
   };
   const harnesses = detectInstalledHarnesses(args.home, args.env);
   const agentsPath = join(args.configDir, 'agents.json');
@@ -537,7 +547,7 @@ async function init(args: Invocation): Promise<number> {
   await saveAgentRoutingConfig(routing, agentsPath);
   const svegaBin = args.value('svega-bin');
   const installed = await installHarnesses({
-    harnesses, homeDir: args.home, env: args.env, svegaRoot,
+    harnesses, homeDir: args.home, env: args.env, svegaRoot, currentVersion,
     ...(svegaBin === undefined ? {} : { svegaBin }),
   });
   const doctor = await inspectDoctor(args);
@@ -833,7 +843,7 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
 }
 
 function mergeResolvedPolicy(entries: readonly PolicyPackEntry[], policyPreset: PolicyPreset) {
-  const merged = mergePolicyPacks(entries, { policyPreset });
+  const merged = mergePolicyPacks(entries, { policyPreset, currentVersion: cliVersion() });
   return {
     ...merged,
     workflows: merged.workflows.map((workflow) => ({
@@ -869,17 +879,6 @@ async function assertWritableIfExists(path: string): Promise<void> {
   if (info === undefined) return;
   if (info.isDirectory()) throw new Error(`Expected a file but found a directory at ${path}`);
   await access(path, constants.W_OK);
-}
-
-function parseBootstrapState(raw: unknown): BootstrapState | undefined {
-  if (!isRecord(raw) || raw.version !== 1 || typeof raw.packId !== 'string' || !isRecord(raw.applied)) return undefined;
-  const applied: Record<string, { readonly appliedAt: string }> = {};
-  for (const [key, entry] of Object.entries(raw.applied)) {
-    if (isRecord(entry) && typeof entry.appliedAt === 'string') {
-      applied[key] = { appliedAt: entry.appliedAt };
-    }
-  }
-  return { version: 1, packId: raw.packId, applied };
 }
 
 async function allRepoWorktreeRoots(root: string): Promise<readonly string[]> {
@@ -1018,10 +1017,12 @@ async function packBootstrap(args: Invocation): Promise<number> {
   };
 
   const now = new Date().toISOString();
+  const currentVersion = cliVersion();
   const built = buildBootstrapManifest(proposal, selection, {
     ...(existing === undefined ? {} : { existing }),
     ...(applied === undefined ? {} : { applied }),
     now,
+    bootstrapVersion: currentVersion,
   });
 
   if (!apply) {
@@ -1077,7 +1078,10 @@ async function packBootstrap(args: Invocation): Promise<number> {
     && isTrustedSource(packDir, currentTrustStore);
 
   let sha256 = currentDirSha ?? '';
-  if (!alreadyCoherent) {
+  if (alreadyCoherent && applied?.bootstrapVersion !== currentVersion) {
+    await assertWritableIfExists(statePath);
+    await writeJsonAtomic(statePath, built.state);
+  } else if (!alreadyCoherent) {
     let stagingDir: string | undefined;
     let createdPackDir = false;
     let modifiedManifest = false;
@@ -1403,11 +1407,273 @@ async function packAddRule(args: Invocation, operand: string | undefined): Promi
   return 0;
 }
 
+async function applyPackManifestMigration(
+  args: Invocation,
+  packDir: string,
+  manifestPath: string,
+  registryPath: string,
+  registrations: readonly PackRegistration[],
+  registration: PackRegistration | undefined,
+  migratedManifest: PolicyPackManifest,
+  repoRootPath: string | undefined,
+): Promise<{ readonly sha256: string; readonly nextRegistrations: readonly PackRegistration[] }> {
+  const pathsToProtect = registration === undefined ? [manifestPath] : [manifestPath, registryPath];
+  await assertStatePaths(args, pathsToProtect);
+  if (repoRootPath !== undefined) await assertOutsideAllWorktrees(repoRootPath, ...pathsToProtect);
+  if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
+    throw new Error(`In-repo pack ${registration?.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
+  }
+
+  const [prevManifestBytes, prevRegistryBytes] = await Promise.all([
+    readBytesIfExists(manifestPath),
+    registration === undefined ? undefined : readBytesIfExists(registryPath),
+  ]);
+  let modifiedManifest = false;
+  let modifiedRegistry = false;
+  try {
+    await assertWritableIfExists(manifestPath);
+    await writeJsonAtomic(manifestPath, migratedManifest);
+    modifiedManifest = true;
+    const sha256 = await computeDirectorySha256(packDir);
+    if (registration === undefined) {
+      return { sha256, nextRegistrations: registrations };
+    }
+    const now = new Date().toISOString();
+    const nextRegistrations = registrations.map((entry) =>
+      entry.id === registration.id ? { ...entry, sha256, lastSyncedAt: now } : entry,
+    );
+    await assertWritableIfExists(registryPath);
+    await savePackRegistry(nextRegistrations, registryPath);
+    modifiedRegistry = true;
+    return { sha256, nextRegistrations };
+  } catch (error) {
+    if (modifiedRegistry) await restoreBytesOrRemove(registryPath, prevRegistryBytes);
+    if (modifiedManifest) await restoreBytesOrRemove(manifestPath, prevManifestBytes);
+    throw error;
+  }
+}
+
+async function packMigrate(args: Invocation, operand: string | undefined): Promise<number> {
+  const apply = args.flag('apply');
+  const explicitRepos = splitCommaValues(args.list('match-repo'));
+  const explicitRepo = explicitRepos[0];
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  const detectedIdentity = root === undefined ? undefined : await readBootstrapRepoIdentity(root);
+  const defaultRepoIdentity = detectedIdentity === undefined
+    ? undefined
+    : detectedIdentity.org !== undefined
+      ? `${detectedIdentity.org}/${detectedIdentity.name}`
+      : detectedIdentity.name;
+  const repoIdentityValue = explicitRepo ?? defaultRepoIdentity;
+  const registryPath = join(args.configDir, 'packs.json');
+
+  if (operand !== undefined) {
+    const registrations = await loadPackRegistry(registryPath);
+    let registration = registrations.find((entry) => entry.id === operand);
+    let packDir: string;
+    if (registration !== undefined) {
+      const parsed = parsePackSource(registration.source, root ?? args.cwd);
+      if (parsed.kind !== 'file') {
+        throw new Error(
+          parsed.kind === 'in-repo'
+            ? `In-repo pack ${registration.id} cannot be rewritten by Vega; edit it in the repository.`
+            : `Remote pack ${registration.id} (${registration.source}) cannot be migrated in place; update the remote source and run svega pack sync.`,
+        );
+      }
+      packDir = await realpath(parsed.path);
+    } else {
+      const resolvedOperand = resolve(args.cwd, operand);
+      const realOperand = await realpath(resolvedOperand);
+      packDir = (await lstat(realOperand)).isDirectory() ? realOperand : dirname(realOperand);
+      for (const entry of registrations) {
+        const parsed = parsePackSource(entry.source, root ?? args.cwd);
+        if (parsed.kind === 'file' || parsed.kind === 'in-repo') {
+          const entryReal = await realpath(parsed.path).catch(() => undefined);
+          if (entryReal === packDir) {
+            registration = entry;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!(await lstat(packDir)).isDirectory()) {
+      throw new Error(`Pack path must be a local directory: ${packDir}`);
+    }
+    const manifestPath = join(packDir, 'svega-pack.json');
+    if (apply) {
+      await assertStatePaths(args, registration === undefined ? [manifestPath] : [manifestPath, registryPath]);
+      if (root !== undefined) await assertOutsideAllWorktrees(root, manifestPath);
+      if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
+        throw new Error(`In-repo pack ${registration?.id ?? operand} cannot be rewritten by Vega; edit it in the repository.`);
+      }
+    }
+
+    if (registration !== undefined) {
+      if (registration.sha256 === undefined) {
+        throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
+      }
+      const currentSha = await computeDirectorySha256(packDir);
+      const expectedSha = registration.sha256.toLowerCase();
+      if (currentSha !== expectedSha) {
+        throw new Error(
+          `SHA-256 mismatch for pack ${registration.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+        );
+      }
+    }
+
+    const rawManifest = await readJsonIfExists(manifestPath);
+    if (rawManifest === undefined) throw new Error(`Missing pack manifest: ${manifestPath}`);
+    const migrated = migratePackManifest(rawManifest, {
+      ...(repoIdentityValue === undefined ? {} : { repoIdentity: repoIdentityValue }),
+    });
+
+    if (!apply) {
+      const lines = migrated.changed
+        ? [
+          `Migration plan for pack ${migrated.packId} (v${migrated.fromVersion} -> v${migrated.toVersion})`,
+          ...migrated.changes.map((change) => `  + ${change}`),
+          `next: svega pack migrate ${operand} --apply${explicitRepo === undefined ? '' : ` --match-repo ${explicitRepo}`}`,
+        ]
+        : [
+          `Pack ${migrated.packId} is already up to date (v${migrated.toVersion}).`,
+          'next: none — pack is up to date',
+        ];
+      args.print({ dryRun: true, ...migrated }, lines.join('\n'));
+      return 0;
+    }
+
+    let sha256: string | undefined;
+    if (migrated.changed) {
+      const applied = await applyPackManifestMigration(
+        args, packDir, manifestPath, registryPath, registrations, registration, migrated.manifest, root,
+      );
+      sha256 = applied.sha256;
+    }
+    const lines = migrated.changed
+      ? [
+        `Migrated pack ${migrated.packId} (v${migrated.fromVersion} -> v${migrated.toVersion})`,
+        ...migrated.changes.map((change) => `  + ${change}`),
+        ...(sha256 === undefined ? [] : [`  sha256: ${sha256}`]),
+        'next: svega check',
+      ]
+      : [
+        `Pack ${migrated.packId} is already up to date (v${migrated.toVersion}).`,
+        'next: none — pack is up to date',
+      ];
+    args.print({ dryRun: false, applied: migrated.changed, ...(sha256 === undefined ? {} : { sha256 }), ...migrated }, lines.join('\n'));
+    return 0;
+  }
+
+  const state = await inspectUpgradeState({
+    cwd: args.cwd,
+    env: args.env,
+    svegaRoot,
+    currentVersion: cliVersion(),
+    allPacks: args.flag('all'),
+    skipHarnesses: true,
+    skipBootstrap: true,
+    ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
+  });
+
+  if (state.packs.length === 0) {
+    args.print({ dryRun: !apply, results: [], skipped: [] }, 'No matching registered policy packs.\nnext: none');
+    return 0;
+  }
+
+  const results: { readonly packId: string; readonly changed: boolean; readonly changes: readonly string[]; readonly sha256?: string }[] = [];
+  const skipped: { readonly packId: string; readonly reason: string; readonly error?: boolean }[] = [];
+  let registrations = await loadPackRegistry(registryPath);
+  let hadError = false;
+
+  for (const inspected of state.packs) {
+    const id = inspected.registration.id;
+    if (inspected.pinMismatchError !== undefined) {
+      hadError = true;
+      skipped.push({ packId: id, reason: inspected.pinMismatchError, error: true });
+      continue;
+    }
+    if (inspected.kind !== 'local-external' || inspected.localPath === undefined) {
+      const reason = inspected.skipReason ?? (inspected.kind === 'remote'
+        ? 'Remote pack cannot be migrated in place; run svega pack sync.'
+        : 'In-repo pack cannot be rewritten by Vega; edit it in the repository.');
+      skipped.push({ packId: id, reason });
+      continue;
+    }
+    const manifestPath = join(inspected.localPath, 'svega-pack.json');
+    if (inspected.rawManifest === undefined) {
+      hadError = true;
+      skipped.push({ packId: id, reason: `Missing or unreadable manifest at ${manifestPath}`, error: true });
+      continue;
+    }
+    let migrated;
+    const batchRepoIdentity = explicitRepo ?? (args.flag('all') ? undefined : defaultRepoIdentity);
+    try {
+      migrated = migratePackManifest(inspected.rawManifest, {
+        ...(batchRepoIdentity === undefined ? {} : { repoIdentity: batchRepoIdentity }),
+      });
+    } catch (error) {
+      hadError = true;
+      skipped.push({ packId: id, reason: error instanceof Error ? error.message : String(error), error: true });
+      continue;
+    }
+    if (!apply) {
+      results.push({ packId: migrated.packId, changed: migrated.changed, changes: migrated.changes });
+      continue;
+    }
+    if (migrated.changed) {
+      if (inspected.registration.sha256 === undefined) {
+        hadError = true;
+        skipped.push({ packId: id, reason: `Pack ${id} requires a SHA-256 pin. Run: svega pack sync`, error: true });
+        continue;
+      }
+      const currentSha = await computeDirectorySha256(inspected.localPath);
+      const expectedSha = inspected.registration.sha256.toLowerCase();
+      if (currentSha !== expectedSha) {
+        hadError = true;
+        skipped.push({
+          packId: id,
+          reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+          error: true,
+        });
+        continue;
+      }
+      const applied = await applyPackManifestMigration(
+        args, inspected.localPath, manifestPath, registryPath, registrations, inspected.registration, migrated.manifest, root,
+      );
+      registrations = applied.nextRegistrations;
+      results.push({ packId: migrated.packId, changed: true, changes: migrated.changes, sha256: applied.sha256 });
+    } else {
+      results.push({ packId: migrated.packId, changed: false, changes: [] });
+    }
+  }
+
+  const changedCount = results.filter((entry) => entry.changed).length;
+  const next = hadError
+    ? (skipped.some((entry) => entry.reason.includes('pack sync --force')) ? 'svega pack sync --force' : 'svega doctor')
+    : !apply && changedCount > 0
+      ? `svega pack migrate --apply${args.flag('all') ? ' --all' : ''}`
+      : changedCount > 0
+        ? 'svega check'
+        : 'none — packs are up to date';
+  const lines = [
+    apply ? `Pack migration applied (${changedCount} updated, ${skipped.length} skipped)` : `Pack migration preview (${changedCount} to update, ${skipped.length} skipped)`,
+    ...results.map((entry) => entry.changed
+      ? `  ${entry.packId}: ${entry.changes.join('; ')}`
+      : `  ${entry.packId}: up to date`),
+    ...skipped.map((entry) => `  ${entry.error ? 'REFUSED' : 'SKIPPED'} ${entry.packId}: ${entry.reason}`),
+    `next: ${next}`,
+  ];
+  args.print({ dryRun: !apply, results, skipped, next }, lines.join('\n'));
+  return apply && hadError ? 1 : 0;
+}
+
 async function pack(args: Invocation): Promise<number> {
   const [action = 'list', operand] = args.positionals;
   const registryPath = join(args.configDir, 'packs.json');
   const registries = () => loadPackRegistry(registryPath);
   if (action === 'bootstrap') return packBootstrap(args);
+  if (action === 'migrate') return packMigrate(args, operand);
   if (action === 'promote') return packPromote(args, operand);
   if (action === 'add-rule') return packAddRule(args, operand);
   if (action === 'list') {
@@ -1486,7 +1752,7 @@ async function pack(args: Invocation): Promise<number> {
     const command = args.value('command');
     const write = args.value('write');
     if ((command === undefined) === (write === undefined)) throw new Error('Choose either --command or --write');
-    const policy = mergePolicyPacks([{ manifest, source, packDir }]);
+    const policy = mergePolicyPacks([{ manifest, source, packDir }], { currentVersion: cliVersion() });
     const verdict = command === undefined
       ? evaluateWritePath(resolve(args.cwd, required(write, '--write')), policy, root)
       : evaluateBashCommand(command, policy);
@@ -1633,7 +1899,7 @@ async function context(args: Invocation): Promise<number> {
     conventions: { files: extensions.conventions, summary: buildConventionSummary(root, extensions.conventions) },
     repoSkills: discoverRepoSkills(root),
     extensions,
-    harnesses: inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot }),
+    harnesses: inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot, currentVersion: cliVersion() }),
     routing,
     orchestrators,
     execution,
@@ -4076,7 +4342,7 @@ async function install(args: Invocation): Promise<number> {
     : selected.length ? [...new Set(selected.map((value) => choose(value, ALL_HARNESSES, 'Harness')))]
     : detectInstalledHarnesses(args.home, args.env);
   const svegaBin = args.value('svega-bin');
-  const options = { harnesses, homeDir: args.home, env: args.env, svegaRoot, dryRun,
+  const options = { harnesses, homeDir: args.home, env: args.env, svegaRoot, dryRun, currentVersion: cliVersion(),
     ...(svegaBin === undefined ? {} : { svegaBin }) };
   if (!dryRun) await assertHarnessPaths(args);
   const statuses = await (uninstall ? uninstallHarnesses : installHarnesses)(options);
@@ -4204,7 +4470,17 @@ async function hookSessionStart(args: Invocation): Promise<number> {
       const repo = await repository(args, root);
       const resolved = await resolvePolicy(args, repo, undefined, undefined, true);
       const readiness = readinessFor(repo, resolved, undefined, []);
-      return readiness.level === 'bare' ? SESSION_START_NUDGE_LINE : undefined;
+      if (readiness.level === 'bare') return SESSION_START_NUDGE_LINE;
+      const version = cliVersion();
+      const initDrift = repo.global.source === 'file' && repo.global.config.lastInitVersion !== version;
+      const harnessStatuses = inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot, currentVersion: version });
+      const harnessesOutdated = harnessStatuses.some((harnessStatus) =>
+        harnessStatus.detected && (!harnessStatus.hookInstalled || harnessStatus.skillsInstalled === 0
+          || (harnessStatus.staleSkills?.length ?? 0) > 0 || (harnessStatus.retiredSkills?.length ?? 0) > 0));
+      if (initDrift || harnessesOutdated) {
+        return `Vega upgraded to ${version}; run svega upgrade to refresh hooks, skills, and packs.`;
+      }
+      return undefined;
     };
     const line = await Promise.race([evaluate(), timeout]);
     return emit(line);
@@ -4458,14 +4734,312 @@ async function readWorkItemsReadOnly(args: Invocation): Promise<readonly WorkIte
   }
 }
 
+async function upgrade(args: Invocation): Promise<number> {
+  const apply = args.flag('apply');
+  const allPacks = args.flag('all-packs');
+  const noBootstrap = args.flag('no-bootstrap');
+  const noHarnesses = args.flag('no-harnesses');
+  const svegaBin = args.value('svega-bin');
+  const currentVersion = cliVersion();
+
+  const state = await inspectUpgradeState({
+    cwd: args.cwd,
+    env: args.env,
+    svegaRoot,
+    currentVersion,
+    allPacks,
+    skipHarnesses: noHarnesses,
+    skipBootstrap: noBootstrap,
+    ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
+    ...(svegaBin === undefined ? {} : { svegaBin }),
+  });
+
+  if (!apply) {
+    args.print(state.plan, formatUpgradePlanText(state.plan));
+    return 0;
+  }
+
+  const applied: UpgradeAction[] = [];
+  const skipped: UpgradeAction[] = [];
+  let baselineReminder = false;
+  let hadError = false;
+  const now = new Date().toISOString();
+
+  const detectedHarnesses = state.harnesses.filter((item) => item.detected);
+  const initDrift = state.configSource === 'file' && state.config.lastInitVersion !== currentVersion;
+  const harnessesOutdated = detectedHarnesses.some((item) =>
+    !item.hookInstalled || item.skillsInstalled === 0
+    || (item.staleSkills?.length ?? 0) > 0 || (item.retiredSkills?.length ?? 0) > 0,
+  );
+
+  if (!noHarnesses) {
+    if ((harnessesOutdated || initDrift) && detectedHarnesses.length > 0) {
+      await assertHarnessPaths(args);
+      const harnessNames = detectedHarnesses.map(({ harness }) => harness);
+      await installHarnesses({
+        harnesses: harnessNames,
+        homeDir: args.home,
+        env: args.env,
+        svegaRoot,
+        currentVersion,
+        ...(svegaBin === undefined ? {} : { svegaBin }),
+      });
+      applied.push({
+        kind: 'refresh-harnesses',
+        target: harnessNames.join(', '),
+        summary: `Refreshed hooks and skills for ${harnessNames.join(', ')}`,
+      });
+    }
+    if (initDrift || (harnessesOutdated && state.config.lastInitVersion !== currentVersion)) {
+      await assertStatePaths(args, [state.configPath]);
+      await saveSvegaConfig({ ...state.config, lastInitVersion: currentVersion }, state.configPath);
+      applied.push({
+        kind: 'update-init-version',
+        target: 'config.json',
+        summary: `Recorded lastInitVersion ${currentVersion} in config.json`,
+      });
+    }
+  } else if (initDrift || harnessesOutdated) {
+    skipped.push({
+      kind: 'skip',
+      target: 'harnesses',
+      summary: 'Skipped harness and init-version refresh',
+      reason: '--no-harnesses specified',
+    });
+  }
+
+  const registryPath = join(args.configDir, 'packs.json');
+  let registrations = await loadPackRegistry(registryPath);
+
+  for (const inspected of state.packs) {
+    const id = inspected.registration.id;
+    if (inspected.pinMismatchError !== undefined) {
+      hadError = true;
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Refused tampered pack ${id}`,
+        reason: inspected.pinMismatchError,
+      });
+      continue;
+    }
+    const minVersionFinding = inspected.findings.find((finding) => finding.code === 'pack-min-version-unsatisfied');
+    if (minVersionFinding !== undefined) {
+      hadError = true;
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Skipped pack ${id}`,
+        reason: minVersionFinding.message,
+      });
+      continue;
+    }
+    if (inspected.kind !== 'local-external' || inspected.localPath === undefined) {
+      const reason = inspected.skipReason ?? (inspected.kind === 'remote'
+        ? 'Remote pack is never rewritten in place; run svega pack sync to refresh.'
+        : 'In-repo pack is never rewritten by Vega; update it in the repository.');
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Skipped ${inspected.kind} pack ${id}`,
+        reason,
+      });
+      continue;
+    }
+
+    if (inspected.registration.sha256 === undefined) {
+      hadError = true;
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Refused unpinned pack ${id}`,
+        reason: `Pack ${id} requires a SHA-256 pin. Run: svega pack sync`,
+      });
+      continue;
+    }
+    const currentSha = await computeDirectorySha256(inspected.localPath);
+    const expectedSha = inspected.registration.sha256.toLowerCase();
+    if (currentSha !== expectedSha) {
+      hadError = true;
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Refused tampered pack ${id}`,
+        reason: `SHA-256 mismatch for pack ${id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+      });
+      continue;
+    }
+
+    const manifestPath = join(inspected.localPath, 'svega-pack.json');
+    if (inspected.rawManifest === undefined) {
+      hadError = true;
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Skipped pack ${id}`,
+        reason: `Missing manifest at ${manifestPath}`,
+      });
+      continue;
+    }
+
+    let migrated;
+    const upgradeRepoIdentity = allPacks ? undefined : state.repoIdentity;
+    try {
+      migrated = migratePackManifest(inspected.rawManifest, {
+        ...(upgradeRepoIdentity === undefined ? {} : { repoIdentity: upgradeRepoIdentity }),
+      });
+    } catch (error) {
+      hadError = true;
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Skipped malformed pack ${id}`,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    let nextManifest = migrated.manifest;
+    const didMigrate = migrated.changed;
+    let didBootstrap = false;
+    let bootstrapWritten: readonly string[] = [];
+    let nextBootstrapState: BootstrapState | undefined;
+    let bootstrapStatePath: string | undefined;
+
+    const effectiveScope = inspected.registration.scope ?? nextManifest.scope;
+    if (
+      !noBootstrap
+      && state.inRepo
+      && state.repoInfo !== undefined
+      && effectiveScope === 'project'
+      && isValidBootstrapPackId(nextManifest.id)
+    ) {
+      const statePath = join(args.configDir, 'bootstrap', `${nextManifest.id}.json`);
+      const existingState = inspected.bootstrapState
+        ?? parseBootstrapState(await readJsonIfExists(statePath).catch(() => undefined));
+      const proposal = scanRepository({
+        worktreeRoot: state.worktreeRoot,
+        repo: state.repoInfo,
+        existing: nextManifest,
+        ...(existingState === undefined ? {} : { applied: existingState }),
+        pstackEnabled: state.pstackEnabled,
+        packId: nextManifest.id,
+      });
+      const existingRepos = nextManifest.match?.repos;
+      const bootstrapCompatible = allPacks
+        ? existingRepos !== undefined && existingRepos.length > 0
+          && proposal.repo.matchRepos.some((repoName) => existingRepos.includes(repoName))
+        : existingRepos === undefined || existingRepos.length === 0
+          || proposal.repo.matchRepos.some((repoName) => existingRepos.includes(repoName));
+      if (bootstrapCompatible) {
+        const built = buildBootstrapManifest(proposal, { include: [], exclude: [] }, {
+          existing: nextManifest,
+          ...(existingState === undefined ? {} : { applied: existingState }),
+          now,
+          bootstrapVersion: currentVersion,
+        });
+        if (built.written.length > 0) {
+          nextManifest = built.manifest;
+          didBootstrap = true;
+          bootstrapWritten = built.written;
+          nextBootstrapState = built.state;
+          bootstrapStatePath = statePath;
+          if (built.written.some((itemId) => itemId.startsWith('check:') || itemId.startsWith('test:'))) {
+            baselineReminder = true;
+          }
+        } else if (existingState !== undefined && existingState.bootstrapVersion !== currentVersion) {
+          nextBootstrapState = built.state;
+          bootstrapStatePath = statePath;
+        }
+      }
+    }
+
+    if (didMigrate || didBootstrap || nextBootstrapState !== undefined) {
+      const protectedPaths = bootstrapStatePath === undefined
+        ? [manifestPath, registryPath]
+        : [manifestPath, registryPath, bootstrapStatePath];
+      await assertStatePaths(args, protectedPaths);
+      if (state.inRepo) await assertOutsideAllWorktrees(state.worktreeRoot, ...protectedPaths);
+
+      const [prevManifestBytes, prevRegistryBytes, prevStateBytes] = await Promise.all([
+        readBytesIfExists(manifestPath),
+        readBytesIfExists(registryPath),
+        bootstrapStatePath === undefined ? undefined : readBytesIfExists(bootstrapStatePath),
+      ]);
+      let modifiedManifest = false;
+      let modifiedRegistry = false;
+      let modifiedState = false;
+      try {
+        if (didMigrate || didBootstrap) {
+          await assertWritableIfExists(manifestPath);
+          await writeJsonAtomic(manifestPath, nextManifest);
+          modifiedManifest = true;
+          const newSha = await computeDirectorySha256(inspected.localPath);
+          registrations = registrations.map((entry) =>
+            entry.id === id ? { ...entry, sha256: newSha, lastSyncedAt: now } : entry,
+          );
+          await assertWritableIfExists(registryPath);
+          await savePackRegistry(registrations, registryPath);
+          modifiedRegistry = true;
+        }
+        if (nextBootstrapState !== undefined && bootstrapStatePath !== undefined) {
+          await assertWritableIfExists(bootstrapStatePath);
+          await writeJsonAtomic(bootstrapStatePath, nextBootstrapState);
+          modifiedState = true;
+        }
+      } catch (error) {
+        if (modifiedState && bootstrapStatePath !== undefined) await restoreBytesOrRemove(bootstrapStatePath, prevStateBytes);
+        if (modifiedRegistry) await restoreBytesOrRemove(registryPath, prevRegistryBytes);
+        if (modifiedManifest) await restoreBytesOrRemove(manifestPath, prevManifestBytes);
+        throw error;
+      }
+
+      if (didMigrate) {
+        applied.push({
+          kind: 'migrate-pack',
+          target: id,
+          summary: migrated.changes.join('; '),
+        });
+      }
+      if (didBootstrap) {
+        applied.push({
+          kind: 'refresh-bootstrap',
+          target: id,
+          summary: `Applied ${bootstrapWritten.join(', ')} to ${id}`,
+        });
+      }
+    }
+  }
+
+  const next = hadError
+    ? (skipped.some((action) => action.reason?.includes('pack sync --force'))
+      ? 'svega pack sync --force'
+      : 'npm install -g @sendatz/vega@latest')
+    : baselineReminder
+      ? 'svega baseline --update'
+      : applied.length > 0
+        ? 'svega doctor'
+        : 'none — Vega is up to date';
+
+  const result = { currentVersion, applied, skipped, baselineReminder, next };
+  args.print(result, formatUpgradeApplyText(result));
+  return hadError ? 1 : 0;
+}
+
 async function status(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const hasBase = await execGit(repo.root, ['rev-parse', '--verify', 'HEAD^{commit}']).then(() => true, () => false);
-  const [resolved, changed, fleetItems, workItems] = await Promise.all([
+  const [resolved, changed, fleetItems, workItems, upgradeState] = await Promise.all([
     resolvePolicy(args, repo),
     hasBase ? computeChangedScope(repo.root) : undefined,
     readFleetItemsReadOnly(args),
     readWorkItemsReadOnly(args),
+    inspectUpgradeState({
+      cwd: repo.root,
+      env: args.env,
+      svegaRoot,
+      currentVersion: cliVersion(),
+      ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
+    }),
   ]);
   const readiness = readinessFor(repo, resolved, undefined, changed?.changedFiles ?? []);
   const openWork = workItems.filter(isOpenWorkItem);
@@ -4500,6 +5074,14 @@ async function status(args: Invocation): Promise<number> {
       const extra = openSummary.length - shown.length;
       return `  Open   ${openSummary.length} ${openSummary.length === 1 ? 'item' : 'items'}: ${shown.join(', ')}${extra > 0 ? `, and ${extra} more` : ''}`;
     })();
+  const upgradePlan = upgradeState.plan;
+  const upgradeLines = upgradePlan.upToDate
+    ? []
+    : (() => {
+      const count = upgradePlan.findings.length;
+      const runHint = upgradePlan.next === 'svega upgrade --apply' ? 'svega upgrade' : upgradePlan.next;
+      return [`  Upgrade  ${count} ${count === 1 ? 'item' : 'items'} behind v${upgradePlan.currentVersion} — run ${runHint}`];
+    })();
 
   const data = {
     repo: {
@@ -4510,6 +5092,7 @@ async function status(args: Invocation): Promise<number> {
     },
     readiness,
     open: openSummary,
+    upgrade: upgradePlan,
     next,
   };
   const text = [
@@ -4518,6 +5101,7 @@ async function status(args: Invocation): Promise<number> {
     ...skippedLines,
     ...ungatedLines,
     openLine,
+    ...upgradeLines,
     `  Next   ${next}`,
   ].join('\n');
   args.print(data, text);
@@ -4528,10 +5112,11 @@ function updatesConfig(command: keyof typeof commands, args: Invocation): boolea
   const [action] = args.positionals;
   switch (command) {
     case 'init': return !args.flag('dry-run');
+    case 'upgrade': return args.flag('apply');
     case 'config': return action === 'set' || action === 'add-resolver' || action === 'remove-resolver';
     case 'trust': return action === 'approve' || action === 'revoke' || action === 'add-source' || action === 'remove-source';
     case 'pack': return action === 'add' || action === 'remove' || action === 'sync' || action === 'add-rule'
-      || (action === 'bootstrap' && args.flag('apply'));
+      || ((action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
     case 'agents': return action !== undefined && action !== 'list';
     case 'scope': return action !== undefined && action !== 'show';
     case 'extend': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
@@ -4578,6 +5163,7 @@ async function runCommand(command: keyof typeof commands, args: Invocation): Pro
     case 'scope': return scope(args);
     case 'extend': return extend(args);
     case 'install': return install(args);
+    case 'upgrade': return upgrade(args);
     case 'hook': return hook(args);
     case 'orchestrators': return orchestrators(args);
     case 'baseline': return baseline(args);

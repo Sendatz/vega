@@ -20,6 +20,7 @@
 **Start**
 - `config`: Show or change user settings
 - `install`: Install or remove guards and skills for chosen harnesses
+- `upgrade`: Detect and apply harness, skill, and policy pack upgrades
 - `help`: Show commands
 
 **Gate**
