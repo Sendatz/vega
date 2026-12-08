@@ -234,6 +234,66 @@ export interface ReviewCriterion {
   readonly enforce?: EnforcementLevel;
 }
 
+export interface ModelRequirementSelector {
+  readonly source: 'repository' | 'pack';
+  readonly id: string;
+}
+
+export interface ModelOrigin {
+  readonly source: 'repository' | 'pack';
+  readonly root: string;
+  readonly packId?: string;
+  readonly packScope?: PackLayer;
+}
+
+export interface FormalModelDiagnostic {
+  readonly severity: 'warn' | 'error';
+  readonly path: string;
+  readonly message: string;
+}
+
+export interface FormalModelRoot {
+  readonly origin: ModelOrigin;
+  readonly relativeRoot?: string;
+  readonly explicit: boolean;
+  readonly exists: boolean;
+}
+
+export interface FormalModelCatalogEntry {
+  readonly id: string;
+  readonly origin: ModelOrigin;
+  readonly manifestPath?: string;
+  readonly file: string;
+  readonly relativeFile: string;
+  readonly main?: string;
+  readonly init?: string;
+  readonly step?: string;
+  readonly invariant?: string;
+  readonly witnessTest?: string;
+  readonly bounds?: string;
+  readonly args: readonly string[];
+  readonly coveredFiles: readonly string[];
+  readonly syncedCommitSha?: string;
+  readonly mutantFile?: string;
+  readonly incompleteReasons: readonly string[];
+  readonly diagnostics: readonly FormalModelDiagnostic[];
+}
+
+export interface FormalModelCatalog {
+  readonly roots: readonly FormalModelRoot[];
+  readonly entries: readonly FormalModelCatalogEntry[];
+  readonly diagnostics: readonly FormalModelDiagnostic[];
+  readonly truncated: boolean;
+  readonly truncatedAt?: string;
+}
+
+export interface FormalModelHint {
+  readonly area: string;
+  readonly files: readonly string[];
+  readonly signals: readonly string[];
+  readonly question: string;
+}
+
 export interface PolicyPackManifest {
   readonly version: 1;
   readonly minVegaVersion?: string;
@@ -259,6 +319,8 @@ export interface PolicyPackManifest {
   readonly conventions?: readonly ConventionDefinition[];
   readonly reviewCriteria?: readonly ReviewCriterion[];
   readonly formalDir?: string;
+  readonly repositoryModelDirs?: readonly string[];
+  readonly requiredModelChecks?: readonly ModelRequirementSelector[];
 }
 
 export interface PackRegistration {
@@ -301,6 +363,8 @@ export interface ResolvedPolicySet {
   readonly reviewCriteria: readonly WithOrigin<ReviewCriterion>[];
   readonly lockedRuleIds: readonly string[];
   readonly formalDirs: readonly WithOrigin<{ readonly dir: string }>[];
+  readonly repositoryModelDirs: readonly WithOrigin<{ readonly dir: string }>[];
+  readonly requiredModelChecks: readonly WithOrigin<ModelRequirementSelector>[];
 }
 
 export interface TrustRecord {
@@ -712,7 +776,8 @@ export type ProposalItem =
   | (ProposalBase & { readonly kind: 'review-criterion'; readonly value: ReviewCriterion })
   | (ProposalBase & { readonly kind: 'verify-surface'; readonly value: VerifySurface; readonly verifyConfig?: string })
   | (ProposalBase & { readonly kind: 'skill'; readonly value: SkillExtensionDefinition })
-  | (ProposalBase & { readonly kind: 'mined-rule'; readonly value: MistakeClass });
+  | (ProposalBase & { readonly kind: 'mined-rule'; readonly value: MistakeClass })
+  | (ProposalBase & { readonly kind: 'model-dir'; readonly value: string });
 
 export interface BootstrapProposal {
   readonly version: 1;
@@ -722,6 +787,8 @@ export interface BootstrapProposal {
   readonly items: readonly ProposalItem[];
   readonly instructionCandidates: readonly InstructionCandidate[];
   readonly warnings: readonly string[];
+  readonly models?: FormalModelCatalog;
+  readonly modelHints?: readonly FormalModelHint[];
 }
 
 export interface BootstrapSelection {

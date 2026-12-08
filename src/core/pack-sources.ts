@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
+import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 
 const manifestFile = 'svega-pack.json';
@@ -223,6 +224,26 @@ export function resolvePolicyAsset(base: string, value: string): string {
   return path;
 }
 
+function inspectFormalDirAsset(manifest: PolicyPackManifest, base: string, source: string, manifestOnly = false): void {
+  const formalDir = manifest.formalDir;
+  if (formalDir === undefined) return;
+  try {
+    if (manifestOnly) {
+      throw new Error('A standalone manifest cannot include assets. Validate the pack directory or archive.');
+    }
+    const resolvedBase = realpathSync(base);
+    const expanded = resolvePackPath(formalDir, resolvedBase);
+    const target = resolve(resolvedBase, expanded);
+    if (!isInside(resolvedBase, target)) {
+      throw new Error('Expected a path inside the policy directory');
+    }
+    inspectFormalDirectoryAssets(resolvedBase, relative(resolvedBase, target));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Policy pack ${manifest.id} formalDir ${JSON.stringify(formalDir)} (base ${base}, source ${source}): ${reason}`);
+  }
+}
+
 function inspectPackAssets(manifest: PolicyPackManifest, base: string, source: string, manifestOnly = false): void {
   const config = manifest.verify?.config;
   const assets = [
@@ -241,6 +262,7 @@ function inspectPackAssets(manifest: PolicyPackManifest, base: string, source: s
       throw new Error(`Policy pack ${manifest.id} ${field} ${JSON.stringify(value)} (base ${base}, source ${source}): ${reason}`);
     }
   }
+  inspectFormalDirAsset(manifest, base, source, manifestOnly);
 }
 
 async function resolveProspectivePath(path: string): Promise<string> {
@@ -733,6 +755,7 @@ export async function resolvePackSource(
       if (fresh !== undefined) {
         const packDir = await publishSnapshot(cache, fresh.folder, fresh.treeSha256);
         if (inspectAssets) inspectPackAssets(fresh.manifest, packDir, registration.source, fresh.manifestOnly);
+        else inspectFormalDirAsset(fresh.manifest, packDir, registration.source, fresh.manifestOnly);
         return { packDir, manifest: fresh.manifest, sha256: fresh.sha256, cached: true, fromCache: true };
       }
       ({ payload, cachedSha256 } = await locateRemotePack(location.remote, stage, cache, index, options, registration));
@@ -741,6 +764,7 @@ export async function resolvePackSource(
     if (cachedSha256 !== undefined && prepared.sha256 !== cachedSha256) throw new Error('Cached pack SHA-256 mismatch');
     const packDir = await publishSnapshot(cache, prepared.folder, prepared.treeSha256);
     if (inspectAssets) inspectPackAssets(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
+    else inspectFormalDirAsset(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
     if (index !== undefined && cachedSha256 === undefined) await storeSource(prepared, cache, index, options.nowMs);
     const cached = cachedSha256 !== undefined;
     return { packDir, manifest: prepared.manifest, sha256: prepared.sha256, cached,
@@ -766,6 +790,7 @@ export async function resolvePackSourceReadOnly(
       const sha256 = await computeDirectorySha256(local);
       verifyPin(registration, sha256);
       const manifest = await readPackManifest(local);
+      inspectFormalDirAsset(manifest, local, registration.source, false);
       return { packDir: local, manifest, sha256, cached: true };
     }
     if (local.toLowerCase().endsWith('.json')) {
@@ -773,6 +798,7 @@ export async function resolvePackSourceReadOnly(
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       verifyPin(registration, sha256);
       const manifest = validatePolicyPack(JSON.parse(bytes.toString('utf8')));
+      inspectFormalDirAsset(manifest, dirname(local), registration.source, true);
       return { packDir: dirname(local), manifest, sha256, cached: true };
     }
     const sha256 = await computeFileSha256(local);
@@ -782,6 +808,7 @@ export async function resolvePackSourceReadOnly(
       throw new Error(`Cached snapshot unavailable for archive pack ${registration.id}`);
     }
     const manifest = await readPackManifest(snapshot);
+    inspectFormalDirAsset(manifest, snapshot, registration.source, false);
     return { packDir: snapshot, manifest, sha256, cached: true };
   }
   const index = sourceIndexPath(cache, registration);
@@ -792,5 +819,6 @@ export async function resolvePackSourceReadOnly(
   const sha256 = await computeDirectorySha256(cached.payload.path);
   verifyPin(registration, sha256);
   const manifest = await readPackManifest(cached.payload.path);
+  inspectFormalDirAsset(manifest, cached.payload.path, registration.source, false);
   return { packDir: cached.payload.path, manifest, sha256, cached: true };
 }

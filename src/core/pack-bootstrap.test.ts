@@ -356,3 +356,89 @@ test('buildBootstrapManifest respects kept edits, declined items, --include rest
     /does not match this repository/,
   );
 });
+
+test('scanRepository discovers mixed repo and pack models, offers nondefault model-dir items, supports preview-only modelHints, and applies idempotently', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'svega-bootstrap-models-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  const packFormal = join(dir, 'external-pack', 'formal');
+  mkdirSync(join(repo, 'formal'), { recursive: true });
+  mkdirSync(join(repo, 'specs', 'quint'), { recursive: true });
+  mkdirSync(join(repo, 'src', 'jobs'), { recursive: true });
+  mkdirSync(packFormal, { recursive: true });
+
+  writeFileSync(join(repo, 'formal', 'ledger.qnt'), 'module Ledger {}\n');
+  writeFileSync(join(repo, 'formal', 'ledger.broken.qnt'), 'module Ledger {}\n');
+  writeFileSync(join(repo, 'formal', 'manifest.json'), JSON.stringify([{
+    id: 'ledger-safe',
+    file: 'ledger.qnt',
+    invariant: 'conserved',
+    coveredFiles: ['src/ledger'],
+    syncedCommitSha: 'abcdef1234',
+  }]));
+  writeFileSync(join(repo, 'specs', 'quint', 'queue.qnt'), 'module Queue {}\n');
+  writeFileSync(join(packFormal, 'retry.qnt'), 'module Retry {}\n');
+  writeFileSync(join(packFormal, 'manifest.json'), JSON.stringify([{
+    id: 'retry-once',
+    file: 'retry.qnt',
+    invariant: 'atMostOnce',
+    coveredFiles: ['src/pay/retry.ts'],
+  }]));
+  writeFileSync(
+    join(repo, 'src', 'jobs', 'deliver.ts'),
+    'export function deliver(idempotencyKey: string, maxAttempts: number) { return retry(idempotencyKey, maxAttempts); }\n',
+  );
+
+  const proposal = scanRepository({
+    worktreeRoot: repo,
+    repo: { org: 'acme', name: 'payments' },
+    pstackEnabled: false,
+    packFormalDirs: [{ dir: packFormal, packId: 'team-pack', packScope: 'team' }],
+    modelHints: true,
+  });
+
+  assert.ok(proposal.models);
+  assert.deepEqual(proposal.models.entries.map((entry) => entry.id), ['retry-once', 'ledger-safe', 'queue']);
+  const modelDirItem = proposal.items.find((item) => item.id === 'model-dir:specs-quint');
+  assert.ok(modelDirItem);
+  assert.equal(modelDirItem.tier, 'review');
+  assert.equal(proposal.modelHints?.length, 1);
+  assert.equal(proposal.modelHints?.[0]?.area, 'src/jobs');
+
+  const previewText = formatBootstrapText(proposal, { include: [], exclude: [] });
+  assert.match(previewText, /Models \(advisory inventory\)/);
+  assert.match(previewText, /ledger-safe/);
+  assert.match(previewText, /retry-once/);
+  assert.match(previewText, /model-dir:specs-quint/);
+  assert.match(previewText, /Model hints \(preview only, not written to the pack\)/);
+
+  const applied = buildBootstrapManifest(proposal, { include: ['model-dir:specs-quint'], exclude: [] });
+  assert.deepEqual(applied.manifest.repositoryModelDirs, ['specs/quint']);
+  assert.equal(applied.manifest.minVegaVersion, '0.2.0');
+  assert.equal('modelHints' in applied.manifest, false);
+
+  const secondProposal = scanRepository({
+    worktreeRoot: repo,
+    repo: { org: 'acme', name: 'payments' },
+    existing: applied.manifest,
+    applied: applied.state,
+    pstackEnabled: false,
+  });
+  assert.equal(secondProposal.items.find((item) => item.id === 'model-dir:specs-quint')?.disposition, 'kept');
+  const secondApplied = buildBootstrapManifest(secondProposal, { include: [], exclude: [] }, {
+    existing: applied.manifest,
+    applied: applied.state,
+  });
+  assert.deepEqual(secondApplied.written, []);
+  assert.deepEqual(secondApplied.manifest.repositoryModelDirs, ['specs/quint']);
+
+  const emptyRepo = join(dir, 'empty');
+  mkdirSync(emptyRepo, { recursive: true });
+  const emptyProposal = scanRepository({
+    worktreeRoot: emptyRepo,
+    repo: { org: 'acme', name: 'empty' },
+    pstackEnabled: false,
+  });
+  assert.equal(emptyProposal.models, undefined);
+  assert.doesNotMatch(formatBootstrapText(emptyProposal, { include: [], exclude: [] }), /Models \(advisory inventory\)/);
+});

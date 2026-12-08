@@ -59,6 +59,8 @@ test('checkReproCommandGuard blocks core rules, nested sh -c, and pack blockedCo
     reviewCriteria: [],
     lockedRuleIds: [],
     formalDirs: [],
+    repositoryModelDirs: [],
+    requiredModelChecks: [],
   };
   assert.equal(checkReproCommandGuard(['dropdb', 'prod'], policy).action, 'block');
 });

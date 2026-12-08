@@ -43,7 +43,7 @@ import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSo
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
-import type { PolicyPackEntry } from './core/policy-pack.js';
+import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
 import type { BaselineSnapshot } from './core/ratchet.js';
@@ -76,8 +76,9 @@ import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrus
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
   hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
 import { formatUpgradeApplyText, formatUpgradePlanText } from './core/upgrade.js';
-import type { BootstrapSelection, BootstrapState, ChangedScope, GateSeverity, LandingAction, PackOrigin,
+import type { BootstrapSelection, BootstrapState, ChangedScope, GateSeverity, LandingAction, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
+  ResolvedPolicySet,
   RawCheckOutput, StackId, TestRunMode, UpgradeAction, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
@@ -214,7 +215,7 @@ const commands = {
     primary: true,
   },
   pack: {
-    usage: 'list | generate [--apply] [--include <id,...>] [--exclude <id,...>] [--id <rule-set-id>] [--no-baseline] [--skip-history]\n'
+    usage: 'list | generate [--apply] [--include <id,...>] [--exclude <id,...>] [--id <rule-set-id>] [--no-baseline] [--skip-history] [--model-hints]\n'
       + '       svega pack create <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>]\n'
       + '       svega pack register <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust]\n'
       + '       svega pack unregister <id> | validate <path> | show-active | bundle <dir> --out <file.tgz>\n'
@@ -231,6 +232,7 @@ const commands = {
       'match-repo': repeated, 'match-org': repeated, trust: flag,
       'update-all-checksums': flag, force: flag, 'ttl-seconds': option, command: option, write: option,
       apply: flag, all: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'skip-history': flag, 'no-mine': flag,
+      'model-hints': flag,
       to: option, 'include-checks-tests-and-verify': flag, 'keep-executables': flag,
       pattern: option, regex: flag, files: repeated, reason: option, message: option, fix: option,
       'finding-scope': option, ratchet: option, severity: option, locked: flag,
@@ -944,6 +946,61 @@ async function findCoveringProjectPacks(
   return covered;
 }
 
+async function collectMatchingPackFormalDirs(
+  registrations: readonly PackRegistration[],
+  root: string,
+  matchContext: PackMatchContext,
+  cachePacksDir: string,
+  existing?: { readonly manifest: PolicyPackManifest; readonly packDir: string },
+): Promise<readonly { readonly dir: string; readonly packId?: string; readonly packScope?: PackLayer }[]> {
+  const dirs: { readonly dir: string; readonly packId?: string; readonly packScope?: PackLayer }[] = [];
+  const seen = new Set<string>();
+  const addDir = (dir: string, packId: string, packScope: PackLayer): void => {
+    const resolvedDir = resolve(dir);
+    if (seen.has(resolvedDir)) return;
+    seen.add(resolvedDir);
+    dirs.push({ dir: resolvedDir, packId, packScope });
+  };
+
+  for (const reg of registrations) {
+    try {
+      const resolved = await resolvePackSourceReadOnly(reg, { cachePacksDir, worktreeRoot: root });
+      if (!matchesPack(resolved.manifest, matchContext)) continue;
+      if (resolved.manifest.formalDir !== undefined) {
+        addDir(
+          resolvePolicyAsset(resolved.packDir, resolved.manifest.formalDir),
+          resolved.manifest.id,
+          reg.scope ?? resolved.manifest.scope,
+        );
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (existing !== undefined && existing.manifest.formalDir !== undefined) {
+    try {
+      addDir(
+        resolvePolicyAsset(existing.packDir, existing.manifest.formalDir),
+        existing.manifest.id,
+        existing.manifest.scope,
+      );
+    } catch {
+      // ignore missing/invalid formalDir during preview
+    }
+  }
+
+  return dirs;
+}
+
+function assertRequiredModelChecksSupported(policy: ResolvedPolicySet): void {
+  if (policy.requiredModelChecks.length === 0) return;
+  const list = policy.requiredModelChecks.map((req) => `${req.source}:${req.id}`).join(', ');
+  throw new Error(
+    `Required model checks (${list}) are configured in policy, which requires the model-checking enforcement release. Remove requiredModelChecks or upgrade @sendatz/vega when enforcement is available.`,
+  );
+}
+
 async function readBootstrapRepoIdentity(root: string): Promise<{ readonly org?: string; readonly name: string }> {
   const [pkgRaw, remoteUrl] = await Promise.all([
     readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
@@ -1019,9 +1076,24 @@ async function packBootstrap(args: Invocation): Promise<number> {
   const applied = parseBootstrapState(stateRaw);
   const stack = detectStack(root);
   const cachePaths = resolveCachePaths(stack, computeWorktreeId(root), args.env);
-  const mined = args.flag('skip-history') || args.flag('no-mine')
-    ? []
-    : await mineMistakeClasses({ worktreeRoot: root, cachePaths }).catch(() => []);
+  const matchContext: PackMatchContext = {
+    cwd: root,
+    stack,
+    repoName: repoInfo.name,
+    ...(repoInfo.org === undefined ? {} : { org: repoInfo.org }),
+  };
+  const [mined, packFormalDirs] = await Promise.all([
+    args.flag('skip-history') || args.flag('no-mine')
+      ? Promise.resolve([])
+      : mineMistakeClasses({ worktreeRoot: root, cachePaths }).catch(() => []),
+    collectMatchingPackFormalDirs(
+      registrations,
+      root,
+      matchContext,
+      cachePaths.packsDir,
+      existing === undefined ? undefined : { manifest: existing, packDir },
+    ),
+  ]);
 
   const proposal = scanRepository({
     worktreeRoot: root,
@@ -1031,6 +1103,8 @@ async function packBootstrap(args: Invocation): Promise<number> {
     mined,
     pstackEnabled,
     packId,
+    packFormalDirs,
+    modelHints: args.flag('model-hints'),
   });
 
   const selection: BootstrapSelection = {
@@ -2185,6 +2259,7 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
 
 async function runGate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
   const { profile, cachePaths, outputs, repo, resolved, effectivePreset } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
+  assertRequiredModelChecksSupported(resolved.policy);
   const baselinePath = join(cachePaths.baselineDir, `${profile.baseSha}.json`);
   const baseline = full ? undefined : await loadBaseline(baselinePath);
   const scope = profile.scope;
@@ -4259,13 +4334,22 @@ async function contract(args: Invocation): Promise<number> {
 async function formal(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const resolved = await resolvePolicy(args, repo);
+  assertRequiredModelChecksSupported(resolved.policy);
   const explicit = args.list('dir');
-  const dirs = explicit.length ? explicit.map((dir) => resolve(args.cwd, dir)) : resolved.policy.formalDirs.map(({ dir, origin }) =>
-    policyAsset(dir, origin));
   const specId = args.value('spec') ?? args.positionals[0];
   const cache = resolveCacheRoot(args.env);
   const report = await runFormalChecks({
-    worktreeRoot: repo.root, formalDirs: dirs.length ? dirs : ['formal'],
+    worktreeRoot: repo.root,
+    ...(explicit.length > 0
+      ? { explicitDirs: explicit.map((dir) => resolve(args.cwd, dir)) }
+      : {
+        repositoryModelDirs: resolved.policy.repositoryModelDirs.map((entry) => entry.dir),
+        packFormalDirs: resolved.policy.formalDirs.map(({ dir, origin }) => ({
+          dir: policyAsset(dir, origin),
+          packId: origin.packId,
+          packScope: origin.scope,
+        })),
+      }),
     all: args.flag('all'), verifyMutants: args.flag('verify-mutants'),
     ...(specId === undefined ? {} : { specId }),
     executor: async (command, argsList, root) => {
