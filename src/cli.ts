@@ -5,7 +5,7 @@ import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { parseArgs } from 'node:util';
 import type { ParseArgsOptionsConfig } from 'node:util';
 import { ALL_HARNESSES, detectInstalledHarnesses, harnessHookEvents, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent, parseHookPayload, parseSessionStartCwd, renderHookVerdict, renderSessionStart, scopePolicyForHook } from './adapters/hook-bridge.js';
@@ -44,7 +44,7 @@ import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSo
 import { runPatternAudit } from './core/pattern-audit.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PolicyPackEntry } from './core/policy-pack.js';
-import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
+import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
 import type { BaselineSnapshot } from './core/ratchet.js';
 import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
@@ -741,17 +741,15 @@ async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: strin
   const root = await repoRoot(cwd);
   await assertOutsideWorktree(root, ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json']
     .map((file) => join(args.configDir, file)));
-  const [global, raw, overlay, store, projects, manifest, remote] = await Promise.all([
+  const [global, raw, store, projects, manifest, remote] = await Promise.all([
     loadSvegaConfig(join(args.configDir, 'config.json')),
     readRepoConfigText(root),
-    readRepoOverlayConfig(root),
     loadTrustStore(join(args.configDir, 'trust.json')),
     loadProjectScopeConfig(join(args.configDir, 'projects.json')),
     readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
     execGit(root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
   ]);
-  const snapshot: unknown = raw === undefined ? undefined : JSON.parse(raw);
-  if (!isDeepStrictEqual(snapshot, overlay)) throw new Error('.svega.json changed while being read. Retry the command.');
+  const overlay = raw === undefined ? undefined : parseRepoOverlayConfig(raw, join(root, '.svega.json'));
   const packageName = isRecord(manifest) && typeof manifest.name === 'string' ? manifest.name : undefined;
   const identity = repoIdentity({ root, remoteUrl: remote, ...(packageName === undefined ? {} : { packageName }) });
   const scope = matchWorkspaceScope({

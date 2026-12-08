@@ -160,6 +160,19 @@ function hasRepoOverlayMetadata(
     && (packs === undefined || (Array.isArray(packs) && packs.every((pack) => typeof pack === 'string')));
 }
 
+export function parseRepoOverlayConfig(raw: string, path: string): RepoOverlayConfig {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error(`${path} contains invalid JSON: ${error.message}`, { cause: error });
+    throw error;
+  }
+  const normalized = normalizePolicyPackCapabilities(value, path, repoOverlayMetadata);
+  if (!hasRepoOverlayMetadata(normalized)) throw new Error(`Invalid repository overlay at ${path}.`);
+  return normalized;
+}
+
 export async function readRepoOverlayConfig(worktreeRoot: string): Promise<RepoOverlayConfig | undefined> {
   const path = join(worktreeRoot, '.svega.json');
   const value = await readJson(path);

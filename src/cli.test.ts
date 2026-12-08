@@ -2443,3 +2443,30 @@ test('plain naming core: pack migrate normalizes prerelease aliases idempotently
     },
   });
 });
+
+test('CLI commands load .svega.json overlays with prerelease aliases cleanly from single raw read', async (t) => {
+  const { cwd, home } = fixture(t);
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({
+    guard: {
+      requireLandingVerdict: { enabled: true, branches: ['main'] },
+      patternChecks: [{ id: 'no-bad', pattern: 'FORBIDDEN_TOKEN', reason: 'Do not use' }],
+    },
+    verify: {
+      surfaces: [{ kind: 'cli', launch: 'node ./bin/demo.js', smoke: 'node ./bin/demo.js --help' }],
+    },
+  }, null, 2) + '\n');
+
+  const statusRes = await invoke('status', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(statusRes.code, 0, statusRes.stderr);
+  assert.equal(JSON.parse(statusRes.stdout).readiness.level, 'custom-configured');
+
+  const explainRes = await invoke('pack', 'explain', '--cwd', cwd, '--home', home);
+  assert.equal(explainRes.code, 0, explainRes.stderr);
+  assert.match(explainRes.stdout, /no-bad/);
+  assert.match(explainRes.stdout, /startCommand=node \.\/bin\/demo\.js/);
+
+  writeFileSync(join(cwd, 'bad.ts'), 'export const x = "FORBIDDEN_TOKEN";\n');
+  const checkRes = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(checkRes.code, 1);
+  assert.match(checkRes.stdout, /no-bad/);
+});
