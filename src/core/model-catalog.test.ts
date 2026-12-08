@@ -265,3 +265,25 @@ test('scanModelHints requires two corroborating signals, caps at 3 areas, and ig
   writeFileSync(join(weakRepo, 'src', 'auth', 'retry.ts'), 'export const label = "Retry login";\n');
   assert.deepEqual(scanModelHints(weakRepo), []);
 });
+
+test('discoverModelCatalog rejects symlinked repositoryModelDirs, intermediate symlink escapes, and symlinked formal/', (t) => {
+  const repo = makeTempDir(t, 'svega-model-symlink-repo-');
+  const outside = makeTempDir(t, 'svega-model-symlink-outside-');
+  mkdirSync(join(outside, 'nested'), { recursive: true });
+  writeFileSync(join(outside, 'leaked.qnt'), 'module Leaked {}\n');
+  writeFileSync(join(outside, 'nested', 'deep.qnt'), 'module Deep {}\n');
+
+  symlinkSync(outside, join(repo, 'formal'), process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(outside, join(repo, 'linked-models'), process.platform === 'win32' ? 'junction' : 'dir');
+  mkdirSync(join(repo, 'specs'), { recursive: true });
+  symlinkSync(outside, join(repo, 'specs', 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  const catalog = discoverModelCatalog({
+    worktreeRoot: repo,
+    repositoryModelDirs: ['linked-models', 'specs/linked/nested'],
+  });
+  assert.deepEqual(catalog.entries, []);
+  assert.ok(catalog.diagnostics.some((d) => /must not be a symlink.*formal/i.test(d.message)));
+  assert.ok(catalog.diagnostics.some((d) => /must not be a symlink.*linked-models/i.test(d.message)));
+  assert.ok(catalog.diagnostics.some((d) => /escapes repository root.*specs\/linked\/nested/i.test(d.message)));
+});

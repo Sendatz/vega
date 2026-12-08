@@ -629,9 +629,9 @@ export function discoverModelCatalog(options: DiscoverModelCatalogOptions): Form
     meta?: { readonly packId?: string; readonly packScope?: PackLayer; readonly relativeRoot?: string },
   ): void {
     const resolvedDir = resolve(dirPath);
-    let dirStat;
+    let linkStat;
     try {
-      dirStat = statSync(resolvedDir);
+      linkStat = lstatSync(resolvedDir);
     } catch {
       if (explicit) {
         diagnostics.push({
@@ -655,6 +655,29 @@ export function discoverModelCatalog(options: DiscoverModelCatalogOptions): Form
       return;
     }
 
+    if (source === 'repository' && linkStat.isSymbolicLink()) {
+      diagnostics.push({
+        severity: 'error',
+        path: resolvedDir,
+        message: `Repository model directory must not be a symlink: ${meta?.relativeRoot ?? resolvedDir}`,
+      });
+      return;
+    }
+
+    let dirStat;
+    try {
+      dirStat = statSync(resolvedDir);
+    } catch {
+      if (explicit) {
+        diagnostics.push({
+          severity: 'error',
+          path: resolvedDir,
+          message: `Configured model directory does not exist: ${meta?.relativeRoot ?? resolvedDir}`,
+        });
+      }
+      return;
+    }
+
     if (!dirStat.isDirectory()) {
       if (explicit) {
         diagnostics.push({
@@ -667,6 +690,14 @@ export function discoverModelCatalog(options: DiscoverModelCatalogOptions): Form
     }
 
     const canonical = tryRealpath(resolvedDir) ?? resolvedDir;
+    if (source === 'repository' && !isInsideDir(worktreeReal, canonical)) {
+      diagnostics.push({
+        severity: 'error',
+        path: resolvedDir,
+        message: `Repository model directory escapes repository root: ${meta?.relativeRoot ?? resolvedDir}`,
+      });
+      return;
+    }
     if (seenCanonicalRoots.has(canonical)) return;
     seenCanonicalRoots.add(canonical);
 
