@@ -15,12 +15,15 @@ import {
   computeWorkMetrics,
   createWork,
   defaultWorkStorePath,
+  formatTaskDisplayId,
+  formatTaskStageLabel,
   formatWorkNextText,
   formatWorkStatusText,
   loadWorkStore,
   markLandingPending,
   nextAction,
   reconcile,
+  resolveWorkItem,
   stopWork,
   stuckFindings,
   updateWorkStore,
@@ -43,12 +46,12 @@ type AssertExact<A, B> = IsExact<A, B> extends true ? true : never;
 
 const typeProofs: readonly [
   AssertExact<Extract<WorkItem, { stage: 'merged' }>['landing'], WorkLanding>,
-  AssertExact<Extract<WorkItem, { stage: 'building'; kind: 'bug' }>['repro'], ReproProof>,
-  AssertExact<Extract<WorkItem, { stage: 'gated'; kind: 'bug' }>['repro'], ReproProof>,
-  AssertExact<Extract<WorkItem, { stage: 'verified' }>['gate'], GateProof>,
-  AssertExact<Extract<WorkItem, { stage: 'verified' }>['verdict'], WorkVerdictRef>,
-  AssertExact<Extract<WorkItem, { stage: 'repro-verified' }>['kind'], 'bug'>,
-  AssertExact<'repro' extends keyof Extract<WorkItem, { stage: 'framed'; kind: 'bug' }> ? true : false, false>,
+  AssertExact<Extract<WorkItem, { stage: 'in-progress'; kind: 'bug' }>['repro'], ReproProof>,
+  AssertExact<Extract<WorkItem, { stage: 'checks-passed'; kind: 'bug' }>['repro'], ReproProof>,
+  AssertExact<Extract<WorkItem, { stage: 'review-passed' }>['gate'], GateProof>,
+  AssertExact<Extract<WorkItem, { stage: 'review-passed' }>['verdict'], WorkVerdictRef>,
+  AssertExact<Extract<WorkItem, { stage: 'base-result-recorded' }>['kind'], 'bug'>,
+  AssertExact<'repro' extends keyof Extract<WorkItem, { stage: 'created'; kind: 'bug' }> ? true : false, false>,
 ] = [true, true, true, true, true, true, true];
 void typeProofs;
 
@@ -111,6 +114,7 @@ const FAIL_GATE: GateOutcome = {
 const LANDING: WorkLanding = {
   prNumber: 42,
   mode: 'full',
+  source: 'github',
   mergeCommitSha: MERGE_SHA,
   mergedAt: T5,
 };
@@ -123,21 +127,21 @@ const OFFLINE_EMPTY: WorkObservation = {
 };
 
 function makeItemsByStage() {
-  const framedBug = createWork({ title: 'Fix crash', kind: 'bug', ownerId: 'ana', binding: BINDING, contract: 'no crash' }, 'w1', T0);
-  const framedChange = createWork({ title: 'Add flag', kind: 'change', ownerId: 'ana', binding: BINDING, contract: 'prints flag' }, 'w2', T0);
+  const framedBug = createWork({ title: 'Fix crash', kind: 'bug', ownerId: 'ana', binding: BINDING, contract: 'no crash' }, 'task-1', T0);
+  const framedChange = createWork({ title: 'Add flag', kind: 'change', ownerId: 'ana', binding: BINDING, contract: 'prints flag' }, 'task-2', T0);
   const reproBug = applyRepro(framedBug, FAILING_REPRO_RUN, false, T1);
   const buildingBug = reconcile(reproBug, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, T2).item;
   const buildingChange = reconcile(framedChange, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, T2).item;
   const gatedBug = applyGate(buildingBug, PASS_GATE, T3);
   const gatedChange = applyGate(buildingChange, PASS_GATE, T3);
   const verifiedBug = applyVerdict(gatedBug, {
-    decision: 'pass', prRef: 'work:w1', verifierId: 'ben', headSha: HEAD_SHA, patchId: PATCH_ID, recordedAt: T4,
+    decision: 'pass', prRef: 'work:task-1', verifierId: 'ben', headSha: HEAD_SHA, patchId: PATCH_ID, recordedAt: T4,
   }, T4);
   const verifiedChange = applyVerdict(gatedChange, {
-    decision: 'pass-notes', prRef: 'work:w2', verifierId: 'ben', headSha: HEAD_SHA, patchId: PATCH_ID, recordedAt: T4,
+    decision: 'pass-notes', prRef: 'work:task-2', verifierId: 'ben', headSha: HEAD_SHA, patchId: PATCH_ID, recordedAt: T4,
   }, T4);
   const mergedBug = applyLanding(verifiedBug, LANDING, T5);
-  const stoppedBug = stopWork(framedBug, 'not-reproduced', 'cannot reproduce', T1);
+  const stoppedBug = stopWork(framedBug, 'cannot-reproduce', 'cannot reproduce', T1);
   return {
     framedBug,
     framedChange,
@@ -215,7 +219,7 @@ test('exhaustive transition matrix: every legal pair succeeds and every illegal 
         'framedBug', 'framedChange', 'reproBug', 'buildingBug', 'buildingChange',
         'gatedBug', 'gatedChange', 'verifiedBug', 'verifiedChange',
       ]),
-      run: (item) => stopWork(item, 'operator-hold', 'holding', T5),
+      run: (item) => stopWork(item, 'user-requested-stop', 'holding', T5),
     },
   ];
 
@@ -253,42 +257,47 @@ test('exhaustive transition matrix: every legal pair succeeds and every illegal 
   }
 });
 
-test('applyRepro handles exit 0, --allow-pass, exit 126/127, timeout, signal, and change characterization', () => {
-  const bug = createWork({ title: 'Bug', kind: 'bug', ownerId: 'ana', binding: BINDING }, 'w1', T0);
+test('applyRepro handles exit 0, --accept-passing-base, exit 126/127, timeout, signal, and change characterization', () => {
+  const bug = createWork({ title: 'Bug', kind: 'bug', ownerId: 'ana', binding: BINDING }, 'task-1', T0);
   const noProof = applyRepro(bug, PASSING_REPRO_RUN, false, T1);
-  assert.equal(noProof.stage, 'framed');
+  assert.equal(noProof.stage, 'created');
   assert.equal(noProof.reproAttempts, 1);
 
   const weak = applyRepro(noProof, PASSING_REPRO_RUN, true, T2);
-  assert.equal(weak.stage, 'repro-verified');
+  assert.equal(weak.stage, 'base-result-recorded');
   assert.equal(weak.repro.expectation, 'pass');
   assert.equal(weak.reproAttempts, 2);
+  assert.equal(formatTaskStageLabel(weak), 'Command passed on base');
+
+  const failing = applyRepro(bug, FAILING_REPRO_RUN, false, T2);
+  assert.equal(failing.stage, 'base-result-recorded');
+  assert.equal(formatTaskStageLabel(failing), 'Bug reproduced');
 
   assert.throws(() => applyRepro(bug, { ...FAILING_REPRO_RUN, exitCode: 127 }, false, T1), /exit 127/);
   assert.throws(() => applyRepro(bug, { ...FAILING_REPRO_RUN, exitCode: 126 }, false, T1), /exit 126/);
   assert.throws(() => applyRepro(bug, { ...FAILING_REPRO_RUN, timedOut: true, exitCode: null }, false, T1), /timed out/);
   assert.throws(() => applyRepro(bug, { ...FAILING_REPRO_RUN, signal: 'SIGKILL', exitCode: null }, false, T1), /SIGKILL/);
 
-  const change = createWork({ title: 'Feature', kind: 'change', ownerId: 'ana', binding: BINDING }, 'w2', T0);
+  const change = createWork({ title: 'Feature', kind: 'change', ownerId: 'ana', binding: BINDING }, 'task-2', T0);
   const characterized = applyRepro(change, PASSING_REPRO_RUN, true, T1);
-  assert.equal(characterized.stage, 'framed');
+  assert.equal(characterized.stage, 'created');
   assert.equal(characterized.kind, 'change');
   assert.equal(characterized.repro?.expectation, 'pass');
 });
 
-test('applyVerdict rejects same owner and stops item on third failure with max-retries', () => {
+test('applyVerdict rejects same owner and stops item on third failure with retry-limit-reached', () => {
   const { gatedBug } = makeItemsByStage();
   assert.throws(
     () => applyVerdict(gatedBug, {
-      decision: 'pass', prRef: 'work:w1', verifierId: 'ana', headSha: HEAD_SHA, patchId: PATCH_ID, recordedAt: T4,
+      decision: 'pass', prRef: 'work:task-1', verifierId: 'ana', headSha: HEAD_SHA, patchId: PATCH_ID, recordedAt: T4,
     }, T4),
-    /Verifier must differ from the owner \(ana\)/,
+    /Reviewer must differ from the owner \(ana\)/,
   );
 
   let current: WorkItem = gatedBug;
   for (let round = 1; round <= 2; round++) {
     current = applyVerdict(current, { decision: 'fail', verifierId: 'ben', summary: `issue ${round}` }, T4);
-    assert.equal(current.stage, 'building');
+    assert.equal(current.stage, 'in-progress');
     assert.equal(current.failedVerdicts, round);
     assert.equal(current.lastVerdict?.summary, `issue ${round}`);
     current = applyGate(current, PASS_GATE, T4);
@@ -296,35 +305,35 @@ test('applyVerdict rejects same owner and stops item on third failure with max-r
   const stopped = applyVerdict(current, { decision: 'fail', verifierId: 'ben', summary: 'issue 3' }, T5);
   assert.equal(stopped.stage, 'stopped');
   assert.equal(stopped.failedVerdicts, 3);
-  assert.equal(stopped.stop.reason, 'max-retries');
+  assert.equal(stopped.stop.reason, 'retry-limit-reached');
 });
 
-test('stopWork requires note for high-risk and operator-hold', () => {
+test('stopWork requires note for high-risk and user-requested-stop', () => {
   const { framedBug } = makeItemsByStage();
   assert.throws(() => stopWork(framedBug, 'high-risk', '   ', T1), /requires --note/);
-  assert.throws(() => stopWork(framedBug, 'operator-hold', '', T1), /requires --note/);
-  const ok = stopWork(framedBug, 'not-reproduced', '', T1);
+  assert.throws(() => stopWork(framedBug, 'user-requested-stop', '', T1), /requires --note/);
+  const ok = stopWork(framedBug, 'cannot-reproduce', '', T1);
   assert.equal(ok.stage, 'stopped');
-  assert.equal(ok.stop.reason, 'not-reproduced');
+  assert.equal(ok.stop.reason, 'cannot-reproduce');
 });
 
-test('reconcile enforces all 6 observation rules idempotently and never advances a framed bug', () => {
+test('reconcile enforces all 6 observation rules idempotently and never advances a created bug', () => {
   const { framedBug, framedChange, reproBug, gatedBug, verifiedBug } = makeItemsByStage();
 
   const bugWithCommits = reconcile(framedBug, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, T1);
-  assert.equal(bugWithCommits.item.stage, 'framed');
+  assert.equal(bugWithCommits.item.stage, 'created');
   assert.equal(bugWithCommits.changes.length, 0);
 
   const changeBuilding = reconcile(framedChange, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, T1);
-  assert.equal(changeBuilding.item.stage, 'building');
-  assert.equal(changeBuilding.changes[0]?.to, 'building');
+  assert.equal(changeBuilding.item.stage, 'in-progress');
+  assert.equal(changeBuilding.changes[0]?.to, 'in-progress');
 
   const reproBuilding = reconcile(reproBug, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, T1);
-  assert.equal(reproBuilding.item.stage, 'building');
+  assert.equal(reproBuilding.item.stage, 'in-progress');
 
   const staleGate = reconcile(gatedBug, { ...OFFLINE_EMPTY, branchHeadSha: HEAD2_SHA }, T4);
-  assert.equal(staleGate.item.stage, 'building');
-  assert.equal(staleGate.changes[0]?.note, 'gate stale');
+  assert.equal(staleGate.item.stage, 'in-progress');
+  assert.equal(staleGate.changes[0]?.note, 'checks stale');
 
   const rebasedObs: WorkObservation = {
     worktreeExists: true,
@@ -334,7 +343,7 @@ test('reconcile enforces all 6 observation rules idempotently and never advances
     remote: { available: true, pr: { number: 77, state: 'open', headSha: HEAD2_SHA, ci: 'passing' } },
   };
   const carriedOnce = reconcile(verifiedBug, rebasedObs, T4);
-  assert.equal(carriedOnce.item.stage, 'verified');
+  assert.equal(carriedOnce.item.stage, 'review-passed');
   assert.equal(carriedOnce.item.rebases, 1);
   assert.equal(carriedOnce.item.pr, 77);
   const carriedTwice = reconcile(carriedOnce.item, rebasedObs, T5);
@@ -345,7 +354,7 @@ test('reconcile enforces all 6 observation rules idempotently and never advances
     branchHeadSha: HEAD2_SHA,
     verdictValid: { valid: false, carriedByPatchId: false, reason: 'Patch changed.' },
   }, T5);
-  assert.equal(invalidated.item.stage, 'building');
+  assert.equal(invalidated.item.stage, 'in-progress');
   assert.equal(invalidated.changes[0]?.note, 'Patch changed.');
 
   const mergedViaPr = reconcile(verifiedBug, {
@@ -357,6 +366,8 @@ test('reconcile enforces all 6 observation rules idempotently and never advances
   }, T5);
   assert.equal(mergedViaPr.item.stage, 'merged');
   assert.equal(mergedViaPr.item.landing.mergeCommitSha, MERGE_SHA);
+  assert.equal(mergedViaPr.item.landing.source, 'github');
+  assert.equal(formatTaskStageLabel(mergedViaPr.item), 'PR merged');
 
   const mergedOffline = reconcile(verifiedBug, {
     worktreeExists: true,
@@ -367,6 +378,11 @@ test('reconcile enforces all 6 observation rules idempotently and never advances
   }, T5);
   assert.equal(mergedOffline.item.stage, 'merged');
   assert.equal(mergedOffline.item.landing.mergeCommitSha, undefined);
+  assert.equal(mergedOffline.item.landing.source, 'local-git');
+  assert.equal(formatTaskStageLabel(mergedOffline.item), 'Commit included in target');
+  const nextOffline = nextAction(mergedOffline.item, OFFLINE_EMPTY, { svegaRoot: '/opt/svega' });
+  assert.equal(nextOffline.action, 'Commit included in target');
+  assert.ok(!nextOffline.action.includes('PR #0'));
 });
 
 test('stuckFindings, nextAction, computeWorkMetrics, and text formatters cover every condition', () => {
@@ -375,9 +391,9 @@ test('stuckFindings, nextAction, computeWorkMetrics, and text formatters cover e
 
   assert.deepEqual(
     stuckFindings(framedBug, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, after30h),
-    ['commits before repro proof', 'no commits for 30h'],
+    ['commits before base reproduction', 'no commits for 30h'],
   );
-  assert.ok(stuckFindings(gatedBug, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, after30h).some((s) => s.startsWith('waiting for verifier')));
+  assert.ok(stuckFindings(gatedBug, { ...OFFLINE_EMPTY, branchHeadSha: HEAD_SHA }, after30h).some((s) => s.startsWith('waiting for reviewer')));
   assert.ok(stuckFindings(verifiedBug, {
     worktreeExists: false,
     remote: { available: true, pr: { number: 1, state: 'closed', headSha: HEAD_SHA, ci: 'failing' } },
@@ -388,12 +404,12 @@ test('stuckFindings, nextAction, computeWorkMetrics, and text formatters cover e
   }, after30h).includes('branch missing'));
 
   const weakReproBug = applyRepro(framedBug, PASSING_REPRO_RUN, true, T1);
-  assert.ok(stuckFindings(weakReproBug, OFFLINE_EMPTY, T2).includes('weak repro'));
+  assert.ok(stuckFindings(weakReproBug, OFFLINE_EMPTY, T2).includes('command passed on base'));
 
   const ctx = { svegaRoot: '/opt/svega', trunkRef: 'main', verifySurface: 'npm run dev / playwright.config.ts' };
   const nextFramedBug = nextAction(framedBug, OFFLINE_EMPTY, ctx);
   assert.equal(nextFramedBug.actor, 'owner');
-  assert.match(nextFramedBug.command ?? '', /svega work repro w1/);
+  assert.match(nextFramedBug.command ?? '', /svega task reproduce task-1/);
   assert.match(nextFramedBug.kickoff ?? '', /^Read \/opt\/svega\/skills\/svega\/worker\.md before anything else\./);
 
   const nextFramedChange = nextAction(framedChange, OFFLINE_EMPTY, ctx);
@@ -407,12 +423,13 @@ test('stuckFindings, nextAction, computeWorkMetrics, and text formatters cover e
 
   const nextGated = nextAction(gatedBug, OFFLINE_EMPTY, ctx);
   assert.equal(nextGated.actor, 'verifier');
-  assert.ok(nextGated.kickoff?.includes('Verify surface: npm run dev / playwright.config.ts'));
-  assert.equal(gatedBug.stage, 'gated');
-  assert.ok(verifierKickoff(gatedBug, ctx).includes('svega work verdict w1 --pass-notes'));
+  assert.ok(nextGated.kickoff?.includes('What to test: npm run dev / playwright.config.ts'));
+  assert.equal(gatedBug.stage, 'checks-passed');
+  assert.ok(verifierKickoff(gatedBug, ctx).includes('svega task record-review task-1 --pass-with-notes'));
+  assert.ok(!(nextGated.command ?? '').includes('--pass|'));
 
   assert.match(nextAction(verifiedBug, OFFLINE_EMPTY, ctx).command ?? '', /^gh pr create/);
-  assert.match(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, { ...ctx, landingAction: 'merge' }).command ?? '', /svega work land w1 --merge/);
+  assert.match(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, { ...ctx, landingAction: 'merge' }).command ?? '', /svega task merge task-1/);
   assert.match(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, { ...ctx, landingAction: 'rebase-required' }).command ?? '', /git rebase main/);
   assert.equal(nextAction(markLandingPending(verifiedBug, 'queued', T4), OFFLINE_EMPTY, ctx).actor, 'none');
 
@@ -428,33 +445,35 @@ test('stuckFindings, nextAction, computeWorkMetrics, and text formatters cover e
 
   const statusText = formatWorkStatusText({
     items: [framedBug, mergedBug],
-    observations: { w1: OFFLINE_EMPTY },
-    changes: [{ id: 'w1', event: { at: T1, from: 'gated', to: 'building', cause: 'observed', note: 'gate stale' } }],
-    stuck: { w1: ['commits before repro proof'] },
+    observations: { 'task-1': OFFLINE_EMPTY },
+    changes: [{ id: 'task-1', event: { at: T1, from: 'checks-passed', to: 'in-progress', cause: 'observed', note: 'checks stale' } }],
+    stuck: { 'task-1': ['commits before base reproduction'] },
     recurring: [],
     metrics,
     remote: { available: false, reason: 'gh not authenticated' },
     legacyFleetOpenCount: 2,
     now: T5,
   });
-  assert.match(statusText, /w1 gated → building \(gate stale\)/);
-  assert.match(statusText, /2 legacy fleet items \(svega fleet audit\)/);
+  assert.match(statusText, /task-1 Checks passed → In progress \(checks stale\)/);
+  assert.match(statusText, /task-1  Fix crash/);
+  assert.match(statusText, /stuck: commits before base reproduction/);
+  assert.match(statusText, /2 existing parallel-task records \(svega parallel-tasks refresh\)/);
   assert.match(statusText, /Remote: unavailable \(gh not authenticated\)/);
   assert.match(statusText.trimEnd().split('\n').at(-1) ?? '', /^next: /);
 
   const nextText = formatWorkNextText([nextGated]);
-  assert.match(nextText, /w1 \[gated\] verifier/);
+  assert.match(nextText, /task-1  Fix crash \[Checks passed\] verifier/);
   assert.match(nextText.trimEnd().split('\n').at(-1) ?? '', /^next: /);
 });
 
-test('work store validates schema, rejects newer versions without resetting, checks activeRun, and retries locks', async (t) => {
+test('work store validates schema, decodes legacy wire stages/reasons, resolves dual IDs, and retries locks', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'svega-work-store-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const storePath = defaultWorkStorePath(dir);
 
   const initial = await loadWorkStore(storePath);
   assert.equal(initial.nextSeq, 1);
-  assert.equal(allocateWorkId(initial).id, 'w1');
+  assert.equal(allocateWorkId(initial).id, 'task-1');
 
   const newer = JSON.stringify({ version: 2, updatedAt: T0, nextSeq: 1, items: [] });
   writeFileSync(storePath, newer);
@@ -464,10 +483,88 @@ test('work store validates schema, rejects newer versions without resetting, che
   writeFileSync(storePath, JSON.stringify({ version: 1, updatedAt: T0, nextSeq: 1, items: [{ id: 'w1', stage: 'merged', kind: 'bug' }] }));
   await assert.rejects(() => loadWorkStore(storePath), /Invalid work store:/);
 
+  const legacyStoreRaw = {
+    version: 1,
+    updatedAt: T1,
+    nextSeq: 2,
+    items: [
+      {
+        id: 'w1',
+        title: 'Legacy bug',
+        kind: 'bug',
+        ownerId: 'ana',
+        binding: BINDING,
+        stage: 'repro-verified',
+        repro: {
+          command: ['node', '-e', 'process.exit(1)'],
+          exitCode: 1,
+          stdoutDigest: '1'.repeat(64),
+          stderrDigest: '2'.repeat(64),
+          baseSha: BASE_SHA,
+          expectation: 'fail',
+          isolated: false,
+          durationMs: 10,
+          ranAt: T1,
+        },
+        rebases: 0,
+        failedVerdicts: 0,
+        reproAttempts: 1,
+        createdAt: T0,
+        updatedAt: T1,
+        history: [
+          { at: T0, from: 'none', to: 'framed', cause: 'add' },
+          { at: T1, from: 'framed', to: 'repro-verified', cause: 'repro' },
+        ],
+      },
+      {
+        id: 'w5',
+        title: 'Legacy stopped',
+        kind: 'bug',
+        ownerId: 'ana',
+        binding: { ...BINDING, worktreeRoot: '/tmp/work-w5', branch: 'svega/work-w5' },
+        stage: 'stopped',
+        stoppedFrom: 'building',
+        stop: { reason: 'operator-hold', note: 'paused', at: T1 },
+        rebases: 0,
+        failedVerdicts: 0,
+        reproAttempts: 0,
+        createdAt: T0,
+        updatedAt: T1,
+        history: [
+          { at: T0, from: 'none', to: 'framed', cause: 'add' },
+          { at: T1, from: 'building', to: 'stopped', cause: 'stop' },
+        ],
+      },
+    ],
+  };
+  writeFileSync(storePath, JSON.stringify(legacyStoreRaw));
+  const decoded = await loadWorkStore(storePath);
+  assert.equal(decoded.items[0]?.id, 'w1');
+  assert.equal(decoded.items[0]?.stage, 'base-result-recorded');
+  assert.equal(decoded.items[0]?.history[0]?.to, 'created');
+  assert.equal(decoded.items[1]?.stage, 'stopped');
+  assert.equal(decoded.items[1]?.stage === 'stopped' ? decoded.items[1].stoppedFrom : undefined, 'in-progress');
+  assert.equal(decoded.items[1]?.stage === 'stopped' ? decoded.items[1].stop.reason : undefined, 'user-requested-stop');
+  assert.equal(formatTaskDisplayId('w1'), 'task-1');
+  assert.equal(resolveWorkItem(decoded, 'task-1')?.id, 'w1');
+  assert.equal(resolveWorkItem(decoded, 'w1')?.id, 'w1');
+  assert.throws(() => resolveWorkItem(decoded, 'invalid-id'), /Invalid task ID/);
+  assert.equal(allocateWorkId(decoded).id, 'task-6');
+
+  const ambiguousStore = {
+    ...decoded,
+    items: [
+      ...decoded.items,
+      createWork({ title: 'Duplicate seq', kind: 'change', ownerId: 'ana', binding: BINDING }, 'task-1', T2),
+    ],
+  };
+  assert.throws(() => resolveWorkItem(ambiguousStore, 'task-1'), /Ambiguous task ID/);
+  assert.throws(() => resolveWorkItem(ambiguousStore, 'w1'), /Ambiguous task ID/);
+
   rmSync(storePath);
-  const item = createWork({ title: 'Task', kind: 'change', ownerId: 'ana', binding: BINDING }, 'w1', T0);
+  const item = createWork({ title: 'Task', kind: 'change', ownerId: 'ana', binding: BINDING }, 'task-1', T0);
   const claimed = claimActiveRun(item, 'gate', process.pid, 'tok-1', T1, () => true);
-  assert.throws(() => claimActiveRun(claimed, 'repro', process.pid, 'tok-2', T2, () => true), /w1 has an active gate run/);
+  assert.throws(() => claimActiveRun(claimed, 'repro', process.pid, 'tok-2', T2, () => true), /task-1 has an active gate run/);
   const cleared = clearStaleActiveRun(claimed, () => false);
   assert.equal(cleared.activeRun, undefined);
 
@@ -478,7 +575,7 @@ test('work store validates schema, rejects newer versions without resetting, che
     const created = createWork({ title: 'After lock', kind: 'change', ownerId: 'ana', binding: BINDING }, alloc.id, T0);
     return { store: { ...store, nextSeq: alloc.nextSeq, items: [created] }, result: alloc.id };
   }, { lockTimeoutMs: 2000 });
-  assert.equal(id, 'w1');
+  assert.equal(id, 'task-1');
 
   const held = await acquireLock(dir, 'work');
   t.after(() => releaseLock(held));

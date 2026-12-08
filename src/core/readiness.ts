@@ -44,7 +44,7 @@ export interface ReadinessFacts {
   readonly scripts: Readonly<Record<string, string>>;
 }
 
-export const SETUP_NEXT_STEP = 'svega pack bootstrap';
+export const SETUP_NEXT_STEP = 'svega rules generate';
 
 export function formatReadinessLevelLabel(level: ReadinessLevel): string {
   switch (level) {
@@ -431,7 +431,7 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
       gaps.push({
         id: 'unscoped-project-pack',
         why: `project pack ${pack.id} has no match and applies to every repository`,
-        fix: `Add match.repos to ${pack.id}, then run: svega pack sync --force`,
+        fix: `Add match.repos to ${pack.id}, then run: svega rules sync --update-all-checksums`,
       });
     }
   }
@@ -442,7 +442,7 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
       id: 'vacuous-check',
       why: `${entry.id}: ${entry.reason}`,
       fix: entry.kind === 'misconfigured'
-        ? `Remove ratchetMode from check ${entry.id}, then run: svega pack sync --force`
+        ? `Remove ratchetMode from check ${entry.id}, then run: svega rules sync --update-all-checksums`
         : 'Add a tsconfig.json, or gate the typecheck command in a Policy Pack',
     });
   }

@@ -114,7 +114,7 @@ export function buildUpgradePlan(input: UpgradePlanInput): UpgradePlan {
       kind: 'skip',
       target: 'harnesses',
       summary: 'Skip harness and init-version refresh',
-      reason: '--no-harnesses specified',
+      reason: '--skip-integrations specified',
     });
   }
 
@@ -139,8 +139,8 @@ export function buildUpgradePlan(input: UpgradePlanInput): UpgradePlan {
 
     if (pack.kind !== 'local-external') {
       const defaultReason = pack.kind === 'remote'
-        ? 'Remote pack is never rewritten in place; run svega pack sync to update.'
-        : 'In-repo pack is never rewritten by Vega; update it in the repository.';
+        ? 'Remote rule set is never rewritten in place; run svega rules sync to update.'
+        : 'In-repo rule set is never rewritten by Vega; update it in the repository.';
       actions.push({
         kind: 'skip',
         target: pack.id,
@@ -168,7 +168,7 @@ export function buildUpgradePlan(input: UpgradePlanInput): UpgradePlan {
           kind: 'skip',
           target: pack.id,
           summary: `Skip bootstrap refresh for ${pack.id}`,
-          reason: '--no-bootstrap specified',
+          reason: '--skip-generated-rules specified',
         });
       } else {
         actions.push({
@@ -243,7 +243,7 @@ export function formatUpgradeApplyText(result: UpgradeApplyResult): string {
     }
   }
   if (result.baselineReminder) {
-    lines.push('Reminder: new checks or tests were added; run svega baseline --update to seed existing findings.');
+    lines.push('Reminder: new checks or tests were added; run svega baseline record to record existing findings.');
   }
   lines.push(`next: ${result.next}`);
   return lines.join('\n');

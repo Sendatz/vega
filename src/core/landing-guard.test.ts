@@ -36,14 +36,14 @@ function makeRule(overrides: Partial<{ enabled: boolean; enforce: 'default' | 'l
   };
 }
 
-function makeWorkItem(overrides: Partial<Extract<WorkItem, { stage: 'gated' }>> & { id?: string; pr?: number; rebases?: number; branch?: string; baseRef?: string; baseSha?: string } = {}): WorkItem {
+function makeWorkItem(overrides: Partial<Extract<WorkItem, { stage: 'checks-passed' }>> & { id?: string; pr?: number; rebases?: number; branch?: string; baseRef?: string; baseSha?: string } = {}): WorkItem {
   const now = '2026-12-08T00:00:00.000Z';
   return {
-    id: overrides.id ?? 'w3',
+    id: overrides.id ?? 'task-3',
     title: 'Fix retry',
     kind: 'change',
     ownerId: 'builder-1',
-    stage: 'gated',
+    stage: 'checks-passed',
     binding: {
       ownership: 'external',
       worktreeRoot: '/tmp/wt',
@@ -361,8 +361,8 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
   });
   assert.equal(noVerdictNoWork.action, 'block');
   assert.equal(noVerdictNoWork.ruleId, 'landing/required');
-  assert.match(noVerdictNoWork.reason, /PR #41 has no independent passing verdict/);
-  assert.equal(noVerdictNoWork.suggestedCommand, 'svega land check --pr 41');
+  assert.match(noVerdictNoWork.reason, /PR #41 has no independent passing review/);
+  assert.equal(noVerdictNoWork.suggestedCommand, 'svega pr check-merge --pr 41');
 
   const workItem = makeWorkItem({ id: 'w3', pr: 41, branch: 'feat/retry' });
   const noVerdictWithWork = await evaluateLandingGuard({
@@ -371,7 +371,7 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
     resolvePullRequest: async () => undefined, deadlineMs: 5_000,
   });
   assert.equal(noVerdictWithWork.action, 'block');
-  assert.equal(noVerdictWithWork.suggestedCommand, 'svega work land w3');
+  assert.equal(noVerdictWithWork.suggestedCommand, 'svega task check-merge task-3');
 
   const validVerdict = await makeVerdict(root, 'refs/remotes/origin/main', 'refs/heads/feat/retry');
   const allowedPr = await evaluateLandingGuard({
@@ -390,8 +390,8 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
     resolvePullRequest: resolvePr, deadlineMs: 5_000,
   });
   assert.equal(unverifiedLoosening.action, 'block');
-  assert.match(unverifiedLoosening.reason, /loosens a gate/);
-  assert.equal(unverifiedLoosening.suggestedCommand, 'svega verdict countersign --pr 41');
+  assert.match(unverifiedLoosening.reason, /weakens checks/);
+  assert.equal(unverifiedLoosening.suggestedCommand, 'svega pr approve-rule-change --pr 41');
 
   const pushFeature = await evaluateLandingGuard({
     intent: { kind: 'push', remote: 'origin', targets: [{ source: 'HEAD', destination: 'feat/retry', delete: false }], everyBranch: false, usesUpstream: false },
@@ -406,7 +406,7 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
     resolvePullRequest: async () => undefined, deadlineMs: 5_000,
   });
   assert.equal(pushDelete.action, 'block');
-  assert.match(pushDelete.reason, /Deleting main is a landing action/);
+  assert.match(pushDelete.reason, /Deleting main is a protected branch change/);
 
   const pushUnverified = await evaluateLandingGuard({
     intent: { kind: 'push', remote: 'origin', targets: [{ source: 'HEAD', destination: 'main', delete: false }], everyBranch: false, usesUpstream: false },
@@ -415,7 +415,7 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
   });
   assert.equal(pushUnverified.action, 'block');
   assert.match(pushUnverified.reason, /Pushing to main lands unverified commits/);
-  assert.equal(pushUnverified.suggestedCommand, 'svega work land w3');
+  assert.equal(pushUnverified.suggestedCommand, 'svega task check-merge task-3');
 
   const pushVerified = await evaluateLandingGuard({
     intent: { kind: 'push', remote: 'origin', targets: [{ source: 'HEAD', destination: 'main', delete: false }], everyBranch: false, usesUpstream: false },
@@ -430,7 +430,7 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
     resolvePullRequest: async () => { throw new Error('gh crashed'); }, deadlineMs: 5_000,
   });
   assert.equal(thrownError.action, 'block');
-  assert.match(thrownError.reason, /Could not verify landing evidence: gh crashed/);
+  assert.match(thrownError.reason, /Could not verify review evidence: gh crashed/);
 
   const timedOut = await evaluateLandingGuard({
     intent: { kind: 'pr-merge', selector: { type: 'number', number: 41 } },
@@ -438,7 +438,7 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
     resolvePullRequest: () => new Promise(() => undefined), deadlineMs: 50,
   });
   assert.equal(timedOut.action, 'block');
-  assert.match(timedOut.reason, /Could not verify landing evidence: Timed out/);
+  assert.match(timedOut.reason, /Could not verify review evidence: Timed out/);
 });
 
 test('evaluateLandingGuard reports rebase-required, hold-third-rebase, and check-merge-result on trunk drift', async (t) => {

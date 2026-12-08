@@ -2,17 +2,39 @@ import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 const targets = ['github-actions', 'launchd', 'cron', 'systemd', 'docker'] as const;
-const modes = ['nightly-audit', 'nightly-fix', 'impact-scout', 'ticket-harvester'] as const;
+const canonicalModes = ['full-check', 'fix-suggestions', 'suggest-tickets', 'suggest-by-impact'] as const;
+const legacyModeMap: Readonly<Record<string, CanonicalScheduleMode>> = {
+  'full-check': 'full-check',
+  'fix-suggestions': 'fix-suggestions',
+  'suggest-tickets': 'suggest-tickets',
+  'suggest-by-impact': 'suggest-by-impact',
+  'nightly-audit': 'full-check',
+  'nightly-fix': 'fix-suggestions',
+  'ticket-harvester': 'suggest-tickets',
+  'impact-scout': 'suggest-by-impact',
+};
+
+const modeCommandArgv: Readonly<Record<CanonicalScheduleMode, readonly string[]>> = {
+  'full-check': ['check', '--full'],
+  'fix-suggestions': ['fix-suggestions'],
+  'suggest-tickets': ['suggest-tasks', '--source', 'tickets'],
+  'suggest-by-impact': ['suggest-tasks', '--source', 'impact'],
+};
 
 export type ScheduleTarget = typeof targets[number];
-export type ScheduleMode = typeof modes[number];
+export type CanonicalScheduleMode = typeof canonicalModes[number];
+export type ScheduleMode = CanonicalScheduleMode | 'nightly-audit' | 'nightly-fix' | 'ticket-harvester' | 'impact-scout';
 
 export function isScheduleTarget(value: unknown): value is ScheduleTarget {
   return targets.some((target) => target === value);
 }
 
 export function isScheduleMode(value: unknown): value is ScheduleMode {
-  return modes.some((mode) => mode === value);
+  return typeof value === 'string' && Object.hasOwn(legacyModeMap, value);
+}
+
+export function normalizeScheduleMode(mode: ScheduleMode): CanonicalScheduleMode {
+  return legacyModeMap[mode] ?? 'full-check';
 }
 
 export interface GenerateScheduleOptions {
@@ -34,7 +56,7 @@ export interface ScheduleFile {
 
 export interface ScheduleArtifact extends ScheduleFile {
   readonly target: ScheduleTarget;
-  readonly mode: ScheduleMode;
+  readonly mode: CanonicalScheduleMode;
   readonly files: readonly ScheduleFile[];
 }
 
@@ -74,7 +96,8 @@ function composeLiteral(value: string): string {
 }
 
 interface Schedule {
-  readonly mode: ScheduleMode;
+  readonly mode: CanonicalScheduleMode;
+  readonly argv: readonly string[];
   readonly repo: string;
   readonly slug: string;
   readonly name: string;
@@ -87,11 +110,12 @@ interface Schedule {
 }
 
 function githubActions(schedule: Schedule): readonly [ScheduleFile] {
-  const { name, cron, bin, mode, customCache } = schedule;
+  const { name, cron, bin, mode, argv, customCache } = schedule;
   if (bin.includes('${{') || customCache?.includes('${{')) {
     throw new Error('GitHub Actions paths cannot contain workflow expressions');
   }
   const cache = customCache === undefined ? '"$HOME/.cache/svega"' : shellArg(customCache);
+  const cmdLine = [shellArg(bin), ...argv.map(shellArg)].join(' ');
   return [{
     filename: `.github/workflows/${name}.yml`,
     content: `name: ${name}
@@ -115,15 +139,15 @@ jobs:
       - run: ${packageInstall}
       - run: |
           export SVEGA_CACHE_DIR=${cache}
-          ${shellArg(bin)} ${mode}
+          ${cmdLine}
 `,
   }];
 }
 
 function launchd(schedule: Schedule): readonly [ScheduleFile] {
-  const { slug, hour, minute, repo, mode, bin, cache } = schedule;
+  const { slug, hour, minute, repo, mode, argv, bin, cache } = schedule;
   const label = `com.sendatz.vega.${slug}.${mode}`;
-  const args = ['/usr/bin/caffeinate', '-i', bin, mode].map((arg) => `    <string>${xml(arg)}</string>`).join('\n');
+  const args = ['/usr/bin/caffeinate', '-i', bin, ...argv].map((arg) => `    <string>${xml(arg)}</string>`).join('\n');
   return [{
     filename: `${label}.plist`,
     content: `<?xml version="1.0" encoding="UTF-8"?>
@@ -159,9 +183,10 @@ ${args}
 }
 
 function cronFile(schedule: Schedule): readonly [ScheduleFile] {
-  const { name, repo, bin, mode, cron, customCache } = schedule;
+  const { name, repo, bin, argv, cron, customCache } = schedule;
   const cache = customCache === undefined ? '"$HOME/.cache/svega"' : shellArg(customCache);
-  const command = `cd ${shellArg(repo)} && SVEGA_CACHE_DIR=${cache} ${shellArg(bin)} ${mode}`;
+  const cmdLine = [shellArg(bin), ...argv.map(shellArg)].join(' ');
+  const command = `cd ${shellArg(repo)} && SVEGA_CACHE_DIR=${cache} ${cmdLine}`;
   return [{
     filename: `${name}.cron`,
     content: `PATH=${schedulerPath}\n${cron} ${command.replaceAll('%', '\\%')}\n`,
@@ -169,15 +194,16 @@ function cronFile(schedule: Schedule): readonly [ScheduleFile] {
 }
 
 function systemd(schedule: Schedule): readonly [ScheduleFile, ScheduleFile] {
-  const { name, hour, minute, repo, mode, bin, customCache } = schedule;
+  const { name, hour, minute, repo, mode, argv, bin, customCache } = schedule;
   const time = [hour, minute].map((value) => String(value).padStart(2, '0')).join(':');
   const environment = customCache === undefined
     ? 'SVEGA_CACHE_DIR=%h/.cache/svega'
     : JSON.stringify(`SVEGA_CACHE_DIR=${customCache.replaceAll('%', '%%')}`);
+  const execStart = [systemdArg(bin), ...argv.map(systemdArg)].join(' ');
   return [{
     filename: `${name}.timer`,
     content: `[Unit]
-Description=Svega ${mode} schedule
+Description=Vega ${mode} schedule
 
 [Timer]
 OnCalendar=*-*-* ${time}:00
@@ -189,20 +215,21 @@ WantedBy=timers.target
   }, {
     filename: `${name}.service`,
     content: `[Unit]
-Description=Svega ${mode}
+Description=Vega ${mode}
 
 [Service]
 Type=oneshot
 WorkingDirectory=${repo.replaceAll('%', '%%')}
 Environment=${environment}
-ExecStart=${systemdArg(bin)} ${mode}
+ExecStart=${execStart}
 `,
   }];
 }
 
 function docker(schedule: Schedule): readonly [ScheduleFile] {
-  const { name, repo, mode, bin, cron, customCache } = schedule;
-  const job = `${cron} cd /repo && SVEGA_CACHE_DIR=/var/cache/svega ${shellArg(bin)} ${mode}`;
+  const { name, repo, argv, bin, cron, customCache } = schedule;
+  const cmdLine = [shellArg(bin), ...argv.map(shellArg)].join(' ');
+  const job = `${cron} cd /repo && SVEGA_CACHE_DIR=/var/cache/svega ${cmdLine}`;
   return [{
     filename: `${name}.compose.yml`,
     content: `services:
@@ -232,9 +259,11 @@ function docker(schedule: Schedule): readonly [ScheduleFile] {
 const renderers = { 'github-actions': githubActions, launchd, cron: cronFile, systemd, docker };
 
 export function generateScheduleArtifact(options: GenerateScheduleOptions): ScheduleArtifact {
-  const { target, mode } = options;
+  const { target } = options;
   if (!isScheduleTarget(target)) throw new Error(`Unsupported schedule target: ${target}`);
-  if (!isScheduleMode(mode)) throw new Error(`Unsupported schedule mode: ${mode}`);
+  if (!isScheduleMode(options.mode)) throw new Error(`Unsupported schedule mode: ${options.mode}`);
+  const mode = normalizeScheduleMode(options.mode);
+  const argv = modeCommandArgv[mode];
   const repo = resolve(singleLine(options.repoRoot, 'repository path'));
   const slug = (options.slug ?? basename(repo)).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
   const hour = clockField(options.hour ?? 2, 23, 'hour');
@@ -242,7 +271,7 @@ export function generateScheduleArtifact(options: GenerateScheduleOptions): Sche
   const customCache = options.cacheRoot === undefined ? undefined : resolve(singleLine(options.cacheRoot, 'cache path'));
   const cache = customCache ?? join(options.homeDir ?? homedir(), '.cache', 'svega');
   const files = renderers[target]({
-    mode, repo, slug, name: `svega-${slug}-${mode}`, hour, minute,
+    mode, argv, repo, slug, name: `svega-${slug}-${mode}`, hour, minute,
     cron: `${minute} ${hour} * * *`, bin: singleLine(options.svegaBin ?? 'svega', 'executable'),
     cache, ...(customCache === undefined ? {} : { customCache }),
   });

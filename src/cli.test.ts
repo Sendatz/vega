@@ -453,7 +453,7 @@ test('strict mission preparation and headless execution reject identical runner 
     assert.match(result.stderr, /requires an independent verifier distinct from the builder/);
   }
   assert.equal(git('worktree', 'list', '--porcelain').toString().match(/^worktree /gm)?.length, 1);
-  assert.match((await invoke('mission', '--help')).stdout, /--require-distinct-verifier/);
+  assert.match((await invoke('mission', '--help')).stdout, /--allow-same-verifier/);
 });
 
 test('mission prepare, gate, and finalize share persistent worktree state', async (t) => {
@@ -868,7 +868,7 @@ test('scout candidates appear in the digest and schedules call a supported mode'
   assert.match(digest.stdout, /"nextCandidates": \[\s+\{/);
   const scheduled = await invoke('schedule', '--target', 'cron', '--mode', 'nightly-audit', ...options);
   assert.equal(scheduled.code, 0, scheduled.stderr);
-  assert.match(scheduled.stdout, /svega nightly-audit/);
+  assert.match(scheduled.stdout, /svega check --full/);
   assert.equal((await invoke('nightly-audit', '--help')).code, 0);
 });
 
@@ -1191,7 +1191,7 @@ test('mission prepare --worktree binds to an orchestrator worktree and preserves
 
   const badRun = await invoke('mission', 'run', '--prompt', 'Disallow', '--worktree', external, ...options);
   assert.equal(badRun.code, 1);
-  assert.match(badRun.stderr, /--worktree is only supported with mission prepare/);
+  assert.match(badRun.stderr, /--worktree is only supported with job-run prepare/);
 
   const finalized = await invoke('mission', 'finalize', run.runId, run.jobs[0].jobId,
     '--verdict', 'reject', '--summary', 'Keep external worktree', ...options);
@@ -1218,8 +1218,8 @@ test('check reports SKIP, Check setup Built-in checks only, Not gated, UI adviso
   assert.match(text.stdout, /tsc SKIP — no tsconfig\.json or jsconfig\.json/);
   assert.match(text.stdout, /Check setup\s+Built-in checks only/);
   assert.match(text.stdout, /Not gated: .*npm run lint/);
-  assert.match(text.stdout, /Advisory: UI files changed \(styles\.css\); run svega verify to capture visual evidence/);
-  assert.match(text.stdout, /Next: svega pack bootstrap/);
+  assert.match(text.stdout, /Advisory: UI files changed \(styles\.css\); run svega test-ui to capture visual evidence/);
+  assert.match(text.stdout, /Next: svega rules generate/);
 
   const json = await invoke('check', '--cwd', cwd, '--home', home, '--json');
   assert.equal(json.code, 0, json.stderr);
@@ -1372,11 +1372,18 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   const allHelpJson = await invoke('help', '--all', '--json', '--cwd', outside, '--home', home);
   assert.equal(allHelpJson.code, 0, allHelpJson.stderr);
   const helpData = JSON.parse(allHelpJson.stdout);
-  assert.equal(helpData.primary.length, 7);
-  assert.equal(helpData.commands.length, 38);
+  assert.deepEqual(helpData.primary, ['init', 'doctor', 'status', 'check', 'rules', 'trust', 'task']);
+  assert.equal(helpData.commands.length, 33);
 
   const allHelpText = await invoke('help', '--all', '--cwd', outside, '--home', home);
   assert.equal(allHelpText.code, 0, allHelpText.stderr);
+  for (const heading of ['Setup', 'Repository', 'Checks', 'Tasks', 'Automation', 'Advanced']) {
+    assert.ok(allHelpText.stdout.includes(`\n${heading}\n`), `help --all missing group heading ${heading}`);
+  }
+  for (const retiredHeading of ['Start', 'Gate', 'Work', 'Plumbing']) {
+    assert.ok(!allHelpText.stdout.includes(`\n${retiredHeading}\n`), `help --all must not contain ${retiredHeading}`);
+  }
+  assert.ok(!allHelpText.stdout.toLowerCase().includes('ketchup'));
   for (const cmd of helpData.commands as { name: string }[]) {
     assert.ok(allHelpText.stdout.includes(`  ${cmd.name}`), `help --all missing ${cmd.name}`);
   }
@@ -1394,7 +1401,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   assert.match(bareInside.stdout, /^Vega · /);
   assert.match(bareInside.stdout, /Check setup\s+Built-in checks only/);
   assert.match(bareInside.stdout, /Open   none/);
-  assert.match(bareInside.stdout, /Next   svega pack bootstrap/);
+  assert.match(bareInside.stdout, /Next   svega rules generate/);
   assert.equal(git('status', '--porcelain').toString().trim(), '');
 
   const doctor = await invoke('doctor', '--cwd', cwd, '--home', home, '--json');
@@ -1402,7 +1409,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   const doctorData = JSON.parse(doctor.stdout);
   const packsCheck = doctorData.checks.find((c: { id: string }) => c.id === 'packs');
   assert.equal(packsCheck?.status, 'warn');
-  assert.match(String(packsCheck?.message), /svega pack bootstrap/);
+  assert.match(String(packsCheck?.message), /svega rules generate/);
 
   mkdirSync(join(home, '.claude'));
   const initRes = await invoke('init', '--cwd', cwd, '--home', home);
@@ -1475,7 +1482,7 @@ test('pack bootstrap preview writes nothing and executes no repository scripts',
   assert.equal(previewText.code, 0, previewText.stderr);
   assert.match(previewText.stdout, /Proposed project pack acme-widgets for acme\/widgets/);
   assert.match(previewText.stdout, /Will run on `svega check` once applied/);
-  assert.match(previewText.stdout, /next: svega pack bootstrap --apply/);
+  assert.match(previewText.stdout, /next: svega rules generate --apply/);
 
   const previewJson = await invoke('pack', 'bootstrap', '--cwd', cwd, '--home', home, '--json');
   assert.equal(previewJson.code, 0, previewJson.stderr);
@@ -1783,7 +1790,7 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
   const unverified = await runHook('claude', 'gh pr merge 41');
   assert.equal(unverified.code, 2);
   assert.match(unverified.stderr, /landing\/required/);
-  assert.match(unverified.stderr, /svega land check --pr 41/);
+  assert.match(unverified.stderr, /svega pr check-merge --pr 41/);
 
   const cursorDenied = await runHook('cursor', 'gh pr merge 41');
   assert.equal(cursorDenied.code, 2);
@@ -1807,7 +1814,7 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
 
   const withWork = await runHook('claude', 'gh pr merge 41');
   assert.equal(withWork.code, 2);
-  assert.match(withWork.stderr, new RegExp(`svega work land ${workId}`));
+  assert.match(withWork.stderr, new RegExp(`svega task check-merge ${workId}`));
 
   for (const evasion of [
     'sudo gh pr merge 41',
@@ -1858,7 +1865,7 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
 
   const corrupt = await runHook('claude', 'gh pr merge 41');
   assert.equal(corrupt.code, 2);
-  assert.match(corrupt.stderr, /Could not verify landing evidence/);
+  assert.match(corrupt.stderr, /Could not verify review evidence/);
 });
 
 test('hook session-start reminds only in built-in-only repos, respects SVEGA_SESSION_REMINDER and SVEGA_SESSION_NUDGE, never writes, and init --dry-run plans SessionStart', async (t) => {
@@ -2116,7 +2123,7 @@ test('upgrade and pack migrate refuse tampered packs, skip remote/in-repo packs,
 
   const migrateTampered = await invoke('pack', 'migrate', 'ext-pack', '--apply', '--cwd', cwd, '--home', home);
   assert.equal(migrateTampered.code, 1);
-  assert.match(migrateTampered.stderr, /svega pack sync --force/);
+  assert.match(migrateTampered.stderr, /svega rules sync --update-all-checksums/);
   assert.equal(readFileSync(localManifestPath, 'utf8'), tamperedText);
   assert.equal(
     JSON.parse(readFileSync(registryPath, 'utf8')).packs.find((p: { id: string }) => p.id === 'ext-pack').sha256,
@@ -2125,7 +2132,7 @@ test('upgrade and pack migrate refuse tampered packs, skip remote/in-repo packs,
 
   const upgradeTampered = await invoke('upgrade', '--apply', '--cwd', cwd, '--home', home);
   assert.equal(upgradeTampered.code, 1);
-  assert.match(upgradeTampered.stdout, /svega pack sync --force/);
+  assert.match(upgradeTampered.stdout, /svega rules sync --update-all-checksums/);
   assert.equal(readFileSync(localManifestPath, 'utf8'), tamperedText);
   assert.equal(
     JSON.parse(readFileSync(registryPath, 'utf8')).packs.find((p: { id: string }) => p.id === 'ext-pack').sha256,
@@ -2412,7 +2419,7 @@ test('plain naming core: pack migrate normalizes prerelease aliases idempotently
   assert.equal((await invoke('fleet', 'add', '--id', 'item-1', '--title', 'Legacy task', '--branch', 'feat/legacy', '--owner', 'dev', '--cwd', cwd, '--home', home)).code, 0);
   const statusWithFleet = await invoke('status', '--cwd', cwd, '--home', home, '--json');
   assert.equal(statusWithFleet.code, 0, statusWithFleet.stderr);
-  assert.equal(JSON.parse(statusWithFleet.stdout).next, 'svega fleet summary');
+  assert.equal(JSON.parse(statusWithFleet.stdout).next, 'svega parallel-tasks summary');
 
   const untrustedHome = join(root, 'untrusted-home');
   mkdirSync(untrustedHome, { recursive: true });

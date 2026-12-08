@@ -1,11 +1,13 @@
 import { accessSync, constants, statSync } from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { lstat, readlink, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OrchestratorKind } from '../types.js';
 import type { SkillStatus } from '../core/skill-ecosystem.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit, gitWorktreeRoot } from '../core/git.js';
+import { releaseLock } from '../core/lock.js';
+import { acquireWorkLockWithRetry } from '../core/work.js';
 
 export const ALL_ORCHESTRATORS = [
   'git-worktree', 'orca', 't3', 'conductor', 'superset', 'vibe-kanban',
@@ -167,12 +169,20 @@ function containsPath(root: string, path: string): boolean {
   return child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
-async function canonicalPath(path: string): Promise<string> {
+async function canonicalPath(path: string, depth = 0): Promise<string> {
+  if (depth > 32) throw new Error(`Symlink loop while resolving ${path}`);
   try {
     return await realpath(path);
   } catch (error) {
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    return join(await canonicalPath(dirname(path)), basename(path));
+    const stats = await lstat(path).catch(() => undefined);
+    if (stats?.isSymbolicLink()) {
+      const target = await readlink(path);
+      return canonicalPath(resolve(dirname(path), target), depth + 1);
+    }
+    const parent = dirname(path);
+    if (parent === path) return path;
+    return join(await canonicalPath(parent, depth + 1), basename(path));
   }
 }
 
@@ -181,58 +191,114 @@ async function worktrees(repoRoot: string): Promise<readonly (readonly string[])
   return result.trimEnd().split('\0\0').filter(Boolean).map((record) => record.split('\0'));
 }
 
+function nearestExistingDirectory(path: string): string {
+  let current = resolve(path);
+  for (;;) {
+    if (statSync(current, { throwIfNoEntry: false })?.isDirectory()) return current;
+    const parent = dirname(current);
+    if (parent === current) return current;
+    current = parent;
+  }
+}
+
+async function gitCommonDir(dir: string): Promise<string> {
+  const raw = (await execGit(dir, ['rev-parse', '--git-common-dir'])).trim();
+  return canonicalPath(resolve(dir, raw));
+}
+
+async function assertPathOutsideRepoWorktrees(
+  repoRoot: string,
+  repoCommonDir: string,
+  cacheRoot: string,
+  targetPath: string,
+): Promise<void> {
+  if (!containsPath(cacheRoot, targetPath) || containsPath(repoRoot, targetPath)) {
+    throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
+  }
+  const ancestor = nearestExistingDirectory(targetPath);
+  const ancestorCommonDir = await gitCommonDir(ancestor).catch(() => undefined);
+  if (ancestorCommonDir === repoCommonDir) {
+    throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
+  }
+}
+
+async function withGitWorktreeLock<T>(locksDir: string, fn: () => Promise<T>): Promise<T> {
+  const lock = await acquireWorkLockWithRetry(locksDir, 'git-worktree', 30_000);
+  try {
+    return await fn();
+  } finally {
+    await releaseLock(lock);
+  }
+}
+
 export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOptions): Promise<IsolatedWorktree> {
   const { jobId, baseRef = 'HEAD' } = options;
   if (!/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(jobId)) throw new Error(`Invalid worktree job ID: ${jobId}`);
   const repoRoot = await realpath(await gitWorktreeRoot(options.repoRoot));
+  const repoCommonDir = await gitCommonDir(repoRoot);
   const cacheRoot = await canonicalPath(resolve(options.cacheRoot));
   const directory = await canonicalPath(join(cacheRoot, 'worktrees'));
-  const existing = await worktrees(repoRoot);
-  if (!containsPath(cacheRoot, directory) || existing.some(([entry]) =>
-    entry?.startsWith('worktree ') && containsPath(entry.slice('worktree '.length), directory))) {
-    throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
-  }
+  const locksDir = await canonicalPath(join(cacheRoot, 'locks'));
+  await assertPathOutsideRepoWorktrees(repoRoot, repoCommonDir, cacheRoot, directory);
+  await assertPathOutsideRepoWorktrees(repoRoot, repoCommonDir, cacheRoot, locksDir);
 
-  const worktreeRoot = join(directory, jobId);
-  const requestedBranch = options.branch?.trim();
-  if (options.branch !== undefined) {
-    if (!requestedBranch) throw new Error('Branch name must not be empty');
-    await execGit(repoRoot, ['check-ref-format', '--branch', requestedBranch]);
-  }
-  const branch = requestedBranch ?? `svega/${jobId}`;
-  const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
-  await ensureDir(directory);
-  const ref = `refs/heads/${branch}`;
-  const existingRefs = requestedBranch === undefined
-    ? ''
-    : await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
-  const branchExists = requestedBranch !== undefined && existingRefs.split('\n').includes(ref);
-  if (branchExists) {
-    await execGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, ref]);
-    await execGit(repoRoot, [
-      '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
-      'worktree', 'add', '--', worktreeRoot, branch,
-    ]);
-  } else {
-    await execGit(repoRoot, [
-      '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
-      'worktree', 'add', '--no-track', '-b', branch, '--', worktreeRoot, baseSha,
-    ]);
-  }
-  return { repoRoot, worktreeRoot, jobId, branch, baseSha };
+  return withGitWorktreeLock(locksDir, async () => {
+    const existing = await worktrees(repoRoot);
+    if (existing.some(([entry]) =>
+      entry?.startsWith('worktree ')
+      && (containsPath(entry.slice('worktree '.length), directory)
+        || containsPath(entry.slice('worktree '.length), locksDir)))) {
+      throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
+    }
+
+    const worktreeRoot = join(directory, jobId);
+    const requestedBranch = options.branch?.trim();
+    if (options.branch !== undefined) {
+      if (!requestedBranch) throw new Error('Branch name must not be empty');
+      await execGit(repoRoot, ['check-ref-format', '--branch', requestedBranch]);
+    }
+    const branch = requestedBranch ?? `svega/${jobId}`;
+    const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
+    await ensureDir(directory);
+    const ref = `refs/heads/${branch}`;
+    const existingRefs = requestedBranch === undefined
+      ? ''
+      : await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
+    const branchExists = requestedBranch !== undefined && existingRefs.split('\n').includes(ref);
+    if (branchExists) {
+      await execGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, ref]);
+      await execGit(repoRoot, [
+        '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+        'worktree', 'add', '--', worktreeRoot, branch,
+      ]);
+    } else {
+      await execGit(repoRoot, [
+        '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+        'worktree', 'add', '--no-track', '-b', branch, '--', worktreeRoot, baseSha,
+      ]);
+    }
+    return { repoRoot, worktreeRoot, jobId, branch, baseSha };
+  });
 }
 
 export async function removeIsolatedWorktree(
   handle: IsolatedWorktree, { deleteBranch = false }: { readonly deleteBranch?: boolean } = {},
 ): Promise<void> {
-  const { repoRoot, worktreeRoot, branch } = handle;
-  const registered = (await worktrees(repoRoot)).find(([entry]) => entry === `worktree ${worktreeRoot}`);
-  const ref = `refs/heads/${branch}`;
-  if (registered !== undefined) {
-    if (!registered.includes(`branch ${ref}`)) throw new Error(`Git worktree ${worktreeRoot} no longer uses ${branch}`);
-    await execGit(repoRoot, ['worktree', 'remove', '--', worktreeRoot]);
-  }
-  if (!deleteBranch) return;
-  const refs = await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
-  if (refs.split('\n').includes(ref)) await execGit(repoRoot, ['branch', '-d', '--', branch]);
+  const { worktreeRoot, branch } = handle;
+  const repoRoot = await realpath(await gitWorktreeRoot(handle.repoRoot));
+  const repoCommonDir = await gitCommonDir(repoRoot);
+  const cacheRoot = await canonicalPath(dirname(dirname(worktreeRoot)));
+  const locksDir = await canonicalPath(join(cacheRoot, 'locks'));
+  await assertPathOutsideRepoWorktrees(repoRoot, repoCommonDir, cacheRoot, locksDir);
+  return withGitWorktreeLock(locksDir, async () => {
+    const registered = (await worktrees(repoRoot)).find(([entry]) => entry === `worktree ${worktreeRoot}`);
+    const ref = `refs/heads/${branch}`;
+    if (registered !== undefined) {
+      if (!registered.includes(`branch ${ref}`)) throw new Error(`Git worktree ${worktreeRoot} no longer uses ${branch}`);
+      await execGit(repoRoot, ['worktree', 'remove', '--', worktreeRoot]);
+    }
+    if (!deleteBranch) return;
+    const refs = await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
+    if (refs.split('\n').includes(ref)) await execGit(repoRoot, ['branch', '-d', '--', branch]);
+  });
 }

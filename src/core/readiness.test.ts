@@ -273,8 +273,8 @@ test('formatGateReportText renders SKIP, readiness header, Not gated, UI advisor
   assert.match(text, /  Check setup  Built-in checks only \(no Policy Pack defines a check or test for this repository\)/);
   assert.match(text, /  tsc SKIP — no tsconfig\.json or jsconfig\.json/);
   assert.match(text, /  Not gated: npm run lint/);
-  assert.match(text, /  Advisory: UI files changed \(src\/app\.tsx, src\/styles\.css\); run svega verify to capture visual evidence/);
-  assert.match(text, /  Next: svega pack bootstrap/);
+  assert.match(text, /  Advisory: UI files changed \(src\/app\.tsx, src\/styles\.css\); run svega test-ui to capture visual evidence/);
+  assert.match(text, /  Next: svega rules generate/);
 
   const customText = formatGateReportText(report, evaluateReadiness({
     builtins: [{ tool: 'suppression' }],

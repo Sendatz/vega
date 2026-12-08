@@ -9,7 +9,7 @@ export function uiChangeAdvisories(changedFiles: readonly string[]): readonly st
   const shown = uiFiles.slice(0, 3);
   const extra = uiFiles.length - shown.length;
   const summary = extra > 0 ? `${shown.join(', ')}, and ${extra} more` : shown.join(', ');
-  return [`UI files changed (${summary}); run svega verify to capture visual evidence`];
+  return [`UI files changed (${summary}); run svega test-ui to capture visual evidence`];
 }
 
 export function formatUngatedList(commands: readonly { readonly command: string }[]): string {

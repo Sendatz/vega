@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
-  CachePaths, ExecutionCostMetrics, FleetItem, FleetMetrics, FleetStage, ModelYieldMetrics, StopTheLineReason, VerdictRecord,
+  CachePaths, ExecutionCostMetrics, FleetItem, FleetMetrics, FleetStage, FleetStopReason, ModelYieldMetrics, VerdictRecord,
 } from '../types.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
@@ -24,8 +24,9 @@ export type FleetStageUpdate = Readonly<Pick<FleetItem, 'stage' | 'stopReason' |
 const fleetStages: ReadonlySet<unknown> = new Set<FleetStage>([
   'triage', 'repro', 'build', 'verify', 'land', 'merged', 'stopped', 'failed',
 ]);
-const stopReasons: ReadonlySet<unknown> = new Set<StopTheLineReason>([
-  'not-reproduced', 'expected-behavior', 'high-risk', 'operator-hold', 'max-retries',
+const stopReasons: ReadonlySet<unknown> = new Set<FleetStopReason>([
+  'cannot-reproduce', 'expected-behavior', 'high-risk', 'user-requested-stop', 'retry-limit-reached',
+  'not-reproduced', 'operator-hold', 'max-retries',
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {

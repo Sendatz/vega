@@ -75,17 +75,117 @@ export interface NextContext {
 }
 
 const workStages: ReadonlySet<unknown> = new Set<WorkStage>([
-  'framed', 'repro-verified', 'building', 'gated', 'verified', 'merged', 'stopped',
+  'created', 'base-result-recorded', 'in-progress', 'checks-passed', 'review-passed', 'merged', 'stopped',
 ]);
 const openWorkStages: ReadonlySet<unknown> = new Set<OpenWorkStage>([
-  'framed', 'repro-verified', 'building', 'gated', 'verified',
+  'created', 'base-result-recorded', 'in-progress', 'checks-passed', 'review-passed',
 ]);
 const stopReasons: ReadonlySet<unknown> = new Set<StopTheLineReason>([
-  'not-reproduced', 'expected-behavior', 'high-risk', 'operator-hold', 'max-retries',
+  'cannot-reproduce', 'expected-behavior', 'high-risk', 'user-requested-stop', 'retry-limit-reached',
 ]);
 const eventCauses: ReadonlySet<unknown> = new Set<WorkEvent['cause']>([
   'add', 'repro', 'gate', 'verdict', 'land', 'stop', 'observed',
 ]);
+
+const legacyStageMap: Readonly<Record<string, WorkStage>> = {
+  framed: 'created',
+  'repro-verified': 'base-result-recorded',
+  building: 'in-progress',
+  gated: 'checks-passed',
+  verified: 'review-passed',
+  created: 'created',
+  'base-result-recorded': 'base-result-recorded',
+  'in-progress': 'in-progress',
+  'checks-passed': 'checks-passed',
+  'review-passed': 'review-passed',
+  merged: 'merged',
+  stopped: 'stopped',
+};
+
+const legacyStopReasonMap: Readonly<Record<string, StopTheLineReason>> = {
+  'not-reproduced': 'cannot-reproduce',
+  'cannot-reproduce': 'cannot-reproduce',
+  'expected-behavior': 'expected-behavior',
+  'high-risk': 'high-risk',
+  'operator-hold': 'user-requested-stop',
+  'user-requested-stop': 'user-requested-stop',
+  'max-retries': 'retry-limit-reached',
+  'retry-limit-reached': 'retry-limit-reached',
+};
+
+export interface ParsedTaskId {
+  readonly seq: number;
+  readonly kind: 'task' | 'legacy';
+}
+
+export function parseTaskId(raw: string): ParsedTaskId | undefined {
+  const trimmed = raw.trim();
+  const taskMatch = /^task-([1-9]\d*)$/.exec(trimmed);
+  if (taskMatch?.[1] !== undefined) {
+    const seq = Number(taskMatch[1]);
+    return Number.isSafeInteger(seq) ? { seq, kind: 'task' } : undefined;
+  }
+  const legacyMatch = /^w([1-9]\d*)$/.exec(trimmed);
+  if (legacyMatch?.[1] !== undefined) {
+    const seq = Number(legacyMatch[1]);
+    return Number.isSafeInteger(seq) ? { seq, kind: 'legacy' } : undefined;
+  }
+  return undefined;
+}
+
+export function formatTaskDisplayId(id: string): string {
+  const parsed = parseTaskId(id);
+  return parsed === undefined ? id : `task-${parsed.seq}`;
+}
+
+export function formatTaskLabel(item: Pick<WorkItem, 'id' | 'title'>): string {
+  return `${formatTaskDisplayId(item.id)}  ${item.title}`;
+}
+
+export function decodeWorkStage(value: unknown): WorkStage | undefined {
+  if (typeof value !== 'string') return undefined;
+  return Object.hasOwn(legacyStageMap, value) ? legacyStageMap[value] : undefined;
+}
+
+export function decodeStopReason(value: unknown): StopTheLineReason | undefined {
+  if (typeof value !== 'string') return undefined;
+  return Object.hasOwn(legacyStopReasonMap, value) ? legacyStopReasonMap[value] : undefined;
+}
+
+export function formatTaskStageLabel(target: WorkItem | WorkStage): string {
+  if (typeof target !== 'string') {
+    if (target.stage === 'base-result-recorded') {
+      return target.repro.expectation === 'pass' || target.repro.exitCode === 0
+        ? 'Command passed on base'
+        : 'Bug reproduced';
+    }
+    if (target.stage === 'merged') {
+      if (target.landing.source === 'github') return 'PR merged';
+      if (target.landing.source === 'local-git') return 'Commit included in target';
+      return 'Merged (merge source unknown)';
+    }
+    return formatTaskStageLabel(target.stage);
+  }
+  switch (target) {
+    case 'created': return 'Created';
+    case 'base-result-recorded': return 'Bug reproduced';
+    case 'in-progress': return 'In progress';
+    case 'checks-passed': return 'Checks passed';
+    case 'review-passed': return 'Independent review passed';
+    case 'merged': return 'PR merged';
+    case 'stopped': return 'Stopped';
+  }
+}
+
+export function formatStopReasonLabel(reason: StopTheLineReason): string {
+  switch (reason) {
+    case 'cannot-reproduce': return 'Could not reproduce the issue';
+    case 'expected-behavior': return 'Behavior is as intended';
+    case 'high-risk': return 'Risk is too high to proceed';
+    case 'user-requested-stop': return 'Stopped at the user’s request';
+    case 'retry-limit-reached': return 'Retry limit reached';
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -158,9 +258,10 @@ function isWorkVerdictRef(value: unknown): value is WorkVerdictRef {
 
 function isWorkLanding(value: unknown): value is WorkLanding {
   if (!isRecord(value)) return false;
-  const { prNumber, mode, mergeCommitSha, mergedAt } = value;
+  const { prNumber, mode, source, mergeCommitSha, mergedAt } = value;
   return isCount(prNumber)
     && (mode === 'full' || mode === 'stack')
+    && (source === undefined || source === 'github' || source === 'local-git')
     && (mergeCommitSha === undefined || isText(mergeCommitSha))
     && isTimestamp(mergedAt);
 }
@@ -208,20 +309,20 @@ function isWorkItem(value: unknown): value is WorkItem {
     ? isReproProof(repro)
     : (repro === undefined || isReproProof(repro));
   switch (stage) {
-    case 'framed':
+    case 'created':
       return kind === 'bug' ? repro === undefined : (repro === undefined || isReproProof(repro));
-    case 'repro-verified':
+    case 'base-result-recorded':
       return kind === 'bug' && isReproProof(repro);
-    case 'building':
+    case 'in-progress':
       return hasValidFramedProof
         && (lastGate === undefined || isGateFailure(lastGate))
         && (lastVerdict === undefined || (
           isRecord(lastVerdict) && isText(lastVerdict.verifierId)
           && typeof lastVerdict.summary === 'string' && isTimestamp(lastVerdict.at)
         ));
-    case 'gated':
+    case 'checks-passed':
       return hasValidFramedProof && isGateProof(gate);
-    case 'verified':
+    case 'review-passed':
       return hasValidFramedProof && isGateProof(gate) && isWorkVerdictRef(verdict)
         && (landingPending === undefined || (
           isRecord(landingPending)
@@ -236,6 +337,41 @@ function isWorkItem(value: unknown): value is WorkItem {
     default:
       return false;
   }
+}
+
+function decodeWorkEvent(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const from = value.from === 'none' ? 'none' : (decodeWorkStage(value.from) ?? value.from);
+  const to = decodeWorkStage(value.to) ?? value.to;
+  return { ...value, from, to };
+}
+
+function decodeWorkItem(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const stage = decodeWorkStage(value.stage) ?? value.stage;
+  const history = Array.isArray(value.history) ? value.history.map(decodeWorkEvent) : value.history;
+  const stoppedFrom = value.stoppedFrom === undefined
+    ? undefined
+    : (decodeWorkStage(value.stoppedFrom) ?? value.stoppedFrom);
+  const stop = isRecord(value.stop)
+    ? { ...value.stop, reason: decodeStopReason(value.stop.reason) ?? value.stop.reason }
+    : value.stop;
+  return {
+    ...value,
+    stage,
+    history,
+    ...(value.stoppedFrom === undefined ? {} : { stoppedFrom }),
+    ...(value.stop === undefined ? {} : { stop }),
+  };
+}
+
+export function decodeWorkStore(value: unknown): WorkStore | undefined {
+  if (!isRecord(value) || !Array.isArray(value.items)) return undefined;
+  const decoded = {
+    ...value,
+    items: value.items.map(decodeWorkItem),
+  };
+  return isWorkStore(decoded) ? decoded : undefined;
 }
 
 export function isWorkStore(value: unknown): value is WorkStore {
@@ -266,10 +402,11 @@ export async function loadWorkStore(storePath: string): Promise<WorkStore> {
   if (isRecord(data) && typeof data.version === 'number' && data.version !== 1) {
     throw new Error(`Invalid work store: ${storePath} (unsupported version ${data.version})`);
   }
-  if (!isWorkStore(data)) {
+  const decoded = decodeWorkStore(data);
+  if (decoded === undefined) {
     throw new Error(`Invalid work store: ${storePath}`);
   }
-  return data;
+  return decoded;
 }
 
 export async function acquireWorkLockWithRetry(
@@ -311,7 +448,26 @@ export async function updateWorkStore<T>(
 }
 
 export function allocateWorkId(store: WorkStore): { readonly id: string; readonly nextSeq: number } {
-  return { id: `w${store.nextSeq}`, nextSeq: store.nextSeq + 1 };
+  let seq = store.nextSeq;
+  for (const item of store.items) {
+    const parsed = parseTaskId(item.id);
+    if (parsed !== undefined && parsed.seq >= seq) {
+      seq = parsed.seq + 1;
+    }
+  }
+  return { id: `task-${seq}`, nextSeq: seq + 1 };
+}
+
+export function resolveWorkItem(store: WorkStore, rawId: string): WorkItem | undefined {
+  const parsed = parseTaskId(rawId);
+  if (parsed === undefined) {
+    throw new Error(`Invalid task ID "${rawId}". Use task-<n> (or legacy w<n>).`);
+  }
+  const matches = store.items.filter((entry) => parseTaskId(entry.id)?.seq === parsed.seq);
+  if (matches.length > 1) {
+    throw new Error(`Ambiguous task ID "${rawId}": store contains conflicting records (${matches.map(({ id }) => id).join(', ')}).`);
+  }
+  return matches[0];
 }
 
 export function isOpenWorkItem(item: WorkItem): item is Extract<WorkItem, { readonly stage: OpenWorkStage }> {
@@ -349,7 +505,7 @@ function coreFields(item: WorkItem) {
 }
 
 function proofFields(
-  item: Extract<WorkItem, { readonly stage: 'repro-verified' | 'building' | 'gated' | 'verified' | 'merged' }>,
+  item: Extract<WorkItem, { readonly stage: 'base-result-recorded' | 'in-progress' | 'checks-passed' | 'review-passed' | 'merged' }>,
 ): { readonly kind: 'bug'; readonly repro: ReproProof } | { readonly kind: 'change'; readonly repro?: ReproProof } {
   if (item.kind === 'bug') return { kind: 'bug', repro: item.repro };
   return item.repro === undefined ? { kind: 'change' } : { kind: 'change', repro: item.repro };
@@ -392,10 +548,10 @@ export function clearActiveRun(item: WorkItem): WorkItem {
 }
 
 export function createWork(input: NewWork, id: string, now: string): WorkItem {
-  if (!isText(id)) throw new Error('Work ID must not be empty.');
-  if (!isText(input.title)) throw new Error('Work title must not be empty.');
-  if (!isText(input.ownerId)) throw new Error('Work owner must not be empty.');
-  if (!isWorkBinding(input.binding)) throw new Error(`Invalid work binding for ${id}.`);
+  if (!isText(id)) throw new Error('Task ID must not be empty.');
+  if (!isText(input.title)) throw new Error('Task title must not be empty.');
+  if (!isText(input.ownerId)) throw new Error('Task owner must not be empty.');
+  if (!isWorkBinding(input.binding)) throw new Error(`Invalid task binding for ${id}.`);
   const base = {
     id: id.trim(),
     title: input.title.trim(),
@@ -408,33 +564,34 @@ export function createWork(input: NewWork, id: string, now: string): WorkItem {
     reproAttempts: 0,
     createdAt: now,
     updatedAt: now,
-    history: [{ at: now, from: 'none' as const, to: 'framed' as const, cause: 'add' as const }],
+    history: [{ at: now, from: 'none' as const, to: 'created' as const, cause: 'add' as const }],
   };
   return input.kind === 'bug'
-    ? { ...base, stage: 'framed', kind: 'bug' }
-    : { ...base, stage: 'framed', kind: 'change' };
+    ? { ...base, stage: 'created', kind: 'bug' }
+    : { ...base, stage: 'created', kind: 'change' };
 }
 
 export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, now: string): WorkItem {
-  if (item.stage !== 'framed') {
-    throw new Error(`Cannot run repro on ${item.id} in stage ${item.stage}. Repro is only legal in stage framed.`);
+  const displayId = formatTaskDisplayId(item.id);
+  if (item.stage !== 'created') {
+    throw new Error(`Cannot reproduce ${displayId} in stage ${item.stage}. Reproduction is only legal in stage created.`);
   }
   if (item.kind === 'change' && !allowPass) {
     throw new Error(
-      `Cannot run repro on change item ${item.id} without --allow-pass. Run svega work repro ${item.id} --allow-pass -- <command>.`,
+      `Cannot record a base command on change task ${displayId} without --accept-passing-base. Run svega task reproduce ${displayId} --accept-passing-base -- <command>.`,
     );
   }
   if (run.timedOut) {
-    throw new Error('The command did not run (timed out). A repro must run and fail.');
+    throw new Error('The command did not run (timed out). Provide a command that exits on the base revision.');
   }
   if (run.signal !== undefined && run.signal !== null) {
-    throw new Error(`The command did not run (signal ${run.signal}). A repro must run and fail.`);
+    throw new Error(`The command did not run (signal ${run.signal}). Provide a command that exits on the base revision.`);
   }
   if (run.exitCode === null || run.exitCode === 126 || run.exitCode === 127) {
-    throw new Error(`The command did not run (exit ${run.exitCode ?? 127}). A repro must run and fail.`);
+    throw new Error(`The command did not run (exit ${run.exitCode ?? 127}). Provide a command that runs on the base revision.`);
   }
   if (run.command.length === 0) {
-    throw new Error('Repro command must not be empty.');
+    throw new Error('Base command must not be empty.');
   }
   const attempts = item.reproAttempts + 1;
   if (item.kind === 'bug') {
@@ -454,14 +611,14 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
     };
     const event: WorkEvent = {
       at: now,
-      from: 'framed',
-      to: 'repro-verified',
+      from: 'created',
+      to: 'base-result-recorded',
       cause: 'repro',
-      ...(proof.expectation === 'pass' ? { note: 'weak repro (--allow-pass)' } : {}),
+      ...(proof.expectation === 'pass' ? { note: 'command passed on base (--accept-passing-base)' } : {}),
     };
     return {
       ...coreFields(item),
-      stage: 'repro-verified',
+      stage: 'base-result-recorded',
       kind: 'bug',
       repro: proof,
       reproAttempts: attempts,
@@ -483,10 +640,10 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
     durationMs: run.durationMs,
     ranAt: now,
   };
-  const event: WorkEvent = { at: now, from: 'framed', to: 'framed', cause: 'repro', note: 'pass' };
+  const event: WorkEvent = { at: now, from: 'created', to: 'created', cause: 'repro', note: 'pass' };
   return {
     ...coreFields(item),
-    stage: 'framed',
+    stage: 'created',
     kind: 'change',
     repro: proof,
     reproAttempts: attempts,
@@ -496,24 +653,25 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
 }
 
 export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): WorkItem {
-  if (item.stage !== 'building' && item.stage !== 'gated') {
-    const fix = item.stage === 'framed' && item.kind === 'bug'
-      ? `Run svega work repro ${item.id} -- <failing command> first.`
-      : item.stage === 'framed' || item.stage === 'repro-verified'
-        ? `Commit changes on ${item.binding.branch} before running svega work gate ${item.id}.`
-        : item.stage === 'verified'
-          ? `Run svega work land ${item.id}.`
-          : `Add a new item with svega work add.`;
-    throw new Error(`Cannot run gate on ${item.id} in stage ${item.stage}. ${fix}`);
+  const displayId = formatTaskDisplayId(item.id);
+  if (item.stage !== 'in-progress' && item.stage !== 'checks-passed') {
+    const fix = item.stage === 'created' && item.kind === 'bug'
+      ? `Run svega task reproduce ${displayId} -- <failing command> first.`
+      : item.stage === 'created' || item.stage === 'base-result-recorded'
+        ? `Commit changes on ${item.binding.branch} before running svega task run-checks ${displayId}.`
+        : item.stage === 'review-passed'
+          ? `Run svega task check-merge ${displayId}.`
+          : 'Add a new task with svega task add.';
+    throw new Error(`Cannot run checks on ${displayId} in stage ${item.stage}. ${fix}`);
   }
   const core = coreFields(item);
   const proof = proofFields(item);
   if (outcome.passed) {
-    const event: WorkEvent = { at: now, from: item.stage, to: 'gated', cause: 'gate' };
+    const event: WorkEvent = { at: now, from: item.stage, to: 'checks-passed', cause: 'gate' };
     return {
       ...core,
       ...proof,
-      stage: 'gated',
+      stage: 'checks-passed',
       gate: outcome.proof,
       updatedAt: now,
       history: [...item.history, event],
@@ -522,14 +680,14 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
   const event: WorkEvent = {
     at: now,
     from: item.stage,
-    to: 'building',
+    to: 'in-progress',
     cause: 'gate',
     ...(outcome.reason === undefined ? {} : { note: outcome.reason }),
   };
   return {
     ...core,
     ...proof,
-    stage: 'building',
+    stage: 'in-progress',
     lastGate: outcome.failure,
     updatedAt: now,
     history: [...item.history, event],
@@ -537,41 +695,42 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
 }
 
 export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: string): WorkItem {
-  if (item.stage !== 'gated') {
-    const fix = item.stage === 'framed' && item.kind === 'bug'
-      ? `Run svega work repro ${item.id} -- <failing command> first.`
-      : item.stage === 'verified'
-        ? `Run svega work land ${item.id}.`
+  const displayId = formatTaskDisplayId(item.id);
+  if (item.stage !== 'checks-passed') {
+    const fix = item.stage === 'created' && item.kind === 'bug'
+      ? `Run svega task reproduce ${displayId} -- <failing command> first.`
+      : item.stage === 'review-passed'
+        ? `Run svega task check-merge ${displayId}.`
         : item.stage === 'merged' || item.stage === 'stopped'
-          ? `Add a new item with svega work add.`
-          : `Run svega work gate ${item.id} first.`;
-    throw new Error(`Cannot record verdict on ${item.id} in stage ${item.stage}. ${fix}`);
+          ? 'Add a new task with svega task add.'
+          : `Run svega task run-checks ${displayId} first.`;
+    throw new Error(`Cannot record review on ${displayId} in stage ${item.stage}. ${fix}`);
   }
   if (verdict.verifierId.trim() === item.ownerId.trim()) {
-    throw new Error(`Verifier must differ from the owner (${item.ownerId}).`);
+    throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
   }
   const core = coreFields(item);
   const proof = proofFields(item);
   if (verdict.decision === 'fail') {
     const failedVerdicts = item.failedVerdicts + 1;
     if (failedVerdicts >= 3) {
-      const event: WorkEvent = { at: now, from: 'gated', to: 'stopped', cause: 'verdict', note: 'max-retries' };
+      const event: WorkEvent = { at: now, from: 'checks-passed', to: 'stopped', cause: 'verdict', note: 'retry-limit-reached' };
       return {
         ...core,
         stage: 'stopped',
         kind: item.kind,
         failedVerdicts,
-        stoppedFrom: 'gated',
-        stop: { reason: 'max-retries', note: verdict.summary, at: now },
+        stoppedFrom: 'checks-passed',
+        stop: { reason: 'retry-limit-reached', note: verdict.summary, at: now },
         updatedAt: now,
         history: [...item.history, event],
       };
     }
-    const event: WorkEvent = { at: now, from: 'gated', to: 'building', cause: 'verdict', note: verdict.summary };
+    const event: WorkEvent = { at: now, from: 'checks-passed', to: 'in-progress', cause: 'verdict', note: verdict.summary };
     return {
       ...core,
       ...proof,
-      stage: 'building',
+      stage: 'in-progress',
       failedVerdicts,
       lastVerdict: { verifierId: verdict.verifierId.trim(), summary: verdict.summary, at: now },
       updatedAt: now,
@@ -579,7 +738,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
     };
   }
   if (verdict.headSha !== item.gate.headSha) {
-    throw new Error(`The gate is stale. Run svega work gate ${item.id}.`);
+    throw new Error(`Checks are stale. Run svega task run-checks ${displayId}.`);
   }
   const ref: WorkVerdictRef = {
     prRef: verdict.prRef,
@@ -589,11 +748,11 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
     patchId: verdict.patchId,
     recordedAt: verdict.recordedAt,
   };
-  const event: WorkEvent = { at: now, from: 'gated', to: 'verified', cause: 'verdict' };
+  const event: WorkEvent = { at: now, from: 'checks-passed', to: 'review-passed', cause: 'verdict' };
   return {
     ...core,
     ...proof,
-    stage: 'verified',
+    stage: 'review-passed',
     gate: item.gate,
     verdict: ref,
     updatedAt: now,
@@ -602,21 +761,22 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
 }
 
 export function applyLanding(item: WorkItem, landing: WorkLanding, now: string): WorkItem {
-  if (item.stage !== 'verified') {
-    const fix = item.stage === 'gated'
-      ? `Run svega work verdict ${item.id} first.`
-      : item.stage === 'building'
-        ? `Run svega work gate ${item.id}, then svega work verdict ${item.id}.`
-        : item.stage === 'framed' && item.kind === 'bug'
-          ? `Run svega work repro ${item.id} -- <failing command> first.`
+  const displayId = formatTaskDisplayId(item.id);
+  if (item.stage !== 'review-passed') {
+    const fix = item.stage === 'checks-passed'
+      ? `Run svega task record-review ${displayId} first.`
+      : item.stage === 'in-progress'
+        ? `Run svega task run-checks ${displayId}, then svega task record-review ${displayId}.`
+        : item.stage === 'created' && item.kind === 'bug'
+          ? `Run svega task reproduce ${displayId} -- <failing command> first.`
           : item.stage === 'merged' || item.stage === 'stopped'
-            ? `Add a new item with svega work add.`
-            : `Commit changes and run svega work gate ${item.id}.`;
-    throw new Error(`Cannot land ${item.id} in stage ${item.stage}. ${fix}`);
+            ? 'Add a new task with svega task add.'
+            : `Commit changes and run svega task run-checks ${displayId}.`;
+    throw new Error(`Cannot merge ${displayId} in stage ${item.stage}. ${fix}`);
   }
   const core = coreFields(item);
   const proof = proofFields(item);
-  const event: WorkEvent = { at: now, from: 'verified', to: 'merged', cause: 'land' };
+  const event: WorkEvent = { at: now, from: 'review-passed', to: 'merged', cause: 'land' };
   return {
     ...core,
     ...proof,
@@ -635,11 +795,12 @@ export function markLandingPending(
   status: 'queued' | 'pending-auto-merge',
   now: string,
 ): WorkItem {
-  if (item.stage !== 'verified') {
-    const fix = item.stage === 'gated'
-      ? `Run svega work verdict ${item.id} first.`
-      : `Move ${item.id} to verified before landing.`;
-    throw new Error(`Cannot mark landing pending on ${item.id} in stage ${item.stage}. ${fix}`);
+  const displayId = formatTaskDisplayId(item.id);
+  if (item.stage !== 'review-passed') {
+    const fix = item.stage === 'checks-passed'
+      ? `Run svega task record-review ${displayId} first.`
+      : `Move ${displayId} to review-passed before merging.`;
+    throw new Error(`Cannot mark merge pending on ${displayId} in stage ${item.stage}. ${fix}`);
   }
   return {
     ...item,
@@ -649,11 +810,12 @@ export function markLandingPending(
 }
 
 export function stopWork(item: WorkItem, reason: StopTheLineReason, note: string, now: string): WorkItem {
+  const displayId = formatTaskDisplayId(item.id);
   if (!isOpenWorkItem(item)) {
-    throw new Error(`Cannot stop ${item.id} in terminal stage ${item.stage}. Add a new item with svega work add.`);
+    throw new Error(`Cannot stop ${displayId} in terminal stage ${item.stage}. Add a new task with svega task add.`);
   }
   const trimmed = note.trim();
-  if ((reason === 'high-risk' || reason === 'operator-hold') && !trimmed) {
+  if ((reason === 'high-risk' || reason === 'user-requested-stop') && !trimmed) {
     throw new Error(`Stop reason ${reason} requires --note.`);
   }
   const event: WorkEvent = {
@@ -692,13 +854,13 @@ export function reconcile(
     }
 
     if (
-      ((current.stage === 'framed' && current.kind === 'change') || current.stage === 'repro-verified')
+      ((current.stage === 'created' && current.kind === 'change') || current.stage === 'base-result-recorded')
       && seen.branchHeadSha !== undefined
       && seen.branchHeadSha !== current.binding.baseSha
     ) {
-      const event: WorkEvent = { at: now, from: current.stage, to: 'building', cause: 'observed' };
+      const event: WorkEvent = { at: now, from: current.stage, to: 'in-progress', cause: 'observed' };
       const nextProof: { readonly kind: 'bug'; readonly repro: ReproProof } | { readonly kind: 'change'; readonly repro?: ReproProof } =
-        current.stage === 'repro-verified'
+        current.stage === 'base-result-recorded'
           ? { kind: 'bug', repro: current.repro }
           : current.repro === undefined
             ? { kind: 'change' }
@@ -706,7 +868,7 @@ export function reconcile(
       current = {
         ...coreFields(current),
         ...nextProof,
-        stage: 'building',
+        stage: 'in-progress',
         updatedAt: now,
         history: [...current.history, event],
       };
@@ -716,15 +878,15 @@ export function reconcile(
     }
 
     if (
-      current.stage === 'gated'
+      current.stage === 'checks-passed'
       && seen.branchHeadSha !== undefined
       && seen.branchHeadSha !== current.gate.headSha
     ) {
-      const event: WorkEvent = { at: now, from: 'gated', to: 'building', cause: 'observed', note: 'gate stale' };
+      const event: WorkEvent = { at: now, from: 'checks-passed', to: 'in-progress', cause: 'observed', note: 'checks stale' };
       current = {
         ...coreFields(current),
         ...proofFields(current),
-        stage: 'building',
+        stage: 'in-progress',
         updatedAt: now,
         history: [...current.history, event],
       };
@@ -733,16 +895,17 @@ export function reconcile(
       continue;
     }
 
-    if (current.stage === 'verified') {
+    if (current.stage === 'review-passed') {
       if (seen.remote.available && seen.remote.pr?.state === 'merged') {
         const pr = seen.remote.pr;
         const landing: WorkLanding = {
           prNumber: pr.number,
           mode: 'full',
+          source: 'github',
           ...(pr.mergeCommitSha === undefined ? {} : { mergeCommitSha: pr.mergeCommitSha }),
           mergedAt: pr.mergedAt ?? now,
         };
-        const event: WorkEvent = { at: now, from: 'verified', to: 'merged', cause: 'observed' };
+        const event: WorkEvent = { at: now, from: 'review-passed', to: 'merged', cause: 'observed' };
         current = {
           ...coreFields(current),
           ...proofFields(current),
@@ -763,9 +926,10 @@ export function reconcile(
         const landing: WorkLanding = {
           prNumber: current.pr ?? 0,
           mode: 'full',
+          source: 'local-git',
           mergedAt: now,
         };
-        const event: WorkEvent = { at: now, from: 'verified', to: 'merged', cause: 'observed' };
+        const event: WorkEvent = { at: now, from: 'review-passed', to: 'merged', cause: 'observed' };
         current = {
           ...coreFields(current),
           ...proofFields(current),
@@ -785,15 +949,15 @@ export function reconcile(
         if (!seen.verdictValid.valid) {
           const event: WorkEvent = {
             at: now,
-            from: 'verified',
-            to: 'building',
+            from: 'review-passed',
+            to: 'in-progress',
             cause: 'observed',
             note: seen.verdictValid.reason,
           };
           current = {
             ...coreFields(current),
             ...proofFields(current),
-            stage: 'building',
+            stage: 'in-progress',
             updatedAt: now,
             history: [...current.history, event],
           };
@@ -834,26 +998,26 @@ export function stuckFindings(item: WorkItem, seen: WorkObservation, now: string
   const findings: string[] = [];
 
   if (
-    item.stage === 'framed'
+    item.stage === 'created'
     && item.kind === 'bug'
     && seen.branchHeadSha !== undefined
     && seen.branchHeadSha !== item.binding.baseSha
   ) {
-    findings.push('commits before repro proof');
+    findings.push('commits before base reproduction');
   }
 
   const hours = elapsedHours(item.updatedAt, now);
   if (
-    (item.stage === 'framed' || item.stage === 'repro-verified' || item.stage === 'building')
+    (item.stage === 'created' || item.stage === 'base-result-recorded' || item.stage === 'in-progress')
     && hours >= 24
   ) {
     findings.push(`no commits for ${Math.floor(hours)}h`);
   }
-  if (item.stage === 'gated' && hours >= 4) {
-    findings.push(`waiting for verifier ${Math.floor(hours)}h`);
+  if (item.stage === 'checks-passed' && hours >= 4) {
+    findings.push(`waiting for reviewer ${Math.floor(hours)}h`);
   }
-  if (item.stage === 'verified' && item.landingPending === undefined && hours >= 4) {
-    findings.push('verified, not landed');
+  if (item.stage === 'review-passed' && item.landingPending === undefined && hours >= 4) {
+    findings.push('review passed, not merged');
   }
   if (seen.remote.available && seen.remote.pr?.ci === 'failing') {
     findings.push('CI failing');
@@ -867,7 +1031,7 @@ export function stuckFindings(item: WorkItem, seen: WorkObservation, now: string
     findings.push('branch missing');
   }
   if (item.kind === 'bug' && 'repro' in item && item.repro.expectation === 'pass') {
-    findings.push('weak repro');
+    findings.push('command passed on base');
   }
 
   return findings;
@@ -878,145 +1042,170 @@ function formatCommandArgv(argv: readonly string[]): string {
 }
 
 export function verifierKickoff(
-  item: Extract<WorkItem, { readonly stage: 'gated' }>,
+  item: Extract<WorkItem, { readonly stage: 'checks-passed' }>,
   context: { readonly svegaRoot: string; readonly verifySurface?: string },
 ): string {
+  const displayId = formatTaskDisplayId(item.id);
   const workerPath = join(context.svegaRoot, 'skills', 'svega', 'worker.md');
   const reproLine = 'repro' in item && item.repro !== undefined
     ? item.repro.expectation === 'pass'
-      ? `Repro (weak, --allow-pass): \`${formatCommandArgv(item.repro.command)}\` exited ${item.repro.exitCode} on base and 0 on head.`
-      : `Repro: \`${formatCommandArgv(item.repro.command)}\` exited ${item.repro.exitCode} on base and 0 on head.`
-    : 'Repro: No failing repro was recorded.';
+      ? `Base command (--accept-passing-base): \`${formatCommandArgv(item.repro.command)}\` exited ${item.repro.exitCode} on base and 0 on head.`
+      : `Reproduction: \`${formatCommandArgv(item.repro.command)}\` exited ${item.repro.exitCode} on base and 0 on head.`
+    : 'Base command: none recorded.';
   const lines = [
     `Read ${workerPath} before anything else.`,
-    `You are the independent verifier for work item ${item.id}: "${item.title}" (${item.kind}).`,
+    `You are the independent reviewer for ${formatTaskLabel(item)} (${item.kind}).`,
     `Worktree: ${item.binding.worktreeRoot}   Branch: ${item.binding.branch}   Head: ${item.gate.headSha}   Base: ${item.gate.baseSha}`,
-    `Contract: ${item.contract ?? 'none recorded'}`,
+    `Expected result: ${item.contract ?? 'none recorded'}`,
     reproLine,
-    `Gate: ${item.gate.summary}`,
-    ...(context.verifySurface === undefined ? [] : [`Verify surface: ${context.verifySurface}`]),
-    `Inspect \`git diff ${item.gate.baseSha}...${item.gate.headSha}\` and exercise the behavior yourself. Do not rely on the builder's account.`,
-    'When done, run exactly one of:',
-    `  svega work verdict ${item.id} --pass --by <your-id> --evidence "<what you ran and saw>"`,
-    `  svega work verdict ${item.id} --pass-notes --by <your-id> --evidence "<...>" --summary "<notes>"`,
-    `  svega work verdict ${item.id} --fail --by <your-id> --evidence "<...>" --summary "<what is wrong>"`,
+    `Checks: ${item.gate.summary}`,
+    ...(context.verifySurface === undefined ? [] : [`What to test: ${context.verifySurface}`]),
+    `Inspect \`git diff ${item.gate.baseSha}...${item.gate.headSha}\` and exercise the behavior yourself. Do not rely on the implementer's account.`,
+    'When done, run one of:',
+    `  svega task record-review ${displayId} --pass --by <your-id> --evidence "<what you ran and saw>"`,
+    `  svega task record-review ${displayId} --pass-with-notes --by <your-id> --evidence "<...>" --summary "<notes>"`,
+    `  svega task record-review ${displayId} --fail --by <your-id> --evidence "<...>" --summary "<what is wrong>"`,
   ];
   return lines.join('\n');
 }
 
 export function builderKickoff(
-  item: Extract<WorkItem, { readonly stage: 'framed' | 'repro-verified' | 'building' }>,
+  item: Extract<WorkItem, { readonly stage: 'created' | 'base-result-recorded' | 'in-progress' }>,
   context: { readonly svegaRoot: string },
 ): string {
+  const displayId = formatTaskDisplayId(item.id);
   const workerPath = join(context.svegaRoot, 'skills', 'svega', 'worker.md');
   const lines = [
     `Read ${workerPath} before anything else.`,
-    `You are the builder for work item ${item.id}: "${item.title}" (${item.kind}).`,
+    `You are the implementer for ${formatTaskLabel(item)} (${item.kind}).`,
     `Worktree: ${item.binding.worktreeRoot}   Branch: ${item.binding.branch}   Base: ${item.binding.baseSha}`,
-    `Contract: ${item.contract ?? 'none recorded'}`,
+    `Expected result: ${item.contract ?? 'none recorded'}`,
   ];
-  if (item.stage === 'framed' && item.kind === 'bug') {
-    lines.push(`Reproduce the bug on base first: svega work repro ${item.id} -- <failing command>`);
-  } else if (item.stage === 'repro-verified') {
-    lines.push(`Repro: \`${formatCommandArgv(item.repro.command)}\` (exited ${item.repro.exitCode} on base).`);
-    lines.push(`Commit the fix on ${item.binding.branch}, then run svega work gate ${item.id}.`);
-  } else if (item.stage === 'building' && item.lastVerdict !== undefined) {
-    lines.push(`Previous verifier (${item.lastVerdict.verifierId}) reported: ${item.lastVerdict.summary}`);
-    lines.push(`Address every finding, commit on ${item.binding.branch}, then run svega work gate ${item.id}.`);
+  if (item.stage === 'created' && item.kind === 'bug') {
+    lines.push(`First reproduce the failure on the base revision: svega task reproduce ${displayId} -- <failing command>`);
+  } else if (item.stage === 'base-result-recorded') {
+    const label = item.repro.expectation === 'pass' ? 'Base command' : 'Reproduction';
+    lines.push(`${label}: \`${formatCommandArgv(item.repro.command)}\` (exited ${item.repro.exitCode} on base).`);
+    lines.push(`Commit the fix on ${item.binding.branch}, then run svega task run-checks ${displayId}.`);
+  } else if (item.stage === 'in-progress' && item.lastVerdict !== undefined) {
+    lines.push(`Previous reviewer (${item.lastVerdict.verifierId}) reported: ${item.lastVerdict.summary}`);
+    lines.push(`Address every finding, commit on ${item.binding.branch}, then run svega task run-checks ${displayId}.`);
   } else {
-    lines.push(`Implement the change and commit on ${item.binding.branch}, then run svega work gate ${item.id}.`);
+    lines.push(`Implement the change and commit on ${item.binding.branch}, then run svega task run-checks ${displayId}.`);
   }
   return lines.join('\n');
 }
 
 export function nextAction(item: WorkItem, seen: WorkObservation, context: NextContext): WorkNext {
+  const displayId = formatTaskDisplayId(item.id);
+  const stageLabel = formatTaskStageLabel(item);
   switch (item.stage) {
-    case 'framed':
+    case 'created':
       if (item.kind === 'bug') {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'owner',
-          action: 'reproduce the bug on base before editing',
-          command: `svega work repro ${item.id} -- <failing command>`,
+          action: 'reproduce the failure on the base revision before editing',
+          command: `svega task reproduce ${displayId} -- <failing command>`,
           kickoff: builderKickoff(item, context),
         };
       }
       return {
         id: item.id,
+        title: item.title,
         stage: item.stage,
+        stageLabel,
         actor: 'owner',
         action: `commit changes on ${item.binding.branch} in ${item.binding.worktreeRoot}`,
         kickoff: builderKickoff(item, context),
       };
-    case 'repro-verified':
+    case 'base-result-recorded':
       return {
         id: item.id,
+        title: item.title,
         stage: item.stage,
+        stageLabel,
         actor: 'owner',
         action: `commit the fix on ${item.binding.branch} in ${item.binding.worktreeRoot}`,
         kickoff: builderKickoff(item, context),
       };
-    case 'building':
+    case 'in-progress':
       if (item.lastVerdict !== undefined) {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'owner',
-          action: `address verifier feedback (${item.lastVerdict.summary}), then run svega work gate ${item.id}`,
-          command: `svega work gate ${item.id}`,
+          action: `address reviewer feedback (${item.lastVerdict.summary}), then run svega task run-checks ${displayId}`,
+          command: `svega task run-checks ${displayId}`,
           kickoff: builderKickoff(item, context),
         };
       }
       if (item.lastGate !== undefined) {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'owner',
-          action: `fix ${item.lastGate.failing.join(', ')}, then run svega work gate ${item.id}`,
-          command: `svega work gate ${item.id}`,
+          action: `fix ${item.lastGate.failing.join(', ')}, then run svega task run-checks ${displayId}`,
+          command: `svega task run-checks ${displayId}`,
         };
       }
       if (seen.clean === false) {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'owner',
-          action: `commit uncommitted changes in ${item.binding.worktreeRoot}, then run svega work gate ${item.id}`,
-          command: `svega work gate ${item.id}`,
+          action: `commit uncommitted changes in ${item.binding.worktreeRoot}, then run svega task run-checks ${displayId}`,
+          command: `svega task run-checks ${displayId}`,
         };
       }
       return {
         id: item.id,
+        title: item.title,
         stage: item.stage,
+        stageLabel,
         actor: 'owner',
-        action: `run the gate on ${item.id}`,
-        command: `svega work gate ${item.id}`,
+        action: `run checks on ${displayId}`,
+        command: `svega task run-checks ${displayId}`,
       };
-    case 'gated':
+    case 'checks-passed':
       return {
         id: item.id,
+        title: item.title,
         stage: item.stage,
+        stageLabel,
         actor: 'verifier',
-        action: `independently verify ${item.id} (not ${item.ownerId})`,
-        command: `svega work verdict ${item.id} --pass|--pass-notes|--fail --by <id> --evidence <ref>`,
+        action: `independently review ${displayId} (not ${item.ownerId})`,
+        command: `svega task record-review ${displayId} --pass --by <reviewer-id> --evidence "<observed result>"`,
         kickoff: verifierKickoff(item, context),
       };
-    case 'verified': {
+    case 'review-passed': {
       if (item.landingPending !== undefined) {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'none',
           action: `wait for merge (${item.landingPending.status})`,
-          command: 'svega work status',
+          command: 'svega task status',
         };
       }
       const hasPr = item.pr !== undefined || (seen.remote.available && seen.remote.pr !== undefined);
       if (!hasPr) {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'owner',
           action: `open a pull request for ${item.binding.branch}`,
           command: `gh pr create --head ${item.binding.branch}`,
@@ -1026,73 +1215,87 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
         const trunk = context.trunkRef ?? item.binding.baseRef;
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'owner',
-          action: `rebase onto ${trunk} in ${item.binding.worktreeRoot}, then run svega work gate ${item.id}`,
+          action: `rebase onto ${trunk} in ${item.binding.worktreeRoot}, then run svega task run-checks ${displayId}`,
           command: `git rebase ${trunk}`,
         };
       }
       if (context.landingAction === 'hold-third-rebase') {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'none',
-          action: 'escalate to operator (third rebase required)',
-          command: `svega work stop ${item.id} --reason operator-hold --note "third rebase"`,
+          action: 'third rebase requires a decision',
+          command: `svega task stop ${displayId} --reason user-requested-stop --note "third rebase"`,
         };
       }
       if (context.landingAction === 'blocked-unverified-loosening') {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'none',
-          action: 'countersign gate loosening before landing',
-          command: `svega verdict countersign --pr ${item.verdict.prRef}`,
+          action: 'approve weakened checks before merging',
+          command: `svega pr approve-rule-change --pr ${item.verdict.prRef}`,
         };
       }
       if (context.landingAction === 'check-merge-result') {
         return {
           id: item.id,
+          title: item.title,
           stage: item.stage,
+          stageLabel,
           actor: 'owner',
-          action: 'check merge result against trunk before landing',
-          command: `svega work land ${item.id}`,
+          action: 'check merge result against target branch before merging',
+          command: `svega task check-merge ${displayId}`,
         };
       }
       return {
         id: item.id,
+        title: item.title,
         stage: item.stage,
+        stageLabel,
         actor: 'lander',
-        action: `land ${item.id}`,
-        command: `svega work land ${item.id} --merge`,
+        action: `merge ${displayId}`,
+        command: `svega task merge ${displayId}`,
       };
     }
     case 'merged':
       return {
         id: item.id,
+        title: item.title,
         stage: item.stage,
+        stageLabel,
         actor: 'none',
-        action: 'merged',
-        command: 'svega work status',
+        action: stageLabel,
+        command: 'svega task status',
       };
     case 'stopped':
       return {
         id: item.id,
+        title: item.title,
         stage: item.stage,
+        stageLabel,
         actor: 'none',
         action: `stopped (${item.stop.reason})`,
-        command: 'svega work status',
+        command: 'svega task status',
       };
   }
 }
 
 export function computeWorkMetrics(items: readonly WorkItem[], _now: string): WorkMetrics {
   const byStage: Record<WorkStage, number> = {
-    framed: 0,
-    'repro-verified': 0,
-    building: 0,
-    gated: 0,
-    verified: 0,
+    created: 0,
+    'base-result-recorded': 0,
+    'in-progress': 0,
+    'checks-passed': 0,
+    'review-passed': 0,
     merged: 0,
     stopped: 0,
   };
@@ -1107,11 +1310,11 @@ export function computeWorkMetrics(items: readonly WorkItem[], _now: string): Wo
   for (const item of items) {
     byStage[item.stage]++;
     if (isOpenWorkItem(item)) openCount++;
-    if (item.stage === 'verified' || item.stage === 'merged') {
+    if (item.stage === 'review-passed' || item.stage === 'merged') {
       totalVerifiedOrMerged++;
       if (item.failedVerdicts === 0) firstPassVerified++;
     }
-    if (item.kind === 'bug' && item.stage !== 'framed' && item.stage !== 'stopped') {
+    if (item.kind === 'bug' && item.stage !== 'created' && item.stage !== 'stopped') {
       totalBugsPastFramed++;
       if (item.repro.expectation === 'fail') strongReproCount++;
     }
@@ -1123,7 +1326,7 @@ export function computeWorkMetrics(items: readonly WorkItem[], _now: string): Wo
       }
     }
     for (const event of item.history) {
-      if (event.from === 'gated' && event.to === 'building' && event.cause === 'observed') {
+      if (event.from === 'checks-passed' && event.to === 'in-progress' && event.cause === 'observed') {
         staleGateCount++;
       }
     }
@@ -1181,34 +1384,51 @@ export function formatWorkStatusText(input: {
   readonly now: string;
 }): string {
   const lines: string[] = [];
+  const itemsById = new Map(input.items.map((item) => [item.id, item] as const));
   for (const { id, event } of input.changes) {
+    const item = itemsById.get(id);
+    const toLabel = item !== undefined && item.stage === event.to
+      ? formatTaskStageLabel(item)
+      : formatTaskStageLabel(event.to);
+    const fromLabel = event.from === 'none' ? 'none' : formatTaskStageLabel(event.from);
     const suffix = event.note ? ` (${event.note})` : '';
-    lines.push(`${id} ${event.from} → ${event.to}${suffix}`);
+    lines.push(`${formatTaskDisplayId(id)} ${fromLabel} → ${toLabel}${suffix}`);
   }
   const open = input.items.filter(isOpenWorkItem);
   if (open.length === 0) {
-    lines.push('No open work items.');
+    lines.push('No open tasks.');
   } else {
     const rows = open.map((item) => {
       const seen = input.observations[item.id];
-      const pr = item.pr !== undefined
-        ? `#${item.pr}`
-        : seen?.remote.available && seen.remote.pr !== undefined
-          ? `#${seen.remote.pr.number}`
-          : '-';
+      const prNum = item.pr !== undefined && item.pr > 0
+        ? item.pr
+        : seen?.remote.available && seen.remote.pr !== undefined && seen.remote.pr.number > 0
+          ? seen.remote.pr.number
+          : undefined;
+      const pr = prNum !== undefined ? `#${prNum}` : '-';
       const ci = seen?.remote.available && seen.remote.pr !== undefined ? seen.remote.pr.ci : '-';
       const age = formatAge(item.updatedAt, input.now);
       const itemStuck = input.stuck[item.id] ?? [];
       const note = itemStuck.length > 0
         ? `stuck: ${itemStuck.join('; ')}`
-        : item.stage === 'gated'
-          ? 'waiting for verifier'
-          : item.stage === 'verified' && item.landingPending !== undefined
+        : item.stage === 'checks-passed'
+          ? 'waiting for reviewer'
+          : item.stage === 'review-passed' && item.landingPending !== undefined
             ? item.landingPending.status
-            : item.title;
-      return [item.id, item.stage, item.kind, item.ownerId, item.binding.branch, pr, ci, age, note] as const;
+            : '-';
+      return [
+        formatTaskLabel(item),
+        formatTaskStageLabel(item),
+        item.kind,
+        item.ownerId,
+        item.binding.branch,
+        pr,
+        ci,
+        age,
+        note,
+      ] as const;
     });
-    const headers = ['ID', 'STAGE', 'KIND', 'OWNER', 'BRANCH', 'PR', 'CI', 'AGE', 'NOTE'] as const;
+    const headers = ['TASK', 'STAGE', 'KIND', 'OWNER', 'BRANCH', 'PR', 'CI', 'AGE', 'NOTE'] as const;
     const widths = headers.map((header, index) => Math.max(
       header.length,
       ...rows.map((row) => (row[index] ?? '').length),
@@ -1223,7 +1443,7 @@ export function formatWorkStatusText(input: {
   const topRecurring = [...input.recurring].sort((left, right) => right.count - left.count).slice(0, 3);
   if (topRecurring.length > 0) {
     const summary = topRecurring.map(({ id, count }) => `${id} ×${count}`).join(', ');
-    lines.push(`Recurring: ${summary}   (svega evolve mine)`);
+    lines.push(`Recurring: ${summary}   (svega rules find-recurring-issues)`);
   }
 
   const { metrics } = input;
@@ -1233,40 +1453,43 @@ export function formatWorkStatusText(input: {
     `stopped ${metrics.stoppedCount}`,
   ];
   if (metrics.firstPassVerifyRate !== undefined) {
-    metricParts.push(`first-pass verify ${Math.round(metrics.firstPassVerifyRate * 100)}%`);
+    metricParts.push(
+      `passed on first attempt ${metrics.firstPassVerified}/${metrics.totalVerifiedOrMerged} (${Math.round(metrics.firstPassVerifyRate * 100)}%)`,
+    );
   }
   if (metrics.totalBugsPastFramed > 0) {
-    metricParts.push(`strong repro ${metrics.strongReproCount}/${metrics.totalBugsPastFramed}`);
+    metricParts.push(`base failure recorded ${metrics.strongReproCount} of ${metrics.totalBugsPastFramed} eligible bugs`);
   }
   if (metrics.medianFramedToMergedMs !== undefined) {
-    metricParts.push(`median framed→merged ${formatDurationMs(metrics.medianFramedToMergedMs)}`);
+    metricParts.push(`median created→merged ${formatDurationMs(metrics.medianFramedToMergedMs)}`);
   }
   lines.push(metricParts.join(' · '));
 
   if (input.legacyFleetOpenCount > 0) {
-    const plural = input.legacyFleetOpenCount === 1 ? 'item' : 'items';
-    lines.push(`${input.legacyFleetOpenCount} legacy fleet ${plural} (svega fleet audit)`);
+    const plural = input.legacyFleetOpenCount === 1 ? 'record' : 'records';
+    lines.push(`${input.legacyFleetOpenCount} existing parallel-task ${plural} (svega parallel-tasks refresh)`);
   }
   if (!input.remote.available) {
     lines.push(`Remote: unavailable (${input.remote.reason}); showing local refs only`);
   }
-  lines.push(open.length > 0 ? 'next: svega work next' : 'next: svega work add "<title>"');
+  lines.push(open.length > 0 ? 'next: svega task next' : 'next: svega task add "<title>"');
   return lines.join('\n');
 }
 
 export function formatWorkNextText(actions: readonly WorkNext[]): string {
   if (actions.length === 0) {
-    return 'No open work items.\nnext: svega work add "<title>"';
+    return 'No open tasks.\nnext: svega task add "<title>"';
   }
   const blocks = actions.map((entry) => {
+    const label = entry.stageLabel ?? formatTaskStageLabel(entry.stage);
     const lines = [
-      `${entry.id} [${entry.stage}] ${entry.actor}`,
+      `${formatTaskDisplayId(entry.id)}  ${entry.title} [${label}] ${entry.actor}`,
       `  ${entry.action}`,
       ...(entry.command === undefined ? [] : [`  ${entry.command}`]),
       ...(entry.kickoff === undefined ? [] : ['', entry.kickoff]),
     ];
     return lines.join('\n');
   });
-  const firstCommand = actions.find((entry) => entry.command !== undefined)?.command ?? 'svega work status';
+  const firstCommand = actions.find((entry) => entry.command !== undefined)?.command ?? 'svega task status';
   return `${blocks.join('\n\n')}\n\nnext: ${firstCommand}`;
 }

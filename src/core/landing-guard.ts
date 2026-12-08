@@ -8,6 +8,7 @@ import { matchesPolicyPattern } from './policy-pack.js';
 import {
   checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, detectGateLoosening, resolveCommit, verdictPrKey,
 } from './verdict-ledger.js';
+import { formatTaskDisplayId } from './work.js';
 
 export interface ResolvedPullRequest {
   readonly number: number;
@@ -150,17 +151,17 @@ function messageForLandingAction(
   baseBranch: string,
   workItem: WorkItem | undefined,
 ): { readonly reason: string; readonly suggestedCommand: string } {
-  const suggestedLand = workItem === undefined ? `svega land check --pr ${prNumber}` : `svega work land ${workItem.id}`;
+  const suggestedLand = workItem === undefined ? `svega pr check-merge --pr ${prNumber}` : `svega task check-merge ${formatTaskDisplayId(workItem.id)}`;
   switch (action) {
     case 'blocked-no-verdict':
       return {
-        reason: `PR #${prNumber} has no independent passing verdict for its current patch.`,
+        reason: `PR #${prNumber} has no independent passing review for its current patch.`,
         suggestedCommand: suggestedLand,
       };
     case 'blocked-unverified-loosening':
       return {
-        reason: `PR #${prNumber} loosens a gate and has no countersign.`,
-        suggestedCommand: `svega verdict countersign --pr ${prNumber}`,
+        reason: `PR #${prNumber} weakens checks and has no rule-change approval.`,
+        suggestedCommand: `svega pr approve-rule-change --pr ${prNumber}`,
       };
     case 'rebase-required':
       return {
@@ -215,12 +216,12 @@ async function evaluatePrMerge(
   }
 
   if (pr === undefined) {
-    const fallbackCmd = workItem === undefined ? 'svega work status' : `svega work land ${workItem.id}`;
-    return landingBlock(rule, 'Could not identify the pull request to check its verdict.', fallbackCmd);
+    const fallbackCmd = workItem === undefined ? 'svega task status' : `svega task check-merge ${formatTaskDisplayId(workItem.id)}`;
+    return landingBlock(rule, 'Could not identify the pull request to check its review.', fallbackCmd);
   }
 
   workItem ??= workItems.find((item) => item.pr === pr.number) ?? findWorkItemForBranch(workItems, pr.headBranch);
-  const suggestedLand = workItem === undefined ? `svega land check --pr ${pr.number}` : `svega work land ${workItem.id}`;
+  const suggestedLand = workItem === undefined ? `svega pr check-merge --pr ${pr.number}` : `svega task check-merge ${formatTaskDisplayId(workItem.id)}`;
 
   const protectedPatterns = await resolveProtectedPatterns(repoRoot, rule);
   if (!matchesProtectedBranch(pr.baseBranch, protectedPatterns)) {
@@ -334,9 +335,9 @@ async function pushSuggestion(
     : normalizeBranchRef(source);
   if (rawBranch !== undefined) {
     const item = findWorkItemForBranch(workItems, rawBranch);
-    if (item !== undefined) return `svega work land ${item.id}`;
+    if (item !== undefined) return `svega task check-merge ${formatTaskDisplayId(item.id)}`;
   }
-  return 'svega work status';
+  return 'svega task status';
 }
 
 async function evaluatePush(
@@ -355,7 +356,7 @@ async function evaluatePush(
 
   for (const target of matchingTargets) {
     if (target.delete) {
-      return landingBlock(rule, `Deleting ${target.destination} is a landing action.`, 'svega work status');
+      return landingBlock(rule, `Deleting ${target.destination} is a protected branch change.`, 'svega task status');
     }
     const sourceRef = target.source ?? 'HEAD';
     const sourceSha = await resolveCommit(repoRoot, sourceRef);
@@ -431,7 +432,7 @@ export async function evaluateLandingGuard(input: LandingGuardInput): Promise<Gu
     return await Promise.race([evaluate(input), timeout]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return landingBlock(input.rule, `Could not verify landing evidence: ${message}.`, 'svega work status');
+    return landingBlock(input.rule, `Could not verify review evidence: ${message}.`, 'svega task status');
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
