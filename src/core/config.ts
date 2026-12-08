@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CustomResolverConfig, PstackMode, PstackState, SvegaGlobalConfig } from '../types.js';
+import { isValidSemver } from './policy-pack.js';
 
 export function defaultSvegaConfigDir(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   const xdgConfigHome = env.XDG_CONFIG_HOME;
@@ -39,7 +40,7 @@ function validateResolver(value: unknown, index: number): CustomResolverConfig {
 
 export function validateSvegaConfig(value: unknown): SvegaGlobalConfig {
   if (!isRecord(value)) throw new Error('Global config must be an object.');
-  const { version, pstack, policyPreset, packResolvers } = value;
+  const { version, pstack, policyPreset, packResolvers, lastInitVersion } = value;
   if (version !== 1) throw new Error('Global config version must be 1.');
   const mode = isRecord(pstack) ? pstack.mode : undefined;
   if (mode !== 'auto' && mode !== 'on' && mode !== 'off') throw new Error('pstack.mode must be auto, on, or off.');
@@ -47,11 +48,15 @@ export function validateSvegaConfig(value: unknown): SvegaGlobalConfig {
     throw new Error('policyPreset must be strict, standard, or off.');
   }
   if (!Array.isArray(packResolvers)) throw new Error('packResolvers must be an array.');
+  if (lastInitVersion !== undefined && (typeof lastInitVersion !== 'string' || !isValidSemver(lastInitVersion))) {
+    throw new Error('lastInitVersion must be a valid semver string.');
+  }
   return {
     version,
     pstack: { mode },
     policyPreset,
     packResolvers: Array.from(packResolvers, validateResolver),
+    ...(lastInitVersion === undefined ? {} : { lastInitVersion }),
   };
 }
 

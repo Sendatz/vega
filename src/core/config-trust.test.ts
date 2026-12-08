@@ -168,6 +168,7 @@ test('global config validates policy and resolver commands at the JSON boundary'
     pstack: { mode: 'off' },
     policyPreset: 'strict',
     packResolvers: [{ scheme: 'local', command: ['read-pack', ''], description: 'Local packs' }],
+    lastInitVersion: '0.2.0',
   };
   assert.deepEqual(validateSvegaConfig(config), config);
   for (const invalid of [
@@ -177,8 +178,10 @@ test('global config validates policy and resolver commands at the JSON boundary'
     { ...config, policyPreset: 'custom' },
     { ...config, packResolvers: [{ scheme: 'local', command: [] }] },
     { ...config, packResolvers: [{ scheme: 'local', command: ['read-pack', 2] }] },
+    { ...config, lastInitVersion: 'not-semver' },
+    { ...config, lastInitVersion: 2 },
   ]) {
-    assert.throws(() => validateSvegaConfig(invalid), /config|pstack|policyPreset|packResolvers/i);
+    assert.throws(() => validateSvegaConfig(invalid), /config|pstack|policyPreset|packResolvers|lastInitVersion/i);
   }
 });
 

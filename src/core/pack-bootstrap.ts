@@ -93,6 +93,29 @@ export function validatePackId(id: string): string {
   return id;
 }
 
+export function isValidBootstrapPackId(id: string): boolean {
+  return VALID_PACK_ID.test(id);
+}
+
+export function parseBootstrapState(raw: unknown): BootstrapState | undefined {
+  if (!isRecord(raw) || raw.version !== 1 || typeof raw.packId !== 'string' || !isRecord(raw.applied)) return undefined;
+  const applied: Record<string, { readonly appliedAt: string }> = {};
+  for (const [key, entry] of Object.entries(raw.applied)) {
+    if (isRecord(entry) && typeof entry.appliedAt === 'string') {
+      applied[key] = { appliedAt: entry.appliedAt };
+    }
+  }
+  const bootstrapVersion = typeof raw.bootstrapVersion === 'string' && raw.bootstrapVersion.trim() !== ''
+    ? raw.bootstrapVersion.trim()
+    : undefined;
+  return {
+    version: 1,
+    packId: raw.packId,
+    ...(bootstrapVersion === undefined ? {} : { bootstrapVersion }),
+    applied,
+  };
+}
+
 function resolveSafeRepoPath(
   rootReal: string,
   relPath: string,
@@ -1041,6 +1064,7 @@ export function buildBootstrapManifest(
     readonly existing?: PolicyPackManifest;
     readonly applied?: BootstrapState;
     readonly now?: string;
+    readonly bootstrapVersion?: string;
   } = {},
 ): {
   readonly manifest: PolicyPackManifest;
@@ -1067,7 +1091,12 @@ export function buildBootstrapManifest(
   if (existing !== undefined && selected.length === 0) {
     return {
       manifest: existing,
-      state: { version: 1, packId: proposal.packId, applied: prevApplied },
+      state: {
+        version: 1,
+        packId: proposal.packId,
+        ...(options.bootstrapVersion === undefined ? {} : { bootstrapVersion: options.bootstrapVersion }),
+        applied: prevApplied,
+      },
       written: [],
     };
   }
@@ -1166,7 +1195,7 @@ export function buildBootstrapManifest(
     manifest = applyEvolvedRulesToPack(manifest, selectedMined).manifest;
   }
 
-  const { version: _v, id: _id, name: _n, description: _d, scope: _s, extends: _e, match: _m, ...caps } = manifest;
+  const { version: _v, minVegaVersion: _mv, id: _id, name: _n, description: _d, scope: _s, extends: _e, match: _m, ...caps } = manifest;
   assertPolicyPackCapabilities(caps, 'pack', []);
   const validated = validatePolicyPack(manifest);
 
@@ -1177,7 +1206,12 @@ export function buildBootstrapManifest(
 
   return {
     manifest: validated,
-    state: { version: 1, packId: proposal.packId, applied: nextApplied },
+    state: {
+      version: 1,
+      packId: proposal.packId,
+      ...(options.bootstrapVersion === undefined ? {} : { bootstrapVersion: options.bootstrapVersion }),
+      applied: nextApplied,
+    },
     written,
   };
 }
