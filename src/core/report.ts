@@ -1,4 +1,5 @@
 import type { GateReport, ReadinessReport } from '../types.js';
+import { formatReadinessLevelLabel } from './readiness.js';
 
 const uiFilePattern = /\.(?:css|scss|sass|less|html|htm|tsx|jsx|vue|svelte)$/i;
 
@@ -22,13 +23,14 @@ export function formatGateReportText(
   readiness?: ReadinessReport,
   advisories: readonly string[] = [],
 ): string {
-  const gateSummary = readiness === undefined
-    ? ''
-    : ` — gate ${readiness.level.toUpperCase()} (${readiness.level === 'bare'
-      ? (readiness.gaps[0]?.why ?? 'no Policy Pack defines a check or test for this repository')
-      : `${readiness.gate.effective.length} effective checks`})`;
+  const setupLine = readiness === undefined
+    ? undefined
+    : `  Check setup  ${formatReadinessLevelLabel(readiness.level)} (${readiness.level === 'built-in-only'
+      ? (readiness.gaps[0]?.why ?? 'no rule set defines a check or test for this repository')
+      : `${readiness.gate.effective.length} configured checks`})`;
   const lines = [
-    `[svega] ${report.stack} ${report.status.toUpperCase()} (${Math.round(report.totalDurationMs)} ms)${gateSummary}`,
+    `[svega] ${report.stack} ${report.status.toUpperCase()} (${Math.round(report.totalDurationMs)} ms)`,
+    ...(setupLine === undefined ? [] : [setupLine]),
     `  Worktree ${report.worktreeRoot}`,
     `  Base ${report.baseSha}`,
   ];
@@ -53,7 +55,7 @@ export function formatGateReportText(
   for (const advisory of advisories) {
     lines.push(`  Advisory: ${advisory}`);
   }
-  if (readiness?.next !== undefined && (readiness.level === 'bare' || readiness.gaps[0]?.id === 'checks-untrusted')) {
+  if (readiness?.next !== undefined && (readiness.level === 'built-in-only' || readiness.gaps[0]?.id === 'checks-untrusted')) {
     lines.push(`  Next: ${readiness.next}`);
   }
   return lines.join('\n');

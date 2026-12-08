@@ -41,6 +41,110 @@ export interface MigratePackManifestOptions {
   readonly steps?: readonly PackMigrationStep[];
 }
 
+function detectPrereleaseAliases(raw: Record<string, unknown>): readonly string[] {
+  const aliases: string[] = [];
+  if (isRecord(raw.guard)) {
+    if (Object.hasOwn(raw.guard, 'requireLandingVerdict')) aliases.push('guard.requireLandingVerdict');
+    if (Object.hasOwn(raw.guard, 'patternChecks')) aliases.push('guard.patternChecks');
+  }
+  if (isRecord(raw.verify)) {
+    if (Object.hasOwn(raw.verify, 'surfaces')) aliases.push('verify.surfaces');
+    const rawList = Object.hasOwn(raw.verify, 'surfaces') ? raw.verify.surfaces : raw.verify.targets;
+    if (Array.isArray(rawList)) {
+      if (rawList.some((entry) => isRecord(entry) && Object.hasOwn(entry, 'launch'))) {
+        aliases.push('verify.targets[].launch');
+      }
+      if (rawList.some((entry) => isRecord(entry) && Object.hasOwn(entry, 'smoke'))) {
+        aliases.push('verify.targets[].smoke');
+      }
+    }
+  }
+  return aliases;
+}
+
+function migratePrereleaseAliases(current: Record<string, unknown>, changes: string[]): Record<string, unknown> {
+  let next = current;
+
+  if (isRecord(next.guard)) {
+    const hasLandingAlias = Object.hasOwn(next.guard, 'requireLandingVerdict');
+    const hasPatternAlias = Object.hasOwn(next.guard, 'patternChecks');
+    if (hasLandingAlias && Object.hasOwn(next.guard, 'requirePassingReview')) {
+      throw new Error('pack.guard cannot specify both pack.guard.requirePassingReview and pack.guard.requireLandingVerdict');
+    }
+    if (hasPatternAlias && Object.hasOwn(next, 'filePatternChecks')) {
+      throw new Error('pack cannot specify both pack.filePatternChecks and pack.guard.patternChecks');
+    }
+    if (hasLandingAlias || hasPatternAlias) {
+      const { requireLandingVerdict, patternChecks, ...restGuard } = next.guard;
+      const nextGuard: Record<string, unknown> = { ...restGuard };
+      next = { ...next };
+      if (hasLandingAlias) {
+        nextGuard.requirePassingReview = requireLandingVerdict;
+        changes.push('Renamed guard.requireLandingVerdict to guard.requirePassingReview');
+      }
+      if (hasPatternAlias) {
+        next.filePatternChecks = patternChecks;
+        changes.push('Moved guard.patternChecks to filePatternChecks');
+      }
+      if (Object.keys(nextGuard).length === 0) {
+        delete next.guard;
+      } else {
+        next.guard = nextGuard;
+      }
+    }
+  }
+
+  if (isRecord(next.verify)) {
+    const hasSurfacesAlias = Object.hasOwn(next.verify, 'surfaces');
+    if (hasSurfacesAlias && Object.hasOwn(next.verify, 'targets')) {
+      throw new Error('pack.verify cannot specify both pack.verify.targets and pack.verify.surfaces');
+    }
+    const listKey = hasSurfacesAlias ? 'surfaces' : Object.hasOwn(next.verify, 'targets') ? 'targets' : undefined;
+    const rawList = listKey === undefined ? undefined : next.verify[listKey];
+    let renamedLaunch = false;
+    let renamedSmoke = false;
+    const migratedList = Array.isArray(rawList)
+      ? rawList.map((entry, index) => {
+        if (!isRecord(entry)) return entry;
+        const itemField = `pack.verify.${listKey}[${index}]`;
+        if (Object.hasOwn(entry, 'startCommand') && Object.hasOwn(entry, 'launch')) {
+          throw new Error(`${itemField} cannot specify both ${itemField}.startCommand and ${itemField}.launch`);
+        }
+        if (Object.hasOwn(entry, 'checkInstructions') && Object.hasOwn(entry, 'smoke')) {
+          throw new Error(`${itemField} cannot specify both ${itemField}.checkInstructions and ${itemField}.smoke`);
+        }
+        const hasLaunch = Object.hasOwn(entry, 'launch');
+        const hasSmoke = Object.hasOwn(entry, 'smoke');
+        if (!hasLaunch && !hasSmoke) return entry;
+        const { launch, smoke, ...restEntry } = entry;
+        if (hasLaunch) renamedLaunch = true;
+        if (hasSmoke) renamedSmoke = true;
+        return {
+          ...restEntry,
+          ...(hasLaunch ? { startCommand: launch } : {}),
+          ...(hasSmoke ? { checkInstructions: smoke } : {}),
+        };
+      })
+      : rawList;
+
+    if (hasSurfacesAlias || renamedLaunch || renamedSmoke) {
+      const { surfaces: _surfaces, ...restVerify } = next.verify;
+      next = {
+        ...next,
+        verify: {
+          ...restVerify,
+          targets: migratedList,
+        },
+      };
+      if (hasSurfacesAlias) changes.push('Renamed verify.surfaces to verify.targets');
+      if (renamedLaunch) changes.push('Renamed verify.targets[].launch to startCommand');
+      if (renamedSmoke) changes.push('Renamed verify.targets[].smoke to checkInstructions');
+    }
+  }
+
+  return next;
+}
+
 export function migratePackManifest(
   raw: unknown,
   options: MigratePackManifestOptions = {},
@@ -81,6 +185,8 @@ export function migratePackManifest(
     changes.push(step.description);
     version = step.toVersion;
   }
+
+  current = migratePrereleaseAliases(current, changes);
 
   const repoId = options.repoIdentity?.trim();
   if (current.scope === 'project' && !hasAnyMatchSelector(current.match) && repoId !== undefined && repoId !== '') {
@@ -131,6 +237,7 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
   if (isRecord(rawManifest)) {
     const hasLegacySchemaVersion = !('version' in rawManifest) && 'schemaVersion' in rawManifest;
     const rawVersion = hasLegacySchemaVersion ? rawManifest.schemaVersion : rawManifest.version;
+    const prereleaseAliases = detectPrereleaseAliases(rawManifest);
     if (typeof rawVersion === 'number' && Number.isSafeInteger(rawVersion) && rawVersion > CURRENT_PACK_SCHEMA_VERSION) {
       findings.push({
         code: 'pack-min-version-unsatisfied',
@@ -142,15 +249,19 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
       });
     } else if (
       hasLegacySchemaVersion
+      || prereleaseAliases.length > 0
       || (typeof rawVersion === 'number' && Number.isSafeInteger(rawVersion) && rawVersion >= 1 && rawVersion < CURRENT_PACK_SCHEMA_VERSION)
     ) {
+      const message = hasLegacySchemaVersion
+        ? `Pack ${target} uses legacy schemaVersion field instead of version.`
+        : prereleaseAliases.length > 0
+          ? `Pack ${target} uses prerelease manifest fields (${prereleaseAliases.join(', ')}).`
+          : `Pack ${target} uses schema version ${String(rawVersion)} (current is ${CURRENT_PACK_SCHEMA_VERSION}).`;
       findings.push({
         code: 'pack-schema-outdated',
         severity: 'warn',
         target,
-        message: hasLegacySchemaVersion
-          ? `Pack ${target} uses legacy schemaVersion field instead of version.`
-          : `Pack ${target} uses schema version ${String(rawVersion)} (current is ${CURRENT_PACK_SCHEMA_VERSION}).`,
+        message,
         autoFixable: isLocalExternal,
         fixCommand: `svega pack migrate ${target} --apply`,
       });

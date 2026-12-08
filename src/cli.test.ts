@@ -1200,7 +1200,7 @@ test('mission prepare --worktree binds to an orchestrator worktree and preserves
   assert.equal(git('branch', '--list', 'feat/managed').toString().trim(), '+ feat/managed');
 });
 
-test('check reports SKIP, gate BARE, Not gated, UI advisories, and Next on pack-less repos without tsconfig', async (t) => {
+test('check reports SKIP, Check setup Built-in checks only, Not gated, UI advisories, and Next on pack-less repos without tsconfig', async (t) => {
   const { cwd, home, git } = fixture(t);
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({
     name: 'bare-node',
@@ -1216,7 +1216,7 @@ test('check reports SKIP, gate BARE, Not gated, UI advisories, and Next on pack-
   assert.equal(text.code, 0, text.stderr);
   assert.doesNotMatch(text.stdout, /^\s+tsc PASS/m);
   assert.match(text.stdout, /tsc SKIP — no tsconfig\.json or jsconfig\.json/);
-  assert.match(text.stdout, /gate BARE/);
+  assert.match(text.stdout, /Check setup\s+Built-in checks only/);
   assert.match(text.stdout, /Not gated: .*npm run lint/);
   assert.match(text.stdout, /Advisory: UI files changed \(styles\.css\); run svega verify to capture visual evidence/);
   assert.match(text.stdout, /Next: svega pack bootstrap/);
@@ -1225,14 +1225,14 @@ test('check reports SKIP, gate BARE, Not gated, UI advisories, and Next on pack-
   assert.equal(json.code, 0, json.stderr);
   const parsed = JSON.parse(json.stdout);
   assert.equal(parsed.status, 'pass');
-  assert.equal(parsed.readiness.level, 'bare');
+  assert.equal(parsed.readiness.level, 'built-in-only');
   assert.equal(parsed.checks.find((c: { tool: string }) => c.tool === 'tsc')?.status, 'skip');
   assert.equal(parsed.advisories.length, 1);
 
   const ctx = await invoke('context', '--cwd', cwd, '--home', home, '--json');
   assert.equal(ctx.code, 0, ctx.stderr);
   const ctxParsed = JSON.parse(ctx.stdout);
-  assert.equal(ctxParsed.readiness.level, 'bare');
+  assert.equal(ctxParsed.readiness.level, 'built-in-only');
   assert.ok(typeof ctxParsed.readiness.next === 'string' && ctxParsed.readiness.next.length > 0);
   assert.ok(typeof ctxParsed.execution.spawn === 'string' && ctxParsed.execution.spawn.length > 0);
 });
@@ -1292,7 +1292,7 @@ test('pack init defaults to packs/, requires and infers project match.repos, and
 
   const gated = await invoke('check', '--cwd', cwd, '--home', home);
   assert.equal(gated.code, 0, gated.stderr);
-  assert.match(gated.stdout, /gate BOOTSTRAPPED/);
+  assert.match(gated.stdout, /Check setup\s+Custom checks, tests or workflows configured/);
   assert.doesNotMatch(gated.stdout, /Not gated:/);
   assert.doesNotMatch(gated.stdout, /Next:/);
 
@@ -1392,7 +1392,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   const bareInside = await invoke('--cwd', cwd, '--home', home);
   assert.equal(bareInside.code, 0, bareInside.stderr);
   assert.match(bareInside.stdout, /^Vega · /);
-  assert.match(bareInside.stdout, /Gate   BARE/);
+  assert.match(bareInside.stdout, /Check setup\s+Built-in checks only/);
   assert.match(bareInside.stdout, /Open   none/);
   assert.match(bareInside.stdout, /Next   svega pack bootstrap/);
   assert.equal(git('status', '--porcelain').toString().trim(), '');
@@ -1510,7 +1510,7 @@ test('pack bootstrap --apply moves bare to bootstrapped, pins, trusts, seeds bas
   git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
 
   const beforeCtx = JSON.parse((await invoke('context', '--cwd', cwd, '--home', home, '--json')).stdout);
-  assert.equal(beforeCtx.readiness.level, 'bare');
+  assert.equal(beforeCtx.readiness.level, 'built-in-only');
 
   const applied = await invoke('pack', 'bootstrap', '--apply', '--cwd', cwd, '--home', home, '--json');
   assert.equal(applied.code, 0, applied.stderr);
@@ -1532,7 +1532,7 @@ test('pack bootstrap --apply moves bare to bootstrapped, pins, trusts, seeds bas
   assert.ok(trust.trustedSources.includes(applyData.packDir));
 
   const afterCtx = JSON.parse((await invoke('context', '--cwd', cwd, '--home', home, '--json')).stdout);
-  assert.equal(afterCtx.readiness.level, 'bootstrapped');
+  assert.equal(afterCtx.readiness.level, 'custom-configured');
 
   const checkPass = await invoke('check', '--cwd', cwd, '--home', home, '--json');
   assert.equal(checkPass.code, 0, checkPass.stderr);
@@ -1667,7 +1667,7 @@ test('pack promote produces team and org bundles without mutating source pack or
   assert.deepEqual(readFileSync(join(home, '.config/svega/trust.json')), trustBefore);
 });
 
-test('pack add-rule appends patternChecks, auto-repins SHA-256, and blocks diffs without Repository Trust', async (t) => {
+test('pack add-rule appends canonical filePatternChecks, auto-repins SHA-256, and blocks diffs without Repository Trust', async (t) => {
   const { cwd, home, git } = fixture(t);
   writeFileSync(join(cwd, 'app.js'), 'export const ok = 1;\n');
   git('add', '.');
@@ -1692,9 +1692,12 @@ test('pack add-rule appends patternChecks, auto-repins SHA-256, and blocks diffs
   assert.equal(addRuleRes.code, 0, addRuleRes.stderr);
   const ruleData = JSON.parse(addRuleRes.stdout);
   assert.equal(ruleData.sha256, await computeDirectorySha256(packDir));
+  const writtenManifest = JSON.parse(readFileSync(join(packDir, 'svega-pack.json'), 'utf8'));
+  assert.equal(writtenManifest.filePatternChecks?.[0]?.id, 'no-urlsearchparams');
+  assert.equal(writtenManifest.guard?.patternChecks, undefined);
 
   const ctx = JSON.parse((await invoke('context', '--cwd', cwd, '--home', home, '--json')).stdout);
-  assert.equal(ctx.readiness.level, 'bootstrapped');
+  assert.equal(ctx.readiness.level, 'custom-configured');
   assert.ok(ctx.readiness.gate.effective.includes('pattern:no-urlsearchparams'));
 
   writeFileSync(join(cwd, 'app.js'), 'export const ok = 1;\nexport const q = new URLSearchParams("a=b");\n');
@@ -1741,7 +1744,7 @@ test('PreToolUse landing guard blocks unverified merges and pushes, allows verif
     id: 'org-landing',
     name: 'Org Landing',
     scope: 'org',
-    guard: { requireLandingVerdict: { enabled: true, enforce: 'locked', branches: ['main', 'release/*'] } },
+    guard: { requirePassingReview: { enabled: true, enforce: 'locked', branches: ['main', 'release/*'] } },
   }));
 
   const addPack = await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home);
@@ -1858,7 +1861,7 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
   assert.match(corrupt.stderr, /Could not verify landing evidence/);
 });
 
-test('hook session-start nudges only in bare repos, never writes, and init --dry-run plans SessionStart', async (t) => {
+test('hook session-start reminds only in built-in-only repos, respects SVEGA_SESSION_REMINDER and SVEGA_SESSION_NUDGE, never writes, and init --dry-run plans SessionStart', async (t) => {
   const { cwd, home, root } = fixture(t);
   const cacheDir = join(root, 'isolated-cache');
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, SVEGA_CACHE_DIR: cacheDir };
@@ -1879,7 +1882,7 @@ test('hook session-start nudges only in bare repos, never writes, and init --dry
   const bareClaude = await runSessionStart('claude', cwd);
   assert.equal(bareClaude.code, 0);
   assert.equal(bareClaude.stderr, '');
-  const expectedLine = 'Vega: no Policy Pack applies here. The gate covers only built-in checks. Type /svega to set one up.';
+  const expectedLine = 'Vega uses built-in checks here. Run /svega set up to add project checks.';
   assert.deepEqual(JSON.parse(bareClaude.stdout), {
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: expectedLine },
   });
@@ -1895,10 +1898,15 @@ test('hook session-start nudges only in bare repos, never writes, and init --dry
   assert.equal(existsSync(cacheDir), false);
   assert.equal(existsSync(join(home, '.config')), false);
 
-  const disabledClaude = await runSessionStart('claude', cwd, '{}', { ...env, SVEGA_SESSION_NUDGE: 'off' });
-  assert.equal(disabledClaude.code, 0);
-  assert.equal(disabledClaude.stdout, '');
-  assert.equal(disabledClaude.stderr, '');
+  const disabledViaReminder = await runSessionStart('claude', cwd, '{}', { ...env, SVEGA_SESSION_REMINDER: 'off' });
+  assert.equal(disabledViaReminder.code, 0);
+  assert.equal(disabledViaReminder.stdout, '');
+  assert.equal(disabledViaReminder.stderr, '');
+
+  const disabledViaNudge = await runSessionStart('claude', cwd, '{}', { ...env, SVEGA_SESSION_NUDGE: 'off' });
+  assert.equal(disabledViaNudge.code, 0);
+  assert.equal(disabledViaNudge.stdout, '');
+  assert.equal(disabledViaNudge.stderr, '');
 
   const nonRepo = join(root, 'plain-dir');
   mkdirSync(nonRepo);
@@ -1919,7 +1927,7 @@ test('hook session-start nudges only in bare repos, never writes, and init --dry
     id: 'boot-pack',
     name: 'Boot Pack',
     scope: 'project',
-    guard: { patternChecks: [{ id: 'no-todo', pattern: 'FIXME_NOW', reason: 'Fix before merge' }] },
+    filePatternChecks: [{ id: 'no-todo', pattern: 'FIXME_NOW', reason: 'Fix before merge' }],
   }));
   assert.equal((await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home)).code, 0);
 
@@ -2062,8 +2070,9 @@ test('init and pack bootstrap record version provenance, and upgrade migrates v0
   const updatedManifest = JSON.parse(readFileSync(packManifestPath, 'utf8'));
   assert.deepEqual(updatedManifest.match, { repos: ['acme/demo-cli'] });
   assert.equal(updatedManifest.tests.unit.command, 'npm test -- --custom-manual-flag');
-  assert.equal(updatedManifest.guard.patternChecks[0].id, 'custom-manual-rule');
-  assert.ok(updatedManifest.verify?.surfaces?.some((s: { kind: string }) => s.kind === 'cli'));
+  assert.equal(updatedManifest.filePatternChecks[0].id, 'custom-manual-rule');
+  assert.equal(updatedManifest.guard, undefined);
+  assert.ok(updatedManifest.verify?.targets?.some((s: { kind: string }) => s.kind === 'cli'));
 
   const updatedBootState = JSON.parse(readFileSync(bootStatePath, 'utf8'));
   assert.equal(updatedBootState.bootstrapVersion, cliVersion());
@@ -2203,7 +2212,7 @@ test('hook session-start emits a read-only upgrade nudge on stale installs and s
     id: 'boot-pack',
     name: 'Boot Pack',
     scope: 'project',
-    guard: { patternChecks: [{ id: 'no-fixme', pattern: 'FIXME_NOW', reason: 'Fix before merge' }] },
+    filePatternChecks: [{ id: 'no-fixme', pattern: 'FIXME_NOW', reason: 'Fix before merge' }],
   }));
   assert.equal((await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home)).code, 0);
 
@@ -2232,14 +2241,19 @@ test('hook session-start emits a read-only upgrade nudge on stale installs and s
   assert.equal(staleNudge.code, 0);
   assert.equal(staleNudge.stderr, '');
   const parsed = JSON.parse(staleNudge.stdout);
-  assert.match(parsed.hookSpecificOutput.additionalContext, /Vega upgraded to .*run svega upgrade/);
+  assert.match(parsed.hookSpecificOutput.additionalContext, /Vega upgraded to .*Run svega upgrade/);
   assert.deepEqual(snapshotTree(home), beforeTree);
   assert.equal(existsSync(cacheDir), false);
 
-  const muted = await runSessionStart('claude', { ...env, SVEGA_SESSION_NUDGE: 'off' });
-  assert.equal(muted.code, 0);
-  assert.equal(muted.stdout, '');
-  assert.equal(muted.stderr, '');
+  const mutedReminder = await runSessionStart('claude', { ...env, SVEGA_SESSION_REMINDER: 'off' });
+  assert.equal(mutedReminder.code, 0);
+  assert.equal(mutedReminder.stdout, '');
+  assert.equal(mutedReminder.stderr, '');
+
+  const mutedNudge = await runSessionStart('claude', { ...env, SVEGA_SESSION_NUDGE: 'off' });
+  assert.equal(mutedNudge.code, 0);
+  assert.equal(mutedNudge.stdout, '');
+  assert.equal(mutedNudge.stderr, '');
 
   assert.equal((await invoke('upgrade', '--apply', '--cwd', cwd, '--home', home)).code, 0);
   const afterUpgrade = await runSessionStart('claude');
@@ -2325,4 +2339,134 @@ test('upgrade and pack migrate protect in-repo packs from any cwd, follow symlin
   const symPreview = await invoke('pack', 'migrate', symExtPack, '--match-repo', 'acme/ext-proj', '--cwd', outside, '--home', home, '--json');
   assert.equal(symPreview.code, 0, symPreview.stderr);
   assert.equal(JSON.parse(symPreview.stdout).packId, 'ext-proj');
+});
+
+test('plain naming core: pack migrate normalizes prerelease aliases idempotently, promote emits minVegaVersion 0.2.0, status shows shared-rules-locked & fleet summary, and SessionStart handles untrusted packs', async (t) => {
+  const { cwd, home, root, git } = fixture(t);
+  git('remote', 'add', 'origin', 'https://github.com/acme/naming-demo.git');
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+    name: 'naming-demo',
+    bin: { demo: './bin/demo.js' },
+    scripts: { lint: 'node -e "process.exit(0)"' },
+  }));
+  mkdirSync(join(cwd, 'bin'), { recursive: true });
+  writeFileSync(join(cwd, 'bin', 'demo.js'), '#!/usr/bin/env node\nconsole.log("ok");\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'init');
+
+  const prereleaseDir = join(root, 'prerelease-pack');
+  mkdirSync(prereleaseDir, { recursive: true });
+  const prereleaseManifestPath = join(prereleaseDir, 'svega-pack.json');
+  writeFileSync(prereleaseManifestPath, JSON.stringify({
+    version: 1,
+    id: 'acme-prerelease',
+    name: 'Acme Prerelease',
+    scope: 'project',
+    match: { repos: ['acme/naming-demo'] },
+    guard: {
+      requireLandingVerdict: { enabled: true, enforce: 'locked', branches: ['main'] },
+      patternChecks: [{ id: 'no-eval', pattern: 'eval(', reason: 'Avoid eval', enforce: 'locked' }],
+    },
+    verify: {
+      surfaces: [{ kind: 'cli', launch: 'node ./bin/demo.js', smoke: 'node ./bin/demo.js --help' }],
+    },
+  }, null, 2) + '\n');
+
+  assert.equal((await invoke('pack', 'add', prereleaseDir, '--cwd', cwd, '--home', home)).code, 0);
+
+  const migrateApply = await invoke('pack', 'migrate', 'acme-prerelease', '--apply', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(migrateApply.code, 0, migrateApply.stderr);
+  const migratedData = JSON.parse(migrateApply.stdout);
+  assert.equal(migratedData.changed, true);
+  assert.equal(migratedData.applied, true);
+  const onDisk = JSON.parse(readFileSync(prereleaseManifestPath, 'utf8'));
+  assert.deepEqual(onDisk.guard, { requirePassingReview: { enabled: true, enforce: 'locked', branches: ['main'] } });
+  assert.deepEqual(onDisk.filePatternChecks, [{ id: 'no-eval', pattern: 'eval(', reason: 'Avoid eval', enforce: 'locked' }]);
+  assert.deepEqual(onDisk.verify, {
+    targets: [{ kind: 'cli', startCommand: 'node ./bin/demo.js', checkInstructions: 'node ./bin/demo.js --help' }],
+  });
+
+  const beforeSecondMigrate = readFileSync(prereleaseManifestPath, 'utf8');
+  const migrateAgain = await invoke('pack', 'migrate', 'acme-prerelease', '--apply', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(migrateAgain.code, 0, migrateAgain.stderr);
+  assert.equal(JSON.parse(migrateAgain.stdout).changed, false);
+  assert.equal(readFileSync(prereleaseManifestPath, 'utf8'), beforeSecondMigrate);
+
+  const promotedDir = join(root, 'promoted-org');
+  const promoteRes = await invoke('pack', 'promote', 'acme-prerelease', '--to', 'org', '--out', promotedDir, '--cwd', cwd, '--home', home);
+  assert.equal(promoteRes.code, 0, promoteRes.stderr);
+  const promotedManifest = JSON.parse(readFileSync(join(promotedDir, 'svega-pack.json'), 'utf8'));
+  assert.equal(promotedManifest.minVegaVersion, '0.2.0');
+  assert.equal(promotedManifest.filePatternChecks?.[0]?.id, 'no-eval');
+  assert.equal(promotedManifest.guard?.requirePassingReview?.enabled, true);
+
+  assert.equal((await invoke('pack', 'remove', 'acme-prerelease', '--cwd', cwd, '--home', home)).code, 0);
+  assert.equal((await invoke('pack', 'add', promotedDir, '--cwd', cwd, '--home', home)).code, 0);
+
+  const lockedStatus = await invoke('status', '--cwd', cwd, '--home', home);
+  assert.equal(lockedStatus.code, 0, lockedStatus.stderr);
+  assert.match(lockedStatus.stdout, /Check setup\s+Includes shared rules that cannot be overridden/);
+  const lockedJson = JSON.parse((await invoke('status', '--cwd', cwd, '--home', home, '--json')).stdout);
+  assert.equal(lockedJson.readiness.level, 'shared-rules-locked');
+
+  assert.equal((await invoke('fleet', 'add', '--id', 'item-1', '--title', 'Legacy task', '--branch', 'feat/legacy', '--owner', 'dev', '--cwd', cwd, '--home', home)).code, 0);
+  const statusWithFleet = await invoke('status', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(statusWithFleet.code, 0, statusWithFleet.stderr);
+  assert.equal(JSON.parse(statusWithFleet.stdout).next, 'svega fleet summary');
+
+  const untrustedHome = join(root, 'untrusted-home');
+  mkdirSync(untrustedHome, { recursive: true });
+  const untrustedPackDir = join(root, 'untrusted-check-pack');
+  mkdirSync(untrustedPackDir, { recursive: true });
+  writeFileSync(join(untrustedPackDir, 'svega-pack.json'), JSON.stringify({
+    version: 1,
+    id: 'untrusted-check',
+    name: 'Untrusted Check',
+    scope: 'team',
+    checks: [{ id: 'lint', command: 'npm run lint' }],
+  }));
+  assert.equal((await invoke('pack', 'add', untrustedPackDir, '--cwd', cwd, '--home', untrustedHome)).code, 0);
+
+  let trustStdout = '';
+  const trustCode = await runCli(['hook', 'session-start', 'claude', '--cwd', cwd, '--home', untrustedHome], {
+    cwd,
+    env: { PATH: process.env.PATH, HOME: untrustedHome },
+    stdin: (async function* () { yield '{}'; })(),
+    stdout: (data) => { trustStdout += data; },
+    stderr: () => {},
+  });
+  assert.equal(trustCode, 0);
+  assert.deepEqual(JSON.parse(trustStdout), {
+    hookSpecificOutput: {
+      hookEventName: 'SessionStart',
+      additionalContext: 'Project commands await approval. Run svega trust status.',
+    },
+  });
+});
+
+test('CLI commands load .svega.json overlays with prerelease aliases cleanly from single raw read', async (t) => {
+  const { cwd, home } = fixture(t);
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({
+    guard: {
+      requireLandingVerdict: { enabled: true, branches: ['main'] },
+      patternChecks: [{ id: 'no-bad', pattern: 'FORBIDDEN_TOKEN', reason: 'Do not use' }],
+    },
+    verify: {
+      surfaces: [{ kind: 'cli', launch: 'node ./bin/demo.js', smoke: 'node ./bin/demo.js --help' }],
+    },
+  }, null, 2) + '\n');
+
+  const statusRes = await invoke('status', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(statusRes.code, 0, statusRes.stderr);
+  assert.equal(JSON.parse(statusRes.stdout).readiness.level, 'custom-configured');
+
+  const explainRes = await invoke('pack', 'explain', '--cwd', cwd, '--home', home);
+  assert.equal(explainRes.code, 0, explainRes.stderr);
+  assert.match(explainRes.stdout, /no-bad/);
+  assert.match(explainRes.stdout, /startCommand=node \.\/bin\/demo\.js/);
+
+  writeFileSync(join(cwd, 'bad.ts'), 'export const x = "FORBIDDEN_TOKEN";\n');
+  const checkRes = await invoke('check', '--cwd', cwd, '--home', home);
+  assert.equal(checkRes.code, 1);
+  assert.match(checkRes.stdout, /no-bad/);
 });

@@ -3,7 +3,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   BootstrapProposal, BootstrapSelection, BootstrapState, CustomCheckDefinition, InstructionCandidate,
   MistakeClass, PackageManager, PolicyPackManifest, ProposalDisposition, ProposalItem, ProtectedPathRule,
-  ReviewCriterion, SkillExtensionDefinition, TestModeSpec, VerifyPackConfig, VerifySurface, VerifySurfaceKind,
+  ReviewCriterion, SkillExtensionDefinition, TestModeSpec, VerifyPackConfig, VerifyTarget, VerifyTargetKind,
 } from '../types.js';
 import { applyEvolvedRulesToPack } from './evolve.js';
 import { discoverRepoConventions, discoverRepoSkills } from './extensions.js';
@@ -462,7 +462,7 @@ function keyExistsInExisting(item: ProposalDraft, existing: PolicyPackManifest |
     case 'review-criterion':
       return existing.reviewCriteria?.some((entry) => entry.id === item.value.id) ?? false;
     case 'verify-surface':
-      return existing.verify?.surfaces?.some((entry) => entry.kind === item.value.kind) ?? false;
+      return existing.verify?.targets?.some((entry) => entry.kind === item.value.kind) ?? false;
     case 'skill':
       return existing.skills?.some((entry) => entry.id === item.value.id) ?? false;
     case 'mined-rule': {
@@ -500,8 +500,9 @@ function existingDiffersFromProposal(item: ProposalItem, existing: PolicyPackMan
       return current !== undefined && current.title !== item.value.title;
     }
     case 'verify-surface': {
-      const current = existing.verify?.surfaces?.find((entry) => entry.kind === item.value.kind);
-      return current !== undefined && (current.launch !== item.value.launch || current.smoke !== item.value.smoke);
+      const current = existing.verify?.targets?.find((entry) => entry.kind === item.value.kind);
+      return current !== undefined
+        && (current.startCommand !== item.value.startCommand || current.checkInstructions !== item.value.checkInstructions);
     }
     case 'skill': {
       const current = existing.skills?.find((entry) => entry.id === item.value.id);
@@ -902,45 +903,45 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
         }),
   );
   const playwrightConfig = playwrightConfigs.find((name) => resolveSafeRepoPath(rootReal, name, warnings)?.isFile);
-  const detectedSurfaces: VerifySurfaceKind[] = [];
+  const detectedTargets: VerifyTargetKind[] = [];
 
   const hasWebDep = [...WEB_DEPENDENCIES].some((dep) => dependencies.has(dep));
-  const hasWebSurface = ((scripts.dev !== undefined || scripts.start !== undefined) && hasWebDep) || playwrightConfig !== undefined;
-  if (hasWebSurface) {
-    detectedSurfaces.push('web');
-    const launch = scripts.dev !== undefined ? `${pm} run dev` : scripts.start !== undefined ? `${pm} run start` : undefined;
-    const surface: VerifySurface = {
+  const hasWebTarget = ((scripts.dev !== undefined || scripts.start !== undefined) && hasWebDep) || playwrightConfig !== undefined;
+  if (hasWebTarget) {
+    detectedTargets.push('web');
+    const startCommand = scripts.dev !== undefined ? `${pm} run dev` : scripts.start !== undefined ? `${pm} run start` : undefined;
+    const target: VerifyTarget = {
       kind: 'web',
-      ...(launch === undefined ? {} : { launch }),
-      smoke: 'GET /',
+      ...(startCommand === undefined ? {} : { startCommand }),
+      checkInstructions: 'GET /',
     };
     addItem({
       kind: 'verify-surface',
       id: 'verify-surface:web',
       sourceFile: playwrightConfig ?? 'package.json',
       reason: playwrightConfig !== undefined
-        ? `Web verification surface detected via ${playwrightConfig}.`
-        : 'Web verification surface detected from package.json dependencies and scripts.',
+        ? `Web verification target detected via ${playwrightConfig}.`
+        : 'Web verification target detected from package.json dependencies and scripts.',
       tier: 'auto',
       executes: true,
-      value: surface,
+      value: target,
       ...(playwrightConfig === undefined ? {} : { verifyConfig: resolve(rootReal, playwrightConfig) }),
     });
   }
 
   const hasApiDep = [...API_DEPENDENCIES].some((dep) => dependencies.has(dep));
-  if (!hasWebSurface && (scripts.start !== undefined || scripts.dev !== undefined) && hasApiDep) {
-    detectedSurfaces.push('api');
-    const launch = scripts.start !== undefined ? `${pm} run start` : `${pm} run dev`;
-    const surface: VerifySurface = { kind: 'api', launch, smoke: 'GET /' };
+  if (!hasWebTarget && (scripts.start !== undefined || scripts.dev !== undefined) && hasApiDep) {
+    detectedTargets.push('api');
+    const startCommand = scripts.start !== undefined ? `${pm} run start` : `${pm} run dev`;
+    const target: VerifyTarget = { kind: 'api', startCommand, checkInstructions: 'GET /' };
     addItem({
       kind: 'verify-surface',
       id: 'verify-surface:api',
       sourceFile: 'package.json',
-      reason: 'API verification surface detected from package.json dependencies and scripts.',
+      reason: 'API verification target detected from package.json dependencies and scripts.',
       tier: 'review',
       executes: true,
-      value: surface,
+      value: target,
     });
   }
 
@@ -949,43 +950,43 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     if (!isSafeRelativeBinPath(rootReal, binPath)) {
       warnings.push(`Skipped package.json bin entry "${binPath}": unsafe relative path.`);
     } else {
-      detectedSurfaces.push('cli');
-      const surface: VerifySurface = {
+      detectedTargets.push('cli');
+      const target: VerifyTarget = {
         kind: 'cli',
-        launch: `node ./${binPath}`,
-        smoke: `node ./${binPath} --help`,
+        startCommand: `node ./${binPath}`,
+        checkInstructions: `node ./${binPath} --help`,
       };
       addItem({
         kind: 'verify-surface',
         id: 'verify-surface:cli',
         sourceFile: 'package.json',
-        reason: `CLI verification surface detected from package.json bin (${binPath}).`,
+        reason: `CLI verification target detected from package.json bin (${binPath}).`,
         tier: 'auto',
         executes: true,
-        value: surface,
+        value: target,
       });
     }
   }
 
   const hasLibraryEntry = pkg !== undefined
     && (pkg.main !== undefined || pkg.module !== undefined || pkg.exports !== undefined || pkg.types !== undefined);
-  if (detectedSurfaces.length === 0 && hasLibraryEntry) {
-    detectedSurfaces.push('library');
-    const surface: VerifySurface = { kind: 'library', smoke: `${pm} test` };
+  if (detectedTargets.length === 0 && hasLibraryEntry) {
+    detectedTargets.push('library');
+    const target: VerifyTarget = { kind: 'library', checkInstructions: `${pm} test` };
     addItem({
       kind: 'verify-surface',
       id: 'verify-surface:library',
       sourceFile: 'package.json',
-      reason: 'Library verification surface detected from package.json entry points.',
+      reason: 'Library verification target detected from package.json entry points.',
       tier: 'auto',
       executes: true,
-      value: surface,
+      value: target,
     });
   }
 
-  if (detectedSurfaces.length > 0) {
+  if (detectedTargets.length > 0) {
     const repoSkills = discoverRepoSkills(rootReal);
-    for (const kind of detectedSurfaces) {
+    for (const kind of detectedTargets) {
       const skillName = `verify-${kind}`;
       const found = repoSkills.find((entry) => entry.name === skillName);
       if (found === undefined) continue;
@@ -993,13 +994,13 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
         id: skillName,
         path: found.path,
         stage: 'any',
-        description: `Verification skill for the ${kind} surface`,
+        description: `Verification skill for the ${kind} target`,
       };
       addItem({
         kind: 'skill',
         id: `skill:${skillName}`,
         sourceFile: found.path,
-        reason: `Repository skill ${found.path} matches the ${kind} verify surface.`,
+        reason: `Repository skill ${found.path} matches the ${kind} verify target.`,
         tier: 'review',
         executes: false,
         value: skillDef,
@@ -1116,7 +1117,7 @@ export function buildBootstrapManifest(
   const newTests: Record<string, TestModeSpec> = {};
   const newProtectedPaths: ProtectedPathRule[] = [];
   const newReviewCriteria: ReviewCriterion[] = [];
-  const newSurfaces: VerifySurface[] = [];
+  const newTargets: VerifyTarget[] = [];
   let verifyConfigFromProposal: string | undefined;
   const newSkills: SkillExtensionDefinition[] = [];
   const selectedMined: MistakeClass[] = [];
@@ -1138,7 +1139,7 @@ export function buildBootstrapManifest(
         newReviewCriteria.push(item.value);
         break;
       case 'verify-surface':
-        newSurfaces.push(item.value);
+        newTargets.push(item.value);
         if (item.verifyConfig !== undefined && verifyConfigFromProposal === undefined) {
           verifyConfigFromProposal = item.verifyConfig;
         }
@@ -1173,20 +1174,20 @@ export function buildBootstrapManifest(
   if (newSkills.length > 0) {
     manifest = { ...manifest, skills: [...(manifest.skills ?? []), ...newSkills] };
   }
-  if (newSurfaces.length > 0 || newSkills.some((skill) => skill.id.startsWith('verify-'))) {
-    const existingSurfaces = manifest.verify?.surfaces ?? [];
-    const combinedSurfaces: VerifySurface[] = [...existingSurfaces, ...newSurfaces].map((surface) => {
-      const matchingSkill = newSkills.find((skill) => skill.id === `verify-${surface.kind}`);
-      return matchingSkill === undefined || surface.skill !== undefined
-        ? surface
-        : { ...surface, skill: matchingSkill.id };
+  if (newTargets.length > 0 || newSkills.some((skill) => skill.id.startsWith('verify-'))) {
+    const existingTargets = manifest.verify?.targets ?? [];
+    const combinedTargets: VerifyTarget[] = [...existingTargets, ...newTargets].map((target) => {
+      const matchingSkill = newSkills.find((skill) => skill.id === `verify-${target.kind}`);
+      return matchingSkill === undefined || target.skill !== undefined
+        ? target
+        : { ...target, skill: matchingSkill.id };
     });
     const nextVerify: VerifyPackConfig = {
       ...(manifest.verify ?? {}),
       ...(manifest.verify?.config === undefined && verifyConfigFromProposal !== undefined
         ? { config: verifyConfigFromProposal }
         : {}),
-      ...(combinedSurfaces.length > 0 ? { surfaces: combinedSurfaces } : {}),
+      ...(combinedTargets.length > 0 ? { targets: combinedTargets } : {}),
     };
     manifest = { ...manifest, verify: nextVerify };
   }
@@ -1235,8 +1236,8 @@ function describeItemSummary(item: ProposalItem): string {
       return `${JSON.stringify(item.value.title)}   ${item.sourceFile}${item.line === undefined ? '' : `:${item.line}`}`;
     case 'verify-surface': {
       const parts = [
-        item.value.launch === undefined ? undefined : `launch: ${item.value.launch}`,
-        item.value.smoke === undefined ? undefined : `smoke: ${item.value.smoke}`,
+        item.value.startCommand === undefined ? undefined : `startCommand: ${item.value.startCommand}`,
+        item.value.checkInstructions === undefined ? undefined : `checkInstructions: ${item.value.checkInstructions}`,
         item.value.skill === undefined ? undefined : `skill: ${item.value.skill}`,
       ].filter(Boolean);
       return parts.join('   ') || item.reason;
@@ -1303,16 +1304,16 @@ export function formatBootstrapText(
     for (const item of criteria) lines.push(formatLine(item));
   }
 
-  const surfaces = proposal.items.filter((item) =>
+  const targets = proposal.items.filter((item) =>
     item.kind === 'verify-surface' && (selected.has(item.id) || item.disposition !== 'new'),
   );
-  if (surfaces.length > 0) {
-    lines.push('', 'Verify surface');
-    for (const item of surfaces) lines.push(formatLine(item));
-    const primary = surfaces[0];
+  if (targets.length > 0) {
+    lines.push('', 'Verify targets');
+    for (const item of targets) lines.push(formatLine(item));
+    const primary = targets[0];
     if (options.pstackEnabled && primary?.kind === 'verify-surface' && primary.value.skill === undefined) {
-      const launchHint = primary.value.launch === undefined ? '' : ` (launch: ${primary.value.launch})`;
-      lines.push(`  handoff: /create-verification-skill for the ${primary.value.kind} surface${launchHint}`);
+      const startHint = primary.value.startCommand === undefined ? '' : ` (startCommand: ${primary.value.startCommand})`;
+      lines.push(`  handoff: /create-verification-skill for the ${primary.value.kind} target${startHint}`);
     }
   }
 

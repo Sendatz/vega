@@ -174,20 +174,23 @@ export interface TestModeSpec {
   readonly disabled?: boolean;
 }
 
-export type VerifySurfaceKind = 'web' | 'api' | 'cli' | 'library';
+export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
+export type VerifySurfaceKind = VerifyTargetKind;
 
-export interface VerifySurface {
-  readonly kind: VerifySurfaceKind;
-  readonly launch?: string;
-  readonly smoke?: string;
+export interface VerifyTarget {
+  readonly kind: VerifyTargetKind;
+  readonly startCommand?: string;
+  readonly checkInstructions?: string;
   readonly skill?: string;
 }
+
+export type VerifySurface = VerifyTarget;
 
 export interface VerifyPackConfig {
   readonly config?: string;
   readonly command?: string;
   readonly env?: Readonly<Record<string, string>>;
-  readonly surfaces?: readonly VerifySurface[];
+  readonly targets?: readonly VerifyTarget[];
 }
 
 export interface ContractPackConfig {
@@ -244,9 +247,9 @@ export interface PolicyPackManifest {
   readonly guard?: {
     readonly protectedPaths?: readonly ProtectedPathRule[];
     readonly blockedCommands?: readonly BlockedCommandRule[];
-    readonly patternChecks?: readonly PatternCheckDefinition[];
-    readonly requireLandingVerdict?: LandingVerdictRule;
+    readonly requirePassingReview?: LandingVerdictRule;
   };
+  readonly filePatternChecks?: readonly PatternCheckDefinition[];
   readonly checks?: readonly CustomCheckDefinition[];
   readonly tests?: Readonly<Record<string, TestModeSpec>>;
   readonly verify?: VerifyPackConfig;
@@ -346,7 +349,7 @@ export interface GateFinding {
 
 export type RatchetMode = 'diff-lines' | 'diff-files' | 'baseline-fingerprint';
 
-export type ReadinessLevel = 'bare' | 'bootstrapped' | 'governed';
+export type ReadinessLevel = 'built-in-only' | 'custom-configured' | 'shared-rules-locked';
 
 export interface CheckSkip {
   readonly kind: 'no-input' | 'disabled';

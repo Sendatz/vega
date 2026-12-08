@@ -147,7 +147,7 @@ test('diagnosePackUpgrade emits deterministic findings for pin, version, schema,
         tier: 'auto',
         disposition: 'new',
         executes: true,
-        value: { kind: 'cli', launch: 'node ./bin/demo', smoke: 'node ./bin/demo --help' },
+        value: { kind: 'cli', startCommand: 'node ./bin/demo', checkInstructions: 'node ./bin/demo --help' },
       },
       {
         kind: 'protected-path',
@@ -195,4 +195,128 @@ test('diagnosePackUpgrade emits deterministic findings for pin, version, schema,
   assert.equal(pinFindings[0]?.severity, 'error');
   assert.equal(pinFindings[0]?.autoFixable, false);
   assert.equal(pinFindings[0]?.fixCommand, 'svega pack sync --force');
+});
+
+test('migratePackManifest normalizes all three prerelease aliases, stays idempotent, and rejects conflicts', () => {
+  const prerelease = {
+    version: 1,
+    id: 'acme-prerelease',
+    name: 'Acme Prerelease',
+    scope: 'team',
+    guard: {
+      requireLandingVerdict: { enabled: true, enforce: 'locked', branches: ['main'] },
+      patternChecks: [{ id: 'no-eval', pattern: 'eval(', reason: 'Avoid eval' }],
+    },
+    verify: {
+      surfaces: [{ kind: 'cli', launch: 'node ./bin/app', smoke: 'node ./bin/app --help', skill: 'verify-cli' }],
+    },
+  };
+
+  const migrated = migratePackManifest(prerelease);
+  assert.equal(migrated.changed, true);
+  assert.deepEqual(migrated.changes, [
+    'Renamed guard.requireLandingVerdict to guard.requirePassingReview',
+    'Moved guard.patternChecks to filePatternChecks',
+    'Renamed verify.surfaces to verify.targets',
+    'Renamed verify.targets[].launch to startCommand',
+    'Renamed verify.targets[].smoke to checkInstructions',
+  ]);
+  assert.deepEqual(migrated.manifest.guard, {
+    requirePassingReview: { enabled: true, enforce: 'locked', branches: ['main'] },
+  });
+  assert.deepEqual(migrated.manifest.filePatternChecks, [
+    { id: 'no-eval', pattern: 'eval(', reason: 'Avoid eval' },
+  ]);
+  assert.deepEqual(migrated.manifest.verify, {
+    targets: [{
+      kind: 'cli',
+      startCommand: 'node ./bin/app',
+      checkInstructions: 'node ./bin/app --help',
+      skill: 'verify-cli',
+    }],
+  });
+
+  const rerun = migratePackManifest(migrated.manifest);
+  assert.equal(rerun.changed, false);
+  assert.deepEqual(rerun.changes, []);
+  assert.deepEqual(rerun.manifest, migrated.manifest);
+
+  const patternOnly = migratePackManifest({
+    version: 1,
+    id: 'pattern-only',
+    name: 'Pattern Only',
+    scope: 'team',
+    guard: {
+      patternChecks: [{ id: 'no-todo', pattern: 'FIXME', reason: 'Fix before merge' }],
+    },
+  });
+  assert.equal(patternOnly.changed, true);
+  assert.equal(patternOnly.manifest.guard, undefined);
+  assert.equal(patternOnly.manifest.filePatternChecks?.length, 1);
+  assert.equal(migratePackManifest(patternOnly.manifest).changed, false);
+
+  assert.throws(
+    () => migratePackManifest({
+      version: 1, id: 'c1', name: 'C1', scope: 'team',
+      filePatternChecks: [{ id: 'a', pattern: 'A', reason: 'A' }],
+      guard: { patternChecks: [{ id: 'b', pattern: 'B', reason: 'B' }] },
+    }),
+    /pack\.filePatternChecks.*pack\.guard\.patternChecks/,
+  );
+  assert.throws(
+    () => migratePackManifest({
+      version: 1, id: 'c2', name: 'C2', scope: 'team',
+      guard: {
+        requirePassingReview: { enabled: true },
+        requireLandingVerdict: { enabled: false },
+      },
+    }),
+    /pack\.guard\.requirePassingReview.*pack\.guard\.requireLandingVerdict/,
+  );
+  assert.throws(
+    () => migratePackManifest({
+      version: 1, id: 'c3', name: 'C3', scope: 'team',
+      verify: {
+        targets: [{ kind: 'cli', startCommand: 'node a' }],
+        surfaces: [{ kind: 'cli', launch: 'node b' }],
+      },
+    }),
+    /pack\.verify\.targets.*pack\.verify\.surfaces/,
+  );
+  assert.throws(
+    () => migratePackManifest({
+      version: 1, id: 'c4', name: 'C4', scope: 'team',
+      verify: {
+        targets: [{ kind: 'cli', startCommand: 'node a', launch: 'node b' }],
+      },
+    }),
+    /pack\.verify\.targets\[0\]\.startCommand.*pack\.verify\.targets\[0\]\.launch/,
+  );
+  assert.throws(
+    () => migratePackManifest({
+      version: 1, id: 'c5', name: 'C5', scope: 'team',
+      verify: {
+        targets: [{ kind: 'cli', checkInstructions: 'GET /', smoke: 'GET /health' }],
+      },
+    }),
+    /pack\.verify\.targets\[0\]\.checkInstructions.*pack\.verify\.targets\[0\]\.smoke/,
+  );
+
+  const aliasFindings = diagnosePackUpgrade({
+    registration: {
+      id: 'acme-prerelease',
+      source: '/packs/acme-prerelease',
+      scope: 'team',
+      sha256: 'c'.repeat(64),
+      addedAt: '2026-01-01T00:00:00.000Z',
+    },
+    isLocalExternal: true,
+    rawManifest: prerelease,
+    manifest: migrated.manifest,
+    currentVersion: '0.2.0',
+  });
+  assert.equal(aliasFindings.length, 1);
+  assert.equal(aliasFindings[0]?.code, 'pack-schema-outdated');
+  assert.equal(aliasFindings[0]?.autoFixable, true);
+  assert.match(aliasFindings[0]?.message ?? '', /guard\.requireLandingVerdict/);
 });

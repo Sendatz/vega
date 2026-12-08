@@ -475,7 +475,7 @@ function briefSection(title: string, rows: readonly string[]): string[] {
   return [`## ${title}`, '', ...(rows.length === 0 ? ['None.'] : rows), ''];
 }
 
-export function formatFleetKetchupMarkdown({ store, audit, metrics, verdicts = [] }: {
+export function formatParallelTasksSummaryMarkdown({ store, audit, metrics, verdicts = [] }: {
   readonly store: FleetStore;
   readonly audit: FleetAuditReport;
   readonly metrics: FleetMetrics;

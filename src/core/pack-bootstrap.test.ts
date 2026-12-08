@@ -177,7 +177,7 @@ test('scanRepository falls back to Makefile targets, extracts PR criteria, prote
   assert.equal(built.manifest.guard?.protectedPaths?.some((p) => p.id === 'ci-workflows'), true);
 });
 
-test('scanRepository detects web, api, cli, and library surfaces per §6.2 and pstack skill handoff', (t) => {
+test('scanRepository detects web, api, cli, and library targets per §6.2 and pstack skill handoff', (t) => {
   const webRepo = tempDir(t, 'svega-web-');
   writeFileSync(join(webRepo, 'package.json'), JSON.stringify({
     name: 'web', dependencies: { next: '15.0.0' }, scripts: { dev: 'next dev' },
@@ -187,17 +187,17 @@ test('scanRepository detects web, api, cli, and library surfaces per §6.2 and p
   writeFileSync(join(webRepo, '.agents', 'skills', 'verify-web', 'SKILL.md'), '# Verify web\n');
 
   const webProp = scanRepository({ worktreeRoot: webRepo, repo: { org: 'acme', name: 'web' }, pstackEnabled: true });
-  const webSurface = webProp.items.find((item) => item.id === 'verify-surface:web');
-  assert.equal(webSurface?.kind, 'verify-surface');
-  assert.equal(webSurface.value.launch, 'npm run dev');
-  assert.equal(webSurface.value.smoke, 'GET /');
-  assert.ok(webSurface.verifyConfig?.endsWith('playwright.config.ts'));
+  const webTarget = webProp.items.find((item) => item.id === 'verify-surface:web');
+  assert.equal(webTarget?.kind, 'verify-surface');
+  assert.equal(webTarget.value.startCommand, 'npm run dev');
+  assert.equal(webTarget.value.checkInstructions, 'GET /');
+  assert.ok(webTarget.verifyConfig?.endsWith('playwright.config.ts'));
   assert.ok(webProp.items.some((item) => item.id === 'skill:verify-web' && item.tier === 'review'));
   const webText = formatBootstrapText(webProp, { include: [], exclude: [] }, { pstackEnabled: true });
-  assert.match(webText, /handoff: \/create-verification-skill for the web surface \(launch: npm run dev\)/);
+  assert.match(webText, /handoff: \/create-verification-skill for the web target \(startCommand: npm run dev\)/);
 
   const withSkill = buildBootstrapManifest(webProp, { include: ['skill:verify-web'], exclude: [] });
-  assert.equal(withSkill.manifest.verify?.surfaces?.[0]?.skill, 'verify-web');
+  assert.equal(withSkill.manifest.verify?.targets?.[0]?.skill, 'verify-web');
   assert.equal(withSkill.manifest.skills?.[0]?.id, 'verify-web');
 
   const apiRepo = tempDir(t, 'svega-api-');
@@ -205,31 +205,31 @@ test('scanRepository detects web, api, cli, and library surfaces per §6.2 and p
     name: 'api', dependencies: { express: '4.0.0' }, scripts: { start: 'node server.js' },
   }));
   const apiProp = scanRepository({ worktreeRoot: apiRepo, repo: { org: 'acme', name: 'api' }, pstackEnabled: false });
-  const apiSurface = apiProp.items.find((item) => item.id === 'verify-surface:api');
-  assert.equal(apiSurface?.kind, 'verify-surface');
-  assert.equal(apiSurface.tier, 'review');
-  assert.equal(apiSurface.value.launch, 'npm run start');
-  assert.equal(apiSurface.value.smoke, 'GET /');
+  const apiTarget = apiProp.items.find((item) => item.id === 'verify-surface:api');
+  assert.equal(apiTarget?.kind, 'verify-surface');
+  assert.equal(apiTarget.tier, 'review');
+  assert.equal(apiTarget.value.startCommand, 'npm run start');
+  assert.equal(apiTarget.value.checkInstructions, 'GET /');
 
   const cliRepo = tempDir(t, 'svega-cli-');
   writeFileSync(join(cliRepo, 'package.json'), JSON.stringify({
     name: 'cli', bin: { widgets: './bin/widgets.js' },
   }));
   const cliProp = scanRepository({ worktreeRoot: cliRepo, repo: { org: 'acme', name: 'cli' }, pstackEnabled: false });
-  const cliSurface = cliProp.items.find((item) => item.id === 'verify-surface:cli');
-  assert.equal(cliSurface?.kind, 'verify-surface');
-  assert.equal(cliSurface.value.launch, 'node ./bin/widgets.js');
-  assert.equal(cliSurface.value.smoke, 'node ./bin/widgets.js --help');
+  const cliTarget = cliProp.items.find((item) => item.id === 'verify-surface:cli');
+  assert.equal(cliTarget?.kind, 'verify-surface');
+  assert.equal(cliTarget.value.startCommand, 'node ./bin/widgets.js');
+  assert.equal(cliTarget.value.checkInstructions, 'node ./bin/widgets.js --help');
 
   const libRepo = tempDir(t, 'svega-lib-');
   writeFileSync(join(libRepo, 'package.json'), JSON.stringify({
     name: 'lib', exports: './dist/index.js', scripts: { test: 'node --test' },
   }));
   const libProp = scanRepository({ worktreeRoot: libRepo, repo: { org: 'acme', name: 'lib' }, pstackEnabled: false });
-  const libSurface = libProp.items.find((item) => item.id === 'verify-surface:library');
-  assert.equal(libSurface?.kind, 'verify-surface');
-  assert.equal(libSurface.value.launch, undefined);
-  assert.equal(libSurface.value.smoke, 'npm test');
+  const libTarget = libProp.items.find((item) => item.id === 'verify-surface:library');
+  assert.equal(libTarget?.kind, 'verify-surface');
+  assert.equal(libTarget.value.startCommand, undefined);
+  assert.equal(libTarget.value.checkInstructions, 'npm test');
 });
 
 test('scanRepository handles hostile inputs, symlink escapes, malformed package.json, workspaces, and size caps', (t) => {

@@ -26,17 +26,17 @@ const sampleProjectPack: PolicyPackManifest = {
       suggestedCommand: 'svega pack explain',
       enforce: 'locked',
     }],
-    patternChecks: [{
-      id: 'no-urlsearchparams',
-      pattern: 'URLSearchParams',
-      files: '*.js',
-      reason: 'Encodes spaces as +',
-      enforce: 'locked',
-    }],
   },
+  filePatternChecks: [{
+    id: 'no-urlsearchparams',
+    pattern: 'URLSearchParams',
+    files: '*.js',
+    reason: 'Encodes spaces as +',
+    enforce: 'locked',
+  }],
   checks: [{ id: 'lint', command: 'npm run lint', parser: 'exit-code', ratchetMode: 'baseline-fingerprint' }],
   tests: { unit: { command: 'npm test' } },
-  verify: { surfaces: [{ kind: 'cli', launch: 'node ./bin/w', smoke: 'node ./bin/w --help' }] },
+  verify: { targets: [{ kind: 'cli', startCommand: 'node ./bin/w', checkInstructions: 'node ./bin/w --help' }] },
   reviewCriteria: [{ id: 'pr-tests', title: 'Tests', description: 'Tests', severity: 'advisory', enforce: 'default' }],
 };
 
@@ -53,9 +53,10 @@ test('promotePolicyPack promotes to team preserving executables, enforce values,
   assert.deepEqual(result.manifest.match, { repos: ['acme/widgets', 'acme/gadgets'] });
   assert.equal(result.manifest.checks?.length, 1);
   assert.equal(result.manifest.tests?.unit?.command, 'npm test');
-  assert.equal(result.manifest.verify?.surfaces?.length, 1);
+  assert.equal(result.manifest.verify?.targets?.length, 1);
   assert.equal(result.manifest.guard?.protectedPaths?.[0]?.enforce, 'locked');
-  assert.equal(result.manifest.guard?.patternChecks?.[0]?.id, 'no-urlsearchparams');
+  assert.equal(result.manifest.filePatternChecks?.[0]?.id, 'no-urlsearchparams');
+  assert.equal(result.manifest.minVegaVersion, '0.2.0');
   assert.deepEqual(result.dropped, []);
 
   const orgSelected = promotePolicyPack(sampleProjectPack, {
@@ -180,4 +181,63 @@ test('promotePolicyPack refuses home-directory paths and validates pack-relative
     }),
     /verify\.config.*pack-relative/,
   );
+});
+
+test('promotePolicyPack emits minVegaVersion 0.2.0 only when promoted manifest uses 0.2 features and preserves higher versions', () => {
+  const v01OnlyPack: PolicyPackManifest = {
+    version: 1,
+    id: 'v01-pack',
+    name: 'v0.1 pack',
+    scope: 'project',
+    match: { repos: ['acme/widgets'] },
+    checks: [{ id: 'lint', command: 'npm run lint' }],
+    guard: {
+      protectedPaths: [{
+        id: 'ci-workflows',
+        pattern: '.github/workflows',
+        reason: 'Protect CI',
+        suggestedCommand: 'svega pack explain',
+      }],
+    },
+  };
+  const v01Team = promotePolicyPack(v01OnlyPack, {
+    to: 'team', matchOrgs: [], matchRepos: [], keepExecutables: false,
+  });
+  assert.equal(v01Team.manifest.minVegaVersion, undefined);
+
+  const verifyTargetsOnly: PolicyPackManifest = {
+    ...v01OnlyPack,
+    verify: { targets: [{ kind: 'cli', startCommand: 'node ./bin/w', checkInstructions: 'node ./bin/w --help' }] },
+  };
+  const orgDropsVerify = promotePolicyPack(verifyTargetsOnly, {
+    to: 'org', matchOrgs: [], matchRepos: [], keepExecutables: false,
+  });
+  assert.equal(orgDropsVerify.manifest.verify, undefined);
+  assert.equal(orgDropsVerify.manifest.minVegaVersion, undefined);
+
+  const teamKeepsVerify = promotePolicyPack(verifyTargetsOnly, {
+    to: 'team', matchOrgs: [], matchRepos: [], keepExecutables: false,
+  });
+  assert.equal(teamKeepsVerify.manifest.minVegaVersion, '0.2.0');
+
+  const reviewRequired: PolicyPackManifest = {
+    ...v01OnlyPack,
+    guard: { requirePassingReview: { enabled: true, enforce: 'locked', branches: ['main'] } },
+  };
+  const orgReview = promotePolicyPack(reviewRequired, {
+    to: 'org', matchOrgs: [], matchRepos: [], keepExecutables: false,
+  });
+  assert.equal(orgReview.manifest.minVegaVersion, '0.2.0');
+
+  const higherFloor = promotePolicyPack(
+    { ...reviewRequired, minVegaVersion: '0.3.0' },
+    { to: 'org', matchOrgs: [], matchRepos: [], keepExecutables: false },
+  );
+  assert.equal(higherFloor.manifest.minVegaVersion, '0.3.0');
+
+  const lowerFloor = promotePolicyPack(
+    { ...reviewRequired, minVegaVersion: '0.1.5' },
+    { to: 'org', matchOrgs: [], matchRepos: [], keepExecutables: false },
+  );
+  assert.equal(lowerFloor.manifest.minVegaVersion, '0.2.0');
 });

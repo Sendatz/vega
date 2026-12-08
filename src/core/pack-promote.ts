@@ -1,7 +1,7 @@
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep, win32 } from 'node:path';
 import type { PackMatch, PolicyPackManifest, PromoteOptions, PromoteResult } from '../types.js';
-import { hasPackMatch, validatePolicyPack } from './policy-pack.js';
+import { compareSemver, hasPackMatch, validatePolicyPack } from './policy-pack.js';
 
 export type { PromoteOptions, PromoteResult };
 
@@ -105,6 +105,14 @@ function buildPromotedMatch(manifest: PolicyPackManifest, options: PromoteOption
   };
 }
 
+const MIN_V02_VEGA_VERSION = '0.2.0';
+
+function usesV02ManifestFeatures(manifest: PolicyPackManifest): boolean {
+  return manifest.filePatternChecks !== undefined
+    || manifest.guard?.requirePassingReview !== undefined
+    || manifest.verify?.targets !== undefined;
+}
+
 export function promotePolicyPack(manifest: PolicyPackManifest, options: PromoteOptions): PromoteResult {
   const validated = validatePolicyPack(manifest);
   const newId = options.id ?? `${validated.id}-${options.to}`;
@@ -140,6 +148,13 @@ export function promotePolicyPack(manifest: PolicyPackManifest, options: Promote
     if (checks !== undefined && checks.length > 0) dropped.push('checks');
     if (tests !== undefined && Object.keys(tests).length > 0) dropped.push('tests');
     if (verify !== undefined) dropped.push('verify');
+  }
+
+  if (
+    usesV02ManifestFeatures(promoted)
+    && (promoted.minVegaVersion === undefined || compareSemver(promoted.minVegaVersion, MIN_V02_VEGA_VERSION) < 0)
+  ) {
+    promoted = { ...promoted, minVegaVersion: MIN_V02_VEGA_VERSION };
   }
 
   assertNoHomePaths(promoted, '');

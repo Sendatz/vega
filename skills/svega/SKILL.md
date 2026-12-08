@@ -12,7 +12,7 @@ You own this request from goal to recorded verdict. `worker.md`, `discipline.md`
 1. Run `svega context --json` in the target worktree.
 2. Print the banner: `Vega · <repo.name> (<repo.stack>) · gate <readiness.level> · route <execution.recommendedMode> · pstack <on|off>`.
 3. Restate the goal in one line. Name the playbook and the plan: how many items, builders, verifiers.
-4. Gate BARE and the request changes code → run `playbooks/setup.md` first. Never build on a bare gate without saying so in the reply.
+4. Check setup is `built-in-only` and the request changes code → run `playbooks/setup.md` first. Never build with only built-in checks without saying so in the reply.
 
 ## Pick the playbook
 
@@ -20,7 +20,7 @@ Open the match and copy its steps into the todo list before any other action.
 
 | The request | Playbook |
 | --- | --- |
-| No arguments on a BARE repo, "set up", "policy pack" | `playbooks/setup.md` |
+| No arguments on a `built-in-only` repo, "set up", "policy pack" | `playbooks/setup.md` |
 | Something is broken | `playbooks/bug-fix.md` |
 | Build, change, or refactor one thing | `playbooks/change.md` |
 | Two or more deliverables, "N PRs", overnight, unattended | `playbooks/fleet.md` |
@@ -32,7 +32,7 @@ Open the match and copy its steps into the todo list before any other action.
 
 ## Size the work
 
-- Gate BARE → setup is item 0. No fan-out before it is done.
+- Check setup is `built-in-only` → setup is item 0. No fan-out before it is done.
 - Deliverables with disjoint write sets → one item each, in parallel, off trunk.
 - One deliverable → one owner.
 - Two items write the same file → split the target or sequence them.

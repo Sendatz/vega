@@ -5,7 +5,7 @@ import test from 'node:test';
 import type { FleetItem, VerdictRecord } from '../types.js';
 import { ensureDir, resolveCachePaths, resolveCacheRoot } from './cache.js';
 import {
-  applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaultFleetStorePath, formatFleetKetchupMarkdown, loadFleetStore,
+  applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaultFleetStorePath, formatParallelTasksSummaryMarkdown, loadFleetStore,
   saveFleetStore, transitionFleetStage, upsertFleetItem, type FleetStore,
 } from './fleet.js';
 import { acquireLock, releaseLock } from './lock.js';
@@ -415,7 +415,7 @@ test('the operator brief marks cost unmeasured when neither items nor verdicts r
   const audit = auditFleetLiveness({ store, nowMs: Date.parse(startedAt), observations: {} });
   const verdicts = [verdict('repo#1', { metrics: { durationMs: 50, attempts: 1 } })];
   const metrics = computeFleetMetrics(store.items, verdicts);
-  const report = formatFleetKetchupMarkdown({ store, audit, metrics, verdicts });
+  const report = formatParallelTasksSummaryMarkdown({ store, audit, metrics, verdicts });
 
   assert.match(report, /Cost unmeasured \(0 of 1 items recorded\)/);
   assert.doesNotMatch(report, /\$0\.00/);
@@ -425,7 +425,7 @@ test('the operator brief marks cost per merged PR unavailable when there are no 
   const store = fleet(item('candidate', { estimatedCostUsd: 2.5 }));
   const audit = auditFleetLiveness({ store, nowMs: Date.parse(startedAt), observations: {} });
   const metrics = computeFleetMetrics(store.items);
-  const report = formatFleetKetchupMarkdown({ store, audit, metrics });
+  const report = formatParallelTasksSummaryMarkdown({ store, audit, metrics });
 
   assert.equal(metrics.avgCostPerMergedUsd, 0);
   assert.match(report, /Cost per merged PR unavailable \(0 merged\) · \$2\.50 total estimated cost ·/);
@@ -435,7 +435,7 @@ test('the operator brief marks cost per merged PR unavailable when there are no 
 test('the operator brief marks duration unmeasured when no item records it', () => {
   const store = fleet(item('candidate'));
   const audit = auditFleetLiveness({ store, nowMs: Date.parse(startedAt), observations: {} });
-  const report = formatFleetKetchupMarkdown({ store, audit, metrics: computeFleetMetrics(store.items) });
+  const report = formatParallelTasksSummaryMarkdown({ store, audit, metrics: computeFleetMetrics(store.items) });
 
   assert.match(report, /duration unmeasured/);
   assert.doesNotMatch(report, /0 ms average duration/);
@@ -446,7 +446,7 @@ test('model yield distinguishes an explicit zero cost from missing measurements'
   const audit = auditFleetLiveness({ store, nowMs: Date.parse(startedAt), observations: {} });
   const verdicts = [verdict('repo#1', { metrics: { model: 'reviewer', durationMs: 0, attempts: 1, estimatedCostUsd: 0 } })];
   const metrics = computeFleetMetrics(store.items, verdicts);
-  const report = formatFleetKetchupMarkdown({ store, audit, metrics, verdicts });
+  const report = formatParallelTasksSummaryMarkdown({ store, audit, metrics, verdicts });
 
   assert.match(report, /\| builder \| .* \| unmeasured \|/);
   assert.match(report, /\| reviewer \| .* \| \$0\.00 \|/);
@@ -468,7 +468,7 @@ test('the operator brief shows KPI denominators, model yield, and each actionabl
   const verdicts = [
     verdict('repo#1', { metrics: { durationMs: 50, attempts: 1, model: 'frontier|review', estimatedCostUsd: 6 } }),
   ];
-  const report = formatFleetKetchupMarkdown({ store, audit, metrics: computeFleetMetrics(store.items, verdicts), verdicts });
+  const report = formatParallelTasksSummaryMarkdown({ store, audit, metrics: computeFleetMetrics(store.items, verdicts), verdicts });
 
   assert.match(report, /2 merged of 5 items/);
   assert.match(report, /Revert rate 50\.0% \(1 of 2 merged\)/);

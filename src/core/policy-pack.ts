@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
   BlockedCommandRule, EnforcementLevel, LandingVerdictRule, PackLayer, PackMatch, PackOrigin, PatternCheckDefinition,
-  PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifySurface, WithOrigin,
+  PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifyTarget, WithOrigin,
 } from '../types.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
@@ -136,6 +136,25 @@ const enforcement = oneOf('default', 'locked');
 const guardFields = { id: nonEmpty, reason: nonEmpty, suggestedCommand: nonEmpty };
 const enforceable = { enforce: enforcement, disabled: boolean };
 const envVars = recordOf(string);
+const patternCheckList = arrayOf(object({ id: nonEmpty, pattern: nonEmpty, reason: nonEmpty }, {
+  ...enforceable,
+  isRegex: boolean,
+  files: nonEmpty,
+  suggestedFix: nonEmpty,
+  severity: oneOf('error', 'warn'),
+  ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
+}));
+const passingReviewRule = object({ enabled: boolean }, {
+  enforce: enforcement,
+  branches: nonEmptyArrayOf(nonEmpty),
+});
+const verifyTargetList = arrayOf(object({ kind: oneOf('web', 'api', 'cli', 'library') }, {
+  startCommand: nonEmpty,
+  checkInstructions: nonEmpty,
+  launch: nonEmpty,
+  smoke: nonEmpty,
+  skill: nonEmpty,
+}));
 const capabilityFields = {
   policyPreset: oneOf('strict', 'standard', 'off'),
   guard: object({}, {
@@ -143,19 +162,11 @@ const capabilityFields = {
       ...enforceable, matchMode: oneOf('auto', 'prefix', 'glob', 'exact', 'segment'),
     })),
     blockedCommands: arrayOf(object({ ...guardFields, match: nonEmpty }, { ...enforceable, isRegex: boolean })),
-    patternChecks: arrayOf(object({ id: nonEmpty, pattern: nonEmpty, reason: nonEmpty }, {
-      ...enforceable,
-      isRegex: boolean,
-      files: nonEmpty,
-      suggestedFix: nonEmpty,
-      severity: oneOf('error', 'warn'),
-      ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
-    })),
-    requireLandingVerdict: object({ enabled: boolean }, {
-      enforce: enforcement,
-      branches: nonEmptyArrayOf(nonEmpty),
-    }),
+    patternChecks: patternCheckList,
+    requirePassingReview: passingReviewRule,
+    requireLandingVerdict: passingReviewRule,
   }),
+  filePatternChecks: patternCheckList,
   checks: arrayOf(object({ id: nonEmpty, command: nonEmpty }, {
     ...enforceable,
     tool: oneOf('tsc', 'vue-tsc', 'js-syntax', 'eslint', 'policy', 'suppression', 'pattern', 'depcruise', 'flutter', 'terraform',
@@ -173,11 +184,8 @@ const capabilityFields = {
     config: nonEmpty,
     command: nonEmpty,
     env: envVars,
-    surfaces: arrayOf(object({ kind: oneOf('web', 'api', 'cli', 'library') }, {
-      launch: nonEmpty,
-      smoke: nonEmpty,
-      skill: nonEmpty,
-    })),
+    targets: verifyTargetList,
+    surfaces: verifyTargetList,
   }),
   contract: object({}, { openApiSpec: nonEmpty, routeExtractor: nonEmpty }),
   workflows: arrayOf(object({
@@ -197,9 +205,122 @@ const capabilityFields = {
 
 export type PolicyPackCapabilities = Pick<PolicyPackManifest, keyof typeof capabilityFields>;
 
-export const assertPolicyPackCapabilities: (
-  raw: unknown, field: string, additionalFields: readonly string[],
-) => asserts raw is PolicyPackCapabilities = object({}, capabilityFields);
+const validateCapabilities = object({}, capabilityFields);
+
+function assertNoAliasConflicts(raw: Record<string, unknown>, field: string): void {
+  const guard = isRecord(raw.guard) ? raw.guard : undefined;
+  if (Object.hasOwn(raw, 'filePatternChecks') && guard !== undefined && Object.hasOwn(guard, 'patternChecks')) {
+    throw new Error(`${field} cannot specify both ${field}.filePatternChecks and ${field}.guard.patternChecks`);
+  }
+  if (guard !== undefined && Object.hasOwn(guard, 'requirePassingReview') && Object.hasOwn(guard, 'requireLandingVerdict')) {
+    throw new Error(
+      `${field}.guard cannot specify both ${field}.guard.requirePassingReview and ${field}.guard.requireLandingVerdict`,
+    );
+  }
+  const verify = isRecord(raw.verify) ? raw.verify : undefined;
+  if (verify !== undefined && Object.hasOwn(verify, 'targets') && Object.hasOwn(verify, 'surfaces')) {
+    throw new Error(`${field}.verify cannot specify both ${field}.verify.targets and ${field}.verify.surfaces`);
+  }
+  if (verify !== undefined) {
+    const listKey = Object.hasOwn(verify, 'targets') ? 'targets' : Object.hasOwn(verify, 'surfaces') ? 'surfaces' : undefined;
+    const list = listKey === undefined ? undefined : verify[listKey];
+    if (listKey !== undefined && Array.isArray(list)) {
+      for (const [index, entry] of list.entries()) {
+        if (!isRecord(entry)) continue;
+        const itemField = `${field}.verify.${listKey}[${index}]`;
+        if (Object.hasOwn(entry, 'startCommand') && Object.hasOwn(entry, 'launch')) {
+          throw new Error(`${itemField} cannot specify both ${itemField}.startCommand and ${itemField}.launch`);
+        }
+        if (Object.hasOwn(entry, 'checkInstructions') && Object.hasOwn(entry, 'smoke')) {
+          throw new Error(`${itemField} cannot specify both ${itemField}.checkInstructions and ${itemField}.smoke`);
+        }
+      }
+    }
+  }
+}
+
+function normalizeVerifyTarget(entry: Record<string, unknown>): Record<string, unknown> {
+  if (!Object.hasOwn(entry, 'launch') && !Object.hasOwn(entry, 'smoke')) return entry;
+  const { launch, smoke, ...rest } = entry;
+  return {
+    ...rest,
+    ...(launch === undefined ? {} : { startCommand: launch }),
+    ...(smoke === undefined ? {} : { checkInstructions: smoke }),
+  };
+}
+
+function normalizeCapabilitiesRecord(raw: Record<string, unknown>): Record<string, unknown> {
+  let next: Record<string, unknown> | undefined;
+  const ensureCopy = (): Record<string, unknown> => {
+    next ??= { ...raw };
+    return next;
+  };
+
+  if (isRecord(raw.guard)) {
+    const hasPatternAlias = Object.hasOwn(raw.guard, 'patternChecks');
+    const hasLandingAlias = Object.hasOwn(raw.guard, 'requireLandingVerdict');
+    if (hasPatternAlias || hasLandingAlias) {
+      const { patternChecks, requireLandingVerdict, ...restGuard } = raw.guard;
+      const nextGuard: Record<string, unknown> = {
+        ...restGuard,
+        ...(hasLandingAlias ? { requirePassingReview: requireLandingVerdict } : {}),
+      };
+      const copy = ensureCopy();
+      if (hasPatternAlias) {
+        copy.filePatternChecks = patternChecks;
+      }
+      if (Object.keys(nextGuard).length === 0) {
+        delete copy.guard;
+      } else {
+        copy.guard = nextGuard;
+      }
+    }
+  }
+
+  if (isRecord(raw.verify)) {
+    const hasSurfacesAlias = Object.hasOwn(raw.verify, 'surfaces');
+    const rawList = hasSurfacesAlias ? raw.verify.surfaces : raw.verify.targets;
+    const hasTargetFieldAlias = Array.isArray(rawList)
+      && rawList.some((entry) => isRecord(entry) && (Object.hasOwn(entry, 'launch') || Object.hasOwn(entry, 'smoke')));
+    if (hasSurfacesAlias || hasTargetFieldAlias) {
+      const { surfaces: _surfaces, ...restVerify } = raw.verify;
+      const normalizedTargets = Array.isArray(rawList)
+        ? rawList.map((entry) => (isRecord(entry) ? normalizeVerifyTarget(entry) : entry))
+        : rawList;
+      const copy = ensureCopy();
+      copy.verify = {
+        ...restVerify,
+        targets: normalizedTargets,
+      };
+    }
+  }
+
+  return next ?? raw;
+}
+
+export function assertPolicyPackCapabilities(
+  raw: unknown,
+  field: string,
+  additionalFields: readonly string[],
+): asserts raw is PolicyPackCapabilities {
+  if (isRecord(raw)) assertNoAliasConflicts(raw, field);
+  validateCapabilities(raw, field, additionalFields);
+}
+
+export function normalizePolicyPackCapabilities(
+  raw: unknown,
+  field: string,
+  additionalFields: readonly string[],
+): PolicyPackCapabilities & Record<string, unknown> {
+  if (!isRecord(raw)) throw new Error(`${field} must be an object`);
+  assertNoAliasConflicts(raw, field);
+  validateCapabilities(raw, field, additionalFields);
+  const normalized = normalizeCapabilitiesRecord(raw);
+  assertPolicyPackCapabilities(normalized, field, additionalFields);
+  for (const rule of normalized.guard?.blockedCommands ?? []) validateRegex(rule);
+  for (const rule of normalized.filePatternChecks ?? []) validatePatternCheck(rule);
+  return normalized;
+}
 
 const matchFields = arrayOf(nonEmpty);
 const manifestRequired = {
@@ -333,10 +454,14 @@ function assertPolicyPack(raw: unknown): asserts raw is PolicyPackManifest {
 }
 
 export function validatePolicyPack(raw: unknown): PolicyPackManifest {
-  assertPolicyPack(raw);
-  for (const rule of raw.guard?.blockedCommands ?? []) validateRegex(rule);
-  for (const rule of raw.guard?.patternChecks ?? []) validatePatternCheck(rule);
-  return raw;
+  if (!isRecord(raw)) throw new Error('pack must be an object');
+  assertNoAliasConflicts(raw, 'pack');
+  validateManifest(raw, 'pack', []);
+  const normalized = normalizeCapabilitiesRecord(raw);
+  assertPolicyPack(normalized);
+  for (const rule of normalized.guard?.blockedCommands ?? []) validateRegex(rule);
+  for (const rule of normalized.filePatternChecks ?? []) validatePatternCheck(rule);
+  return normalized;
 }
 
 export interface PackMatchContext {
@@ -567,13 +692,13 @@ function mergeLandingRule(
   };
 }
 
-function mergeVerifySurfaces(
-  before: readonly VerifySurface[] | undefined,
-  incoming: readonly VerifySurface[] | undefined,
-): readonly VerifySurface[] | undefined {
+function mergeVerifyTargets(
+  before: readonly VerifyTarget[] | undefined,
+  incoming: readonly VerifyTarget[] | undefined,
+): readonly VerifyTarget[] | undefined {
   if (incoming === undefined) return before;
-  const merged = new Map((before ?? []).map((surface) => [surface.kind, surface]));
-  for (const surface of incoming) merged.set(surface.kind, surface);
+  const merged = new Map((before ?? []).map((target) => [target.kind, target]));
+  for (const target of incoming) merged.set(target.kind, target);
   return [...merged.values()];
 }
 
@@ -628,9 +753,9 @@ export function mergePolicyPacks(
       policyPreset: manifest.policyPreset ?? resolved.policyPreset,
       protectedPaths: mergeItems(resolved.protectedPaths, manifest.guard?.protectedPaths, origin),
       blockedCommands: mergeItems(resolved.blockedCommands, manifest.guard?.blockedCommands, origin),
-      patternChecks: mergeItems(resolved.patternChecks, manifest.guard?.patternChecks, origin),
+      patternChecks: mergeItems(resolved.patternChecks, manifest.filePatternChecks, origin),
       ...(() => {
-        const landing = mergeLandingRule(resolved.landing, manifest.guard?.requireLandingVerdict, origin);
+        const landing = mergeLandingRule(resolved.landing, manifest.guard?.requirePassingReview, origin);
         return landing === undefined ? {} : { landing };
       })(),
       checks: mergeItems(resolved.checks, manifest.checks?.map((check) => ({
@@ -643,8 +768,8 @@ export function mergePolicyPacks(
         ...(verify.config === undefined ? {} : { config: asset(verify.config) }),
         ...(verify.command === undefined ? {} : { command: expand(verify.command) }),
         ...(() => {
-          const surfaces = mergeVerifySurfaces(resolved.verify?.surfaces, verify.surfaces);
-          return surfaces === undefined ? {} : { surfaces };
+          const targets = mergeVerifyTargets(resolved.verify?.targets, verify.targets);
+          return targets === undefined ? {} : { targets };
         })(),
       } }),
       ...(contract === undefined ? {} : { contract: {
@@ -695,12 +820,12 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     verify.config && describe(`config ${verify.config}`, verify),
     verify.command && describe(`command ${verify.command}`, verify),
     verify.env && describe(`env ${Object.keys(verify.env).join(', ')}`, verify),
-    ...(verify.surfaces ?? []).map((surface) => {
+    ...(verify.targets ?? []).map((target) => {
       const parts = [
-        `surface ${surface.kind}`,
-        surface.launch && `launch=${surface.launch}`,
-        surface.smoke && `smoke=${surface.smoke}`,
-        surface.skill && `skill=${surface.skill}`,
+        `target ${target.kind}`,
+        target.startCommand && `startCommand=${target.startCommand}`,
+        target.checkInstructions && `checkInstructions=${target.checkInstructions}`,
+        target.skill && `skill=${target.skill}`,
       ].filter(Boolean);
       return describe(parts.join(' '), verify);
     }),
@@ -735,8 +860,8 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     const origin = `${resolved.landing.origin.scope}/${resolved.landing.origin.packId}`;
     const branches = resolved.landing.branches?.join(', ') ?? 'default branch';
     lines.push(resolved.landing.enabled
-      ? `Landing: verdict required on ${branches} (${origin}, ${resolved.landing.enforce})`
-      : `Landing: disabled (${origin}, ${resolved.landing.enforce})`);
+      ? `Protected branch review: required on ${branches} (${origin}, ${resolved.landing.enforce})`
+      : `Protected branch review: disabled (${origin}, ${resolved.landing.enforce})`);
   }
   return lines.join('\n');
 }
@@ -753,8 +878,8 @@ export function countLockedManifestRules(manifest: PolicyPackManifest): number {
   const rules: readonly { readonly enforce?: EnforcementLevel; readonly disabled?: boolean }[] = [
     ...(manifest.guard?.blockedCommands ?? []),
     ...(manifest.guard?.protectedPaths ?? []),
-    ...(manifest.guard?.patternChecks ?? []),
-    ...(manifest.guard?.requireLandingVerdict === undefined ? [] : [manifest.guard.requireLandingVerdict]),
+    ...(manifest.filePatternChecks ?? []),
+    ...(manifest.guard?.requirePassingReview === undefined ? [] : [manifest.guard.requirePassingReview]),
     ...(manifest.reviewCriteria ?? []),
     ...(manifest.checks ?? []),
     ...Object.values(manifest.tests ?? {}),
