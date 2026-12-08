@@ -115,6 +115,19 @@ export interface BlockedCommandRule {
   readonly disabled?: boolean;
 }
 
+export interface PatternCheckDefinition {
+  readonly id: string;
+  readonly pattern: string;
+  readonly isRegex?: boolean;
+  readonly files?: string;
+  readonly reason: string;
+  readonly suggestedFix?: string;
+  readonly severity?: GateSeverity;
+  readonly ratchetMode?: RatchetMode;
+  readonly enforce?: EnforcementLevel;
+  readonly disabled?: boolean;
+}
+
 export type FindingParserId =
   | 'exit-code'
   | 'vega-json'
@@ -154,10 +167,20 @@ export interface TestModeSpec {
   readonly disabled?: boolean;
 }
 
+export type VerifySurfaceKind = 'web' | 'api' | 'cli' | 'library';
+
+export interface VerifySurface {
+  readonly kind: VerifySurfaceKind;
+  readonly launch?: string;
+  readonly smoke?: string;
+  readonly skill?: string;
+}
+
 export interface VerifyPackConfig {
   readonly config?: string;
   readonly command?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly surfaces?: readonly VerifySurface[];
 }
 
 export interface ContractPackConfig {
@@ -213,6 +236,7 @@ export interface PolicyPackManifest {
   readonly guard?: {
     readonly protectedPaths?: readonly ProtectedPathRule[];
     readonly blockedCommands?: readonly BlockedCommandRule[];
+    readonly patternChecks?: readonly PatternCheckDefinition[];
   };
   readonly checks?: readonly CustomCheckDefinition[];
   readonly tests?: Readonly<Record<string, TestModeSpec>>;
@@ -249,6 +273,7 @@ export interface ResolvedPolicySet {
   readonly policyPreset: PolicyPreset;
   readonly protectedPaths: readonly WithOrigin<ProtectedPathRule>[];
   readonly blockedCommands: readonly WithOrigin<BlockedCommandRule>[];
+  readonly patternChecks: readonly WithOrigin<PatternCheckDefinition>[];
   readonly checks: readonly WithOrigin<CustomCheckDefinition>[];
   readonly tests: Readonly<Record<string, WithOrigin<TestModeSpec>>>;
   readonly verify?: WithOrigin<VerifyPackConfig>;
@@ -282,6 +307,7 @@ export type GateTool =
   | 'eslint'
   | 'policy'
   | 'suppression'
+  | 'pattern'
   | 'depcruise'
   | 'flutter'
   | 'terraform'
@@ -632,6 +658,72 @@ export interface ProseAuditFinding {
   readonly line: number;
   readonly text: string;
   readonly alreadyEnforcedBy: string;
+}
+
+export interface InstructionCandidate {
+  readonly sourceFile: string;
+  readonly line: number;
+  readonly text: string;
+  readonly suggestedKind: 'blocked-command' | 'protected-path' | 'review-criterion' | 'unknown';
+}
+
+export type ProposalTier = 'auto' | 'review';
+export type ProposalDisposition = 'new' | 'kept' | 'declined' | 'covered-by-builtin';
+
+interface ProposalBase {
+  readonly id: string;
+  readonly sourceFile: string;
+  readonly line?: number;
+  readonly reason: string;
+  readonly tier: ProposalTier;
+  readonly disposition: ProposalDisposition;
+  readonly executes: boolean;
+}
+
+export type ProposalItem =
+  | (ProposalBase & { readonly kind: 'check'; readonly value: CustomCheckDefinition })
+  | (ProposalBase & { readonly kind: 'test'; readonly mode: string; readonly value: TestModeSpec })
+  | (ProposalBase & { readonly kind: 'protected-path'; readonly value: ProtectedPathRule })
+  | (ProposalBase & { readonly kind: 'review-criterion'; readonly value: ReviewCriterion })
+  | (ProposalBase & { readonly kind: 'verify-surface'; readonly value: VerifySurface; readonly verifyConfig?: string })
+  | (ProposalBase & { readonly kind: 'skill'; readonly value: SkillExtensionDefinition })
+  | (ProposalBase & { readonly kind: 'mined-rule'; readonly value: MistakeClass });
+
+export interface BootstrapProposal {
+  readonly version: 1;
+  readonly packId: string;
+  readonly repo: { readonly org?: string; readonly name: string; readonly matchRepos: readonly string[] };
+  readonly packageManager?: PackageManager;
+  readonly items: readonly ProposalItem[];
+  readonly instructionCandidates: readonly InstructionCandidate[];
+  readonly warnings: readonly string[];
+}
+
+export interface BootstrapSelection {
+  readonly include: readonly string[];
+  readonly exclude: readonly string[];
+}
+
+export interface BootstrapState {
+  readonly version: 1;
+  readonly packId: string;
+  readonly applied: Readonly<Record<string, { readonly appliedAt: string }>>;
+}
+
+export interface PromoteOptions {
+  readonly to: 'team' | 'org';
+  readonly id?: string;
+  readonly org?: string;
+  readonly matchOrgs: readonly string[];
+  readonly matchRepos: readonly string[];
+  readonly keepExecutables: boolean;
+  readonly packDir?: string;
+}
+
+export interface PromoteResult {
+  readonly manifest: PolicyPackManifest;
+  readonly dropped: readonly string[];
+  readonly warnings: readonly string[];
 }
 
 export type WorkKind = 'bug' | 'change';

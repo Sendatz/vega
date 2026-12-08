@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { access, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -32,8 +32,11 @@ import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from
 import { acquireLock, releaseLock } from './core/lock.js';
 import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, formatMorningDigestText,
   loadCandidates, readOutcomeTrail, resolveOutcomeDir, saveCandidates } from './core/outcome-trail.js';
-import { bundlePolicyPack, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
+import { buildBootstrapManifest, derivePackId, formatBootstrapText, scanRepository, validatePackId } from './core/pack-bootstrap.js';
+import { promotePolicyPack } from './core/pack-promote.js';
+import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
+import { runPatternAudit } from './core/pattern-audit.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
@@ -43,7 +46,7 @@ import { inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
-import { computeWorktreeId, detectPackageManager, detectStack, detectWorkspaceRoots } from './core/stack-detector.js';
+import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, defaultWorkStorePath, formatWorkNextText,
   formatWorkStatusText, isOpenWorkItem, loadWorkStore, markLandingPending, nextAction, reconcile, stopWork,
@@ -58,15 +61,16 @@ import type { MissionGateOptions } from './runners/mission.js';
 import { formatScoutReportText, runScout } from './runners/scout.js';
 import type { ScoutLens } from './runners/scout.js';
 import { runTerraformStaticChecks } from './runners/terraform.js';
-import { dependencyCruiserConfigs, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
-import { formatVerifyReportText, playwrightConfigs, runUiVerify } from './runners/verify.js';
+import { previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
+import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
   hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
-import type { ChangedScope, LandingAction, PackOrigin, PackRegistration, PackScope, PolicyPreset, PstackMode,
+import type { BootstrapSelection, BootstrapState, ChangedScope, GateSeverity, LandingAction, PackOrigin,
+  PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
   RawCheckOutput, StackId, TestRunMode, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
@@ -208,11 +212,15 @@ const commands = {
     group: 'gate',
   },
   pack: {
-    usage: 'list | init <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>] | add <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust] | remove <id> | validate <path> | sync [--force] [--ttl-seconds <n>] (--force re-pins every registered pack) | bundle <dir> --out <file.tgz> | explain | test-guard <path> (--command <cmd> | --write <file>)',
+    usage: 'list | bootstrap [--apply] [--include <id,...>] [--exclude <id,...>] [--id <pack-id>] [--no-baseline] [--no-mine] | promote <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--keep-executables] | add-rule <pack-id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--ratchet <mode>] [--locked] | init <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>] | add <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust] | remove <id> | validate <path> | sync [--force] [--ttl-seconds <n>] (--force re-pins every registered pack) | bundle <dir> --out <file.tgz> | explain | test-guard <path> (--command <cmd> | --write <file>)',
     options: {
       scope: option, extends: repeated, out: option, id: option, sha256: option, header: repeated,
-      'match-repo': repeated, trust: flag,
+      'match-repo': repeated, 'match-org': repeated, trust: flag,
       force: flag, 'ttl-seconds': option, command: option, write: option,
+      apply: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'no-mine': flag,
+      to: option, 'keep-executables': flag,
+      pattern: option, regex: flag, files: repeated, reason: option, message: option, fix: option,
+      ratchet: option, severity: option, locked: flag,
     },
     summary: 'Create, register, and inspect Policy Packs',
     group: 'gate',
@@ -627,7 +635,7 @@ async function inspectPackTrust(args: Invocation, root: string) {
     const appliedPacks = new Set(executables.map(({ packId }) => packId));
     const grouped = new Map<string, { readonly blocked: { readonly kind: 'check' | 'test' | 'workflow'; readonly id: string }[]; readonly fix: string }>();
     for (const executable of executables) {
-      if (executable.trusted) continue;
+      if (executable.trusted || executable.kind === 'pattern') continue;
       const existing = grouped.get(executable.packId);
       const entry = { kind: executable.kind, id: executable.id };
       if (existing === undefined) {
@@ -823,10 +831,574 @@ function mergeResolvedPolicy(entries: readonly PolicyPackEntry[], policyPreset: 
   };
 }
 
+function splitCommaValues(values: readonly string[]): readonly string[] {
+  return values.flatMap((entry) => entry.split(',')).map((part) => part.trim()).filter(Boolean);
+}
+
+async function readBytesIfExists(path: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(path);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+async function restoreBytesOrRemove(path: string, previous: Buffer | undefined): Promise<void> {
+  if (previous === undefined) {
+    await rm(path, { force: true }).catch(() => undefined);
+    return;
+  }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 }).catch(() => undefined);
+  await writeFile(path, previous, { mode: 0o600 }).catch(() => undefined);
+}
+
+async function assertWritableIfExists(path: string): Promise<void> {
+  const info = statSync(path, { throwIfNoEntry: false });
+  if (info === undefined) return;
+  if (info.isDirectory()) throw new Error(`Expected a file but found a directory at ${path}`);
+  await access(path, constants.W_OK);
+}
+
+function parseBootstrapState(raw: unknown): BootstrapState | undefined {
+  if (!isRecord(raw) || raw.version !== 1 || typeof raw.packId !== 'string' || !isRecord(raw.applied)) return undefined;
+  const applied: Record<string, { readonly appliedAt: string }> = {};
+  for (const [key, entry] of Object.entries(raw.applied)) {
+    if (isRecord(entry) && typeof entry.appliedAt === 'string') {
+      applied[key] = { appliedAt: entry.appliedAt };
+    }
+  }
+  return { version: 1, packId: raw.packId, applied };
+}
+
+async function allRepoWorktreeRoots(root: string): Promise<readonly string[]> {
+  const raw = await execGit(root, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
+  const paths = raw.split('\0').filter((field) => field.startsWith('worktree ')).map((field) => field.slice(9));
+  return [...new Set(await Promise.all([root, ...paths].map(prospectivePath)))];
+}
+
+async function assertOutsideAllWorktrees(root: string, ...paths: readonly string[]): Promise<void> {
+  const worktrees = await allRepoWorktreeRoots(root);
+  for (const worktree of worktrees) {
+    await assertOutsideWorktree(worktree, ...paths);
+  }
+}
+
+async function findCoveringProjectPacks(
+  registrations: readonly PackRegistration[],
+  excludePackId: string,
+  root: string,
+  matchContext: { readonly cwd: string; readonly stack: StackId; readonly repoName: string; readonly org?: string },
+): Promise<readonly string[]> {
+  const covered: string[] = [];
+  for (const reg of registrations) {
+    if (reg.id === excludePackId) continue;
+    const parsed = parsePackSource(reg.source, root);
+    if (parsed.kind !== 'file' && parsed.kind !== 'in-repo') continue;
+    const manifestPath = statSync(parsed.path, { throwIfNoEntry: false })?.isDirectory()
+      ? join(parsed.path, 'svega-pack.json')
+      : parsed.path;
+    const raw = await readJsonIfExists(manifestPath).catch(() => undefined);
+    if (raw === undefined) continue;
+    try {
+      const manifest = validatePolicyPack(raw);
+      if ((reg.scope ?? manifest.scope) === 'project' && matchesPack(manifest, matchContext)) {
+        covered.push(reg.id);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return covered;
+}
+
+async function readBootstrapRepoIdentity(root: string): Promise<{ readonly org?: string; readonly name: string }> {
+  const [pkgRaw, remoteUrl] = await Promise.all([
+    readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
+    execGit(root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
+  ]);
+  const packageName = isRecord(pkgRaw) && typeof pkgRaw.name === 'string' ? pkgRaw.name : undefined;
+  const identity = repoIdentity({ root, remoteUrl, ...(packageName === undefined ? {} : { packageName }) });
+  return {
+    ...(identity.org === undefined ? {} : { org: identity.org }),
+    name: identity.repoName,
+  };
+}
+
+async function readPstackEnabledReadOnly(args: Invocation, root: string): Promise<boolean> {
+  const [global, overlay] = await Promise.all([
+    loadSvegaConfig(join(args.configDir, 'config.json')).catch(() => undefined),
+    readRepoOverlayConfig(root).catch(() => undefined),
+  ]);
+  const skills = discoverSkillEcosystem({ homeDir: args.home, env: args.env, svegaRoot });
+  const pstack = resolvePstackConfig({
+    detected: skills.hasPstack,
+    env: args.env,
+    ...(overlay?.pstack === undefined ? {} : { repoEnabled: overlay.pstack.enabled }),
+    ...(global !== undefined && global.source === 'file' ? { globalMode: global.config.pstack.mode } : {}),
+    ...(skills.pstackSkillPath === undefined ? {} : { skillPath: skills.pstackSkillPath }),
+    ...(skills.pstackAdapterPath === undefined ? {} : { adapterPath: skills.pstackAdapterPath }),
+  });
+  return pstack.enabled;
+}
+
+function formatPromoteMatch(match: PolicyPackManifest['match']): string {
+  if (match === undefined) return '(none)';
+  const parts: string[] = [];
+  if (match.orgs?.length) parts.push(`orgs ${match.orgs.join(', ')}`);
+  if (match.repos?.length) parts.push(`repos ${match.repos.join(', ')}`);
+  if (match.stacks?.length) parts.push(`stacks ${match.stacks.join(', ')}`);
+  if (match.paths?.length) parts.push(`paths ${match.paths.join(', ')}`);
+  if (match.dependencies?.length) parts.push(`dependencies ${match.dependencies.join(', ')}`);
+  if (match.files?.length) parts.push(`files ${match.files.join(', ')}`);
+  return parts.join('; ') || '(none)';
+}
+
+function formatShellPath(value: string): string {
+  return /\s/.test(value) ? quoteShellArg(value) : value;
+}
+
+async function packBootstrap(args: Invocation): Promise<number> {
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  if (root === undefined) throw new Error('Run svega pack bootstrap inside a Git repository.');
+
+  const apply = args.flag('apply');
+  const explicitId = args.value('id');
+  const repoInfo = await readBootstrapRepoIdentity(root);
+  const packId = explicitId === undefined ? derivePackId(repoInfo) : validatePackId(explicitId);
+  const packsRoot = join(args.configDir, 'packs');
+  const packDir = join(packsRoot, packId);
+  const manifestPath = join(packDir, 'svega-pack.json');
+  const registryPath = join(args.configDir, 'packs.json');
+  const trustPath = join(args.configDir, 'trust.json');
+  const statePath = join(args.configDir, 'bootstrap', `${packId}.json`);
+
+  const [existingRaw, stateRaw, registrations, pstackEnabled] = await Promise.all([
+    readJsonIfExists(manifestPath),
+    readJsonIfExists(statePath).catch(() => undefined),
+    loadPackRegistry(registryPath),
+    readPstackEnabledReadOnly(args, root),
+  ]);
+
+  const existing = existingRaw === undefined ? undefined : validatePolicyPack(existingRaw);
+  if (existing !== undefined && existing.id !== packId) {
+    throw new Error(`Existing manifest at ${manifestPath} has ID "${existing.id}", expected "${packId}".`);
+  }
+  const applied = parseBootstrapState(stateRaw);
+  const stack = detectStack(root);
+  const cachePaths = resolveCachePaths(stack, computeWorktreeId(root), args.env);
+  const mined = args.flag('no-mine')
+    ? []
+    : await mineMistakeClasses({ worktreeRoot: root, cachePaths }).catch(() => []);
+
+  const proposal = scanRepository({
+    worktreeRoot: root,
+    repo: repoInfo,
+    ...(existing === undefined ? {} : { existing }),
+    ...(applied === undefined ? {} : { applied }),
+    mined,
+    pstackEnabled,
+    packId,
+  });
+
+  const selection: BootstrapSelection = {
+    include: splitCommaValues(args.list('include')),
+    exclude: splitCommaValues(args.list('exclude')),
+  };
+
+  const now = new Date().toISOString();
+  const built = buildBootstrapManifest(proposal, selection, {
+    ...(existing === undefined ? {} : { existing }),
+    ...(applied === undefined ? {} : { applied }),
+    now,
+  });
+
+  if (!apply) {
+    const alreadyCoveredBy = await findCoveringProjectPacks(registrations, packId, root, {
+      cwd: root,
+      stack,
+      repoName: repoInfo.name,
+      ...(repoInfo.org === undefined ? {} : { org: repoInfo.org }),
+    });
+    args.print(
+      { proposal, selection, manifest: built.manifest, packDir },
+      formatBootstrapText(proposal, selection, {
+        packDir,
+        ...(existing === undefined ? {} : { existing }),
+        pstackEnabled,
+        alreadyCoveredBy,
+      }),
+    );
+    return 0;
+  }
+
+  if (dirname(packDir) !== packsRoot || basename(packDir) !== packId) {
+    throw new Error(`Invalid pack directory path for ${packId}.`);
+  }
+  const resolverOptions = packResolverOptions(args, root);
+  await assertOutsideAllWorktrees(root, packDir, registryPath, trustPath, statePath, resolverOptions.cachePacksDir);
+
+  const existingReg = registrations.find((entry) => entry.id === packId);
+  if (existingReg !== undefined) {
+    const parsedSource = parsePackSource(existingReg.source, root);
+    const sameTarget = (parsedSource.kind === 'file' || parsedSource.kind === 'in-repo')
+      && await prospectivePath(parsedSource.path) === await prospectivePath(packDir);
+    if (!sameTarget) {
+      throw new Error(`Pack ${packId} is registered from ${existingReg.source}. Use --id or svega pack remove ${packId}.`);
+    }
+  }
+
+  const packDirExisted = statSync(packDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const [prevManifestBytes, prevRegistryBytes, prevTrustBytes, prevStateBytes, currentTrustStore] = await Promise.all([
+    readBytesIfExists(manifestPath),
+    readBytesIfExists(registryPath),
+    readBytesIfExists(trustPath),
+    readBytesIfExists(statePath),
+    loadTrustStore(trustPath),
+  ]);
+
+  const currentDirSha = packDirExisted ? await computeDirectorySha256(packDir) : undefined;
+  const alreadyCoherent = packDirExisted
+    && built.written.length === 0
+    && existingReg !== undefined
+    && currentDirSha !== undefined
+    && existingReg.sha256?.toLowerCase() === currentDirSha
+    && isTrustedSource(packDir, currentTrustStore);
+
+  let sha256 = currentDirSha ?? '';
+  if (!alreadyCoherent) {
+    let stagingDir: string | undefined;
+    let createdPackDir = false;
+    let modifiedManifest = false;
+    let modifiedRegistry = false;
+    let modifiedTrust = false;
+    let modifiedState = false;
+
+    try {
+      if (!packDirExisted) {
+        await mkdir(packsRoot, { recursive: true, mode: 0o700 });
+        stagingDir = await mkdtemp(join(packsRoot, `.staging-${packId}-`));
+        const stagedManifestPath = join(stagingDir, 'svega-pack.json');
+        await writeFile(stagedManifestPath, JSON.stringify(built.manifest, null, 2) + '\n', { mode: 0o600 });
+        await resolvePackSource(
+          { id: packId, source: stagingDir, addedAt: now },
+          { ...resolverOptions, inspectAssets: true },
+        );
+        await rename(stagingDir, packDir);
+        stagingDir = undefined;
+        createdPackDir = true;
+      } else if (built.written.length > 0) {
+        await mkdir(resolverOptions.cachePacksDir, { recursive: true, mode: 0o700 });
+        stagingDir = await mkdtemp(join(resolverOptions.cachePacksDir, `.staging-${packId}-`));
+        await cp(packDir, stagingDir, { recursive: true });
+        await writeFile(join(stagingDir, 'svega-pack.json'), JSON.stringify(built.manifest, null, 2) + '\n', { mode: 0o600 });
+        await resolvePackSource(
+          { id: packId, source: stagingDir, addedAt: now },
+          { ...resolverOptions, inspectAssets: true },
+        );
+        await rm(stagingDir, { recursive: true, force: true });
+        stagingDir = undefined;
+        await writeJsonAtomic(manifestPath, built.manifest);
+        modifiedManifest = true;
+      }
+
+      sha256 = await computeDirectorySha256(packDir);
+      const nextReg: PackRegistration = {
+        id: packId,
+        source: packDir,
+        scope: 'project',
+        sha256,
+        addedAt: existingReg?.addedAt ?? now,
+        lastSyncedAt: now,
+      };
+      const nextRegistrations = existingReg === undefined
+        ? [...registrations, nextReg]
+        : registrations.map((entry) => entry.id === packId ? nextReg : entry);
+      await assertWritableIfExists(registryPath);
+      await savePackRegistry(nextRegistrations, registryPath);
+      modifiedRegistry = true;
+
+      await assertWritableIfExists(trustPath);
+      const nextTrust = addTrustedSource(currentTrustStore, packDir);
+      await saveTrustStore(nextTrust, trustPath);
+      modifiedTrust = true;
+
+      await assertWritableIfExists(statePath);
+      await writeJsonAtomic(statePath, built.state);
+      modifiedState = true;
+
+      const repoCheck = await repository(args, root);
+      const resolvedCheck = await resolvePolicy(args, repoCheck);
+      if (!resolvedCheck.policy.packs.some((entry) => entry.id === packId)) {
+        throw new Error(`Applied pack ${packId} did not match repository ${root}.`);
+      }
+    } catch (error) {
+      if (stagingDir !== undefined) await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      if (modifiedState) await restoreBytesOrRemove(statePath, prevStateBytes);
+      if (modifiedTrust) await restoreBytesOrRemove(trustPath, prevTrustBytes);
+      if (modifiedRegistry) await restoreBytesOrRemove(registryPath, prevRegistryBytes);
+      if (createdPackDir) await rm(packDir, { recursive: true, force: true }).catch(() => undefined);
+      else if (modifiedManifest) await restoreBytesOrRemove(manifestPath, prevManifestBytes);
+      throw error;
+    }
+  }
+
+  let baselineStatus: 'seeded' | 'skipped' | 'failed' = 'skipped';
+  let baselineNote = 'baseline: skipped (--no-baseline)';
+  let baselineError: string | undefined;
+
+  if (!args.flag('no-baseline')) {
+    const headSha = await execGit(root, ['rev-parse', '--verify', 'HEAD^{commit}'])
+      .then((value) => value.trim())
+      .catch(() => undefined);
+    if (headSha === undefined) {
+      baselineStatus = 'skipped';
+      baselineNote = 'baseline: skipped (no commit)';
+    } else {
+      const repoForBaseline = await repository(args, root);
+      const baselineFile = join(cacheFor(args, repoForBaseline).baselineDir, `${headSha}.json`);
+      const existingBaseline = alreadyCoherent ? await loadBaseline(baselineFile).catch(() => undefined) : undefined;
+      if (existingBaseline !== undefined) {
+        baselineStatus = 'seeded';
+        baselineNote = `baseline: seeded (${existingBaseline.fingerprints.length} fingerprints)`;
+      } else {
+        try {
+          const { snapshot } = await updateBaselineForCommit(args, repoForBaseline, headSha);
+          baselineStatus = 'seeded';
+          baselineNote = `baseline: seeded (${snapshot.fingerprints.length} fingerprints)`;
+        } catch (error) {
+          baselineStatus = 'failed';
+          baselineError = error instanceof Error ? error.message : String(error);
+          baselineNote = `Pack applied. Baseline failed: ${baselineError}`;
+        }
+      }
+    }
+  }
+
+  const commandLines: string[] = [];
+  for (const checkDef of built.manifest.checks ?? []) {
+    commandLines.push(`  check:${checkDef.id}   ${checkDef.command}`);
+  }
+  for (const [mode, spec] of Object.entries(built.manifest.tests ?? {})) {
+    commandLines.push(`  test:${mode}   ${spec.command}`);
+  }
+
+  const payload = {
+    applied: true,
+    packId,
+    packDir,
+    sha256,
+    written: built.written,
+    baseline: baselineStatus,
+    ...(baselineError === undefined ? {} : { baselineError }),
+  };
+
+  const textLines: string[] = alreadyCoherent
+    ? ['Nothing to add.', `  pack: ${packDir}`, `  sha256: ${sha256}`, baselineNote]
+    : [
+      `Applied project pack ${packId}`,
+      `  pack: ${packDir}`,
+      `  sha256: ${sha256}`,
+      ...(commandLines.length > 0 ? ['Will run on `svega check`:', ...commandLines] : []),
+      baselineNote,
+    ];
+  textLines.push(baselineStatus === 'failed' ? 'next: svega baseline --update' : 'next: svega check');
+
+  args.print(payload, textLines.join('\n'));
+  return baselineStatus === 'failed' ? 1 : 0;
+}
+
+async function packPromote(args: Invocation, operand: string | undefined): Promise<number> {
+  const id = required(operand, 'Pack ID');
+  const to = choose(required(args.value('to'), '--to'), ['team', 'org'], '--to');
+  const registryPath = join(args.configDir, 'packs.json');
+  const registrations = await loadPackRegistry(registryPath);
+  const reg = registrations.find((entry) => entry.id === id);
+  if (reg === undefined) throw new Error(`Pack is not registered: ${id}`);
+  if (reg.sha256 === undefined) throw new Error(`Pack ${id} requires a SHA-256 pin. Run: svega pack sync`);
+
+  const parsedSource = parsePackSource(reg.source, args.cwd);
+  if (parsedSource.kind !== 'file' && parsedSource.kind !== 'in-repo') {
+    throw new Error(`Pack ${id} must resolve to a local directory to promote: ${reg.source}`);
+  }
+  const sourceDir = await realpath(parsedSource.path);
+  if (!(await lstat(sourceDir)).isDirectory()) {
+    throw new Error(`Pack ${id} must be a local directory to promote: ${sourceDir}`);
+  }
+
+  const currentSha = await computeDirectorySha256(sourceDir);
+  const expectedSha = reg.sha256.toLowerCase();
+  if (currentSha !== expectedSha) {
+    throw new Error(
+      `SHA-256 mismatch for pack ${reg.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --force`,
+    );
+  }
+
+  const manifest = validatePolicyPack(await readJsonIfExists(join(sourceDir, 'svega-pack.json')));
+  const explicitNewId = args.value('id');
+  const promoted = promotePolicyPack(manifest, {
+    to,
+    ...(explicitNewId === undefined ? {} : { id: explicitNewId }),
+    matchOrgs: splitCommaValues(args.list('match-org')),
+    matchRepos: splitCommaValues(args.list('match-repo')),
+    keepExecutables: args.flag('keep-executables'),
+    packDir: sourceDir,
+  });
+
+  const explicitOut = args.value('out');
+  const outPath = explicitOut === undefined
+    ? join(args.configDir, 'exports', `${promoted.manifest.id}.tgz`)
+    : resolve(args.cwd, explicitOut);
+  const isTgz = outPath.endsWith('.tgz');
+  await assertStatePaths(args, isTgz ? [outPath, `${outPath}.sha256`] : [outPath]);
+
+  const cacheRoot = resolve(resolveCacheRoot(args.env));
+  await assertStatePaths(args, [cacheRoot]);
+  await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
+  const scratch = await mkdtemp(join(cacheRoot, '.promote-'));
+  let sha256: string;
+  try {
+    const scratchPack = join(scratch, 'pack');
+    await cp(sourceDir, scratchPack, { recursive: true });
+    await writeFile(join(scratchPack, 'svega-pack.json'), JSON.stringify(promoted.manifest, null, 2) + '\n', { mode: 0o600 });
+    const root = await repoRoot(args.cwd).catch(() => args.cwd);
+    await resolvePackSource(
+      { id: promoted.manifest.id, source: scratchPack, addedAt: '' },
+      { ...packResolverOptions(args, root), inspectAssets: true },
+    );
+
+    if (isTgz) {
+      const bundle = await bundlePolicyPack(scratchPack, outPath);
+      sha256 = bundle.sha256;
+    } else {
+      const existingOut = statSync(outPath, { throwIfNoEntry: false });
+      if (existingOut !== undefined) {
+        if (!existingOut.isDirectory()) throw new Error(`Promote output path already exists and is not a directory: ${outPath}`);
+        if ((await readdir(outPath)).length > 0) throw new Error(`Promote output directory must be empty: ${outPath}`);
+      } else {
+        await mkdir(outPath, { recursive: true, mode: 0o700 });
+      }
+      await cp(scratchPack, outPath, { recursive: true });
+      sha256 = await computeDirectorySha256(outPath);
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+
+  const installTarget = formatShellPath(outPath);
+  const installCommands = [
+    `svega pack add ${installTarget} --sha256 ${sha256} --scope ${to}`,
+    `svega trust add-source ${installTarget}`,
+    'svega pack explain',
+  ];
+  const leftSummary = promoted.dropped.length > 0 ? promoted.dropped.join(', ') : '(nothing)';
+  const text = [
+    `Promoted ${id} -> ${promoted.manifest.id} (${to})`,
+    `  match: ${formatPromoteMatch(promoted.manifest.match)}`,
+    `  ${isTgz ? 'bundle' : 'directory'}: ${outPath}`,
+    `  sha256: ${sha256}`,
+    '',
+    'Share the bundle, then each teammate runs:',
+    ...installCommands.map((cmd) => `  ${cmd}`),
+    '',
+    `Left in the project pack: ${leftSummary}`,
+    'next: publish the bundle where your team can fetch it',
+  ].join('\n');
+
+  args.print({
+    sourceId: id,
+    id: promoted.manifest.id,
+    scope: to,
+    match: promoted.manifest.match,
+    out: outPath,
+    sha256,
+    dropped: promoted.dropped,
+    warnings: promoted.warnings,
+    installCommands,
+  }, text);
+  return 0;
+}
+
+async function packAddRule(args: Invocation, operand: string | undefined): Promise<number> {
+  const packId = required(operand, 'Pack ID');
+  const ruleId = required(args.value('id'), '--id');
+  const pattern = required(args.value('pattern'), '--pattern');
+  const reason = required(args.value('reason') ?? args.value('message'), '--reason');
+  const filesList = splitCommaValues(args.list('files'));
+  const files = filesList.length > 0 ? filesList.join(',') : undefined;
+  const suggestedFix = args.value('fix');
+  const rawRatchet = args.value('ratchet');
+  const ratchetMode: RatchetMode | undefined = rawRatchet === undefined
+    ? undefined
+    : choose(rawRatchet, ['diff-lines', 'diff-files', 'baseline-fingerprint'], '--ratchet');
+  const rawSeverity = args.value('severity');
+  const severity: GateSeverity | undefined = rawSeverity === undefined
+    ? undefined
+    : choose(rawSeverity === 'warning' ? 'warn' : rawSeverity, ['error', 'warn'], '--severity');
+
+  const registryPath = join(args.configDir, 'packs.json');
+  const registrations = await loadPackRegistry(registryPath);
+  const reg = registrations.find((entry) => entry.id === packId);
+  if (reg === undefined) throw new Error(`Pack is not registered: ${packId}`);
+
+  const parsedSource = parsePackSource(reg.source, args.cwd);
+  if (parsedSource.kind !== 'file' && parsedSource.kind !== 'in-repo') {
+    throw new Error(`Pack ${packId} must resolve to a local directory to add a rule: ${reg.source}`);
+  }
+  const packDir = await realpath(parsedSource.path);
+  if (!(await lstat(packDir)).isDirectory()) {
+    throw new Error(`Pack ${packId} must be a local directory: ${packDir}`);
+  }
+  const manifestPath = join(packDir, 'svega-pack.json');
+  const manifest = validatePolicyPack(await readJsonIfExists(manifestPath));
+  const existingChecks = manifest.guard?.patternChecks ?? [];
+  if (existingChecks.some((entry) => entry.id === ruleId)) {
+    throw new Error(`Pattern check ${ruleId} already exists in pack ${packId}`);
+  }
+
+  const rule: PatternCheckDefinition = {
+    id: ruleId,
+    pattern,
+    reason,
+    ...(args.flag('regex') ? { isRegex: true } : {}),
+    ...(files === undefined ? {} : { files }),
+    ...(suggestedFix === undefined ? {} : { suggestedFix }),
+    ...(severity === undefined ? {} : { severity }),
+    ...(ratchetMode === undefined ? {} : { ratchetMode }),
+    ...(args.flag('locked') ? { enforce: 'locked' as const } : {}),
+  };
+
+  const updated = validatePolicyPack({
+    ...manifest,
+    guard: {
+      ...(manifest.guard ?? {}),
+      patternChecks: [...existingChecks, rule],
+    },
+  });
+
+  await assertStatePaths(args, [manifestPath, registryPath]);
+  await writeJsonAtomic(manifestPath, updated);
+  const sha256 = await computeDirectorySha256(packDir);
+  const now = new Date().toISOString();
+  const nextRegistrations = registrations.map((entry) =>
+    entry.id === packId ? { ...entry, sha256, lastSyncedAt: now } : entry,
+  );
+  await savePackRegistry(nextRegistrations, registryPath);
+
+  args.print(
+    { packId, packDir, rule, sha256 },
+    `Added pattern check ${rule.id} to ${packId} (re-pinned ${sha256.slice(0, 12)})\nnext: svega check`,
+  );
+  return 0;
+}
+
 async function pack(args: Invocation): Promise<number> {
   const [action = 'list', operand] = args.positionals;
   const registryPath = join(args.configDir, 'packs.json');
   const registries = () => loadPackRegistry(registryPath);
+  if (action === 'bootstrap') return packBootstrap(args);
+  if (action === 'promote') return packPromote(args, operand);
+  if (action === 'add-rule') return packAddRule(args, operand);
   if (action === 'list') {
     const entries = await registries();
     args.print(entries, entries.map(({ id, scope, source }) => `${id} (${scope ?? 'manifest'}) — ${source}`).join('\n') || 'No registered policy packs');
@@ -1147,7 +1719,15 @@ function readinessExecutables(repo: Repository, resolved: PolicyResolution): rea
         ...(trust.trusted ? {} : { fix: trust.fix }),
       };
     });
-  return [...checks, ...tests, ...workflows];
+  const patternChecks = resolved.policy.patternChecks.map((rule): ReadinessExecutable => ({
+    kind: 'pattern',
+    id: rule.id,
+    commands: [],
+    layer: rule.origin.scope,
+    packId: rule.origin.packId,
+    trusted: true,
+  }));
+  return [...checks, ...tests, ...workflows, ...patternChecks];
 }
 
 function readinessFor(
@@ -1250,10 +1830,11 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
     : stack === 'infra' ? runTerraformStaticChecks(options)
     : stack === 'generic' ? runGenericJsSyntaxCheck(options).then((result) => [result])
     : Promise.resolve([]);
-  const [standard, custom, suppressions] = await Promise.all([
+  const [standard, custom, suppressions, patterns] = await Promise.all([
     staticChecks,
     runGenericCustomChecks({ ...options, policy: { ...options.policy, checks: permitted }, trustStatus: 'trusted' }),
     runSuppressionAudit({ worktreeRoot: root, scope }),
+    runPatternAudit({ worktreeRoot: root, scope, rules: options.policy.patternChecks }),
   ]);
   const customOutputs = custom.map((output, index): CheckOutput => {
     const check = permitted[index];
@@ -1261,7 +1842,7 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
     const { id, origin } = check;
     return { ...output, baselineKey: JSON.stringify([output.tool, id, origin.packId, origin.source]) };
   });
-  const outputs: CheckOutput[] = [...standard, ...customOutputs, ...blocked, suppressions];
+  const outputs: CheckOutput[] = [...standard, ...customOutputs, ...blocked, suppressions, ...patterns];
   return { ...options, outputs, repo, resolved, effectivePreset: policyPreset ?? policy.policyPreset };
 }
 
@@ -3556,6 +4137,20 @@ function orchestrators(args: Invocation): number {
   return 0;
 }
 
+async function updateBaselineForCommit(args: Invocation, repo: Repository, sha: string): Promise<{
+  readonly path: string;
+  readonly snapshot: BaselineSnapshot;
+}> {
+  const path = join(cacheFor(args, repo).baselineDir, `${sha}.json`);
+  const { outputs } = await inspectChecks(args, repo.root, sha, true);
+  const errors = outputs.flatMap(({ error }) => error === undefined ? [] : [error]);
+  if (errors.length) throw new Error(`Baseline update failed\n${errors.join('\n')}`);
+  const snapshot: BaselineSnapshot = { version: 1, fingerprints: outputs.flatMap(snapshotCheckFindings).sort() };
+  await assertOutsideWorktree(repo.root, path);
+  await saveBaseline(path, snapshot);
+  return { path, snapshot };
+}
+
 async function baseline(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const base = args.value('base') ?? 'HEAD';
@@ -3565,13 +4160,7 @@ async function baseline(args: Invocation): Promise<number> {
   const update = args.flag('update');
   let snapshot = await loadBaseline(path);
   if (update && !dryRun) {
-    const { outputs } = await inspectChecks(args, args.cwd, sha, true);
-    const errors = outputs.flatMap(({ error }) => error === undefined ? [] : [error]);
-    if (errors.length) throw new Error(`Baseline update failed
-${errors.join('\n')}`);
-    snapshot = { version: 1, fingerprints: outputs.flatMap(snapshotCheckFindings).sort() };
-    await assertOutsideWorktree(repo.root, path);
-    await saveBaseline(path, snapshot);
+    snapshot = (await updateBaselineForCommit(args, repo, sha)).snapshot;
   }
   const action = dryRun && update ? 'Would update' : update ? 'Updated' : 'Read';
   args.print({ path, baseSha: sha, dryRun, updated: update && !dryRun, baseline: snapshot ?? null },
@@ -3740,7 +4329,8 @@ function updatesConfig(command: keyof typeof commands, args: Invocation): boolea
     case 'init': return !args.flag('dry-run');
     case 'config': return action === 'set' || action === 'add-resolver' || action === 'remove-resolver';
     case 'trust': return action === 'approve' || action === 'revoke' || action === 'add-source' || action === 'remove-source';
-    case 'pack': return action === 'add' || action === 'remove' || action === 'sync';
+    case 'pack': return action === 'add' || action === 'remove' || action === 'sync' || action === 'add-rule'
+      || (action === 'bootstrap' && args.flag('apply'));
     case 'agents': return action !== undefined && action !== 'list';
     case 'scope': return action !== undefined && action !== 'show';
     case 'extend': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';

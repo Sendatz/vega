@@ -1,8 +1,8 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
-  BlockedCommandRule, EnforcementLevel, PackLayer, PackMatch, PackOrigin, PolicyPackManifest, ProtectedPathRule,
-  ResolvedPolicySet, StackId, TestModeSpec, WithOrigin,
+  BlockedCommandRule, EnforcementLevel, PackLayer, PackMatch, PackOrigin, PatternCheckDefinition,
+  PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifySurface, WithOrigin,
 } from '../types.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
@@ -85,10 +85,18 @@ const capabilityFields = {
       ...enforceable, matchMode: oneOf('auto', 'prefix', 'glob', 'exact', 'segment'),
     })),
     blockedCommands: arrayOf(object({ ...guardFields, match: nonEmpty }, { ...enforceable, isRegex: boolean })),
+    patternChecks: arrayOf(object({ id: nonEmpty, pattern: nonEmpty, reason: nonEmpty }, {
+      ...enforceable,
+      isRegex: boolean,
+      files: nonEmpty,
+      suggestedFix: nonEmpty,
+      severity: oneOf('error', 'warn'),
+      ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
+    })),
   }),
   checks: arrayOf(object({ id: nonEmpty, command: nonEmpty }, {
     ...enforceable,
-    tool: oneOf('tsc', 'vue-tsc', 'js-syntax', 'eslint', 'policy', 'suppression', 'depcruise', 'flutter', 'terraform',
+    tool: oneOf('tsc', 'vue-tsc', 'js-syntax', 'eslint', 'policy', 'suppression', 'pattern', 'depcruise', 'flutter', 'terraform',
       'custom', 'jest', 'vitest', 'node-test', 'generic-test'),
     parser: oneOf('exit-code', 'vega-json', 'eslint-json', 'tsc', 'depcruise-json', 'sarif'),
     ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
@@ -99,7 +107,16 @@ const capabilityFields = {
     requireEnvFile: object({ path: nonEmpty, equals: envVars }),
     readOnlyWorktree: boolean, description: string,
   }), nonEmpty),
-  verify: object({}, { config: nonEmpty, command: nonEmpty, env: envVars }),
+  verify: object({}, {
+    config: nonEmpty,
+    command: nonEmpty,
+    env: envVars,
+    surfaces: arrayOf(object({ kind: oneOf('web', 'api', 'cli', 'library') }, {
+      launch: nonEmpty,
+      smoke: nonEmpty,
+      skill: nonEmpty,
+    })),
+  }),
   contract: object({}, { openApiSpec: nonEmpty, routeExtractor: nonEmpty }),
   workflows: arrayOf(object({
     id: nonEmpty, command: nonEmpty, stage: oneOf('pre-build', 'post-build', 'pre-pr'), required: boolean,
@@ -138,6 +155,102 @@ const manifestOptional = {
 const validateManifest = object(manifestRequired, manifestOptional);
 
 const commandRegexes = new WeakMap<BlockedCommandRule, RegExp>();
+const patternRegexes = new WeakMap<PatternCheckDefinition, RegExp>();
+const MAX_PATTERN_CHECK_LENGTH = 512;
+
+function quantifierFollows(source: string, index: number): number {
+  const ch = source[index];
+  if (ch === '+' || ch === '*') return source[index + 1] === '?' ? 2 : 1;
+  if (ch === '{') {
+    const match = /^\{(\d+)(?:,(\d*))?\}\??/.exec(source.slice(index));
+    if (match !== null) {
+      const min = Number(match[1]);
+      const max = match[2];
+      if (max === '' || (max !== undefined ? Number(max) > 1 : min > 1)) return match[0].length;
+    }
+  }
+  return 0;
+}
+
+function hasUnsafeRegexStructure(source: string): boolean {
+  let inClass = false;
+  const groupStack: boolean[] = [];
+  let prevWasQuantifier = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === undefined) break;
+    if (ch === '\\') {
+      const next = source[i + 1];
+      if (!inClass && next !== undefined && ((next >= '1' && next <= '9') || next === 'k')) return true;
+      i++;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === '(') {
+      groupStack.push(false);
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === ')') {
+      const hadInner = groupStack.pop() ?? false;
+      const quantLen = quantifierFollows(source, i + 1);
+      if (hadInner && quantLen > 0) return true;
+      if (hadInner && groupStack.length > 0) groupStack[groupStack.length - 1] = true;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === '|') {
+      if (groupStack.length > 0) groupStack[groupStack.length - 1] = true;
+      prevWasQuantifier = false;
+      continue;
+    }
+    const quantLen = quantifierFollows(source, i);
+    if (quantLen > 0) {
+      if (prevWasQuantifier) return true;
+      if (groupStack.length > 0) groupStack[groupStack.length - 1] = true;
+      prevWasQuantifier = true;
+      i += quantLen - 1;
+      continue;
+    }
+    prevWasQuantifier = false;
+  }
+  return false;
+}
+
+export function validatePatternCheck(rule: PatternCheckDefinition): void {
+  if (rule.pattern.length > MAX_PATTERN_CHECK_LENGTH) {
+    throw new Error(`Pattern check ${rule.id} exceeds maximum length of ${MAX_PATTERN_CHECK_LENGTH} characters`);
+  }
+  if (!rule.isRegex) return;
+  if (hasUnsafeRegexStructure(rule.pattern)) {
+    throw new Error(`Unsafe pattern check regex for ${rule.id}: nested quantifiers, quantified alternations, and backreferences are not allowed`);
+  }
+  try {
+    patternRegexes.set(rule, new RegExp(rule.pattern));
+  } catch (cause) {
+    throw new Error(`Invalid pattern check regex for ${rule.id}`, { cause });
+  }
+}
+
+export function matchesPatternLine(rule: PatternCheckDefinition, line: string): boolean {
+  if (!rule.isRegex) return line.includes(rule.pattern);
+  let regex = patternRegexes.get(rule);
+  if (regex === undefined) {
+    validatePatternCheck(rule);
+    regex = patternRegexes.get(rule);
+  }
+  return regex?.test(line) === true;
+}
 
 function validateRegex(rule: BlockedCommandRule): void {
   if (!rule.isRegex) return;
@@ -159,6 +272,7 @@ function assertPolicyPack(raw: unknown): asserts raw is PolicyPackManifest {
 export function validatePolicyPack(raw: unknown): PolicyPackManifest {
   assertPolicyPack(raw);
   for (const rule of raw.guard?.blockedCommands ?? []) validateRegex(rule);
+  for (const rule of raw.guard?.patternChecks ?? []) validatePatternCheck(rule);
   return raw;
 }
 
@@ -372,6 +486,16 @@ function mergeTestModes(
   return Object.fromEntries(merged);
 }
 
+function mergeVerifySurfaces(
+  before: readonly VerifySurface[] | undefined,
+  incoming: readonly VerifySurface[] | undefined,
+): readonly VerifySurface[] | undefined {
+  if (incoming === undefined) return before;
+  const merged = new Map((before ?? []).map((surface) => [surface.kind, surface]));
+  for (const surface of incoming) merged.set(surface.kind, surface);
+  return [...merged.values()];
+}
+
 export function mergePolicyPacks(
   entries: readonly PolicyPackEntry[],
   options: MergePolicyPackOptions = {},
@@ -382,6 +506,7 @@ export function mergePolicyPacks(
     policyPreset: options.policyPreset ?? 'standard',
     protectedPaths: [],
     blockedCommands: defaults,
+    patternChecks: [],
     checks: [],
     tests: {},
     workflows: [],
@@ -419,6 +544,7 @@ export function mergePolicyPacks(
       policyPreset: manifest.policyPreset ?? resolved.policyPreset,
       protectedPaths: mergeItems(resolved.protectedPaths, manifest.guard?.protectedPaths, origin),
       blockedCommands: mergeItems(resolved.blockedCommands, manifest.guard?.blockedCommands, origin),
+      patternChecks: mergeItems(resolved.patternChecks, manifest.guard?.patternChecks, origin),
       checks: mergeItems(resolved.checks, manifest.checks?.map((check) => ({
         ...check, command: expand(check.command),
         ...(check.cwd === undefined ? {} : { cwd: expand(check.cwd) }),
@@ -428,6 +554,10 @@ export function mergePolicyPacks(
         ...resolved.verify, ...verify, origin,
         ...(verify.config === undefined ? {} : { config: asset(verify.config) }),
         ...(verify.command === undefined ? {} : { command: expand(verify.command) }),
+        ...(() => {
+          const surfaces = mergeVerifySurfaces(resolved.verify?.surfaces, verify.surfaces);
+          return surfaces === undefined ? {} : { surfaces };
+        })(),
       } }),
       ...(contract === undefined ? {} : { contract: {
         ...resolved.contract, ...contract, origin,
@@ -442,7 +572,8 @@ export function mergePolicyPacks(
     };
   }, base);
   for (const rule of merged.blockedCommands) validateRegex(rule);
-  const rules = [...merged.blockedCommands, ...merged.protectedPaths, ...merged.reviewCriteria, ...merged.checks];
+  for (const rule of merged.patternChecks) validatePatternCheck(rule);
+  const rules = [...merged.blockedCommands, ...merged.protectedPaths, ...merged.patternChecks, ...merged.reviewCriteria, ...merged.checks];
   const lockedRules = rules.filter((rule) => rule.enforce === 'locked').map((rule) => rule.id);
   const lockedModes = Object.entries(merged.tests)
     .filter(([, mode]) => mode.enforce === 'locked')
@@ -475,6 +606,15 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     verify.config && describe(`config ${verify.config}`, verify),
     verify.command && describe(`command ${verify.command}`, verify),
     verify.env && describe(`env ${Object.keys(verify.env).join(', ')}`, verify),
+    ...(verify.surfaces ?? []).map((surface) => {
+      const parts = [
+        `surface ${surface.kind}`,
+        surface.launch && `launch=${surface.launch}`,
+        surface.smoke && `smoke=${surface.smoke}`,
+        surface.skill && `skill=${surface.skill}`,
+      ].filter(Boolean);
+      return describe(parts.join(' '), verify);
+    }),
   ].filter((line) => line !== undefined);
   const contractFields = contract === undefined ? [] : [
     contract.openApiSpec && describe(`openApiSpec ${contract.openApiSpec}`, contract),
@@ -483,6 +623,14 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
   const sections = [
     ['Blocked commands:', resolved.blockedCommands.map((rule) => describe(`${rule.id} ${rule.match}`, rule))],
     ['Protected paths:', resolved.protectedPaths.map((rule) => describe(`${rule.id} ${rule.pattern}`, rule))],
+    ['Pattern checks:', resolved.patternChecks.map((rule) => {
+      const tags = [
+        rule.files && `files=${rule.files}`,
+        rule.isRegex && 'regex',
+        rule.ratchetMode && `ratchetMode=${rule.ratchetMode}`,
+      ].filter(Boolean);
+      return describe([rule.id, rule.pattern, ...tags].join(' '), rule);
+    })],
     ['Checks:', checks],
     ['Tests:', tests],
     ['Verify:', verifyFields],
@@ -509,6 +657,7 @@ export function countLockedManifestRules(manifest: PolicyPackManifest): number {
   const rules: readonly { readonly enforce?: EnforcementLevel; readonly disabled?: boolean }[] = [
     ...(manifest.guard?.blockedCommands ?? []),
     ...(manifest.guard?.protectedPaths ?? []),
+    ...(manifest.guard?.patternChecks ?? []),
     ...(manifest.reviewCriteria ?? []),
     ...(manifest.checks ?? []),
     ...Object.values(manifest.tests ?? {}),

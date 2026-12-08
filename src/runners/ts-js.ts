@@ -7,14 +7,14 @@ import { promisify } from 'node:util';
 import ts from 'typescript';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
 import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
-import { detectPackageManager } from '../core/stack-detector.js';
+import { dependencyCruiserConfigs, detectPackageManager } from '../core/stack-detector.js';
 import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../core/typecheck-config.js';
 import type { CheckSkip, GateFinding, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
 import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
 
 const runFile = promisify(execFile);
 const requireSvega = createRequire(import.meta.url);
-export const dependencyCruiserConfigs = ['.dependency-cruiser.cjs', '.dependency-cruiser.js'] as const;
+export { dependencyCruiserConfigs };
 type TsJsCheckOptions = StaticCheckOptions & { readonly trustStatus?: TrustStatus };
 
 function resolveEntrypoint(require: NodeJS.Require, entrypoint: string): string | undefined {

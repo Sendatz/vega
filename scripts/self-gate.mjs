@@ -75,25 +75,32 @@ function auditFile(relPath, text) {
   return findings;
 }
 
+function parseDepcruiseViolations(stdout) {
+  if (!stdout || !stdout.trim()) return [];
+  const parsed = JSON.parse(stdout);
+  const violations = parsed?.summary?.violations ?? [];
+  return violations
+    .filter((v) => (v.rule?.severity ?? 'error') === 'error')
+    .map((v) => ({
+      file: v.from ?? 'src',
+      line: 1,
+      rule: `depcruise/${v.rule?.name ?? 'layer'}`,
+      message: `${v.from} -> ${v.to} violates layer rule ${v.rule?.name}.`,
+      fixHint: 'Respect layer order: src/types.ts <- src/core/* <- src/runners/* & src/adapters/* <- src/cli.ts.',
+    }));
+}
+
 async function runDepcruise() {
   const depcruiseBin = fileURLToPath(new URL('../../bin/dependency-cruise.mjs', import.meta.resolve('dependency-cruiser')));
   try {
-    await execFileAsync(process.execPath, [depcruiseBin, 'src', '--config', '.dependency-cruiser.cjs', '--output-type', 'json'], {
+    const { stdout } = await execFileAsync(process.execPath, [depcruiseBin, 'src', '--config', '.dependency-cruiser.cjs', '--output-type', 'json'], {
       cwd: repoRoot,
       maxBuffer: 16 * 1024 * 1024,
     });
-    return [];
+    return parseDepcruiseViolations(stdout);
   } catch (error) {
     if (error && typeof error === 'object' && 'stdout' in error && typeof error.stdout === 'string' && error.stdout.trim()) {
-      const parsed = JSON.parse(error.stdout);
-      const violations = parsed?.summary?.violations ?? [];
-      return violations.map((v) => ({
-        file: v.from ?? 'src',
-        line: 1,
-        rule: `depcruise/${v.rule?.name ?? 'layer'}`,
-        message: `${v.from} -> ${v.to} violates layer rule ${v.rule?.name}.`,
-        fixHint: 'Respect layer order: src/types.ts <- src/core/* <- src/runners/* & src/adapters/* <- src/cli.ts.',
-      }));
+      return parseDepcruiseViolations(error.stdout);
     }
     throw error;
   }

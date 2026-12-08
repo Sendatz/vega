@@ -191,6 +191,7 @@ const gateTools = {
   eslint: true,
   policy: true,
   suppression: true,
+  pattern: true,
   depcruise: true,
   flutter: true,
   terraform: true,

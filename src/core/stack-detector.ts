@@ -3,6 +3,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PackageManager, StackId } from '../types.js';
 
+export const playwrightConfigs = ['playwright.config.ts', 'playwright.config.js', 'playwright.config.mjs', 'playwright.config.cjs'] as const;
+export const dependencyCruiserConfigs = ['.dependency-cruiser.cjs', '.dependency-cruiser.js'] as const;
+
 const lockfiles: ReadonlyArray<readonly [string, PackageManager]> = [
   ['pnpm-lock.yaml', 'pnpm'],
   ['yarn.lock', 'yarn'],

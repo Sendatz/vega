@@ -43,6 +43,7 @@ test('checkReproCommandGuard blocks core rules, nested sh -c, and pack blockedCo
     packs: [],
     policyPreset: 'standard',
     protectedPaths: [],
+    patternChecks: [],
     blockedCommands: [{
       id: 'pack/no-drop-db',
       match: 'dropdb',

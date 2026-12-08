@@ -22,6 +22,12 @@ module.exports = {
       to: { path: '^src/(runners|adapters|cli\\.ts)' },
     },
     {
+      name: 'bootstrap-scanner-no-exec',
+      severity: 'error',
+      from: { path: '^src/core/pack-bootstrap\\.ts$' },
+      to: { path: '^(?:node:)?child_process$|^src/core/git\\.ts$|^src/(?:runners|adapters)/' },
+    },
+    {
       name: 'runners-no-adapters-or-cli',
       severity: 'error',
       from: { path: '^src/runners/', pathNot: '\\.test\\.ts$' },
