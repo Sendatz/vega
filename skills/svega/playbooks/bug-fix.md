@@ -4,7 +4,7 @@
 
 1. Register the task: `svega task add "<title>" --bug --owner <implementer>`.
 2. First reproduce the failure on the base revision through the real entry point: `svega task reproduce <id> -- <command...>`. Not reproduced → run `svega task stop <id> --reason cannot-reproduce`, report, and stop.
-3. Find the root cause using `pstack.skillPath` (when active) or `discipline.md`.
+3. Find the root cause using `pstack.skillPath` (when active) or `discipline.md`. When a retry, race, permission change, transfer, or interrupted migration caused the bug, name the forbidden outcome and follow `references/model-checks.md`.
 4. Start one implementer per Worker delegation with the worktree, branch, base, reproduction command, root cause, and scope. The implementer writes a failing regression test, implements the fix, and commits both on the task branch.
 5. Run checks on the committed change: `svega task run-checks <id>`. On failure, start a fresh implementer with the failure output. After three failed implementation attempts, run `svega task stop <id> --reason high-risk --note "implementation retry limit reached"`, report, and stop.
 6. Start one independent reviewer (a different agent from the implementer) with the reviewer instructions printed by `svega task run-checks <id>` and nothing about how the fix works. The reviewer checks out the commit, reruns the reproduction command and one neighboring case, and reports the command, expected result, and observed result.

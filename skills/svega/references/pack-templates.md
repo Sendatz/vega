@@ -209,24 +209,40 @@ Run `svega test --mode <name> [--isolated]`. `--isolated` selects `isolatedComma
 
 `contract.openApiSpec` resolves relative to the declaring rule set directory. Validate assets with `svega pack validate <dir-or-archive>`. Run `svega check-api --api-cwd <dir>` to scan backend source. When `contract.routeExtractor` is configured, it runs in the API directory and prints a JSON array such as `[{"method":"GET","path":"/search"}]`. Executable commands require command approval (see `SECURITY.md`).
 
-### Quint model drift
+### Quint model drift and required checks
 
-Place models under `formalDir`. Save `formal/manifest.json` next to `search.qnt` with `syncedCommitSha` set to the target commit the model describes:
+For authoring guidance, non-circular anchor updates, and reviewer checks, read `references/model-checks.md`.
+
+Configure external pack models with `formalDir`, nonstandard repository roots with `repositoryModelDirs`, and mandatory enforcement with `requiredModelChecks` in `svega-pack.json`:
+
+```json
+{
+  "formalDir": "formal",
+  "repositoryModelDirs": ["specs/quint"],
+  "requiredModelChecks": [{ "source": "pack", "id": "retry-once" }]
+}
+```
+
+Save `formal/manifest.json` next to `retry.qnt` with `witnessTest`, `coveredFiles`, and `syncedCommitSha` pointing to the reviewed target implementation commit:
 
 ```json
 {
   "specs": [
     {
-      "id": "search",
-      "file": "search.qnt",
-      "coveredFiles": ["src/search.js", "src/index.js"],
+      "id": "retry-once",
+      "file": "retry.qnt",
+      "main": "Retry",
+      "invariant": "atMostOnce",
+      "witnessTest": "retryAfterDeliveryTest",
+      "bounds": "4",
+      "coveredFiles": ["src/jobs/deliver.ts", "src/jobs/retry.ts"],
       "syncedCommitSha": "0123456789abcdef0123456789abcdef01234567"
     }
   ]
 }
 ```
 
-Run `svega check-model --spec search`. When both drift fields are set, Vega compares `coveredFiles` against `syncedCommitSha` including staged, unstaged, and untracked changes.
+Run `svega check-model --spec retry-once --verify-mutants`. When both drift fields are set, Vega compares `coveredFiles` against `syncedCommitSha` including staged, unstaged, and untracked changes.
 
 ### Distribution sources and custom resolvers
 

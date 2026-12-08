@@ -190,6 +190,17 @@ Enable `guard.requirePassingReview` in any rule set to make the installed `PreTo
 
 ---
 
+## Practical formal verification (Quint)
+
+For stateful transitions such as retries, permission revocation, concurrent job claims, or resumable migrations, you can attach small bounded [Quint](https://quint.sh/) models to the files they cover:
+
+- **Automatic selection on covered files:** When `coveredFiles` in `formal/manifest.json` (in-repo `formal/`, `repositoryModelDirs`, or an external pack's `formalDir`) matches a changed file, `svega check` and `svega task run-checks` select and run the model automatically. Unrelated changes start no solver process.
+- **Advisory by default, `requiredModelChecks` on opt-in:** Proven property violations and surviving broken mutants (`*.broken.qnt`) block in both modes. Missing tools or implementation drift warn in advisory mode and block once a rule set enrolls the spec in `requiredModelChecks`.
+- **Optional toolchain with zero noise:** Repositories without models see no Quint lines or install prompts in `svega status` or `svega doctor`. When using models, install Quint and JDK 21+ externally (`npm install -g @informalsystems/quint`).
+- **Guided authoring and review:** `/svega` guides model decisions, witness tests (`witnessTest`), non-circular `syncedCommitSha` anchor updates, and independent mutant verification through [Model checks with Quint](skills/svega/references/model-checks.md).
+
+---
+
 ## Command map
 
 `svega --help` lists the seven primary commands. Run `svega help --all` for every command, or `svega <command> --help` for options.
@@ -229,6 +240,7 @@ Vega does not execute repository-local executable configs, custom check commands
 - [Contributing guide](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 - [Rule set authoring and templates](skills/svega/references/pack-templates.md)
+- [Model checks with Quint](skills/svega/references/model-checks.md)
 - [Parallel tasks instructions](skills/svega/playbooks/parallel-tasks.md)
 - [Prevent recurring issues instructions](skills/svega/playbooks/prevent-recurring-issues.md)
 

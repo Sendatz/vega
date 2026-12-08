@@ -286,3 +286,40 @@ test('skills contract: zero retired puns or jargon appear anywhere under skills/
     assert.equal(match, null, `Found retired term "${match?.[0] ?? ''}" in ${relative(project, file)}`);
   }
 });
+
+test('skills contract: model-checks reference is tracked, hedge-free, and wired into planning and review', async () => {
+  const tracked = trackedFiles();
+  const modelChecksRel = 'skills/svega/references/model-checks.md';
+  assert.ok(tracked.has(modelChecksRel), `${modelChecksRel} must exist and be tracked in git`);
+
+  const modelChecksText = await readFile(join(project, modelChecksRel), 'utf8');
+  const hedgeMatch = HEDGE_PATTERN.exec(modelChecksText);
+  assert.equal(
+    hedgeMatch,
+    null,
+    `Found forbidden hedge word "${hedgeMatch?.[0] ?? ''}" in ${modelChecksRel}`,
+  );
+
+  const referencingFiles = [
+    join(routerRoot, 'SKILL.md'),
+    join(playbooksRoot, 'setup.md'),
+    join(playbooksRoot, 'bug-fix.md'),
+    join(playbooksRoot, 'change.md'),
+    join(playbooksRoot, 'review-change.md'),
+    join(playbooksRoot, 'parallel-tasks.md'),
+    join(routerRoot, 'references', 'cli.md'),
+  ];
+  for (const file of referencingFiles) {
+    const text = await readFile(file, 'utf8');
+    assert.ok(
+      text.includes('references/model-checks.md'),
+      `${relative(project, file)} must reference references/model-checks.md`,
+    );
+  }
+
+  const reviewPlaybook = await readFile(join(playbooksRoot, 'review-change.md'), 'utf8');
+  assert.ok(
+    reviewPlaybook.includes('svega check-model --spec <id> --verify-mutants'),
+    'playbooks/review-change.md must require svega check-model --spec <id> --verify-mutants',
+  );
+});

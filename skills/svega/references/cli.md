@@ -29,7 +29,7 @@
 - `test`: Run a configured test suite (`svega test --mode <name>`)
 - `test-ui`: Run configured UI or custom verification
 - `check-api`: Check API clients against OpenAPI and server routes
-- `check-model`: Verify Quint models (`svega check-model --spec <id>`)
+- `check-model`: Verify Quint models (`svega check-model --spec <id>`). For coverage, missing tools, and reviewing changed files, read `references/model-checks.md`.
 - `baseline`: Show or record saved existing findings (`svega baseline record`)
 
 **Tasks**

@@ -41,7 +41,7 @@ Open the matching file and copy its steps into the todo list before any other ac
 
 ## Required rules
 
-- First reproduce a bug on the base revision before the first edit. For planned work, write the expected result first: entry point, observable result, and evidence.
+- First reproduce a bug on the base revision before the first edit. For planned work, write the expected result first: entry point, observable result, and evidence. For a covered change or a rule that can break across steps, follow `references/model-checks.md`.
 - A separate implementer writes the code. Write it yourself only for a one-file edit with no behavior change.
 - Done means checks pass and a different reviewer observed the behavior through its real entry point. Passing checks alone are not a review. The implementer's report is not an independent review.
 - Record every task review with `svega task record-review`. Never merge unless `svega task check-merge` reports `eligible to merge` (`merge`).

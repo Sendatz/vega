@@ -190,6 +190,17 @@ svega task status
 
 ---
 
+## 実用的な形式検証（Quint モデル）
+
+リトライ、権限失効、ジョブの排他取得、再開可能なマイグレーションのような状態遷移に対して、対象ファイルに紐づく小さな有界 [Quint](https://quint.sh/) モデルを追加できます。
+
+- **対象ファイル変更時の自動選択:** `formal/manifest.json`（リポジトリ内の `formal/`、`repositoryModelDirs`、または外部ルールセットの `formalDir`）の `coveredFiles` に一致するファイルが変更されると、`svega check` と `svega task run-checks` が該当モデルを自動で選択・実行します。無関係な変更ではソルバを起動しません。
+- **既定はアドバイザリ、`requiredModelChecks` で必須化:** 性質違反の反例や壊れたミュータント（`*.broken.qnt`）の通過はどちらのモードでもブロックします。ツール未導入や実装ドリフトは既定では警告として報告し、ルールセットで `requiredModelChecks` に登録するとブロックします。
+- **任意ツールチェーン・未使用時は無音:** モデルを持たないリポジトリでは `svega status` や `svega doctor` に Quint 関連の表示や導入案内を出しません。モデルを利用する場合は外部に Quint と JDK 21 以上を導入します（`npm install -g @informalsystems/quint`）。
+- **作成と独立レビューのガイド:** `/svega` は [Quint によるモデル検証手順（英語）](skills/svega/references/model-checks.md) に沿って、モデル化の判断、正常経路テスト（`witnessTest`）、循環しない `syncedCommitSha` の更新、および独立レビューでのミュータント再検証を案内します。
+
+---
+
 ## コマンド一覧
 
 `svega --help` は主要 7 コマンドを表示します。全コマンドは `svega help --all`、個別オプションは `svega <command> --help` で確認できます。
@@ -229,6 +240,7 @@ svega task status
 - [コントリビューションガイド（英語）](CONTRIBUTING.md)
 - [変更履歴（英語）](CHANGELOG.md)
 - [ルールセット作成・テンプレート（英語）](skills/svega/references/pack-templates.md)
+- [Quint によるモデル検証手順（英語）](skills/svega/references/model-checks.md)
 - [並行タスク手順（英語）](skills/svega/playbooks/parallel-tasks.md)
 - [再発防止手順（英語）](skills/svega/playbooks/prevent-recurring-issues.md)
 

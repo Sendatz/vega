@@ -4,7 +4,7 @@
 
 1. When check setup is `built-in-only`, run `playbooks/setup.md` first and finish it before starting any parallel task.
 2. When no tasks are named, run `svega suggest-tasks --json`. Select tasks with clear value and small scope. Split or sequence any two tasks that edit the same file.
-3. Register each task and verify it before implementing: bugs follow `playbooks/bug-fix.md` steps 1-2, and planned changes follow `playbooks/change.md` steps 1-2. A task that stops there stays stopped.
+3. Register each task and verify it before implementing: bugs follow `playbooks/bug-fix.md` steps 1-2, and planned changes follow `playbooks/change.md` steps 1-2. A task that stops there stays stopped. Apply the model decision in step 3 of the matching playbook (see `references/model-checks.md`) to each task and sequence changes to a shared model or external rule set.
 4. Start all independent implementers in one message per Worker delegation: one worktree and one branch each from the target branch. Base a branch on another task only when it directly depends on that task.
 5. Loop on `svega task next` until every task reaches `merged`, terminal `stopped`, or waiting for user approval:
    - `svega task status` and `svega task next` refresh remote branches, CI, and pull request state automatically.
