@@ -294,6 +294,53 @@ export interface FormalModelHint {
   readonly question: string;
 }
 
+export type FormalSolverStatus = 'pass' | 'fail' | 'inconclusive' | 'error' | 'skipped';
+export type FormalMutantStatus = 'pass' | 'fail' | 'inconclusive' | 'not-run';
+export type FormalWitnessStatus = 'pass' | 'fail' | 'inconclusive' | 'not-run';
+export type FormalDriftStatus = 'current' | 'drift' | 'unmapped' | 'unverifiable';
+export type FormalModelPolicy = 'advisory' | 'required';
+
+export interface FormalModelGateOutcome {
+  readonly id: string;
+  readonly origin: ModelOrigin;
+  readonly policy: FormalModelPolicy;
+  readonly blocking: boolean;
+  readonly solverStatus: FormalSolverStatus;
+  readonly mutantStatus: FormalMutantStatus;
+  readonly witnessStatus: FormalWitnessStatus;
+  readonly driftStatus: FormalDriftStatus;
+  readonly invariant?: string;
+  readonly bounds?: string;
+  readonly witnessTest?: string;
+  readonly matchedPaths?: readonly string[];
+  readonly driftedFiles?: readonly string[];
+  readonly detail?: string;
+  readonly traceDigest?: string;
+  readonly durationMs: number;
+}
+
+export type FormalModelCheckEvidence = FormalModelGateOutcome;
+
+export interface FormalLastRunSummary {
+  readonly version: 1;
+  readonly ranAt: string;
+  readonly headSha?: string;
+  readonly baseSha?: string;
+  readonly dirty?: boolean;
+  readonly status: 'pass' | 'fail' | 'error';
+  readonly models: readonly FormalModelGateOutcome[];
+  readonly warnings: readonly string[];
+}
+
+export interface ModelReadinessSummary {
+  readonly mapped: number;
+  readonly manual: number;
+  readonly required: number;
+  readonly coveredByDiff: number;
+  readonly incomplete: number;
+  readonly diagnostics: number;
+}
+
 export interface PolicyPackManifest {
   readonly version: 1;
   readonly minVegaVersion?: string;
@@ -452,6 +499,7 @@ export interface ReadinessReport {
     readonly vacuous: readonly VacuousCheck[];
     readonly ungated: readonly UngatedCommand[];
   };
+  readonly models?: ModelReadinessSummary;
   readonly gaps: readonly ReadinessGap[];
   readonly next?: string;
 }
@@ -484,6 +532,8 @@ export interface GateReport {
   readonly baseSha: string;
   readonly status: 'pass' | 'fail' | 'error';
   readonly checks: readonly RatchetedCheckResult[];
+  readonly models?: readonly FormalModelGateOutcome[];
+  readonly modelWarnings?: readonly string[];
   readonly totalDurationMs: number;
 }
 
@@ -861,6 +911,8 @@ export interface GateProof {
   readonly policyHash: string;
   readonly summary: string;
   readonly checks: readonly { readonly tool: string; readonly status: 'pass' | 'skip' }[];
+  readonly models?: readonly FormalModelGateOutcome[];
+  readonly modelWarnings?: readonly string[];
   readonly testMode?: string;
   readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
   readonly ranAt: string;
@@ -869,6 +921,7 @@ export interface GateProof {
 export interface GateFailure {
   readonly headSha: string;
   readonly failing: readonly string[];
+  readonly models?: readonly FormalModelGateOutcome[];
   readonly ranAt: string;
 }
 
@@ -1024,7 +1077,7 @@ export interface HarnessStatus {
 }
 
 export interface DoctorCheck {
-  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs' | 'upgrade';
+  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs' | 'models' | 'upgrade';
   readonly status: 'ok' | 'warn' | 'error';
   readonly message: string;
   readonly details?: unknown;

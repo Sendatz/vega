@@ -2609,9 +2609,169 @@ test('check-model unions repository formal/ and pack formalDir, disambiguates co
 
   const checkBlocked = await invoke('check', '--cwd', cwd, '--home', home);
   assert.equal(checkBlocked.code, 1);
-  assert.match(checkBlocked.stdout + checkBlocked.stderr, /requires the model-checking enforcement release/i);
+  assert.match(checkBlocked.stdout + checkBlocked.stderr, /model:shared-id \(required\) BLOCK/);
 
-  const formalBlocked = await invokeWithEnv('check-model', '--all', '--cwd', cwd, '--home', home);
-  assert.equal(formalBlocked.code, 1);
-  assert.match(formalBlocked.stdout + formalBlocked.stderr, /requires the model-checking enforcement release/i);
+  const formalRes = await invokeWithEnv('check-model', '--all', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(formalRes.code, 0, formalRes.stderr);
+  assert.equal(JSON.parse(formalRes.stdout).status, 'pass');
+});
+
+test('formal gate enforces property violations in check and task run-checks, skips unrelated changes, and integrates with doctor and status', async (t) => {
+  const { root, cwd, home } = fixture(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' });
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.test');
+
+  const docSilent = await invoke('doctor', '--cwd', cwd, '--home', home, '--json');
+  const docSilentData = JSON.parse(docSilent.stdout);
+  assert.equal(docSilentData.checks.some((c: { readonly id: string }) => c.id === 'models'), false);
+
+  const statusSilent = await invoke('status', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(statusSilent.code, 0, statusSilent.stderr);
+  const statusSilentData = JSON.parse(statusSilent.stdout);
+  assert.equal('models' in statusSilentData, false);
+
+  mkdirSync(join(cwd, 'src', 'pay'), { recursive: true });
+  mkdirSync(join(cwd, 'src', 'ui'), { recursive: true });
+  mkdirSync(join(cwd, 'formal'), { recursive: true });
+  writeFileSync(join(cwd, 'src', 'pay', 'retry.js'), 'export const retry = 1;\n');
+  writeFileSync(join(cwd, 'src', 'ui', 'copy.js'), 'export const label = "hi";\n');
+  writeFileSync(join(cwd, 'formal', 'retry.qnt'), 'module Retry {}\n');
+  writeFileSync(join(cwd, 'formal', 'retry.broken.qnt'), 'module Retry {}\n');
+  git('add', '.');
+  git('commit', '--quiet', '-m', 'Add source and models');
+  const baseSha = git('rev-parse', 'HEAD').trim();
+
+  writeFileSync(join(cwd, 'formal', 'manifest.json'), JSON.stringify({
+    specs: [{
+      id: 'retry-once',
+      file: 'retry.qnt',
+      main: 'Retry',
+      invariant: 'atMostOnce',
+      witnessTest: 'retryAfterDeliveryTest',
+      bounds: '4',
+      coveredFiles: ['src/pay/retry.js'],
+      syncedCommitSha: baseSha,
+    }],
+  }));
+  git('add', 'formal/manifest.json');
+  git('commit', '--quiet', '-m', 'Add formal manifest');
+  const manifestSha = git('rev-parse', 'HEAD').trim();
+
+  const bin = join(root, 'fake-quint-bin');
+  const sentinelLog = join(root, 'quint-invocations.log');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, 'quint'),
+    [
+      '#!/bin/sh',
+      `echo "$*" >> "${sentinelLog}"`,
+      'if [ "$1" = "--version" ]; then echo "0.35.0"; exit 0; fi',
+      'if [ "$QUINT_MODE" = "violation" ]; then echo "[violation] Counterexample found"; exit 1; fi',
+      'if [ "$1" = "test" ]; then echo "1 passing"; exit 0; fi',
+      'case "$2" in *.broken.qnt) echo "[violation] Mutant caught"; exit 1 ;; esac',
+      'echo "[ok] No violation found"',
+      'exit 0',
+    ].join('\n') + '\n',
+    { mode: 0o755 },
+  );
+
+  const invokeEnv = async (env: NodeJS.ProcessEnv, ...cliArgs: string[]) => {
+    let stdout = '';
+    let stderr = '';
+    const code = await runCli(cliArgs, {
+      env,
+      stdout: (data) => { stdout += data; },
+      stderr: (data) => { stderr += data; },
+    });
+    return { code, stdout, stderr };
+  };
+
+  const basePath = process.env.PATH ?? '';
+  const envWithQuint = { PATH: `${bin}:${basePath}` };
+  const envViolation = { PATH: `${bin}:${basePath}`, QUINT_MODE: 'violation' };
+  const envNoQuint = { PATH: basePath };
+
+  const statusBefore = await invokeEnv(envWithQuint, 'status', '--cwd', cwd, '--home', home);
+  assert.equal(statusBefore.code, 0, statusBefore.stderr);
+  assert.match(statusBefore.stdout, /Models\s+1 mapped/);
+  assert.equal(existsSync(sentinelLog), false);
+
+  writeFileSync(join(cwd, 'src', 'ui', 'copy.js'), 'export const label = "updated";\n');
+  const unrelatedCheck = await invokeEnv(envWithQuint, 'check', '--base', manifestSha, '--cwd', cwd, '--home', home, '--json');
+  assert.equal(unrelatedCheck.code, 0, unrelatedCheck.stderr);
+  assert.equal('models' in JSON.parse(unrelatedCheck.stdout), false);
+  assert.equal(existsSync(sentinelLog), false);
+
+  writeFileSync(join(cwd, 'src', 'pay', 'retry.js'), 'export const retry = 2;\n');
+  const violationCheck = await invokeEnv(envViolation, 'check', '--base', manifestSha, '--cwd', cwd, '--home', home, '--json');
+  assert.equal(violationCheck.code, 1);
+  const violationData = JSON.parse(violationCheck.stdout);
+  assert.equal(violationData.status, 'fail');
+  assert.equal(violationData.models.length, 1);
+  assert.equal(violationData.models[0].id, 'retry-once');
+  assert.equal(violationData.models[0].solverStatus, 'fail');
+  assert.equal(violationData.models[0].blocking, true);
+
+  const baselineRec = await invokeEnv(envViolation, 'baseline', 'record', '--cwd', cwd, '--home', home);
+  assert.equal(baselineRec.code, 0, baselineRec.stderr);
+  const stillFailsAfterBaseline = await invokeEnv(envViolation, 'check', '--base', manifestSha, '--cwd', cwd, '--home', home);
+  assert.equal(stillFailsAfterBaseline.code, 1);
+
+  const missingQuintAdv = await invokeEnv(envNoQuint, 'check', '--base', manifestSha, '--cwd', cwd, '--home', home);
+  assert.equal(missingQuintAdv.code, 0, missingQuintAdv.stderr);
+  assert.match(missingQuintAdv.stdout, /PASS \(with model warnings\)/);
+  assert.match(missingQuintAdv.stdout, /Quint did not run/i);
+
+  const docAdvMissing = await invokeEnv(envNoQuint, 'doctor', '--cwd', cwd, '--home', home, '--json');
+  const docAdvData = JSON.parse(docAdvMissing.stdout);
+  const modelsCheckAdv = docAdvData.checks.find((c: { readonly id: string }) => c.id === 'models');
+  assert.equal(modelsCheckAdv?.status, 'warn');
+  assert.match(modelsCheckAdv?.message ?? '', /npm install -g @informalsystems\/quint/);
+
+  const docWithQuint = await invokeEnv(envWithQuint, 'doctor', '--cwd', cwd, '--home', home, '--json');
+  const modelsCheckOk = JSON.parse(docWithQuint.stdout).checks.find((c: { readonly id: string }) => c.id === 'models');
+  assert.equal(modelsCheckOk?.status, 'ok');
+  assert.match(modelsCheckOk?.message ?? '', /0\.35\.0/);
+
+  git('checkout', '--', 'src/ui/copy.js', 'src/pay/retry.js');
+  const taskAdd = await invokeEnv(
+    envViolation,
+    'task', 'add', 'Fix retry guard', '--change', '--owner', 'alice', '--cwd', cwd, '--home', home, '--json',
+  );
+  assert.equal(taskAdd.code, 0, taskAdd.stderr);
+  const addedTask = JSON.parse(taskAdd.stdout);
+  const taskWorktree: string = addedTask.item.binding.worktreeRoot;
+  writeFileSync(join(taskWorktree, 'src', 'pay', 'retry.js'), 'export const retry = 3;\n');
+  execFileSync('git', ['add', 'src/pay/retry.js'], { cwd: taskWorktree, stdio: 'pipe' });
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--quiet', '-m', 'Modify covered retry'], { cwd: taskWorktree, stdio: 'pipe' });
+
+  const taskRunChecks = await invokeEnv(
+    envViolation,
+    'task', 'run-checks', addedTask.item.id, '--cwd', cwd, '--home', home, '--json',
+  );
+  assert.equal(taskRunChecks.code, 1);
+  const taskRunData = JSON.parse(taskRunChecks.stdout);
+  assert.equal(taskRunData.outcome.passed, false);
+  assert.equal(taskRunData.item.lastGate.models.length, 1);
+  assert.equal(taskRunData.item.lastGate.models[0].id, 'retry-once');
+  assert.equal(taskRunData.item.lastGate.models[0].solverStatus, 'fail');
+
+  const reqPackDir = join(root, 'req-model-pack');
+  mkdirSync(reqPackDir, { recursive: true });
+  writeFileSync(join(reqPackDir, 'svega-pack.json'), JSON.stringify({
+    version: 1,
+    minVegaVersion: '0.2.0',
+    id: 'req-model-pack',
+    name: 'Required Model Pack',
+    scope: 'project',
+    requiredModelChecks: [{ source: 'repository', id: 'retry-once' }],
+  }));
+  const regPack = await invoke('pack', 'register', reqPackDir, '--cwd', cwd, '--home', home);
+  assert.equal(regPack.code, 0, regPack.stderr);
+
+  const docReqMissing = await invokeEnv(envNoQuint, 'doctor', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(docReqMissing.code, 1);
+  const modelsCheckReqErr = JSON.parse(docReqMissing.stdout).checks.find((c: { readonly id: string }) => c.id === 'models');
+  assert.equal(modelsCheckReqErr?.status, 'error');
 });

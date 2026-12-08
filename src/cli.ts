@@ -16,7 +16,7 @@ import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatO
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
 import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
-import { appendGateLog, readGateLog } from './core/audit-log.js';
+import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
 import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
@@ -27,13 +27,14 @@ import { applyWorkflowSuggestion, buildConventionSummary, discoverRepoSkills, fo
 import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaultFleetStorePath, formatParallelTasksSummaryMarkdown, loadFleetStore,
   saveFleetStore, transitionFleetStage, upsertFleetItem } from './core/fleet.js';
 import type { FleetStore, SideEffectObservation } from './core/fleet.js';
-import { computeChangedScope, execGit, gitWorktreeRoot } from './core/git.js';
+import { computeChangedScope, computeModelTriggerPaths, execGit, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
 import type { ResolvedPullRequest } from './core/landing-guard.js';
 import { acquireLock, releaseLock } from './core/lock.js';
+import { discoverModelCatalog, matchCoveredPaths } from './core/model-catalog.js';
 import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, formatMorningDigestText,
   loadCandidates, readOutcomeTrail, resolveOutcomeDir, saveCandidates } from './core/outcome-trail.js';
 import { buildBootstrapManifest, derivePackId, formatBootstrapText, isValidBootstrapPackId, parseBootstrapState, scanRepository, validatePackId } from './core/pack-bootstrap.js';
@@ -60,7 +61,7 @@ import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, asse
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
-import { formatFormalReportText, runFormalChecks } from './runners/formal.js';
+import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
 import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate, snapshotTreeSha } from './runners/mission.js';
 import type { MissionGateOptions } from './runners/mission.js';
@@ -76,9 +77,8 @@ import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrus
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
   hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
 import { formatUpgradeApplyText, formatUpgradePlanText } from './core/upgrade.js';
-import type { BootstrapSelection, BootstrapState, ChangedScope, GateSeverity, LandingAction, PackLayer, PackOrigin,
+import type { BootstrapSelection, BootstrapState, ChangedScope, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
-  ResolvedPolicySet,
   RawCheckOutput, StackId, TestRunMode, UpgradeAction, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
@@ -991,14 +991,6 @@ async function collectMatchingPackFormalDirs(
   }
 
   return dirs;
-}
-
-function assertRequiredModelChecksSupported(policy: ResolvedPolicySet): void {
-  if (policy.requiredModelChecks.length === 0) return;
-  const list = policy.requiredModelChecks.map((req) => `${req.source}:${req.id}`).join(', ');
-  throw new Error(
-    `Required model checks (${list}) are configured in policy, which requires the model-checking enforcement release. Remove requiredModelChecks or upgrade @sendatz/vega when enforcement is available.`,
-  );
 }
 
 async function readBootstrapRepoIdentity(root: string): Promise<{ readonly org?: string; readonly name: string }> {
@@ -2141,6 +2133,42 @@ function readinessExecutables(repo: Repository, resolved: PolicyResolution): rea
   return [...checks, ...tests, ...workflows, ...patternChecks];
 }
 
+function modelReadinessFor(
+  repo: Repository,
+  resolved: PolicyResolution,
+  changedFiles: readonly string[],
+): ModelReadinessSummary | undefined {
+  const catalog = discoverModelCatalog({
+    worktreeRoot: repo.root,
+    repositoryModelDirs: resolved.policy.repositoryModelDirs.map((entry) => entry.dir),
+    packFormalDirs: resolved.policy.formalDirs.map(({ dir, origin }) => ({
+      dir: policyAsset(dir, origin),
+      packId: origin.packId,
+      packScope: origin.scope,
+    })),
+  });
+  if (
+    catalog.entries.length === 0
+    && catalog.roots.length === 0
+    && catalog.diagnostics.length === 0
+    && resolved.policy.requiredModelChecks.length === 0
+  ) {
+    return undefined;
+  }
+  const mapped = catalog.entries.filter((entry) => entry.coveredFiles.length > 0).length;
+  const manual = catalog.entries.length - mapped;
+  const incomplete = catalog.entries.filter((entry) => entry.incompleteReasons.length > 0).length;
+  const coveredByDiff = catalog.entries.filter((entry) => matchCoveredPaths(entry, changedFiles, repo.root).length > 0).length;
+  return {
+    mapped,
+    manual,
+    required: resolved.policy.requiredModelChecks.length,
+    coveredByDiff,
+    incomplete,
+    diagnostics: catalog.diagnostics.length,
+  };
+}
+
 function readinessFor(
   repo: Repository,
   resolved: PolicyResolution,
@@ -2153,6 +2181,7 @@ function readinessFor(
     hasMatch: hasPackMatch(entry.manifest.match),
     lockedRules: countLockedManifestRules(entry.manifest),
   }));
+  const models = modelReadinessFor(repo, resolved, changedFiles ?? []);
   return inspectReadiness({
     worktreeRoot: repo.root,
     stack: repo.stack,
@@ -2161,6 +2190,7 @@ function readinessFor(
     executables: readinessExecutables(repo, resolved),
     packs,
     ...(changedFiles === undefined ? {} : { changedFiles }),
+    ...(models === undefined ? {} : { models }),
   });
 }
 
@@ -2259,7 +2289,6 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
 
 async function runGate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
   const { profile, cachePaths, outputs, repo, resolved, effectivePreset } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
-  assertRequiredModelChecksSupported(resolved.policy);
   const baselinePath = join(cachePaths.baselineDir, `${profile.baseSha}.json`);
   const baseline = full ? undefined : await loadBaseline(baselinePath);
   const scope = profile.scope;
@@ -2272,7 +2301,59 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
       ...scope, changedFiles: allPaths, changedLines: new Map(allPaths.map((file) => [file, allLines])),
     });
   });
-  const report = buildGateReport(profile, checks);
+  const baseReport = buildGateReport(profile, checks);
+  const triggerPaths = files.length > 0
+    ? scope.changedFiles
+    : await computeModelTriggerPaths(repo.root, profile.baseSha);
+  const formalResult = await runFormalGateChecks({
+    worktreeRoot: repo.root,
+    baseSha: profile.baseSha,
+    changedPaths: triggerPaths,
+    full,
+    explicitFiles: files.length > 0,
+    repositoryModelDirs: resolved.policy.repositoryModelDirs.map((entry) => entry.dir),
+    packFormalDirs: resolved.policy.formalDirs.map(({ dir, origin }) => ({
+      dir: policyAsset(dir, origin),
+      packId: origin.packId,
+      packScope: origin.scope,
+    })),
+    requiredModelChecks: resolved.policy.requiredModelChecks,
+    env: args.env,
+  });
+
+  const mergedStatus: GateReport['status'] = baseReport.status === 'error' || formalResult.status === 'error'
+    ? 'error'
+    : baseReport.status === 'fail' || formalResult.status === 'fail'
+      ? 'fail'
+      : 'pass';
+
+  const report: GateReport = formalResult.outcomes.length === 0
+    ? baseReport
+    : {
+        ...baseReport,
+        status: mergedStatus,
+        models: formalResult.outcomes,
+        ...(formalResult.warnings.length > 0 ? { modelWarnings: formalResult.warnings } : {}),
+        totalDurationMs: baseReport.totalDurationMs + formalResult.totalDurationMs,
+      };
+
+  if (formalResult.outcomes.length > 0) {
+    const [headSha, dirtyText] = await Promise.all([
+      execGit(repo.root, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim(), () => undefined),
+      execGit(repo.root, ['status', '--porcelain', '--untracked-files=all']).catch(() => ''),
+    ]);
+    await saveFormalLastRun(cachePaths.evidenceDir, {
+      version: 1,
+      ranAt: new Date().toISOString(),
+      ...(headSha === undefined ? {} : { headSha }),
+      baseSha: profile.baseSha,
+      dirty: dirtyText.trim().length > 0,
+      status: formalResult.status,
+      models: formalResult.outcomes,
+      warnings: formalResult.warnings,
+    });
+  }
+
   await appendGateLog(cachePaths.evidenceDir, { ...report, timestamp: new Date().toISOString() });
   return { report, repo, resolved, effectivePreset, changedFiles: scope.changedFiles };
 }
@@ -4334,10 +4415,10 @@ async function contract(args: Invocation): Promise<number> {
 async function formal(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const resolved = await resolvePolicy(args, repo);
-  assertRequiredModelChecksSupported(resolved.policy);
   const explicit = args.list('dir');
   const specId = args.value('spec') ?? args.positionals[0];
   const cache = resolveCacheRoot(args.env);
+  await assertOutsideWorktree(repo.root, cache);
   const report = await runFormalChecks({
     worktreeRoot: repo.root,
     ...(explicit.length > 0
@@ -4350,18 +4431,10 @@ async function formal(args: Invocation): Promise<number> {
           packScope: origin.scope,
         })),
       }),
-    all: args.flag('all'), verifyMutants: args.flag('verify-mutants'),
+    all: args.flag('all'),
+    verifyMutants: args.flag('verify-mutants'),
     ...(specId === undefined ? {} : { specId }),
-    executor: async (command, argsList, root) => {
-      await assertOutsideWorktree(root, cache);
-      await ensureDir(cache);
-      const cwd = await mkdtemp(join(cache, 'quint-'));
-      try {
-        return await commandExecutor(args.env)({ command, args: argsList, cwd });
-      } finally {
-        await rm(cwd, { recursive: true, force: true });
-      }
-    },
+    env: args.env,
   });
   args.print(report, formatFormalReportText(report));
   return report.status === 'pass' ? 0 : 1;
@@ -5304,8 +5377,10 @@ async function upgrade(args: Invocation): Promise<number> {
 
 async function status(args: Invocation): Promise<number> {
   const repo = await repository(args);
-  const hasBase = await execGit(repo.root, ['rev-parse', '--verify', 'HEAD^{commit}']).then(() => true, () => false);
-  const [resolved, changed, fleetItems, workRead, upgradeState] = await Promise.all([
+  const headSha = await execGit(repo.root, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim(), () => undefined);
+  const hasBase = headSha !== undefined;
+  const cachePaths = resolveCachePaths(repo.stack, computeWorktreeId(repo.root), args.env);
+  const [resolved, changed, fleetItems, workRead, upgradeState, lastFormalRun, dirtyText] = await Promise.all([
     resolvePolicy(args, repo),
     hasBase ? computeChangedScope(repo.root) : undefined,
     readFleetItemsReadOnly(args),
@@ -5317,9 +5392,55 @@ async function status(args: Invocation): Promise<number> {
       currentVersion: cliVersion(),
       ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
     }),
+    loadFormalLastRun(cachePaths.evidenceDir),
+    execGit(repo.root, ['status', '--porcelain', '--untracked-files=all']).catch(() => ''),
   ]);
   const workItems = workRead.items;
   const readiness = readinessFor(repo, resolved, undefined, changed?.changedFiles ?? []);
+  const modelCatalog = discoverModelCatalog({
+    worktreeRoot: repo.root,
+    repositoryModelDirs: resolved.policy.repositoryModelDirs.map((entry) => entry.dir),
+    packFormalDirs: resolved.policy.formalDirs.map(({ dir, origin }) => ({
+      dir: policyAsset(dir, origin),
+      packId: origin.packId,
+      packScope: origin.scope,
+    })),
+  });
+  const hasModelsSurface = modelCatalog.entries.length > 0
+    || modelCatalog.roots.length > 0
+    || modelCatalog.diagnostics.length > 0
+    || resolved.policy.requiredModelChecks.length > 0;
+  const dirty = dirtyText.trim().length > 0;
+  const modelStatus = !hasModelsSurface
+    ? undefined
+    : (() => {
+        const mapped = modelCatalog.entries.filter((entry) => entry.coveredFiles.length > 0).length;
+        const covering = modelCatalog.entries.filter((entry) =>
+          matchCoveredPaths(entry, changed?.changedFiles ?? [], repo.root).length > 0,
+        );
+        const firstSpec = covering[0]?.id ?? modelCatalog.entries[0]?.id;
+        let lastCheckLabel: string;
+        if (lastFormalRun === undefined) {
+          lastCheckLabel = firstSpec === undefined
+            ? 'never run'
+            : `never run (run svega check-model --spec ${firstSpec} --verify-mutants)`;
+        } else if (dirty || (headSha !== undefined && lastFormalRun.headSha !== headSha)) {
+          lastCheckLabel = `stale (${dirty ? 'dirty worktree' : 'HEAD changed'})`;
+        } else if (lastFormalRun.warnings.length > 0 && lastFormalRun.status === 'pass') {
+          lastCheckLabel = `inconclusive (${lastFormalRun.warnings[0]})`;
+        } else {
+          lastCheckLabel = `${lastFormalRun.status} (at HEAD)`;
+        }
+        const coverPhrase = covering.length === 1 ? '1 covers this change' : `${covering.length} cover this change`;
+        return {
+          mapped,
+          total: modelCatalog.entries.length,
+          required: resolved.policy.requiredModelChecks.length,
+          coveringCurrentChange: covering.length,
+          ...(lastFormalRun === undefined ? {} : { lastRun: lastFormalRun }),
+          line: `  Models  ${mapped} mapped, ${coverPhrase} · Last check: ${lastCheckLabel}`,
+        };
+      })();
   const openWork = workItems.filter(isOpenWorkItem);
   const openFleet = fleetItems.filter(({ stage }) => stage !== 'merged' && stage !== 'stopped' && stage !== 'failed');
   const openSummary = openWork.length > 0
@@ -5358,6 +5479,7 @@ async function status(args: Invocation): Promise<number> {
   const ungatedLines = readiness.gate.ungated.length > 0
     ? [`  Outside the configured checks  ${formatUngatedList(readiness.gate.ungated)}`]
     : [];
+  const modelLines = modelStatus === undefined ? [] : [modelStatus.line];
   const warningLines = workRead.warning === undefined
     ? []
     : [`  Warning  Could not read task store: ${workRead.warning}`];
@@ -5400,6 +5522,15 @@ async function status(args: Invocation): Promise<number> {
       root: repo.root,
     },
     readiness,
+    ...(modelStatus === undefined ? {} : {
+      models: {
+        mapped: modelStatus.mapped,
+        total: modelStatus.total,
+        required: modelStatus.required,
+        coveringCurrentChange: modelStatus.coveringCurrentChange,
+        ...(modelStatus.lastRun === undefined ? {} : { lastRun: modelStatus.lastRun }),
+      },
+    }),
     open: openSummary,
     ...(workRead.warning === undefined ? {} : { workStoreWarning: workRead.warning }),
     upgrade: upgradePlan,
@@ -5410,6 +5541,7 @@ async function status(args: Invocation): Promise<number> {
     gateLine,
     ...skippedLines,
     ...ungatedLines,
+    ...modelLines,
     ...warningLines,
     openLine,
     ...upgradeLines,

@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
-  CheckSkip, GateTool, PackLayer, PolicyPreset, RatchetMode, ReadinessGap, ReadinessLevel,
+  CheckSkip, GateTool, ModelReadinessSummary, PackLayer, PolicyPreset, RatchetMode, ReadinessGap, ReadinessLevel,
   ReadinessReport, StackId, UngatedCommand, VacuousCheck,
 } from '../types.js';
 import { suggestRepoExtensions } from './extensions.js';
@@ -34,6 +34,7 @@ export interface ReadinessInput {
   readonly executables: readonly ReadinessExecutable[];
   readonly packs: readonly ReadinessPack[];
   readonly changedFiles?: readonly string[];
+  readonly models?: ModelReadinessSummary;
 }
 
 export interface ReadinessFacts {
@@ -42,6 +43,7 @@ export interface ReadinessFacts {
   readonly packs: readonly ReadinessPack[];
   readonly detected: readonly UngatedCommand[];
   readonly scripts: Readonly<Record<string, string>>;
+  readonly models?: ModelReadinessSummary;
 }
 
 export const SETUP_NEXT_STEP = 'svega pack generate';
@@ -305,6 +307,7 @@ export function collectReadinessFacts(input: ReadinessInput): ReadinessFacts {
     packs: input.packs,
     detected,
     scripts,
+    ...(input.models === undefined ? {} : { models: input.models }),
   };
 }
 
@@ -457,6 +460,7 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
   return {
     level,
     gate: { effective, vacuous, ungated },
+    ...(facts.models === undefined ? {} : { models: facts.models }),
     gaps,
     ...(gaps[0] === undefined ? {} : { next: gaps[0].fix }),
   };

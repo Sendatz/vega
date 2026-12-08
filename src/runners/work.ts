@@ -310,6 +310,15 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push(`${check.tool}: ${detail}`);
     }
   }
+  for (const model of report.models ?? []) {
+    if (model.blocking) {
+      const detail = model.detail ?? `solver=${model.solverStatus}, mutant=${model.mutantStatus}, sync=${model.driftStatus}`;
+      failing.push(`model:${model.id}: ${detail}`);
+    }
+  }
+  if (report.status !== 'pass' && failing.length === 0) {
+    failing.push(`gate: ${report.status}`);
+  }
   if (testResult !== undefined && testResult.status !== 'pass') {
     const firstLine = testResult.stderr.trim().split('\n')[0];
     failing.push(`test:${testResult.mode}${firstLine ? ` (${firstLine})` : ` (exit ${testResult.exitCode})`}`);
@@ -327,7 +336,12 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   if (failing.length > 0) {
     return {
       passed: false,
-      failure: { headSha: options.headSha, failing, ranAt },
+      failure: {
+        headSha: options.headSha,
+        failing,
+        ...(report.models !== undefined && report.models.length > 0 ? { models: report.models } : {}),
+        ranAt,
+      },
       reason: failing.join('; '),
     };
   }
@@ -342,7 +356,12 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     const message = 'Nothing exercised this change. Run svega pack generate.';
     return {
       passed: false,
-      failure: { headSha: options.headSha, failing: [message], ranAt },
+      failure: {
+        headSha: options.headSha,
+        failing: [message],
+        ...(report.models !== undefined && report.models.length > 0 ? { models: report.models } : {}),
+        ranAt,
+      },
       reason: message,
     };
   }
@@ -351,8 +370,15 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     tool: check.tool,
     status: check.status === 'skip' ? 'skip' : 'pass',
   }));
+  const modelSummaryParts = (report.models ?? []).map((model) => {
+    if (model.solverStatus === 'pass' && model.driftStatus === 'current') {
+      return `model:${model.id}:pass`;
+    }
+    return `model:${model.id}:${model.solverStatus}(${model.policy})`;
+  });
   const summaryParts = [
     ...checks.filter((check) => check.status === 'pass').map((check) => `${check.tool}:pass`),
+    ...modelSummaryParts,
     ...(testResult === undefined ? [] : [`test:${options.testModeName ?? testResult.mode}:pass`]),
     ...(reproResult === undefined ? [] : ['repro:pass']),
   ];
@@ -363,6 +389,8 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     policyHash: options.policyHash,
     summary: summaryParts.join(', ') || 'pass',
     checks,
+    ...(report.models !== undefined && report.models.length > 0 ? { models: report.models } : {}),
+    ...(report.modelWarnings !== undefined && report.modelWarnings.length > 0 ? { modelWarnings: report.modelWarnings } : {}),
     ...(testResult === undefined ? {} : { testMode: options.testModeName ?? testResult.mode }),
     ...(reproResult === undefined
       ? {}

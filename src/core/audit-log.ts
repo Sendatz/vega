@@ -1,7 +1,7 @@
 import { appendFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { GateReport, StackId } from '../types.js';
-import { ensureDir } from './cache.js';
+import type { FormalLastRunSummary, GateReport, StackId } from '../types.js';
+import { ensureDir, readJsonIfExists, writeJsonAtomic } from './cache.js';
 
 export interface GateLogEntry extends Pick<GateReport, 'stack' | 'worktreeRoot' | 'baseSha' | 'status' | 'totalDurationMs'> {
   readonly timestamp: string;
@@ -53,4 +53,27 @@ export async function readGateLog(evidenceDir: string): Promise<GateLogEntry[]> 
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
     throw error;
   }
+}
+
+const FORMAL_LAST_RUN_FILE = 'formal-last-run.json';
+
+export async function saveFormalLastRun(evidenceDir: string, summary: FormalLastRunSummary): Promise<void> {
+  await ensureDir(evidenceDir);
+  await writeJsonAtomic(join(evidenceDir, FORMAL_LAST_RUN_FILE), summary);
+}
+
+export async function loadFormalLastRun(evidenceDir: string): Promise<FormalLastRunSummary | undefined> {
+  const raw = await readJsonIfExists(join(evidenceDir, FORMAL_LAST_RUN_FILE)).catch(() => undefined);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (
+    record.version !== 1
+    || typeof record.ranAt !== 'string'
+    || (record.status !== 'pass' && record.status !== 'fail' && record.status !== 'error')
+    || !Array.isArray(record.models)
+    || !Array.isArray(record.warnings)
+  ) {
+    return undefined;
+  }
+  return raw as FormalLastRunSummary;
 }

@@ -11,7 +11,13 @@ import { runFlutterStaticChecks } from './flutter.js';
 import { runTerraformStaticChecks } from './terraform.js';
 import { formatContractReportText, runContractCheck } from './contract.js';
 import { formatVerifyReportText, runUiVerify } from './verify.js';
-import { formatFormalReportText, runFormalChecks } from './formal.js';
+import {
+  formatFormalReportText,
+  probeQuintTool,
+  resolveExternalQuint,
+  runFormalChecks,
+  runFormalGateChecks,
+} from './formal.js';
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'svega-runner-'));
@@ -618,7 +624,7 @@ test('Quint reports drift from committed, staged, unstaged and untracked covered
   const git = (...args: string[]) => execGit(worktreeRoot, args);
   const write = (file: string, text = '') => writeFile(join(worktreeRoot, file), text);
   const manifest = (sha: string) => write('manifest.json', JSON.stringify([{
-    id: 'model', file: 'model.qnt', syncedCommitSha: sha,
+    id: 'model', file: 'model.qnt', invariant: 'safe', syncedCommitSha: sha,
     coveredFiles: ['committed.ts', 'staged.ts', 'unstaged.ts', 'untracked.ts'],
   }]));
   await git('init', '--quiet');
@@ -662,6 +668,9 @@ test('Quint mutant checks require a counterexample and report surviving mutants'
   await mkdir(directory);
   await writeFile(join(directory, 'model.qnt'), '');
   await writeFile(join(directory, 'model.broken.qnt'), '');
+  await writeFile(join(directory, 'manifest.json'), JSON.stringify([{
+    id: 'model', file: 'model.qnt', invariant: 'safe',
+  }]));
   const violation = { exitCode: 1, stdout: '\u001b[31m[violation]\u001b[0m Found an issue', stderr: '' };
   const pass = { exitCode: 0, stdout: '[ok] No violation found', stderr: '' };
   const options = { worktreeRoot, formalDirs: ['models'], verifyMutants: true };
@@ -688,35 +697,237 @@ test('Quint prefers the worktree binary, then the nearest formal binary, then PA
   const formalDir = join(root, 'pack', 'models');
   const worktreeBin = join(worktreeRoot, 'node_modules', '.bin');
   const formalBin = join(root, 'pack', 'node_modules', '.bin');
-  await Promise.all([formalDir, worktreeBin, formalBin].map((dir) => mkdir(dir, { recursive: true })));
+  const externalBin = join(root, 'external-bin');
+  await Promise.all([formalDir, worktreeBin, formalBin, externalBin].map((dir) => mkdir(dir, { recursive: true })));
   await writeFile(join(formalDir, 'model.qnt'), '');
+  await writeFile(join(formalDir, 'manifest.json'), JSON.stringify([{ id: 'model', file: 'model.qnt', invariant: 'safe' }]));
   const local = join(worktreeBin, 'quint');
   const packed = join(formalBin, 'quint');
-  await writeFile(local, '', { mode: 0o755 });
-  await writeFile(packed, '', { mode: 0o755 });
-  const calls: string[] = [];
-  const options = {
-    worktreeRoot, formalDirs: [formalDir],
-    executor: async (binary: string) => {
-      calls.push(binary);
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-  };
-  await runFormalChecks(options);
-  await rm(local);
-  await runFormalChecks(options);
-  await rm(packed);
-  await runFormalChecks(options);
-  assert.deepEqual(calls, [local, packed, 'quint']);
+  const external = join(externalBin, 'quint');
+  await writeFile(local, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await writeFile(packed, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await writeFile(external, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const resolved = await resolveExternalQuint({
+    worktreeRoot,
+    packDirs: [join(root, 'pack')],
+    env: { PATH: `${worktreeBin}:${formalBin}:${externalBin}` },
+  });
+  assert.equal(resolved.binary, external);
+  assert.ok(resolved.skippedLocal.includes(local));
+  assert.ok(resolved.skippedLocal.includes(packed));
+
+  const withoutExternal = await resolveExternalQuint({
+    worktreeRoot,
+    packDirs: [join(root, 'pack')],
+    env: { PATH: `${worktreeBin}:${formalBin}` },
+  });
+  assert.equal(withoutExternal.binary, undefined);
+  assert.ok(withoutExternal.skippedLocal.includes(local));
 });
 
 test('Quint reports a missing CLI as inconclusive', async (t) => {
   const { worktreeRoot } = await fixture(t);
   await writeFile(join(worktreeRoot, 'model.qnt'), '');
+  await writeFile(join(worktreeRoot, 'manifest.json'), JSON.stringify([{ id: 'model', file: 'model.qnt', invariant: 'safe' }]));
   const report = await runFormalChecks({
     worktreeRoot, formalDirs: ['.'],
     executor: missingCli,
   });
   assert.equal(report.status, 'inconclusive');
   assert.match(formatFormalReportText(report), /quint.*not found/i);
+});
+
+test('runFormalGateChecks enforces advisory vs required truth table, skips unrelated changes, and isolates drift from missing Quint', async (t) => {
+  const { root, worktreeRoot } = await fixture(t);
+  const git = (...args: string[]) => execGit(worktreeRoot, args);
+  await git('init', '--quiet');
+  await git('config', 'user.name', 'Fixture');
+  await git('config', 'user.email', 'fixture@example.test');
+  await mkdir(join(worktreeRoot, 'src', 'pay'), { recursive: true });
+  await mkdir(join(worktreeRoot, 'src', 'ui'), { recursive: true });
+  await mkdir(join(worktreeRoot, 'formal'), { recursive: true });
+  await writeFile(join(worktreeRoot, 'src', 'pay', 'retry.ts'), 'export const retry = 1;\n');
+  await writeFile(join(worktreeRoot, 'src', 'ui', 'button.ts'), 'export const label = "ok";\n');
+  await writeFile(join(worktreeRoot, 'formal', 'retry.qnt'), 'module Retry {}\n');
+  await writeFile(join(worktreeRoot, 'formal', 'retry.broken.qnt'), 'module Retry {}\n');
+  await git('add', '.');
+  await git('commit', '--quiet', '-m', 'Base');
+  const baseSha = (await git('rev-parse', 'HEAD')).trim();
+
+  const writeManifest = async (extra: Record<string, unknown> = {}) => {
+    await writeFile(join(worktreeRoot, 'formal', 'manifest.json'), JSON.stringify({
+      specs: [{
+        id: 'retry-once',
+        file: 'retry.qnt',
+        main: 'Retry',
+        invariant: 'atMostOnce',
+        witnessTest: 'retryAfterDeliveryTest',
+        bounds: '4',
+        coveredFiles: ['src/pay/retry.ts'],
+        syncedCommitSha: baseSha,
+        ...extra,
+      }],
+    }));
+  };
+  await writeManifest();
+
+  const externalBin = join(root, 'ext-bin');
+  await mkdir(externalBin, { recursive: true });
+  const fakeQuint = join(externalBin, 'quint');
+  await writeFile(fakeQuint, '#!/bin/sh\necho "0.35.0"\n', { mode: 0o755 });
+  const envWithQuint = { PATH: externalBin };
+  const envNoQuint = { PATH: '' };
+  const requiredSelector = [{
+    source: 'repository' as const,
+    id: 'retry-once',
+    origin: { packId: 'proj', scope: 'project' as const, source: 'proj' },
+  }];
+
+  const probe = await probeQuintTool({
+    worktreeRoot,
+    env: envWithQuint,
+    typedExecutor: async () => ({ kind: 'exit', exitCode: 0, stdout: '0.35.0\n', stderr: '' }),
+  });
+  assert.equal(probe.available, true);
+  assert.equal(probe.version, '0.35.0');
+  assert.equal(probe.path, fakeQuint);
+
+  let unrelatedCalls = 0;
+  const unrelated = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/ui/button.ts'],
+    env: envWithQuint,
+    typedExecutor: async () => {
+      unrelatedCalls += 1;
+      return { kind: 'exit', exitCode: 0, stdout: '[ok] No violation found', stderr: '' };
+    },
+  });
+  assert.equal(unrelated.status, 'pass');
+  assert.equal(unrelated.outcomes.length, 0);
+  assert.equal(unrelated.invocations, 0);
+  assert.equal(unrelatedCalls, 0);
+
+  const allPassExecutor = async (_cmd: string, args: readonly string[]) => {
+    if (args[0] === 'test') {
+      return { kind: 'exit' as const, exitCode: 0, stdout: '  ok retryAfterDeliveryTest\n1 passing', stderr: '' };
+    }
+    if (args[1]?.endsWith('.broken.qnt')) {
+      return { kind: 'exit' as const, exitCode: 1, stdout: '[violation] Found an issue', stderr: '' };
+    }
+    return { kind: 'exit' as const, exitCode: 0, stdout: '[ok] No violation found', stderr: '' };
+  };
+
+  const fullPass = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/pay/retry.ts'],
+    requiredModelChecks: requiredSelector,
+    env: envWithQuint,
+    typedExecutor: allPassExecutor,
+  });
+  assert.equal(fullPass.status, 'pass');
+  assert.equal(fullPass.invocations, 3);
+  assert.equal(fullPass.outcomes[0]?.solverStatus, 'pass');
+  assert.equal(fullPass.outcomes[0]?.mutantStatus, 'pass');
+  assert.equal(fullPass.outcomes[0]?.witnessStatus, 'pass');
+  assert.equal(fullPass.outcomes[0]?.driftStatus, 'current');
+  assert.equal(fullPass.outcomes[0]?.blocking, false);
+
+  const violationAdv = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/pay/retry.ts'],
+    env: envWithQuint,
+    typedExecutor: async () => ({ kind: 'exit', exitCode: 1, stdout: '[violation] Counterexample trace', stderr: '' }),
+  });
+  assert.equal(violationAdv.status, 'fail');
+  assert.equal(violationAdv.outcomes[0]?.blocking, true);
+  assert.equal(violationAdv.outcomes[0]?.solverStatus, 'fail');
+  assert.ok(violationAdv.outcomes[0]?.traceDigest);
+
+  const survivingMutant = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/pay/retry.ts'],
+    env: envWithQuint,
+    typedExecutor: async (_cmd, args) => args[0] === 'test'
+      ? { kind: 'exit', exitCode: 0, stdout: '1 passing', stderr: '' }
+      : { kind: 'exit', exitCode: 0, stdout: '[ok] No violation found', stderr: '' },
+  });
+  assert.equal(survivingMutant.status, 'fail');
+  assert.equal(survivingMutant.outcomes[0]?.blocking, true);
+  assert.equal(survivingMutant.outcomes[0]?.mutantStatus, 'fail');
+
+  const failingWitness = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/pay/retry.ts'],
+    env: envWithQuint,
+    typedExecutor: async (_cmd, args) => {
+      if (args[0] === 'test') return { kind: 'exit', exitCode: 1, stdout: '1 failing', stderr: '' };
+      if (args[1]?.endsWith('.broken.qnt')) return { kind: 'exit', exitCode: 1, stdout: '[violation] Found', stderr: '' };
+      return { kind: 'exit', exitCode: 0, stdout: '[ok] No violation found', stderr: '' };
+    },
+  });
+  assert.equal(failingWitness.status, 'fail');
+  assert.equal(failingWitness.outcomes[0]?.blocking, true);
+  assert.equal(failingWitness.outcomes[0]?.witnessStatus, 'fail');
+
+  await writeFile(join(worktreeRoot, 'src', 'pay', 'retry.ts'), 'export const retry = 2;\n');
+
+  const driftAndMissingAdv = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/pay/retry.ts'],
+    env: envNoQuint,
+  });
+  assert.equal(driftAndMissingAdv.status, 'pass');
+  assert.equal(driftAndMissingAdv.outcomes[0]?.blocking, false);
+  assert.equal(driftAndMissingAdv.outcomes[0]?.solverStatus, 'inconclusive');
+  assert.equal(driftAndMissingAdv.outcomes[0]?.driftStatus, 'drift');
+  assert.deepEqual(driftAndMissingAdv.outcomes[0]?.driftedFiles, ['src/pay/retry.ts']);
+  assert.match(driftAndMissingAdv.warnings[0] ?? '', /changed since/i);
+  assert.match(driftAndMissingAdv.warnings[0] ?? '', /Quint did not run/i);
+
+  const driftReq = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/pay/retry.ts'],
+    requiredModelChecks: requiredSelector,
+    env: envWithQuint,
+    typedExecutor: allPassExecutor,
+  });
+  assert.equal(driftReq.status, 'fail');
+  assert.equal(driftReq.outcomes[0]?.blocking, true);
+  assert.equal(driftReq.outcomes[0]?.solverStatus, 'pass');
+  assert.equal(driftReq.outcomes[0]?.driftStatus, 'drift');
+
+  const missingQuintReq = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/pay/retry.ts'],
+    requiredModelChecks: requiredSelector,
+    env: envNoQuint,
+  });
+  assert.equal(missingQuintReq.status, 'error');
+  assert.equal(missingQuintReq.outcomes[0]?.blocking, true);
+  assert.equal(missingQuintReq.outcomes[0]?.solverStatus, 'inconclusive');
+
+  const missingSelector = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/ui/button.ts'],
+    requiredModelChecks: [{
+      source: 'repository',
+      id: 'does-not-exist',
+      origin: { packId: 'proj', scope: 'project', source: 'proj' },
+    }],
+    env: envWithQuint,
+  });
+  assert.equal(missingSelector.status, 'error');
+  assert.equal(missingSelector.outcomes[0]?.blocking, true);
+  assert.equal(missingSelector.outcomes[0]?.solverStatus, 'error');
+  assert.match(missingSelector.outcomes[0]?.detail ?? '', /was not found/i);
 });

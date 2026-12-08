@@ -112,3 +112,21 @@ export async function computeChangedScope(worktreeRoot: string, baseRef = 'HEAD'
     changedLines,
   };
 }
+
+export async function computeModelTriggerPaths(worktreeRoot: string, baseSha: string): Promise<readonly string[]> {
+  const nameDiff = ['-c', 'diff.autoRefreshIndex=false', 'diff', '--name-only', '--no-renames', '--no-ext-diff', '-z'];
+  const [committed, staged, unstaged, untracked] = await Promise.all([
+    execGit(worktreeRoot, [...nameDiff, `${baseSha}..HEAD`, '--']).catch(() => ''),
+    execGit(worktreeRoot, [...nameDiff, '--cached', 'HEAD', '--']).catch(() => ''),
+    execGit(worktreeRoot, [...nameDiff, '--']).catch(() => ''),
+    execGit(worktreeRoot, ['ls-files', '--others', '--exclude-standard', '-z']).catch(() => ''),
+  ]);
+  return [
+    ...new Set([
+      ...committed.split('\0').filter(Boolean),
+      ...staged.split('\0').filter(Boolean),
+      ...unstaged.split('\0').filter(Boolean),
+      ...untracked.split('\0').filter(Boolean),
+    ]),
+  ].sort();
+}
