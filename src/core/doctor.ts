@@ -150,6 +150,13 @@ async function listWorktreeRoots(root: string): Promise<readonly string[]> {
   return Promise.all([...worktrees].map((path) => prospectivePath(resolve(path))));
 }
 
+export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolean> {
+  const candidate = await prospectivePath(resolve(targetPath)).catch(() => resolve(targetPath));
+  const probeDir = statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ? candidate : dirname(candidate);
+  const wt = await gitWorktreeRoot(probeDir).catch(() => undefined);
+  return wt !== undefined;
+}
+
 export async function assertOutsideWorktree(root: string, ...paths: readonly string[]): Promise<void> {
   if (paths.length === 0) return;
   const roots = await listWorktreeRoots(root);
@@ -245,8 +252,10 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     } else if (parsed.kind === 'file') {
       localPath = parsed.path;
       const resolvedLocal = await prospectivePath(resolve(parsed.path)).catch(() => resolve(parsed.path));
-      const insideRepo = worktreeRoots.some((wt) => isPathInsideRoot(wt, resolvedLocal));
       isDirectory = statSync(resolvedLocal, { throwIfNoEntry: false })?.isDirectory() ?? false;
+      const insideRepo = worktreeRoots.some((wt) => isPathInsideRoot(wt, resolvedLocal))
+        || await isInsideAnyGitWorktree(resolvedLocal)
+        || (isDirectory && await isInsideAnyGitWorktree(join(resolvedLocal, 'svega-pack.json')));
       if (insideRepo) {
         kind = 'in-repo';
       } else if (isDirectory) {
@@ -312,6 +321,9 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     }
 
     const effectiveScope = registration.scope ?? manifest?.scope;
+    const matchesCurrentRepoExplicitly = repoSlug !== undefined
+      && (manifest?.match?.repos?.includes(repoSlug) === true
+        || (repoInfo !== undefined && manifest?.match?.repos?.includes(repoInfo.name) === true));
     let bootstrapState: BootstrapState | undefined;
     let bootstrapProposal: BootstrapProposal | undefined;
 
@@ -324,6 +336,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
       && pinMismatchError === undefined
       && effectiveScope === 'project'
       && isValidBootstrapPackId(manifest.id)
+      && (!options.allPacks || matchesCurrentRepoExplicitly)
     ) {
       const rawState = await readJsonIfExists(join(configDir, 'bootstrap', `${manifest.id}.json`)).catch(() => undefined);
       bootstrapState = parseBootstrapState(rawState);
@@ -337,6 +350,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
       });
     }
 
+    const inferredRepoSlug = options.allPacks ? undefined : repoSlug;
     const findings = diagnosePackUpgrade({
       registration,
       isLocalExternal: kind === 'local-external',
@@ -344,7 +358,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
       ...(manifest === undefined ? {} : { manifest }),
       ...(pinMismatchError === undefined ? {} : { pinMismatchError }),
       currentVersion: options.currentVersion,
-      ...(repoSlug === undefined ? {} : { repoIdentity: repoSlug }),
+      ...(inferredRepoSlug === undefined ? {} : { repoIdentity: inferredRepoSlug }),
       ...(bootstrapProposal === undefined ? {} : { bootstrapProposal }),
       ...(bootstrapState === undefined ? {} : { bootstrapState }),
     });

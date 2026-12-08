@@ -18,7 +18,7 @@ import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, readGateLog } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
-import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
+import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
 import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
   formatEvolveReportText, mineMistakeClasses } from './core/evolve.js';
@@ -1420,6 +1420,9 @@ async function applyPackManifestMigration(
   const pathsToProtect = registration === undefined ? [manifestPath] : [manifestPath, registryPath];
   await assertStatePaths(args, pathsToProtect);
   if (repoRootPath !== undefined) await assertOutsideAllWorktrees(repoRootPath, ...pathsToProtect);
+  if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
+    throw new Error(`In-repo pack ${registration?.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
+  }
 
   const [prevManifestBytes, prevRegistryBytes] = await Promise.all([
     readBytesIfExists(manifestPath),
@@ -1480,8 +1483,8 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
       packDir = await realpath(parsed.path);
     } else {
       const resolvedOperand = resolve(args.cwd, operand);
-      const info = await lstat(resolvedOperand);
-      packDir = info.isDirectory() ? await realpath(resolvedOperand) : dirname(await realpath(resolvedOperand));
+      const realOperand = await realpath(resolvedOperand);
+      packDir = (await lstat(realOperand)).isDirectory() ? realOperand : dirname(realOperand);
       for (const entry of registrations) {
         const parsed = parsePackSource(entry.source, root ?? args.cwd);
         if (parsed.kind === 'file' || parsed.kind === 'in-repo') {
@@ -1501,6 +1504,9 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
     if (apply) {
       await assertStatePaths(args, registration === undefined ? [manifestPath] : [manifestPath, registryPath]);
       if (root !== undefined) await assertOutsideAllWorktrees(root, manifestPath);
+      if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
+        throw new Error(`In-repo pack ${registration?.id ?? operand} cannot be rewritten by Vega; edit it in the repository.`);
+      }
     }
 
     if (registration !== undefined) {
@@ -1601,9 +1607,10 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
       continue;
     }
     let migrated;
+    const batchRepoIdentity = explicitRepo ?? (args.flag('all') ? undefined : defaultRepoIdentity);
     try {
       migrated = migratePackManifest(inspected.rawManifest, {
-        ...(repoIdentityValue === undefined ? {} : { repoIdentity: repoIdentityValue }),
+        ...(batchRepoIdentity === undefined ? {} : { repoIdentity: batchRepoIdentity }),
       });
     } catch (error) {
       hadError = true;
@@ -4875,9 +4882,22 @@ async function upgrade(args: Invocation): Promise<number> {
       continue;
     }
 
-    const migrated = migratePackManifest(inspected.rawManifest, {
-      ...(state.repoIdentity === undefined ? {} : { repoIdentity: state.repoIdentity }),
-    });
+    let migrated;
+    const upgradeRepoIdentity = allPacks ? undefined : state.repoIdentity;
+    try {
+      migrated = migratePackManifest(inspected.rawManifest, {
+        ...(upgradeRepoIdentity === undefined ? {} : { repoIdentity: upgradeRepoIdentity }),
+      });
+    } catch (error) {
+      hadError = true;
+      skipped.push({
+        kind: 'skip',
+        target: id,
+        summary: `Skipped malformed pack ${id}`,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
     let nextManifest = migrated.manifest;
     const didMigrate = migrated.changed;
     let didBootstrap = false;
@@ -4905,8 +4925,11 @@ async function upgrade(args: Invocation): Promise<number> {
         packId: nextManifest.id,
       });
       const existingRepos = nextManifest.match?.repos;
-      const bootstrapCompatible = existingRepos === undefined || existingRepos.length === 0
-        || proposal.repo.matchRepos.some((repoName) => existingRepos.includes(repoName));
+      const bootstrapCompatible = allPacks
+        ? existingRepos !== undefined && existingRepos.length > 0
+          && proposal.repo.matchRepos.some((repoName) => existingRepos.includes(repoName))
+        : existingRepos === undefined || existingRepos.length === 0
+          || proposal.repo.matchRepos.some((repoName) => existingRepos.includes(repoName));
       if (bootstrapCompatible) {
         const built = buildBootstrapManifest(proposal, { include: [], exclude: [] }, {
           existing: nextManifest,
