@@ -645,15 +645,18 @@ test('fleet audits live side effects, suppresses quiet ticks, and reports yield,
     byModel: { 'builder-model': { runs: 3, passes: 2, firstPassCount: 1, totalCostUsd: 3.5 },
       'review-model': { runs: 1, passes: 1, firstPassRate: 1, totalCostUsd: 0.5 } },
   });
-  const ketchup = cli('fleet', 'ketchup', ...options);
-  assert.equal(ketchup.status, 0, ketchup.stderr);
-  assert.match(ketchup.stdout, /^# Fleet brief/);
-  assert.match(ketchup.stdout, /Revert rate 50\.0%/);
-  assert.match(ketchup.stdout, /First-pass yield 20\.0%/);
-  assert.match(ketchup.stdout, /## Waiting for an operator decision[\s\S]*waiting/);
-  assert.partialDeepStrictEqual(json(['fleet', 'ketchup', ...options]), {
+  const summary = cli('fleet', 'summary', ...options);
+  assert.equal(summary.status, 0, summary.stderr);
+  assert.match(summary.stdout, /^# Fleet brief/);
+  assert.match(summary.stdout, /Revert rate 50\.0%/);
+  assert.match(summary.stdout, /First-pass yield 20\.0%/);
+  assert.match(summary.stdout, /## Waiting for an operator decision[\s\S]*waiting/);
+  assert.partialDeepStrictEqual(json(['fleet', 'summary', ...options]), {
     audit: { waitingIds: ['waiting'] }, metrics: { mergedCount: 2 },
   });
+  const removedAlias = cli('fleet', 'ketchup', ...options);
+  assert.equal(removedAlias.status, 1);
+  assert.match(removedAlias.stderr, /Fleet action/);
   assert.equal(git('status', '--porcelain'), '');
 });
 

@@ -19,7 +19,7 @@ Reviewed the source on `main` at `c89d837` against the initial 0.1.0 source at `
 
 | Group · 日本語 | Current → proposed primary command | One-line English help | 日本語 |
 |---|---|---|---|
-| Setup · 初期設定 | `init → setup` | Set up Vega and install its integration in detected coding tools. | Vega を初期設定し、検出した開発ツールに組み込む。 |
+| Setup · 初期設定 | `init` | Set up Vega and install its integration in detected coding tools. | Vega を初期設定し、検出した開発ツールに組み込む。 |
 | Setup · 初期設定 | `doctor` | Find problems with the installation or this repository’s settings. | インストールやリポジトリ設定の問題を調べる。 |
 | Repository · リポジトリ | `status` | Show check settings, open tasks and the next step. | チェックの設定、未完了のタスク、次に行う操作を表示する。 |
 | Checks · チェック | `check` | Run static checks on the current changes. | 現在の変更に静的チェックを実行する。 |

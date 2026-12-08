@@ -68,7 +68,7 @@ jobs:
   ]);
 });
 
-test('evaluateReadiness distinguishes bare, bootstrapped, governed, guard-only packs, gap order, and absent next', () => {
+test('evaluateReadiness distinguishes built-in-only, custom-configured, shared-rules-locked, guard-only packs, gap order, and absent next', () => {
   const baseFacts: ReadinessFacts = {
     builtins: [{ tool: 'tsc' }, { tool: 'policy' }, { tool: 'suppression' }],
     executables: [],
@@ -77,19 +77,19 @@ test('evaluateReadiness distinguishes bare, bootstrapped, governed, guard-only p
     scripts: {},
   };
 
-  const bare = evaluateReadiness(baseFacts);
-  assert.equal(bare.level, 'bare');
-  assert.deepEqual(bare.gate.effective, ['tsc', 'policy', 'suppression']);
-  assert.equal(bare.gaps[0]?.id, 'no-project-checks');
-  assert.equal(bare.next, SETUP_NEXT_STEP);
+  const builtInOnly = evaluateReadiness(baseFacts);
+  assert.equal(builtInOnly.level, 'built-in-only');
+  assert.deepEqual(builtInOnly.gate.effective, ['tsc', 'policy', 'suppression']);
+  assert.equal(builtInOnly.gaps[0]?.id, 'no-project-checks');
+  assert.equal(builtInOnly.next, SETUP_NEXT_STEP);
 
   const guardOnly = evaluateReadiness({
     ...baseFacts,
     packs: [{ id: 'org-guard', layer: 'org', hasMatch: true, lockedRules: 2 }],
   });
-  assert.equal(guardOnly.level, 'bare');
+  assert.equal(guardOnly.level, 'built-in-only');
 
-  const bootstrapped = evaluateReadiness({
+  const customConfigured = evaluateReadiness({
     ...baseFacts,
     executables: [
       { kind: 'check', id: 'lint', commands: ['npm run lint'], layer: 'project', packId: 'acme', trusted: true },
@@ -101,11 +101,11 @@ test('evaluateReadiness distinguishes bare, bootstrapped, governed, guard-only p
       { id: 'test', command: 'npm run test', from: 'package.json#scripts.test' },
     ],
   });
-  assert.equal(bootstrapped.level, 'bootstrapped');
-  assert.deepEqual(bootstrapped.gate.effective, ['tsc', 'policy', 'suppression', 'lint', 'test:unit']);
-  assert.deepEqual(bootstrapped.gate.ungated, []);
-  assert.deepEqual(bootstrapped.gaps, []);
-  assert.equal('next' in bootstrapped, false);
+  assert.equal(customConfigured.level, 'custom-configured');
+  assert.deepEqual(customConfigured.gate.effective, ['tsc', 'policy', 'suppression', 'lint', 'test:unit']);
+  assert.deepEqual(customConfigured.gate.ungated, []);
+  assert.deepEqual(customConfigured.gaps, []);
+  assert.equal('next' in customConfigured, false);
 
   const orgManifest = {
     version: 1 as const,
@@ -123,12 +123,12 @@ test('evaluateReadiness distinguishes bare, bootstrapped, governed, guard-only p
   assert.ok(merged.lockedRuleIds.includes('lock-ci'));
   assert.ok(merged.lockedRuleIds.includes('lint'));
 
-  const governed = evaluateReadiness({
+  const sharedLocked = evaluateReadiness({
     ...baseFacts,
     executables: [{ kind: 'check', id: 'lint', commands: ['npm run lint'], layer: 'org', packId: 'acme-org', trusted: true }],
     packs: [{ id: 'acme-org', layer: 'org', hasMatch: true, lockedRules: lockedCount }],
   });
-  assert.equal(governed.level, 'governed');
+  assert.equal(sharedLocked.level, 'shared-rules-locked');
 
   const orderedGaps = evaluateReadiness({
     builtins: [
@@ -269,11 +269,30 @@ test('formatGateReportText renders SKIP, readiness header, Not gated, UI advisor
   assert.deepEqual(uiChangeAdvisories(['src/server.ts']), []);
 
   const text = formatGateReportText(report, readiness, advisories);
-  assert.match(text, /\[svega\] node-ts PASS \(0 ms\) — gate BARE \(no Policy Pack defines a check or test for this repository\)/);
+  assert.match(text, /\[svega\] node-ts PASS \(0 ms\)/);
+  assert.match(text, /  Check setup  Built-in checks only \(no Policy Pack defines a check or test for this repository\)/);
   assert.match(text, /  tsc SKIP — no tsconfig\.json or jsconfig\.json/);
   assert.match(text, /  Not gated: npm run lint/);
   assert.match(text, /  Advisory: UI files changed \(src\/app\.tsx, src\/styles\.css\); run svega verify to capture visual evidence/);
   assert.match(text, /  Next: svega pack bootstrap/);
+
+  const customText = formatGateReportText(report, evaluateReadiness({
+    builtins: [{ tool: 'suppression' }],
+    executables: [{ kind: 'check', id: 'lint', commands: ['npm run lint'], layer: 'project', packId: 'p', trusted: true }],
+    packs: [{ id: 'p', layer: 'project', hasMatch: true, lockedRules: 0 }],
+    detected: [],
+    scripts: {},
+  }));
+  assert.match(customText, /  Check setup  Custom checks, tests or workflows configured \(2 configured checks\)/);
+
+  const lockedText = formatGateReportText(report, evaluateReadiness({
+    builtins: [{ tool: 'suppression' }],
+    executables: [{ kind: 'check', id: 'lint', commands: ['npm run lint'], layer: 'org', packId: 'org', trusted: true }],
+    packs: [{ id: 'org', layer: 'org', hasMatch: true, lockedRules: 1 }],
+    detected: [],
+    scripts: {},
+  }));
+  assert.match(lockedText, /  Check setup  Includes shared rules that cannot be overridden \(2 configured checks\)/);
 });
 
 test('repoIdentity and scaffoldPolicyPack enforce project pack repository scoping', () => {

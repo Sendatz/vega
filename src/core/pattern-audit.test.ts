@@ -14,27 +14,25 @@ function tempDir(t: TestContext): string {
   return dir;
 }
 
-test('policy-pack validates patternChecks regex safety, merges verify.surfaces by kind, and formats explain', () => {
+test('policy-pack validates filePatternChecks regex safety, merges verify.targets by kind, normalizes prerelease aliases, and rejects conflicts', () => {
   const orgPack: PolicyPackManifest = {
     version: 1,
     id: 'org-pack',
     name: 'Org',
     scope: 'org',
-    guard: {
-      patternChecks: [{
-        id: 'no-eval',
-        pattern: '\\beval\\s*\\(',
-        isRegex: true,
-        files: '*.js,*.ts',
-        reason: 'Avoid eval',
-        suggestedFix: 'Parse structured input instead.',
-        enforce: 'locked',
-      }],
-    },
+    filePatternChecks: [{
+      id: 'no-eval',
+      pattern: '\\beval\\s*\\(',
+      isRegex: true,
+      files: '*.js,*.ts',
+      reason: 'Avoid eval',
+      suggestedFix: 'Parse structured input instead.',
+      enforce: 'locked',
+    }],
     verify: {
-      surfaces: [
-        { kind: 'web', launch: 'npm run dev', smoke: 'GET /' },
-        { kind: 'cli', launch: 'node ./old', smoke: 'node ./old --help' },
+      targets: [
+        { kind: 'web', startCommand: 'npm run dev', checkInstructions: 'GET /' },
+        { kind: 'cli', startCommand: 'node ./old', checkInstructions: 'node ./old --help' },
       ],
     },
   };
@@ -45,14 +43,12 @@ test('policy-pack validates patternChecks regex safety, merges verify.surfaces b
     name: 'Proj',
     scope: 'project',
     match: { repos: ['acme/app'] },
-    guard: {
-      patternChecks: [
-        { id: 'no-eval', pattern: 'override', reason: 'Attempt to disable', disabled: true },
-        { id: 'no-todo', pattern: 'TODO_FORBIDDEN', reason: 'No forbidden TODO' },
-      ],
-    },
+    filePatternChecks: [
+      { id: 'no-eval', pattern: 'override', reason: 'Attempt to disable', disabled: true },
+      { id: 'no-todo', pattern: 'TODO_FORBIDDEN', reason: 'No forbidden TODO' },
+    ],
     verify: {
-      surfaces: [{ kind: 'cli', launch: 'node ./bin/app', smoke: 'node ./bin/app --help', skill: 'verify-cli' }],
+      targets: [{ kind: 'cli', startCommand: 'node ./bin/app', checkInstructions: 'node ./bin/app --help', skill: 'verify-cli' }],
     },
   };
 
@@ -64,20 +60,79 @@ test('policy-pack validates patternChecks regex safety, merges verify.surfaces b
   assert.equal(merged.patternChecks.length, 2);
   assert.equal(merged.patternChecks.find((r) => r.id === 'no-eval')?.pattern, '\\beval\\s*\\(');
   assert.ok(merged.lockedRuleIds.includes('no-eval'));
-  assert.deepEqual(merged.verify?.surfaces, [
-    { kind: 'web', launch: 'npm run dev', smoke: 'GET /' },
-    { kind: 'cli', launch: 'node ./bin/app', smoke: 'node ./bin/app --help', skill: 'verify-cli' },
+  assert.deepEqual(merged.verify?.targets, [
+    { kind: 'web', startCommand: 'npm run dev', checkInstructions: 'GET /' },
+    { kind: 'cli', startCommand: 'node ./bin/app', checkInstructions: 'node ./bin/app --help', skill: 'verify-cli' },
   ]);
 
   const explain = formatPolicyExplainText(merged);
   assert.match(explain, /Pattern checks:/);
   assert.match(explain, /no-eval/);
-  assert.match(explain, /surface cli launch=node \.\/bin\/app smoke=node \.\/bin\/app --help skill=verify-cli/);
+  assert.match(explain, /target cli startCommand=node \.\/bin\/app checkInstructions=node \.\/bin\/app --help skill=verify-cli/);
+
+  const aliasNormalized = validatePolicyPack({
+    version: 1,
+    id: 'alias-pack',
+    name: 'Alias',
+    scope: 'team',
+    guard: {
+      patternChecks: [{ id: 'no-fixme', pattern: 'FIXME', reason: 'Fix before merge' }],
+    },
+    verify: {
+      surfaces: [{ kind: 'api', launch: 'npm start', smoke: 'GET /health', skill: 'verify-api' }],
+    },
+  });
+  assert.equal(aliasNormalized.guard, undefined);
+  assert.deepEqual(aliasNormalized.filePatternChecks, [{ id: 'no-fixme', pattern: 'FIXME', reason: 'Fix before merge' }]);
+  assert.deepEqual(aliasNormalized.verify?.targets, [{
+    kind: 'api', startCommand: 'npm start', checkInstructions: 'GET /health', skill: 'verify-api',
+  }]);
+  assert.equal('surfaces' in (aliasNormalized.verify ?? {}), false);
+
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'dup-pattern', name: 'Dup', scope: 'team',
+      filePatternChecks: [{ id: 'a', pattern: 'A', reason: 'A' }],
+      guard: { patternChecks: [{ id: 'b', pattern: 'B', reason: 'B' }] },
+    }),
+    /pack\.filePatternChecks.*pack\.guard\.patternChecks/,
+  );
+
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'dup-targets', name: 'Dup', scope: 'team',
+      verify: {
+        targets: [{ kind: 'cli', startCommand: 'node a' }],
+        surfaces: [{ kind: 'cli', launch: 'node b' }],
+      },
+    }),
+    /pack\.verify\.targets.*pack\.verify\.surfaces/,
+  );
+
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'dup-start', name: 'Dup', scope: 'team',
+      verify: {
+        targets: [{ kind: 'cli', startCommand: 'node a', launch: 'node b' }],
+      },
+    }),
+    /pack\.verify\.targets\[0\]\.startCommand.*pack\.verify\.targets\[0\]\.launch/,
+  );
+
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'dup-check', name: 'Dup', scope: 'team',
+      verify: {
+        surfaces: [{ kind: 'cli', checkInstructions: 'node a --help', smoke: 'node b --help' }],
+      },
+    }),
+    /pack\.verify\.surfaces\[0\]\.checkInstructions.*pack\.verify\.surfaces\[0\]\.smoke/,
+  );
 
   assert.throws(
     () => validatePolicyPack({
       version: 1, id: 'bad', name: 'Bad', scope: 'team',
-      guard: { patternChecks: [{ id: 'bad-re', pattern: '[unclosed', isRegex: true, reason: 'Broken' }] },
+      filePatternChecks: [{ id: 'bad-re', pattern: '[unclosed', isRegex: true, reason: 'Broken' }],
     }),
     /Invalid pattern check regex/,
   );
@@ -85,7 +140,7 @@ test('policy-pack validates patternChecks regex safety, merges verify.surfaces b
   assert.throws(
     () => validatePolicyPack({
       version: 1, id: 'redos', name: 'ReDoS', scope: 'team',
-      guard: { patternChecks: [{ id: 'nested', pattern: '(a+)+$', isRegex: true, reason: 'Nested' }] },
+      filePatternChecks: [{ id: 'nested', pattern: '(a+)+$', isRegex: true, reason: 'Nested' }],
     }),
     /Unsafe pattern check regex/,
   );
@@ -93,7 +148,7 @@ test('policy-pack validates patternChecks regex safety, merges verify.surfaces b
   assert.throws(
     () => validatePolicyPack({
       version: 1, id: 'long', name: 'Long', scope: 'team',
-      guard: { patternChecks: [{ id: 'too-long', pattern: 'a'.repeat(600), reason: 'Too long' }] },
+      filePatternChecks: [{ id: 'too-long', pattern: 'a'.repeat(600), reason: 'Too long' }],
     }),
     /exceeds maximum length/,
   );
@@ -101,7 +156,7 @@ test('policy-pack validates patternChecks regex safety, merges verify.surfaces b
   assert.throws(
     () => validatePolicyPack({
       version: 1, id: 'alt-redos', name: 'Alt', scope: 'team',
-      guard: { patternChecks: [{ id: 'alt', pattern: '(a|aa)+$', isRegex: true, reason: 'Bad' }] },
+      filePatternChecks: [{ id: 'alt', pattern: '(a|aa)+$', isRegex: true, reason: 'Bad' }],
     }),
     /Unsafe pattern check regex/,
   );
@@ -109,16 +164,16 @@ test('policy-pack validates patternChecks regex safety, merges verify.surfaces b
   assert.throws(
     () => validatePolicyPack({
       version: 1, id: 'backref', name: 'Backref', scope: 'team',
-      guard: { patternChecks: [{ id: 'br', pattern: '(foo)\\1', isRegex: true, reason: 'Bad' }] },
+      filePatternChecks: [{ id: 'br', pattern: '(foo)\\1', isRegex: true, reason: 'Bad' }],
     }),
     /Unsafe pattern check regex/,
   );
 
   const safeGrouped = validatePolicyPack({
     version: 1, id: 'safe', name: 'Safe', scope: 'team',
-    guard: { patternChecks: [{ id: 'grouped', pattern: '(?:foo|bar)', isRegex: true, reason: 'Safe' }] },
+    filePatternChecks: [{ id: 'grouped', pattern: '(?:foo|bar)', isRegex: true, reason: 'Safe' }],
   });
-  assert.equal(safeGrouped.guard?.patternChecks?.length, 1);
+  assert.equal(safeGrouped.filePatternChecks?.length, 1);
 });
 
 test('matchesPatternFiles handles bare filename globs, comma-separated globs, and path-scoped globs', () => {

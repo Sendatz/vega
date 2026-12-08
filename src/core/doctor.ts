@@ -509,7 +509,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     check('packs', async () => {
       const registrations = await loadPackRegistry(join(configDir, 'packs.json'));
       const hasOverlayCapabilities = Boolean(
-        overlay?.checks?.length || Object.keys(overlay?.tests ?? {}).length || overlay?.packs?.length,
+        overlay?.checks?.length || Object.keys(overlay?.tests ?? {}).length || overlay?.packs?.length || overlay?.filePatternChecks?.length,
       );
       if (registrations.length === 0) {
         if (worktree !== undefined && !hasOverlayCapabilities) {

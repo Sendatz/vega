@@ -2,7 +2,7 @@
 
 **You own the fleet: decomposition, supervision, and every verdict. Each PR has one builder. No builder verifies its own PR.**
 
-1. Gate BARE → run `setup.md` as item 0 and finish it before any other item starts.
+1. Check setup is `built-in-only` → run `setup.md` as item 0 and finish it before any other item starts.
 2. No items named → `svega scout --json`. Take the candidates with a clear payoff and a small scope. Split or sequence any two items that write the same file.
 3. Per item, register it and prove it is worth building: a bug follows `bug-fix.md` steps 1-2, planned work follows `change.md` steps 1-2. An item that stops there stays stopped.
 4. Spawn every builder in one message per the router's Delegation: one worktree and one branch each, off trunk. Stack a branch only on the item it builds on.

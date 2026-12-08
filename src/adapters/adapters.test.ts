@@ -722,11 +722,11 @@ test('renderSessionStart, parseSessionStartCwd, renderHookVerdict, and scopePoli
   assert.equal(JSON.parse(renderHookVerdict('gemini', blockVerdict).stdout ?? '').decision, 'deny');
 
   const unlockedPolicy = mergePolicyPacks([{
-    manifest: { version: 1, id: 'p', name: 'P', scope: 'project', guard: { requireLandingVerdict: { enabled: true } } },
+    manifest: { version: 1, id: 'p', name: 'P', scope: 'project', guard: { requirePassingReview: { enabled: true } } },
     source: 'p',
   }]);
   const lockedPolicy = mergePolicyPacks([{
-    manifest: { version: 1, id: 'o', name: 'O', scope: 'org', guard: { requireLandingVerdict: { enabled: true, enforce: 'locked' } } },
+    manifest: { version: 1, id: 'o', name: 'O', scope: 'org', guard: { requirePassingReview: { enabled: true, enforce: 'locked' } } },
     source: 'o',
   }]);
   const unmanagedScope = { ...createDefaultProjectScopeConfig(), managedOrganizations: ['acme'], managedDirectories: ['/managed'] };

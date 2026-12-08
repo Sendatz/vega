@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { StackId } from '../types.js';
-import { assertPolicyPackCapabilities, type PolicyPackCapabilities } from './policy-pack.js';
+import { normalizePolicyPackCapabilities, type PolicyPackCapabilities } from './policy-pack.js';
 
 export interface ProjectScopeConfig {
   readonly version: 1;
@@ -164,9 +164,9 @@ export async function readRepoOverlayConfig(worktreeRoot: string): Promise<RepoO
   const path = join(worktreeRoot, '.svega.json');
   const value = await readJson(path);
   if (value === undefined) return undefined;
-  assertPolicyPackCapabilities(value, path, repoOverlayMetadata);
-  if (!hasRepoOverlayMetadata(value)) throw new Error(`Invalid repository overlay at ${path}.`);
-  return value;
+  const normalized = normalizePolicyPackCapabilities(value, path, repoOverlayMetadata);
+  if (!hasRepoOverlayMetadata(normalized)) throw new Error(`Invalid repository overlay at ${path}.`);
+  return normalized;
 }
 
 function canonicalPath(path: string): string {

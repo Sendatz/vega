@@ -46,6 +46,17 @@ export interface ReadinessFacts {
 
 export const SETUP_NEXT_STEP = 'svega pack bootstrap';
 
+export function formatReadinessLevelLabel(level: ReadinessLevel): string {
+  switch (level) {
+    case 'built-in-only':
+      return 'Built-in checks only';
+    case 'custom-configured':
+      return 'Custom checks, tests or workflows configured';
+    case 'shared-rules-locked':
+      return 'Includes shared rules that cannot be overridden';
+  }
+}
+
 export const GATE_SCRIPT_NAME = /^(lint|typecheck|type-check|tsc|format:check|fmt:check|fmt|test|check|verify|validate|vet|ci)([:._-].*)?$/;
 
 const scriptNameBody = '(?:lint|typecheck|type-check|tsc|format:check|fmt:check|fmt|test|check|verify|validate|vet|ci)(?:[:._-]\\S*)?';
@@ -389,7 +400,7 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
   const governed = gated && facts.packs.some(
     (pack) => (pack.layer === 'org' || pack.layer === 'team' || pack.layer === 'product') && pack.lockedRules > 0,
   );
-  const level: ReadinessLevel = !gated ? 'bare' : governed ? 'governed' : 'bootstrapped';
+  const level: ReadinessLevel = !gated ? 'built-in-only' : governed ? 'shared-rules-locked' : 'custom-configured';
 
   const gaps: ReadinessGap[] = [];
   const untrustedByFix = new Map<string, ReadinessExecutable[]>();
@@ -408,7 +419,7 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
       fix,
     });
   }
-  if (level === 'bare' && untrustedByFix.size === 0) {
+  if (level === 'built-in-only' && untrustedByFix.size === 0) {
     gaps.push({
       id: 'no-project-checks',
       why: 'no Policy Pack defines a check or test for this repository',
@@ -435,7 +446,7 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
         : 'Add a tsconfig.json, or gate the typecheck command in a Policy Pack',
     });
   }
-  if (level !== 'bare' && ungated.length > 0) {
+  if (level !== 'built-in-only' && ungated.length > 0) {
     gaps.push({
       id: 'ungated-commands',
       why: `${ungated.length} repository commands are not in the gate: ${ungated.slice(0, 3).map(({ command }) => command).join(', ')}`,

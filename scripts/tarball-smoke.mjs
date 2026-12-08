@@ -106,7 +106,7 @@ try {
   });
   const sessionParsed = JSON.parse(sessionOut);
   assert.equal(sessionParsed.hookSpecificOutput?.hookEventName, 'SessionStart');
-  assert.match(sessionParsed.hookSpecificOutput?.additionalContext ?? '', /Policy Pack/);
+  assert.match(sessionParsed.hookSpecificOutput?.additionalContext ?? '', /Vega uses built-in checks here/);
 
   process.stdout.write(`tarball-smoke pass (${expectedVersion})\n`);
 } finally {

@@ -538,5 +538,47 @@ test('repository overlays read and validate all supported fields from .svega.jso
       await writeFile(path, JSON.stringify(invalid));
       await assert.rejects(readRepoOverlayConfig(directory), /\.svega\.json/);
     }
+
+    await writeFile(path, JSON.stringify({
+      guard: {
+        requireLandingVerdict: { enabled: true, branches: ['main'] },
+        patternChecks: [{ id: 'no-fixme', pattern: 'FIXME', reason: 'Fix before merge' }],
+      },
+      verify: {
+        surfaces: [{ kind: 'cli', launch: 'node ./bin/app', smoke: 'node ./bin/app --help' }],
+      },
+    }));
+    const normalizedOverlay = await readRepoOverlayConfig(directory);
+    assert.deepEqual(normalizedOverlay, {
+      guard: { requirePassingReview: { enabled: true, branches: ['main'] } },
+      filePatternChecks: [{ id: 'no-fixme', pattern: 'FIXME', reason: 'Fix before merge' }],
+      verify: { targets: [{ kind: 'cli', startCommand: 'node ./bin/app', checkInstructions: 'node ./bin/app --help' }] },
+    });
+
+    for (const [conflict, pattern] of [
+      [
+        { filePatternChecks: [{ id: 'a', pattern: 'A', reason: 'A' }], guard: { patternChecks: [{ id: 'b', pattern: 'B', reason: 'B' }] } },
+        /\.svega\.json\.filePatternChecks.*\.svega\.json\.guard\.patternChecks/,
+      ],
+      [
+        { guard: { requirePassingReview: { enabled: true }, requireLandingVerdict: { enabled: false } } },
+        /\.svega\.json\.guard\.requirePassingReview.*\.svega\.json\.guard\.requireLandingVerdict/,
+      ],
+      [
+        { verify: { targets: [{ kind: 'cli', startCommand: 'a' }], surfaces: [{ kind: 'cli', launch: 'b' }] } },
+        /\.svega\.json\.verify\.targets.*\.svega\.json\.verify\.surfaces/,
+      ],
+      [
+        { verify: { targets: [{ kind: 'cli', startCommand: 'a', launch: 'b' }] } },
+        /\.svega\.json\.verify\.targets\[0\]\.startCommand.*\.svega\.json\.verify\.targets\[0\]\.launch/,
+      ],
+      [
+        { verify: { targets: [{ kind: 'cli', checkInstructions: 'a', smoke: 'b' }] } },
+        /\.svega\.json\.verify\.targets\[0\]\.checkInstructions.*\.svega\.json\.verify\.targets\[0\]\.smoke/,
+      ],
+    ] as const) {
+      await writeFile(path, JSON.stringify(conflict));
+      await assert.rejects(readRepoOverlayConfig(directory), pattern);
+    }
   });
 });

@@ -24,7 +24,7 @@ import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, format
   formatEvolveReportText, mineMistakeClasses } from './core/evolve.js';
 import { applyWorkflowSuggestion, buildConventionSummary, discoverRepoSkills, formatExtensionsText, formatWorkflowSuggestionText,
   loadExtensionsConfig, resolveRepoExtensions, saveExtensionsConfig, suggestRepoExtensions } from './core/extensions.js';
-import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaultFleetStorePath, formatFleetKetchupMarkdown, loadFleetStore,
+import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaultFleetStorePath, formatParallelTasksSummaryMarkdown, loadFleetStore,
   saveFleetStore, transitionFleetStage, upsertFleetItem } from './core/fleet.js';
 import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, execGit, gitWorktreeRoot } from './core/git.js';
@@ -47,7 +47,7 @@ import type { PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
 import type { BaselineSnapshot } from './core/ratchet.js';
-import { inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
+import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
@@ -281,7 +281,7 @@ const commands = {
       + '       svega fleet add --id <id> --title <text> --branch <branch> --owner <id> [--model <m>] [--pr <n>] [--stage <stage>] [--stuck-after-ms <ms>]\n'
       + '       svega fleet update --id <id> [--owner <id>] [--model <name>] [--stage <stage>] [--stop-reason <reason>] [--repro <text>] [--non-bug] [--pushed-sha <sha>] [--trail-at <iso>] [--pr <n>] [--attempts <n>] [--rebased <n>] [--cost <usd>] [--duration-ms <ms>] [--reverted]\n'
       + '       svega fleet audit [--observations <file.json>] [--now <iso>]\n'
-      + '       svega fleet ketchup [--observations <file.json>]\n'
+      + '       svega fleet summary [--observations <file.json>]\n'
       + 'Observations map fleet IDs to optional pushedSha, trailAt, ciState, waitingOnHuman, and error fields.',
     options: {
       ...measurementOptions, id: option, title: option, branch: option, owner: option, model: option,
@@ -1366,7 +1366,7 @@ async function packAddRule(args: Invocation, operand: string | undefined): Promi
   }
   const manifestPath = join(packDir, 'svega-pack.json');
   const manifest = validatePolicyPack(await readJsonIfExists(manifestPath));
-  const existingChecks = manifest.guard?.patternChecks ?? [];
+  const existingChecks = manifest.filePatternChecks ?? [];
   if (existingChecks.some((entry) => entry.id === ruleId)) {
     throw new Error(`Pattern check ${ruleId} already exists in pack ${packId}`);
   }
@@ -1385,10 +1385,7 @@ async function packAddRule(args: Invocation, operand: string | undefined): Promi
 
   const updated = validatePolicyPack({
     ...manifest,
-    guard: {
-      ...(manifest.guard ?? {}),
-      patternChecks: [...existingChecks, rule],
-    },
+    filePatternChecks: [...existingChecks, rule],
   });
 
   await assertStatePaths(args, [manifestPath, registryPath]);
@@ -2593,7 +2590,7 @@ async function withFleetStore<T>(
 }
 
 async function fleet(args: Invocation): Promise<number> {
-  const action = choose(args.positionals[0] ?? 'list', ['list', 'add', 'update', 'audit', 'metrics', 'ketchup'], 'Fleet action');
+  const action = choose(args.positionals[0] ?? 'list', ['list', 'add', 'update', 'audit', 'metrics', 'summary'], 'Fleet action');
   const state = await autopilotState(args);
   const mutates = action === 'add' || action === 'update' || action === 'audit';
   return withFleetStore(state, mutates, async (path, store) => {
@@ -2625,7 +2622,7 @@ async function fleet(args: Invocation): Promise<number> {
       return 0;
     }
     const audit = auditFleetLiveness({ store, observations: await readFleetObservations(args), nowMs: Date.now() });
-    const markdown = formatFleetKetchupMarkdown({ store, audit, metrics, verdicts });
+    const markdown = formatParallelTasksSummaryMarkdown({ store, audit, metrics, verdicts });
     args.print({ audit, metrics, markdown }, markdown);
     return 0;
   });
@@ -4372,7 +4369,8 @@ async function assertHarnessPaths(args: Invocation): Promise<void> {
   await assertStatePaths(args, paths);
 }
 
-const SESSION_START_NUDGE_LINE = 'Vega: no Policy Pack applies here. The gate covers only built-in checks. Type /svega to set one up.';
+const SESSION_START_REMINDER_LINE = 'Vega uses built-in checks here. Run /svega set up to add project checks.';
+const SESSION_START_TRUST_LINE = 'Project commands await approval. Run svega trust status.';
 const SESSION_START_DEADLINE_MS = 2_000;
 const LANDING_GUARD_DEADLINE_MS = 5_000;
 const GH_PR_VIEW_TIMEOUT_MS = 3_000;
@@ -4450,7 +4448,8 @@ async function hookSessionStart(args: Invocation): Promise<number> {
     }
     return 0;
   };
-  if (validHarness === undefined || args.env.SVEGA_SESSION_NUDGE === 'off') return emit(undefined);
+  const reminderDisabled = args.env.SVEGA_SESSION_REMINDER === 'off' || args.env.SVEGA_SESSION_NUDGE === 'off';
+  if (validHarness === undefined || reminderDisabled) return emit(undefined);
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<undefined>((resolvePromise) => {
@@ -4470,7 +4469,9 @@ async function hookSessionStart(args: Invocation): Promise<number> {
       const repo = await repository(args, root);
       const resolved = await resolvePolicy(args, repo, undefined, undefined, true);
       const readiness = readinessFor(repo, resolved, undefined, []);
-      if (readiness.level === 'bare') return SESSION_START_NUDGE_LINE;
+      if (readiness.level === 'built-in-only') {
+        return readiness.gaps[0]?.id === 'checks-untrusted' ? SESSION_START_TRUST_LINE : SESSION_START_REMINDER_LINE;
+      }
       const version = cliVersion();
       const initDrift = repo.global.source === 'file' && repo.global.config.lastInitVersion !== version;
       const harnessStatuses = inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot, currentVersion: version });
@@ -4478,7 +4479,7 @@ async function hookSessionStart(args: Invocation): Promise<number> {
         harnessStatus.detected && (!harnessStatus.hookInstalled || harnessStatus.skillsInstalled === 0
           || (harnessStatus.staleSkills?.length ?? 0) > 0 || (harnessStatus.retiredSkills?.length ?? 0) > 0));
       if (initDrift || harnessesOutdated) {
-        return `Vega upgraded to ${version}; run svega upgrade to refresh hooks, skills, and packs.`;
+        return `Vega upgraded to ${version}. Run svega upgrade to refresh integrations and rule files.`;
       }
       return undefined;
     };
@@ -5047,20 +5048,21 @@ async function status(args: Invocation): Promise<number> {
   const openSummary = openWork.length > 0
     ? openWork.map(({ id, title, stage, pr }) => ({ id, title, stage, ...(pr === undefined ? {} : { pr }) }))
     : openFleet.map(({ id, title, stage, prNumber }) => ({ id, title, stage, ...(prNumber === undefined ? {} : { pr: prNumber }) }));
-  const next = readiness.level === 'bare' || readiness.gaps[0]?.id === 'checks-untrusted'
+  const next = readiness.level === 'built-in-only' || readiness.gaps[0]?.id === 'checks-untrusted'
     ? (readiness.next ?? SETUP_NEXT_STEP)
     : openWork.length > 0
       ? 'svega work next'
       : openFleet.length > 0
-        ? 'svega fleet ketchup'
+        ? 'svega fleet summary'
         : readiness.gaps[0] !== undefined
           ? readiness.gaps[0].fix
           : 'In your agent: /svega <what you want built or fixed>';
 
   const repoLabel = repo.org === undefined ? repo.name : `${repo.org}/${repo.name}`;
-  const gateLine = readiness.level === 'bare'
-    ? `  Gate   BARE, ${readiness.gaps[0]?.why ?? 'no Policy Pack defines a check or test for this repository'}`
-    : `  Gate   ${readiness.level.toUpperCase()}, ${readiness.gate.effective.length} effective checks`;
+  const setupLabel = formatReadinessLevelLabel(readiness.level);
+  const gateLine = readiness.level === 'built-in-only'
+    ? `  Check setup  ${setupLabel} (${readiness.gaps[0]?.why ?? 'no rule set defines a check or test for this repository'})`
+    : `  Check setup  ${setupLabel} (${readiness.gate.effective.length} configured checks)`;
   const skippedLines = readiness.gate.vacuous
     .filter(({ kind }) => kind === 'no-input' || kind === 'misconfigured')
     .map(({ id, reason }) => `  Skipped ${id}: ${reason}`);

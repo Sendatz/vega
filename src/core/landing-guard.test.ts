@@ -101,7 +101,7 @@ async function makeVerdict(
   };
 }
 
-test('policy pack validates requireLandingVerdict, enforces locked org precedence, and formats explain output', () => {
+test('policy pack validates requirePassingReview and prerelease alias, enforces locked org precedence, and formats explain output', () => {
   const v010Pack: PolicyPackManifest = { version: 1, id: 'legacy', name: 'Legacy', scope: 'team' };
   const legacyResolved = mergePolicyPacks([{ manifest: validatePolicyPack(v010Pack), source: 'legacy' }]);
   assert.equal(legacyResolved.landing, undefined);
@@ -111,32 +111,60 @@ test('policy pack validates requireLandingVerdict, enforces locked org precedenc
     id: 'org-guard',
     name: 'Org Guard',
     scope: 'org',
-    guard: { requireLandingVerdict: { enabled: true } },
+    guard: { requirePassingReview: { enabled: true } },
   });
-  assert.equal(valid.guard?.requireLandingVerdict?.enabled, true);
+  assert.equal(valid.guard?.requirePassingReview?.enabled, true);
+
+  const fromAlias = validatePolicyPack({
+    version: 1,
+    id: 'org-guard-alias',
+    name: 'Org Guard Alias',
+    scope: 'org',
+    guard: { requireLandingVerdict: { enabled: true, branches: ['main'] } },
+  });
+  assert.deepEqual(fromAlias.guard?.requirePassingReview, { enabled: true, branches: ['main'] });
+  assert.equal('requireLandingVerdict' in (fromAlias.guard ?? {}), false);
+
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'conflict', name: 'Conflict', scope: 'org',
+      guard: {
+        requirePassingReview: { enabled: true },
+        requireLandingVerdict: { enabled: false },
+      },
+    }),
+    /pack\.guard\.requirePassingReview.*pack\.guard\.requireLandingVerdict/,
+  );
 
   assert.throws(
     () => validatePolicyPack({
       version: 1, id: 'bad', name: 'Bad', scope: 'org',
+      guard: { requirePassingReview: { enabled: true, branches: [] } },
+    }),
+    /pack\.guard\.requirePassingReview\.branches/,
+  );
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'bad', name: 'Bad', scope: 'org',
+      guard: { requirePassingReview: { enabled: true, enforce: 'strict' } },
+    }),
+    /pack\.guard\.requirePassingReview\.enforce/,
+  );
+  assert.throws(
+    () => validatePolicyPack({
+      version: 1, id: 'bad-alias', name: 'Bad Alias', scope: 'org',
       guard: { requireLandingVerdict: { enabled: true, branches: [] } },
     }),
     /pack\.guard\.requireLandingVerdict\.branches/,
   );
-  assert.throws(
-    () => validatePolicyPack({
-      version: 1, id: 'bad', name: 'Bad', scope: 'org',
-      guard: { requireLandingVerdict: { enabled: true, enforce: 'strict' } },
-    }),
-    /pack\.guard\.requireLandingVerdict\.enforce/,
-  );
 
   const orgOn: PolicyPackManifest = {
     version: 1, id: 'org-policy', name: 'Org Policy', scope: 'org',
-    guard: { requireLandingVerdict: { enabled: true, enforce: 'locked', branches: ['main', 'release/*'] } },
+    guard: { requirePassingReview: { enabled: true, enforce: 'locked', branches: ['main', 'release/*'] } },
   };
   const projectOff: PolicyPackManifest = {
     version: 1, id: 'proj-policy', name: 'Proj Policy', scope: 'project',
-    guard: { requireLandingVerdict: { enabled: false } },
+    guard: { requirePassingReview: { enabled: false } },
   };
   const resolvedOn = mergePolicyPacks([
     { manifest: orgOn, source: 'org' },
@@ -146,15 +174,15 @@ test('policy pack validates requireLandingVerdict, enforces locked org precedenc
   assert.equal(resolvedOn.landing?.enforce, 'locked');
   assert.equal(resolvedOn.landing?.origin.packId, 'org-policy');
   assert.ok(resolvedOn.lockedRuleIds.includes('landing/required'));
-  assert.match(formatPolicyExplainText(resolvedOn), /Landing: verdict required on main, release\/\* \(org\/org-policy, locked\)/);
+  assert.match(formatPolicyExplainText(resolvedOn), /Protected branch review: required on main, release\/\* \(org\/org-policy, locked\)/);
 
   const orgOff: PolicyPackManifest = {
     version: 1, id: 'org-off', name: 'Org Off', scope: 'org',
-    guard: { requireLandingVerdict: { enabled: false, enforce: 'locked' } },
+    guard: { requirePassingReview: { enabled: false, enforce: 'locked' } },
   };
   const projectOn: PolicyPackManifest = {
     version: 1, id: 'proj-on', name: 'Proj On', scope: 'project',
-    guard: { requireLandingVerdict: { enabled: true } },
+    guard: { requirePassingReview: { enabled: true } },
   };
   const resolvedOff = mergePolicyPacks([
     { manifest: orgOff, source: 'org' },
@@ -162,7 +190,7 @@ test('policy pack validates requireLandingVerdict, enforces locked org precedenc
   ]);
   assert.equal(resolvedOff.landing?.enabled, false);
   assert.equal(resolvedOff.landing?.origin.packId, 'org-off');
-  assert.match(formatPolicyExplainText(resolvedOff), /Landing: disabled \(org\/org-off, locked\)/);
+  assert.match(formatPolicyExplainText(resolvedOff), /Protected branch review: disabled \(org\/org-off, locked\)/);
 });
 
 test('detectLandingCommands covers every command form, wrapper, chain, and safe non-landing command', () => {
