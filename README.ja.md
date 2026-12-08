@@ -26,7 +26,7 @@
 
 ## クイックスタート
 
-**動作要件:** Linux または macOS、Node.js 22 以上、Git。（`svega rules bundle`、`svega rules export-shared`、アーカイブ形式のルールセットには `PATH` 上の `tar` が必要です。ネイティブ Windows 対応は [#6](https://github.com/Sendatz/vega/issues/6) で追跡しています。）
+**動作要件:** Linux または macOS、Node.js 22 以上、Git。（`svega pack bundle`、`svega pack export-shared`、アーカイブ形式のルールセットには `PATH` 上の `tar` が必要です。ネイティブ Windows 対応は [#6](https://github.com/Sendatz/vega/issues/6) で追跡しています。）
 
 GitHub から直接インストールします（npm 公開後はパッケージ名でも導入できます）。
 
@@ -40,8 +40,8 @@ Git リポジトリで初期設定を行い、プロジェクト用のルール�
 
 ```sh
 svega init                   # 検出した開発ツールにスキルと安全フックを組み込む
-svega rules generate         # スクリプト・CI・履歴からルール案を作成（コマンドは実行しない）
-svega rules generate --apply # ルール書き出し・チェックサム固定・配布元の承認・既存指摘の記録を実行
+svega pack generate         # スクリプト・CI・履歴からルール案を作成（コマンドは実行しない）
+svega pack generate --apply # ルール書き出し・チェックサム固定・配布元の承認・既存指摘の記録を実行
 svega check                  # 現在の変更に静的チェックを実行
 ```
 
@@ -97,12 +97,12 @@ svega check    # 今回の差分で増えた指摘やチェック無効化の記
 
 ### `custom-configured` — 独自のチェック・テスト・手順を設定済み
 
-`svega rules generate --apply` で作業ツリーの外にプロジェクト用ルールセットを作成します。必要に応じてファイル内の文字列・正規表現チェック（`filePatternChecks`）や動作確認の対象（`verify.targets`）を追加できます。以下の例ではルールセット ID を `search-app` としています（実際に `svega rules generate` が表示した ID に置き換えてください）。
+`svega pack generate --apply` で作業ツリーの外にプロジェクト用ルールセットを作成します。必要に応じてファイル内の文字列・正規表現チェック（`filePatternChecks`）や動作確認の対象（`verify.targets`）を追加できます。以下の例ではルールセット ID を `search-app` としています（実際に `svega pack generate` が表示した ID に置き換えてください）。
 
 ```sh
-svega rules generate --apply
-svega rules add-pattern-check search-app --id no-debugger-statement --pattern 'debugger;' --files 'src/**/*.js' --reason 'Remove the debugger statement before merging.'
-svega rules show-active        # 適用中のルールと定義元のファイル・配布元を表示
+svega pack generate --apply
+svega pack add-pattern-check search-app --id no-debugger-statement --pattern 'debugger;' --files 'src/**/*.js' --reason 'Remove the debugger statement before merging.'
+svega pack show-active        # 適用中のルールと定義元のファイル・配布元を表示
 svega test --mode unit         # 名前付きのテストを実行（隔離設定があれば --isolated を追加）
 svega test-ui                  # 設定した Playwright や独自の画面確認を実行
 ```
@@ -114,12 +114,12 @@ svega test-ui                  # 設定した Playwright や独自の画面確�
 運用が固まったプロジェクト用ルールセットからチーム・組織向けの配布用コピーを書き出し、必須ルールに `enforce: "locked"` を設定できます。
 
 ```sh
-svega rules export-shared search-app --to team --match-repo example/search-app
+svega pack export-shared search-app --to team --match-repo example/search-app
 ```
 
 このコマンドは共有用のルール設定ファイル（またはアーカイブ）を別ファイルとして出力し、メンバー向けの登録コマンドを表示します。既定では実行コマンドを含む `checks`・`tests`・`verify` を除外して書き出し（含める場合は `--include-checks-tests-and-verify` を指定）、同僚の環境へ自動的に配布・有効化することはありません。
 
-上書きできない共通ルールに `guard.requirePassingReview`、`svega task`、`svega rules find-recurring-issues` を組み合わせると、複数リポジトリ横断で独立レビューを運用できます。手順の詳細は [並行タスク手順（英語）](skills/svega/playbooks/parallel-tasks.md) と [再発防止手順（英語）](skills/svega/playbooks/prevent-recurring-issues.md) を参照してください。
+上書きできない共通ルールに `guard.requirePassingReview`、`svega task`、`svega pack find-recurring-issues` を組み合わせると、複数リポジトリ横断で独立レビューを運用できます。手順の詳細は [並行タスク手順（英語）](skills/svega/playbooks/parallel-tasks.md) と [再発防止手順（英語）](skills/svega/playbooks/prevent-recurring-issues.md) を参照してください。
 
 ---
 
@@ -220,7 +220,7 @@ svega task status
 
 ## セキュリティとコマンドの承認
 
-未承認リポジトリ内の実行可能設定、独自チェック、テストコマンド、ルート抽出スクリプトは、`svega trust approve` で SHA-256 を承認するまで自動実行されません。`svega rules generate` のプレビューはリポジトリ内のコマンドを一切実行せず（`--apply` が明示的な承認操作）、`filePatternChecks` もシェルを使わずにプロセス内で照合します。コマンドの実行許可・保護対象ブランチのフックの限界・任意の署名付きレビュー記録・読み取り専用レビュー・脆弱性の非公開報告手順の詳細は [SECURITY.md](SECURITY.md#approving-commands) を参照してください。
+未承認リポジトリ内の実行可能設定、独自チェック、テストコマンド、ルート抽出スクリプトは、`svega trust approve` で SHA-256 を承認するまで自動実行されません。`svega pack generate` のプレビューはリポジトリ内のコマンドを一切実行せず（`--apply` が明示的な承認操作）、`filePatternChecks` もシェルを使わずにプロセス内で照合します。コマンドの実行許可・保護対象ブランチのフックの限界・任意の署名付きレビュー記録・読み取り専用レビュー・脆弱性の非公開報告手順の詳細は [SECURITY.md](SECURITY.md#approving-commands) を参照してください。
 
 ## 関連ドキュメント
 

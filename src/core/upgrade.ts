@@ -139,7 +139,7 @@ export function buildUpgradePlan(input: UpgradePlanInput): UpgradePlan {
 
     if (pack.kind !== 'local-external') {
       const defaultReason = pack.kind === 'remote'
-        ? 'Remote rule set is never rewritten in place; run svega rules sync to update.'
+        ? 'Remote rule set is never rewritten in place; run svega pack sync to update.'
         : 'In-repo rule set is never rewritten by Vega; update it in the repository.';
       actions.push({
         kind: 'skip',

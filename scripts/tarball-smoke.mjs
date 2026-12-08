@@ -73,7 +73,7 @@ try {
   assert.equal(version, `svega ${expectedVersion}`, `Expected --version svega ${expectedVersion}, got ${version}`);
 
   const helpText = runCli(['--help']);
-  for (const primary of ['init', 'doctor', 'status', 'check', 'rules', 'trust', 'task']) {
+  for (const primary of ['init', 'doctor', 'status', 'check', 'pack', 'trust', 'task']) {
     assert.match(helpText, new RegExp(`\\b${primary}\\b`), `Primary command missing from --help: ${primary}`);
   }
 
@@ -96,10 +96,10 @@ try {
   const checkJson = JSON.parse(runCli(['check', '--full', '--cwd', sample, '--home', home, '--json']));
   assert.equal(checkJson.status, 'pass', `Expected check pass, got ${checkJson.status}`);
 
-  const bootstrapJson = JSON.parse(runCli(['rules', 'generate', '--cwd', sample, '--home', home, '--json']));
-  assert.ok(bootstrapJson.proposal, 'rules generate --json must return proposal');
+  const bootstrapJson = JSON.parse(runCli(['pack', 'generate', '--cwd', sample, '--home', home, '--json']));
+  assert.ok(bootstrapJson.proposal, 'pack generate --json must return proposal');
   const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: sample, encoding: 'utf8' });
-  assert.equal(dirty, '', 'Sample repository must remain untouched after rules generate');
+  assert.equal(dirty, '', 'Sample repository must remain untouched after pack generate');
 
   const workAdd = JSON.parse(runCli(['task', 'add', 'Fix empty search results', '--change', '--cwd', sample, '--home', home, '--json']));
   assert.equal(workAdd.item?.id, 'task-1', 'task add --json must return task-1');

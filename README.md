@@ -26,7 +26,7 @@ Check changes → record an independent review → check whether the PR can merg
 
 ## Quickstart
 
-**Requirements:** Linux or macOS, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega rules bundle`, `svega rules export-shared`, and archived rule sets. Native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6).)
+**Requirements:** Linux or macOS, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega pack bundle`, `svega pack export-shared`, and archived rule sets. Native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6).)
 
 Install from GitHub (or from npm once published):
 
@@ -40,8 +40,8 @@ Set up Vega and preview project rules inside any Git repository:
 
 ```sh
 svega init                   # install skills and safety hooks in detected coding tools
-svega rules generate         # preview a project rule set from scripts, CI, and history (runs nothing)
-svega rules generate --apply # write, pin checksum, approve source, and record existing findings
+svega pack generate         # preview a project rule set from scripts, CI, and history (runs nothing)
+svega pack generate --apply # write, pin checksum, approve source, and record existing findings
 svega check                  # run static checks on your current changes
 ```
 
@@ -97,12 +97,12 @@ svega check    # fail on new findings or new check suppressions in the current d
 
 ### `custom-configured` — Custom checks, tests, or workflows configured
 
-Generate a project rule set outside the repository with `svega rules generate --apply`. Add literal or regex pattern checks (`filePatternChecks`) and reviewer verification targets (`verify.targets`) as needed. The example below uses a rule set ID of `search-app` (replace it with the ID printed by `svega rules generate`):
+Generate a project rule set outside the repository with `svega pack generate --apply`. Add literal or regex pattern checks (`filePatternChecks`) and reviewer verification targets (`verify.targets`) as needed. The example below uses a rule set ID of `search-app` (replace it with the ID printed by `svega pack generate`):
 
 ```sh
-svega rules generate --apply
-svega rules add-pattern-check search-app --id no-debugger-statement --pattern 'debugger;' --files 'src/**/*.js' --reason 'Remove the debugger statement before merging.'
-svega rules show-active        # list resolved rules and the file or source that defines each one
+svega pack generate --apply
+svega pack add-pattern-check search-app --id no-debugger-statement --pattern 'debugger;' --files 'src/**/*.js' --reason 'Remove the debugger statement before merging.'
+svega pack show-active        # list resolved rules and the file or source that defines each one
 svega test --mode unit         # run a configured test suite (add --isolated when defined)
 svega test-ui                  # run configured Playwright or custom UI verification
 ```
@@ -114,12 +114,12 @@ svega test-ui                  # run configured Playwright or custom UI verifica
 Export a proven project rule set into a separate shareable copy for your team or organization and mark required rules `enforce: "locked"`:
 
 ```sh
-svega rules export-shared search-app --to team --match-repo example/search-app
+svega pack export-shared search-app --to team --match-repo example/search-app
 ```
 
 Exporting creates a standalone rule file (or archive) and prints the teammate registration commands. It removes executable `checks`, `tests`, and `verify` sections by default unless you pass `--include-checks-tests-and-verify`, and it does not deploy or activate anything for colleagues automatically.
 
-Combine locked shared rules with `guard.requirePassingReview`, `svega task`, and `svega rules find-recurring-issues` across repositories. See [Parallel tasks instructions](skills/svega/playbooks/parallel-tasks.md) and [Prevent recurring issues instructions](skills/svega/playbooks/prevent-recurring-issues.md).
+Combine locked shared rules with `guard.requirePassingReview`, `svega task`, and `svega pack find-recurring-issues` across repositories. See [Parallel tasks instructions](skills/svega/playbooks/parallel-tasks.md) and [Prevent recurring issues instructions](skills/svega/playbooks/prevent-recurring-issues.md).
 
 ---
 
@@ -220,7 +220,7 @@ Enable `guard.requirePassingReview` in any rule set to make the installed `PreTo
 
 ## Security and command approval
 
-Vega does not execute repository-local executable configs, custom check commands, test runners, or route extractors from an unapproved repository without SHA-256 approval through `svega trust approve`. `svega rules generate` executes nothing during preview (`--apply` is the explicit approval step), and `filePatternChecks` run in-process without shell execution. Read [SECURITY.md](SECURITY.md#approving-commands) for details on command approvals, protected branch hook limits, optional HMAC review signing, read-only review, and vulnerability reporting.
+Vega does not execute repository-local executable configs, custom check commands, test runners, or route extractors from an unapproved repository without SHA-256 approval through `svega trust approve`. `svega pack generate` executes nothing during preview (`--apply` is the explicit approval step), and `filePatternChecks` run in-process without shell execution. Read [SECURITY.md](SECURITY.md#approving-commands) for details on command approvals, protected branch hook limits, optional HMAC review signing, read-only review, and vulnerability reporting.
 
 ## Further reading
 

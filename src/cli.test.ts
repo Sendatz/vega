@@ -1219,7 +1219,7 @@ test('check reports SKIP, Check setup Built-in checks only, Not gated, UI adviso
   assert.match(text.stdout, /Check setup\s+Built-in checks only/);
   assert.match(text.stdout, /Not gated: .*npm run lint/);
   assert.match(text.stdout, /Advisory: UI files changed \(styles\.css\); run svega test-ui to capture visual evidence/);
-  assert.match(text.stdout, /Next: svega rules generate/);
+  assert.match(text.stdout, /Next: svega pack generate/);
 
   const json = await invoke('check', '--cwd', cwd, '--home', home, '--json');
   assert.equal(json.code, 0, json.stderr);
@@ -1372,7 +1372,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   const allHelpJson = await invoke('help', '--all', '--json', '--cwd', outside, '--home', home);
   assert.equal(allHelpJson.code, 0, allHelpJson.stderr);
   const helpData = JSON.parse(allHelpJson.stdout);
-  assert.deepEqual(helpData.primary, ['init', 'doctor', 'status', 'check', 'rules', 'trust', 'task']);
+  assert.deepEqual(helpData.primary, ['init', 'doctor', 'status', 'check', 'pack', 'trust', 'task']);
   assert.equal(helpData.commands.length, 33);
 
   const allHelpText = await invoke('help', '--all', '--cwd', outside, '--home', home);
@@ -1401,7 +1401,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   assert.match(bareInside.stdout, /^Vega · /);
   assert.match(bareInside.stdout, /Check setup\s+Built-in checks only/);
   assert.match(bareInside.stdout, /Open   none/);
-  assert.match(bareInside.stdout, /Next   svega rules generate/);
+  assert.match(bareInside.stdout, /Next   svega pack generate/);
   assert.equal(git('status', '--porcelain').toString().trim(), '');
 
   const doctor = await invoke('doctor', '--cwd', cwd, '--home', home, '--json');
@@ -1409,7 +1409,7 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   const doctorData = JSON.parse(doctor.stdout);
   const packsCheck = doctorData.checks.find((c: { id: string }) => c.id === 'packs');
   assert.equal(packsCheck?.status, 'warn');
-  assert.match(String(packsCheck?.message), /svega rules generate/);
+  assert.match(String(packsCheck?.message), /svega pack generate/);
 
   mkdirSync(join(home, '.claude'));
   const initRes = await invoke('init', '--cwd', cwd, '--home', home);
@@ -1482,7 +1482,7 @@ test('pack bootstrap preview writes nothing and executes no repository scripts',
   assert.equal(previewText.code, 0, previewText.stderr);
   assert.match(previewText.stdout, /Proposed project pack acme-widgets for acme\/widgets/);
   assert.match(previewText.stdout, /Will run on `svega check` once applied/);
-  assert.match(previewText.stdout, /next: svega rules generate --apply/);
+  assert.match(previewText.stdout, /next: svega pack generate --apply/);
 
   const previewJson = await invoke('pack', 'bootstrap', '--cwd', cwd, '--home', home, '--json');
   assert.equal(previewJson.code, 0, previewJson.stderr);
@@ -2123,7 +2123,7 @@ test('upgrade and pack migrate refuse tampered packs, skip remote/in-repo packs,
 
   const migrateTampered = await invoke('pack', 'migrate', 'ext-pack', '--apply', '--cwd', cwd, '--home', home);
   assert.equal(migrateTampered.code, 1);
-  assert.match(migrateTampered.stderr, /svega rules sync --update-all-checksums/);
+  assert.match(migrateTampered.stderr, /svega pack sync --update-all-checksums/);
   assert.equal(readFileSync(localManifestPath, 'utf8'), tamperedText);
   assert.equal(
     JSON.parse(readFileSync(registryPath, 'utf8')).packs.find((p: { id: string }) => p.id === 'ext-pack').sha256,
@@ -2132,7 +2132,7 @@ test('upgrade and pack migrate refuse tampered packs, skip remote/in-repo packs,
 
   const upgradeTampered = await invoke('upgrade', '--apply', '--cwd', cwd, '--home', home);
   assert.equal(upgradeTampered.code, 1);
-  assert.match(upgradeTampered.stdout, /svega rules sync --update-all-checksums/);
+  assert.match(upgradeTampered.stdout, /svega pack sync --update-all-checksums/);
   assert.equal(readFileSync(localManifestPath, 'utf8'), tamperedText);
   assert.equal(
     JSON.parse(readFileSync(registryPath, 'utf8')).packs.find((p: { id: string }) => p.id === 'ext-pack').sha256,

@@ -194,7 +194,7 @@ test('diagnosePackUpgrade emits deterministic findings for pin, version, schema,
   assert.equal(pinFindings[0]?.code, 'pack-pin-mismatch');
   assert.equal(pinFindings[0]?.severity, 'error');
   assert.equal(pinFindings[0]?.autoFixable, false);
-  assert.equal(pinFindings[0]?.fixCommand, 'svega rules sync --update-all-checksums');
+  assert.equal(pinFindings[0]?.fixCommand, 'svega pack sync --update-all-checksums');
 });
 
 test('migratePackManifest normalizes all three prerelease aliases, stays idempotent, and rejects conflicts', () => {

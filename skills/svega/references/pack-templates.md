@@ -26,7 +26,7 @@ Save under `~/.config/svega/packs/personal-review/` or the equivalent XDG config
 
 ## Organization safety rules
 
-The default `matchMode: "auto"` matches `ops/production` and all files beneath it, including `ops/production/eu/config.json`. Test the directory, a nested file, and an allowed path such as `ops/staging/config.json` with `svega rules test-restriction`. A project rule set or repository config cannot override or disable rules marked `"enforce": "locked"`.
+The default `matchMode: "auto"` matches `ops/production` and all files beneath it, including `ops/production/eu/config.json`. Test the directory, a nested file, and an allowed path such as `ops/staging/config.json` with `svega pack test-restriction`. A project rule set or repository config cannot override or disable rules marked `"enforce": "locked"`.
 
 ```json
 {
@@ -74,7 +74,7 @@ The default `matchMode: "auto"` matches `ops/production` and all files beneath i
 
 ## Product rule set (`search-app`)
 
-Make the parent rule set in `extends` (`org-safety`) available to consumers. This example assumes the target `example/search-app` repository supplies the npm scripts and tools below, and that the rule set ships its own `checks/`, `tests/`, `ui/`, `api/`, and `formal/` assets. Run `svega rules show-active` from a matching repository to confirm the resolved rules.
+Make the parent rule set in `extends` (`org-safety`) available to consumers. This example assumes the target `example/search-app` repository supplies the npm scripts and tools below, and that the rule set ships its own `checks/`, `tests/`, `ui/`, `api/`, and `formal/` assets. Run `svega pack show-active` from a matching repository to confirm the resolved rules.
 
 ```json
 {
@@ -207,7 +207,7 @@ Run `svega test --mode <name> [--isolated]`. `--isolated` selects `isolatedComma
 
 ### API contracts and backend route extractors
 
-`contract.openApiSpec` resolves relative to the declaring rule set directory. Validate assets with `svega rules validate <dir-or-archive>`. Run `svega check-api --api-cwd <dir>` to scan backend source. When `contract.routeExtractor` is configured, it runs in the API directory and prints a JSON array such as `[{"method":"GET","path":"/search"}]`. Executable commands require command approval (see `SECURITY.md`).
+`contract.openApiSpec` resolves relative to the declaring rule set directory. Validate assets with `svega pack validate <dir-or-archive>`. Run `svega check-api --api-cwd <dir>` to scan backend source. When `contract.routeExtractor` is configured, it runs in the API directory and prints a JSON array such as `[{"method":"GET","path":"/search"}]`. Executable commands require command approval (see `SECURITY.md`).
 
 ### Quint model drift
 
@@ -241,4 +241,4 @@ Run `svega check-model --spec search`. When both drift fields are set, Vega comp
 | GCS | `gs://example-rules/packs/org-safety-v1.0.0.tgz` |
 | Custom resolver | `rules:search-app/v1.0.0` with `rules` configured in `packResolvers` |
 
-Archive a rule set with `svega rules bundle <dir> --out <file.tgz>` outside the source directory. Publish the archive and its `.sha256` sidecar, then register the versioned URI with `svega rules register <source> --sha256 <hash>`. S3 and GCS sources require their cloud CLI and credentials. For private HTTPS headers, reference environment variables with `env:VARIABLE_NAME` instead of hardcoding secrets. Configure custom resolvers with `svega config add-resolver <scheme> --command <cmd...>` and keep credentials in the environment or platform credential store.
+Archive a rule set with `svega pack bundle <dir> --out <file.tgz>` outside the source directory. Publish the archive and its `.sha256` sidecar, then register the versioned URI with `svega pack register <source> --sha256 <hash>`. S3 and GCS sources require their cloud CLI and credentials. For private HTTPS headers, reference environment variables with `env:VARIABLE_NAME` instead of hardcoding secrets. Configure custom resolvers with `svega config add-resolver <scheme> --command <cmd...>` and keep credentials in the environment or platform credential store.

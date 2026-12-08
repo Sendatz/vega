@@ -339,7 +339,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     || report.checks.some((check) => check.status === 'pass' && !NON_EXERCISING_TOOLS.has(check.tool));
 
   if (!hasExercisingCheck) {
-    const message = 'Nothing exercised this change. Run svega rules generate.';
+    const message = 'Nothing exercised this change. Run svega pack generate.';
     return {
       passed: false,
       failure: { headSha: options.headSha, failing: [message], ranAt },

@@ -177,10 +177,10 @@ test('checks 1 & 25: task has no --stage option, primary help lists canonical 7 
   const primaryHelp = await fx.run(['--help']);
   assert.equal(primaryHelp.code, 0);
   assert.match(primaryHelp.stdout, /^Vega checks code changes and tracks tasks through review and merge\./);
-  for (const primary of ['init', 'doctor', 'status', 'check', 'rules', 'trust', 'task']) {
+  for (const primary of ['init', 'doctor', 'status', 'check', 'pack', 'trust', 'task']) {
     assert.match(primaryHelp.stdout, new RegExp(`\\n  ${primary}\\s+`), `primary help missing ${primary}`);
   }
-  for (const hidden of ['pr', 'job-run', 'parallel-tasks', 'hook', 'fleet', 'mission', 'verdict', 'land', 'work', 'pack']) {
+  for (const hidden of ['pr', 'job-run', 'parallel-tasks', 'hook', 'fleet', 'mission', 'verdict', 'land', 'work', 'rules']) {
     assert.equal(new RegExp(`\\n  ${hidden}\\s+`).test(primaryHelp.stdout), false, `primary help must omit ${hidden}`);
   }
 
@@ -195,8 +195,8 @@ test('checks 1 & 25: task has no --stage option, primary help lists canonical 7 
 
   for (const [alias, canonical] of [
     ['work', 'task'],
-    ['pack', 'rules'],
-    ['evolve', 'rules'],
+    ['rules', 'pack'],
+    ['evolve', 'pack'],
     ['fleet', 'parallel-tasks'],
     ['mission', 'job-run'],
     ['verdict', 'pr'],
@@ -836,6 +836,7 @@ test('published v0.1 aliases keep working including land merge stack-handoff def
     ['verdict', 'list'],
     ['pr', 'list-reviews'],
     ['evolve', 'audit-prose'],
+    ['pack', 'find-covered-instructions'],
     ['rules', 'find-covered-instructions'],
     ['scout', '--lens', 'tech-debt', '--dry-run'],
     ['suggest-tasks', '--source', 'maintenance', '--dry-run'],

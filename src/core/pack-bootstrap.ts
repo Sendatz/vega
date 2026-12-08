@@ -832,7 +832,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
       pattern: '.github/workflows',
       matchMode: 'prefix',
       reason: 'CI definitions change what every later change is checked against.',
-      suggestedCommand: 'svega rules show-active',
+      suggestedCommand: 'svega pack show-active',
       enforce: 'default',
     };
     addItem({
@@ -854,7 +854,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
         pattern: candidate,
         matchMode: 'exact',
         reason: 'Ownership rules decide who reviews; change them deliberately.',
-        suggestedCommand: 'svega rules show-active',
+        suggestedCommand: 'svega pack show-active',
         enforce: 'default',
       };
       addItem({
@@ -879,7 +879,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
       pattern: migrationDir,
       matchMode: 'prefix',
       reason: 'Applied migrations are append-only.',
-      suggestedCommand: 'svega rules show-active',
+      suggestedCommand: 'svega pack show-active',
       enforce: 'default',
     };
     addItem({
@@ -1336,6 +1336,6 @@ export function formatBootstrapText(
     lines.push(`Warning: ${warning}`);
   }
 
-  lines.push('', 'next: svega rules generate --apply');
+  lines.push('', 'next: svega pack generate --apply');
   return lines.join('\n');
 }
