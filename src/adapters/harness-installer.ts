@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { cp, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -134,14 +134,21 @@ function isSvegaExecutableName(executable: string): boolean {
   return base === 'svega' || base === 'svega.cmd' || base === 'svega.exe' || base === 'svega.bat';
 }
 
-function isSvegaHookCommand(command: string, expectedTarget: string): boolean {
+function isSvegaHookCommandForEvent(command: string, expectedTarget: string, event: string): boolean {
   const parsed = unquoteFirstShellToken(command);
   if (parsed === undefined || !isSvegaExecutableName(parsed.executable) || !validHookTargets.has(expectedTarget)) {
     return false;
   }
   const parts = parsed.rest.split(/\s+/);
-  return (parts.length === 2 && parts[0] === 'hook' && parts[1] === expectedTarget)
-    || (parts.length === 3 && parts[0] === 'hook' && parts[1] === 'session-start' && parts[2] === expectedTarget);
+  if (event === 'SessionStart') {
+    return parts.length === 3 && parts[0] === 'hook' && parts[1] === 'session-start' && parts[2] === expectedTarget;
+  }
+  return parts.length === 2 && parts[0] === 'hook' && parts[1] === expectedTarget;
+}
+
+function isSvegaHookCommand(command: string, expectedTarget: string): boolean {
+  return isSvegaHookCommandForEvent(command, expectedTarget, 'PreToolUse')
+    || isSvegaHookCommandForEvent(command, expectedTarget, 'SessionStart');
 }
 
 function isPlainObject(value: unknown): value is JsonObject {
@@ -160,16 +167,59 @@ function isSvegaHookEntry(harness: NativeJsonHarness, entry: unknown): boolean {
     && isSvegaHookCommand(first.command, target);
 }
 
+function isExpectedHookEntry(
+  harness: NativeJsonHarness,
+  event: string,
+  current: unknown,
+  expected: JsonObject,
+  exactBin: boolean,
+): boolean {
+  if (isDeepStrictEqual(current, expected)) return true;
+  if (exactBin || !isPlainObject(current)) return false;
+  const target = harness === 'windsurf' ? 'claude' : harness;
+  if (harness === 'cursor') {
+    return current.matcher === expected.matcher
+      && current.failClosed === true
+      && typeof current.command === 'string'
+      && isSvegaHookCommandForEvent(current.command, target, event);
+  }
+  if (harness === 'windsurf') {
+    return current.show_output === true
+      && typeof current.command === 'string'
+      && isSvegaHookCommandForEvent(current.command, target, event);
+  }
+  if (current.matcher !== expected.matcher || !Array.isArray(current.hooks) || current.hooks.length !== 1) {
+    return false;
+  }
+  const first: unknown = current.hooks[0];
+  return isPlainObject(first)
+    && first.type === 'command'
+    && typeof first.command === 'string'
+    && isSvegaHookCommandForEvent(first.command, target, event);
+}
+
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 function isSvegaOpenCodePlugin(content: string | undefined): boolean {
   if (content === undefined) return false;
   const match = openCodePluginPattern.exec(content);
   if (match?.[1] === undefined) return false;
   try {
     const bin: unknown = JSON.parse(match[1]);
-    return typeof bin === 'string' && content === openCodePlugin(bin);
+    return typeof bin === 'string' && isSvegaExecutableName(bin) && content === openCodePlugin(bin);
   } catch {
     return false;
   }
+}
+
+function isRecognizedSvegaOpenCodePlugin(content: string | undefined): boolean {
+  if (content === undefined) return false;
+  if (isSvegaOpenCodePlugin(content)) return true;
+  return content.includes('export const Svega =')
+    && content.includes("'tool.execute.before'")
+    && content.includes("['hook', 'claude']");
 }
 
 function quoteShell(value: string): string {
@@ -274,21 +324,120 @@ function entries(hooks: JsonObject, event: string): readonly unknown[] {
 }
 
 const skillMarker = '.svega-managed-skill';
+const altSkillMarker = '.svega-managed.json';
+const reservedRootMarkers: ReadonlySet<string> = new Set([skillMarker, altSkillMarker]);
+const SKILL_TREE_HASH_ALGORITHM = 'skill-tree-v1';
+
+export interface ComputeSkillTreeHashOptions {
+  readonly excludeRootMarkers?: boolean;
+}
+
+interface SkillTreeEntry {
+  readonly kind: 'file' | 'empty-dir';
+  readonly relPath: string;
+  readonly fullPath: string;
+}
+
+export function computeSkillTreeHash(dir: string, options: ComputeSkillTreeHashOptions = {}): string {
+  const excludeRootMarkers = options.excludeRootMarkers !== false;
+  const collected: SkillTreeEntry[] = [];
+
+  function walk(currentDir: string, relDir: string): void {
+    const dirEntries = readdirSync(currentDir, { withFileTypes: true });
+    let meaningfulCount = 0;
+    for (const entry of dirEntries) {
+      if (relDir === '' && excludeRootMarkers && reservedRootMarkers.has(entry.name)) {
+        continue;
+      }
+      meaningfulCount += 1;
+      const relPath = relDir === '' ? entry.name : `${relDir}/${entry.name}`;
+      const fullPath = join(currentDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Unexpected symlink in skill tree: ${relPath}`);
+      }
+      if (entry.isDirectory()) {
+        walk(fullPath, relPath);
+      } else if (entry.isFile()) {
+        collected.push({ kind: 'file', relPath, fullPath });
+      } else {
+        throw new Error(`Unexpected special file in skill tree: ${relPath}`);
+      }
+    }
+    if (meaningfulCount === 0 && relDir !== '') {
+      collected.push({ kind: 'empty-dir', relPath: relDir, fullPath: currentDir });
+    }
+  }
+
+  walk(dir, '');
+  collected.sort((a, b) => Buffer.compare(Buffer.from(a.relPath, 'utf8'), Buffer.from(b.relPath, 'utf8')));
+
+  const hash = createHash('sha256');
+  hash.update(`${SKILL_TREE_HASH_ALGORITHM}\0`);
+  for (const item of collected) {
+    const pathBytes = Buffer.from(item.relPath, 'utf8');
+    if (item.kind === 'empty-dir') {
+      hash.update('D\0');
+      hash.update(`${pathBytes.byteLength}\0`);
+      hash.update(pathBytes);
+      hash.update('\0');
+    } else {
+      const content = readFileSync(item.fullPath);
+      hash.update('F\0');
+      hash.update(`${pathBytes.byteLength}\0`);
+      hash.update(pathBytes);
+      hash.update('\0');
+      hash.update(`${content.byteLength}\0`);
+      hash.update(content);
+      hash.update('\0');
+    }
+  }
+  return hash.digest('hex');
+}
+
+function safeComputeSkillTreeHash(dir: string): string | undefined {
+  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  try {
+    return computeSkillTreeHash(dir);
+  } catch {
+    return undefined;
+  }
+}
 
 interface SkillOwnershipInfo {
   readonly kind: 'link' | 'copy';
   readonly version?: string;
+  readonly skill?: string;
+  readonly hashAlgorithm?: string;
+  readonly contentHash?: string;
 }
 
-function skillMarkerContent(path: string, source: string, version?: string): string {
-  return JSON.stringify({ path, source, ...(version === undefined ? {} : { version }) }) + '\n';
+interface SkillMarkerMetadata {
+  readonly version?: string;
+  readonly skill?: string;
+  readonly contentHash?: string;
+}
+
+function skillMarkerContent(path: string, source: string, meta: SkillMarkerMetadata = {}): string {
+  return JSON.stringify({
+    path,
+    source,
+    ...(meta.skill === undefined ? {} : { skill: meta.skill }),
+    ...(meta.version === undefined ? {} : { version: meta.version }),
+    ...(meta.contentHash === undefined ? {} : { hashAlgorithm: SKILL_TREE_HASH_ALGORITHM, contentHash: meta.contentHash }),
+  }) + '\n';
 }
 
 function parseSkillMarker(
   text: string | undefined,
   expectedPath: string,
   expectedSource: string,
-): { readonly owned: boolean; readonly version?: string } {
+): {
+  readonly owned: boolean;
+  readonly version?: string;
+  readonly skill?: string;
+  readonly hashAlgorithm?: string;
+  readonly contentHash?: string;
+} {
   if (text === undefined) return { owned: false };
   let parsed: unknown;
   try {
@@ -299,9 +448,25 @@ function parseSkillMarker(
   if (Array.isArray(parsed) && parsed.length === 2 && parsed[0] === expectedPath && parsed[1] === expectedSource) {
     return { owned: true };
   }
-  if (isPlainObject(parsed) && parsed.path === expectedPath && parsed.source === expectedSource) {
+  if (isPlainObject(parsed) && parsed.source === expectedSource) {
+    const pathMatches = parsed.path === expectedPath
+      || (parsed.path === undefined && typeof parsed.skill === 'string' && parsed.skill.trim() !== '');
+    if (!pathMatches) return { owned: false };
     const version = typeof parsed.version === 'string' && parsed.version.trim() !== '' ? parsed.version : undefined;
-    return { owned: true, ...(version === undefined ? {} : { version }) };
+    const skill = typeof parsed.skill === 'string' && parsed.skill.trim() !== '' ? parsed.skill : undefined;
+    const hashAlgorithm = typeof parsed.hashAlgorithm === 'string' && parsed.hashAlgorithm.trim() !== ''
+      ? parsed.hashAlgorithm
+      : undefined;
+    const contentHash = typeof parsed.contentHash === 'string' && /^[0-9a-f]{64}$/i.test(parsed.contentHash)
+      ? parsed.contentHash.toLowerCase()
+      : undefined;
+    return {
+      owned: true,
+      ...(version === undefined ? {} : { version }),
+      ...(skill === undefined ? {} : { skill }),
+      ...(hashAlgorithm === undefined ? {} : { hashAlgorithm }),
+      ...(contentHash === undefined ? {} : { contentHash }),
+    };
   }
   return { owned: false };
 }
@@ -316,11 +481,19 @@ function inspectSkillOwnership(path: string, source: string): SkillOwnershipInfo
     return relative(source, resolve(dirname(path), normalized)) === '' ? { kind: 'link' } : undefined;
   }
   if (status?.isDirectory()) {
-    const marker = join(path, skillMarker);
-    if (lstatSync(marker, { throwIfNoEntry: false })?.isFile()) {
-      const parsed = parseSkillMarker(readText(marker), path, source);
-      if (parsed.owned) {
-        return { kind: 'copy', ...(parsed.version === undefined ? {} : { version: parsed.version }) };
+    for (const markerName of [skillMarker, altSkillMarker]) {
+      const marker = join(path, markerName);
+      if (lstatSync(marker, { throwIfNoEntry: false })?.isFile()) {
+        const parsed = parseSkillMarker(readText(marker), path, source);
+        if (parsed.owned) {
+          return {
+            kind: 'copy',
+            ...(parsed.version === undefined ? {} : { version: parsed.version }),
+            ...(parsed.skill === undefined ? {} : { skill: parsed.skill }),
+            ...(parsed.hashAlgorithm === undefined ? {} : { hashAlgorithm: parsed.hashAlgorithm }),
+            ...(parsed.contentHash === undefined ? {} : { contentHash: parsed.contentHash }),
+          };
+        }
       }
     }
   }
@@ -344,70 +517,211 @@ function installation(options: HarnessOptions) {
   };
 }
 
-function hasHookEvent(
-  config: Extract<HookConfig, { kind: 'json' }>,
-  eventName: string,
-  exactBin: boolean,
-): boolean {
-  const target = config.events.find(({ event }) => event === eventName);
-  if (target === undefined) return false;
-  const settings = readJson(config.path);
-  const hooks = object(settings?.hooks, 'hooks');
-  return entries(hooks, target.event).some((current) =>
-    isDeepStrictEqual(current, target.entry) || (!exactBin && isSvegaHookEntry(config.harness, current)));
+interface HookInspection {
+  readonly installed: boolean;
+  readonly sessionStartInstalled?: boolean;
+  readonly driftReasons: readonly string[];
+  readonly conflicts: readonly string[];
 }
 
-function hasHook(config: HookConfig | undefined, exactBin: boolean): boolean {
-  if (config === undefined) return false;
-  if (config.kind === 'plugin') {
-    const text = readText(config.path);
-    return text === config.content || (!exactBin && isSvegaOpenCodePlugin(text));
+function inspectHookConfig(config: HookConfig | undefined, exactBin: boolean): HookInspection {
+  if (config === undefined) {
+    return { installed: false, driftReasons: [], conflicts: [] };
   }
-  const settings = readJson(config.path);
-  const hooks = object(settings?.hooks, 'hooks');
-  return config.events.every(({ event, entry }) => entries(hooks, event).some((current) =>
-    isDeepStrictEqual(current, entry) || (!exactBin && isSvegaHookEntry(config.harness, current))));
+  if (config.kind === 'plugin') {
+    const existing = lstatSync(config.path, { throwIfNoEntry: false });
+    if (existing === undefined) {
+      return { installed: false, driftReasons: ['OpenCode plugin svega-safety.js is missing'], conflicts: [] };
+    }
+    const text = readText(config.path);
+    if (text === undefined) {
+      return { installed: false, driftReasons: ['OpenCode plugin svega-safety.js is missing'], conflicts: [] };
+    }
+    if (sha256Text(text) === sha256Text(config.content) || (!exactBin && isSvegaOpenCodePlugin(text))) {
+      return { installed: true, driftReasons: [], conflicts: [] };
+    }
+    if (isRecognizedSvegaOpenCodePlugin(text)) {
+      return {
+        installed: false,
+        driftReasons: ['OpenCode plugin svega-safety.js content differs from expected'],
+        conflicts: [],
+      };
+    }
+    return {
+      installed: false,
+      driftReasons: [],
+      conflicts: [`Existing OpenCode plugin at ${config.path} is not managed by Vega`],
+    };
+  }
+
+  let settings: JsonObject | undefined;
+  let hooks: JsonObject;
+  try {
+    settings = readJson(config.path);
+    hooks = object(settings?.hooks, 'hooks');
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      installed: false,
+      ...(isSessionStartHarness(config.harness) ? { sessionStartInstalled: false } : {}),
+      driftReasons: [],
+      conflicts: [`Malformed hook settings at ${config.path}: ${detail}`],
+    };
+  }
+
+  const driftReasons: string[] = [];
+  if (settings === undefined) {
+    driftReasons.push(`Hook configuration file is missing (${config.path})`);
+    return {
+      installed: false,
+      ...(isSessionStartHarness(config.harness) ? { sessionStartInstalled: false } : {}),
+      driftReasons,
+      conflicts: [],
+    };
+  }
+
+  if (config.version !== undefined && settings.version !== config.version) {
+    driftReasons.push(`Missing or mismatched hooks version (expected ${config.version})`);
+  }
+
+  let sessionStartInstalled: boolean | undefined = isSessionStartHarness(config.harness) ? true : undefined;
+  for (const { event, entry } of config.events) {
+    let eventEntries: readonly unknown[];
+    try {
+      eventEntries = entries(hooks, event);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        installed: false,
+        ...(isSessionStartHarness(config.harness) ? { sessionStartInstalled: false } : {}),
+        driftReasons: [],
+        conflicts: [`Invalid hook event ${event} in ${config.path}: ${detail}`],
+      };
+    }
+    const matchingCount = eventEntries.filter((current) =>
+      isExpectedHookEntry(config.harness, event, current, entry, exactBin),
+    ).length;
+    const managedCount = eventEntries.filter((current) =>
+      isDeepStrictEqual(current, entry) || isSvegaHookEntry(config.harness, current),
+    ).length;
+
+    if (matchingCount === 0) {
+      driftReasons.push(`Missing or mismatched ${event} hook`);
+      if (event === 'SessionStart') sessionStartInstalled = false;
+    } else if (managedCount > 1) {
+      driftReasons.push(`Duplicate Vega hook entries in ${event}`);
+      if (event === 'SessionStart') sessionStartInstalled = false;
+    }
+  }
+
+  return {
+    installed: driftReasons.length === 0,
+    ...(sessionStartInstalled === undefined ? {} : { sessionStartInstalled }),
+    driftReasons,
+    conflicts: [],
+  };
 }
 
 export function inspectHarnessStatuses(options: HarnessOptions): readonly HarnessStatus[] {
   const { roots, env, config, source, exactBin } = installation(options);
   const retiredNames = options.retiredSkills ?? RETIRED_SKILLS;
+  const desiredHashes = new Map<string, string | undefined>();
+  for (const name of BUNDLED_SKILLS) {
+    desiredHashes.set(name, safeComputeSkillTreeHash(join(source, name)));
+  }
+
   return ALL_HARNESSES.map((harness) => {
     const definition = config(harness);
     const skillPaths: string[] = [];
+    const missingSkills: string[] = [];
+    const brokenSkills: string[] = [];
     const staleSkills: string[] = [];
+    const modifiedSkills: string[] = [];
+
     for (const name of BUNDLED_SKILLS) {
       const path = join(roots[harness], 'skills', name);
-      const ownership = inspectSkillOwnership(path, join(source, name));
-      if (ownership !== undefined) {
-        skillPaths.push(path);
-        if (
-          ownership.kind === 'copy'
-          && options.currentVersion !== undefined
-          && ownership.version !== options.currentVersion
-        ) {
-          staleSkills.push(name);
+      const sourceDir = join(source, name);
+      const entryStat = lstatSync(path, { throwIfNoEntry: false });
+      if (entryStat === undefined) {
+        missingSkills.push(name);
+        continue;
+      }
+      if (entryStat.isSymbolicLink()) {
+        const ownership = inspectSkillOwnership(path, sourceDir);
+        const targetExists = statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+        const sourceHasSkillMd = statSync(join(sourceDir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
+        const targetHasSkillMd = statSync(join(path, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
+        if (ownership?.kind === 'link') {
+          if (targetExists && (!sourceHasSkillMd || targetHasSkillMd)) {
+            skillPaths.push(path);
+          } else {
+            brokenSkills.push(name);
+          }
+        } else if (!targetExists) {
+          brokenSkills.push(name);
+        }
+        continue;
+      }
+      if (entryStat.isDirectory()) {
+        const ownership = inspectSkillOwnership(path, sourceDir);
+        if (ownership?.kind === 'copy') {
+          skillPaths.push(path);
+          const desiredHash = desiredHashes.get(name);
+          const onDiskHash = safeComputeSkillTreeHash(path);
+          if (onDiskHash === undefined) {
+            modifiedSkills.push(name);
+          } else if (desiredHash !== undefined) {
+            if (onDiskHash === desiredHash) {
+              continue;
+            }
+            if (ownership.contentHash !== undefined) {
+              if (onDiskHash === ownership.contentHash) {
+                staleSkills.push(name);
+              } else {
+                modifiedSkills.push(name);
+              }
+            } else {
+              staleSkills.push(name);
+            }
+          } else if (options.currentVersion !== undefined && ownership.version !== options.currentVersion) {
+            staleSkills.push(name);
+          }
         }
       }
     }
+
     const retiredSkills = retiredNames.filter((name) =>
       inspectSkillOwnership(join(roots[harness], 'skills', name), join(source, name)) !== undefined,
     );
-    const sessionStartInstalled = isSessionStartHarness(harness) && definition?.kind === 'json'
-      ? hasHookEvent(definition, 'SessionStart', exactBin)
-      : undefined;
+
+    const hookInspection = definition === undefined
+      ? undefined
+      : inspectHookConfig(definition, exactBin);
+    const hookInstalled = definition === undefined
+      ? providerHarnesses.some((provider) => inspectHookConfig(config(provider), exactBin).installed)
+      : (hookInspection?.installed ?? false);
+    const sessionStartInstalled = hookInspection?.sessionStartInstalled;
+
     return {
       harness,
       detected: isInstalledHarness(harness, roots[harness], env),
       hookMode: definition === undefined ? 'provider' : 'native',
-      hookInstalled: definition === undefined
-        ? providerHarnesses.some((provider) => hasHook(config(provider), exactBin))
-        : hasHook(definition, exactBin),
+      hookInstalled,
       ...(sessionStartInstalled === undefined ? {} : { sessionStartInstalled }),
       ...(definition === undefined ? {} : { hookPath: definition.path }),
+      ...(hookInspection !== undefined && hookInspection.driftReasons.length > 0
+        ? { hookDriftReasons: hookInspection.driftReasons }
+        : {}),
+      ...(hookInspection !== undefined && hookInspection.conflicts.length > 0
+        ? { hookConflicts: hookInspection.conflicts }
+        : {}),
       skillsInstalled: skillPaths.length,
+      expectedSkillsCount: BUNDLED_SKILLS.length,
       skillPaths,
+      ...(missingSkills.length > 0 ? { missingSkills } : {}),
+      ...(brokenSkills.length > 0 ? { brokenSkills } : {}),
       ...(staleSkills.length > 0 ? { staleSkills } : {}),
+      ...(modifiedSkills.length > 0 ? { modifiedSkills } : {}),
       ...(retiredSkills.length > 0 ? { retiredSkills } : {}),
     };
   });
@@ -540,12 +854,12 @@ async function updateHook(
   } else if (install) {
     const existing = lstatSync(config.path, { throwIfNoEntry: false });
     const text = existing ? readText(config.path) : undefined;
-    if (!existing || (isSvegaOpenCodePlugin(text) && text !== config.content)) {
+    if (!existing || (isRecognizedSvegaOpenCodePlugin(text) && text !== config.content)) {
       await writeAtomic(config.path, config.content);
     }
   } else {
     const text = readText(config.path);
-    if (text === config.content || isSvegaOpenCodePlugin(text)) {
+    if (text === config.content || isRecognizedSvegaOpenCodePlugin(text)) {
       await rm(config.path);
     }
   }
@@ -555,7 +869,7 @@ async function installSkill(
   source: string,
   path: string,
   createLink: typeof symlink,
-  currentVersion?: string,
+  meta: SkillMarkerMetadata = {},
 ): Promise<boolean> {
   if (process.platform !== 'win32') {
     await createLink(source, path, 'dir');
@@ -571,7 +885,7 @@ async function installSkill(
   try {
     const copy = join(stage, 'skill');
     await cp(source, copy, { recursive: true });
-    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, currentVersion), { flag: 'wx' });
+    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, meta), { flag: 'wx' });
     if (lstatSync(path, { throwIfNoEntry: false })) return false;
     await rename(copy, path);
     return true;
@@ -580,14 +894,14 @@ async function installSkill(
   }
 }
 
-async function refreshCopySkill(source: string, path: string, currentVersion: string): Promise<void> {
+async function refreshCopySkill(source: string, path: string, meta: SkillMarkerMetadata): Promise<void> {
   const stage = await mkdtemp(join(dirname(path), '.svega-skill-'));
   const backup = join(stage, 'backup');
   let movedOld = false;
   try {
     const copy = join(stage, 'skill');
     await cp(source, copy, { recursive: true });
-    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, currentVersion), { flag: 'wx' });
+    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, meta), { flag: 'wx' });
     await rename(path, backup);
     movedOld = true;
     await rename(copy, path);
@@ -634,14 +948,26 @@ async function updateSkills(
       await removeSkill({ path, source });
       continue;
     }
+    const desiredHash = safeComputeSkillTreeHash(source);
+    const meta: SkillMarkerMetadata = {
+      skill: name,
+      ...(options.currentVersion === undefined ? {} : { version: options.currentVersion }),
+      ...(desiredHash === undefined ? {} : { contentHash: desiredHash }),
+    };
     if (!lstatSync(path, { throwIfNoEntry: false })) {
-      if (await installSkill(source, path, createLink, options.currentVersion)) {
+      if (await installSkill(source, path, createLink, meta)) {
         options.created?.push({ path, source });
       }
-    } else if (options.currentVersion !== undefined) {
+    } else {
       const ownership = inspectSkillOwnership(path, source);
-      if (ownership?.kind === 'copy' && ownership.version !== options.currentVersion) {
-        await refreshCopySkill(source, path, options.currentVersion);
+      if (ownership?.kind === 'copy') {
+        const onDiskHash = safeComputeSkillTreeHash(path);
+        const shouldRefresh = desiredHash !== undefined && onDiskHash !== undefined
+          ? onDiskHash !== desiredHash && (ownership.contentHash === undefined || onDiskHash === ownership.contentHash)
+          : (options.currentVersion !== undefined && ownership.version !== options.currentVersion);
+        if (shouldRefresh) {
+          await refreshCopySkill(source, path, meta);
+        }
       }
     }
   }

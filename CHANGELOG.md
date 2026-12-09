@@ -8,6 +8,7 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 - Practical Quint formal verification (Spec 08): zero-exec model catalog (`src/core/model-catalog.ts`) unioning repository `formal/`, `repositoryModelDirs`, and pack `formalDir`; automatic model selection on covered files in `svega check` and `svega task run-checks`; advisory vs `requiredModelChecks` enforcement; positive `witnessTest` + `*.broken.qnt` mutant verification; safe external `quint` resolution; zero-noise `doctor` and `status` reporting; `svega pack generate --model-hints`; and `skills/svega/references/model-checks.md`.
 - AI-driven automatic upgrades: `svega context --json` exposes `upgrade` status so `/svega` auto-applies `svega upgrade --apply` when local hooks, skills, or rule files are behind, and `/svega update` updates the CLI, runs `svega upgrade --apply`, and runs `svega doctor`.
+- Convergent upgrade reconciliation, content-addressed skill tree fingerprinting (`skill-tree-v1`) with 3-way local-edit preservation, semantic hook and OpenCode plugin verification (`hook-spec-v1`), and explicit read-only upstream discovery via `svega upgrade --check-remote [--channel <github-main|npm-latest>]`.
 - Direct GitHub npm install support via `"prepare": "npm run build"` (`npm install -g github:Sendatz/vega`).
 
 ### Changed

@@ -2958,3 +2958,102 @@ test('convergent upgrade: mixed auto + manual applies auto unit, retains manual 
   const updatedCfg = JSON.parse(readFileSync(configPath, 'utf8'));
   assert.equal(updatedCfg.lastInitVersion, cliVersion());
 });
+
+test('upgrade --check-remote queries stubbed upstream, enforces mutual exclusion, and handles errors cleanly', async (t) => {
+  const { cwd, home } = fixture(t);
+
+  async function runWithFetch(argv: readonly string[], remoteFetch?: typeof fetch) {
+    let stdout = '';
+    let stderr = '';
+    const code = await runCli(argv, {
+      cwd,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache') },
+      stdout: (chunk) => { stdout += chunk; },
+      stderr: (chunk) => { stderr += chunk; },
+      ...(remoteFetch === undefined ? {} : { remoteFetch }),
+    });
+    return { code, stdout, stderr };
+  }
+
+  // Mutual exclusion with --apply and --all-packs
+  const conflictApply = await runWithFetch(['upgrade', '--check-remote', '--apply']);
+  assert.equal(conflictApply.code, 1);
+  assert.match(conflictApply.stderr, /cannot be combined/);
+
+  const conflictAllPacks = await runWithFetch(['upgrade', '--check-remote', '--all-packs']);
+  assert.equal(conflictAllPacks.code, 1);
+  assert.match(conflictAllPacks.stderr, /cannot be combined/);
+
+  // --channel without --check-remote
+  const orphanChannel = await runWithFetch(['upgrade', '--channel', 'github-main']);
+  assert.equal(orphanChannel.code, 1);
+  assert.match(orphanChannel.stderr, /requires --check-remote/);
+
+  // github-main different SHA -> exit 0
+  const upstreamSha = 'f'.repeat(40);
+  const ghRes = await runWithFetch(
+    ['upgrade', '--check-remote', '--channel', 'github-main', '--json'],
+    (async () => new Response(JSON.stringify({ sha: upstreamSha }), { status: 200 })) as typeof fetch,
+  );
+  assert.equal(ghRes.code, 0);
+  const ghJson = JSON.parse(ghRes.stdout);
+  assert.equal(ghJson.channel, 'github-main');
+  assert.equal(ghJson.observedUpstream, upstreamSha);
+  assert.ok(ghJson.comparison === 'equal' || ghJson.comparison === 'different' || ghJson.comparison === 'unknown');
+
+  // npm-latest newer version -> exit 0
+  const npmNewer = await runWithFetch(
+    ['upgrade', '--check-remote', '--channel', 'npm-latest', '--json'],
+    (async () => new Response(JSON.stringify({ version: '99.0.0' }), { status: 200 })) as typeof fetch,
+  );
+  assert.equal(npmNewer.code, 0);
+  const npmNewerJson = JSON.parse(npmNewer.stdout);
+  assert.equal(npmNewerJson.comparison, 'newer-available');
+  assert.equal(npmNewerJson.observedUpstream, '99.0.0');
+
+  // npm-latest 404 unpublished -> exit 1
+  const npm404 = await runWithFetch(
+    ['upgrade', '--check-remote', '--channel', 'npm-latest', '--json'],
+    (async () => new Response('Not Found', { status: 404 })) as typeof fetch,
+  );
+  assert.equal(npm404.code, 1);
+  assert.equal(JSON.parse(npm404.stdout).comparison, 'unknown');
+
+  // rate limit 429 -> exit 1
+  const rateLimit = await runWithFetch(
+    ['upgrade', '--check-remote', '--channel', 'github-main', '--json'],
+    (async () => new Response('Too Many Requests', { status: 429 })) as typeof fetch,
+  );
+  assert.equal(rateLimit.code, 1);
+  assert.equal(JSON.parse(rateLimit.stdout).comparison, 'unknown');
+});
+
+test('upgrade --apply preserves locally modified copy-mode skill and reports needs-attention with exit 1', async (t) => {
+  const { cwd, home } = fixture(t);
+  mkdirSync(join(home, '.claude', 'skills', 'svega'), { recursive: true });
+  const skillDir = join(home, '.claude', 'skills', 'svega');
+  writeFileSync(join(skillDir, 'SKILL.md'), '# User edited skill\n');
+  writeFileSync(
+    join(skillDir, '.svega-managed-skill'),
+    JSON.stringify({
+      path: skillDir,
+      source: join(process.cwd(), 'skills', 'svega'),
+      skill: 'svega',
+      version: cliVersion(),
+      hashAlgorithm: 'skill-tree-v1',
+      contentHash: '0'.repeat(64),
+    }) + '\n',
+  );
+
+  const preview = await invoke('upgrade', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(preview.code, 0);
+  const previewJson = JSON.parse(preview.stdout);
+  assert.ok(previewJson.findings.some((f: { code: string }) => f.code === 'skills-modified'));
+
+  const applyRes = await invoke('upgrade', '--apply', '--cwd', cwd, '--home', home, '--json');
+  assert.equal(applyRes.code, 1);
+  const applyJson = JSON.parse(applyRes.stdout);
+  assert.equal(applyJson.outcome, 'needs-attention');
+  assert.ok(applyJson.remainingManual.some((f: { code: string }) => f.code === 'skills-modified'));
+  assert.equal(readFileSync(join(skillDir, 'SKILL.md'), 'utf8'), '# User edited skill\n');
+});

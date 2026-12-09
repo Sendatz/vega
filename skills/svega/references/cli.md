@@ -17,7 +17,7 @@
 **Setup**
 - `integrations`: Install or remove integrations for chosen coding tools
 - `config`: Show or change user settings
-- `upgrade`: Preview or apply updates to installed integrations and rule files
+- `upgrade`: Preview or apply updates to installed integrations and rule files (`--check-remote` checks upstream versions read-only)
 - `help`: Show commands and options
 
 **Repository**

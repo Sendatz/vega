@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { ALL_HARNESSES, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, resolveDefaultSvegaBin, SESSION_START_HARNESSES, uninstallHarnesses } from './harness-installer.js';
+import { ALL_HARNESSES, computeSkillTreeHash, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, resolveDefaultSvegaBin, SESSION_START_HARNESSES, uninstallHarnesses } from './harness-installer.js';
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, executionSpawn, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './orchestrators.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './schedules.js';
 import { execGit } from '../core/git.js';
@@ -832,4 +832,169 @@ test('copy-mode skills detect legacy and stale version markers, refresh on insta
   assert.equal(marker.version, '0.2.0');
   await assert.rejects(readlink(retiredVegaLink), { code: 'ENOENT' });
   assert.equal(await readFile(join(retiredUserDir, 'SKILL.md'), 'utf8'), '# User custom skill\n');
+});
+
+test('computeSkillTreeHash hashes nested files deterministically, excludes root markers, and rejects internal symlinks', async (t) => {
+  const dir = await fixture(t);
+  await mkdir(join(dir, 'references'), { recursive: true });
+  await writeFile(join(dir, 'SKILL.md'), '# Skill\n');
+  await writeFile(join(dir, 'references', 'model-checks.md'), '# Checks v1\n');
+
+  const h1 = computeSkillTreeHash(dir);
+  await writeFile(join(dir, '.svega-managed-skill'), '{"version":"0.3.0"}\n');
+  await writeFile(join(dir, '.svega-managed.json'), '{"version":"0.3.0"}\n');
+  const h2 = computeSkillTreeHash(dir);
+  assert.equal(h1, h2);
+
+  await writeFile(join(dir, 'references', 'model-checks.md'), '# Checks v2\n');
+  const h3 = computeSkillTreeHash(dir);
+  assert.notEqual(h1, h3);
+
+  await symlink(join(dir, 'SKILL.md'), join(dir, 'references', 'escape.md'));
+  assert.throws(() => computeSkillTreeHash(dir), /Unexpected symlink in skill tree/);
+});
+
+test('same-semver nested file change triggers automatic copy-mode skill refresh while preserving user-edited copies', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  const skills = ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve'];
+  for (const name of skills) {
+    const dir = join(bundle, 'skills', name);
+    await mkdir(join(dir, 'references'), { recursive: true });
+    await writeFile(join(dir, 'SKILL.md'), `# ${name} v0.3.0\n`);
+    await writeFile(join(dir, 'references', 'model-checks.md'), `# ${name} checks v1\n`);
+  }
+
+  const baseOptions = {
+    homeDir: home,
+    env: {},
+    svegaRoot: bundle,
+    harnesses: ['cursor'] as const,
+    currentVersion: '0.3.0',
+    createSkillLink: async () => { throw Object.assign(new Error('Junction denied'), { code: 'EPERM' }); },
+  };
+
+  const platform = process.platform;
+  t.after(() => Object.defineProperty(process, 'platform', { value: platform }));
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+
+  await installHarnesses(baseOptions);
+  const initialStatus = inspectHarnessStatuses(baseOptions).find(({ harness }) => harness === 'cursor');
+  assert.equal(initialStatus?.staleSkills, undefined);
+  assert.equal(initialStatus?.modifiedSkills, undefined);
+
+  // Modify nested reference in bundled skill under the SAME semver (0.3.0 -> 0.3.0)
+  await writeFile(join(bundle, 'skills', 'svega', 'references', 'model-checks.md'), '# svega checks v2\n');
+  // User edits a different managed copy locally
+  const editedPath = join(home, '.cursor', 'skills', 'svega-verify', 'SKILL.md');
+  await writeFile(editedPath, '# User local override\n');
+
+  const drifted = inspectHarnessStatuses(baseOptions).find(({ harness }) => harness === 'cursor');
+  assert.deepEqual(drifted?.staleSkills, ['svega']);
+  assert.deepEqual(drifted?.modifiedSkills, ['svega-verify']);
+
+  const [repaired] = await installHarnesses(baseOptions);
+  assert.equal(repaired?.staleSkills, undefined);
+  assert.deepEqual(repaired?.modifiedSkills, ['svega-verify']);
+  assert.equal(
+    await readFile(join(home, '.cursor', 'skills', 'svega', 'references', 'model-checks.md'), 'utf8'),
+    '# svega checks v2\n',
+  );
+  assert.equal(await readFile(editedPath, 'utf8'), '# User local override\n');
+});
+
+test('partial skill install and broken symlinks are detected and partial installs are repaired', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  const skills = ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve'];
+  for (const name of skills) {
+    const dir = join(bundle, 'skills', name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'SKILL.md'), `# ${name}\n`);
+  }
+
+  const options = { homeDir: home, env: {}, svegaRoot: bundle, harnesses: ['claude'] as const, currentVersion: '0.3.0' };
+  await installHarnesses(options);
+
+  // Remove one bundled skill (5 of 6 installed)
+  await rm(join(home, '.claude', 'skills', 'svega-evolve'), { force: true });
+  const partial = inspectHarnessStatuses(options).find(({ harness }) => harness === 'claude');
+  assert.equal(partial?.skillsInstalled, 5);
+  assert.deepEqual(partial?.missingSkills, ['svega-evolve']);
+
+  // Repair partial install
+  const [repaired] = await installHarnesses(options);
+  assert.equal(repaired?.skillsInstalled, 6);
+  assert.equal(repaired?.missingSkills, undefined);
+
+  // Replace one symlink with a broken symlink pointing to a nonexistent directory
+  const brokenTarget = join(home, 'deleted-skill');
+  await rm(join(home, '.claude', 'skills', 'svega-pack'), { force: true });
+  await symlink(brokenTarget, join(home, '.claude', 'skills', 'svega-pack'), 'dir');
+  const broken = inspectHarnessStatuses(options).find(({ harness }) => harness === 'claude');
+  assert.equal(broken?.skillsInstalled, 5);
+  assert.deepEqual(broken?.brokenSkills, ['svega-pack']);
+});
+
+test('semantic hook verification detects missing or wrong SessionStart hooks and drifted or conflicting OpenCode plugins', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  for (const name of ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve']) {
+    await mkdir(join(bundle, 'skills', name), { recursive: true });
+    await writeFile(join(bundle, 'skills', name, 'SKILL.md'), `# ${name}\n`);
+  }
+
+  const claudeSettingsPath = join(home, '.claude', 'settings.json');
+  await mkdir(join(home, '.claude'), { recursive: true });
+  const userThirdPartyHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'my-custom-guard' }] };
+  // Write Claude settings with PreToolUse + third-party hook, but wrong command in SessionStart
+  await writeFile(claudeSettingsPath, JSON.stringify({
+    theme: 'dark',
+    hooks: {
+      PreToolUse: [
+        userThirdPartyHook,
+        { matcher: 'Bash|Shell|Edit|Write|MultiEdit|NotebookEdit|apply_patch', hooks: [{ type: 'command', command: 'svega hook claude' }] },
+      ],
+      SessionStart: [
+        { matcher: 'startup', hooks: [{ type: 'command', command: 'svega hook claude' }] },
+      ],
+    },
+  }, null, 2) + '\n');
+
+  const openCodePluginPath = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
+  await mkdir(join(home, '.config', 'opencode', 'plugins'), { recursive: true });
+  // Drifted Vega OpenCode plugin
+  await writeFile(openCodePluginPath, `import { spawnSync } from 'node:child_process';\nexport const Svega = async () => ({ 'tool.execute.before': async () => spawnSync('svega', ['hook', 'claude']) });\n`);
+
+  const options = { homeDir: home, env: {}, svegaRoot: bundle, harnesses: ['claude', 'opencode'] as const, currentVersion: '0.3.0' };
+  const before = inspectHarnessStatuses(options);
+  const claudeBefore = before.find(({ harness }) => harness === 'claude');
+  const openCodeBefore = before.find(({ harness }) => harness === 'opencode');
+  assert.equal(claudeBefore?.hookInstalled, false);
+  assert.equal(claudeBefore?.sessionStartInstalled, false);
+  assert.ok((claudeBefore?.hookDriftReasons?.length ?? 0) > 0);
+  assert.equal(openCodeBefore?.hookInstalled, false);
+  assert.ok((openCodeBefore?.hookDriftReasons?.length ?? 0) > 0);
+
+  // Repair both harnesses while preserving third-party hooks and user settings
+  const after = await installHarnesses(options);
+  const claudeAfter = after.find(({ harness }) => harness === 'claude');
+  const openCodeAfter = after.find(({ harness }) => harness === 'opencode');
+  assert.equal(claudeAfter?.hookInstalled, true);
+  assert.equal(claudeAfter?.sessionStartInstalled, true);
+  assert.equal(openCodeAfter?.hookInstalled, true);
+
+  const repairedClaude = JSON.parse(await readFile(claudeSettingsPath, 'utf8'));
+  assert.equal(repairedClaude.theme, 'dark');
+  assert.deepEqual(repairedClaude.hooks.PreToolUse[0], userThirdPartyHook);
+
+  // Non-Vega user OpenCode plugin must be reported as a conflict and NEVER overwritten
+  const userPlugin = 'export const MyCustomPlugin = async () => ({});\n';
+  await writeFile(openCodePluginPath, userPlugin);
+  const conflictStatus = inspectHarnessStatuses(options).find(({ harness }) => harness === 'opencode');
+  assert.equal(conflictStatus?.hookInstalled, false);
+  assert.ok((conflictStatus?.hookConflicts?.length ?? 0) > 0);
+
+  await installHarnesses({ ...options, harnesses: ['opencode'] });
+  assert.equal(await readFile(openCodePluginPath, 'utf8'), userPlugin);
 });
