@@ -212,15 +212,26 @@ export interface PackUpgradeDiagnosisInput {
   readonly rawManifest?: unknown;
   readonly manifest?: PolicyPackManifest;
   readonly pinMismatchError?: string;
+  readonly packReadError?: string;
   readonly currentVersion?: string;
   readonly repoIdentity?: string;
   readonly bootstrapProposal?: BootstrapProposal;
+  readonly bootstrapWritten?: readonly string[];
   readonly bootstrapState?: BootstrapState;
 }
 
 export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly UpgradeFinding[] {
   const findings: UpgradeFinding[] = [];
-  const { registration, isLocalExternal, rawManifest, manifest, pinMismatchError, currentVersion, repoIdentity } = input;
+  const {
+    registration,
+    isLocalExternal,
+    rawManifest,
+    manifest,
+    pinMismatchError,
+    packReadError,
+    currentVersion,
+    repoIdentity,
+  } = input;
   const target = registration.id;
 
   if (pinMismatchError !== undefined) {
@@ -230,7 +241,20 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
       target,
       message: pinMismatchError,
       autoFixable: false,
-      fixCommand: 'svega pack sync --update-all-checksums',
+      fixCommand: pinMismatchError.includes('missing a SHA-256 pin')
+        ? 'svega pack sync'
+        : 'svega pack sync --update-all-checksums',
+    });
+  }
+
+  if (packReadError !== undefined && pinMismatchError === undefined) {
+    findings.push({
+      code: 'pack-unreadable',
+      severity: 'error',
+      target,
+      message: packReadError,
+      autoFixable: false,
+      fixCommand: isLocalExternal ? `Inspect ${registration.source} and fix svega-pack.json` : 'svega pack sync',
     });
   }
 
@@ -240,7 +264,7 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
     const prereleaseAliases = detectPrereleaseAliases(rawManifest);
     if (typeof rawVersion === 'number' && Number.isSafeInteger(rawVersion) && rawVersion > CURRENT_PACK_SCHEMA_VERSION) {
       findings.push({
-        code: 'pack-min-version-unsatisfied',
+        code: 'pack-schema-future',
         severity: 'error',
         target,
         message: `Pack ${target} uses manifest version ${rawVersion} (this svega supports up to ${CURRENT_PACK_SCHEMA_VERSION}). Upgrade @sendatz/vega.`,
@@ -292,32 +316,40 @@ export function diagnosePackUpgrade(input: PackUpgradeDiagnosisInput): readonly 
   const missingMatch = manifest !== undefined
     ? !hasPackMatch(manifest.match)
     : isRecord(rawManifest) && !hasAnyMatchSelector(rawManifest.match);
-  if (effectiveScope === 'project' && missingMatch && pinMismatchError === undefined) {
-    const repoArg = repoIdentity ?? '<org/name>';
+  if (effectiveScope === 'project' && missingMatch && pinMismatchError === undefined && packReadError === undefined) {
+    const canAutoFixMatch = isLocalExternal && repoIdentity !== undefined;
     findings.push({
       code: 'pack-missing-match',
       severity: 'warn',
       target,
       message: `Project pack ${target} has no match.repos selector.`,
-      autoFixable: isLocalExternal && repoIdentity !== undefined,
-      fixCommand: `svega pack migrate ${target} --apply --match-repo ${repoArg}`,
+      autoFixable: canAutoFixMatch,
+      fixCommand: repoIdentity !== undefined
+        ? `svega pack migrate ${target} --apply --match-repo ${repoIdentity}`
+        : `Specify the intended repository: svega pack migrate ${target} --apply --match-repo <org/name>`,
     });
   }
 
-  if (input.bootstrapProposal !== undefined && pinMismatchError === undefined) {
-    const newAutoItems = input.bootstrapProposal.items.filter((item) => item.tier === 'auto' && item.disposition === 'new');
-    if (newAutoItems.length > 0) {
+  if (pinMismatchError === undefined && packReadError === undefined) {
+    const writtenIds = input.bootstrapWritten !== undefined
+      ? input.bootstrapWritten
+      : input.bootstrapProposal !== undefined
+        ? input.bootstrapProposal.items
+          .filter((item) => item.tier === 'auto' && item.disposition === 'new')
+          .map((item) => item.id)
+        : [];
+    if (writtenIds.length > 0) {
       const versionNote = input.bootstrapState?.bootstrapVersion !== undefined
         && currentVersion !== undefined
         && input.bootstrapState.bootstrapVersion !== currentVersion
         ? ` (bootstrapped under v${input.bootstrapState.bootstrapVersion})`
         : '';
-      const ids = newAutoItems.map((item) => item.id).join(', ');
+      const ids = writtenIds.join(', ');
       findings.push({
         code: 'pack-bootstrap-drift',
         severity: 'warn',
         target,
-        message: `Pack ${target} is missing ${newAutoItems.length} auto-detected ${newAutoItems.length === 1 ? 'item' : 'items'} (${ids})${versionNote}.`,
+        message: `Pack ${target} is missing ${writtenIds.length} auto-detected ${writtenIds.length === 1 ? 'item' : 'items'} (${ids})${versionNote}.`,
         autoFixable: isLocalExternal,
         fixCommand: 'svega upgrade --apply',
       });

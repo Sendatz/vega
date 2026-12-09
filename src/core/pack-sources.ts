@@ -780,7 +780,9 @@ export async function resolvePackSourceReadOnly(
 ): Promise<ResolvedPackSource> {
   const root = resolve(options.worktreeRoot ?? process.cwd());
   const cache = await resolveProspectivePath(resolve(options.cachePacksDir));
-  if (isInside(await realpath(root), cache)) throw new Error('Pack cache must be outside the target worktree');
+  if (options.worktreeRoot !== undefined && isInside(await realpath(root), cache)) {
+    throw new Error('Pack cache must be outside the target worktree');
+  }
   const source = parsePackSource(registration.source, root);
   if (source.kind === 'file' || source.kind === 'in-repo') {
     const local = await localPackPath(source, root);

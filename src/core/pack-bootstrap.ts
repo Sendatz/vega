@@ -83,6 +83,33 @@ function isWithin(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+export function canonicalRepoSelector(repo: { readonly org?: string; readonly name: string }): string {
+  const org = repo.org?.trim();
+  const name = repo.name.trim();
+  return org !== undefined && org !== '' ? `${org}/${name}` : name;
+}
+
+export function isExclusiveRepoBinding(
+  manifest: PolicyPackManifest,
+  repo: { readonly org?: string; readonly name: string },
+  effectiveScope?: PackLayer,
+): boolean {
+  const scope = effectiveScope ?? manifest.scope;
+  if (scope !== 'project' || manifest.scope !== 'project') return false;
+  const match = manifest.match;
+  if (match === undefined) return false;
+  const repos = match.repos;
+  if (repos === undefined || repos.length !== 1) return false;
+  if ((match.orgs?.length ?? 0) > 0) return false;
+  if ((match.paths?.length ?? 0) > 0) return false;
+  if ((match.stacks?.length ?? 0) > 0) return false;
+  if ((match.dependencies?.length ?? 0) > 0) return false;
+  if ((match.files?.length ?? 0) > 0) return false;
+  const selector = repos[0];
+  if (selector === undefined || /[*?[\]]/.test(selector)) return false;
+  return selector === canonicalRepoSelector(repo);
+}
+
 export function derivePackId(repo: { readonly org?: string; readonly name: string }): string {
   const raw = repo.org ? `${repo.org}-${repo.name}` : repo.name;
   const cleaned = raw
@@ -1135,13 +1162,10 @@ export function buildBootstrapManifest(
     throw new Error('Bootstrap manifest requires a non-empty match.repos selector.');
   }
   const existing = options.existing;
-  if (existing !== undefined && existing.match?.repos !== undefined && existing.match.repos.length > 0) {
-    const matchesCurrent = proposal.repo.matchRepos.some((repo) => existing.match?.repos?.includes(repo));
-    if (!matchesCurrent) {
-      throw new Error(
-        `Existing pack ${existing.id} does not match this repository (${proposal.repo.matchRepos.join(', ')}).`,
-      );
-    }
+  if (existing !== undefined && !isExclusiveRepoBinding(existing, proposal.repo)) {
+    throw new Error(
+      `Existing pack ${existing.id} does not match this repository (${proposal.repo.matchRepos.join(', ')}).`,
+    );
   }
 
   const selected = selectProposalItems(proposal, selection);
