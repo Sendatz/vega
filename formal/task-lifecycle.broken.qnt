@@ -1,0 +1,184 @@
+module TaskLifecycle {
+  var stage: str
+  var headSha: int
+  var gateHeadSha: int
+  var verdictHeadSha: int
+  var owner: int
+  var reviewer: int
+  var failedVerdicts: int
+  var protectedMergeAllowed: bool
+
+  action init = all {
+    stage' = "created",
+    headSha' = 0,
+    gateHeadSha' = -1,
+    verdictHeadSha' = -1,
+    owner' = 1,
+    reviewer' = 0,
+    failedVerdicts' = 0,
+    protectedMergeAllowed' = false,
+  }
+
+  action recordRepro = all {
+    stage == "created",
+    stage' = "base-result-recorded",
+    headSha' = headSha,
+    gateHeadSha' = gateHeadSha,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = false,
+  }
+
+  action commitChange = all {
+    stage == "base-result-recorded"
+      or stage == "in-progress"
+      or stage == "checks-passed"
+      or stage == "review-passed",
+    headSha < 3,
+    stage' = "in-progress",
+    headSha' = headSha + 1,
+    gateHeadSha' = gateHeadSha,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = false,
+  }
+
+  action passChecks = all {
+    stage == "in-progress" or stage == "checks-passed",
+    headSha > 0,
+    stage' = "checks-passed",
+    headSha' = headSha,
+    gateHeadSha' = headSha,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = false,
+  }
+
+  action failChecks = all {
+    stage == "in-progress" or stage == "checks-passed",
+    headSha > 0,
+    stage' = "in-progress",
+    headSha' = headSha,
+    gateHeadSha' = -1,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = false,
+  }
+
+  action recordReviewPass(actor: int): bool = all {
+    stage == "checks-passed",
+    gateHeadSha == headSha,
+    actor != 0,
+    stage' = "review-passed",
+    headSha' = headSha,
+    gateHeadSha' = gateHeadSha,
+    verdictHeadSha' = headSha,
+    owner' = owner,
+    reviewer' = actor,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = true,
+  }
+
+  action recordReviewFail(actor: int): bool = all {
+    stage == "checks-passed",
+    actor != owner,
+    actor != 0,
+    failedVerdicts < 3,
+    failedVerdicts' = failedVerdicts + 1,
+    stage' = if (failedVerdicts + 1 >= 3) "stopped" else "in-progress",
+    headSha' = headSha,
+    gateHeadSha' = gateHeadSha,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    protectedMergeAllowed' = false,
+  }
+
+  action mergeProtected = all {
+    stage == "review-passed",
+    protectedMergeAllowed,
+    gateHeadSha == headSha,
+    verdictHeadSha == headSha,
+    reviewer != 0,
+    stage' = "merged",
+    headSha' = headSha,
+    gateHeadSha' = gateHeadSha,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = protectedMergeAllowed,
+  }
+
+  action stopTask = all {
+    stage != "merged",
+    stage != "stopped",
+    stage' = "stopped",
+    headSha' = headSha,
+    gateHeadSha' = gateHeadSha,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = false,
+  }
+
+  action stutter = all {
+    stage' = stage,
+    headSha' = headSha,
+    gateHeadSha' = gateHeadSha,
+    verdictHeadSha' = verdictHeadSha,
+    owner' = owner,
+    reviewer' = reviewer,
+    failedVerdicts' = failedVerdicts,
+    protectedMergeAllowed' = protectedMergeAllowed,
+  }
+
+  action step = any {
+    recordRepro,
+    commitChange,
+    passChecks,
+    failChecks,
+    { nondet actor = oneOf(Set(1, 2)); recordReviewPass(actor) },
+    { nondet actor = oneOf(Set(1, 2)); recordReviewFail(actor) },
+    mergeProtected,
+    stopTask,
+    stutter,
+  }
+
+  val mergeRequiresFreshIndependentReview =
+    (stage == "merged" or protectedMergeAllowed) implies (
+      headSha > 0
+        and gateHeadSha == headSha
+        and verdictHeadSha == headSha
+        and reviewer != 0
+        and reviewer != owner
+        and failedVerdicts < 3
+    )
+
+  val threeFailuresStopTask =
+    (failedVerdicts >= 3) implies (stage == "stopped")
+
+  val reviewPassedRequiresFreshChecksAndIndependentReviewer =
+    (stage == "review-passed") implies (
+      headSha > 0
+        and gateHeadSha == headSha
+        and verdictHeadSha == headSha
+        and reviewer != 0
+        and reviewer != owner
+    )
+
+  val safetyInvariant = all {
+    mergeRequiresFreshIndependentReview,
+    threeFailuresStopTask,
+    reviewPassedRequiresFreshChecksAndIndependentReviewer,
+  }
+}

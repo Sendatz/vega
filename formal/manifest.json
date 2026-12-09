@@ -1,0 +1,29 @@
+{
+  "specs": [
+    {
+      "id": "task-lifecycle",
+      "file": "task-lifecycle.qnt",
+      "main": "TaskLifecycle",
+      "invariant": "safetyInvariant",
+      "witnessTest": "fullLifecycleWitnessTest",
+      "bounds": "8",
+      "coveredFiles": [
+        "src/core/work.ts",
+        "src/core/landing-guard.ts"
+      ],
+      "syncedCommitSha": "6c4e2a305cb036c1f4c3c296abd333db5df35226"
+    },
+    {
+      "id": "upgrade-reconciler",
+      "file": "upgrade-reconciler.qnt",
+      "main": "UpgradeReconciler",
+      "invariant": "safetyInvariant",
+      "witnessTest": "convergeAndIdempotentWitnessTest",
+      "bounds": "7",
+      "coveredFiles": [
+        "src/core/upgrade-apply.ts"
+      ],
+      "syncedCommitSha": "6c4e2a305cb036c1f4c3c296abd333db5df35226"
+    }
+  ]
+}

@@ -2690,9 +2690,17 @@ test('formal gate enforces property violations in check and task run-checks, ski
   };
 
   const basePath = process.env.PATH ?? '';
-  const envWithQuint = { PATH: `${bin}:${basePath}` };
-  const envViolation = { PATH: `${bin}:${basePath}`, QUINT_MODE: 'violation' };
-  const envNoQuint = { PATH: basePath };
+  const pathWithoutQuint = basePath
+    .split(delimiter)
+    .filter((entry) => {
+      const trimmed = entry.trim();
+      if (!trimmed) return false;
+      return !['quint', 'quint.cmd', 'quint.exe'].some((name) => existsSync(join(trimmed, name)));
+    })
+    .join(delimiter);
+  const envWithQuint = { PATH: `${bin}${delimiter}${basePath}` };
+  const envViolation = { PATH: `${bin}${delimiter}${basePath}`, QUINT_MODE: 'violation' };
+  const envNoQuint = { PATH: pathWithoutQuint };
 
   const statusBefore = await invokeEnv(envWithQuint, 'status', '--cwd', cwd, '--home', home);
   assert.equal(statusBefore.code, 0, statusBefore.stderr);
