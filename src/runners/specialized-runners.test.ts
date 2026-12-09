@@ -931,3 +931,98 @@ test('runFormalGateChecks enforces advisory vs required truth table, skips unrel
   assert.equal(missingSelector.outcomes[0]?.solverStatus, 'error');
   assert.match(missingSelector.outcomes[0]?.detail ?? '', /was not found/i);
 });
+
+test('Quint verify timeouts include an Apalache warm-up hint while witness test timeouts stay clean', async (t) => {
+  const { root, worktreeRoot } = await fixture(t);
+  const git = (...args: string[]) => execGit(worktreeRoot, args);
+  await git('init', '--quiet');
+  await git('config', 'user.name', 'Fixture');
+  await git('config', 'user.email', 'fixture@example.test');
+  await mkdir(join(worktreeRoot, 'src'), { recursive: true });
+  await mkdir(join(worktreeRoot, 'formal'), { recursive: true });
+  await writeFile(join(worktreeRoot, 'src', 'queue.ts'), 'export const size = 1;\n');
+  await writeFile(join(worktreeRoot, 'formal', 'queue.qnt'), 'module Queue {}\n');
+  await writeFile(join(worktreeRoot, 'formal', 'queue.broken.qnt'), 'module Queue {}\n');
+  await git('add', '.');
+  await git('commit', '--quiet', '-m', 'Base');
+  const baseSha = (await git('rev-parse', 'HEAD')).trim();
+  await writeFile(join(worktreeRoot, 'formal', 'manifest.json'), JSON.stringify({
+    specs: [{
+      id: 'queue-safe',
+      file: 'queue.qnt',
+      main: 'Queue',
+      invariant: 'bounded',
+      witnessTest: 'enqueueWitness',
+      bounds: '4',
+      coveredFiles: ['src/queue.ts'],
+      syncedCommitSha: baseSha,
+    }],
+  }));
+
+  const externalBin = join(root, 'ext-bin');
+  await mkdir(externalBin, { recursive: true });
+  await writeFile(join(externalBin, 'quint'), '#!/bin/sh\necho "0.35.0"\n', { mode: 0o755 });
+  const envWithQuint = { PATH: externalBin };
+  const timeoutOutcome = { kind: 'timeout' as const, stdout: '', stderr: '', timeoutMs: 30_000 };
+
+  const manualPositiveTimeout = await runFormalChecks({
+    worktreeRoot,
+    formalDirs: ['formal'],
+    env: envWithQuint,
+    typedExecutor: async () => timeoutOutcome,
+  });
+  assert.equal(manualPositiveTimeout.status, 'inconclusive');
+  assert.match(manualPositiveTimeout.results[0]?.detail ?? '', /Quint verify timed out after 30000 ms/i);
+  assert.match(manualPositiveTimeout.results[0]?.detail ?? '', /Apalache/i);
+  assert.match(manualPositiveTimeout.results[0]?.detail ?? '', /quint verify/i);
+  assert.match(formatFormalReportText(manualPositiveTimeout), /Apalache/i);
+
+  const manualMutantTimeout = await runFormalChecks({
+    worktreeRoot,
+    formalDirs: ['formal'],
+    verifyMutants: true,
+    env: envWithQuint,
+    typedExecutor: async (_cmd, args) => args[1]?.endsWith('.broken.qnt')
+      ? timeoutOutcome
+      : { kind: 'exit', exitCode: 0, stdout: '[ok] No violation found', stderr: '' },
+  });
+  assert.equal(manualMutantTimeout.status, 'inconclusive');
+  assert.match(manualMutantTimeout.results[1]?.detail ?? '', /Mutant verify timed out after 30000 ms/i);
+  assert.match(manualMutantTimeout.results[1]?.detail ?? '', /Apalache/i);
+  assert.match(manualMutantTimeout.results[1]?.detail ?? '', /quint verify/i);
+
+  const gateVerifyTimeout = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/queue.ts'],
+    env: envWithQuint,
+    typedExecutor: async () => timeoutOutcome,
+  });
+  assert.equal(gateVerifyTimeout.status, 'pass');
+  assert.equal(gateVerifyTimeout.outcomes[0]?.solverStatus, 'inconclusive');
+  assert.match(gateVerifyTimeout.outcomes[0]?.detail ?? '', /Apalache/i);
+  assert.match(gateVerifyTimeout.outcomes[0]?.detail ?? '', /quint verify/i);
+  assert.match(gateVerifyTimeout.warnings[0] ?? '', /Apalache/i);
+  assert.match(gateVerifyTimeout.warnings[0] ?? '', /quint verify/i);
+
+  const gateWitnessTimeout = await runFormalGateChecks({
+    worktreeRoot,
+    baseSha,
+    changedPaths: ['src/queue.ts'],
+    env: envWithQuint,
+    typedExecutor: async (_cmd, args) => {
+      if (args[0] === 'test') return timeoutOutcome;
+      if (args[1]?.endsWith('.broken.qnt')) {
+        return { kind: 'exit', exitCode: 1, stdout: '[violation] Found', stderr: '' };
+      }
+      return { kind: 'exit', exitCode: 0, stdout: '[ok] No violation found', stderr: '' };
+    },
+  });
+  assert.equal(gateWitnessTimeout.status, 'pass');
+  assert.equal(gateWitnessTimeout.outcomes[0]?.solverStatus, 'pass');
+  assert.equal(gateWitnessTimeout.outcomes[0]?.mutantStatus, 'pass');
+  assert.equal(gateWitnessTimeout.outcomes[0]?.witnessStatus, 'inconclusive');
+  assert.match(gateWitnessTimeout.outcomes[0]?.detail ?? '', /Witness test enqueueWitness timed out after 30000 ms/i);
+  assert.doesNotMatch(gateWitnessTimeout.outcomes[0]?.detail ?? '', /apalache|download/i);
+  assert.doesNotMatch(gateWitnessTimeout.warnings[0] ?? '', /apalache|download/i);
+});
