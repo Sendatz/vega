@@ -1,6 +1,6 @@
 {
   "name": "@sendatz/vega",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "External code checks, rule sets, coding-tool safety hooks, and task tracking through independent review and merge.",
   "license": "Apache-2.0",
   "author": "Sendatz",

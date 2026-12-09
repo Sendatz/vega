@@ -2,6 +2,18 @@
 
 This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog format](https://keepachangelog.com/en/1.1.0/)
 
+## [0.3.1] - 2026-12-09
+
+### Added
+
+- Convergent upgrade reconciler (Spec 09): single-source `Observe -> Decide -> Execute -> Verify` planning and apply (`src/core/upgrade-apply.ts`) with post-apply convergence verification so `svega upgrade --apply` never reports `Nothing to upgrade.` while manual, stale, or failed items remain.
+- Content-addressed skill tree fingerprinting (`skill-tree-v1`) with 3-way managed-copy comparison (auto-refreshing same-semver nested skill updates while preserving user-edited copies as manual) and semantic hook verification (`hook-spec-v1`) across all coding tools.
+- Explicit read-only upstream version check: `svega upgrade --check-remote [--channel github-main|npm-latest]`.
+
+### Fixed
+
+- Unified exclusive repository binding (`isExclusiveRepoBinding`) across `doctor`, `pack generate`, and `upgrade`, eliminating phantom `1 item behind` / `Nothing to upgrade.` contradictions for short-name (`repos: ["search"]`), wildcard (`repos: ["org/*"]`), and selectorless packs.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
