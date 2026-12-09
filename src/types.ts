@@ -1105,10 +1105,13 @@ export type UpgradeFindingCode =
   | 'skills-stale'
   | 'retired-skills-present'
   | 'pack-schema-outdated'
+  | 'pack-schema-future'
   | 'pack-missing-match'
   | 'pack-bootstrap-drift'
   | 'pack-pin-mismatch'
-  | 'pack-min-version-unsatisfied';
+  | 'pack-min-version-unsatisfied'
+  | 'pack-unreadable'
+  | 'registry-unreadable';
 
 export interface UpgradeFinding {
   readonly code: UpgradeFindingCode;
@@ -1133,6 +1136,75 @@ export interface UpgradeAction {
   readonly reason?: string;
 }
 
+export type UpgradeScope =
+  | { readonly kind: 'installation' }
+  | { readonly kind: 'repository'; readonly repoSlug: string; readonly worktreeRoot: string }
+  | { readonly kind: 'all-packs'; readonly repoSlug?: string; readonly worktreeRoot?: string };
+
+export type UpgradeAdvice =
+  | {
+      readonly kind: 'command';
+      readonly argv: readonly string[];
+      readonly command: string;
+      readonly explanation: string;
+    }
+  | { readonly kind: 'instruction'; readonly text: string };
+
+export type UpgradeDecision =
+  | {
+      readonly kind: 'change';
+      readonly unitId: string;
+      readonly unitKind: 'settings' | 'integrations' | 'rule-set';
+      readonly target: string;
+      readonly summary: string;
+      readonly findings: readonly UpgradeFinding[];
+      readonly actions: readonly UpgradeAction[];
+    }
+  | {
+      readonly kind: 'manual';
+      readonly finding: UpgradeFinding;
+      readonly fix: UpgradeAdvice;
+      readonly severity: 'warn' | 'error';
+    }
+  | {
+      readonly kind: 'info';
+      readonly target: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'unavailable';
+      readonly finding: UpgradeFinding;
+      readonly fix: UpgradeAdvice;
+    };
+
+export interface UpgradeCoverage {
+  readonly selected: UpgradeScope;
+  readonly inspected: readonly string[];
+  readonly excluded: readonly string[];
+  readonly outOfScopePackCount: number;
+}
+
+export type UpgradeUnitResult =
+  | { readonly kind: 'applied'; readonly unitId: string; readonly actions: readonly UpgradeAction[] }
+  | { readonly kind: 'already-satisfied'; readonly unitId: string }
+  | { readonly kind: 'stale'; readonly unitId: string; readonly detail: string }
+  | { readonly kind: 'rolled-back'; readonly unitId: string; readonly detail: string }
+  | { readonly kind: 'recovery-required'; readonly unitId: string; readonly detail: string }
+  | { readonly kind: 'failed'; readonly unitId: string; readonly detail: string };
+
+export type UpgradeApplyOutcome = 'clean' | 'needs-attention' | 'incomplete' | 'failed';
+
+export interface UpgradeReconciliation {
+  readonly scope: UpgradeScope;
+  readonly coverage: UpgradeCoverage;
+  readonly decisions: readonly UpgradeDecision[];
+  readonly autoCount: number;
+  readonly manualCount: number;
+  readonly unavailableCount: number;
+  readonly infoCount: number;
+  readonly digest: string;
+}
+
 export interface UpgradePlan {
   readonly currentVersion: string;
   readonly lastInitVersion?: string;
@@ -1140,4 +1212,5 @@ export interface UpgradePlan {
   readonly findings: readonly UpgradeFinding[];
   readonly actions: readonly UpgradeAction[];
   readonly next: string;
+  readonly reconciliation?: UpgradeReconciliation;
 }

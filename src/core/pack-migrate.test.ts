@@ -320,3 +320,52 @@ test('migratePackManifest normalizes all three prerelease aliases, stays idempot
   assert.equal(aliasFindings[0]?.autoFixable, true);
   assert.match(aliasFindings[0]?.message ?? '', /guard\.requireLandingVerdict/);
 });
+
+test('diagnosePackUpgrade separates pack-schema-future from minVegaVersion and respects empty bootstrapWritten semantic delta', () => {
+  const registration: PackRegistration = {
+    id: 'future-schema-pack',
+    source: '/packs/future-schema-pack',
+    scope: 'team',
+    sha256: 'd'.repeat(64),
+    addedAt: '2026-01-01T00:00:00.000Z',
+  };
+  const futureFindings = diagnosePackUpgrade({
+    registration,
+    isLocalExternal: true,
+    rawManifest: { version: 99, id: 'future-schema-pack', name: 'Future', scope: 'team' },
+    currentVersion: '0.3.0',
+  });
+  assert.equal(futureFindings.length, 1);
+  assert.equal(futureFindings[0]?.code, 'pack-schema-future');
+  assert.equal(futureFindings[0]?.severity, 'error');
+  assert.equal(futureFindings[0]?.autoFixable, false);
+
+  const zeroDeltaFindings = diagnosePackUpgrade({
+    registration: { ...registration, id: 'zero-delta', scope: 'project' },
+    isLocalExternal: true,
+    rawManifest: { version: 1, id: 'zero-delta', name: 'Zero Delta', scope: 'project', match: { repos: ['acme/app'] } },
+    manifest: { version: 1, id: 'zero-delta', name: 'Zero Delta', scope: 'project', match: { repos: ['acme/app'] } },
+    currentVersion: '0.3.0',
+    bootstrapProposal: {
+      version: 1,
+      packId: 'zero-delta',
+      repo: { org: 'acme', name: 'app', matchRepos: ['acme/app'] },
+      items: [
+        {
+          kind: 'verify-surface',
+          id: 'verify-surface:cli',
+          sourceFile: 'package.json',
+          reason: 'CLI surface',
+          tier: 'auto',
+          disposition: 'new',
+          executes: true,
+          value: { kind: 'cli', startCommand: 'node ./bin/app', checkInstructions: 'node ./bin/app --help' },
+        },
+      ],
+      instructionCandidates: [],
+      warnings: [],
+    },
+    bootstrapWritten: [],
+  });
+  assert.deepEqual(zeroDeltaFindings, []);
+});

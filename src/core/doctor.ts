@@ -17,16 +17,30 @@ import type {
   PolicyPackManifest,
   PstackMode,
   SvegaGlobalConfig,
+  UpgradeAction,
   UpgradeFinding,
   UpgradePlan,
+  UpgradeScope,
 } from '../types.js';
 import { readJsonIfExists, resolveCachePaths } from './cache.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
 import { execGit, gitWorktreeRoot } from './git.js';
 import { listStaleLocks } from './lock.js';
 import { discoverModelCatalog } from './model-catalog.js';
-import { isValidBootstrapPackId, parseBootstrapState, scanRepository } from './pack-bootstrap.js';
-import { diagnosePackUpgrade } from './pack-migrate.js';
+import {
+  buildBootstrapManifest,
+  isExclusiveRepoBinding,
+  isValidBootstrapPackId,
+  parseBootstrapState,
+  scanRepository,
+} from './pack-bootstrap.js';
+import {
+  compareSemver,
+  CURRENT_PACK_SCHEMA_VERSION,
+  diagnosePackUpgrade,
+  isValidSemver,
+  migratePackManifest,
+} from './pack-migrate.js';
 import {
   computeDirectorySha256,
   loadPackRegistry,
@@ -41,7 +55,12 @@ import { SETUP_NEXT_STEP } from './readiness.js';
 import { discoverSkillEcosystem } from './skill-ecosystem.js';
 import { computeWorktreeId, detectStack } from './stack-detector.js';
 import { computeConfigHash, evaluateRepoTrust, loadTrustStore } from './trust.js';
-import { buildUpgradePlan, type UpgradePackSummary } from './upgrade.js';
+import {
+  buildUpgradeReconciliation,
+  type PreparedRuleSetChange,
+  type PreparedUpgradeUnit,
+  type UpgradePackSummary,
+} from './upgrade.js';
 
 export type { DoctorCheck };
 
@@ -81,14 +100,19 @@ export interface InspectedUpgradePack {
   readonly rawManifest?: unknown;
   readonly manifest?: PolicyPackManifest;
   readonly pinMismatchError?: string;
+  readonly packReadError?: string;
   readonly bootstrapState?: BootstrapState;
   readonly bootstrapProposal?: BootstrapProposal;
+  readonly preparedChange?: PreparedRuleSetChange;
   readonly findings: readonly UpgradeFinding[];
   readonly skipReason?: string;
 }
 
 export interface UpgradeInspectionState {
   readonly plan: UpgradePlan;
+  readonly preparedUnits: readonly PreparedUpgradeUnit[];
+  readonly skippedActions: readonly UpgradeAction[];
+  readonly scope: UpgradeScope;
   readonly packs: readonly InspectedUpgradePack[];
   readonly harnesses: readonly HarnessStatus[];
   readonly config: SvegaGlobalConfig;
@@ -99,6 +123,7 @@ export interface UpgradeInspectionState {
   readonly repoInfo?: { readonly org?: string; readonly name: string };
   readonly repoIdentity?: string;
   readonly pstackEnabled: boolean;
+  readonly registryError?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -183,13 +208,19 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
   const worktreeRoot = worktree ?? await realpath(cwd);
   const worktreeRoots = worktree === undefined ? [] : await listWorktreeRoots(worktree);
 
-  const [global, registrations, overlay, remoteUrl, pkgRaw] = await Promise.all([
+  let registrations: readonly PackRegistration[] = [];
+  let registryError: string | undefined;
+  const [global, overlay, remoteUrl, pkgRaw] = await Promise.all([
     loadSvegaConfig(configPath),
-    loadPackRegistry(join(configDir, 'packs.json')).catch(() => [] as readonly PackRegistration[]),
     worktree === undefined ? undefined : readRepoOverlayConfig(worktree).catch(() => undefined),
     worktree === undefined ? '' : execGit(worktree, ['config', '--get', 'remote.origin.url']).then((url) => url.trim()).catch(() => ''),
     worktree === undefined ? undefined : readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined),
   ]);
+  try {
+    registrations = await loadPackRegistry(join(configDir, 'packs.json'));
+  } catch (error) {
+    registryError = error instanceof Error ? error.message : String(error);
+  }
 
   const packageName = isRecord(pkgRaw) && typeof pkgRaw.name === 'string' ? pkgRaw.name : undefined;
   const identity = worktree === undefined
@@ -203,6 +234,16 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     : identity.org !== undefined
       ? `${identity.org}/${identity.repoName}`
       : identity.repoName;
+
+  const scope: UpgradeScope = options.allPacks
+    ? {
+        kind: 'all-packs',
+        ...(repoSlug === undefined ? {} : { repoSlug }),
+        ...(worktree === undefined ? {} : { worktreeRoot: worktree }),
+      }
+    : worktree !== undefined && repoSlug !== undefined
+      ? { kind: 'repository', repoSlug, worktreeRoot: worktree }
+      : { kind: 'installation' };
 
   const stack = overlay?.stack ?? detectStack(worktreeRoot);
   const cache = resolveCachePaths(stack, computeWorktreeId(worktreeRoot), env);
@@ -242,144 +283,248 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
   };
 
   const inspectedPacks: InspectedUpgradePack[] = [];
-  for (const registration of registrations) {
-    const parsed = parsePackSource(registration.source, worktreeRoot);
-    let kind: 'local-external' | 'in-repo' | 'remote';
-    let localPath: string | undefined;
-    let isDirectory = false;
-    let skipReason: string | undefined;
+  let outOfScopePackCount = 0;
 
-    if (parsed.kind === 'in-repo') {
-      kind = 'in-repo';
-      localPath = parsed.path;
-      isDirectory = statSync(parsed.path, { throwIfNoEntry: false })?.isDirectory() ?? false;
-    } else if (parsed.kind === 'file') {
-      localPath = parsed.path;
-      const resolvedLocal = await prospectivePath(resolve(parsed.path)).catch(() => resolve(parsed.path));
-      isDirectory = statSync(resolvedLocal, { throwIfNoEntry: false })?.isDirectory() ?? false;
-      const insideRepo = worktreeRoots.some((wt) => isPathInsideRoot(wt, resolvedLocal))
-        || await isInsideAnyGitWorktree(resolvedLocal)
-        || (isDirectory && await isInsideAnyGitWorktree(join(resolvedLocal, 'svega-pack.json')));
-      if (insideRepo) {
+  if (scope.kind === 'installation') {
+    outOfScopePackCount = registrations.length;
+  } else {
+    for (const registration of registrations) {
+      const parsed = parsePackSource(registration.source, worktreeRoot);
+      let kind: 'local-external' | 'in-repo' | 'remote';
+      let localPath: string | undefined;
+      let isDirectory = false;
+      let skipReason: string | undefined;
+
+      if (parsed.kind === 'in-repo') {
         kind = 'in-repo';
-      } else if (isDirectory) {
-        kind = 'local-external';
+        localPath = parsed.path;
+        isDirectory = statSync(parsed.path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+      } else if (parsed.kind === 'file') {
+        localPath = parsed.path;
+        const resolvedLocal = await prospectivePath(resolve(parsed.path)).catch(() => resolve(parsed.path));
+        isDirectory = statSync(resolvedLocal, { throwIfNoEntry: false })?.isDirectory() ?? false;
+        const insideRepo = worktreeRoots.some((wt) => isPathInsideRoot(wt, resolvedLocal))
+          || await isInsideAnyGitWorktree(resolvedLocal)
+          || (isDirectory && await isInsideAnyGitWorktree(join(resolvedLocal, 'svega-pack.json')));
+        if (insideRepo) {
+          kind = 'in-repo';
+        } else if (isDirectory) {
+          kind = 'local-external';
+        } else {
+          kind = 'remote';
+          skipReason = 'Local archive or single-file rule set cannot be rewritten in place; update the source and run svega pack sync --update-all-checksums.';
+        }
       } else {
         kind = 'remote';
-        skipReason = 'Local archive or single-file rule set cannot be rewritten in place; update the source and run svega pack sync --update-all-checksums.';
       }
-    } else {
-      kind = 'remote';
-    }
 
-    let rawManifest: unknown;
-    let manifest: PolicyPackManifest | undefined;
-    let pinMismatchError: string | undefined;
+      let rawManifest: unknown;
+      let manifest: PolicyPackManifest | undefined;
+      let pinMismatchError: string | undefined;
+      let packReadError: string | undefined;
 
-    if (localPath !== undefined && isDirectory) {
-      const actualSha = await computeDirectorySha256(localPath).catch(() => undefined);
-      if (registration.sha256 === undefined) {
-        pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega pack sync`;
-      } else if (actualSha !== undefined && actualSha !== registration.sha256.toLowerCase()) {
-        pinMismatchError = `SHA-256 mismatch for pack ${registration.id}: expected ${registration.sha256.toLowerCase()}, got ${actualSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`;
-      }
-      rawManifest = await readJsonIfExists(join(localPath, 'svega-pack.json')).catch(() => undefined);
-      if (rawManifest !== undefined) {
-        try {
-          manifest = validatePolicyPack(rawManifest);
-        } catch {
-          manifest = undefined;
-        }
-      }
-    } else {
-      try {
+      if (localPath !== undefined && isDirectory) {
+        const actualSha = await computeDirectorySha256(localPath).catch(() => undefined);
         if (registration.sha256 === undefined) {
           pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega pack sync`;
-        } else {
-          const resolved = await resolvePackSourceReadOnly(registration, {
-            cachePacksDir: cache.packsDir,
-            worktreeRoot,
-          });
-          manifest = resolved.manifest;
-          rawManifest = resolved.manifest;
+        } else if (actualSha === undefined) {
+          packReadError = `Could not hash policy pack directory ${localPath}.`;
+        } else if (actualSha !== registration.sha256.toLowerCase()) {
+          pinMismatchError = `SHA-256 mismatch for pack ${registration.id}: expected ${registration.sha256.toLowerCase()}, got ${actualSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`;
         }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (message.includes('SHA-256 mismatch')) {
-          pinMismatchError = message;
+        try {
+          rawManifest = await readJsonIfExists(join(localPath, 'svega-pack.json'));
+          if (rawManifest === undefined && pinMismatchError === undefined && packReadError === undefined) {
+            packReadError = `Missing manifest at ${join(localPath, 'svega-pack.json')}`;
+          }
+        } catch (error) {
+          if (pinMismatchError === undefined && packReadError === undefined) {
+            packReadError = `Could not read manifest for pack ${registration.id}: ${error instanceof Error ? error.message : String(error)}`;
+          }
+        }
+        if (rawManifest !== undefined) {
+          try {
+            manifest = validatePolicyPack(rawManifest);
+          } catch {
+            manifest = undefined;
+          }
+        }
+      } else {
+        try {
+          if (registration.sha256 === undefined) {
+            pinMismatchError = `Pack ${registration.id} is missing a SHA-256 pin. Run: svega pack sync`;
+          } else {
+            const resolved = await resolvePackSourceReadOnly(registration, {
+              cachePacksDir: cache.packsDir,
+              ...(worktree === undefined ? {} : { worktreeRoot: worktree }),
+            });
+            manifest = resolved.manifest;
+            rawManifest = resolved.manifest;
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (message.includes('SHA-256 mismatch')) {
+            pinMismatchError = message;
+          } else {
+            packReadError = message;
+          }
         }
       }
-    }
 
-    if (worktree !== undefined && identity !== undefined && !options.allPacks && manifest !== undefined && pinMismatchError === undefined) {
-      const matchFiles = manifest.match?.files?.length ? await getMatchFiles() : [];
-      const matchContext = {
-        cwd: worktree,
-        stack,
-        repoName: identity.repoName,
-        dependencies,
-        files: matchFiles,
-        ...(identity.org === undefined ? {} : { org: identity.org }),
-      };
-      if (!matchesPack(manifest, matchContext)) continue;
-    }
+      if (
+        scope.kind === 'repository'
+        && worktree !== undefined
+        && identity !== undefined
+        && manifest !== undefined
+        && pinMismatchError === undefined
+        && packReadError === undefined
+      ) {
+        const matchFiles = manifest.match?.files?.length ? await getMatchFiles() : [];
+        const matchContext = {
+          cwd: worktree,
+          stack,
+          repoName: identity.repoName,
+          dependencies,
+          files: matchFiles,
+          ...(identity.org === undefined ? {} : { org: identity.org }),
+        };
+        if (!matchesPack(manifest, matchContext)) {
+          outOfScopePackCount += 1;
+          continue;
+        }
+      }
 
-    const effectiveScope = registration.scope ?? manifest?.scope;
-    const matchesCurrentRepoExplicitly = repoSlug !== undefined
-      && (manifest?.match?.repos?.includes(repoSlug) === true
-        || (repoInfo !== undefined && manifest?.match?.repos?.includes(repoInfo.name) === true));
-    let bootstrapState: BootstrapState | undefined;
-    let bootstrapProposal: BootstrapProposal | undefined;
+      const rawVersion = isRecord(rawManifest)
+        ? (!('version' in rawManifest) && 'schemaVersion' in rawManifest ? rawManifest.schemaVersion : rawManifest.version)
+        : undefined;
+      const hasFutureSchema = typeof rawVersion === 'number'
+        && Number.isSafeInteger(rawVersion)
+        && rawVersion > CURRENT_PACK_SCHEMA_VERSION;
+      const minVersion = manifest?.minVegaVersion
+        ?? (isRecord(rawManifest) && typeof rawManifest.minVegaVersion === 'string' ? rawManifest.minVegaVersion : undefined);
+      const hasMinVersionError = minVersion !== undefined
+        && isValidSemver(minVersion)
+        && isValidSemver(options.currentVersion)
+        && compareSemver(options.currentVersion, minVersion) < 0;
 
-    if (
-      worktree !== undefined
-      && repoInfo !== undefined
-      && !options.skipBootstrap
-      && kind === 'local-external'
-      && manifest !== undefined
-      && pinMismatchError === undefined
-      && effectiveScope === 'project'
-      && isValidBootstrapPackId(manifest.id)
-      && (!options.allPacks || matchesCurrentRepoExplicitly)
-    ) {
-      const rawState = await readJsonIfExists(join(configDir, 'bootstrap', `${manifest.id}.json`)).catch(() => undefined);
-      bootstrapState = parseBootstrapState(rawState);
-      bootstrapProposal = scanRepository({
-        worktreeRoot: worktree,
-        repo: repoInfo,
-        existing: manifest,
-        ...(bootstrapState === undefined ? {} : { applied: bootstrapState }),
-        pstackEnabled: pstack.enabled,
-        packId: manifest.id,
+      const inferredRepoSlug = scope.kind === 'all-packs' ? undefined : repoSlug;
+      let bootstrapState: BootstrapState | undefined;
+      let bootstrapProposal: BootstrapProposal | undefined;
+      let bootstrapWritten: readonly string[] = [];
+      let preparedChange: PreparedRuleSetChange | undefined;
+
+      if (
+        kind === 'local-external'
+        && localPath !== undefined
+        && isDirectory
+        && pinMismatchError === undefined
+        && packReadError === undefined
+        && !hasFutureSchema
+        && !hasMinVersionError
+        && rawManifest !== undefined
+      ) {
+        let migrated: ReturnType<typeof migratePackManifest> | undefined;
+        try {
+          migrated = migratePackManifest(rawManifest, {
+            ...(inferredRepoSlug === undefined ? {} : { repoIdentity: inferredRepoSlug }),
+          });
+        } catch (error) {
+          packReadError = error instanceof Error ? error.message : String(error);
+        }
+
+        if (migrated !== undefined) {
+          let nextManifest = migrated.manifest;
+          const didMigrate = migrated.changed;
+          let didBootstrap = false;
+          let nextBootstrapState: BootstrapState | undefined;
+          let bootstrapStatePath: string | undefined;
+
+          const effectiveScope = registration.scope ?? nextManifest.scope;
+          const exclusiveBinding = worktree !== undefined
+            && repoInfo !== undefined
+            && isExclusiveRepoBinding(nextManifest, repoInfo, effectiveScope);
+
+          if (
+            !options.skipBootstrap
+            && worktree !== undefined
+            && repoInfo !== undefined
+            && exclusiveBinding
+            && isValidBootstrapPackId(nextManifest.id)
+          ) {
+            const statePath = join(configDir, 'bootstrap', `${nextManifest.id}.json`);
+            const rawState = await readJsonIfExists(statePath).catch(() => undefined);
+            bootstrapState = parseBootstrapState(rawState);
+            bootstrapProposal = scanRepository({
+              worktreeRoot: worktree,
+              repo: repoInfo,
+              existing: nextManifest,
+              ...(bootstrapState === undefined ? {} : { applied: bootstrapState }),
+              pstackEnabled: pstack.enabled,
+              packId: nextManifest.id,
+            });
+            const built = buildBootstrapManifest(bootstrapProposal, { include: [], exclude: [] }, {
+              existing: nextManifest,
+              ...(bootstrapState === undefined ? {} : { applied: bootstrapState }),
+              bootstrapVersion: options.currentVersion,
+            });
+            bootstrapWritten = built.written;
+            if (built.written.length > 0) {
+              nextManifest = built.manifest;
+              didBootstrap = true;
+              nextBootstrapState = built.state;
+              bootstrapStatePath = statePath;
+            }
+          }
+
+          if ((didMigrate || didBootstrap) && registration.sha256 !== undefined) {
+            preparedChange = {
+              packId: registration.id,
+              localPath,
+              manifestPath: join(localPath, 'svega-pack.json'),
+              expectedSha256: registration.sha256.toLowerCase(),
+              nextManifest,
+              didMigrate,
+              migrationChanges: migrated.changes,
+              didBootstrap,
+              bootstrapWritten,
+              ...(bootstrapStatePath === undefined ? {} : { bootstrapStatePath }),
+              ...(nextBootstrapState === undefined ? {} : { nextBootstrapState }),
+              addedCheckOrTest: bootstrapWritten.some((itemId) => itemId.startsWith('check:') || itemId.startsWith('test:')),
+            };
+          }
+        }
+      }
+
+      const findings = diagnosePackUpgrade({
+        registration,
+        isLocalExternal: kind === 'local-external',
+        ...(rawManifest === undefined ? {} : { rawManifest }),
+        ...(manifest === undefined ? {} : { manifest }),
+        ...(pinMismatchError === undefined ? {} : { pinMismatchError }),
+        ...(packReadError === undefined ? {} : { packReadError }),
+        currentVersion: options.currentVersion,
+        ...(inferredRepoSlug === undefined ? {} : { repoIdentity: inferredRepoSlug }),
+        ...(bootstrapProposal === undefined ? {} : { bootstrapProposal }),
+        bootstrapWritten,
+        ...(bootstrapState === undefined ? {} : { bootstrapState }),
+      });
+
+      inspectedPacks.push({
+        registration,
+        kind,
+        ...(localPath === undefined ? {} : { localPath }),
+        isDirectory,
+        ...(rawManifest === undefined ? {} : { rawManifest }),
+        ...(manifest === undefined ? {} : { manifest }),
+        ...(pinMismatchError === undefined ? {} : { pinMismatchError }),
+        ...(packReadError === undefined ? {} : { packReadError }),
+        ...(bootstrapState === undefined ? {} : { bootstrapState }),
+        ...(bootstrapProposal === undefined ? {} : { bootstrapProposal }),
+        ...(preparedChange === undefined ? {} : { preparedChange }),
+        findings,
+        ...(skipReason === undefined ? {} : { skipReason }),
       });
     }
-
-    const inferredRepoSlug = options.allPacks ? undefined : repoSlug;
-    const findings = diagnosePackUpgrade({
-      registration,
-      isLocalExternal: kind === 'local-external',
-      ...(rawManifest === undefined ? {} : { rawManifest }),
-      ...(manifest === undefined ? {} : { manifest }),
-      ...(pinMismatchError === undefined ? {} : { pinMismatchError }),
-      currentVersion: options.currentVersion,
-      ...(inferredRepoSlug === undefined ? {} : { repoIdentity: inferredRepoSlug }),
-      ...(bootstrapProposal === undefined ? {} : { bootstrapProposal }),
-      ...(bootstrapState === undefined ? {} : { bootstrapState }),
-    });
-
-    inspectedPacks.push({
-      registration,
-      kind,
-      ...(localPath === undefined ? {} : { localPath }),
-      isDirectory,
-      ...(rawManifest === undefined ? {} : { rawManifest }),
-      ...(manifest === undefined ? {} : { manifest }),
-      ...(pinMismatchError === undefined ? {} : { pinMismatchError }),
-      ...(bootstrapState === undefined ? {} : { bootstrapState }),
-      ...(bootstrapProposal === undefined ? {} : { bootstrapProposal }),
-      findings,
-      ...(skipReason === undefined ? {} : { skipReason }),
-    });
   }
 
   const summaries: readonly UpgradePackSummary[] = inspectedPacks.map((pack) => ({
@@ -388,20 +533,28 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     kind: pack.kind,
     findings: pack.findings,
     ...(pack.skipReason === undefined ? {} : { skipReason: pack.skipReason }),
+    ...(pack.preparedChange === undefined ? {} : { preparedChange: pack.preparedChange }),
   }));
 
-  const plan = buildUpgradePlan({
+  const { plan, preparedUnits, skippedActions } = buildUpgradeReconciliation({
     currentVersion: options.currentVersion,
     configExists: global.source === 'file',
+    configPath,
     ...(global.config.lastInitVersion === undefined ? {} : { lastInitVersion: global.config.lastInitVersion }),
     harnesses,
     packs: summaries,
+    scope,
+    outOfScopePackCount,
+    ...(registryError === undefined ? {} : { registryError }),
     ...(options.skipHarnesses === undefined ? {} : { skipHarnesses: options.skipHarnesses }),
     ...(options.skipBootstrap === undefined ? {} : { skipBootstrap: options.skipBootstrap }),
   });
 
   return {
     plan,
+    preparedUnits,
+    skippedActions,
+    scope,
     packs: inspectedPacks,
     harnesses,
     config: global.config,
@@ -412,6 +565,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     ...(repoInfo === undefined ? {} : { repoInfo }),
     ...(repoSlug === undefined ? {} : { repoIdentity: repoSlug }),
     pstackEnabled: pstack.enabled,
+    ...(registryError === undefined ? {} : { registryError }),
   };
 }
 
@@ -610,11 +764,27 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       if (plan.upToDate) {
         return { status: 'ok', message: `up to date (${currentVersion})`, details: plan };
       }
+      const reconciliation = plan.reconciliation;
+      const autoCount = reconciliation?.autoCount ?? plan.actions.length;
+      const manualCount = (reconciliation?.manualCount ?? 0) + (reconciliation?.unavailableCount ?? 0);
       const status = plan.findings.some((finding) => finding.severity === 'error') ? 'error' : 'warn';
-      const count = plan.findings.length;
+      if (autoCount > 0 && manualCount === 0) {
+        return {
+          status,
+          message: `${autoCount} ${autoCount === 1 ? 'update' : 'updates'} available for ${currentVersion}. Run: ${plan.next}`,
+          details: plan,
+        };
+      }
+      if (autoCount > 0 && manualCount > 0) {
+        return {
+          status,
+          message: `${autoCount} automatic ${autoCount === 1 ? 'update' : 'updates'}, ${manualCount} manual ${manualCount === 1 ? 'item' : 'items'} for ${currentVersion}. Run: ${plan.next}`,
+          details: plan,
+        };
+      }
       return {
         status,
-        message: `${count} ${count === 1 ? 'item' : 'items'} behind ${currentVersion}. Run: ${plan.next}`,
+        message: `${manualCount || plan.findings.length} manual ${(manualCount || plan.findings.length) === 1 ? 'item' : 'items'} need attention. Run: ${plan.next}`,
         details: plan,
       };
     }),
