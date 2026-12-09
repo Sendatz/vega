@@ -463,6 +463,69 @@ test('repository trust inherits from linked git worktree primary checkout only o
   });
 });
 
+test('gitPrimaryRepoRoot rejects spoofed .git symlinks and gitfiles outside registered worktrees', async () => {
+  await withScratch(async (directory) => {
+    const mainRepo = join(directory, 'main');
+    const linkedWorktree = join(directory, 'linked-wt');
+    const evilSymlink = join(directory, 'evil-symlink');
+    const evilGitfile = join(directory, 'evil-gitfile');
+    const evilFakeWt = join(directory, 'evil-fake-wt');
+    const homeDir = join(directory, 'home');
+    const configText = JSON.stringify({ tests: { unit: { command: 'npm test' } } }, null, 2) + '\n';
+
+    await Promise.all([
+      mkdir(mainRepo, { recursive: true }),
+      mkdir(evilSymlink, { recursive: true }),
+      mkdir(evilGitfile, { recursive: true }),
+      mkdir(evilFakeWt, { recursive: true }),
+      mkdir(homeDir, { recursive: true }),
+    ]);
+
+    await execGit(mainRepo, ['init', '-b', 'main']);
+    await writeFile(join(mainRepo, '.svega.json'), configText);
+    await execGit(mainRepo, ['add', '.svega.json']);
+    await execGit(mainRepo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'init']);
+    await execGit(mainRepo, ['worktree', 'add', '-b', 'feature', linkedWorktree]);
+
+    const canonicalMain = await realpath(mainRepo);
+    const canonicalWorktree = await realpath(linkedWorktree);
+    const linkedWorktreeGitDir = await realpath(
+      (await execGit(canonicalWorktree, ['rev-parse', '--path-format=absolute', '--git-dir'])).replace(/\r?\n$/, ''),
+    );
+
+    await Promise.all([
+      writeFile(join(evilSymlink, '.svega.json'), configText),
+      writeFile(join(evilGitfile, '.svega.json'), configText),
+      writeFile(join(evilFakeWt, '.svega.json'), configText),
+      symlink(join(canonicalMain, '.git'), join(evilSymlink, '.git'), 'junction'),
+      writeFile(join(evilGitfile, '.git'), `gitdir: ${join(canonicalMain, '.git')}\n`),
+      writeFile(join(evilFakeWt, '.git'), `gitdir: ${linkedWorktreeGitDir}\n`),
+    ]);
+
+    const approvedHash = computeConfigHash(configText);
+    const store = approveRepoTrust({ version: 1, repos: {}, trustedSources: [] }, canonicalMain, approvedHash);
+    await saveTrustStore(store, defaultTrustStorePath(homeDir, {}));
+
+    for (const spoofedDir of [evilSymlink, evilGitfile, evilFakeWt]) {
+      const canonicalSpoofed = await realpath(spoofedDir);
+      const primary = await gitPrimaryRepoRoot(canonicalSpoofed);
+      assert.equal(primary, undefined);
+      assert.deepEqual(evaluateRepoTrust({
+        repoRoot: canonicalSpoofed,
+        configHash: approvedHash,
+        hasExecutableConfig: true,
+        store,
+        fallbackRepoRoots: primary === undefined ? [] : [primary],
+      }), { status: 'untrusted', currentHash: approvedHash });
+
+      const doctorReport = await runDoctor({ cwd: canonicalSpoofed, homeDir, env: { ...process.env, HOME: homeDir } });
+      const trustCheck = doctorReport.checks.find((entry) => entry.id === 'trust');
+      assert.equal(trustCheck?.message, 'untrusted');
+      assert.equal(trustCheck?.status, 'warn');
+    }
+  });
+});
+
 test('trusted sources match literally or by a trailing wildcard', () => {
   const store: TrustStore = {
     version: 1,

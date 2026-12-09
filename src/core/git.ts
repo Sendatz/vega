@@ -16,13 +16,34 @@ export async function gitWorktreeRoot(cwd: string): Promise<string> {
 }
 
 export async function gitPrimaryRepoRoot(repoRoot: string): Promise<string | undefined> {
-  const canonicalRoot = await realpath(repoRoot).catch(() => resolve(repoRoot));
-  const rawCommonDir = await execGit(canonicalRoot, ['rev-parse', '--git-common-dir'])
+  const canonicalRoot = await realpath(repoRoot).catch(() => undefined);
+  if (canonicalRoot === undefined) return undefined;
+  const [rawGitDir, rawCommonDir] = await Promise.all([
+    execGit(canonicalRoot, ['rev-parse', '--git-dir'])
+      .then((value) => value.replace(/\r?\n$/, ''))
+      .catch(() => undefined),
+    execGit(canonicalRoot, ['rev-parse', '--git-common-dir'])
+      .then((value) => value.replace(/\r?\n$/, ''))
+      .catch(() => undefined),
+  ]);
+  if (!rawGitDir || !rawCommonDir) return undefined;
+  const [canonicalGitDir, canonicalCommonDir] = await Promise.all([
+    realpath(resolve(canonicalRoot, rawGitDir)).catch(() => undefined),
+    realpath(resolve(canonicalRoot, rawCommonDir)).catch(() => undefined),
+  ]);
+  if (canonicalGitDir === undefined || canonicalCommonDir === undefined) return undefined;
+  if (basename(canonicalCommonDir) !== '.git') return undefined;
+  if (canonicalGitDir === canonicalCommonDir || dirname(canonicalGitDir) !== join(canonicalCommonDir, 'worktrees')) {
+    return undefined;
+  }
+  const rawBacklink = await readFile(join(canonicalGitDir, 'gitdir'), 'utf8')
     .then((value) => value.replace(/\r?\n$/, ''))
     .catch(() => undefined);
-  if (!rawCommonDir) return undefined;
-  const canonicalCommonDir = await realpath(resolve(canonicalRoot, rawCommonDir)).catch(() => undefined);
-  if (canonicalCommonDir === undefined || basename(canonicalCommonDir) !== '.git') return undefined;
+  if (!rawBacklink) return undefined;
+  const resolvedBacklink = resolve(canonicalGitDir, rawBacklink);
+  const backlinkWorktree = basename(resolvedBacklink) === '.git' ? dirname(resolvedBacklink) : resolvedBacklink;
+  const canonicalBacklink = await realpath(backlinkWorktree).catch(() => undefined);
+  if (canonicalBacklink !== canonicalRoot) return undefined;
   const isBare = await execGit(canonicalCommonDir, ['config', '--get', '--bool', 'core.bare'])
     .then((value) => value.trim() === 'true')
     .catch(() => false);
