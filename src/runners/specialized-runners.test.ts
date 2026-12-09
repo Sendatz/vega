@@ -582,7 +582,7 @@ test('Quint discovers nested models, applies optional manifest settings and supp
   }));
   const calls: string[][] = [];
   const options = {
-    worktreeRoot, formalDirs: ['models', nestedDir],
+    worktreeRoot, formalDirs: ['models', nestedDir], quintBin: 'quint',
     executor: async (command: string, args: readonly string[]) => {
       calls.push([command, ...args]);
       return { exitCode: 0, stdout: '[ok] No violation found', stderr: '' };
