@@ -1070,9 +1070,15 @@ export interface HarnessStatus {
   readonly sessionStartInstalled?: boolean;
   readonly hookMode: 'native' | 'provider';
   readonly hookPath?: string;
+  readonly hookDriftReasons?: readonly string[];
+  readonly hookConflicts?: readonly string[];
   readonly skillsInstalled: number;
+  readonly expectedSkillsCount?: number;
   readonly skillPaths: readonly string[];
+  readonly missingSkills?: readonly string[];
+  readonly brokenSkills?: readonly string[];
   readonly staleSkills?: readonly string[];
+  readonly modifiedSkills?: readonly string[];
   readonly retiredSkills?: readonly string[];
 }
 
@@ -1102,7 +1108,9 @@ export interface PackMigrationResult {
 export type UpgradeFindingCode =
   | 'init-version-drift'
   | 'harnesses-outdated'
+  | 'hook-conflict'
   | 'skills-stale'
+  | 'skills-modified'
   | 'retired-skills-present'
   | 'pack-schema-outdated'
   | 'pack-schema-future'
@@ -1213,4 +1221,24 @@ export interface UpgradePlan {
   readonly actions: readonly UpgradeAction[];
   readonly next: string;
   readonly reconciliation?: UpgradeReconciliation;
+}
+
+export type InstallMethod = 'checkout' | 'npm-git' | 'npm-registry' | 'unknown';
+export type RemoteChannel = 'github-main' | 'npm-latest';
+export type RemoteVersionComparison = 'equal' | 'different' | 'newer-available' | 'ahead' | 'unknown';
+
+export interface RemoteVersionCheckResult {
+  readonly installMethod: InstallMethod;
+  readonly channel: RemoteChannel | 'unknown';
+  readonly channelSource: 'detected' | 'explicit' | 'unknown';
+  readonly endpoint?: string;
+  readonly installedVersion: string;
+  readonly installedCommit?: string;
+  readonly dirtyCheckout?: boolean;
+  readonly observedUpstream?: string;
+  readonly comparison: RemoteVersionComparison;
+  readonly checkedAt: string;
+  readonly message: string;
+  readonly instructions: readonly string[];
+  readonly error?: string;
 }

@@ -72,11 +72,14 @@ svega check                  # 現在の変更に静的チェックを実行
 ターミナルから手動で更新する場合は以下を実行します。
 
 ```sh
+svega upgrade --check-remote         # 上流の最新コミットや npm リリースを読み取り専用で確認
 npm install -g github:Sendatz/vega   # npm 公開後: npm install -g @sendatz/vega@latest
-svega upgrade                        # フック・スキル・ローカルルールの移行内容を確認
-svega upgrade --apply                # 一括更新とローカルルールのチェックサム再固定
+svega upgrade                        # フック・スキル・ローカルルールの移行内容を確認（オフライン）
+svega upgrade --apply                # コンテンツ指紋を検証して一括更新しチェックサムを再固定
 svega doctor                         # 最新状態になっているか確認
 ```
+
+ローカルのアップグレード検査は常にオフラインで実行され、同梱スキル（ネストされたリファレンスを含む）の SHA-256 コンテンツ指紋とフック定義の意味的整合性を検証します。ローカルで手動編集されたスキルコピーや Vega 管理外のプラグインは上書きせず、手動確認項目として報告します。
 
 旧バージョンのコマンド名（`svega pack`・`svega work`・`svega verify`・`svega verdict`・`svega land` 等）や既存の `w1` タスクも互換エイリアスとして引き続き動作します。
 

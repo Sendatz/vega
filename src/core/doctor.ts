@@ -616,11 +616,19 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         ...(currentVersion === undefined ? {} : { currentVersion }),
       });
       const detected = details.filter((status) => status.detected);
-      const ready = detected.filter(({ hookInstalled, skillPaths, staleSkills, retiredSkills }) =>
+      const ready = detected.filter(({
+        hookInstalled, hookDriftReasons, hookConflicts, skillPaths, missingSkills, brokenSkills,
+        staleSkills, modifiedSkills, retiredSkills,
+      }) =>
         hookInstalled
+        && (hookDriftReasons?.length ?? 0) === 0
+        && (hookConflicts?.length ?? 0) === 0
+        && (missingSkills?.length ?? 0) === 0
+        && (brokenSkills?.length ?? 0) === 0
         && skillPaths.length > 0
         && skillPaths.every((path) => statSync(join(path, 'SKILL.md'), { throwIfNoEntry: false })?.isFile())
         && (staleSkills?.length ?? 0) === 0
+        && (modifiedSkills?.length ?? 0) === 0
         && (retiredSkills?.length ?? 0) === 0);
       return {
         status: detected.length && ready.length === detected.length ? 'ok' : 'warn',

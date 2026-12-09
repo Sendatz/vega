@@ -258,3 +258,41 @@ test('executeUpgradeReconciliation applies auto unit, retains manual finding, an
   assert.match(text, /Remaining manual items:/);
   assert.match(text, /svega pack sync --update-all-checksums/);
 });
+
+test('buildUpgradeReconciliation surfaces modifiedSkills and hookConflicts as manual and partial skills as auto-fixable', () => {
+  const modifiedOut = buildUpgradeReconciliation({
+    currentVersion: '0.3.0',
+    configExists: true,
+    lastInitVersion: '0.3.0',
+    harnesses: [{ ...healthyClaude(), modifiedSkills: ['svega-verify'] }],
+    packs: [],
+  });
+  assert.equal(modifiedOut.plan.upToDate, false);
+  assert.equal(modifiedOut.plan.actions.length, 0);
+  assert.equal(modifiedOut.plan.reconciliation?.manualCount, 1);
+  assert.equal(modifiedOut.plan.reconciliation?.autoCount, 0);
+  assert.equal(modifiedOut.plan.findings[0]?.code, 'skills-modified');
+
+  const conflictOut = buildUpgradeReconciliation({
+    currentVersion: '0.3.0',
+    configExists: true,
+    lastInitVersion: '0.3.0',
+    harnesses: [{ ...healthyClaude(), harness: 'opencode', hookInstalled: false, hookConflicts: ['Non-Vega plugin'] }],
+    packs: [],
+  });
+  assert.equal(conflictOut.plan.upToDate, false);
+  assert.equal(conflictOut.plan.actions.length, 0);
+  assert.equal(conflictOut.plan.reconciliation?.manualCount, 1);
+  assert.equal(conflictOut.plan.findings[0]?.code, 'hook-conflict');
+
+  const partialOut = buildUpgradeReconciliation({
+    currentVersion: '0.3.0',
+    configExists: true,
+    lastInitVersion: '0.3.0',
+    harnesses: [{ ...healthyClaude(), skillsInstalled: 5, missingSkills: ['svega-evolve'] }],
+    packs: [],
+  });
+  assert.equal(partialOut.plan.upToDate, false);
+  assert.equal(partialOut.plan.reconciliation?.autoCount, 1);
+  assert.equal(partialOut.plan.findings[0]?.code, 'harnesses-outdated');
+});

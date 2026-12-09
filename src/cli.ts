@@ -10,6 +10,7 @@ import type { ParseArgsOptionsConfig } from 'node:util';
 import { ALL_HARNESSES, detectInstalledHarnesses, harnessHookEvents, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent, parseHookPayload, parseSessionStartCwd, renderHookVerdict, renderSessionStart, scopePolicyForHook } from './adapters/hook-bridge.js';
 import type { SessionStartHarness } from './adapters/hook-bridge.js';
+import { checkRemoteVersion, formatRemoteVersionText } from './adapters/remote-version.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './adapters/schedules.js';
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
@@ -97,6 +98,7 @@ export interface CliIO {
   readonly stdin?: AsyncIterable<string | Uint8Array>;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly remoteFetch?: typeof fetch;
 }
 
 const svegaRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -166,10 +168,11 @@ const commands = {
     group: 'setup',
   },
   upgrade: {
-    usage: '[--apply] [--all-packs] [--skip-generated-rules] [--skip-integrations] [--svega-bin <path>]',
+    usage: '[--apply] [--all-packs] [--skip-generated-rules] [--skip-integrations] [--svega-bin <path>] [--check-remote [--channel <github-main|npm-latest>]]',
     options: {
       apply: flag, 'all-packs': flag, 'skip-generated-rules': flag, 'no-bootstrap': flag,
       'skip-integrations': flag, 'no-harnesses': flag, 'svega-bin': option,
+      'check-remote': flag, channel: option,
     },
     summary: 'Preview or apply updates to installed integrations and rule files.',
     group: 'setup',
@@ -5099,8 +5102,33 @@ async function upgrade(args: Invocation): Promise<number> {
   const allPacks = args.flag('all-packs');
   const noBootstrap = args.flag('skip-generated-rules') || args.flag('no-bootstrap');
   const noHarnesses = args.flag('skip-integrations') || args.flag('no-harnesses');
+  const checkRemote = args.flag('check-remote');
+  const rawChannel = args.value('channel');
   const svegaBin = args.value('svega-bin');
   const currentVersion = cliVersion();
+
+  if (rawChannel !== undefined && !checkRemote) {
+    throw new Error('--channel requires --check-remote.');
+  }
+
+  if (checkRemote) {
+    if (apply || allPacks || noBootstrap || noHarnesses) {
+      throw new Error('--check-remote cannot be combined with --apply, --all-packs, --skip-integrations, or --skip-generated-rules.');
+    }
+    const channel = rawChannel === undefined
+      ? undefined
+      : rawChannel === 'github-main' || rawChannel === 'npm-latest'
+        ? rawChannel
+        : (() => { throw new Error(`Invalid --channel "${rawChannel}". Use github-main or npm-latest.`); })();
+    const { result, exitCode } = await checkRemoteVersion({
+      svegaRoot,
+      installedVersion: currentVersion,
+      ...(channel === undefined ? {} : { channel }),
+      ...(args.io.remoteFetch === undefined ? {} : { fetchImpl: args.io.remoteFetch }),
+    });
+    args.print(result, formatRemoteVersionText(result));
+    return exitCode;
+  }
 
   const inspectOptions = {
     cwd: args.cwd,
@@ -5452,7 +5480,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
   const [action] = args.positionals;
   switch (command) {
     case 'init': return !args.flag('dry-run');
-    case 'upgrade': return args.flag('apply');
+    case 'upgrade': return args.flag('apply') && !args.flag('check-remote');
     case 'config': return action === 'set' || action === 'add-resolver' || action === 'remove-resolver';
     case 'trust': return action === 'approve' || action === 'revoke' || action === 'add-source' || action === 'remove-source';
     case 'pack': return action === 'register' || action === 'add' || action === 'unregister' || action === 'remove'

@@ -72,11 +72,14 @@ Let `/svega` update Vega for you in any coding tool:
 Or run the upgrade manually in a terminal:
 
 ```sh
+svega upgrade --check-remote         # read-only check for newer upstream commits or npm releases
 npm install -g github:Sendatz/vega   # or: npm install -g @sendatz/vega@latest (once on npm)
-svega upgrade                        # preview hook, skill, and local rule-file migrations
-svega upgrade --apply                # apply updates and re-pin local rule checksums
+svega upgrade                        # preview hook, skill, and local rule-file migrations (offline)
+svega upgrade --apply                # apply updates, verify content fingerprints, and re-pin checksums
 svega doctor                         # confirm Vega is up to date
 ```
+
+Local upgrade checks are always offline and compare SHA-256 content fingerprints of bundled skills (including nested references) and semantic hook entries. Locally edited skill copies and non-Vega plugins are preserved and reported for manual review instead of being overwritten.
 
 Existing `v0.1` command names (`svega pack`, `svega work`, `svega verify`, `svega verdict`, `svega land`) and existing `w1` tasks remain supported as backwards-compatible aliases.
 

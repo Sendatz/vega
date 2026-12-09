@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { BUNDLED_SKILLS } from './skill-ecosystem.js';
 import type {
   BootstrapState,
   HarnessStatus,
@@ -174,7 +175,8 @@ export function buildUpgradeReconciliation(input: UpgradePlanInput): UpgradeBuil
     : undefined;
 
   const detectedHarnesses = input.harnesses.filter((status) => status.detected);
-  const harnessFindings: UpgradeFinding[] = [];
+  const harnessAutoFindings: UpgradeFinding[] = [];
+  const harnessManualFindings: UpgradeFinding[] = [];
   let harnessesNeedRefresh = false;
 
   if (!input.skipHarnesses) {
@@ -182,22 +184,58 @@ export function buildUpgradeReconciliation(input: UpgradePlanInput): UpgradeBuil
       findings.push(initFinding);
     }
     for (const status of detectedHarnesses) {
-      if (!status.hookInstalled || status.skillsInstalled === 0) {
+      const hasHookConflict = (status.hookConflicts?.length ?? 0) > 0;
+      if (hasHookConflict) {
+        harnessManualFindings.push({
+          code: 'hook-conflict',
+          severity: 'warn',
+          target: status.harness,
+          message: `Harness ${status.harness} has a hook conflict: ${status.hookConflicts?.join('; ') ?? ''}.`,
+          autoFixable: false,
+          fixCommand: 'Inspect the existing hook or plugin file, resolve the conflict, and re-run svega upgrade --apply',
+        });
+      }
+
+      const hookNeedsRefresh = !hasHookConflict
+        && (!status.hookInstalled || (status.hookDriftReasons?.length ?? 0) > 0);
+      const expectedSkills = status.expectedSkillsCount ?? BUNDLED_SKILLS.length;
+      const missingSkillList = status.missingSkills ?? [];
+      const hasMissingSkills = missingSkillList.length > 0
+        || (status.missingSkills === undefined && status.skillsInstalled < expectedSkills);
+
+      if (hookNeedsRefresh || hasMissingSkills) {
         harnessesNeedRefresh = true;
-        harnessFindings.push({
+        const message = hookNeedsRefresh
+          ? (status.hookDriftReasons !== undefined && status.hookDriftReasons.length > 0
+              ? `Harness ${status.harness} hooks need update: ${status.hookDriftReasons.join('; ')}.`
+              : `Harness ${status.harness} hooks are missing or outdated.`)
+          : missingSkillList.length > 0
+            ? `Harness ${status.harness} is missing bundled skills: ${missingSkillList.join(', ')}.`
+            : `Harness ${status.harness} has ${status.skillsInstalled} of ${expectedSkills} bundled skills installed.`;
+        harnessAutoFindings.push({
           code: 'harnesses-outdated',
           severity: 'warn',
           target: status.harness,
-          message: !status.hookInstalled
-            ? `Harness ${status.harness} hooks are missing or outdated.`
-            : `Harness ${status.harness} skills are not linked.`,
+          message,
           autoFixable: true,
           fixCommand: 'svega upgrade --apply',
         });
       }
+
+      if (status.brokenSkills !== undefined && status.brokenSkills.length > 0) {
+        harnessManualFindings.push({
+          code: 'harnesses-outdated',
+          severity: 'warn',
+          target: status.harness,
+          message: `Harness ${status.harness} has broken skill symlinks: ${status.brokenSkills.join(', ')}.`,
+          autoFixable: false,
+          fixCommand: 'Remove the broken skill symlinks and run svega upgrade --apply',
+        });
+      }
+
       if (status.staleSkills !== undefined && status.staleSkills.length > 0) {
         harnessesNeedRefresh = true;
-        harnessFindings.push({
+        harnessAutoFindings.push({
           code: 'skills-stale',
           severity: 'warn',
           target: status.harness,
@@ -206,9 +244,21 @@ export function buildUpgradeReconciliation(input: UpgradePlanInput): UpgradeBuil
           fixCommand: 'svega upgrade --apply',
         });
       }
+
+      if (status.modifiedSkills !== undefined && status.modifiedSkills.length > 0) {
+        harnessManualFindings.push({
+          code: 'skills-modified',
+          severity: 'warn',
+          target: status.harness,
+          message: `Harness ${status.harness} has locally modified copy-mode skills: ${status.modifiedSkills.join(', ')}. Vega preserves local edits.`,
+          autoFixable: false,
+          fixCommand: 'Review local edits in the modified skill directories, remove them if you want Vega to replace them, and run svega upgrade --apply',
+        });
+      }
+
       if (status.retiredSkills !== undefined && status.retiredSkills.length > 0) {
         harnessesNeedRefresh = true;
-        harnessFindings.push({
+        harnessAutoFindings.push({
           code: 'retired-skills-present',
           severity: 'warn',
           target: status.harness,
@@ -218,7 +268,7 @@ export function buildUpgradeReconciliation(input: UpgradePlanInput): UpgradeBuil
         });
       }
     }
-    findings.push(...harnessFindings);
+    findings.push(...harnessAutoFindings, ...harnessManualFindings);
 
     if ((harnessesNeedRefresh || initDrift) && detectedHarnesses.length > 0) {
       const harnessNames = detectedHarnesses.map(({ harness }) => harness);
@@ -236,7 +286,7 @@ export function buildUpgradeReconciliation(input: UpgradePlanInput): UpgradeBuil
         unitKind: 'integrations',
         target,
         summary: action.summary,
-        findings: harnessFindings.length > 0 ? harnessFindings : initFinding === undefined ? [] : [initFinding],
+        findings: harnessAutoFindings.length > 0 ? harnessAutoFindings : initFinding === undefined ? [] : [initFinding],
         actions: [action],
       });
       preparedUnits.push({
@@ -246,6 +296,15 @@ export function buildUpgradeReconciliation(input: UpgradePlanInput): UpgradeBuil
         target,
         summary: action.summary,
         actions: [action],
+      });
+    }
+
+    for (const manualFinding of harnessManualFindings) {
+      decisions.push({
+        kind: 'manual',
+        finding: manualFinding,
+        fix: adviceForFinding(manualFinding),
+        severity: manualFinding.severity,
       });
     }
 
@@ -279,10 +338,19 @@ export function buildUpgradeReconciliation(input: UpgradePlanInput): UpgradeBuil
     }
   } else {
     excluded.push('integrations');
-    const hasSkippedHarnessWork = initDrift || detectedHarnesses.some((status) =>
-      !status.hookInstalled || status.skillsInstalled === 0
-      || (status.staleSkills?.length ?? 0) > 0 || (status.retiredSkills?.length ?? 0) > 0,
-    );
+    const hasSkippedHarnessWork = initDrift || detectedHarnesses.some((status) => {
+      const expectedSkills = status.expectedSkillsCount ?? BUNDLED_SKILLS.length;
+      const hasMissingSkills = (status.missingSkills?.length ?? 0) > 0
+        || (status.missingSkills === undefined && status.skillsInstalled < expectedSkills);
+      return !status.hookInstalled
+        || (status.hookDriftReasons?.length ?? 0) > 0
+        || (status.hookConflicts?.length ?? 0) > 0
+        || hasMissingSkills
+        || (status.brokenSkills?.length ?? 0) > 0
+        || (status.staleSkills?.length ?? 0) > 0
+        || (status.modifiedSkills?.length ?? 0) > 0
+        || (status.retiredSkills?.length ?? 0) > 0;
+    });
     if (hasSkippedHarnessWork) {
       skippedActions.push({
         kind: 'skip',
