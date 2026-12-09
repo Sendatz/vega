@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { lstat, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChangedScope, LineRange } from '../types.js';
 
@@ -13,6 +13,22 @@ export async function execGit(cwd: string, args: readonly string[]): Promise<str
 
 export async function gitWorktreeRoot(cwd: string): Promise<string> {
   return (await execGit(cwd, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '');
+}
+
+export async function gitPrimaryRepoRoot(repoRoot: string): Promise<string | undefined> {
+  const canonicalRoot = await realpath(repoRoot).catch(() => resolve(repoRoot));
+  const rawCommonDir = await execGit(canonicalRoot, ['rev-parse', '--git-common-dir'])
+    .then((value) => value.replace(/\r?\n$/, ''))
+    .catch(() => undefined);
+  if (!rawCommonDir) return undefined;
+  const canonicalCommonDir = await realpath(resolve(canonicalRoot, rawCommonDir)).catch(() => undefined);
+  if (canonicalCommonDir === undefined || basename(canonicalCommonDir) !== '.git') return undefined;
+  const isBare = await execGit(canonicalCommonDir, ['config', '--get', '--bool', 'core.bare'])
+    .then((value) => value.trim() === 'true')
+    .catch(() => false);
+  if (isBare) return undefined;
+  const primaryRoot = await realpath(dirname(canonicalCommonDir)).catch(() => undefined);
+  return primaryRoot === undefined || primaryRoot === canonicalRoot ? undefined : primaryRoot;
 }
 
 const gitPathEscapes: Readonly<Record<string, string>> = {

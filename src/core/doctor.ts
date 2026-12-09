@@ -24,7 +24,7 @@ import type {
 } from '../types.js';
 import { readJsonIfExists, resolveCachePaths } from './cache.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
-import { execGit, gitWorktreeRoot } from './git.js';
+import { execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './git.js';
 import { listStaleLocks } from './lock.js';
 import { discoverModelCatalog } from './model-catalog.js';
 import {
@@ -649,9 +649,17 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       return { status: details.length ? 'warn' : 'ok', message: [`${details.length} stale locks`, ...details].join('\n    '), details };
     }),
     check('trust', async () => {
-      const [store, raw] = await Promise.all([loadTrustStore(join(configDir, 'trust.json')), readRepoConfigText(worktreeRoot)]);
+      const [store, raw, primaryRoot] = await Promise.all([
+        loadTrustStore(join(configDir, 'trust.json')),
+        readRepoConfigText(worktreeRoot),
+        gitPrimaryRepoRoot(worktreeRoot),
+      ]);
       const details = evaluateRepoTrust({
-        repoRoot: worktreeRoot, configHash: computeConfigHash(raw ?? ''), hasExecutableConfig: raw !== undefined, store,
+        repoRoot: worktreeRoot,
+        configHash: computeConfigHash(raw ?? ''),
+        hasExecutableConfig: raw !== undefined,
+        store,
+        ...(primaryRoot === undefined ? {} : { fallbackRepoRoots: [primaryRoot] }),
       });
       return { status: details.status === 'untrusted' || details.status === 'changed' ? 'warn' : 'ok', message: details.status, details };
     }),
