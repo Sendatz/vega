@@ -28,7 +28,7 @@ import { applyWorkflowSuggestion, buildConventionSummary, discoverRepoSkills, fo
 import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaultFleetStorePath, formatParallelTasksSummaryMarkdown, loadFleetStore,
   saveFleetStore, transitionFleetStage, upsertFleetItem } from './core/fleet.js';
 import type { FleetStore, SideEffectObservation } from './core/fleet.js';
-import { computeChangedScope, computeModelTriggerPaths, execGit, gitWorktreeRoot } from './core/git.js';
+import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
@@ -651,10 +651,18 @@ async function repositoryConfigHash(root: string, raw: string | undefined) {
   };
 }
 
-function repositoryTrust(root: string, inputs: Awaited<ReturnType<typeof repositoryConfigHash>>,
+async function repositoryTrust(root: string, inputs: Awaited<ReturnType<typeof repositoryConfigHash>>,
   store: Awaited<ReturnType<typeof loadTrustStore>>) {
-  return evaluateRepoTrust({ repoRoot: root, store, ...inputs,
-    hasExecutableConfig: inputs.hasExecutableConfig || Object.hasOwn(store.repos, root) });
+  const primaryRoot = await gitPrimaryRepoRoot(root);
+  const fallbackRepoRoots = primaryRoot === undefined ? [] : [primaryRoot];
+  const hasRecordedTrust = [root, ...fallbackRepoRoots].some((candidate) => Object.hasOwn(store.repos, resolve(candidate)));
+  return evaluateRepoTrust({
+    repoRoot: root,
+    store,
+    ...inputs,
+    hasExecutableConfig: inputs.hasExecutableConfig || hasRecordedTrust,
+    fallbackRepoRoots,
+  });
 }
 
 async function inspectDoctor(args: Invocation): Promise<DoctorReport> {
@@ -664,7 +672,7 @@ async function inspectDoctor(args: Invocation): Promise<DoctorReport> {
     if (check.id !== 'trust' || check.status === 'error') return check;
     try {
       const [store, raw] = await Promise.all([loadTrustStore(join(args.configDir, 'trust.json')), readRepoConfigText(root)]);
-      const details = repositoryTrust(root, await repositoryConfigHash(root, raw), store);
+      const details = await repositoryTrust(root, await repositoryConfigHash(root, raw), store);
       const status = details.status === 'untrusted' || details.status === 'changed' ? 'warn' : 'ok';
       return { ...check, status, message: details.status, details };
     } catch (error) {
@@ -729,7 +737,7 @@ async function trust(args: Invocation): Promise<number> {
     const inputs = await repositoryConfigHash(root, await readRepoConfigText(root));
     const packTrust = await inspectPackTrust(args, root);
     const result = {
-      repoRoot: root, ...repositoryTrust(root, inputs, store), trustedSources: store.trustedSources, packs: packTrust.packs,
+      repoRoot: root, ...(await repositoryTrust(root, inputs, store)), trustedSources: store.trustedSources, packs: packTrust.packs,
     };
     args.print(result, [`Repository trust — ${result.status} (${root})`, ...packTrust.lines].join('\n'));
     return 0;
@@ -749,7 +757,7 @@ async function trust(args: Invocation): Promise<number> {
   }
   const packTrust = await inspectPackTrust(args, root);
   const result = {
-    repoRoot: root, ...repositoryTrust(root, inputs, store), trustedSources: store.trustedSources, packs: packTrust.packs,
+    repoRoot: root, ...(await repositoryTrust(root, inputs, store)), trustedSources: store.trustedSources, packs: packTrust.packs,
   };
   args.print(result, [`Repository trust — ${result.status} (${root})`, ...packTrust.lines].join('\n'));
   return 0;
@@ -792,7 +800,7 @@ async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: strin
       .flatMap((key) => isRecord(manifest[key]) ? Object.keys(manifest[key]) : [])
     : [];
   const inputs = await repositoryConfigHash(root, raw);
-  return { root, global, overlay, trust: repositoryTrust(approvalRoot ?? root, inputs, store), store, projects, scope,
+  return { root, global, overlay, trust: await repositoryTrust(approvalRoot ?? root, inputs, store), store, projects, scope,
     stack, name: identity.repoName, org: identity.org, dependencies };
 }
 

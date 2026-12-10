@@ -98,11 +98,14 @@ export function evaluateRepoTrust(options: {
   readonly configHash: string;
   readonly hasExecutableConfig: boolean;
   readonly store: TrustStore;
+  readonly fallbackRepoRoots?: readonly string[];
 }): { readonly status: TrustStatus; readonly currentHash: string; readonly approvedHash?: string } {
-  const { configHash: currentHash, hasExecutableConfig, store } = options;
+  const { configHash: currentHash, hasExecutableConfig, store, fallbackRepoRoots = [] } = options;
   if (!hasExecutableConfig) return { status: 'not-needed', currentHash };
-  const repoRoot = resolve(options.repoRoot);
-  const record = Object.hasOwn(store.repos, repoRoot) ? store.repos[repoRoot] : undefined;
+  const record = [options.repoRoot, ...fallbackRepoRoots]
+    .map((candidate) => resolve(candidate))
+    .map((key) => (Object.hasOwn(store.repos, key) ? store.repos[key] : undefined))
+    .find((entry) => entry !== undefined);
   if (record === undefined) return { status: 'untrusted', currentHash };
   const approvedHash = record.configHash;
   return { status: approvedHash === currentHash ? 'trusted' : 'changed', currentHash, approvedHash };

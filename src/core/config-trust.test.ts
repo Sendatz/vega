@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +13,8 @@ import {
   saveSvegaConfig,
   validateSvegaConfig,
 } from './config.js';
+import { runDoctor } from './doctor.js';
+import { execGit, gitPrimaryRepoRoot } from './git.js';
 import { resolvePackSource, type PackSourceExecutor } from './pack-sources.js';
 import {
   createDefaultProjectScopeConfig,
@@ -340,6 +342,188 @@ test('revoking trust removes only the repository approval', () => {
   assert.deepEqual(revoked, other);
   assert.deepEqual(revokeRepoTrust(revoked, repoRoot), revoked);
   assert.equal(evaluateRepoTrust({ repoRoot, configHash, hasExecutableConfig: true, store: revoked }).status, 'untrusted');
+});
+
+test('repository trust inherits from linked git worktree primary checkout only on matching hash', async () => {
+  await withScratch(async (directory) => {
+    const mainRepo = join(directory, 'main');
+    const linkedWorktree = join(directory, 'linked-wt');
+    const worktreeAlias = join(directory, 'linked-wt-alias');
+    const unrelatedRepo = join(directory, 'unrelated');
+    const bareRepo = join(directory, 'bare.git');
+    const bareWorktree = join(directory, 'bare-wt');
+    const nonGitDir = join(directory, 'plain');
+    const homeDir = join(directory, 'home');
+    const configText = JSON.stringify({ tests: { unit: { command: 'npm test' } } }, null, 2) + '\n';
+    const modifiedConfigText = JSON.stringify({ tests: { unit: { command: 'node --test' } } }, null, 2) + '\n';
+
+    await Promise.all([
+      mkdir(mainRepo, { recursive: true }),
+      mkdir(unrelatedRepo, { recursive: true }),
+      mkdir(nonGitDir, { recursive: true }),
+      mkdir(homeDir, { recursive: true }),
+    ]);
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.test',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.test',
+    };
+    const initRepo = async (repoPath: string) => {
+      await execGit(repoPath, ['init', '-b', 'main']);
+      await writeFile(join(repoPath, '.svega.json'), configText);
+      await execGit(repoPath, ['add', '.svega.json']);
+      await execGit(repoPath, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'init']);
+    };
+
+    await initRepo(mainRepo);
+    await execGit(mainRepo, ['worktree', 'add', '-b', 'feature', linkedWorktree]);
+    await symlink(linkedWorktree, worktreeAlias, 'junction');
+    await initRepo(unrelatedRepo);
+    await execGit(directory, ['clone', '--bare', mainRepo, bareRepo]);
+    await execGit(bareRepo, ['worktree', 'add', '-b', 'bare-branch', bareWorktree]);
+
+    const canonicalMain = await realpath(mainRepo);
+    const canonicalWorktree = await realpath(linkedWorktree);
+    const canonicalUnrelated = await realpath(unrelatedRepo);
+
+    assert.equal(await gitPrimaryRepoRoot(canonicalMain), undefined);
+    assert.equal(await gitPrimaryRepoRoot(canonicalWorktree), canonicalMain);
+    assert.equal(await gitPrimaryRepoRoot(worktreeAlias), canonicalMain);
+    assert.equal(await gitPrimaryRepoRoot(nonGitDir), undefined);
+    assert.equal(await gitPrimaryRepoRoot(bareRepo), undefined);
+    assert.equal(await gitPrimaryRepoRoot(bareWorktree), undefined);
+
+    const trustPath = defaultTrustStorePath(homeDir, {});
+    const approvedHash = computeConfigHash(configText);
+    let store = approveRepoTrust({ version: 1, repos: {}, trustedSources: [] }, canonicalMain, approvedHash);
+    await saveTrustStore(store, trustPath);
+
+    const primaryForWorktree = await gitPrimaryRepoRoot(canonicalWorktree);
+    assert.equal(primaryForWorktree, canonicalMain);
+
+    assert.deepEqual(evaluateRepoTrust({
+      repoRoot: canonicalWorktree,
+      configHash: computeConfigHash(await readFile(join(canonicalWorktree, '.svega.json'), 'utf8')),
+      hasExecutableConfig: true,
+      store,
+      fallbackRepoRoots: [primaryForWorktree],
+    }), { status: 'trusted', currentHash: approvedHash, approvedHash });
+
+    const doctorTrusted = await runDoctor({ cwd: canonicalWorktree, homeDir, env: { ...gitEnv, HOME: homeDir } });
+    assert.equal(doctorTrusted.checks.find((entry) => entry.id === 'trust')?.message, 'trusted');
+
+    await writeFile(join(canonicalWorktree, '.svega.json'), modifiedConfigText);
+    const modifiedHash = computeConfigHash(modifiedConfigText);
+    assert.deepEqual(evaluateRepoTrust({
+      repoRoot: canonicalWorktree,
+      configHash: modifiedHash,
+      hasExecutableConfig: true,
+      store,
+      fallbackRepoRoots: [primaryForWorktree],
+    }), { status: 'changed', currentHash: modifiedHash, approvedHash });
+
+    const doctorChanged = await runDoctor({ cwd: canonicalWorktree, homeDir, env: { ...gitEnv, HOME: homeDir } });
+    const changedCheck = doctorChanged.checks.find((entry) => entry.id === 'trust');
+    assert.equal(changedCheck?.message, 'changed');
+    assert.equal(changedCheck?.status, 'warn');
+
+    const primaryForUnrelated = await gitPrimaryRepoRoot(canonicalUnrelated);
+    assert.equal(primaryForUnrelated, undefined);
+    assert.deepEqual(evaluateRepoTrust({
+      repoRoot: canonicalUnrelated,
+      configHash: approvedHash,
+      hasExecutableConfig: true,
+      store,
+      fallbackRepoRoots: [],
+    }), { status: 'untrusted', currentHash: approvedHash });
+
+    const doctorUnrelated = await runDoctor({ cwd: canonicalUnrelated, homeDir, env: { ...gitEnv, HOME: homeDir } });
+    const unrelatedCheck = doctorUnrelated.checks.find((entry) => entry.id === 'trust');
+    assert.equal(unrelatedCheck?.message, 'untrusted');
+    assert.equal(unrelatedCheck?.status, 'warn');
+
+    await writeFile(join(canonicalWorktree, '.svega.json'), configText);
+    store = revokeRepoTrust(store, canonicalMain);
+    await saveTrustStore(store, trustPath);
+    assert.deepEqual(evaluateRepoTrust({
+      repoRoot: canonicalWorktree,
+      configHash: approvedHash,
+      hasExecutableConfig: true,
+      store,
+      fallbackRepoRoots: [primaryForWorktree],
+    }), { status: 'untrusted', currentHash: approvedHash });
+
+    const doctorRevoked = await runDoctor({ cwd: canonicalWorktree, homeDir, env: { ...gitEnv, HOME: homeDir } });
+    const revokedCheck = doctorRevoked.checks.find((entry) => entry.id === 'trust');
+    assert.equal(revokedCheck?.message, 'untrusted');
+    assert.equal(revokedCheck?.status, 'warn');
+  });
+});
+
+test('gitPrimaryRepoRoot rejects spoofed .git symlinks and gitfiles outside registered worktrees', async () => {
+  await withScratch(async (directory) => {
+    const mainRepo = join(directory, 'main');
+    const linkedWorktree = join(directory, 'linked-wt');
+    const evilSymlink = join(directory, 'evil-symlink');
+    const evilGitfile = join(directory, 'evil-gitfile');
+    const evilFakeWt = join(directory, 'evil-fake-wt');
+    const homeDir = join(directory, 'home');
+    const configText = JSON.stringify({ tests: { unit: { command: 'npm test' } } }, null, 2) + '\n';
+
+    await Promise.all([
+      mkdir(mainRepo, { recursive: true }),
+      mkdir(evilSymlink, { recursive: true }),
+      mkdir(evilGitfile, { recursive: true }),
+      mkdir(evilFakeWt, { recursive: true }),
+      mkdir(homeDir, { recursive: true }),
+    ]);
+
+    await execGit(mainRepo, ['init', '-b', 'main']);
+    await writeFile(join(mainRepo, '.svega.json'), configText);
+    await execGit(mainRepo, ['add', '.svega.json']);
+    await execGit(mainRepo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'init']);
+    await execGit(mainRepo, ['worktree', 'add', '-b', 'feature', linkedWorktree]);
+
+    const canonicalMain = await realpath(mainRepo);
+    const canonicalWorktree = await realpath(linkedWorktree);
+    const linkedWorktreeGitDir = await realpath(
+      (await execGit(canonicalWorktree, ['rev-parse', '--path-format=absolute', '--git-dir'])).replace(/\r?\n$/, ''),
+    );
+
+    await Promise.all([
+      writeFile(join(evilSymlink, '.svega.json'), configText),
+      writeFile(join(evilGitfile, '.svega.json'), configText),
+      writeFile(join(evilFakeWt, '.svega.json'), configText),
+      symlink(join(canonicalMain, '.git'), join(evilSymlink, '.git'), 'junction'),
+      writeFile(join(evilGitfile, '.git'), `gitdir: ${join(canonicalMain, '.git')}\n`),
+      writeFile(join(evilFakeWt, '.git'), `gitdir: ${linkedWorktreeGitDir}\n`),
+    ]);
+
+    const approvedHash = computeConfigHash(configText);
+    const store = approveRepoTrust({ version: 1, repos: {}, trustedSources: [] }, canonicalMain, approvedHash);
+    await saveTrustStore(store, defaultTrustStorePath(homeDir, {}));
+
+    for (const spoofedDir of [evilSymlink, evilGitfile, evilFakeWt]) {
+      const canonicalSpoofed = await realpath(spoofedDir);
+      const primary = await gitPrimaryRepoRoot(canonicalSpoofed);
+      assert.equal(primary, undefined);
+      assert.deepEqual(evaluateRepoTrust({
+        repoRoot: canonicalSpoofed,
+        configHash: approvedHash,
+        hasExecutableConfig: true,
+        store,
+        fallbackRepoRoots: primary === undefined ? [] : [primary],
+      }), { status: 'untrusted', currentHash: approvedHash });
+
+      const doctorReport = await runDoctor({ cwd: canonicalSpoofed, homeDir, env: { ...process.env, HOME: homeDir } });
+      const trustCheck = doctorReport.checks.find((entry) => entry.id === 'trust');
+      assert.equal(trustCheck?.message, 'untrusted');
+      assert.equal(trustCheck?.status, 'warn');
+    }
+  });
 });
 
 test('trusted sources match literally or by a trailing wildcard', () => {
