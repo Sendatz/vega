@@ -592,6 +592,8 @@ function sha256Text(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+const APALACHE_WARMUP_HINT = 'First run may be downloading the Apalache backend; run `quint verify` once directly to warm the cache.';
+
 function classifyPositiveOutcome(
   outcome: FormalExecOutcome,
   invariant: string,
@@ -601,7 +603,10 @@ function classifyPositiveOutcome(
     return { status: 'inconclusive', detail: outcome.detail };
   }
   if (outcome.kind === 'timeout') {
-    return { status: 'inconclusive', detail: `Quint verify timed out after ${outcome.timeoutMs} ms.` };
+    return {
+      status: 'inconclusive',
+      detail: `Quint verify timed out after ${outcome.timeoutMs} ms. ${APALACHE_WARMUP_HINT}`,
+    };
   }
   if (outcome.kind === 'signal') {
     return { status: 'inconclusive', detail: `Quint verify terminated by signal ${outcome.signal}.` };
@@ -636,7 +641,10 @@ function classifyMutantOutcome(
     return { status: 'inconclusive', detail: outcome.detail };
   }
   if (outcome.kind === 'timeout') {
-    return { status: 'inconclusive', detail: `Mutant verify timed out after ${outcome.timeoutMs} ms.` };
+    return {
+      status: 'inconclusive',
+      detail: `Mutant verify timed out after ${outcome.timeoutMs} ms. ${APALACHE_WARMUP_HINT}`,
+    };
   }
   if (outcome.kind === 'signal') {
     return { status: 'inconclusive', detail: `Mutant verify terminated by signal ${outcome.signal}.` };
