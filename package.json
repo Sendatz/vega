@@ -1,6 +1,6 @@
 {
   "name": "@sendatz/vega",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "External code checks, rule sets, coding-tool safety hooks, and task tracking through independent review and merge.",
   "license": "Apache-2.0",
   "author": "Sendatz",
@@ -12,7 +12,16 @@
   "bugs": {
     "url": "https://github.com/Sendatz/vega/issues"
   },
-  "keywords": ["ai-agents", "verification", "policy-as-code", "policy-pack", "cli", "typescript", "code-review", "autonomous"],
+  "keywords": [
+    "ai-agents",
+    "verification",
+    "policy-as-code",
+    "policy-pack",
+    "cli",
+    "typescript",
+    "code-review",
+    "autonomous"
+  ],
   "publishConfig": {
     "access": "public"
   },

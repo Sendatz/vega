@@ -2,6 +2,20 @@
 
 This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog format](https://keepachangelog.com/en/1.1.0/)
 
+## [0.3.2] - 2026-12-10
+
+### Added
+
+- First-class Devin CLI harness support (`devin`): detects `~/.config/devin`, installs/upgrades/removes `PreToolUse` (`exec`, `edit`, `write`, `create_file`, `delete_file`, `apply_patch`) and `SessionStart` hooks in `~/.config/devin/config.json` while preserving existing keys byte-identically, installs bundled skills, and parses `exec`/`create_file` in `svega hook devin`.
+- Repository trust inheritance across verified linked Git worktrees: linked worktrees sharing the same repository and identical executable-config SHA-256 hash inherit trust automatically from the primary checkout, hardened with `.git/worktrees/<name>/gitdir` backlink verification against `.git` symlink and `gitdir:` spoofing.
+- Repository-owned Quint formal models under `formal/` (`task-lifecycle` and `upgrade-reconciler`) with witness tests and broken mutants.
+
+### Fixed
+
+- OpenCode v2 (`v2.2.5+`) plugin compatibility: `svega-safety.js` now exports the v2 default plugin definition (`{ id: 'svega-safety', async setup(ctx) }`) registering `ctx.tool.hook('execute.before', ...)` for `bash`, `shell`, `write`, `edit`, and `apply_patch` while keeping the v1 named export and automatic in-place upgrade from legacy v1 files.
+- Actionable Apalache warm-up hint when `quint verify` times out (without altering `quint test` witness timeouts).
+- Explicit orchestrator worker cleanup instructions in `skills/svega/SKILL.md` and playbooks so finished or superseded worker sessions do not accumulate.
+
 ## [0.3.1] - 2026-12-09
 
 ### Added
