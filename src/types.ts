@@ -1061,7 +1061,7 @@ export interface WorkMetrics {
   readonly staleGateCount: number;
 }
 
-export type SupportedHarness = 'opencode' | 'claude' | 'codex' | 'cursor' | 'build' | 'gemini' | 'windsurf' | 't3';
+export type SupportedHarness = 'opencode' | 'claude' | 'codex' | 'cursor' | 'build' | 'gemini' | 'windsurf' | 'devin' | 't3';
 
 export interface HarnessStatus {
   readonly harness: SupportedHarness;

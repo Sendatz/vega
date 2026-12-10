@@ -139,6 +139,10 @@ test('harness commands pass the prompt as data and opt in to bypass flags', () =
     ['--cwd', cwd, `--single=${prompt}`]);
   assert.deepEqual(buildHarnessCommand({ id: 'g', harness: 'gemini' }, prompt, cwd).args,
     ['--approval-mode', 'auto_edit', `--prompt=${prompt}`]);
+  assert.deepEqual(buildHarnessCommand({ id: 'd', harness: 'devin', model: 'sonnet' }, prompt, cwd).args,
+    ['-p', '--model', 'sonnet', '--permission-mode', 'accept-edits', '--', prompt]);
+  assert.deepEqual(buildHarnessCommand({ id: 'd', harness: 'devin' }, prompt, cwd, { unsafeAutoApprove: true }).args,
+    ['-p', '--permission-mode', 'dangerous', '--', prompt]);
 });
 
 test('weighted round-robin spreads assignments smoothly and rejects invalid ratios', () => {
@@ -193,6 +197,7 @@ test('agent configuration uses XDG, round-trips, and rejects unknown targets', a
   assert.equal(isAgentEffort('xhigh'), true);
   assert.equal(isAgentEffort('ultra'), false);
   assert.equal(isAgentHarness('build'), true);
+  assert.equal(isAgentHarness('devin'), true);
   assert.equal(isAgentHarness('toString'), false);
   assert.equal(await loadAgentRoutingConfig(path), undefined);
   const config = {

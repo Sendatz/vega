@@ -290,6 +290,7 @@ test('Phase 5 init and install link every skill and install hooks without MCP re
     '.grok': ['hooks/svega.json', /PreToolUse/],
     '.gemini': ['settings.json', /BeforeTool/],
     '.codeium/windsurf': ['hooks.json', /pre_run_command[\s\S]*pre_write_code/],
+    '.config/devin': ['config.json', /PreToolUse/],
   } satisfies Record<string, readonly [string, RegExp]>;
   for (const [directory, [hook, event]] of Object.entries(installed)) {
     await checkSkillLinks(join(home, directory, 'skills'));
