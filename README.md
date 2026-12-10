@@ -20,7 +20,7 @@ Check changes → record an independent review → check whether the PR can merg
 
 - **Outside the working tree.** Vega keeps its configuration in `~/.config/svega` (or `$XDG_CONFIG_HOME/svega`) and its caches, worktrees, locks, and evidence in `~/.cache/svega` (or `SVEGA_CACHE_DIR`). Approved project commands write wherever their execution environment permits.
 - **Layered rule sets.** Rules resolve from general to specific: `personal → org → team → product → project → repo`. Rules marked `enforce: "locked"` in shared rule sets cannot be overridden or disabled by repository settings.
-- **Optional integrations.** Core features require only **Node.js 22+ and Git**. Coding-tool integrations support **Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode, Grok Build, and T3** with skills, native hooks, and an on-demand CLI (an MCP server is optional). Worktree managers (Git worktrees, Orca, T3, Conductor, Superset, Vibe Kanban) and `pstack` are optional.
+- **Optional integrations.** Core features require only **Node.js 22+ and Git**. Coding-tool integrations support **Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode, Grok Build, Devin CLI, and T3** with skills, native hooks, and an on-demand CLI (an MCP server is optional). Worktree managers (Git worktrees, Orca, T3, Conductor, Superset, Vibe Kanban) and `pstack` are optional.
 
 ---
 
@@ -57,7 +57,7 @@ svega check                  # run static checks on your current changes
 /svega Search shows a blank screen when there are no results. Reproduce and fix it.
 ```
 
-On **Claude Code**, **Codex**, and **Gemini CLI**, `svega init` registers a read-only `SessionStart` hook (`svega hook session-start <tool>`). When a repository uses only built-in checks, it prints a one-line setup reminder. When project commands await approval, it points to `svega trust status`. Once configured (or outside Git), it stays quiet unless an upgrade notice applies. Set `SVEGA_SESSION_REMINDER=off` (or the legacy `SVEGA_SESSION_NUDGE=off`) to disable session-start reminders.
+On **Claude Code**, **Codex**, **Gemini CLI**, and **Devin CLI**, `svega init` registers a read-only `SessionStart` hook (`svega hook session-start <tool>`). When a repository uses only built-in checks, it prints a one-line setup reminder. When project commands await approval, it points to `svega trust status`. Once configured (or outside Git), it stays quiet unless an upgrade notice applies. Set `SVEGA_SESSION_REMINDER=off` (or the legacy `SVEGA_SESSION_NUDGE=off`) to disable session-start reminders.
 
 ### Upgrading from an older version
 

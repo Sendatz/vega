@@ -405,7 +405,7 @@ const commands = {
     group: 'advanced',
   },
   hook: {
-    usage: '<claude|codex|cursor|build|gemini> | session-start <claude|codex|gemini>',
+    usage: '<claude|codex|cursor|build|gemini|devin> | session-start <claude|codex|gemini|devin>',
     options: {},
     summary: 'Coding-tool hook callback entry point.',
     group: 'advanced',
@@ -4794,7 +4794,8 @@ function resolvePullRequestViaGh(
 async function hookSessionStart(args: Invocation): Promise<number> {
   const stdout = args.io.stdout ?? process.stdout;
   const rawHarness = args.positionals[1];
-  const validHarness: SessionStartHarness | undefined = rawHarness === 'claude' || rawHarness === 'codex' || rawHarness === 'gemini'
+  const validHarness: SessionStartHarness | undefined = rawHarness === 'claude' || rawHarness === 'codex'
+    || rawHarness === 'gemini' || rawHarness === 'devin'
     ? rawHarness
     : undefined;
   const emit = (line: string | undefined): 0 => {
@@ -4859,7 +4860,11 @@ async function hookSessionStart(args: Invocation): Promise<number> {
 
 async function hook(args: Invocation): Promise<number> {
   if (args.positionals[0] === 'session-start') return hookSessionStart(args);
-  const harness = choose(required(args.positionals[0], 'Hook harness'), ['claude', 'codex', 'cursor', 'build', 'gemini'], 'Hook harness');
+  const harness = choose(
+    required(args.positionals[0], 'Hook harness'),
+    ['claude', 'codex', 'cursor', 'build', 'gemini', 'devin'],
+    'Hook harness',
+  );
   const stdout = args.io.stdout ?? process.stdout;
   const stderr = args.io.stderr ?? process.stderr;
   try {

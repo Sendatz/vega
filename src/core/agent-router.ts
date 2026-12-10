@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 
-export type AgentHarness = 'claude' | 'codex' | 'opencode' | 'cursor' | 'build' | 'gemini';
+export type AgentHarness = 'claude' | 'codex' | 'opencode' | 'cursor' | 'build' | 'gemini' | 'devin';
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export type CostTier = 'low' | 'medium' | 'high';
 
@@ -77,6 +77,7 @@ const harnessBinaries: Readonly<Record<AgentHarness, string>> = {
   cursor: 'cursor-agent',
   build: 'grok',
   gemini: 'gemini',
+  devin: 'devin',
 };
 
 export function isAgentHarness(value: unknown): value is AgentHarness {
@@ -139,6 +140,13 @@ export function buildHarnessCommand(
       break;
     case 'gemini':
       args = [...modelArgs, '--approval-mode', unsafeAutoApprove ? 'yolo' : 'auto_edit', `--prompt=${prompt}`];
+      break;
+    case 'devin':
+      args = [
+        '-p', ...modelArgs,
+        '--permission-mode', unsafeAutoApprove ? 'dangerous' : 'accept-edits',
+        ...positionalPrompt,
+      ];
       break;
   }
   return { command, args, cwd };

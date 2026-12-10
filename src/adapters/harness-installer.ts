@@ -12,8 +12,8 @@ import type { HarnessStatus, SupportedHarness } from '../types.js';
 
 export type { HarnessStatus, SupportedHarness };
 
-export const ALL_HARNESSES: readonly SupportedHarness[] = ['opencode', 'claude', 'codex', 'cursor', 'build', 'gemini', 'windsurf', 't3'];
-export const SESSION_START_HARNESSES = ['claude', 'codex', 'gemini'] as const;
+export const ALL_HARNESSES: readonly SupportedHarness[] = ['opencode', 'claude', 'codex', 'cursor', 'build', 'gemini', 'windsurf', 'devin', 't3'];
+export const SESSION_START_HARNESSES = ['claude', 'codex', 'gemini', 'devin'] as const;
 export type SessionStartHarness = typeof SESSION_START_HARNESSES[number];
 
 const sessionStartSet: ReadonlySet<SupportedHarness> = new Set(SESSION_START_HARNESSES);
@@ -32,6 +32,7 @@ function harnessRoots(homeDir: string | undefined, env: NodeJS.ProcessEnv): Reco
     build: join(home, '.grok'),
     gemini: join(resolve(env.GEMINI_CLI_HOME || home), '.gemini'),
     windsurf: join(home, '.codeium', 'windsurf'),
+    devin: join(env.XDG_CONFIG_HOME || join(home, '.config'), 'devin'),
     t3: join(home, '.t3'),
   };
 }
@@ -84,10 +85,11 @@ type HookConfig =
   | { readonly kind: 'plugin'; readonly harness: 'opencode'; readonly path: string; readonly content: string };
 
 const agentMatcher = 'Bash|Shell|Edit|Write|MultiEdit|NotebookEdit|apply_patch';
+const devinMatcher = 'exec|edit|write|create_file|delete_file|apply_patch|Bash|Edit|Write|MultiEdit';
 const providerHarnesses = ['claude', 'codex', 'cursor', 'build'] as const;
 type HookOwner = 'direct' | 't3';
 
-const validHookTargets = new Set(['claude', 'codex', 'cursor', 'build', 'gemini']);
+const validHookTargets = new Set(['claude', 'codex', 'cursor', 'build', 'gemini', 'devin']);
 const openCodePluginPattern = /^import \{ spawnSync \} from 'node:child_process';[\s\S]*?const result = spawnSync\(("(?:[^"\\]|\\.)*"), \['hook', 'claude'\], \{/;
 
 export function resolveDefaultSvegaBin(svegaRoot: string, invokedScript: string | undefined = process.argv[1]): string {
@@ -299,6 +301,13 @@ function hookConfig(harness: SupportedHarness, root: string, bin: string): HookC
       return {
         kind: 'json', harness, path: join(root, 'hooks.json'),
         events: ['pre_run_command', 'pre_write_code'].map((event) => ({ event, entry: { command, show_output: true } })),
+      };
+    case 'devin':
+      return {
+        kind: 'json',
+        harness,
+        path: join(root, 'config.json'),
+        events: [grouped('PreToolUse', devinMatcher), ...sessionStartEvents],
       };
     case 't3':
       return undefined;

@@ -32,6 +32,12 @@ test('normalizes shell and write hook payloads from all five bridge harnesses', 
   assert.deepEqual(parseHookPayload('gemini', JSON.stringify({
     tool_name: 'replace', tool_input: { file_path: 'src/index.ts' },
   })), { kind: 'write', filePath: 'src/index.ts' });
+  assert.deepEqual(parseHookPayload('devin', JSON.stringify({
+    tool_name: 'exec', tool_input: { command: 'git status' }, cwd: '/checkout',
+  })), { kind: 'bash', command: 'git status', cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('devin', JSON.stringify({
+    tool_name: 'create_file', tool_input: { file_path: 'src/new.ts' }, cwd: '/checkout',
+  })), { kind: 'write', filePath: 'src/new.ts', cwd: '/checkout' });
   assert.equal(parseHookPayload('claude', '{"tool_name":"Read","tool_input":{"file_path":"file"}}'), undefined);
   assert.equal(parseHookPayload('claude', '{'), undefined);
 });
@@ -110,6 +116,7 @@ test('writes blocking output using each hook protocol and returns its exit statu
     ['cursor', 'permission', 'deny'],
     ['build', 'decision', 'deny'],
     ['gemini', 'decision', 'deny'],
+    ['devin', '', undefined],
   ] as const;
   for (const [harness, field, value] of cases) {
     const raw = '{"tool_name":"Bash","tool_input":{"command":"git push --force"}}';
@@ -144,7 +151,7 @@ test('detects harnesses by their user configuration and honors directory overrid
     mkdir(join(home, '.claude')), mkdir(env.CODEX_HOME), mkdir(join(env.GEMINI_CLI_HOME, '.gemini'), { recursive: true }),
     mkdir(join(env.XDG_CONFIG_HOME, 'opencode'), { recursive: true }), mkdir(join(home, '.t3')),
   ]);
-  assert.equal(ALL_HARNESSES.length, 8);
+  assert.equal(ALL_HARNESSES.length, 9);
   assert.deepEqual(await detectInstalledHarnesses(home, env), ['opencode', 'codex', 'gemini', 't3']);
   await mkdir(env.CLAUDE_CONFIG_DIR);
   assert.deepEqual(await detectInstalledHarnesses(home, env), ['opencode', 'claude', 'codex', 'gemini', 't3']);
@@ -156,14 +163,15 @@ test('detects Windows harness shims before a user configuration exists', async (
   await mkdir(bin);
   await writeFile(join(bin, 'cursor-agent.CMD'), '');
   await writeFile(join(bin, 'claude.COM'), '');
+  await writeFile(join(bin, 'devin.CMD'), '');
   const platform = process.platform;
   t.after(() => Object.defineProperty(process, 'platform', { value: platform }));
   Object.defineProperty(process, 'platform', { value: 'win32' });
   const env = { Path: `"${bin}"`, PATHEXT: '.COM;.CMD' };
 
-  assert.deepEqual(detectInstalledHarnesses(home, env), ['claude', 'cursor']);
+  assert.deepEqual(detectInstalledHarnesses(home, env), ['claude', 'cursor', 'devin']);
   assert.deepEqual(inspectHarnessStatuses({ homeDir: home, env, svegaRoot: home })
-    .filter(({ detected }) => detected).map(({ harness }) => harness), ['claude', 'cursor']);
+    .filter(({ detected }) => detected).map(({ harness }) => harness), ['claude', 'cursor', 'devin']);
 });
 
 test('round-trips hooks and skills across all harnesses without touching existing settings', async (t) => {
@@ -211,7 +219,7 @@ test('round-trips hooks and skills across all harnesses without touching existin
   await installHarnesses(options);
   await installHarnesses(options);
   const statuses = await inspectHarnessStatuses(options);
-  assert.equal(statuses.length, 8);
+  assert.equal(statuses.length, 9);
   for (const status of statuses) {
     assert.equal(status.hookInstalled, true, status.harness);
     assert.equal(status.skillsInstalled, status.harness === 'claude' ? skills.length - 1 : skills.length);
@@ -675,8 +683,8 @@ test('executionSpawn produces the three exact route instructions', () => {
   );
 });
 
-test('installer registers SessionStart only for claude, codex, and gemini and restores pre-existing files byte-identically', async (t) => {
-  assert.deepEqual([...SESSION_START_HARNESSES], ['claude', 'codex', 'gemini']);
+test('installer registers SessionStart only for claude, codex, gemini, and devin and restores pre-existing files byte-identically', async (t) => {
+  assert.deepEqual([...SESSION_START_HARNESSES], ['claude', 'codex', 'gemini', 'devin']);
   const home = await fixture(t);
   const svegaRoot = join(home, 'bundle');
   for (const skill of ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve']) {
@@ -696,7 +704,7 @@ test('installer registers SessionStart only for claude, codex, and gemini and re
 
   const statuses = inspectHarnessStatuses(options);
   for (const status of statuses) {
-    if (status.harness === 'claude' || status.harness === 'codex' || status.harness === 'gemini') {
+    if (status.harness === 'claude' || status.harness === 'codex' || status.harness === 'gemini' || status.harness === 'devin') {
       assert.equal(status.sessionStartInstalled, true, status.harness);
       assert.ok(status.hookPath !== undefined);
       const parsed = JSON.parse(await readFile(status.hookPath, 'utf8'));
@@ -725,11 +733,15 @@ test('renderSessionStart, parseSessionStartCwd, renderHookVerdict, and scopePoli
   const line = 'Vega: no Policy Pack applies here. The gate covers only built-in checks. Type /svega to set one up.';
   assert.equal(renderSessionStart('claude', undefined), undefined);
   assert.equal(renderSessionStart('codex', undefined), undefined);
+  assert.equal(renderSessionStart('devin', undefined), undefined);
   assert.equal(renderSessionStart('gemini', undefined), '{}');
   assert.deepEqual(JSON.parse(renderSessionStart('claude', line) ?? ''), {
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: line },
   });
   assert.deepEqual(JSON.parse(renderSessionStart('codex', line) ?? ''), {
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: line },
+  });
+  assert.deepEqual(JSON.parse(renderSessionStart('devin', line) ?? ''), {
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: line },
   });
   assert.deepEqual(JSON.parse(renderSessionStart('gemini', line) ?? ''), {
@@ -751,6 +763,9 @@ test('renderSessionStart, parseSessionStartCwd, renderHookVerdict, and scopePoli
   };
   assert.equal(renderHookVerdict('claude', blockVerdict).stdout, undefined);
   assert.match(renderHookVerdict('claude', blockVerdict).stderr ?? '', /landing\/required/);
+  assert.equal(renderHookVerdict('devin', blockVerdict).stdout, undefined);
+  assert.equal(renderHookVerdict('devin', blockVerdict).exitCode, 2);
+  assert.match(renderHookVerdict('devin', blockVerdict).stderr ?? '', /landing\/required/);
   assert.equal(JSON.parse(renderHookVerdict('cursor', blockVerdict).stdout ?? '').permission, 'deny');
   assert.equal(JSON.parse(renderHookVerdict('gemini', blockVerdict).stdout ?? '').decision, 'deny');
 
@@ -1140,4 +1155,105 @@ export const Svega = async ({ directory }) => ({
   assert.equal(afterInspect?.hookInstalled, true);
   assert.equal(afterInspect?.hookDriftReasons?.length ?? 0, 0);
   assert.equal(afterInspect?.hookConflicts?.length ?? 0, 0);
+});
+
+test('Devin CLI hook bridge parses exec, write, edit, and create_file and blocks force-push', () => {
+  assert.deepEqual(parseHookPayload('devin', JSON.stringify({
+    tool_name: 'exec', tool_input: { command: 'git push --force origin main' }, cwd: '/checkout',
+  })), { kind: 'bash', command: 'git push --force origin main', cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('devin', JSON.stringify({
+    tool_name: 'write', tool_input: { path: 'src/app.ts' }, cwd: '/checkout',
+  })), { kind: 'write', filePath: 'src/app.ts', cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('devin', JSON.stringify({
+    tool_name: 'edit', tool_input: { file_path: 'src/app.ts' }, cwd: '/checkout',
+  })), { kind: 'write', filePath: 'src/app.ts', cwd: '/checkout' });
+  assert.deepEqual(parseHookPayload('devin', JSON.stringify({
+    tool_name: 'create_file', tool_input: { file_path: 'src/new.ts' }, cwd: '/checkout',
+  })), { kind: 'write', filePath: 'src/new.ts', cwd: '/checkout' });
+
+  const blocked = evaluateHookEvent({
+    harness: 'devin',
+    fallbackCwd: '/checkout',
+    rawJson: JSON.stringify({
+      tool_name: 'exec',
+      tool_input: { command: 'git push --force origin main' },
+    }),
+  });
+  assert.equal(blocked.allow, false);
+  assert.equal(blocked.exitCode, 2);
+  assert.equal(blocked.stdout, undefined);
+  assert.match(blocked.stderr ?? '', /core\/no-force-push.*\[locked\]/);
+});
+
+test('Devin CLI detects via config dir and round-trips config.json preserving existing keys', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  const skills = ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve'];
+  for (const skill of skills) {
+    await mkdir(join(bundle, 'skills', skill), { recursive: true });
+    await writeFile(join(bundle, 'skills', skill, 'SKILL.md'), '# Fixture\n');
+  }
+
+  const xdgConfigHome = join(home, 'xdg');
+  const devinRoot = join(xdgConfigHome, 'devin');
+  await mkdir(devinRoot, { recursive: true });
+  const envWithDir = { HOME: home, XDG_CONFIG_HOME: xdgConfigHome, PATH: '' };
+  assert.deepEqual(detectInstalledHarnesses(home, envWithDir), ['devin']);
+
+  const configPath = join(devinRoot, 'config.json');
+  const originalConfig = {
+    version: 3,
+    devin: { telemetry: false },
+    shell: { default: '/bin/zsh' },
+    theme_mode: 'dark',
+    agent: { model: 'default' },
+  };
+  const originalBytes = JSON.stringify(originalConfig, null, 2) + '\n';
+  await writeFile(configPath, originalBytes);
+
+  const options = {
+    homeDir: home,
+    env: envWithDir,
+    svegaRoot: bundle,
+    harnesses: ['devin'] as const,
+    svegaBin: '/opt/svega',
+  };
+
+  await installHarnesses(options);
+  await installHarnesses(options);
+
+  const installedStatus = inspectHarnessStatuses(options).find(({ harness }) => harness === 'devin');
+  assert.equal(installedStatus?.detected, true);
+  assert.equal(installedStatus?.hookInstalled, true);
+  assert.equal(installedStatus?.sessionStartInstalled, true);
+  assert.equal(installedStatus?.hookPath, configPath);
+  assert.equal(installedStatus?.skillsInstalled, skills.length);
+
+  const written = JSON.parse(await readFile(configPath, 'utf8'));
+  assert.equal(written.version, 3);
+  assert.deepEqual(written.devin, originalConfig.devin);
+  assert.deepEqual(written.shell, originalConfig.shell);
+  assert.equal(written.theme_mode, 'dark');
+  assert.deepEqual(written.agent, originalConfig.agent);
+  assert.equal(written.hooks.PreToolUse.length, 1);
+  assert.match(written.hooks.PreToolUse[0].matcher, /\bexec\b/);
+  assert.match(written.hooks.PreToolUse[0].matcher, /\bedit\b/);
+  assert.match(written.hooks.PreToolUse[0].matcher, /\bwrite\b/);
+  assert.equal(written.hooks.PreToolUse[0].hooks[0].command, '/opt/svega hook devin');
+  assert.equal(written.hooks.SessionStart.length, 1);
+  assert.equal(written.hooks.SessionStart[0].matcher, 'startup');
+  assert.equal(written.hooks.SessionStart[0].hooks[0].command, '/opt/svega hook session-start devin');
+
+  assert.equal(await realpath(join(devinRoot, 'skills', 'svega')), await realpath(join(bundle, 'skills', 'svega')));
+  assert.equal(await realpath(join(home, '.agents', 'skills', 'svega')), await realpath(join(bundle, 'skills', 'svega')));
+
+  await uninstallHarnesses(options);
+  assert.equal(await readFile(configPath, 'utf8'), originalBytes);
+  await assert.rejects(readlink(join(devinRoot, 'skills', 'svega')), { code: 'ENOENT' });
+  await assert.rejects(readlink(join(home, '.agents', 'skills', 'svega')), { code: 'ENOENT' });
+
+  const afterUninstall = inspectHarnessStatuses(options).find(({ harness }) => harness === 'devin');
+  assert.equal(afterUninstall?.hookInstalled, false);
+  assert.equal(afterUninstall?.sessionStartInstalled, false);
+  assert.equal(afterUninstall?.skillsInstalled, 0);
 });

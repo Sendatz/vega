@@ -5,18 +5,18 @@ import type { GuardVerdict, ResolvedPolicySet } from '../types.js';
 import { evaluateBashCommand, evaluateWritePath } from '../core/guard-engine.js';
 import { matchWorkspaceScope, type ProjectScopeConfig } from '../core/project-config.js';
 
-export type HookHarness = 'claude' | 'codex' | 'cursor' | 'build' | 'gemini';
-export type SessionStartHarness = 'claude' | 'codex' | 'gemini';
+export type HookHarness = 'claude' | 'codex' | 'cursor' | 'build' | 'gemini' | 'devin';
+export type SessionStartHarness = 'claude' | 'codex' | 'gemini' | 'devin';
 
 export type HookEvent = { readonly cwd?: string } & (
   | { readonly kind: 'bash'; readonly command: string }
   | { readonly kind: 'write'; readonly filePath: string; readonly additionalPaths?: readonly string[] }
 );
 
-const shellTools = new Set(['bash', 'shell', 'exec_command', 'run_shell_command']);
+const shellTools = new Set(['bash', 'shell', 'exec', 'exec_command', 'run_shell_command']);
 const writeTools = new Set([
   'write', 'edit', 'multiedit', 'multi_edit', 'notebookedit', 'str_replace', 'replace', 'write_file',
-  'edit_file', 'apply_patch', 'delete', 'delete_file',
+  'edit_file', 'create_file', 'apply_patch', 'delete', 'delete_file',
 ]);
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -190,6 +190,7 @@ function hookOutput(harness: HookHarness, reason?: string): Pick<HookResult, 'st
       return { stdout: JSON.stringify(reason === undefined ? {} : { decision: 'deny', reason }) };
     case 'claude':
     case 'codex':
+    case 'devin':
       return {};
   }
 }

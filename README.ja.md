@@ -20,7 +20,7 @@
 
 - **作業ツリーの外に保存.** 設定は `~/.config/svega`（または `$XDG_CONFIG_HOME/svega`）、キャッシュ・作業ツリー・ロック・記録は `~/.cache/svega`（または `SVEGA_CACHE_DIR`）に保存します。利用者が承認したプロジェクトコマンドは、その実行環境が許可する範囲へ書き込みを行えます。
 - **共通ルールと適用順.** ルールセットは `personal → org → team → product → project → repo` の順で重ね合わせます。上位の共通ルールで `enforce: "locked"` を指定した項目は、リポジトリ側の設定から上書きや無効化ができません。
-- **任意連携.** 基本機能は **Node.js 22 以上と Git だけ** で動作します。開発ツール連携は **Claude Code・Codex・Cursor・Windsurf・Gemini CLI・OpenCode・Grok Build・T3** に対応しており、スキル・ネイティブフック・CLI を使います（MCP サーバーは不要です）。作業環境の管理ツール（Git worktree・Orca・T3・Conductor・Superset・Vibe Kanban）や `pstack` は任意です。
+- **任意連携.** 基本機能は **Node.js 22 以上と Git だけ** で動作します。開発ツール連携は **Claude Code・Codex・Cursor・Windsurf・Gemini CLI・OpenCode・Grok Build・Devin CLI・T3** に対応しており、スキル・ネイティブフック・CLI を使います（MCP サーバーは不要です）。作業環境の管理ツール（Git worktree・Orca・T3・Conductor・Superset・Vibe Kanban）や `pstack` は任意です。
 
 ---
 
@@ -57,7 +57,7 @@ svega check                  # 現在の変更に静的チェックを実行
 /svega 検索結果が0件のときに画面が空白になります。再現して修正してください。
 ```
 
-**Claude Code**・**Codex**・**Gemini CLI** では、`svega init` が読み取り専用の `SessionStart` フック（`svega hook session-start <tool>`）を登録します。標準チェックのみのリポジトリでは設定の案内を 1 行表示し、承認待ちのプロジェクトコマンドがある場合は `svega trust status` を案内します。設定済みのリポジトリや Git 外では、更新の案内が必要な場合を除き何も表示しません。セッション開始時の案内を止めるには `SVEGA_SESSION_REMINDER=off`（互換用の `SVEGA_SESSION_NUDGE=off` も有効）を設定します。
+**Claude Code**・**Codex**・**Gemini CLI**・**Devin CLI** では、`svega init` が読み取り専用の `SessionStart` フック（`svega hook session-start <tool>`）を登録します。標準チェックのみのリポジトリでは設定の案内を 1 行表示し、承認待ちのプロジェクトコマンドがある場合は `svega trust status` を案内します。設定済みのリポジトリや Git 外では、更新の案内が必要な場合を除き何も表示しません。セッション開始時の案内を止めるには `SVEGA_SESSION_REMINDER=off`（互換用の `SVEGA_SESSION_NUDGE=off` も有効）を設定します。
 
 ### 旧バージョンからのアップデート
 
