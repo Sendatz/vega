@@ -49,7 +49,7 @@ Open the matching file and copy its steps into the todo list before any other ac
 
 ## Worker delegation
 
-Start workers without asking. Use one implementer per task, one independent reviewer per passing commit, and a fresh worker for every retry. Start independent workers in one message.
+Start workers without asking. Use one implementer per task, one independent reviewer per passing commit, and a fresh worker for every retry. Start independent workers in one message. Close or release an orchestrator worker through the orchestrator as soon as its result is collected, a retry supersedes it, or its task stops or merges. Do not leave finished or superseded worker sessions idle.
 
 Follow `execution.spawn` from `svega context --json`. `svega task add` creates the worktree and prints the worker instructions. `svega job-run run` is for noninteractive schedules only. Never start another coding tool CLI from a shell in an interactive session.
 
