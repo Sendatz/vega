@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } 
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { ALL_HARNESSES, computeSkillTreeHash, detectInstalledHarnesses, inspectHarnessStatuses, installHarnesses, resolveDefaultSvegaBin, SESSION_START_HARNESSES, uninstallHarnesses } from './harness-installer.js';
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, executionSpawn, formatOrchestratorStatusText, removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './orchestrators.js';
@@ -997,4 +998,146 @@ test('semantic hook verification detects missing or wrong SessionStart hooks and
 
   await installHarnesses({ ...options, harnesses: ['opencode'] });
   assert.equal(await readFile(openCodePluginPath, 'utf8'), userPlugin);
+});
+
+test('generated OpenCode plugin exports v2 default definition and preserves v1 Svega export', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  for (const name of ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve']) {
+    await mkdir(join(bundle, 'skills', name), { recursive: true });
+    await writeFile(join(bundle, 'skills', name, 'SKILL.md'), `# ${name}\n`);
+  }
+
+  const svegaBin = join(process.cwd(), 'bin', 'svega');
+  await installHarnesses({
+    homeDir: home,
+    env: { XDG_CONFIG_HOME: join(home, '.config') },
+    svegaRoot: bundle,
+    harnesses: ['opencode'],
+    svegaBin,
+  });
+
+  const openCodePluginPath = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
+  const imported: unknown = await import(`${pathToFileURL(openCodePluginPath).href}?t=${Date.now()}`);
+  assert.equal(typeof imported, 'object');
+  assert.ok(imported !== null);
+
+  const mod = imported as {
+    readonly default?: {
+      readonly id?: unknown;
+      readonly setup?: (ctx: {
+        readonly location: { readonly directory: string };
+        readonly tool: {
+          readonly hook: (
+            name: string,
+            handler: (event: { readonly tool: string; readonly input: unknown }) => void,
+          ) => void;
+        };
+      }) => Promise<void>;
+    };
+    readonly Svega?: (opts?: { readonly directory?: string }) => Promise<{
+      readonly 'tool.execute.before'?: (
+        meta: { readonly tool: string },
+        payload: { readonly args: unknown },
+      ) => Promise<void>;
+    }>;
+  };
+
+  assert.equal(mod.default?.id, 'svega-safety');
+  assert.equal(typeof mod.default?.setup, 'function');
+
+  let registeredName: string | undefined;
+  let executeBefore: ((event: { readonly tool: string; readonly input: unknown }) => void) | undefined;
+  await mod.default?.setup?.({
+    location: { directory: process.cwd() },
+    tool: {
+      hook(name, handler) {
+        registeredName = name;
+        executeBefore = handler;
+      },
+    },
+  });
+
+  assert.equal(registeredName, 'execute.before');
+  assert.equal(typeof executeBefore, 'function');
+
+  assert.throws(() => {
+    executeBefore?.({ tool: 'shell', input: { command: 'git push --force' } });
+  }, Error);
+  assert.doesNotThrow(() => {
+    executeBefore?.({ tool: 'shell', input: { command: 'git status' } });
+  });
+  assert.doesNotThrow(() => {
+    executeBefore?.({ tool: 'read', input: { filePath: 'README.md' } });
+  });
+  assert.doesNotThrow(() => {
+    executeBefore?.({ tool: 'shell', input: null });
+  });
+
+  assert.equal(typeof mod.Svega, 'function');
+  const v1 = await mod.Svega?.({ directory: process.cwd() });
+  assert.equal(typeof v1?.['tool.execute.before'], 'function');
+  await assert.rejects(async () => {
+    await v1?.['tool.execute.before']?.({ tool: 'bash' }, { args: { command: 'git push --force' } });
+  }, Error);
+  await assert.doesNotReject(async () => {
+    await v1?.['tool.execute.before']?.({ tool: 'bash' }, { args: { command: 'git status' } });
+  });
+});
+
+test('inspectHarnessStatuses flags legacy v1-only svega-safety.js as drifted and installHarnesses upgrades it in-place', async (t) => {
+  const home = await fixture(t);
+  const bundle = join(home, 'bundle');
+  for (const name of ['svega', 'svega-help', 'svega-pack', 'svega-verify', 'svega-autopilot', 'svega-evolve']) {
+    await mkdir(join(bundle, 'skills', name), { recursive: true });
+    await writeFile(join(bundle, 'skills', name, 'SKILL.md'), `# ${name}\n`);
+  }
+
+  const openCodePluginPath = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
+  await mkdir(join(home, '.config', 'opencode', 'plugins'), { recursive: true });
+  const legacyV1Plugin = `import { spawnSync } from 'node:child_process';
+
+export const Svega = async ({ directory }) => ({
+  'tool.execute.before': async ({ tool }, { args }) => {
+    if (!['bash', 'write', 'edit', 'apply_patch'].includes(tool)) return;
+    const payload = {
+      tool_name: tool,
+      tool_input: { ...args, command: args.command ?? args.patchText, file_path: args.filePath },
+      cwd: directory
+    };
+    const result = spawnSync("svega", ['hook', 'claude'], {
+      input: JSON.stringify(payload), encoding: 'utf8'
+    });
+    if (result.status !== 0) throw new Error(result.stderr?.trim() || result.error?.message || 'Svega hook failed');
+  }
+});
+`;
+  await writeFile(openCodePluginPath, legacyV1Plugin);
+
+  const options = {
+    homeDir: home,
+    env: { XDG_CONFIG_HOME: join(home, '.config') },
+    svegaRoot: bundle,
+    harnesses: ['opencode'] as const,
+    svegaBin: 'svega',
+  };
+
+  const before = inspectHarnessStatuses(options).find(({ harness }) => harness === 'opencode');
+  assert.equal(before?.hookInstalled, false);
+  assert.ok((before?.hookDriftReasons?.length ?? 0) > 0);
+  assert.equal(before?.hookConflicts?.length ?? 0, 0);
+
+  const afterInstall = (await installHarnesses(options)).find(({ harness }) => harness === 'opencode');
+  assert.equal(afterInstall?.hookInstalled, true);
+  assert.equal(afterInstall?.hookDriftReasons?.length ?? 0, 0);
+  assert.equal(afterInstall?.hookConflicts?.length ?? 0, 0);
+
+  const upgradedContent = await readFile(openCodePluginPath, 'utf8');
+  assert.match(upgradedContent, /export default \{[\s\S]*id: 'svega-safety'[\s\S]*'execute\.before'/);
+  assert.match(upgradedContent, /export const Svega = async/);
+
+  const afterInspect = inspectHarnessStatuses(options).find(({ harness }) => harness === 'opencode');
+  assert.equal(afterInspect?.hookInstalled, true);
+  assert.equal(afterInspect?.hookDriftReasons?.length ?? 0, 0);
+  assert.equal(afterInspect?.hookConflicts?.length ?? 0, 0);
 });

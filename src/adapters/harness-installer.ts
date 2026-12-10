@@ -217,9 +217,9 @@ function isSvegaOpenCodePlugin(content: string | undefined): boolean {
 function isRecognizedSvegaOpenCodePlugin(content: string | undefined): boolean {
   if (content === undefined) return false;
   if (isSvegaOpenCodePlugin(content)) return true;
-  return content.includes('export const Svega =')
-    && content.includes("'tool.execute.before'")
-    && content.includes("['hook', 'claude']");
+  const hasV1Export = content.includes('export const Svega =') && content.includes("'tool.execute.before'");
+  const hasV2Export = content.includes("id: 'svega-safety'") && content.includes("'execute.before'");
+  return (hasV1Export || hasV2Export) && content.includes("['hook', 'claude']");
 }
 
 function quoteShell(value: string): string {
@@ -229,18 +229,37 @@ function quoteShell(value: string): string {
 function openCodePlugin(bin: string): string {
   return `import { spawnSync } from 'node:child_process';
 
-export const Svega = async ({ directory }) => ({
-  'tool.execute.before': async ({ tool }, { args }) => {
-    if (!['bash', 'write', 'edit', 'apply_patch'].includes(tool)) return;
-    const payload = {
-      tool_name: tool,
-      tool_input: { ...args, command: args.command ?? args.patchText, file_path: args.filePath },
-      cwd: directory
-    };
-    const result = spawnSync(${JSON.stringify(bin)}, ['hook', 'claude'], {
-      input: JSON.stringify(payload), encoding: 'utf8'
+function runSvegaHook(tool, args, directory) {
+  if (!['bash', 'shell', 'write', 'edit', 'apply_patch'].includes(tool)) return;
+  const input = args && typeof args === 'object' ? args : {};
+  const payload = {
+    tool_name: tool,
+    tool_input: {
+      ...input,
+      command: input.command ?? input.patchText,
+      file_path: input.filePath ?? input.file_path ?? input.path
+    },
+    cwd: directory ?? input.workdir ?? input.cwd ?? process.cwd()
+  };
+  const result = spawnSync(${JSON.stringify(bin)}, ['hook', 'claude'], {
+    input: JSON.stringify(payload), encoding: 'utf8'
+  });
+  if (result.status !== 0) throw new Error(result.stderr?.trim() || result.error?.message || 'Svega hook failed');
+}
+
+export default {
+  id: 'svega-safety',
+  async setup(ctx) {
+    await ctx.tool.hook('execute.before', (event) => {
+      const directory = typeof ctx?.location === 'string' ? ctx.location : ctx?.location?.directory;
+      runSvegaHook(event?.tool, event?.input, directory);
     });
-    if (result.status !== 0) throw new Error(result.stderr?.trim() || result.error?.message || 'Svega hook failed');
+  }
+};
+
+export const Svega = async ({ directory } = {}) => ({
+  'tool.execute.before': async ({ tool }, { args }) => {
+    runSvegaHook(tool, args, directory);
   }
 });
 `;
