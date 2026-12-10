@@ -8,10 +8,10 @@
 4. Start all independent implementers in one message per Worker delegation: one worktree and one branch each from the target branch. Base a branch on another task only when it directly depends on that task.
 5. Loop on `svega task next` until every task reaches `merged`, terminal `stopped`, or waiting for user approval:
    - `svega task status` and `svega task next` refresh remote branches, CI, and pull request state automatically.
-   - Stalled task → start a fresh implementer from its last commit.
-   - Implementer finished → run `playbooks/change.md` steps 5-7 (`svega task run-checks <id>`, independent reviewer, pull request, `svega task record-review <id>`).
+   - Stalled task → close or release the superseded orchestrator worker, then start a fresh implementer from its last commit.
+   - Implementer finished → close or release the implementer worker through the orchestrator, then run `playbooks/change.md` steps 5-7 (`svega task run-checks <id>`, independent reviewer, pull request, `svega task record-review <id>`). Close or release each reviewer worker once it reports.
    - A diff deletes a test, adds a suppression, or weakens rules → record `--fail`, leave the task open and waiting for approval, and ask the user for `svega pr approve-rule-change`.
-6. When merging was included in the request, run `playbooks/merge-pr.md` for each task in `review-passed`. Otherwise stop at `review-passed`.
+6. When merging was included in the request, run `playbooks/merge-pr.md` for each task in `review-passed`. Otherwise stop at `review-passed`. Close or release any remaining orchestrator worker when a task stops or merges.
 7. Run `svega task status`. When `svega pack find-recurring-issues --json` shows a recurring problem with 2+ occurrences, name it in the reply as the next task.
 
 **Reply:** one row per task (stage, check result, review decision and reviewer, pull request, merge status), merged count, first-review pass rate with denominator, base-failure reproduction rate with denominator, waiting approvals, and every terminal stop with its reason.
