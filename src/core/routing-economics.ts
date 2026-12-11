@@ -47,6 +47,11 @@ function parsedTime({ timestamp }: ModelRunSample): number {
   return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
 }
 
+function fractionNanos({ timestamp }: ModelRunSample): string {
+  const digits = /T[\d:]+\.(\d+)/.exec(timestamp)?.[1] ?? '';
+  return digits.padEnd(9, '0').slice(0, 9);
+}
+
 function billableCost({ costUsd = 0 }: ModelRunSample): number {
   return Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : 0;
 }
@@ -55,7 +60,8 @@ function comparePrecedence(a: ModelRunSample, b: ModelRunSample): number {
   const aTime = parsedTime(a);
   const bTime = parsedTime(b);
   if (aTime !== bTime) return aTime > bTime ? -1 : 1;
-  return compareText(b.timestamp, a.timestamp)
+  return compareText(fractionNanos(b), fractionNanos(a))
+    || compareText(b.timestamp, a.timestamp)
     || compareText(a.targetId, b.targetId)
     || Number(a.passed) - Number(b.passed)
     || billableCost(b) - billableCost(a)

@@ -147,3 +147,14 @@ test('recommendTargetForTask honors custom thresholds and matches economics only
 test('recommendTargetForTask throws on an empty target list', () => {
   assert.throws(() => recommendTargetForTask({ targets: [], economics: [] }), Error);
 });
+
+test('summarizeModelEconomics orders same-millisecond timestamps by sub-millisecond digits', () => {
+  const samples = [
+    sample('1', 'a', { passed: false, timestamp: '2026-01-01T00:00:00.123Z' }),
+    sample('1', 'a', { passed: true, timestamp: '2026-01-01T00:00:00.123456Z' }),
+  ];
+
+  for (const ordered of [samples, [...samples].reverse()]) {
+    assert.equal(summarizeModelEconomics(ordered)[0]?.passedRuns, 1);
+  }
+});
