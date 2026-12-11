@@ -33,6 +33,8 @@ import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from '.
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import type { LandingDiffFile } from './core/landing.js';
+import { partitionTaskWaves } from './core/task-wave-planner.js';
+import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
 import type { ResolvedPullRequest } from './core/landing-guard.js';
 import { acquireLock, releaseLock } from './core/lock.js';
@@ -301,9 +303,10 @@ const commands = {
       + '       svega task merge <id> [--auto-merge] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
-      + '       svega task next',
+      + '       svega task next\n'
+      + '       svega task plan-waves --tasks <file|->',
     options: {
-      bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
+      tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
       base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
       stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, reason: option, note: option,
@@ -4224,9 +4227,46 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
   return 0;
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function parseWaveTask(value: unknown, index: number): WaveTaskInput {
+  const label = `Task ${index + 1}`;
+  if (!isRecord(value)) throw new Error(`${label} must be an object`);
+  const { id, ownedPaths, dependsOn } = value;
+  if (typeof id !== 'string' || !id.trim()) throw new Error(`${label} needs a non-empty string id`);
+  if (!isStringArray(ownedPaths)) throw new Error(`${label} needs ownedPaths as an array of strings`);
+  if (dependsOn !== undefined && !isStringArray(dependsOn)) throw new Error(`${label} needs dependsOn as an array of strings`);
+  return { id, paths: ownedPaths, ...(dependsOn === undefined ? {} : { dependsOn }) };
+}
+
+function parseWaveTasks(text: string): WaveTaskInput[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`Invalid JSON in --tasks input: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const tasks = isRecord(parsed) ? parsed.tasks : parsed;
+  if (!Array.isArray(tasks)) throw new Error('--tasks input must be a JSON array of tasks or { "tasks": [...] }');
+  return tasks.map(parseWaveTask);
+}
+
+async function workPlanWaves(args: Invocation): Promise<number> {
+  const source = required(args.value('tasks'), '--tasks');
+  const text = source === '-'
+    ? await readStreamText(args.io.stdin ?? process.stdin)
+    : await readFile(resolve(args.cwd, source), 'utf8');
+  const waves = partitionTaskWaves(parseWaveTasks(text));
+  const lines = waves.map(({ waveIndex, tasks }) => `Wave ${waveIndex + 1}: ${tasks.map(({ id }) => id).join(', ')}`);
+  args.print({ waves }, lines.join('\n') || 'No tasks to plan');
+  return 0;
+}
+
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves'>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -4240,11 +4280,13 @@ async function work(args: Invocation): Promise<number> {
     stop: 'stop',
     status: 'status',
     next: 'next',
+    'plan-waves': 'plan-waves',
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves');
   }
+  if (action === 'plan-waves') return workPlanWaves(args);
   const state = await workState(args);
   switch (action) {
     case 'add': return workAdd(args, state);
