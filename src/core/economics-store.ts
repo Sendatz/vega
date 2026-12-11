@@ -60,9 +60,11 @@ export function economicsSamplesPath(cacheRoot: string, repoId?: string): string
 }
 
 export async function appendModelRunSample(filePath: string, sample: ModelRunSample): Promise<void> {
-  if (!parseSample(sample)) throw new Error('Invalid model run sample');
+  const validated = parseSample(sample);
+  if (!validated) throw new Error('Invalid model run sample');
+  const line = `${JSON.stringify(validated)}\n`;
   await ensureDir(dirname(filePath));
-  await appendFile(filePath, `${JSON.stringify(sample)}\n`, 'utf8');
+  await appendFile(filePath, line, 'utf8');
 }
 
 export async function readModelRunSamples(filePath: string): Promise<readonly ModelRunSample[]> {

@@ -65,6 +65,17 @@ test('invalid samples are rejected before anything is written', async (context) 
   assert.deepStrictEqual(await readModelRunSamples(path), []);
 });
 
+test('mutating the sample while an append is pending does not change what is persisted', async (context) => {
+  const path = economicsSamplesPath(await temporaryCacheRoot(context));
+  const sample = { ...full, costUsd: 0.25 };
+
+  const pending = appendModelRunSample(path, sample);
+  sample.costUsd = -1;
+  await pending;
+
+  assert.deepStrictEqual(await readModelRunSamples(path), [full]);
+});
+
 test('economicsSamplesPath defaults to the global file and rejects path traversal', () => {
   assert.equal(economicsSamplesPath('cache'), join('cache', 'economics', 'global.jsonl'));
   for (const repoId of ['../evil', 'a/b', '', '.hidden', 'a'.repeat(65)]) {
