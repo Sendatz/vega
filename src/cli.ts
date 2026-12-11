@@ -3691,13 +3691,17 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
           return output.run;
         };
 
+    let gateReport: GateReport | undefined;
     const outcome = await runWorkGate({
       item: claimed,
       headSha,
       baseSha: gateBaseSha,
       policyHash,
       snapshot: () => snapshotTreeSha(worktreeRoot, join(scratchRoot, 'snapshot')),
-      check: () => gate(args, worktreeRoot, gateBaseSha),
+      check: async () => {
+        gateReport = await gate(args, worktreeRoot, gateBaseSha);
+        return gateReport;
+      },
       ...(testMode === undefined ? {} : {
         testModeName: testMode,
         test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
@@ -3752,7 +3756,16 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     const reason = outcome.passed ? 'checks failed' : (outcome.reason ?? outcome.failure.failing.join('; '));
     const failing = outcome.passed ? [] : outcome.failure.failing;
     const nextLine = `fix ${failing.join(', ')}, then run svega task run-checks ${displayId}`;
-    args.print({ item: updated, outcome, next: nextLine }, `Checks failed for ${formatTaskLabel(updated)}: ${reason}\nnext: ${nextLine}`);
+    const fixes = gateReport === undefined ? undefined : formatAgentFixFeedback(gateReport);
+    const fixFeedback = fixes !== undefined && fixes.totalFindings > 0 ? fixes : undefined;
+    args.print(
+      { item: updated, outcome, ...(fixFeedback === undefined ? {} : { fixFeedback }), next: nextLine },
+      [
+        `Checks failed for ${formatTaskLabel(updated)}: ${reason}`,
+        ...(fixFeedback === undefined ? [] : [fixFeedback.prompt]),
+        `next: ${nextLine}`,
+      ].join('\n'),
+    );
     return 1;
   } catch (error) {
     await clearActiveRunSafe(state.storePath, storedId, token);
@@ -4404,7 +4417,7 @@ function commandExecutor(env: NodeJS.ProcessEnv) {
 function gateVerifier(args: Invocation, approvalRoot: string) {
   return async ({ worktreePath, baseSha }: { readonly worktreePath: string; readonly baseSha: string }) => {
     const report = await gate(args, worktreePath, baseSha, false, [], undefined, approvalRoot);
-    return { passed: report.status === 'pass', summary: formatGateReportText(report) };
+    return { passed: report.status === 'pass', summary: formatGateReportText(report), checks: report.checks };
   };
 }
 
