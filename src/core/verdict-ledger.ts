@@ -163,6 +163,7 @@ function removedEntries(before: readonly string[], after: readonly string[]): st
 
 const testFile = /\.(?:test|spec)\.[^/]+$/;
 const suppression = /\beslint-disable\b|@ts-(?:ignore|expect-error|nocheck)\b/;
+const scriptFile = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 const tsconfigFile = /^tsconfig[^/]*\.json$/;
 const policyFile = /^(?:\.svega\.json|svega-pack\.json|\.dependency-cruiser\..+)$/;
 const workflowFile = /^\.github\/workflows\//;
@@ -496,21 +497,68 @@ async function unclassifiedGateChange(
   return { kind: 'gate-config-modified', file, detail: 'Modified gate or CI configuration' };
 }
 
-async function addedLines(worktreeRoot: string, range: string, change: ChangedPath): Promise<string[]> {
+interface AddedLine {
+  readonly number: number;
+  readonly text: string;
+}
+
+async function addedLines(worktreeRoot: string, range: string, change: ChangedPath): Promise<AddedLine[]> {
   if (change.after === undefined) return [];
   const paths = [...new Set([change.before, change.after].filter(isString))];
   const patch = await execGit(worktreeRoot, [
     '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color',
     '--find-renames', '--unified=0', '--output-indicator-new=+', range, '--', ...paths,
   ]);
-  const lines: string[] = [];
-  let inHunk = false;
+  const lines: AddedLine[] = [];
+  let number: number | undefined;
   for (const line of patch.split('\n')) {
-    if (line.startsWith('diff --git ')) inHunk = false;
-    if (line.startsWith('@@ ')) inHunk = true;
-    if (inHunk && line.startsWith('+')) lines.push(line.slice(1));
+    if (line.startsWith('diff --git ')) number = undefined;
+    const hunk = /^@@ -\S+ \+(\d+)/.exec(line)?.[1];
+    if (hunk !== undefined) number = Number(hunk);
+    else if (number !== undefined && line.startsWith('+')) lines.push({ number: number++, text: line.slice(1) });
   }
   return lines;
+}
+
+function commentLines(path: string, source: string): Map<number, string> {
+  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+  const comments = new Map<number, number>();
+  const visit = (node: ts.Node): void => {
+    if (node.kind === ts.SyntaxKind.JsxText || ts.isJSDoc(node)) return;
+    const children = node.getChildren(file);
+    if (children.length > 0) {
+      children.forEach(visit);
+      return;
+    }
+    for (const { pos, end } of [
+      ...ts.getLeadingCommentRanges(source, node.pos) ?? [],
+      ...ts.getTrailingCommentRanges(source, node.pos) ?? [],
+    ]) comments.set(pos, end);
+  };
+  visit(file);
+  const lines = new Map<number, string>();
+  let offset = 0;
+  let number = 1;
+  for (const [pos, end] of [...comments].sort(([left], [right]) => left - right)) {
+    number += source.slice(offset, pos).split('\n').length - 1;
+    offset = pos;
+    for (const [index, text] of source.slice(pos, end).split('\n').entries()) {
+      lines.set(number + index, `${lines.get(number + index) ?? ''} ${text}`);
+    }
+  }
+  return lines;
+}
+
+async function addedDirectives(
+  worktreeRoot: string, range: string, head: string, change: ChangedPath,
+): Promise<string[]> {
+  const candidates = (await addedLines(worktreeRoot, range, change)).filter(({ text }) => suppression.test(text));
+  if (change.after === undefined || candidates.length === 0) return [];
+  const comments = scriptFile.test(change.after)
+    ? commentLines(change.after, await readRevisionFile(worktreeRoot, head, change.after))
+    : undefined;
+  return candidates.flatMap(({ number, text }) =>
+    suppression.exec(comments === undefined ? text : comments.get(number) ?? '')?.[0] ?? []);
 }
 
 export async function detectGateLoosening(
@@ -532,7 +580,7 @@ export async function detectGateLoosening(
       if (modified !== undefined) findings.push(modified);
     }
     if (change.after !== undefined) {
-      const directives = (await addedLines(worktreeRoot, range, change)).flatMap((line) => suppression.exec(line)?.[0] ?? []);
+      const directives = await addedDirectives(worktreeRoot, range, head, change);
       if (directives.length > 0) {
         findings.push({ kind: 'new-suppression', file: change.after, detail: `Added ${[...new Set(directives)].join(', ')}` });
       }
