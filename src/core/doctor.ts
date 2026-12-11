@@ -54,6 +54,7 @@ import { loadBaseline } from './ratchet.js';
 import { SETUP_NEXT_STEP } from './readiness.js';
 import { discoverSkillEcosystem } from './skill-ecosystem.js';
 import { computeWorktreeId, detectStack } from './stack-detector.js';
+import { auditTsconfigStrictness } from './tsconfig-audit.js';
 import { computeConfigHash, evaluateRepoTrust, loadTrustStore } from './trust.js';
 import {
   buildUpgradeReconciliation,
@@ -569,6 +570,24 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
   };
 }
 
+function inspectTsconfigStrictness(worktreeRoot: string, stack: ReturnType<typeof detectStack>): DoctorCheck | undefined {
+  const audit = auditTsconfigStrictness(worktreeRoot);
+  if (stack !== 'node-ts' && !audit.configFound) return undefined;
+  const id = 'tsconfig-strictness';
+  if (audit.configFound && audit.missingFlags.length === 0) {
+    return { id, status: 'ok', message: 'tsconfig.json strictness 100/100 (all strict flags enabled)', details: audit };
+  }
+  if (!audit.configFound) {
+    return { id, status: 'warn', message: 'tsconfig.json not found — strictness 0/100', details: audit };
+  }
+  return {
+    id,
+    status: 'warn',
+    message: `tsconfig.json strictness ${audit.score}/100 — missing: ${audit.missingFlags.join(', ')}`,
+    details: audit,
+  };
+}
+
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const cwd = resolve(options.cwd ?? process.cwd());
   const env = environmentForHome(options.homeDir, options.env ?? process.env);
@@ -814,7 +833,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     remoteUrl,
     env,
   });
-  const checks = modelCheck === undefined ? baseChecks : [...baseChecks, modelCheck];
+  const tsconfigCheck = worktree === undefined ? undefined : inspectTsconfigStrictness(worktreeRoot, stack);
+  const checks = [...baseChecks, modelCheck, tsconfigCheck].filter((result) => result !== undefined);
   const status = checks.some((result) => result.status === 'error') ? 'error'
     : checks.some((result) => result.status === 'warn') ? 'warn' : 'ok';
   return { worktreeRoot, checks, status };

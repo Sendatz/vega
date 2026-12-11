@@ -1083,7 +1083,7 @@ export interface HarnessStatus {
 }
 
 export interface DoctorCheck {
-  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs' | 'models' | 'upgrade';
+  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs' | 'models' | 'upgrade' | 'tsconfig-strictness';
   readonly status: 'ok' | 'warn' | 'error';
   readonly message: string;
   readonly details?: unknown;
