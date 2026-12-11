@@ -51,6 +51,7 @@ import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprin
 import type { BaselineSnapshot } from './core/ratchet.js';
 import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
+import { formatAgentFixFeedback } from './core/agent-fix-feedback.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
@@ -212,8 +213,8 @@ const commands = {
     group: 'repository',
   },
   check: {
-    usage: '[--base <ref>] [--files <file...>] [--full] [--preset <strict|standard|off>]',
-    options: { base: option, files: repeated, full: flag, preset: option },
+    usage: '[--base <ref>] [--files <file...>] [--full] [--preset <strict|standard|off>] [--agent-feedback]',
+    options: { base: option, files: repeated, full: flag, preset: option, 'agent-feedback': flag },
     summary: 'Run static checks on the current changes.',
     group: 'checks',
     primary: true,
@@ -2383,7 +2384,11 @@ async function check(args: Invocation, full = args.flag('full')): Promise<number
   );
   const readiness = readinessFor(repo, resolved, effectivePreset, changedFiles);
   const advisories = uiChangeAdvisories(changedFiles);
-  args.print({ tool: 'svega', ...report, readiness, advisories }, formatGateReportText(report, readiness, advisories));
+  const agentFeedback = args.flag('agent-feedback') ? formatAgentFixFeedback(report) : undefined;
+  args.print(
+    { tool: 'svega', ...report, readiness, advisories, ...(agentFeedback === undefined ? {} : { agentFeedback }) },
+    agentFeedback?.prompt ?? formatGateReportText(report, readiness, advisories),
+  );
   return report.status === 'pass' ? 0 : 1;
 }
 
