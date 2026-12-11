@@ -226,6 +226,7 @@ interface ConsumerApiOptions {
   readonly listedArtifactName?: string;
   readonly artifactListDelayMs?: number;
   readonly paginateArtifactMatch?: boolean;
+  readonly exactArtifactOnFirstPage?: boolean;
   readonly delayedArtifactListPage?: number;
   readonly artifactListPageDelayMs?: number;
   readonly zipDelayMs?: number;
@@ -284,9 +285,10 @@ async function consumerApiFixture(t: TestContext, options: ConsumerApiOptions = 
       const visible = requestedRunId === runId && artifactLists > hiddenArtifactLists;
       const artifactPage = Number(url.searchParams.get('page') ?? '1');
       const fillerArtifacts = Array.from({ length: 100 }, (_, index) => ({ id: artifactId + 1000 + index, name: `unrelated-${index}`, expired: false }));
+      const exactArtifact = { id: artifactId, name: options.listedArtifactName ?? artifactName, expired: false };
       const artifacts = options.paginateArtifactMatch === true && artifactPage === 1
-        ? fillerArtifacts
-        : visible ? [{ id: artifactId, name: options.listedArtifactName ?? artifactName, expired: false }] : [];
+        ? options.exactArtifactOnFirstPage === true && visible ? [exactArtifact, ...fillerArtifacts.slice(0, 99)] : fillerArtifacts
+        : visible ? [exactArtifact] : [];
       const delayMs = artifactPage === options.delayedArtifactListPage
         ? options.artifactListPageDelayMs ?? 0
         : options.artifactListDelayMs ?? 0;
@@ -307,6 +309,82 @@ async function consumerApiFixture(t: TestContext, options: ConsumerApiOptions = 
     }
     jsonResponse(response, 404, { message: 'not found' });
   });
+}
+
+interface RevisionEvidence {
+  readonly runId: number;
+  readonly artifactId: number;
+  readonly zip: Buffer;
+}
+
+function revisionEvidence(run: number, artifact: number, recordMergeSha: string): RevisionEvidence {
+  const record = approvalRecord({
+    mergeSha: recordMergeSha,
+    producerRunId: String(run),
+    producerRunAttempt: String(runAttempt),
+  });
+  return {
+    runId: run,
+    artifactId: artifact,
+    zip: zipSingleFile('approval-record.json', `${JSON.stringify(record, null, 2)}\n`),
+  };
+}
+
+function approvalRun(run: number): Record<string, unknown> {
+  return {
+    id: run,
+    run_attempt: runAttempt,
+    event: 'pull_request_target',
+    path: approvalWorkflowPath,
+    status: 'completed',
+    conclusion: 'success',
+  };
+}
+
+function approvalNameForRun(run: number): string {
+  return `svega-executable-config-approval-pr-${prNumber}-head-${headSha}-run-${run}-attempt-${runAttempt}`;
+}
+
+async function staleThenCurrentApiFixture(t: TestContext, revealCurrentAfterMs?: number) {
+  const stale = revisionEvidence(runId + 100, artifactId + 100, '7'.repeat(40));
+  const current = revisionEvidence(runId + 200, artifactId + 200, mergeSha);
+  const evidence = [stale, current];
+  const started = Date.now();
+  const currentVisible = () => revealCurrentAfterMs === undefined || Date.now() - started >= revealCurrentAfterMs;
+  const api = await apiServer(t, (request, response) => {
+    const url = new URL(request.url ?? '/', 'http://fixture.local');
+    if (request.method === 'GET' && url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
+      const runs = currentVisible() ? [approvalRun(stale.runId), approvalRun(current.runId)] : [approvalRun(stale.runId)];
+      jsonResponse(response, 200, { workflow_runs: runs });
+      return;
+    }
+    const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
+    if (request.method === 'GET' && artifactListMatch !== null) {
+      const requestedRunId = Number(artifactListMatch[1]);
+      const item = evidence.find((entry) => entry.runId === requestedRunId);
+      if (item === undefined || (item.runId === current.runId && !currentVisible())) {
+        jsonResponse(response, 200, { artifacts: [] });
+        return;
+      }
+      jsonResponse(response, 200, {
+        artifacts: [{ id: item.artifactId, name: approvalNameForRun(item.runId), expired: false }],
+      });
+      return;
+    }
+    const zipMatch = /^\/repos\/upstream\/vega\/actions\/artifacts\/(\d+)\/zip$/.exec(url.pathname);
+    if (request.method === 'GET' && zipMatch !== null) {
+      const item = evidence.find((entry) => entry.artifactId === Number(zipMatch[1]));
+      if (item === undefined) {
+        jsonResponse(response, 404, { message: 'not found' });
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/zip' });
+      response.end(item.zip);
+      return;
+    }
+    jsonResponse(response, 404, { message: 'not found' });
+  });
+  return { ...api, staleRunId: stale.runId, currentRunId: current.runId };
 }
 
 interface ConsumerResult {
@@ -481,6 +559,21 @@ test('consumer bounds delayed artifact pagination at the overall deadline', asyn
   assert.equal(api.requests.some((request) => request.url?.includes(`/actions/artifacts/${artifactId}/zip`)), false);
 });
 
+test('consumer evaluates an exact artifact on its page before unrelated later pages', async (t) => {
+  const api = await consumerApiFixture(t, {
+    paginateArtifactMatch: true,
+    exactArtifactOnFirstPage: true,
+    delayedArtifactListPage: 2,
+    artifactListPageDelayMs: 600,
+  });
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '400', '--interval-ms', '10']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /decision=approved/);
+  assert.equal(api.requests.some((request) => request.url?.includes(`/actions/runs/${runId}/artifacts?per_page=100&page=2`)), false);
+  assert.equal(api.requests.some((request) => request.url?.includes(`/actions/artifacts/${artifactId}/zip`)), true);
+});
+
 test('consumer bounds artifact data retrieval at the overall deadline', async (t) => {
   const api = await consumerApiFixture(t, { zipBodyDelayMs: 300 });
   const started = Date.now();
@@ -504,6 +597,16 @@ test('consumer still accepts an exact record when retrieval completes within bud
   assert.match(result.output, new RegExp(`digest=${digest}\n`));
 });
 
+test('consumer lets an artifact transfer use the remaining overall budget', async (t) => {
+  const api = await consumerApiFixture(t, { zipBodyDelayMs: 10_100 });
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '11500', '--interval-ms', '50']);
+  const zipRequests = api.requests.filter((request) => request.url?.includes(`/actions/artifacts/${artifactId}/zip`));
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /decision=approved/);
+  assert.equal(zipRequests.length, 1);
+});
+
 test('absent approval evidence fails closed without releasing a digest', async (t) => {
   const api = await consumerApiFixture(t, { hiddenArtifactLists: 100 });
   const result = await runConsumer(t, api.apiUrl, ['--once']);
@@ -524,14 +627,32 @@ test('an exact denied record is a negative independent decision', async (t) => {
   assert.equal(result.output, '');
 });
 
-test('a record bound to an older merge revision is stale and never approval', async (t) => {
+test('consumer skips stale same-head evidence and accepts the exact revision in a later run', async (t) => {
+  const api = await staleThenCurrentApiFixture(t);
+  const result = await runConsumer(t, api.apiUrl, ['--once']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${api.currentRunId}`));
+  assert.match(result.output, /decision=approved\n/);
+});
+
+test('consumer keeps polling past stale evidence until the exact revision appears', async (t) => {
+  const api = await staleThenCurrentApiFixture(t, 120);
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '1000', '--interval-ms', '10']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${api.currentRunId}`));
+  assert.match(result.output, /decision=approved\n/);
+});
+
+test('a record bound to an older merge revision is inapplicable and never approval', async (t) => {
   const api = await consumerApiFixture(t, {
     record: approvalRecord({ mergeSha: '7'.repeat(40) }),
   });
   const result = await runConsumer(t, api.apiUrl, ['--once']);
 
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /merge|stale|mismatch/i);
+  assert.match(result.stderr, /missing|absent|no approval/i);
   assert.equal(result.output, '');
 });
 

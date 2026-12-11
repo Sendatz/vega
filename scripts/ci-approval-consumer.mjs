@@ -18,6 +18,7 @@ const maximumArtifactBytes = 5 * 1024 * 1024;
 
 class PendingEvidence extends Error {}
 class RejectedEvidence extends Error {}
+class InapplicableEvidence extends Error {}
 
 function remainingMilliseconds(deadline, label) {
   const remaining = deadline - Date.now();
@@ -70,7 +71,7 @@ async function fetchResponse(url, token, deadline) {
     'x-github-api-version': '2022-11-28',
   };
   if (token !== undefined && token.trim() !== '') headers.authorization = `Bearer ${token}`;
-  const budget = Math.min(10_000, remainingMilliseconds(deadline, 'GitHub API request'));
+  const budget = remainingMilliseconds(deadline, 'GitHub API request');
   let response;
   try {
     response = await fetch(url, { headers, signal: AbortSignal.timeout(budget) });
@@ -209,18 +210,6 @@ function artifactPrefix(prNumber, headSha) {
   return `svega-executable-config-approval-pr-${prNumber}-head-${headSha}-run-`;
 }
 
-async function listRunArtifacts({ apiUrl, token, owner, repo, runId, deadline }) {
-  const artifacts = [];
-  for (let page = 1; ; page += 1) {
-    const url = `${apiUrl}/repos/${owner}/${repo}/actions/runs/${runId}/artifacts?per_page=100&page=${page}`;
-    const value = await fetchJson(url, token, deadline);
-    if (!isRecord(value) || !Array.isArray(value.artifacts)) throw new RejectedEvidence('workflow artifact list response was malformed');
-    artifacts.push(...value.artifacts);
-    if (value.artifacts.length < 100) return artifacts;
-    if (Date.now() >= deadline) throw new PendingEvidence('workflow artifact pagination reached the bounded waiting cutoff');
-  }
-}
-
 function expectedRunArtifactName(intended, run) {
   return approvalArtifactName({
     pullRequestNumber: intended.prNumber,
@@ -231,11 +220,19 @@ function expectedRunArtifactName(intended, run) {
 }
 
 async function selectRunArtifact(context, intended, run, prefix, deadline) {
-  const artifacts = await listRunArtifacts({ ...context, runId: run.id, deadline });
   const expectedName = expectedRunArtifactName(intended, run);
-  const named = artifacts.filter((artifact) => isRecord(artifact) && typeof artifact.name === 'string');
-  return named.find((artifact) => artifact.name === expectedName)
-    ?? named.find((artifact) => artifact.name.startsWith(prefix));
+  let fallback;
+  for (let page = 1; ; page += 1) {
+    const url = `${context.apiUrl}/repos/${context.owner}/${context.repo}/actions/runs/${run.id}/artifacts?per_page=100&page=${page}`;
+    const value = await fetchJson(url, context.token, deadline);
+    if (!isRecord(value) || !Array.isArray(value.artifacts)) throw new RejectedEvidence('workflow artifact list response was malformed');
+    const named = value.artifacts.filter((artifact) => isRecord(artifact) && typeof artifact.name === 'string');
+    const exact = named.find((artifact) => artifact.name === expectedName);
+    if (exact !== undefined) return exact;
+    fallback ??= named.find((artifact) => artifact.name.startsWith(prefix));
+    if (value.artifacts.length < 100) return fallback;
+    if (Date.now() >= deadline) throw new PendingEvidence('workflow artifact pagination reached the bounded waiting cutoff');
+  }
 }
 
 function nested(value, key, label) {
@@ -290,9 +287,6 @@ function validateEvidenceRecord(recordValue, intended, artifact, run, actualInpu
   }
   const head = nested(pullRequest, 'head', 'pull request head');
   if (head.sha !== intended.headSha) throw new RejectedEvidence('approval artifact head SHA does not match the intended head revision');
-  if (pullRequest.mergeSha !== intended.mergeSha) {
-    throw new RejectedEvidence(`approval artifact is stale or mismatched: merge revision ${String(pullRequest.mergeSha)} is not the tested merge ${intended.mergeSha}`);
-  }
   const executable = nested(record, 'executableConfig', 'executable config');
   const authorization = nested(record, 'authorization', 'authorization');
   const producer = nested(record, 'producer', 'producer');
@@ -320,6 +314,9 @@ function validateEvidenceRecord(recordValue, intended, artifact, run, actualInpu
   }
   if (!isSha256(executable.configHash)) throw new RejectedEvidence('approval artifact executable-config digest is missing or malformed');
   if (authorization.variable !== approvalVariable) throw new RejectedEvidence('approval artifact authorization variable does not match the executable-config approval variable');
+  if (pullRequest.mergeSha !== intended.mergeSha) {
+    throw new InapplicableEvidence(`approval artifact is stale or mismatched: merge revision ${String(pullRequest.mergeSha)} is not the tested merge ${intended.mergeSha}`);
+  }
   validateTestedRevisionInputs(executable, actualInputs);
   if (record.decision === 'denied') {
     throw new RejectedEvidence(`independent executable-config approval was denied (${String(record.reason ?? 'no reason recorded')})`);
@@ -373,7 +370,11 @@ async function scanOnce(context, intended, deadline) {
       requiredApiNumber(run.run_attempt, 'attempt');
       const artifact = await selectRunArtifact(context, intended, run, prefix, deadline);
       if (artifact !== undefined) {
-        return { ...(await evaluateArtifact(context, intended, run, artifact, deadline)), runId: run.id, runAttempt: run.run_attempt, artifactName: artifact.name };
+        try {
+          return { ...(await evaluateArtifact(context, intended, run, artifact, deadline)), runId: run.id, runAttempt: run.run_attempt, artifactName: artifact.name };
+        } catch (error) {
+          if (!(error instanceof InapplicableEvidence)) throw error;
+        }
       }
     }
     if (value.workflow_runs.length < 100) return undefined;
