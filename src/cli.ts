@@ -53,6 +53,7 @@ import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatAgentFixFeedback } from './core/agent-fix-feedback.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
+import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
@@ -288,7 +289,7 @@ const commands = {
   task: {
     usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--model <m>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
-      + '       svega task run-checks <id> [--test-mode <name>]\n'
+      + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
       + '       svega task check-merge <id> [--stacked] [--trunk <ref>]\n'
       + '       svega task merge <id> [--auto-merge] [--trunk <ref>]\n'
@@ -297,7 +298,7 @@ const commands = {
       + '       svega task next',
     options: {
       bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
-      base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option,
+      base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
       stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, reason: option, note: option,
     },
@@ -3436,8 +3437,21 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
   }
 }
 
+async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) {
+  const numstat = await execGit(worktreeRoot, ['diff', '--numstat', `${baseSha}..${headSha}`]);
+  const changedFiles: string[] = [];
+  let changedLineCount = 0;
+  for (const row of numstat.split('\n').filter(Boolean)) {
+    const [added, deleted, ...path] = row.split('\t');
+    changedFiles.push(path.join('\t'));
+    changedLineCount += (added === '-' ? 0 : Number(added)) + (deleted === '-' ? 0 : Number(deleted));
+  }
+  return { changedFiles, changedLineCount };
+}
+
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
+  const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
   const { store: reconciledStore } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: rawId });
   const preItem = findWorkItemOrThrow(reconciledStore, rawId);
   const storedId = preItem.id;
@@ -3566,6 +3580,14 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         ...(verifySurface === undefined ? {} : { verifySurface }),
       });
       const nextLine = `svega task record-review ${displayId} --pass --by <reviewer-id> --evidence "<observed result>"`;
+      const scopeReview = evaluateScopeReviewTrigger({
+        taskId: displayId,
+        title: updated.title,
+        ...(updated.contract === undefined ? {} : { expectedResult: updated.contract }),
+        ...await diffSize(worktreeRoot, gateBaseSha, headSha),
+        maxDiffLines,
+      });
+      const advisory = scopeReview.action === 'needs-ai-scope-review' ? scopeReview : undefined;
       const text = [
         `${formatTaskLabel(updated)} · Checks passed (${updated.gate.summary})`,
         '',
@@ -3573,9 +3595,10 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         '',
         kickoff,
         '',
+        ...(advisory === undefined ? [] : [`Scope review advisory (diff exceeded ${maxDiffLines} lines):`, '', advisory.prompt, '']),
         `next: ${nextLine}`,
       ].join('\n');
-      args.print({ item: updated, outcome, kickoff, next: nextLine }, text);
+      args.print({ item: updated, outcome, kickoff, next: nextLine, ...(advisory === undefined ? {} : { scopeReview: advisory }) }, text);
       return 0;
     }
 
