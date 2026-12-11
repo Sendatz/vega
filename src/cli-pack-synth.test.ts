@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -252,4 +252,31 @@ test('pack synth-rule --promote verifies and re-pins every registration of a pac
   });
   const synced = run('sync');
   assert.equal(synced.status, 0, synced.stderr);
+});
+
+test('pack synth-rule --promote rejects a symlinked manifest without touching it', (t) => {
+  const { cwd, home, run, synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  const registered = run('register', pack.manifestPath, '--id', 'manifest-pack');
+  assert.equal(registered.status, 0, registered.stderr);
+  const target = join(cwd, 'shared-manifest.json');
+  renameSync(pack.manifestPath, target);
+  symlinkSync(target, pack.manifestPath);
+  write(passingSamples);
+  const registryPath = join(home, '.config', 'svega', 'packs.json');
+  const before = readFileSync(target, 'utf8');
+  const assertRejected = () => {
+    const pinned = readFileSync(registryPath, 'utf8');
+    const result = synth('--samples', 'samples.json', '--promote', 'pack');
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.match(result.stderr, /is a symbolic link/);
+    assert.ok(lstatSync(pack.manifestPath).isSymbolicLink());
+    assert.equal(readlinkSync(pack.manifestPath), target);
+    assert.equal(readFileSync(target, 'utf8'), before);
+    assert.equal(readFileSync(registryPath, 'utf8'), pinned);
+  };
+
+  assertRejected();
+  writeFileSync(registryPath, JSON.stringify({ version: 1, packs: [] }));
+  assertRejected();
 });

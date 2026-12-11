@@ -1589,6 +1589,7 @@ async function promoteSynthesizedRule(
 ) {
   const packDir = await realpath(resolve(args.cwd, promoteDir));
   const manifestPath = join(packDir, 'svega-pack.json');
+  await assertRegularManifest(manifestPath);
   const root = await repoRoot(args.cwd).catch(() => undefined);
   const registryPath = join(args.configDir, 'packs.json');
   const registrations = await loadPackRegistry(registryPath);
@@ -1619,6 +1620,16 @@ async function promoteSynthesizedRule(
   return { promoted: true, manifestPath, sha256, notice };
 }
 
+async function assertRegularManifest(manifestPath: string): Promise<void> {
+  const manifestStat = await lstat(manifestPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') throw new Error(`Missing pack manifest: ${manifestPath}`);
+    throw error;
+  });
+  if (manifestStat.isSymbolicLink()) {
+    throw new Error(`Pack manifest ${manifestPath} is a symbolic link; Vega will not replace it. Promote into the directory that holds the real manifest.`);
+  }
+}
+
 async function findLocalPackRegistration(
   registrations: readonly PackRegistration[],
   packDir: string,
@@ -1644,13 +1655,15 @@ async function findLocalPackPins(
   manifestPath: string,
   baseDir: string,
 ): Promise<readonly LocalPackPin[]> {
+  const canonicalPackDir = await realpath(packDir);
+  const canonicalManifestPath = await realpath(manifestPath);
   const pins: LocalPackPin[] = [];
   for (const registration of registrations) {
     const parsed = parsePackSource(registration.source, baseDir);
     if (parsed.kind !== 'file' && parsed.kind !== 'in-repo') continue;
-    const path = await realpath(parsed.path).catch(() => undefined);
-    if (path === packDir) pins.push({ registration, target: 'directory' });
-    else if (path === manifestPath) pins.push({ registration, target: 'manifest' });
+    const paths = [resolve(parsed.path), await realpath(parsed.path).catch(() => undefined)];
+    if (paths.includes(canonicalPackDir)) pins.push({ registration, target: 'directory' });
+    else if (paths.includes(canonicalManifestPath)) pins.push({ registration, target: 'manifest' });
   }
   return pins;
 }
