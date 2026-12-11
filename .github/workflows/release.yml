@@ -116,11 +116,18 @@ jobs:
             const version = process.env.RELEASE_VERSION;
             const text = readFileSync("CHANGELOG.md", "utf8");
             const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const match = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m").exec(text);
-            if (!match) {
+            const heading = new RegExp(`^## \\[${escaped}\\][^\\n]*\\r?\\n`, "m").exec(text);
+            if (!heading) {
               console.error(`Missing changelog section for ${version}`);
               process.exit(1);
             }
-            writeFileSync("release-notes.md", match[1].trim() + "\n");
+            const rest = text.slice(heading.index + heading[0].length);
+            const next = /^## \[/m.exec(rest);
+            const notes = (next ? rest.slice(0, next.index) : rest).trim();
+            if (!notes) {
+              console.error(`Empty changelog section for ${version}`);
+              process.exit(1);
+            }
+            writeFileSync("release-notes.md", notes + "\n");
           '
           gh release create "${RELEASE_TAG}" --title "${RELEASE_TAG}" --notes-file release-notes.md
