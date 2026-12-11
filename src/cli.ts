@@ -3511,15 +3511,20 @@ async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) 
 async function collectLandingDiffStats(worktreeRoot: string, baseSha: string, headSha: string) {
   const [nameStatus, numstat] = await Promise.all([
     execGit(worktreeRoot, ['diff', '--name-status', '-z', '-M', `${baseSha}..${headSha}`]),
-    execGit(worktreeRoot, ['diff', '--numstat', '-z', `${baseSha}..${headSha}`]),
+    execGit(worktreeRoot, ['diff', '--numstat', '-z', '-M', `${baseSha}..${headSha}`]),
   ]);
   const files: LandingDiffFile[] = [];
   const fields = nameStatus.split('\0').values();
+  const nextPath = (label: string): string => {
+    const path = fields.next().value;
+    if (path === undefined || path.length === 0) throw new Error(`${label} is required`);
+    return path;
+  };
   for (const code of fields) {
     if (code === '') continue;
-    const path = required(fields.next().value, 'Changed path');
+    const path = nextPath('Changed path');
     if (code.startsWith('R')) {
-      files.push({ path: required(fields.next().value, 'Renamed path'), previousPath: path, status: 'renamed' });
+      files.push({ path: nextPath('Renamed path'), previousPath: path, status: 'renamed' });
     } else {
       files.push({ path, status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified' });
     }
@@ -3844,49 +3849,14 @@ async function resolvePrNumberForWork(
   }
 }
 
-async function workLand(
+async function assessWorkLanding(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
-  landAction: 'check-merge' | 'merge' | 'land',
-): Promise<number> {
-  const rawId = required(args.positionals[1], 'Task ID');
-  const stacked = args.flag('stacked');
-  if (landAction === 'merge' && (stacked || args.value('mode') === 'stack')) {
-    throw new Error(`svega task merge does not support --stacked. Preview a dependent PR with: svega task check-merge ${formatTaskDisplayId(rawId)} --stacked`);
-  }
-  const mode = stacked
-    ? 'stack'
-    : landAction === 'merge'
-      ? 'full'
-      : choose(args.value('mode') ?? 'full', ['full', 'stack'], '--mode');
-  const doMerge = landAction === 'merge' || (landAction === 'land' && args.flag('merge'));
-  const mergeQueue = args.flag('auto-merge') || args.flag('merge-queue');
-
-  const { store: reconciledStore, observations, sharedLedger } = await observeAndReconcileAll(args, state, { targetId: rawId });
-  const item = findWorkItemOrThrow(reconciledStore, rawId);
-  const storedId = item.id;
-  const displayId = formatTaskDisplayId(storedId);
-  if (item.stage !== 'review-passed') {
-    const fix = item.stage === 'checks-passed'
-      ? `Run svega task record-review ${displayId} first.`
-      : item.stage === 'in-progress'
-        ? `Run svega task run-checks ${displayId}, then svega task record-review ${displayId}.`
-        : item.stage === 'created' && item.kind === 'bug'
-          ? `Run svega task reproduce ${displayId} -- <failing command> first.`
-          : 'Run svega task status.';
-    throw new Error(`Cannot ${doMerge ? 'merge' : 'check merge for'} ${displayId} in stage ${item.stage}. ${fix}`);
-  }
-
-  const worktreeRoot = await realpath(item.binding.worktreeRoot);
-  const ghExecutor = makeGhExecutor(args.env);
-  const prNumber = await resolvePrNumberForWork(item, worktreeRoot, ghExecutor);
-  if (prNumber === undefined) {
-    const nextLine = `gh pr create --head ${item.binding.branch}`;
-    args.print({ id: storedId, error: `No pull request found for branch ${item.binding.branch}.`, next: nextLine },
-      `No pull request found for branch ${item.binding.branch}.\nnext: ${nextLine}`);
-    return 1;
-  }
-
+  item: Extract<WorkItem, { stage: 'review-passed' }>,
+  worktreeRoot: string,
+  sharedLedger: Awaited<ReturnType<typeof loadSharedVerdictLedger>>,
+  mode: 'full' | 'stack',
+) {
   const previous = findVerdict(sharedLedger.records, item.verdict.prRef);
   const trunk = await trunkSha(worktreeRoot, args.value('trunk'));
   const wtState = { ...state, root: worktreeRoot };
@@ -3925,7 +3895,79 @@ async function workLand(
     protectedPathHits,
     gateLoosening: patch.gateLoosening,
   });
+  return { patch, impact, riskVerdict };
+}
+
+async function workLand(
+  args: Invocation,
+  state: Awaited<ReturnType<typeof workState>>,
+  landAction: 'check-merge' | 'merge' | 'land',
+): Promise<number> {
+  const rawId = required(args.positionals[1], 'Task ID');
+  const stacked = args.flag('stacked');
+  if (landAction === 'merge' && (stacked || args.value('mode') === 'stack')) {
+    throw new Error(`svega task merge does not support --stacked. Preview a dependent PR with: svega task check-merge ${formatTaskDisplayId(rawId)} --stacked`);
+  }
+  const mode = stacked
+    ? 'stack'
+    : landAction === 'merge'
+      ? 'full'
+      : choose(args.value('mode') ?? 'full', ['full', 'stack'], '--mode');
+  const doMerge = landAction === 'merge' || (landAction === 'land' && args.flag('merge'));
+  const mergeQueue = args.flag('auto-merge') || args.flag('merge-queue');
   const riskAutoOnly = args.flag('risk-auto');
+
+  // Runs before reconciliation and PR lookup so that a risk refusal never invokes gh.
+  if (doMerge && riskAutoOnly) {
+    const item = findWorkItemOrThrow(await loadWorkStore(state.storePath), rawId);
+    if (item.stage === 'review-passed') {
+      const worktreeRoot = await realpath(item.binding.worktreeRoot);
+      const sharedLedger = await loadSharedVerdictLedger(state.ledger, state.legacy);
+      const { impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+      if (riskVerdict.decision !== 'auto-merge') {
+        // A refused risk verdict returns before the PR number or executor is used.
+        const result = await executeSafeLanding({
+          repoRoot: worktreeRoot,
+          prNumber: item.pr ?? 0,
+          mode: 'full',
+          impact,
+          executor: makeGhExecutor(args.env),
+          riskAutoOnly,
+          riskVerdict,
+        });
+        const nextLine = 'svega task status';
+        args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+        return 1;
+      }
+    }
+  }
+
+  const { store: reconciledStore, observations, sharedLedger } = await observeAndReconcileAll(args, state, { targetId: rawId });
+  const item = findWorkItemOrThrow(reconciledStore, rawId);
+  const storedId = item.id;
+  const displayId = formatTaskDisplayId(storedId);
+  if (item.stage !== 'review-passed') {
+    const fix = item.stage === 'checks-passed'
+      ? `Run svega task record-review ${displayId} first.`
+      : item.stage === 'in-progress'
+        ? `Run svega task run-checks ${displayId}, then svega task record-review ${displayId}.`
+        : item.stage === 'created' && item.kind === 'bug'
+          ? `Run svega task reproduce ${displayId} -- <failing command> first.`
+          : 'Run svega task status.';
+    throw new Error(`Cannot ${doMerge ? 'merge' : 'check merge for'} ${displayId} in stage ${item.stage}. ${fix}`);
+  }
+
+  const worktreeRoot = await realpath(item.binding.worktreeRoot);
+  const ghExecutor = makeGhExecutor(args.env);
+  const prNumber = await resolvePrNumberForWork(item, worktreeRoot, ghExecutor);
+  if (prNumber === undefined) {
+    const nextLine = `gh pr create --head ${item.binding.branch}`;
+    args.print({ id: storedId, error: `No pull request found for branch ${item.binding.branch}.`, next: nextLine },
+      `No pull request found for branch ${item.binding.branch}.\nnext: ${nextLine}`);
+    return 1;
+  }
+
+  const { patch, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
 
   if (!doMerge) {
     const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -103,7 +103,8 @@ async function reviewedTask(
   await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified');
   writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
 
-  return { run, ghCalls: () => readFileSync(ghLog, 'utf8').trim().split('\n') };
+  const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
+  return { run, ghCalls };
 }
 
 const source = 'export const empty = null;\n';
@@ -205,4 +206,42 @@ test('protected paths match like the write guard and block --risk-auto', async (
   assert.equal(report.result.status, 'blocked');
   assert.deepEqual(report.risk, expected);
   assert.deepEqual(task.ghCalls().filter((call) => call !== 'pr view'), []);
+});
+
+test('merge --risk-auto blocks without invoking gh', async (t) => {
+  const task = await reviewedTask(t, { 'search.js': source }, (worktree) => {
+    writeFiles(worktree, { 'search.js': changedSource });
+  });
+
+  const blocked = await task.run('task', 'merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(blocked.code, 1, `${blocked.stdout}\n${blocked.stderr}`);
+  const { result } = JSON.parse(blocked.stdout);
+  assert.equal(result.status, 'blocked');
+  assert.match(result.reason, /Risk policy \(medium\/human-review\)/);
+  assert.deepEqual(task.ghCalls(), []);
+});
+
+test('a large pure rename counts no changed lines when diff.renames is disabled', async (t) => {
+  const large = Array.from({ length: 151 }, (_, index) => `export const value${index} = ${index};\n`).join('');
+  const task = await reviewedTask(t, { 'large.js': large }, (worktree) => {
+    git(worktree, 'config', 'diff.renames', 'false');
+    git(worktree, 'mv', 'large.js', 'moved.js');
+    writeFiles(worktree, { 'search.test.js': testSource });
+  });
+
+  const preview = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
+  const { risk } = JSON.parse(preview.stdout);
+  assert.equal(risk.tier, 'low');
+  assert.equal(risk.decision, 'auto-merge');
+});
+
+test('check-merge accepts a tracked filename that is a single space', async (t) => {
+  const task = await reviewedTask(t, { 'search.js': source }, (worktree) => {
+    writeFiles(worktree, { ' ': 'space\n', 'search.test.js': testSource });
+  });
+
+  const preview = await task.run('task', 'check-merge', 'task-1', '--json');
+  assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
+  assert.ok(JSON.parse(preview.stdout).risk);
 });
