@@ -1,0 +1,81 @@
+import { appendFile, readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { ensureDir } from './cache.js';
+import type { ModelRunSample } from './routing-economics.js';
+
+const repoIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonBlank(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === 'string';
+}
+
+function isOptionalCost(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+}
+
+function isOptionalAttempt(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === 'number' && Number.isInteger(value) && value >= 0);
+}
+
+function parseSample(value: unknown): ModelRunSample | undefined {
+  if (!isRecord(value)) return undefined;
+  const { runId, targetId, passed, timestamp, costUsd, escalatedFromTargetId, jobId, attempt } = value;
+  if (!isNonBlank(runId) || !isNonBlank(targetId) || !isNonBlank(timestamp) || typeof passed !== 'boolean') {
+    return undefined;
+  }
+  if (!isOptionalCost(costUsd) || !isOptionalAttempt(attempt)) return undefined;
+  if (!isOptionalString(jobId) || !isOptionalString(escalatedFromTargetId)) return undefined;
+  return {
+    runId,
+    targetId,
+    passed,
+    timestamp,
+    ...(costUsd === undefined ? {} : { costUsd }),
+    ...(escalatedFromTargetId === undefined ? {} : { escalatedFromTargetId }),
+    ...(jobId === undefined ? {} : { jobId }),
+    ...(attempt === undefined ? {} : { attempt }),
+  };
+}
+
+function parseLine(line: string): ModelRunSample | undefined {
+  try {
+    return parseSample(JSON.parse(line));
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+export function economicsSamplesPath(cacheRoot: string, repoId?: string): string {
+  if (repoId !== undefined && !repoIdPattern.test(repoId)) throw new Error(`Invalid repository ID: ${repoId}`);
+  return join(cacheRoot, 'economics', `${repoId ?? 'global'}.jsonl`);
+}
+
+export async function appendModelRunSample(filePath: string, sample: ModelRunSample): Promise<void> {
+  if (!parseSample(sample)) throw new Error('Invalid model run sample');
+  await ensureDir(dirname(filePath));
+  await appendFile(filePath, `${JSON.stringify(sample)}\n`, 'utf8');
+}
+
+export async function readModelRunSamples(filePath: string): Promise<readonly ModelRunSample[]> {
+  let content: string;
+  try {
+    content = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+    throw error;
+  }
+  return content
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map(parseLine)
+    .filter((sample) => sample !== undefined);
+}
