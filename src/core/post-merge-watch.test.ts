@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { evaluatePostMergeWatch, type PostMergeCheckRun, type PostMergeWatchInput } from './post-merge-watch.js';
+
+const sha = 'a'.repeat(40);
+
+function inputWith(overrides: Partial<PostMergeWatchInput> = {}): PostMergeWatchInput {
+  return { mergeCommitSha: sha, prNumber: 7, branch: 'main', checks: [], ...overrides };
+}
+
+function completed(name: string, conclusion: string | null): PostMergeCheckRun {
+  return { name, status: 'completed', conclusion };
+}
+
+test('reports healthy when every check completed without a failing conclusion', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [completed('build', 'success'), completed('docs', 'skipped'), completed('lint', 'neutral')],
+  }));
+  assert.equal(verdict.status, 'healthy');
+  assert.deepEqual(verdict.failedChecks, []);
+  assert.equal(verdict.revertBranch, undefined);
+  assert.equal(verdict.revertCommand, undefined);
+});
+
+test('reports pending when there are no checks', () => {
+  const verdict = evaluatePostMergeWatch(inputWith());
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.failedChecks, []);
+});
+
+test('reports pending while a check is in progress', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [completed('build', 'success'), { name: 'e2e', status: 'in_progress', conclusion: null }],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.failedChecks, []);
+});
+
+test('recommends a revert with sorted unique failed checks even while others are still running', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [
+      completed('unit', 'failure'),
+      completed('e2e', 'timed_out'),
+      completed('unit', 'cancelled'),
+      completed('deploy', 'action_required'),
+      completed('boot', 'startup_failure'),
+      completed('build', 'success'),
+      { name: 'slow', status: 'queued', conclusion: null },
+    ],
+  }));
+  assert.equal(verdict.status, 'revert-recommended');
+  assert.deepEqual(verdict.failedChecks, ['boot', 'deploy', 'e2e', 'unit']);
+  assert.equal(verdict.revertBranch, 'svega/revert-pr-7');
+  assert.deepEqual(verdict.revertCommand, ['git', 'revert', '--no-edit', sha]);
+  assert.match(verdict.summary, /PR #7 on main.*boot, deploy, e2e, unit/);
+});
+
+test('accepts 64 character and uppercase commit SHAs', () => {
+  for (const mergeCommitSha of ['b'.repeat(64), 'C'.repeat(40)]) {
+    assert.equal(evaluatePostMergeWatch(inputWith({ mergeCommitSha })).status, 'pending');
+  }
+});
+
+test('throws on an invalid mergeCommitSha', () => {
+  for (const mergeCommitSha of ['', 'abc123', 'g'.repeat(40), 'a'.repeat(41), `${sha}\n`]) {
+    assert.throws(() => evaluatePostMergeWatch(inputWith({ mergeCommitSha })), /mergeCommitSha/);
+  }
+});
+
+test('throws on an invalid prNumber', () => {
+  for (const prNumber of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => evaluatePostMergeWatch(inputWith({ prNumber })), /prNumber/);
+  }
+});
+
+test('throws on an empty branch', () => {
+  for (const branch of ['', '   ']) {
+    assert.throws(() => evaluatePostMergeWatch(inputWith({ branch })), /branch/);
+  }
+});
