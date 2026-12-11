@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { computeDirectorySha256 } from './core/pack-sources.js';
+import { computeDirectorySha256, computeFileSha256 } from './core/pack-sources.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const rule = { id: 'no-console', pattern: 'console.log(', reason: 'Use structured logger' };
@@ -198,4 +198,58 @@ test('pack synth-rule --promote re-pins a registered pack only when it matches i
   assert.equal(JSON.parse(result.stdout).sha256, sha256);
   assert.match(JSON.parse(result.stdout).notice, /Re-pinned registered pack team-pack/);
   assert.ok(registry().includes(sha256));
+});
+
+test('pack synth-rule --promote rejects a drifted standalone manifest registration', (t) => {
+  const { home, run, synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  const registered = run('register', pack.manifestPath, '--id', 'manifest-pack');
+  assert.equal(registered.status, 0, registered.stderr);
+  write(passingSamples);
+  const registry = () => readFileSync(join(home, '.config', 'svega', 'packs.json'), 'utf8');
+
+  writeFileSync(pack.manifestPath, `${pack.read()}\n`);
+  const before = pack.read();
+  const pinned = registry();
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /SHA-256 mismatch for pack manifest-pack/);
+  assert.equal(pack.read(), before);
+  assert.equal(registry(), pinned);
+});
+
+test('pack synth-rule --promote verifies and re-pins every registration of a pack', async (t) => {
+  const { home, run, synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  for (const [source, id] of [[pack.manifestPath, 'manifest-pack'], [pack.dir, 'dir-pack'], [pack.dir, 'dir-alias']] as const) {
+    const registered = run('register', source, '--id', id);
+    assert.equal(registered.status, 0, registered.stderr);
+  }
+  write(passingSamples);
+  const registryPath = join(home, '.config', 'svega', 'packs.json');
+  const registry = () => readFileSync(registryPath, 'utf8');
+  const pins = (): Record<string, string> => Object.fromEntries(
+    (JSON.parse(registry()) as { packs: { id: string; sha256: string }[] }).packs.map(({ id, sha256 }) => [id, sha256]),
+  );
+
+  writeFileSync(join(pack.dir, 'unreviewed.txt'), 'change');
+  const before = pack.read();
+  const pinned = registry();
+  const drifted = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(drifted.status, 1);
+  assert.match(drifted.stderr, /SHA-256 mismatch for pack dir-pack/);
+  assert.equal(pack.read(), before);
+  assert.equal(registry(), pinned);
+
+  rmSync(join(pack.dir, 'unreviewed.txt'));
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 0, result.stderr);
+  const directorySha = await computeDirectorySha256(pack.dir);
+  assert.deepEqual(pins(), {
+    'manifest-pack': await computeFileSha256(pack.manifestPath),
+    'dir-pack': directorySha,
+    'dir-alias': directorySha,
+  });
+  const synced = run('sync');
+  assert.equal(synced.status, 0, synced.stderr);
 });

@@ -44,7 +44,7 @@ import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, fo
 import { buildBootstrapManifest, derivePackId, formatBootstrapText, parseBootstrapState, scanRepository, validatePackId } from './core/pack-bootstrap.js';
 import { migratePackManifest } from './core/pack-migrate.js';
 import { promotePolicyPack } from './core/pack-promote.js';
-import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
+import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
@@ -1592,12 +1592,14 @@ async function promoteSynthesizedRule(
   const root = await repoRoot(args.cwd).catch(() => undefined);
   const registryPath = join(args.configDir, 'packs.json');
   const registrations = await loadPackRegistry(registryPath);
-  const registration = await findLocalPackRegistration(registrations, packDir, root ?? args.cwd);
-  await assertStatePaths(args, registration === undefined ? [manifestPath] : [manifestPath, registryPath]);
+  const pins = await findLocalPackPins(registrations, packDir, manifestPath, root ?? args.cwd);
+  await assertStatePaths(args, pins.length === 0 ? [manifestPath] : [manifestPath, registryPath]);
   if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
-    throw new Error(`In-repo pack ${registration?.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
+    throw new Error(`In-repo pack ${pins[0]?.registration.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
   }
-  if (registration !== undefined) await assertPackMatchesPin(registration, packDir);
+  for (const { registration, target } of pins) {
+    await assertPackMatchesPin(registration, target === 'directory' ? packDir : manifestPath);
+  }
   const rawManifest = await readJsonIfExists(manifestPath);
   if (rawManifest === undefined) throw new Error(`Missing pack manifest: ${manifestPath}`);
   const manifest = validatePolicyPack(rawManifest);
@@ -1608,11 +1610,11 @@ async function promoteSynthesizedRule(
     return { promoted: true, manifestPath, sha256, notice };
   }
   const { sha256 } = await applyPackManifestMigration(
-    args, packDir, manifestPath, registryPath, registrations, registration, validatePolicyPack(updated), root,
+    args, packDir, manifestPath, registryPath, registrations, pins, validatePolicyPack(updated), root,
   );
-  const pinNotice = registration === undefined
+  const pinNotice = pins.length === 0
     ? 'Vega did not trust the new checksum; update any pin that references this pack after reviewing the change.'
-    : `Re-pinned registered pack ${registration.id}. Command trust was not approved; if this pack needs it, review the change and run: svega trust approve`;
+    : `Re-pinned registered pack ${pins.map(({ registration }) => registration.id).join(', ')}. Command trust was not approved; if this pack needs it, review the change and run: svega trust approve`;
   const notice = `Added pattern check ${rule.id} to ${manifestPath}. Pack checksum changed to ${sha256}. ${pinNotice}`;
   return { promoted: true, manifestPath, sha256, notice };
 }
@@ -1631,11 +1633,33 @@ async function findLocalPackRegistration(
   return undefined;
 }
 
-async function assertPackMatchesPin(registration: PackRegistration, packDir: string): Promise<void> {
+interface LocalPackPin {
+  readonly registration: PackRegistration;
+  readonly target: 'directory' | 'manifest';
+}
+
+async function findLocalPackPins(
+  registrations: readonly PackRegistration[],
+  packDir: string,
+  manifestPath: string,
+  baseDir: string,
+): Promise<readonly LocalPackPin[]> {
+  const pins: LocalPackPin[] = [];
+  for (const registration of registrations) {
+    const parsed = parsePackSource(registration.source, baseDir);
+    if (parsed.kind !== 'file' && parsed.kind !== 'in-repo') continue;
+    const path = await realpath(parsed.path).catch(() => undefined);
+    if (path === packDir) pins.push({ registration, target: 'directory' });
+    else if (path === manifestPath) pins.push({ registration, target: 'manifest' });
+  }
+  return pins;
+}
+
+async function assertPackMatchesPin(registration: PackRegistration, path: string): Promise<void> {
   if (registration.sha256 === undefined) {
     throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
   }
-  const currentSha = await computeDirectorySha256(packDir);
+  const currentSha = (await lstat(path)).isDirectory() ? await computeDirectorySha256(path) : await computeFileSha256(path);
   const expectedSha = registration.sha256.toLowerCase();
   if (currentSha !== expectedSha) {
     throw new Error(
@@ -1650,20 +1674,20 @@ async function applyPackManifestMigration(
   manifestPath: string,
   registryPath: string,
   registrations: readonly PackRegistration[],
-  registration: PackRegistration | undefined,
+  pins: readonly LocalPackPin[],
   migratedManifest: PolicyPackManifest,
   repoRootPath: string | undefined,
 ): Promise<{ readonly sha256: string; readonly nextRegistrations: readonly PackRegistration[] }> {
-  const pathsToProtect = registration === undefined ? [manifestPath] : [manifestPath, registryPath];
+  const pathsToProtect = pins.length === 0 ? [manifestPath] : [manifestPath, registryPath];
   await assertStatePaths(args, pathsToProtect);
   if (repoRootPath !== undefined) await assertOutsideAllWorktrees(repoRootPath, ...pathsToProtect);
   if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
-    throw new Error(`In-repo pack ${registration?.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
+    throw new Error(`In-repo pack ${pins[0]?.registration.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
   }
 
   const [prevManifestBytes, prevRegistryBytes] = await Promise.all([
     readBytesIfExists(manifestPath),
-    registration === undefined ? undefined : readBytesIfExists(registryPath),
+    pins.length === 0 ? undefined : readBytesIfExists(registryPath),
   ]);
   let modifiedManifest = false;
   let modifiedRegistry = false;
@@ -1672,13 +1696,16 @@ async function applyPackManifestMigration(
     await writeJsonAtomic(manifestPath, migratedManifest);
     modifiedManifest = true;
     const sha256 = await computeDirectorySha256(packDir);
-    if (registration === undefined) {
+    if (pins.length === 0) {
       return { sha256, nextRegistrations: registrations };
     }
+    const manifestSha256 = await computeFileSha256(manifestPath);
     const now = new Date().toISOString();
-    const nextRegistrations = registrations.map((entry) =>
-      entry.id === registration.id ? { ...entry, sha256, lastSyncedAt: now } : entry,
-    );
+    const nextRegistrations = registrations.map((entry) => {
+      const pin = pins.find(({ registration }) => registration.id === entry.id);
+      if (pin === undefined) return entry;
+      return { ...entry, sha256: pin.target === 'directory' ? sha256 : manifestSha256, lastSyncedAt: now };
+    });
     await assertWritableIfExists(registryPath);
     await savePackRegistry(nextRegistrations, registryPath);
     modifiedRegistry = true;
@@ -1763,7 +1790,8 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
     let sha256: string | undefined;
     if (migrated.changed) {
       const applied = await applyPackManifestMigration(
-        args, packDir, manifestPath, registryPath, registrations, registration, migrated.manifest, root,
+        args, packDir, manifestPath, registryPath, registrations,
+        registration === undefined ? [] : [{ registration, target: 'directory' }], migrated.manifest, root,
       );
       sha256 = applied.sha256;
     }
@@ -1856,7 +1884,8 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
         continue;
       }
       const applied = await applyPackManifestMigration(
-        args, inspected.localPath, manifestPath, registryPath, registrations, inspected.registration, migrated.manifest, root,
+        args, inspected.localPath, manifestPath, registryPath, registrations,
+        [{ registration: inspected.registration, target: 'directory' }], migrated.manifest, root,
       );
       registrations = applied.nextRegistrations;
       results.push({ packId: migrated.packId, changed: true, changes: migrated.changes, sha256: applied.sha256 });
