@@ -14,6 +14,7 @@ import { acquireLock, releaseLock } from '../core/lock.js';
 import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
 import type { TrailEntry } from '../core/outcome-trail.js';
 import { matchesPolicyPattern } from '../core/policy-pack.js';
+import { evaluateTaskScope } from '../core/scope-budget.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
 import type { PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
 import { withoutReceiptSigningKeys } from './generic.js';
@@ -613,6 +614,16 @@ async function missionDiff(job: PreparedMissionJob, treeSha: string): Promise<Mi
   return { baseSha: job.baseSha, changedFiles: changedFiles.sort(), addedLines };
 }
 
+async function missionChangedLineCount(job: PreparedMissionJob, treeSha: string): Promise<number> {
+  const output = await execGit(job.worktreePath, [
+    'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', job.baseSha, treeSha, '--',
+  ]);
+  return output.split('\0').filter(Boolean).reduce((total, row) => {
+    const [added, deleted] = row.split('\t', 2).map((count) => count === '-' ? 0 : Number(count));
+    return total + (added ?? 0) + (deleted ?? 0);
+  }, 0);
+}
+
 async function runGateCommand(
   executor: MissionCommandExecutor, id: string, command: HarnessCommandSpec, env?: NodeJS.ProcessEnv,
 ): Promise<MissionGateCheck> {
@@ -920,12 +931,19 @@ export async function finalizeMissionJob(options: FinalizeMissionJobOptions): Pr
   });
 }
 
+export interface MissionScopeBudget {
+  readonly allowedPaths?: readonly string[];
+  readonly forbiddenPaths?: readonly string[];
+  readonly maxDiffLines?: number;
+}
+
 export interface RunMissionOptions extends Omit<PrepareMissionOptions, 'executionMode'>,
   Omit<MissionGateOptions, keyof MissionJobKey>, Omit<FinalizeMissionJobOptions, keyof MissionJobKey | 'verdict' | 'summary' | 'blockingReasons'> {
   readonly executionMode?: 'headless';
   readonly maxFixRounds?: number;
   readonly parallel?: number;
   readonly jobPaths?: Readonly<Record<string, readonly string[]>>;
+  readonly scopeBudget?: MissionScopeBudget;
 }
 
 export interface MissionAttempt {
@@ -985,6 +1003,14 @@ async function runMissionAttempt(
       const blockingReasons = gate.checks.filter(({ status }) => status !== 'pass').map(({ id, exitCode, summary, stderr, stdout }) =>
         `${id}: ${summary || stderr?.slice(-2000) || stdout?.slice(-2000) || `exit ${exitCode ?? 'unknown'}`}`);
       return { round, builderTargetId, stage, approved: false, summary: 'Deterministic gate failed', blockingReasons, gate };
+    }
+    if (options.scopeBudget !== undefined) {
+      const { changedFiles } = gate.diff;
+      const changedLineCount = await missionChangedLineCount(job, gate.treeSha);
+      const scope = evaluateTaskScope({ changedFiles, changedLineCount, ...options.scopeBudget });
+      if (scope.verdict === 'block') {
+        return { round, builderTargetId, stage, approved: false, summary: 'Mission scope budget exceeded', blockingReasons: scope.reasons, gate };
+      }
     }
     stage = 'verifier';
     const evidence = JSON.stringify({ diff: gate.diff, passedChecks: gate.checks.map(({ id }) => id) });

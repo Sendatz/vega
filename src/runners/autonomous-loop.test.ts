@@ -428,6 +428,26 @@ test('treats a job id naming a prototype key as having no declared paths', async
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
 });
 
+test('blocks changes outside the mission scope budget before invoking the verifier', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const calls: string[] = [];
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, jobs: missionJobs, maxFixRounds: 0,
+    scopeBudget: { allowedPaths: ['allowed.txt'] },
+    gateVerifier: async () => ({ passed: true }),
+    executor: async ({ command, cwd }) => {
+      calls.push(command);
+      if (command === 'codex') await writeFile(join(cwd, 'disallowed.txt'), 'outside\n');
+      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
+    },
+  });
+  assert.equal(report.status, 'fail');
+  assert.deepEqual(report.jobs[0]?.attempts.map(({ stage, summary, blockingReasons }) => ({ stage, summary, blockingReasons })), [
+    { stage: 'gate', summary: 'Mission scope budget exceeded', blockingReasons: ['disallowed.txt: not-allowed'] },
+  ]);
+  assert.deepEqual(calls, ['codex']);
+});
+
 test('strict headless retries keep the prepared verifier out of the builder role', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const calls: string[] = [];
