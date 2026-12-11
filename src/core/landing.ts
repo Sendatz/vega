@@ -3,6 +3,7 @@ import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import type { GateLooseningFinding, TrunkImpactVerdict, VerdictAuthPolicy, VerdictRecord } from '../types.js';
 import { execGit } from './git.js';
+import type { LandingRiskVerdict } from './risk-policy.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -143,6 +144,8 @@ export interface SafeLandingInput {
   readonly executor?: LandingExecutor;
   readonly dryRun?: boolean;
   readonly mergeQueue?: boolean;
+  readonly riskAutoOnly?: boolean;
+  readonly riskVerdict?: LandingRiskVerdict;
 }
 
 export type SafeLandingResult = {
@@ -197,6 +200,7 @@ async function hasActiveMergeQueueEntry(repoRoot: string, executor: LandingExecu
 
 export async function executeSafeLanding({
   repoRoot, prNumber, mode, impact, executor = execute, dryRun = false, mergeQueue = false,
+  riskAutoOnly = false, riskVerdict,
 }: SafeLandingInput): Promise<SafeLandingResult> {
   if (impact.action === 'blocked-no-verdict' || impact.action === 'blocked-unverified-loosening') {
     return { status: 'blocked', reason: impact.reasons.join(' ') };
@@ -206,6 +210,17 @@ export async function executeSafeLanding({
   }
   if (impact.action !== 'merge') {
     return { status: 'blocked', reason: `Landing requires merge impact. Current action: ${impact.action}.` };
+  }
+  if (riskAutoOnly === true) {
+    if (riskVerdict === undefined) {
+      return { status: 'blocked', reason: 'Risk-tiered auto-merge requires a LandingRiskVerdict.' };
+    }
+    if (riskVerdict.decision !== 'auto-merge') {
+      return {
+        status: 'blocked',
+        reason: `Risk policy (${riskVerdict.tier}/${riskVerdict.decision}) blocked auto-merge: ${riskVerdict.reasons.join('; ')}`,
+      };
+    }
   }
   const refs = impact.evaluatedRefs;
   if (refs === undefined || !isCommitSha(refs.head) || !isCommitSha(refs.trunk)) {

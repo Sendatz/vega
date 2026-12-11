@@ -818,6 +818,37 @@ test('verifies merged state on the GitHub default branch after a squash merge', 
   assert.equal(result.baseRefName, 'trunk');
 });
 
+test('blocks risk-tiered auto-merge without a risk verdict before any GitHub call', async () => {
+  const { calls, executor } = fakeGithub('trunk', 'MERGED', '2026-10-01T12:00:00Z');
+  const result = await executeSafeLanding({
+    repoRoot: '/fixture', prNumber: 42, mode: 'full', impact: fullImpact, executor, riskAutoOnly: true,
+  });
+  assert.deepEqual(result, { status: 'blocked', reason: 'Risk-tiered auto-merge requires a LandingRiskVerdict.' });
+  assert.deepEqual(calls, []);
+});
+
+test('blocks risk-tiered auto-merge when the risk verdict requires human review', async () => {
+  const { calls, executor } = fakeGithub('trunk', 'MERGED', '2026-10-01T12:00:00Z');
+  const result = await executeSafeLanding({
+    repoRoot: '/fixture', prNumber: 42, mode: 'full', impact: fullImpact, executor, riskAutoOnly: true,
+    riskVerdict: { tier: 'medium', decision: 'human-review', reasons: ['lockfile changed'] },
+  });
+  assert.deepEqual(result, {
+    status: 'blocked', reason: 'Risk policy (medium/human-review) blocked auto-merge: lockfile changed',
+  });
+  assert.deepEqual(calls, []);
+});
+
+test('merges when the risk verdict allows auto-merge', async () => {
+  const { calls, executor } = fakeGithub('trunk', 'MERGED', '2026-10-01T12:00:00Z');
+  const result = await executeSafeLanding({
+    repoRoot: '/fixture', prNumber: 42, mode: 'full', impact: fullImpact, executor, riskAutoOnly: true,
+    riskVerdict: { tier: 'low', decision: 'auto-merge', reasons: ['within limits'] },
+  });
+  assert.equal(result.status, 'merged');
+  assert.ok(calls.some((args) => args[1] === 'merge'));
+});
+
 test('dry run skips GitHub and reports the planned landing', async () => {
   const { calls, executor } = fakeGithub('trunk', 'MERGED', '2026-10-01T12:00:00Z');
   const result = await executeSafeLanding({
