@@ -1717,7 +1717,7 @@ async function applyPackManifestMigration(
     pins.length === 0 ? undefined : readBytesIfExists(registryPath),
     lstat(manifestPath),
   ]);
-  const prevManifestMode = manifestStat.mode & 0o777;
+  const prevManifestMode = manifestStat.mode & 0o7777;
   let modifiedManifest = false;
   let modifiedRegistry = false;
   try {

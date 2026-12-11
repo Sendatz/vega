@@ -299,7 +299,7 @@ test('pack synth-rule --promote rejects a non-regular manifest without reading i
 test('pack synth-rule --promote handles a manifest-only registration beside a symlink', async (t) => {
   const { home, run, synth, write, createPack } = setup(t);
   const pack = createPack('pack');
-  chmodSync(pack.manifestPath, 0o644);
+  chmodSync(pack.manifestPath, 0o2644);
   const alias = join(pack.dir, 'current.json');
   symlinkSync('svega-pack.json', alias);
   const registered = run('register', alias, '--id', 'manifest-pack');
@@ -310,7 +310,7 @@ test('pack synth-rule --promote handles a manifest-only registration beside a sy
   const registryPath = join(home, '.config', 'svega', 'packs.json');
   const before = pack.read();
   const pinned = readFileSync(registryPath, 'utf8');
-  const mode = () => lstatSync(pack.manifestPath).mode & 0o777;
+  const mode = () => lstatSync(pack.manifestPath).mode & 0o7777;
   const originalMode = mode();
 
   chmodSync(registryPath, 0o400);
