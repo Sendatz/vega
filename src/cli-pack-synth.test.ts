@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -294,4 +294,41 @@ test('pack synth-rule --promote rejects a non-regular manifest without reading i
   assert.equal(result.signal, null, 'promotion blocked on the manifest');
   assert.notEqual(result.status, 0, result.stdout);
   assert.match(result.stderr, /must be a regular file/);
+});
+
+test('pack synth-rule --promote handles a manifest-only registration beside a symlink', async (t) => {
+  const { home, run, synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  chmodSync(pack.manifestPath, 0o644);
+  const alias = join(pack.dir, 'current.json');
+  symlinkSync('svega-pack.json', alias);
+  const registered = run('register', alias, '--id', 'manifest-pack');
+  assert.equal(registered.status, 0, registered.stderr);
+  const synced = run('sync');
+  assert.equal(synced.status, 0, synced.stderr);
+  write(passingSamples);
+  const registryPath = join(home, '.config', 'svega', 'packs.json');
+  const before = pack.read();
+  const pinned = readFileSync(registryPath, 'utf8');
+  const mode = () => lstatSync(pack.manifestPath).mode & 0o777;
+  const originalMode = mode();
+
+  chmodSync(registryPath, 0o400);
+  const failed = synth('--samples', 'samples.json', '--promote', 'pack');
+  chmodSync(registryPath, 0o600);
+  assert.equal(failed.status, 1, failed.stdout);
+  assert.match(failed.stderr, /EACCES|EPERM/);
+  assert.equal(pack.read(), before);
+  assert.equal(mode(), originalMode);
+  assert.equal(readFileSync(registryPath, 'utf8'), pinned);
+
+  for (const notice of [/Pack checksum changed/, /checksum unchanged/]) {
+    const result = synth('--samples', 'samples.json', '--promote', 'pack');
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.match(output.notice, notice);
+    assert.equal(output.sha256, await computeFileSha256(pack.manifestPath));
+    const resynced = run('sync');
+    assert.equal(resynced.status, 0, resynced.stderr);
+  }
 });

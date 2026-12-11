@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -918,13 +918,14 @@ async function readBytesIfExists(path: string): Promise<Buffer | undefined> {
   }
 }
 
-async function restoreBytesOrRemove(path: string, previous: Buffer | undefined): Promise<void> {
+async function restoreBytesOrRemove(path: string, previous: Buffer | undefined, mode = 0o600): Promise<void> {
   if (previous === undefined) {
     await rm(path, { force: true }).catch(() => undefined);
     return;
   }
   await mkdir(dirname(path), { recursive: true, mode: 0o700 }).catch(() => undefined);
-  await writeFile(path, previous, { mode: 0o600 }).catch(() => undefined);
+  await writeFile(path, previous, { mode }).catch(() => undefined);
+  await chmod(path, mode).catch(() => undefined);
 }
 
 async function assertWritableIfExists(path: string): Promise<void> {
@@ -1606,7 +1607,7 @@ async function promoteSynthesizedRule(
   const manifest = validatePolicyPack(rawManifest);
   const updated = promoteVerifiedPatternRule(manifest, rule, samples);
   if (updated === manifest) {
-    const sha256 = await computeDirectorySha256(packDir);
+    const sha256 = await computePromotedPackSha256(packDir, manifestPath, pins);
     const notice = `Pattern check ${rule.id} is already in ${manifestPath}; pack checksum unchanged (${sha256}).`;
     return { promoted: true, manifestPath, sha256, notice };
   }
@@ -1684,6 +1685,16 @@ async function assertPackMatchesPin(registration: PackRegistration, path: string
   }
 }
 
+async function computePromotedPackSha256(
+  packDir: string,
+  manifestPath: string,
+  pins: readonly LocalPackPin[],
+): Promise<string> {
+  if (pins.length === 0) return computeDirectorySha256(packDir).catch(() => computeFileSha256(manifestPath));
+  if (pins.every(({ target }) => target === 'manifest')) return computeFileSha256(manifestPath);
+  return computeDirectorySha256(packDir);
+}
+
 async function applyPackManifestMigration(
   args: Invocation,
   packDir: string,
@@ -1701,17 +1712,19 @@ async function applyPackManifestMigration(
     throw new Error(`In-repo pack ${pins[0]?.registration.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
   }
 
-  const [prevManifestBytes, prevRegistryBytes] = await Promise.all([
+  const [prevManifestBytes, prevRegistryBytes, manifestStat] = await Promise.all([
     readBytesIfExists(manifestPath),
     pins.length === 0 ? undefined : readBytesIfExists(registryPath),
+    lstat(manifestPath),
   ]);
+  const prevManifestMode = manifestStat.mode & 0o777;
   let modifiedManifest = false;
   let modifiedRegistry = false;
   try {
     await assertWritableIfExists(manifestPath);
     await writeJsonAtomic(manifestPath, migratedManifest);
     modifiedManifest = true;
-    const sha256 = await computeDirectorySha256(packDir);
+    const sha256 = await computePromotedPackSha256(packDir, manifestPath, pins);
     if (pins.length === 0) {
       return { sha256, nextRegistrations: registrations };
     }
@@ -1728,7 +1741,7 @@ async function applyPackManifestMigration(
     return { sha256, nextRegistrations };
   } catch (error) {
     if (modifiedRegistry) await restoreBytesOrRemove(registryPath, prevRegistryBytes);
-    if (modifiedManifest) await restoreBytesOrRemove(manifestPath, prevManifestBytes);
+    if (modifiedManifest) await restoreBytesOrRemove(manifestPath, prevManifestBytes, prevManifestMode);
     throw error;
   }
 }
