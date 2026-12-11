@@ -60,6 +60,7 @@ import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, asse
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, reconcile, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir } from './core/work.js';
+import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
@@ -370,13 +371,15 @@ const commands = {
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
-      + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]',
+      + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
+      + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
       'from-mission': option, 'job-id': option, 'fleet-id': option,
       evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option,
       by: option, reason: option, proof: option,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
+      name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
     },
     summary: 'Record and check PR reviews, rule-change approvals and merges.',
     group: 'advanced',
@@ -2740,6 +2743,19 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
 }
 
+function exportRuleset(args: Invocation): number {
+  const branches = args.list('branch');
+  const approvals = args.value('required-approvals');
+  const config = exportGithubRulesetConfig({
+    name: required(args.value('name') ?? 'vega-protected-main', '--name'),
+    branches: branches.length > 0 ? branches : ['~DEFAULT_BRANCH'],
+    requiredStatusChecks: args.list('required-check'),
+    requiredApprovals: approvals === undefined ? 1 : integer(approvals, '--required-approvals'),
+  });
+  args.print(config, JSON.stringify(config, null, 2));
+  return 0;
+}
+
 async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
   if (invokedAs === 'verdict') return verdict(args);
   if (invokedAs === 'land') return land(args, true);
@@ -2747,6 +2763,7 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
   if (action === 'check-merge' || action === 'merge') {
     return land(args, false);
   }
+  if (action === 'export-ruleset') return exportRuleset(args);
   return verdict(args);
 }
 
