@@ -418,6 +418,16 @@ test('runs disjoint mission jobs in one wave and holds overlapping jobs for the 
   assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ids);
 });
 
+test('treats a job id naming a prototype key as having no declared paths', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const { executor } = recordingMissionExecutor(async () => undefined);
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, jobs: [{ id: 'constructor', role: 'implement' }], jobPaths: {},
+    executor, gateVerifier: async () => ({ passed: true }),
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+});
+
 test('strict headless retries keep the prepared verifier out of the builder role', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const calls: string[] = [];

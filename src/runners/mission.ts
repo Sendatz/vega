@@ -1069,10 +1069,11 @@ export async function runMission(options: RunMissionOptions): Promise<MissionRep
   if (options.jobPaths === undefined) {
     await runPool([...run.jobs.entries()]);
   } else {
-    const waves = partitionTaskWaves(run.jobs.map((job, index) => ({
-      id: job.jobId, index, job,
-      ...(options.jobPaths?.[job.jobId] === undefined ? {} : { paths: options.jobPaths[job.jobId] }),
-    })));
+    const { jobPaths } = options;
+    const waves = partitionTaskWaves(run.jobs.map((job, index) => {
+      const paths = Object.hasOwn(jobPaths, job.jobId) ? jobPaths[job.jobId] : undefined;
+      return { id: job.jobId, index, job, ...(paths === undefined ? {} : { paths }) };
+    }));
     for (const wave of waves) await runPool(wave.tasks.map(({ index, job }) => [index, job] as const));
   }
   return { runId: run.runId, repoRoot: run.repoRoot, status: jobs.every(({ verdict }) => verdict === 'approve') ? 'pass' : 'fail', jobs };
