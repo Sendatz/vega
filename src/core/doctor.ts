@@ -51,6 +51,7 @@ import {
 import { assertMinVegaVersion, matchesPack, validatePolicyPack } from './policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, repoIdentity } from './project-config.js';
 import { loadBaseline } from './ratchet.js';
+import { auditRepoHygiene } from './repo-hygiene-audit.js';
 import { SETUP_NEXT_STEP } from './readiness.js';
 import { discoverSkillEcosystem } from './skill-ecosystem.js';
 import { computeWorktreeId, detectStack } from './stack-detector.js';
@@ -588,6 +589,30 @@ function inspectTsconfigStrictness(worktreeRoot: string, stack: ReturnType<typeo
   };
 }
 
+async function inspectRepoHygiene(worktreeRoot: string): Promise<DoctorCheck> {
+  const id = 'repo-hygiene';
+  let report;
+  try {
+    report = await auditRepoHygiene({ worktreeRoot });
+  } catch (error) {
+    return { id, status: 'warn', message: `repo hygiene check failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (report.score >= 80) {
+    return {
+      id,
+      status: 'ok',
+      message: `repo hygiene ${report.score}/100 (${report.sourceFileCount} source, ${report.testFileCount} test, ${report.suppressionCount} suppressions)`,
+      details: report,
+    };
+  }
+  return {
+    id,
+    status: 'warn',
+    message: `repo hygiene ${report.score}/100 — ${report.oversizedFiles.length} oversized, ${report.suppressionCount} suppressions, depcruise=${report.hasDepcruiseConfig ? 'yes' : 'no'}`,
+    details: report,
+  };
+}
+
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const cwd = resolve(options.cwd ?? process.cwd());
   const env = environmentForHome(options.homeDir, options.env ?? process.env);
@@ -834,7 +859,10 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     env,
   });
   const tsconfigCheck = worktree === undefined ? undefined : inspectTsconfigStrictness(worktreeRoot, stack);
-  const checks = [...baseChecks, modelCheck, tsconfigCheck].filter((result) => result !== undefined);
+  const hygieneCheck = worktree !== undefined && stack === 'node-ts'
+    ? await inspectRepoHygiene(worktreeRoot)
+    : undefined;
+  const checks = [...baseChecks, modelCheck, tsconfigCheck, hygieneCheck].filter((result) => result !== undefined);
   const status = checks.some((result) => result.status === 'error') ? 'error'
     : checks.some((result) => result.status === 'warn') ? 'warn' : 'ok';
   return { worktreeRoot, checks, status };
