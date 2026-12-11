@@ -3,7 +3,7 @@
 **You own task decomposition, supervision, and every recorded review. Each pull request has one implementer. No implementer reviews its own pull request.**
 
 1. When check setup is `built-in-only`, run `playbooks/setup.md` first and finish it before starting any parallel task.
-2. When no tasks are named, run `svega suggest-tasks --json`. Select tasks with clear value and small scope. Split or sequence any two tasks that edit the same file. Give each task one responsibility and a closed contract (exact types, inputs, outputs, and boundary rules).
+2. When no tasks are named, run `svega suggest-tasks --json`. Select tasks with clear value and small scope. Split or sequence any two tasks that edit the same file. Give each task one responsibility and a closed contract (exact types, inputs, outputs, and boundary rules). Partition the tasks into non-overlapping waves with `svega task plan-waves --tasks <file|->`. When choosing cost-optimized targets, run `svega select-agent --economics`.
 3. Register each task and verify it before implementing: bugs follow `playbooks/bug-fix.md` steps 1-2, and planned changes follow `playbooks/change.md` steps 1-2. A task that stops there stays stopped. Apply the model decision in step 3 of the matching playbook (see `references/model-checks.md`) to each task and sequence changes to a shared model or external rule set.
 4. Start all independent implementers in one message per Worker delegation: one worktree and one branch each from the target branch. Base a branch on another task only when it directly depends on that task.
 5. Loop on `svega task next` until every task reaches `merged`, terminal `stopped`, or waiting for user approval:
