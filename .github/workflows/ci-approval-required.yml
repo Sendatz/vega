@@ -1,0 +1,91 @@
+name: CI executable config approval requirement
+
+on:
+  workflow_call:
+    outputs:
+      digest:
+        description: Independently approved executable-config digest
+        value: ${{ jobs.verify.outputs.digest }}
+      decision:
+        description: Independent executable-config approval decision
+        value: ${{ jobs.verify.outputs.decision }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      digest: ${{ steps.decision.outputs.digest }}
+      decision: ${{ steps.decision.outputs.decision }}
+    steps:
+      - name: Validate trusted workflow identity
+        env:
+          TRUSTED_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          TRUSTED_WORKFLOW_FILE_PATH: ${{ job.workflow_file_path }}
+          TRUSTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ "$TRUSTED_WORKFLOW_REPOSITORY" != "Sendatz/vega" ]; then
+            echo "unexpected trusted workflow repository: $TRUSTED_WORKFLOW_REPOSITORY" >&2
+            exit 1
+          fi
+          if [ "$TRUSTED_WORKFLOW_FILE_PATH" != ".github/workflows/ci-approval-required.yml" ]; then
+            echo "unexpected trusted workflow path: $TRUSTED_WORKFLOW_FILE_PATH" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$TRUSTED_WORKFLOW_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "trusted workflow SHA is missing or malformed" >&2
+            exit 1
+          fi
+      - name: Check out trusted enforcement
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: enforcement
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check out tested pull request merge as data
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out tested push revision as data
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify independent approval
+        id: decision
+        env:
+          EVENT_NAME_INPUT: ${{ github.event_name }}
+          PULL_REQUEST_NUMBER_INPUT: ${{ github.event.pull_request.number || '' }}
+          HEAD_SHA_INPUT: ${{ github.event.pull_request.head.sha || github.sha }}
+          TESTED_SHA_INPUT: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SVEGA_APPROVED_CONFIG_SHA256: ${{ vars.SVEGA_APPROVED_CONFIG_SHA256 }}
+        run: |
+          if [ "$EVENT_NAME_INPUT" = "pull_request" ]; then
+            node enforcement/scripts/ci-approval-consumer.mjs \
+              --pr-number "$PULL_REQUEST_NUMBER_INPUT" \
+              --head-sha "$HEAD_SHA_INPUT" \
+              --merge-sha "$TESTED_SHA_INPUT" \
+              --root candidate \
+              --output "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME_INPUT" = "push" ]; then
+            node enforcement/scripts/ci-approval-gate.mjs --root candidate --output "$GITHUB_OUTPUT"
+          else
+            echo "unsupported approval event: $EVENT_NAME_INPUT" >&2
+            exit 1
+          fi

@@ -1,4 +1,4 @@
-# CI approval producer interface
+# CI approval producer and enforcement interface
 
 `.github/workflows/ci-approval.yml` produces independent executable-config approval evidence for pull requests. It does not enforce that evidence. The enforcement consumer is phase two.
 
@@ -70,16 +70,46 @@ The consumer needs `actions: read` permission to list and download artifacts, in
 
 `producer.runId` and `producer.runAttempt` are decimal strings because GitHub exposes them to the producer as environment strings. Convert numeric API values with `String` before comparing them.
 
+## Trusted reusable enforcement
+
+`.github/workflows/ci-approval-required.yml` is the additive enforcement implementation. It has only `workflow_call` as a trigger, no caller-supplied inputs, no secrets, and read-only `actions` and `contents` permissions. Until a caller adopts it, it does not run and the existing CI and release workflows remain unchanged.
+
+For `pull_request` events, the reusable job derives the repository, pull request number, head SHA, and tested merge SHA from the server-generated event context. It checks out the tested merge revision only as data. It runs `scripts/ci-approval-consumer.mjs` from the separate trusted enforcement checkout. The consumer waits with a bounded poll for the run-attached artifact, validates the intended revision tuple and producer identity, and recomputes the executable-config digest with Vega's algorithm. It emits only the exact approved digest or a verified `not-required` decision. For `push` events, the job checks out the tested revision only as data and runs `scripts/ci-approval-gate.mjs`. The gate compares the recomputed digest with `SVEGA_APPROVED_CONFIG_SHA256`.
+
+The eventual caller must pin the reusable workflow with a full commit SHA:
+
+```yaml
+jobs:
+  approval:
+    uses: Sendatz/vega/.github/workflows/ci-approval-required.yml@<trusted-workflow-commit>
+    permissions:
+      actions: read
+      contents: read
+```
+
+GitHub resolves `{owner}/{repo}/.github/workflows/{filename}@{ref}` when it loads the caller workflow. The ref may be a SHA, tag, or branch, and GitHub documents the commit SHA as the safest choice. Do not use `main`, a moving tag, `refs/pull/<number>/...`, a pull request head SHA, or a same-repository `./` or `$/` reference for trusted enforcement. Those refs either move or resolve to candidate-controlled workflow content in a `pull_request` run. A required status check name also does not pin the workflow file that produced the check.
+
+Inside the reusable workflow, `job.workflow_repository`, `job.workflow_file_path`, and `job.workflow_sha` are GitHub's server-generated identity for the workflow file that defines the current job. `github.workflow_ref` and `github.workflow_sha` describe the top-level caller workflow instead. They are the wrong source for enforcement code. The reusable workflow validates the repository, file path, and SHA shape. It then checks out `job.workflow_repository` at `job.workflow_sha` into `enforcement`. GitHub therefore resolves the trusted enforcement scripts at the same immutable commit as the resolved reusable workflow. The candidate checkout is separate, uses no persisted credentials, and is never used as enforcement code.
+
+## Rollout order
+
+1. Land the producer change first so `.github/workflows/ci-approval.yml` exists on the default branch for `pull_request_target`.
+2. Land this reusable enforcement prerequisite second while `.github/workflows/ci.yml` and `.github/workflows/release.yml` remain byte-identical to the producer change. The existing Ubuntu and macOS required jobs can still start because their workflow definitions do not yet call the reusable workflow.
+3. Select the immutable trusted revision after the prerequisite lands on the default branch. Use the full SHA of the commit in the default-branch ancestry that contains the reviewed reusable workflow and scripts. If the prerequisite branch is merged without squashing, its final reviewed branch head can be that commit. If the landing uses a squash commit, use the squash commit instead. Do not pin a pull request ref. Do not pin a moving branch.
+4. In the follow-on caller change, hardcode that full SHA in both CI and release caller jobs as shown above. The reusable workflow then resolves its enforcement checkout to the same SHA through `job.workflow_sha`; no separate caller-controlled trusted-ref input is needed or allowed.
+5. Only after the caller change exists, complete the hosted activation steps below and evaluate formal job adoption. Required-check, ruleset, CODEOWNERS, or organization policy for candidate workflow-file edits remains an independent maintainer decision.
+
 ## Hosted activation prerequisites
 
-The first pull request cannot produce hosted evidence for itself because `pull_request_target` loads workflows only from the default branch. After this producer lands on the default branch, a maintainer must complete these prerequisites:
+The first pull request cannot produce hosted evidence for itself because `pull_request_target` loads workflows only from the default branch. After the producer and trusted reusable enforcement land on the default branch, a maintainer must complete these prerequisites:
 
 1. Allow `pull_request_target` in the repository's applicable Actions event policy. GitHub's default policy blocks this event in affected public repositories.
 2. Review the executable-config inputs at the intended pull request merge revision.
 3. Set repository variable `SVEGA_APPROVED_CONFIG_SHA256` to the reviewed digest.
 4. Re-run the producer workflow or synchronize the pull request so a new attempt reads the variable.
 5. Keep Actions artifact storage enabled. No secret is required.
-6. Keep the existing required checks unchanged until the consumer exists. Do not require the producer job as a replacement for the matrix during bootstrap.
+6. Keep the existing Ubuntu and macOS matrix check names unchanged during bootstrap. Do not require the producer job as a replacement for the matrix.
+7. Decide whether candidate edits to workflow files are controlled by review policy alone or by a hosted ruleset-required workflow pinned to the trusted implementation. Required status checks alone do not pin the candidate workflow definition.
 
 ## Hosted activation verification
 
@@ -99,3 +129,5 @@ After the producer lands and a maintainer sets the variable, verify activation o
 - [GitHub workflow artifacts](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflow-artifacts)
 - [GitHub Actions artifact API](https://docs.github.com/en/rest/actions/artifacts)
 - [GitHub workflow run API](https://docs.github.com/en/rest/actions/workflow-runs)
+- [GitHub reusable workflow reference rules](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#calling-a-reusable-workflow)
+- [GitHub Actions job context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context)
