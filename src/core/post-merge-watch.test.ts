@@ -78,3 +78,40 @@ test('throws on an empty branch', () => {
     assert.throws(() => evaluatePostMergeWatch(inputWith({ branch })), /branch/);
   }
 });
+
+test('reports pending when a completed check has no conclusion', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({ checks: [completed('build', null)] }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.failedChecks, []);
+});
+
+test('reports pending when a completed check has an unrecognized conclusion', () => {
+  for (const conclusion of ['stale', 'something_new']) {
+    const verdict = evaluatePostMergeWatch(inputWith({
+      checks: [completed('build', 'success'), completed('lint', conclusion)],
+    }));
+    assert.equal(verdict.status, 'pending');
+    assert.deepEqual(verdict.failedChecks, []);
+  }
+});
+
+test('stays pending until every expected check is present', () => {
+  const expectedChecks = ['check (ubuntu-latest)', 'check (macos-latest)'];
+  const ubuntu = completed('check (ubuntu-latest)', 'success');
+  const partial = evaluatePostMergeWatch(inputWith({ checks: [ubuntu], expectedChecks }));
+  assert.equal(partial.status, 'pending');
+  assert.deepEqual(partial.failedChecks, []);
+  const full = evaluatePostMergeWatch(inputWith({
+    checks: [ubuntu, completed('check (macos-latest)', 'success')],
+    expectedChecks,
+  }));
+  assert.equal(full.status, 'healthy');
+});
+
+test('ignores blank expected check names', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [completed('build', 'success')],
+    expectedChecks: ['', '   '],
+  }));
+  assert.equal(verdict.status, 'healthy');
+});
