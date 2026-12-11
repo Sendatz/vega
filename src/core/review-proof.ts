@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { matchesPolicyPattern } from './policy-pack.js';
 
 export interface ReviewProof {
@@ -10,6 +10,7 @@ export interface ReviewProof {
   readonly verifierId: string;
   readonly ownerId: string;
   readonly receiptDigest: string;
+  readonly signature?: string;
 }
 
 export interface ReviewProofInput {
@@ -20,6 +21,7 @@ export interface ReviewProofInput {
   readonly stderr: string;
   readonly verifierId: string;
   readonly ownerId: string;
+  readonly signingKey?: string;
 }
 
 export interface ReviewProofExpectation {
@@ -27,11 +29,15 @@ export interface ReviewProofExpectation {
   readonly ownerId: string;
   readonly command: string;
   readonly requirePass?: boolean;
+  readonly signingKey?: string;
+  readonly requireSignature?: boolean;
 }
 
 export type ReviewProofFailure =
   | 'malformed'
   | 'tampered'
+  | 'signature-missing'
+  | 'signature-invalid'
   | 'commit-mismatch'
   | 'command-mismatch'
   | 'owner-mismatch'
@@ -46,7 +52,7 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function computeReceiptDigest(proof: Omit<ReviewProof, 'receiptDigest'>): string {
+function computeReceiptDigest(proof: Omit<ReviewProof, 'receiptDigest' | 'signature'>): string {
   return sha256(JSON.stringify([
     'svega-review-proof-v1',
     proof.commitSha,
@@ -59,6 +65,16 @@ function computeReceiptDigest(proof: Omit<ReviewProof, 'receiptDigest'>): string
   ]));
 }
 
+function signReceipt(receiptDigest: string, signingKey: string): string {
+  return createHmac('sha256', signingKey).update(receiptDigest).digest('hex');
+}
+
+function signatureMatches(signature: string, receiptDigest: string, signingKey: string): boolean {
+  const actual = Buffer.from(signature);
+  const wanted = Buffer.from(signReceipt(receiptDigest, signingKey));
+  return actual.length === wanted.length && timingSafeEqual(actual, wanted);
+}
+
 export function createReviewProof(input: ReviewProofInput): ReviewProof {
   const body = {
     commitSha: input.commitSha,
@@ -69,7 +85,10 @@ export function createReviewProof(input: ReviewProofInput): ReviewProof {
     verifierId: input.verifierId,
     ownerId: input.ownerId,
   };
-  return { ...body, receiptDigest: computeReceiptDigest(body) };
+  const receiptDigest = computeReceiptDigest(body);
+  if (input.signingKey === undefined) return { ...body, receiptDigest };
+  if (!isText(input.signingKey)) throw new Error('signingKey must not be blank.');
+  return { ...body, receiptDigest, signature: signReceipt(receiptDigest, input.signingKey) };
 }
 
 function isText(value: unknown): value is string {
@@ -88,7 +107,9 @@ function parseReviewProof(value: unknown): ReviewProof | undefined {
     return undefined;
   }
   if (typeof exitCode !== 'number' || !Number.isInteger(exitCode)) return undefined;
-  return { commitSha, command, exitCode, stdoutDigest, stderrDigest, verifierId, ownerId, receiptDigest };
+  const proof = { commitSha, command, exitCode, stdoutDigest, stderrDigest, verifierId, ownerId, receiptDigest };
+  if (!('signature' in value) || value.signature === undefined) return proof;
+  return isText(value.signature) ? { ...proof, signature: value.signature } : undefined;
 }
 
 function normalizeIdentity(id: string): string {
@@ -99,12 +120,24 @@ function reject(failure: ReviewProofFailure, reason: string): ReviewProofVerific
   return { valid: false, failure, reason };
 }
 
+function checkSignature(proof: ReviewProof, expected: ReviewProofExpectation): ReviewProofVerification | undefined {
+  const { signingKey, requireSignature } = expected;
+  if (signingKey === undefined && !requireSignature) return undefined;
+  if (proof.signature === undefined) return reject('signature-missing', 'Review proof is not signed.');
+  if (!isText(signingKey) || !signatureMatches(proof.signature, proof.receiptDigest, signingKey)) {
+    return reject('signature-invalid', 'Review proof signature cannot be verified with the signing key.');
+  }
+  return undefined;
+}
+
 export function verifyReviewProof(candidate: unknown, expected: ReviewProofExpectation): ReviewProofVerification {
   const proof = parseReviewProof(candidate);
   if (proof === undefined) return reject('malformed', 'Review proof is missing or has invalid fields.');
   if (proof.receiptDigest !== computeReceiptDigest(proof)) {
     return reject('tampered', 'Receipt digest does not match the proof contents.');
   }
+  const signatureRejection = checkSignature(proof, expected);
+  if (signatureRejection !== undefined) return signatureRejection;
   if (proof.commitSha !== expected.commitSha) {
     return reject('commit-mismatch', `Proof covers commit ${proof.commitSha}, expected ${expected.commitSha}.`);
   }
@@ -153,6 +186,8 @@ export const DEFAULT_TEST_PATTERNS: readonly string[] = [
   '**/tests/**',
 ];
 
+const CODE_FILE_EXTENSION = /\.(?:[cm]?[jt]s|[jt]sx|py|go|rs|rb|java|kts?|scala|swift|dart|cs|php|exs?|c|cc|cpp|mm?|sh|bats)$/i;
+
 export const DEFAULT_NON_PRODUCTION_PATTERNS: readonly string[] = [
   '**/*.md',
   '**/*.mdx',
@@ -179,7 +214,7 @@ export function checkDiffTestDelta(input: DiffTestDeltaInput): DiffTestDeltaResu
   const testFiles: string[] = [];
   for (const { path, status } of input.changedFiles) {
     if (matchesAny(testPatterns, path)) {
-      if (status === 'added' || status === 'modified') testFiles.push(path);
+      if (CODE_FILE_EXTENSION.test(path) && (status === 'added' || status === 'modified')) testFiles.push(path);
     } else if (!matchesAny(excludePatterns, path)) {
       productionFiles.push(path);
     }
@@ -243,8 +278,10 @@ function sortedUnique(values: readonly string[]): readonly string[] {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))].sort();
 }
 
+const RULESET_SELECTORS: ReadonlySet<string> = new Set(['~ALL', '~DEFAULT_BRANCH']);
+
 function toRefPattern(branch: string): string {
-  return branch.startsWith('refs/') ? branch : `refs/heads/${branch}`;
+  return RULESET_SELECTORS.has(branch) || branch.startsWith('refs/') ? branch : `refs/heads/${branch}`;
 }
 
 export function exportGithubRulesetConfig(input: GithubRulesetInput): GithubRulesetConfig {

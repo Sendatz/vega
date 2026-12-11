@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   checkDiffTestDelta, createReviewProof, exportGithubRulesetConfig, verifyReviewProof,
-  type ReviewProofInput,
+  type ReviewProofExpectation, type ReviewProofInput,
 } from './review-proof.js';
 
 const input: ReviewProofInput = {
@@ -16,7 +16,7 @@ const input: ReviewProofInput = {
 };
 const expected = { commitSha: input.commitSha, command: input.command, ownerId: input.ownerId };
 
-function failureOf(proof: unknown, expectation = expected): string | undefined {
+function failureOf(proof: unknown, expectation: ReviewProofExpectation = expected): string | undefined {
   const result = verifyReviewProof(proof, expectation);
   return result.valid ? undefined : result.failure;
 }
@@ -68,6 +68,61 @@ test('missing or mistyped proof fields are malformed', () => {
   const proof = createReviewProof(input);
   for (const candidate of [null, 'passed', {}, { ...proof, exitCode: '0' }, { ...proof, verifierId: ' ' }]) {
     assert.equal(failureOf(candidate), 'malformed');
+  }
+});
+
+test('a signed proof verifies with the same key and still verifies unsigned', () => {
+  const proof = createReviewProof({ ...input, signingKey: 'secret' });
+  const roundTripped: unknown = JSON.parse(JSON.stringify(proof));
+  for (const expectation of [
+    { ...expected, signingKey: 'secret' },
+    { ...expected, signingKey: 'secret', requireSignature: true },
+    expected,
+  ]) {
+    assert.deepEqual(verifyReviewProof(roundTripped, expectation), { valid: true, proof });
+  }
+});
+
+test('a wrong key, forged signature, or recomputed receipt is an invalid signature', () => {
+  const keyed = { ...expected, signingKey: 'secret' };
+  const proof = createReviewProof({ ...input, signingKey: 'secret' });
+  assert.equal(failureOf(proof, { ...expected, signingKey: 'other' }), 'signature-invalid');
+  assert.equal(failureOf({ ...proof, signature: '0'.repeat(64) }, keyed), 'signature-invalid');
+  assert.equal(failureOf({ ...proof, signature: 'short' }, keyed), 'signature-invalid');
+  const forged = createReviewProof({ ...input, verifierId: 'reviewer-2' });
+  assert.equal(failureOf({ ...forged, signature: proof.signature }, keyed), 'signature-invalid');
+});
+
+test('an unsigned proof is rejected when a key or a signature is required', () => {
+  const proof = createReviewProof(input);
+  assert.equal(failureOf(proof, { ...expected, signingKey: 'secret' }), 'signature-missing');
+  assert.equal(failureOf(proof, { ...expected, requireSignature: true }), 'signature-missing');
+});
+
+test('a required signature cannot pass without a usable key', () => {
+  const proof = createReviewProof({ ...input, signingKey: 'secret' });
+  assert.equal(failureOf(proof, { ...expected, requireSignature: true }), 'signature-invalid');
+  assert.equal(failureOf(proof, { ...expected, signingKey: '' }), 'signature-invalid');
+  assert.throws(() => createReviewProof({ ...input, signingKey: ' ' }));
+});
+
+test('non-code files in test directories do not count as tests', () => {
+  for (const path of ['tests/README.md', '__tests__/notes.txt', 'test/fixtures/data.json', 'tests/ci.yml', 'tests/ci.yaml']) {
+    const result = checkDiffTestDelta({
+      changedFiles: [{ path: 'src/app.ts', status: 'modified' }, { path, status: 'added' }],
+    });
+    assert.equal(result.passed, false, path);
+    assert.deepEqual(result.productionFiles, ['src/app.ts'], path);
+    assert.deepEqual(result.testFiles, [], path);
+  }
+});
+
+test('code files in test directories count as tests across languages', () => {
+  for (const path of ['tests/a.mts', '__tests__/a.jsx', 'tests/test_a.py', 'pkg/a_test.go', 'test/a_test.dart']) {
+    const result = checkDiffTestDelta({
+      changedFiles: [{ path: 'src/app.ts', status: 'modified' }, { path, status: 'added' }],
+    });
+    assert.deepEqual(result.testFiles, [path]);
   }
 });
 
@@ -164,6 +219,12 @@ test('ruleset output does not depend on input order or duplicates', () => {
   });
   assert.equal(JSON.stringify(a), JSON.stringify(b));
   assert.deepEqual(a.conditions.ref_name.include, ['refs/heads/main', 'refs/heads/release/*']);
+});
+
+test('special selectors and qualified refs are not prefixed with refs/heads/', () => {
+  const branches = ['~ALL', '~DEFAULT_BRANCH', 'refs/tags/v*', 'main'];
+  const config = exportGithubRulesetConfig({ name: 'vega', branches, requiredStatusChecks: [] });
+  assert.deepEqual(config.conditions.ref_name.include, ['refs/heads/main', 'refs/tags/v*', '~ALL', '~DEFAULT_BRANCH']);
 });
 
 test('ruleset options relax history rules and omit an empty status check rule', () => {
