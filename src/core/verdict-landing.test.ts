@@ -1266,3 +1266,23 @@ test('requires human review for a lockfile change', () => {
   });
   assert.deepEqual({ tier, decision }, { tier: 'medium', decision: 'human-review' });
 });
+
+test('requires human review when a production change only deletes a test', () => {
+  const { tier, decision } = assessLandingRiskFromDiff({
+    changedFiles: [{ path: 'src/a.ts', status: 'modified' }, { path: 'src/a.test.ts', status: 'deleted' }],
+    addedLines: 20, deletedLines: 5,
+  });
+  assert.deepEqual({ tier, decision }, { tier: 'medium', decision: 'human-review' });
+});
+
+test('requires human review when a lockfile is renamed away', () => {
+  const { tier, decision, reasons } = assessLandingRiskFromDiff({
+    changedFiles: [
+      { path: 'docs/old-lock.txt', previousPath: 'package-lock.json', status: 'renamed' },
+      { path: 'src/a.test.ts', status: 'modified' },
+    ],
+    addedLines: 10, deletedLines: 2,
+  });
+  assert.deepEqual({ tier, decision }, { tier: 'medium', decision: 'human-review' });
+  assert.ok(reasons.includes('lockfile changed'));
+});

@@ -3,7 +3,7 @@ import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import type { GateLooseningFinding, TrunkImpactVerdict, VerdictAuthPolicy, VerdictRecord } from '../types.js';
 import { execGit } from './git.js';
-import { checkDiffTestDelta } from './review-proof.js';
+import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
@@ -133,8 +133,12 @@ export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<Eval
   return { ...changes, action: 'merge', evaluatedRefs: { head, trunk } };
 }
 
+export interface LandingDiffFile extends DiffFile {
+  readonly previousPath?: string;
+}
+
 export interface DiffLandingRiskInput {
-  readonly changedFiles: readonly string[];
+  readonly changedFiles: readonly (string | LandingDiffFile)[];
   readonly addedLines: number;
   readonly deletedLines: number;
   readonly protectedPathHits?: readonly string[];
@@ -144,13 +148,16 @@ export interface DiffLandingRiskInput {
 }
 
 export function assessLandingRiskFromDiff(input: DiffLandingRiskInput): LandingRiskVerdict {
-  const testDelta = checkDiffTestDelta({
-    changedFiles: input.changedFiles.map((path) => ({ path, status: 'modified' })),
-  });
-  const testsChanged = testDelta.testFiles.length > 0;
-  const lockfileChanged = input.changedFiles.some((file) => lockfiles.has(basename(file)));
+  const diffFiles = input.changedFiles.map((entry): LandingDiffFile => (
+    typeof entry === 'string' ? { path: entry, status: 'modified' } : entry
+  ));
+  const testsChanged = checkDiffTestDelta({ changedFiles: diffFiles }).testFiles.length > 0;
+  const affectedPaths = [...new Set(diffFiles.flatMap(
+    ({ path, previousPath }) => previousPath === undefined ? [path] : [path, previousPath],
+  ))];
+  const lockfileChanged = affectedPaths.some((path) => lockfiles.has(basename(path)));
   return evaluateLandingRisk({
-    changedFiles: input.changedFiles,
+    changedFiles: affectedPaths,
     addedLines: input.addedLines,
     deletedLines: input.deletedLines,
     testsChanged,
