@@ -133,3 +133,23 @@ test('a maxFindings that is not a positive safe integer throws', () => {
     assert.throws(() => formatAgentFixFeedback(failing([finding()]), { maxFindings }), RangeError);
   }
 });
+
+test('a missing column and column 0 truncate identically regardless of input order', () => {
+  const findings = [finding(), finding({ column: 0 })];
+  const forward = formatAgentFixFeedback(failing(findings), { maxFindings: 1 });
+  const reversed = formatAgentFixFeedback(failing([...findings].reverse()), { maxFindings: 1 });
+
+  assert.deepEqual(forward, reversed);
+});
+
+test('a non-passing report without findings does not claim that checks passed', () => {
+  const report: Pick<GateReport, 'status' | 'checks'> = {
+    status: 'error',
+    checks: [{ ...check([]), status: 'error', error: 'tsc unavailable' }],
+  };
+  const result = formatAgentFixFeedback(report);
+
+  assert.equal(result.status, 'fail');
+  assert.equal(result.totalFindings, 0);
+  assert.equal(result.prompt, 'Checks failed without structured line findings. Inspect the raw check output.');
+});

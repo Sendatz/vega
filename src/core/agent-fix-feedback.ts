@@ -36,13 +36,14 @@ export function formatAgentFixFeedback(
   const unique = deduplicate(report.checks.flatMap((check) => check.blocking)).sort(compareFindings);
   const shown = unique.slice(0, maxFindings);
   const files = groupByFile(shown);
+  const status = report.status === 'pass' ? 'pass' : 'fail';
   return {
-    status: report.status === 'pass' ? 'pass' : 'fail',
+    status,
     totalFindings: unique.length,
     shownFindings: shown.length,
     truncated: unique.length > shown.length,
     files,
-    prompt: renderPrompt(files, shown.length, unique.length),
+    prompt: renderPrompt(status, files, shown.length, unique.length),
   };
 }
 
@@ -57,10 +58,10 @@ function deduplicate(findings: readonly GateFinding[]): GateFinding[] {
 function compareFindings(left: GateFinding, right: GateFinding): number {
   return compareText(left.file, right.file)
     || left.line - right.line
-    || (left.column ?? 0) - (right.column ?? 0)
+    || (left.column ?? -1) - (right.column ?? -1)
     || compareText(left.ruleId, right.ruleId)
-    || compareText(left.message, right.message)
-    || compareText(left.tool, right.tool);
+    || compareText(left.tool, right.tool)
+    || compareText(left.message, right.message);
 }
 
 function compareText(left: string, right: string): number {
@@ -85,8 +86,17 @@ function groupByFile(findings: readonly GateFinding[]): readonly AgentFixFile[] 
   return Array.from(groups, ([file, grouped]) => ({ file, findings: grouped }));
 }
 
-function renderPrompt(files: readonly AgentFixFile[], shown: number, total: number): string {
-  if (total === 0) return 'All checks passed.';
+function renderPrompt(
+  status: AgentFixFeedback['status'],
+  files: readonly AgentFixFile[],
+  shown: number,
+  total: number,
+): string {
+  if (total === 0) {
+    return status === 'pass'
+      ? 'All checks passed.'
+      : 'Checks failed without structured line findings. Inspect the raw check output.';
+  }
   const count = shown < total ? `${shown} of ${total}` : `${total}`;
   return [
     `Fix ${count} ${total === 1 ? 'finding' : 'findings'}:`,
