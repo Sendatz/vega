@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -128,6 +128,7 @@ interface ProducerRun {
 interface ProducerOptions {
   readonly fork?: boolean;
   readonly authorization?: string;
+  readonly files?: ReadonlyMap<string, string>;
   readonly parents?: readonly [string, string];
   readonly includeMergeRef?: boolean;
 }
@@ -141,6 +142,7 @@ async function runProducer(t: TestContext, options: ProducerOptions = {}): Promi
   mkdirSync(join(outer, 'work'), { recursive: true });
   writeFileSync(eventPath, JSON.stringify(pullRequestEvent(options.fork ?? true)));
   const api = await gitHubApiFixture(t, {
+    ...(options.files !== undefined ? { files: options.files } : {}),
     ...(options.parents !== undefined ? { parents: options.parents } : {}),
     ...(options.includeMergeRef !== undefined ? { includeMergeRef: options.includeMergeRef } : {}),
   });
@@ -191,6 +193,25 @@ async function runProducer(t: TestContext, options: ProducerOptions = {}): Promi
 
 function nested(record: Record<string, unknown>, key: string): Record<string, unknown> {
   return requireRecord(record[key], key);
+}
+
+function vegaConfigDigest(t: TestContext, files: ReadonlyMap<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), 'svega-approval-vega-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'repo');
+  const home = join(root, 'home');
+  mkdirSync(cwd);
+  mkdirSync(home);
+  execFileSync('git', ['init', '-q'], { cwd });
+  for (const [path, content] of files) writeFileSync(join(cwd, path), content);
+  const result = spawnSync(process.execPath, [
+    join(project, 'bin', 'svega'), 'trust', 'status', '--cwd', cwd, '--home', home, '--json',
+  ], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const status = requireRecord(JSON.parse(result.stdout), 'trust status');
+  const currentHash = status.currentHash;
+  if (typeof currentHash !== 'string') throw new Error('trust status did not report currentHash');
+  return currentHash;
 }
 
 test('producer writes a positively authorized same-repository approval record', async (t) => {
@@ -247,6 +268,31 @@ test('producer binds fork-shaped pull request input while reading only the base 
   assert.equal(headRepository.fork, true);
   assert.equal(result.requests.every((request) => request.path.startsWith('/repos/upstream/vega/')), true);
   assert.equal(result.requests.some((request) => request.path.includes('/contents/.dependency-cruiser.cjs')), true);
+});
+
+test('producer accepts the exact Vega trust digest for overlay-only executable config', async (t) => {
+  const files = new Map([['.svega.json', '{}\n']]);
+  const digest = vegaConfigDigest(t, files);
+  const result = await runProducer(t, { fork: true, authorization: digest, files });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.record.decision, 'approved');
+  assert.equal(result.record.reason, 'digest-match');
+  const executable = nested(result.record, 'executableConfig');
+  assert.equal(executable.configHash, digest);
+  assert.equal(executable.hasExecutableConfig, true);
+  assert.match(result.githubOutput, new RegExp(`digest=${digest}\\n`));
+});
+
+test('producer reports the Vega empty-input digest when approval is not required', async (t) => {
+  const files = new Map<string, string>();
+  const digest = vegaConfigDigest(t, files);
+  const result = await runProducer(t, { fork: false, files });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.record.decision, 'not-required');
+  assert.equal(result.record.reason, 'no-executable-config');
+  const executable = nested(result.record, 'executableConfig');
+  assert.equal(executable.configHash, digest);
+  assert.equal(executable.hasExecutableConfig, false);
 });
 
 test('missing maintainer authorization produces a denied record and never approval', async (t) => {
