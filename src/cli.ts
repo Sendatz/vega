@@ -50,6 +50,7 @@ import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
+import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
@@ -75,6 +76,7 @@ import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
 import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate, snapshotTreeSha } from './runners/mission.js';
+import type { MissionReport } from './runners/mission.js';
 import type { MissionGateOptions } from './runners/mission.js';
 import { formatScoutReportText, runScout } from './runners/scout.js';
 import type { ScoutLens } from './runners/scout.js';
@@ -329,14 +331,14 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics --samples <path> [--recommend]',
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend]',
     options: { samples: option, recommend: flag },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
   },
   'select-agent': {
-    usage: '[--jobs <manifest>] [--role <role>] [--target <id>]',
-    options: jobOptions,
+    usage: '[--jobs <manifest>] [--role <role>] [--target <id>] [--economics [--samples <path>]]',
+    options: { ...jobOptions, economics: flag, samples: option },
     summary: 'Preview which coding tool would handle a job.',
     group: 'automation',
   },
@@ -3884,6 +3886,16 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     throw new Error(`Review recorded in ledger (${record.prRef}), but task store update failed: ${detail}. Re-run: ${rerun}`);
   }
 
+  await recordEconomicsSamples(args, state.root, [{
+    runId: updated.id,
+    jobId: updated.id,
+    attempt: updated.history.filter(({ cause }) => cause === 'verdict').length,
+    targetId: updated.ownerId,
+    passed: decision !== 'fail',
+    timestamp: now,
+    ...(updated.stage === 'stopped' ? { escalatedFromTargetId: updated.ownerId } : {}),
+  }]);
+
   const next = nextAction(
     updated,
     { worktreeExists: true, branchHeadSha: headSha, clean: true, remote: { available: true } },
@@ -4493,6 +4505,18 @@ function missionWorkflowAuthorization(args: Invocation, source: Repository): Non
   };
 }
 
+function missionSamples(report: MissionReport): readonly ModelRunSample[] {
+  const timestamp = new Date().toISOString();
+  return report.jobs.filter((job) => job.finalized).flatMap(({ jobId, attempts }) =>
+    attempts.map(({ round, builderTargetId, approved }, index) => {
+      const previous = attempts[index - 1]?.builderTargetId;
+      return {
+        runId: report.runId, jobId, attempt: round, targetId: builderTargetId, passed: approved, timestamp,
+        ...(previous === undefined || previous === builderTargetId ? {} : { escalatedFromTargetId: previous }),
+      };
+    }));
+}
+
 async function mission(args: Invocation, useCandidates = false): Promise<number> {
   const [rawAction = 'run', first, second] = args.positionals;
   const action = rawAction === 'run-checks' ? 'gate' : rawAction === 'finish' ? 'finalize' : rawAction;
@@ -4537,6 +4561,13 @@ ${report.checks.map(({ id, status, summary }) =>
       ...(verifier === undefined ? {} : { verifierId: required(verifier, '--verifier') }),
       openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
     });
+    const builderTargetId = run.jobs.find((job) => job.jobId === jobId)?.builderTarget.id;
+    if (builderTargetId !== undefined) {
+      await recordEconomicsSamples(args, repo.root, [{
+        runId, jobId, attempt: 1, targetId: builderTargetId, passed: outcome.verdict === 'approve',
+        timestamp: new Date().toISOString(),
+      }]);
+    }
     const verdictLabel = outcome.verdict === 'approve' ? 'Accepted' : outcome.verdict === 'reject' ? 'Changes needed' : 'Decision needed';
     args.print(outcome, `Job ${jobId} — ${verdictLabel}
 ${outcome.summary}`);
@@ -4596,6 +4627,7 @@ ${outcome.summary}`);
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
   });
+  await recordEconomicsSamples(args, repo.root, missionSamples(report));
   args.print(report, formatMissionReportText(report));
   return report.status === 'pass' ? 0 : 1;
 }
@@ -4849,6 +4881,32 @@ async function loadModelRunSamples(path: string): Promise<readonly ModelRunSampl
   });
 }
 
+async function economicsStorePath(args: Invocation, root: string): Promise<string> {
+  const repoId = basename(dirname(resolveRepoStateDir(await gitCommonDir(root), args.env)));
+  return resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
+}
+
+async function recordEconomicsSamples(args: Invocation, root: string, samples: readonly ModelRunSample[]): Promise<void> {
+  try {
+    const path = await economicsStorePath(args, root);
+    await assertOutsideWorktree(root, path);
+    const recorded = new Set((await readModelRunSamples(path))
+      .map(({ runId, jobId, attempt }) => JSON.stringify([runId, jobId, attempt])));
+    for (const sample of samples) {
+      if (!recorded.has(JSON.stringify([sample.runId, sample.jobId, sample.attempt]))) await appendModelRunSample(path, sample);
+    }
+  } catch (error) {
+    process.stderr.write(`Could not record model economics: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+async function economicsSamples(args: Invocation): Promise<readonly ModelRunSample[]> {
+  const samplesPath = args.value('samples');
+  if (samplesPath !== undefined) return loadModelRunSamples(resolve(args.cwd, samplesPath));
+  const { root } = await repository(args);
+  return readModelRunSamples(await economicsStorePath(args, root));
+}
+
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
@@ -4857,8 +4915,7 @@ async function agents(args: Invocation): Promise<number> {
     return 0;
   }
   if (action === 'economics') {
-    const samples = await loadModelRunSamples(resolve(args.cwd, required(args.value('samples'), '--samples')));
-    const economics = summarizeModelEconomics(samples);
+    const economics = summarizeModelEconomics(await economicsSamples(args));
     const recommendation = args.flag('recommend')
       ? recommendTargetForTask({ targets: routing.targets, economics }) : undefined;
     args.print({ economics, ...(recommendation === undefined ? {} : { recommendation }) }, [
@@ -4914,7 +4971,16 @@ async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Prom
   const routingOverrides = target === undefined ? {} : { target };
   if (mode === 'route' || args.flag('dry-run')) {
     const plan = routeJobs(routing, jobs, routingOverrides);
-    args.print(plan, formatRoutingPlan(plan));
+    const economics = args.flag('economics') && target === undefined
+      ? summarizeModelEconomics(await economicsSamples(args)) : [];
+    if (economics.length === 0) {
+      args.print(plan, formatRoutingPlan(plan));
+      return 0;
+    }
+    const economicsRecommendation = recommendTargetForTask({ targets: routing.targets, economics });
+    const recommended = plan.map(({ job }) => ({ job, target: economicsRecommendation.target, economicsRecommendation }));
+    args.print(recommended,
+      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`);
     return 0;
   }
   const cacheRoot = resolve(resolveCacheRoot(args.env));
