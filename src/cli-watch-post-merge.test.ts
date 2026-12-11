@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+const mergeSha = 'a'.repeat(40);
+const merged = { state: 'MERGED', mergeCommit: { oid: mergeSha }, baseRefName: 'main' };
+const passed = { name: 'build', status: 'completed', conclusion: 'success' };
+
+function setup(t: test.TestContext, pr: object, pages: readonly (readonly object[])[]) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-watch-post-merge-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  const ghLog = join(root, 'gh.log');
+  for (const dir of [repo, home, bin]) mkdirSync(dir);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+  const pageOutput = pages.map((page) => `${JSON.stringify(page)}\n`).join('');
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+require('node:fs').appendFileSync(${JSON.stringify(ghLog)}, args.join(' ') + '\\n');
+if (args[0] === 'pr') process.stdout.write(${JSON.stringify(JSON.stringify(pr))});
+else if (args[0] === 'repo') process.stdout.write(JSON.stringify({ nameWithOwner: 'owner/repo' }));
+else process.stdout.write(${JSON.stringify(pageOutput)});
+`, { mode: 0o755 });
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: join(root, 'cache'),
+    PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+  };
+  const run = async (...args: string[]) => {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        process.execPath, [cli, '--cwd', repo, '--home', home, 'pr', 'watch-post-merge', ...args], { cwd: repo, env, timeout: 60_000 },
+      );
+      return { code: 0, stdout, stderr };
+    } catch (error) {
+      const failed = error as { code?: number; stdout?: string; stderr?: string };
+      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
+    }
+  };
+  const ghCalls = () => readFileSync(ghLog, 'utf8').trim().split('\n');
+  return { run, ghCalls };
+}
+
+test('merged PR with passing checks is healthy', async (t) => {
+  const watch = setup(t, merged, [[passed]]);
+
+  const result = await watch.run('42', '--json');
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.prNumber, 42);
+  assert.equal(report.mergeCommitSha, mergeSha);
+  assert.equal(report.branch, 'main');
+  assert.equal(report.verdict.status, 'healthy');
+  assert.deepEqual(watch.ghCalls(), [
+    'pr view 42 --json state,mergeCommit,baseRefName',
+    'repo view --json nameWithOwner',
+    `api --paginate repos/owner/repo/commits/${mergeSha}/check-runs --jq .check_runs`,
+  ]);
+});
+
+test('merged PR with a failing check recommends a revert', async (t) => {
+  const watch = setup(t, merged, [[passed, { name: 'test', status: 'completed', conclusion: 'failure' }]]);
+
+  const result = await watch.run('42', '--json');
+  assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
+  const { verdict } = JSON.parse(result.stdout);
+  assert.equal(verdict.status, 'revert-recommended');
+  assert.deepEqual(verdict.revertCommand, ['git', 'revert', '--no-edit', mergeSha]);
+
+  const text = await watch.run('42');
+  assert.equal(text.code, 1, `${text.stdout}\n${text.stderr}`);
+  assert.match(text.stdout, new RegExp(`^Revert: git revert --no-edit ${mergeSha}$`, 'm'));
+});
+
+test('unmerged PR is pending without querying checks', async (t) => {
+  const watch = setup(t, { state: 'OPEN', mergeCommit: null, baseRefName: 'main' }, []);
+
+  const result = await watch.run('42', '--json');
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    prNumber: 42, status: 'pending', summary: 'PR #42 is not merged yet (state: OPEN).',
+  });
+  assert.equal(watch.ghCalls().length, 1);
+});
+
+test('check-run pages are combined and a missing expected check stays pending', async (t) => {
+  const watch = setup(t, merged, [[passed], [{ name: 'lint', status: 'completed', conclusion: 'success' }]]);
+
+  const present = await watch.run('42', '--expected-check', 'build', '--expected-check', 'lint', '--json');
+  assert.equal(present.code, 0, `${present.stdout}\n${present.stderr}`);
+  assert.equal(JSON.parse(present.stdout).verdict.status, 'healthy');
+
+  const missing = await watch.run('42', '--expected-check', 'deploy', '--json');
+  assert.equal(missing.code, 0, `${missing.stdout}\n${missing.stderr}`);
+  assert.equal(JSON.parse(missing.stdout).verdict.status, 'pending');
+});

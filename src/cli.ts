@@ -45,6 +45,7 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
+import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
@@ -379,6 +380,7 @@ const commands = {
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
+      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -387,6 +389,7 @@ const commands = {
       by: option, reason: option, proof: option,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
+      'expected-check': repeated,
     },
     summary: 'Record and check PR reviews, rule-change approvals and merges.',
     group: 'advanced',
@@ -2803,6 +2806,53 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
 }
 
+function parseCheckRun(value: unknown): PostMergeCheckRun {
+  if (!isRecord(value) || typeof value.name !== 'string') throw new Error('GitHub returned a malformed check run');
+  const { name, status, conclusion } = value;
+  return {
+    name,
+    status: status === 'completed' || status === 'in_progress' ? status : 'queued',
+    conclusion: typeof conclusion === 'string' ? conclusion : null,
+  };
+}
+
+function parseCheckRunPages(stdout: string): PostMergeCheckRun[] {
+  return stdout.split('\n').filter((line) => line.trim() !== '').flatMap((line) => {
+    const page: unknown = JSON.parse(line);
+    if (!Array.isArray(page)) throw new Error('GitHub returned a malformed check run page');
+    return page.map(parseCheckRun);
+  });
+}
+
+async function watchPostMerge(args: Invocation): Promise<number> {
+  const prNumber = integer(required(args.positionals[1], 'PR number'), 'PR number', 1);
+  const cwd = await repoRoot(args.cwd);
+  const executor = makeGhExecutor(args.env);
+  const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
+  const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'state,mergeCommit,baseRefName'));
+  if (!isRecord(pr) || typeof pr.state !== 'string') throw new Error('GitHub returned a malformed pull request');
+  const mergeCommitSha = isRecord(pr.mergeCommit) ? pr.mergeCommit.oid : undefined;
+  if (pr.state !== 'MERGED' || typeof mergeCommitSha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(mergeCommitSha)) {
+    const summary = `PR #${prNumber} is not merged yet (state: ${pr.state}).`;
+    args.print({ prNumber, status: 'pending', summary }, summary);
+    return 0;
+  }
+  const { baseRefName: branch } = pr;
+  if (typeof branch !== 'string') throw new Error('GitHub returned a pull request without a base branch');
+  const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
+  if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string') throw new Error('GitHub returned a repository without a name');
+  const checks = parseCheckRunPages(await gh(
+    'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${mergeCommitSha}/check-runs`, '--jq', '.check_runs',
+  ));
+  const expectedChecks = args.list('expected-check');
+  const verdict = evaluatePostMergeWatch({
+    mergeCommitSha, prNumber, branch, checks, ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
+  });
+  const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
+  args.print({ prNumber, mergeCommitSha, branch, verdict }, `${verdict.summary}${revert}`);
+  return verdict.status === 'revert-recommended' ? 1 : 0;
+}
+
 function exportRuleset(args: Invocation): number {
   const branches = args.list('branch');
   const approvals = args.value('required-approvals');
@@ -2824,6 +2874,7 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
     return land(args, false);
   }
   if (action === 'export-ruleset') return exportRuleset(args);
+  if (action === 'watch-post-merge') return watchPostMerge(args);
   return verdict(args);
 }
 
