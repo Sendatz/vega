@@ -2842,7 +2842,7 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
   if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string') throw new Error('GitHub returned a repository without a name');
   const checks = parseCheckRunPages(await gh(
-    'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${mergeCommitSha}/check-runs`, '--jq', '.check_runs',
+    'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${mergeCommitSha}/check-runs`, '--jq', '[.check_runs[] | {name, status, conclusion}]',
   ));
   const expectedChecks = args.list('expected-check');
   const verdict = evaluatePostMergeWatch({

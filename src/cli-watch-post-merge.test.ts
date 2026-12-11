@@ -12,6 +12,7 @@ const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const mergeSha = 'a'.repeat(40);
 const merged = { state: 'MERGED', mergeCommit: { oid: mergeSha }, baseRefName: 'main' };
 const passed = { name: 'build', status: 'completed', conclusion: 'success' };
+const projection = '[.check_runs[] | {name, status, conclusion}]';
 
 function setup(t: test.TestContext, pr: object, pages: readonly (readonly object[])[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-watch-post-merge-')));
@@ -22,13 +23,18 @@ function setup(t: test.TestContext, pr: object, pages: readonly (readonly object
   const ghLog = join(root, 'gh.log');
   for (const dir of [repo, home, bin]) mkdirSync(dir);
   execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
-  const pageOutput = pages.map((page) => `${JSON.stringify(page)}\n`).join('');
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
 const args = process.argv.slice(2);
 require('node:fs').appendFileSync(${JSON.stringify(ghLog)}, args.join(' ') + '\\n');
 if (args[0] === 'pr') process.stdout.write(${JSON.stringify(JSON.stringify(pr))});
 else if (args[0] === 'repo') process.stdout.write(JSON.stringify({ nameWithOwner: 'owner/repo' }));
-else process.stdout.write(${JSON.stringify(pageOutput)});
+else {
+  const projected = args[args.indexOf('--jq') + 1] === ${JSON.stringify(projection)};
+  for (const page of ${JSON.stringify(pages)}) {
+    const output = projected ? page.map(({ name, status, conclusion }) => ({ name, status, conclusion })) : page;
+    process.stdout.write(JSON.stringify(output) + '\\n');
+  }
+}
 `, { mode: 0o755 });
 
   const env: NodeJS.ProcessEnv = {
@@ -67,7 +73,7 @@ test('merged PR with passing checks is healthy', async (t) => {
   assert.deepEqual(watch.ghCalls(), [
     'pr view 42 --json state,mergeCommit,baseRefName',
     'repo view --json nameWithOwner',
-    `api --paginate repos/owner/repo/commits/${mergeSha}/check-runs --jq .check_runs`,
+    `api --paginate repos/owner/repo/commits/${mergeSha}/check-runs --jq ${projection}`,
   ]);
 });
 
@@ -106,4 +112,15 @@ test('check-run pages are combined and a missing expected check stays pending', 
   const missing = await watch.run('42', '--expected-check', 'deploy', '--json');
   assert.equal(missing.code, 0, `${missing.stdout}\n${missing.stderr}`);
   assert.equal(JSON.parse(missing.stdout).verdict.status, 'pending');
+});
+
+test('large check-run bodies are projected away across pages', async (t) => {
+  const checks = Array.from({ length: 31 }, (_, index) => ({
+    ...passed, name: `check-${index}`, output: { summary: 'x'.repeat(40 * 1024) },
+  }));
+  const watch = setup(t, merged, [checks.slice(0, 30), checks.slice(30)]);
+
+  const result = await watch.run('42', '--json');
+  assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(JSON.parse(result.stdout).verdict.status, 'healthy');
 });
