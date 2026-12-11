@@ -144,6 +144,14 @@ test('agents economics reads an empty repository store and select-agent --econom
   assert.equal(JSON.parse(baseline)[0].target.id, 'strong');
 });
 
+test('select-agent --economics preserves configured routing when no sample matches a configured target', (t) => {
+  const { repo, succeed } = setupRepo(t);
+  writeFileSync(join(repo, 'samples.json'), JSON.stringify(samples.map((sample) => ({ ...sample, targetId: 'implementer' }))));
+
+  assert.equal(succeed('select-agent', '--economics', '--samples', 'samples.json', '--json'), succeed('select-agent', '--json'));
+  assert.equal(succeed('select-agent', '--economics', '--samples', 'samples.json'), succeed('select-agent'));
+});
+
 test('select-agent --economics uses samples only when opted in without an explicit target', (t) => {
   const { repo, succeed } = setupRepo(t);
   writeFileSync(join(repo, 'samples.json'), JSON.stringify(samples.map((sample) => ({ ...sample, passed: true }))));

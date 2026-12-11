@@ -4973,7 +4973,7 @@ async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Prom
     const plan = routeJobs(routing, jobs, routingOverrides);
     const economics = args.flag('economics') && target === undefined
       ? summarizeModelEconomics(await economicsSamples(args)) : [];
-    if (economics.length === 0) {
+    if (!economics.some(({ targetId }) => routing.targets.some(({ id }) => id === targetId))) {
       args.print(plan, formatRoutingPlan(plan));
       return 0;
     }
