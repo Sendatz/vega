@@ -3887,7 +3887,7 @@ async function assessWorkLanding(
   ]);
   const protectedPathHits = diffStats.files
     .flatMap(({ path, previousPath }) => previousPath === undefined ? [path] : [path, previousPath])
-    .filter((path) => policy.protectedPaths.some((rule) => matchesProtectedPath(rule, path)));
+    .filter((path) => policy.protectedPaths.some((rule) => matchesProtectedPath(rule, join(worktreeRoot, path), worktreeRoot)));
   const riskVerdict = assessLandingRiskFromDiff({
     changedFiles: diffStats.files,
     addedLines: diffStats.addedLines,
