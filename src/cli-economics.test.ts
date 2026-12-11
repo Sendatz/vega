@@ -268,6 +268,53 @@ test('job-run finish appends the sample once when the economics lock outlasts th
     [[run.runId, run.jobs[0].jobId, 1]]);
 });
 
+test('agents economics counts one run when concurrent job-run finish calls both append past a held lock', async (t) => {
+  const { repo, env, start, succeed, stored } = setupRepo(t);
+  const run = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+  const { jobId } = run.jobs[0];
+  succeed('job-run', 'gate', run.runId, jobId);
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
+  const lock = await acquireLock(join(env.SVEGA_CACHE_DIR ?? '', 'locks'), `economics-${repoId}`);
+  t.after(() => releaseLock(lock));
+  const barrier = join(dirname(repo), 'barrier');
+  mkdirSync(barrier);
+  const holdAppendsUntilBothArrive = `
+    import fs from 'node:fs/promises';
+    import { readdirSync, writeFileSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const now = Date.now, start = now(); Date.now = () => start + (now() - start) * 100;
+    const append = fs.appendFile;
+    fs.appendFile = async (path, ...rest) => {
+      if (String(path).endsWith(${JSON.stringify(`${repoId}.jsonl`)})) {
+        writeFileSync(${JSON.stringify(`${barrier}/`)} + process.pid, '');
+        while (readdirSync(${JSON.stringify(barrier)}).length < 2) await delay(10);
+      }
+      return append(path, ...rest);
+    };
+    syncBuiltinESMExports();
+  `;
+  env.NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(holdAppendsUntilBothArrive)}`;
+  const finish = async () => {
+    for (;;) {
+      const result = await start('job-run', 'finish', run.runId, jobId, '--verdict', 'approve', '--summary', 'Done');
+      if (!/Lock job is held by PID/.test(result.stderr)) return result;
+    }
+  };
+
+  for (const { status, stderr } of await Promise.all([finish(), finish()])) {
+    assert.equal(status, 0, stderr);
+    assert.doesNotMatch(stderr, /Could not record model economics/);
+  }
+
+  const sample = [run.runId, jobId, 1, true];
+  assert.deepEqual(stored().map(({ runId, jobId, attempt, passed }) => [runId, jobId, attempt, passed]), [sample, sample]);
+  const [summary] = JSON.parse(succeed('agents', 'economics', '--json')).economics;
+  assert.equal(summary.totalRuns, 1);
+  assert.equal(summary.passedRuns, 1);
+});
+
 test('headless job-run records every round', (t) => {
   const { bin, run, stored } = setupRepo(t);
   writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
