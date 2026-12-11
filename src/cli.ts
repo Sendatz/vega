@@ -50,6 +50,7 @@ import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
+import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
@@ -63,7 +64,7 @@ import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './c
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
-import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
+import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, reconcile, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
@@ -75,6 +76,7 @@ import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
 import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate, snapshotTreeSha } from './runners/mission.js';
+import type { MissionReport } from './runners/mission.js';
 import type { MissionGateOptions } from './runners/mission.js';
 import { formatScoutReportText, runScout } from './runners/scout.js';
 import type { ScoutLens } from './runners/scout.js';
@@ -329,14 +331,14 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics --samples <path> [--recommend]',
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend]',
     options: { samples: option, recommend: flag },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
   },
   'select-agent': {
-    usage: '[--jobs <manifest>] [--role <role>] [--target <id>]',
-    options: jobOptions,
+    usage: '[--jobs <manifest>] [--role <role>] [--target <id>] [--economics [--samples <path>]]',
+    options: { ...jobOptions, economics: flag, samples: option },
     summary: 'Preview which coding tool would handle a job.',
     group: 'automation',
   },
@@ -3993,6 +3995,16 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     throw new Error(`Review recorded in ledger (${record.prRef}), but task store update failed: ${detail}. Re-run: ${rerun}`);
   }
 
+  await recordEconomicsSamples(args, state.root, [{
+    runId: updated.id,
+    jobId: updated.id,
+    attempt: updated.history.filter(({ cause }) => cause === 'verdict').length,
+    targetId: updated.ownerId,
+    passed: decision !== 'fail',
+    timestamp: now,
+    ...(updated.stage === 'stopped' ? { escalatedFromTargetId: updated.ownerId } : {}),
+  }]);
+
   const next = nextAction(
     updated,
     { worktreeExists: true, branchHeadSha: headSha, clean: true, remote: { available: true } },
@@ -4602,6 +4614,18 @@ function missionWorkflowAuthorization(args: Invocation, source: Repository): Non
   };
 }
 
+function missionSamples(report: MissionReport): readonly ModelRunSample[] {
+  const timestamp = new Date().toISOString();
+  return report.jobs.flatMap(({ jobId, attempts }) =>
+    attempts.map(({ round, builderTargetId, approved }, index) => {
+      const previous = attempts[index - 1]?.builderTargetId;
+      return {
+        runId: report.runId, jobId, attempt: round, targetId: builderTargetId, passed: approved, timestamp,
+        ...(previous === undefined || previous === builderTargetId ? {} : { escalatedFromTargetId: previous }),
+      };
+    }));
+}
+
 async function mission(args: Invocation, useCandidates = false): Promise<number> {
   const [rawAction = 'run', first, second] = args.positionals;
   const action = rawAction === 'run-checks' ? 'gate' : rawAction === 'finish' ? 'finalize' : rawAction;
@@ -4646,6 +4670,13 @@ ${report.checks.map(({ id, status, summary }) =>
       ...(verifier === undefined ? {} : { verifierId: required(verifier, '--verifier') }),
       openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
     });
+    const builderTargetId = run.jobs.find((job) => job.jobId === jobId)?.builderTarget.id;
+    if (builderTargetId !== undefined) {
+      await recordEconomicsSamples(args, repo.root, [{
+        runId, jobId, attempt: 1, targetId: builderTargetId, passed: outcome.verdict === 'approve',
+        timestamp: new Date().toISOString(),
+      }]);
+    }
     const verdictLabel = outcome.verdict === 'approve' ? 'Accepted' : outcome.verdict === 'reject' ? 'Changes needed' : 'Decision needed';
     args.print(outcome, `Job ${jobId} — ${verdictLabel}
 ${outcome.summary}`);
@@ -4705,6 +4736,7 @@ ${outcome.summary}`);
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
   });
+  await recordEconomicsSamples(args, repo.root, missionSamples(report));
   args.print(report, formatMissionReportText(report));
   return report.status === 'pass' ? 0 : 1;
 }
@@ -4958,6 +4990,68 @@ async function loadModelRunSamples(path: string): Promise<readonly ModelRunSampl
   });
 }
 
+function economicsRepoId(commonDir: string, env: NodeJS.ProcessEnv): string {
+  return basename(dirname(resolveRepoStateDir(commonDir, env)));
+}
+
+async function economicsStorePath(args: Invocation, root: string): Promise<string> {
+  const repoId = economicsRepoId(await gitCommonDir(root), args.env);
+  return resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
+}
+
+function economicsSampleKey({ runId, jobId, attempt }: ModelRunSample): string {
+  return JSON.stringify([runId, jobId ?? '', attempt ?? 0]);
+}
+
+async function appendUnrecordedSamples(
+  path: string, existing: readonly ModelRunSample[], samples: readonly ModelRunSample[],
+): Promise<void> {
+  const recorded = new Set(existing.map(economicsSampleKey));
+  for (const sample of samples) {
+    const key = economicsSampleKey(sample);
+    if (recorded.has(key)) continue;
+    await appendModelRunSample(path, sample);
+    recorded.add(key);
+  }
+}
+
+async function recordEconomicsSamples(args: Invocation, root: string, samples: readonly ModelRunSample[]): Promise<void> {
+  try {
+    const repoId = economicsRepoId(await gitCommonDir(root), args.env);
+    const path = resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
+    const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
+    const lockName = `economics-${repoId}`;
+    await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
+    const pathStat = await lstat(path).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (pathStat !== undefined && !pathStat.isFile()) throw new Error(`Economics store path ${path} must be a regular file.`);
+    let lock;
+    try {
+      lock = await acquireWorkLockWithRetry(lockDir, lockName, 30_000);
+    } catch (error) {
+      if (!(error instanceof Error && error.message.startsWith(`Lock ${lockName} is held by PID `))) throw error;
+      await appendUnrecordedSamples(path, await readModelRunSamples(path).catch(() => []), samples);
+      return;
+    }
+    try {
+      await appendUnrecordedSamples(path, await readModelRunSamples(path), samples);
+    } finally {
+      await releaseLock(lock);
+    }
+  } catch (error) {
+    process.stderr.write(`Could not record model economics: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+async function economicsSamples(args: Invocation): Promise<readonly ModelRunSample[]> {
+  const samplesPath = args.value('samples');
+  if (samplesPath !== undefined) return loadModelRunSamples(resolve(args.cwd, samplesPath));
+  const { root } = await repository(args);
+  return readModelRunSamples(await economicsStorePath(args, root));
+}
+
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
@@ -4966,8 +5060,7 @@ async function agents(args: Invocation): Promise<number> {
     return 0;
   }
   if (action === 'economics') {
-    const samples = await loadModelRunSamples(resolve(args.cwd, required(args.value('samples'), '--samples')));
-    const economics = summarizeModelEconomics(samples);
+    const economics = summarizeModelEconomics(await economicsSamples(args));
     const recommendation = args.flag('recommend')
       ? recommendTargetForTask({ targets: routing.targets, economics }) : undefined;
     args.print({ economics, ...(recommendation === undefined ? {} : { recommendation }) }, [
@@ -5023,7 +5116,16 @@ async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Prom
   const routingOverrides = target === undefined ? {} : { target };
   if (mode === 'route' || args.flag('dry-run')) {
     const plan = routeJobs(routing, jobs, routingOverrides);
-    args.print(plan, formatRoutingPlan(plan));
+    const economics = args.flag('economics') && target === undefined
+      ? summarizeModelEconomics(await economicsSamples(args)) : [];
+    if (!economics.some(({ targetId }) => routing.targets.some(({ id }) => id === targetId))) {
+      args.print(plan, formatRoutingPlan(plan));
+      return 0;
+    }
+    const economicsRecommendation = recommendTargetForTask({ targets: routing.targets, economics });
+    const recommended = plan.map(({ job }) => ({ job, target: economicsRecommendation.target, economicsRecommendation }));
+    args.print(recommended,
+      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`);
     return 0;
   }
   const cacheRoot = resolve(resolveCacheRoot(args.env));
