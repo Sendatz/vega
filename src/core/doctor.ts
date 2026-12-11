@@ -590,8 +590,13 @@ function inspectTsconfigStrictness(worktreeRoot: string, stack: ReturnType<typeo
 }
 
 async function inspectRepoHygiene(worktreeRoot: string): Promise<DoctorCheck> {
-  const report = await auditRepoHygiene({ worktreeRoot });
   const id = 'repo-hygiene';
+  let report;
+  try {
+    report = await auditRepoHygiene({ worktreeRoot });
+  } catch (error) {
+    return { id, status: 'warn', message: `repo hygiene check failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
   if (report.score >= 80) {
     return {
       id,

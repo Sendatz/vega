@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -7,15 +7,20 @@ import type { DoctorCheck } from '../types.js';
 import { runDoctor } from './doctor.js';
 import { execGit } from './git.js';
 
-async function doctorCheckFor(id: DoctorCheck['id'], files: Record<string, string>): Promise<DoctorCheck | undefined> {
+async function doctorCheckFor(
+  id: DoctorCheck['id'],
+  files: Record<string, string>,
+  unreadableFiles: readonly string[] = [],
+): Promise<DoctorCheck | undefined> {
   const directory = await mkdtemp(join(tmpdir(), 'svega-doctor-test-'));
+  const repo = join(directory, 'repo');
   try {
-    const repo = join(directory, 'repo');
     const homeDir = join(directory, 'home');
     await Promise.all([mkdir(repo), mkdir(homeDir)]);
     await execGit(repo, ['init']);
     await writeFile(join(repo, 'package.json'), JSON.stringify({ name: 'fixture' }));
     await Promise.all(Object.entries(files).map(([name, content]) => writeFile(join(repo, name), content)));
+    await Promise.all(unreadableFiles.map((name) => chmod(join(repo, name), 0o000)));
     const report = await runDoctor({
       cwd: repo,
       homeDir,
@@ -23,6 +28,7 @@ async function doctorCheckFor(id: DoctorCheck['id'], files: Record<string, strin
     });
     return report.checks.find((entry) => entry.id === id);
   } finally {
+    await Promise.all(unreadableFiles.map((name) => chmod(join(repo, name), 0o644)));
     await rm(directory, { recursive: true, force: true });
   }
 }
@@ -74,4 +80,13 @@ test('doctor warns on repo hygiene without depcruise config and with comment sup
   });
   assert.equal(check?.status, 'warn');
   assert.equal(check?.message, 'repo hygiene 40/100 — 0 oversized, 2 suppressions, depcruise=no');
+});
+
+test('doctor warns instead of aborting when a source file is unreadable', async () => {
+  const check = await doctorCheckFor('repo-hygiene', {
+    'tsconfig.json': '{}',
+    'index.ts': 'export const value = 1;\n',
+  }, ['index.ts']);
+  assert.equal(check?.status, 'warn');
+  assert.match(check?.message ?? '', /^repo hygiene check failed: .*EACCES/);
 });
