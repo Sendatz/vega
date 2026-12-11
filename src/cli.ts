@@ -1690,8 +1690,7 @@ async function computePromotedPackSha256(
   manifestPath: string,
   pins: readonly LocalPackPin[],
 ): Promise<string> {
-  if (pins.length === 0) return computeDirectorySha256(packDir).catch(() => computeFileSha256(manifestPath));
-  if (pins.every(({ target }) => target === 'manifest')) return computeFileSha256(manifestPath);
+  if (pins.length > 0 && pins.every(({ target }) => target === 'manifest')) return computeFileSha256(manifestPath);
   return computeDirectorySha256(packDir);
 }
 

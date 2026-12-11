@@ -332,3 +332,24 @@ test('pack synth-rule --promote handles a manifest-only registration beside a sy
     assert.equal(resynced.status, 0, resynced.stderr);
   }
 });
+
+test('pack synth-rule --promote tolerates a sibling symlink only for a manifest-only registration', async (t) => {
+  const { run, synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  chmodSync(pack.manifestPath, 0o640);
+  symlinkSync('svega-pack.json', join(pack.dir, 'current.json'));
+  write(passingSamples);
+  const before = pack.read();
+
+  const unregistered = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(unregistered.status, 1, unregistered.stdout);
+  assert.match(unregistered.stderr, /Unsupported pack entry/);
+  assert.equal(pack.read(), before);
+  assert.equal(lstatSync(pack.manifestPath).mode & 0o7777, 0o640);
+
+  const registered = run('register', pack.manifestPath, '--id', 'manifest-pack');
+  assert.equal(registered.status, 0, registered.stderr);
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).sha256, await computeFileSha256(pack.manifestPath));
+});
