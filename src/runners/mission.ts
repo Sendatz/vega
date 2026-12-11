@@ -5,6 +5,7 @@ import { copyFile, lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { formatAgentFixFeedback } from '../core/agent-fix-feedback.js';
 import { buildHarnessCommand, isAgentEffort, isAgentHarness, routeJobs } from '../core/agent-router.js';
 import type { AgentJobSpec, AgentRoutingConfig, AgentTarget, HarnessCommandSpec, RoutingOverrides } from '../core/agent-router.js';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
@@ -16,7 +17,7 @@ import type { TrailEntry } from '../core/outcome-trail.js';
 import { matchesPolicyPattern } from '../core/policy-pack.js';
 import { evaluateTaskScope } from '../core/scope-budget.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
-import type { PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
+import type { GateReport, PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 
 export type MissionExecutionMode = 'harness-native' | 'orchestrator-native' | 'headless';
@@ -491,7 +492,7 @@ export interface MissionGateOptions extends MissionJobKey {
   readonly svegaArgs?: readonly string[];
   readonly executor?: MissionCommandExecutor;
   readonly gateVerifier?: (input: { readonly jobId: string; readonly worktreePath: string; readonly baseSha: string }) =>
-    Promise<{ readonly passed: boolean; readonly summary?: string }>;
+    Promise<{ readonly passed: boolean; readonly summary?: string; readonly checks?: GateReport['checks'] }>;
   readonly runTestMode?: (worktreePath: string, mode: TestRunMode, requireConfigured?: boolean) =>
     Promise<Pick<TestRunResult, 'exitCode' | 'stdout' | 'stderr'> | undefined>;
   readonly postCheckWorkflows?: readonly WorkflowHookDefinition[];
@@ -507,6 +508,7 @@ export interface MissionGateCheck {
   readonly stdout?: string;
   readonly stderr?: string;
   readonly summary?: string;
+  readonly results?: GateReport['checks'];
 }
 
 export interface MissionDiffSummary {
@@ -655,8 +657,11 @@ async function runPreparedCheck(
   const { jobId, baseSha, worktreePath: cwd } = job;
   if (command.kind === 'check' && options.gateVerifier) {
     try {
-      const { passed, summary } = await options.gateVerifier({ jobId, baseSha, worktreePath: cwd });
-      return { id: 'check', status: passed ? 'pass' : 'fail', ...(summary === undefined ? {} : { summary }) };
+      const { passed, summary, checks } = await options.gateVerifier({ jobId, baseSha, worktreePath: cwd });
+      return {
+        id: 'check', status: passed ? 'pass' : 'fail',
+        ...(summary === undefined ? {} : { summary }), ...(checks === undefined ? {} : { results: checks }),
+      };
     } catch (error) {
       return { id: 'check', status: 'fail', summary: errorMessage(error) };
     }
@@ -1000,8 +1005,11 @@ async function runMissionAttempt(
     stage = 'gate';
     gate = await runMissionGate({ ...options, ...key });
     if (gate.status === 'fail') {
-      const blockingReasons = gate.checks.filter(({ status }) => status !== 'pass').map(({ id, exitCode, summary, stderr, stdout }) =>
+      const failed = gate.checks.filter(({ status }) => status !== 'pass');
+      const failures = failed.map(({ id, exitCode, summary, stderr, stdout }) =>
         `${id}: ${summary || stderr?.slice(-2000) || stdout?.slice(-2000) || `exit ${exitCode ?? 'unknown'}`}`);
+      const fixes = formatAgentFixFeedback({ status: 'fail', checks: failed.flatMap(({ results }) => results ?? []) });
+      const blockingReasons = fixes.totalFindings > 0 ? [fixes.prompt, ...failures] : failures;
       return { round, builderTargetId, stage, approved: false, summary: 'Deterministic gate failed', blockingReasons, gate };
     }
     if (options.scopeBudget !== undefined) {

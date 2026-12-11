@@ -381,6 +381,39 @@ test('runs the headless stages, feeds failures into retries, and escalates exhau
   assert.match(formatMissionReportText(report), /unfixable.*escalate/);
 });
 
+test('feeds structured findings and non-line gate failures into the retry round', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const builderPrompts: string[] = [];
+  const policy = mergePolicyPacks([], { overlay: { tests: { unit: { command: 'unit test' } } } });
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, policy, testMode: 'unit', jobs: missionJobs, maxFixRounds: 1,
+    gateVerifier: async () => ({
+      passed: false,
+      summary: 'Static checks failed; model check failed without line findings',
+      checks: [
+        {
+          tool: 'tsc', mode: 'diff-lines', status: 'fail', durationMs: 1, suppressedBaselineCount: 0, command: 'tsc',
+          blocking: [{
+            tool: 'tsc', ruleId: 'TS2322', file: 'src/retry.ts', line: 12, column: 5, severity: 'error',
+            message: 'Type mismatch', fixHint: 'Return a number',
+          }],
+        },
+      ],
+    }),
+    runTestMode: async () => ({ exitCode: 1, stdout: '', stderr: 'unit test: expected 3 retries' }),
+    executor: async ({ command, stdin }) => {
+      assert.equal(command, 'codex');
+      builderPrompts.push(stdin ?? '');
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(report.status, 'fail');
+  const retry = builderPrompts[1] ?? '';
+  assert.ok(retry.includes('Fix 1 finding:\nsrc/retry.ts\n  12:5 [tsc TS2322] Type mismatch Hint: Return a number'), retry);
+  assert.match(retry, /check: Static checks failed; model check failed without line findings/);
+  assert.match(retry, /test: unit test: expected 3 retries/);
+});
+
 test('runs disjoint mission jobs in one wave and holds overlapping jobs for the next', { timeout: 20000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const ids = ['job-1', 'job-2', 'job-3'];
