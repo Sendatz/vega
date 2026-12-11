@@ -1628,6 +1628,9 @@ async function assertRegularManifest(manifestPath: string): Promise<void> {
   if (manifestStat.isSymbolicLink()) {
     throw new Error(`Pack manifest ${manifestPath} is a symbolic link; Vega will not replace it. Promote into the directory that holds the real manifest.`);
   }
+  if (!manifestStat.isFile()) {
+    throw new Error(`Pack manifest ${manifestPath} must be a regular file.`);
+  }
 }
 
 async function findLocalPackRegistration(

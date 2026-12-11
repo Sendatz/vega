@@ -280,3 +280,18 @@ test('pack synth-rule --promote rejects a symlinked manifest without touching it
   writeFileSync(registryPath, JSON.stringify({ version: 1, packs: [] }));
   assertRejected();
 });
+
+test('pack synth-rule --promote rejects a non-regular manifest without reading it', (t) => {
+  const { synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  rmSync(pack.manifestPath);
+  if (process.platform === 'win32') mkdirSync(pack.manifestPath);
+  else assert.equal(spawnSync('mkfifo', [pack.manifestPath]).status, 0);
+  write(passingSamples);
+
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+
+  assert.equal(result.signal, null, 'promotion blocked on the manifest');
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.match(result.stderr, /must be a regular file/);
+});
