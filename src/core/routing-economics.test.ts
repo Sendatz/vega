@@ -58,8 +58,9 @@ test('summarizeModelEconomics aggregates pass rate and ignores unusable costs', 
     failedRuns: 1,
     passRate: 0.75,
     escalationCount: 0,
+    costSampleCount: 1,
     totalCostUsd: 3,
-    averageCostUsd: 0.75,
+    averageCostUsd: 3,
   });
 });
 
@@ -179,4 +180,68 @@ test('summarizeModelEconomics orders timestamps that differ only in the tenth fr
   for (const ordered of [samples, [...samples].reverse()]) {
     assert.equal(summarizeModelEconomics(ordered)[0]?.passedRuns, 1);
   }
+});
+
+test('summarizeModelEconomics counts distinct jobs and attempts that share a runId', () => {
+  const byJob = summarizeModelEconomics([
+    sample('run-1', 'a', { jobId: 'job-1' }),
+    sample('run-1', 'a', { jobId: 'job-2' }),
+  ]);
+  const byAttempt = summarizeModelEconomics([
+    sample('run-1', 'a', { jobId: 'job-1', attempt: 1, passed: false }),
+    sample('run-1', 'a', { jobId: 'job-1', attempt: 2 }),
+  ]);
+
+  assert.equal(byJob[0]?.totalRuns, 2);
+  assert.equal(byAttempt[0]?.totalRuns, 2);
+  assert.equal(byAttempt[0]?.passedRuns, 1);
+});
+
+test('summarizeModelEconomics keeps the latest row for the same runId, jobId and attempt', () => {
+  const identity = { jobId: 'job-1', attempt: 1 };
+  const [summary] = summarizeModelEconomics([
+    sample('run-1', 'a', { ...identity, passed: false }),
+    sample('run-1', 'a', { ...identity, timestamp: '2026-01-02T00:00:00Z' }),
+  ]);
+
+  assert.equal(summary?.totalRuns, 1);
+  assert.equal(summary?.passedRuns, 1);
+});
+
+test('summarizeModelEconomics prefers a measured zero cost over a missing one on tied duplicates', () => {
+  const samples = [sample('run-1', 'a'), sample('run-1', 'a', { costUsd: 0 })];
+
+  for (const ordered of [samples, [...samples].reverse()]) {
+    assert.equal(summarizeModelEconomics(ordered)[0]?.costSampleCount, 1);
+  }
+});
+
+test('recommendTargetForTask never lets a missing cost undercut a measured one in the same tier', () => {
+  const unmeasured: AgentTarget = { id: 'a-unmeasured', harness: 'claude' };
+  const measured: AgentTarget = { id: 'b-measured', harness: 'codex' };
+  const samples = [
+    ...[1, 2, 3].map((index) => sample(`unmeasured-${index}`, unmeasured.id)),
+    ...runs(measured.id, 3, 0, 0.02),
+  ];
+
+  for (const candidates of [[unmeasured, measured], [measured, unmeasured]]) {
+    assert.deepEqual(recommend(samples, candidates), ['b-measured', 'lowest-cost-qualified']);
+  }
+});
+
+test('recommendTargetForTask ranks unmeasured same-tier targets by pass rate, then id', () => {
+  const first: AgentTarget = { id: 'first', harness: 'claude' };
+  const second: AgentTarget = { id: 'second', harness: 'codex' };
+  const unpriced = (targetId: string, passed: number, failed: number) =>
+    Array.from({ length: passed + failed }, (_, index) =>
+      sample(`${targetId}-${index}`, targetId, { passed: index < passed }));
+
+  assert.deepEqual(
+    recommend([...unpriced('first', 4, 1), ...unpriced('second', 5, 0)], [first, second]),
+    ['second', 'lowest-cost-qualified'],
+  );
+  assert.deepEqual(
+    recommend([...unpriced('first', 3, 0), ...unpriced('second', 3, 0)], [second, first]),
+    ['first', 'lowest-cost-qualified'],
+  );
 });

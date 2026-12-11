@@ -7,6 +7,8 @@ export interface ModelRunSample {
   readonly timestamp: string;
   readonly costUsd?: number;
   readonly escalatedFromTargetId?: string;
+  readonly jobId?: string;
+  readonly attempt?: number;
 }
 
 export interface ModelEconomicsSummary {
@@ -16,6 +18,7 @@ export interface ModelEconomicsSummary {
   readonly failedRuns: number;
   readonly passRate: number;
   readonly escalationCount: number;
+  readonly costSampleCount: number;
   readonly totalCostUsd: number;
   readonly averageCostUsd: number;
 }
@@ -58,8 +61,8 @@ function compareFractions(a: ModelRunSample, b: ModelRunSample): number {
   return compareText(fracA.padEnd(width, '0'), fracB.padEnd(width, '0'));
 }
 
-function billableCost({ costUsd = 0 }: ModelRunSample): number {
-  return Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : 0;
+function measuredCost({ costUsd }: ModelRunSample): number | undefined {
+  return costUsd !== undefined && Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : undefined;
 }
 
 function comparePrecedence(a: ModelRunSample, b: ModelRunSample): number {
@@ -70,13 +73,21 @@ function comparePrecedence(a: ModelRunSample, b: ModelRunSample): number {
     || compareText(b.timestamp, a.timestamp)
     || compareText(a.targetId, b.targetId)
     || Number(a.passed) - Number(b.passed)
-    || billableCost(b) - billableCost(a)
+    || (measuredCost(b) ?? -1) - (measuredCost(a) ?? -1)
     || compareText(a.escalatedFromTargetId ?? '', b.escalatedFromTargetId ?? '');
 }
 
+function runIdentity({ runId, jobId = '', attempt = 0 }: ModelRunSample): string {
+  return JSON.stringify([runId, jobId, attempt]);
+}
+
 function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample[] {
-  const ordered = [...samples].sort((a, b) => compareText(a.runId, b.runId) || comparePrecedence(a, b));
-  return ordered.filter((sample, index) => sample.runId !== ordered[index - 1]?.runId);
+  const ordered = samples
+    .map((sample) => ({ identity: runIdentity(sample), sample }))
+    .sort((a, b) => compareText(a.identity, b.identity) || comparePrecedence(a.sample, b.sample));
+  return ordered
+    .filter(({ identity }, index) => identity !== ordered[index - 1]?.identity)
+    .map(({ sample }) => sample);
 }
 
 export function summarizeModelEconomics(samples: readonly ModelRunSample[]): readonly ModelEconomicsSummary[] {
@@ -87,7 +98,9 @@ export function summarizeModelEconomics(samples: readonly ModelRunSample[]): rea
     const own = runs.filter((run) => run.targetId === targetId);
     const totalRuns = own.length;
     const passedRuns = own.filter((run) => run.passed).length;
-    const totalCostUsd = own.reduce((sum, run) => sum + billableCost(run), 0);
+    const costs = own.map(measuredCost).filter((cost) => cost !== undefined);
+    const costSampleCount = costs.length;
+    const totalCostUsd = costs.reduce((sum, cost) => sum + cost, 0);
     return {
       targetId,
       totalRuns,
@@ -95,14 +108,23 @@ export function summarizeModelEconomics(samples: readonly ModelRunSample[]): rea
       failedRuns: totalRuns - passedRuns,
       passRate: totalRuns === 0 ? 0 : passedRuns / totalRuns,
       escalationCount: runs.filter((run) => run.escalatedFromTargetId === targetId).length,
+      costSampleCount,
       totalCostUsd,
-      averageCostUsd: totalRuns === 0 ? 0 : totalCostUsd / totalRuns,
+      averageCostUsd: costSampleCount === 0 ? 0 : totalCostUsd / costSampleCount,
     };
   });
 }
 
 function compareTier(a: Candidate, b: Candidate): number {
   return tierRank[a.target.costTier ?? 'medium'] - tierRank[b.target.costTier ?? 'medium'];
+}
+
+function compareCost(a: MeasuredCandidate, b: MeasuredCandidate): number {
+  const aPriced = a.economics.costSampleCount > 0;
+  const bPriced = b.economics.costSampleCount > 0;
+  if (aPriced && bPriced) return a.economics.averageCostUsd - b.economics.averageCostUsd;
+  if (aPriced !== bPriced) return aPriced ? -1 : 1;
+  return b.economics.passRate - a.economics.passRate || compareText(a.target.id, b.target.id);
 }
 
 function recommendation(
@@ -126,7 +148,7 @@ export function recommendTargetForTask(input: {
 
   const [qualified] = measured
     .filter((candidate) => candidate.economics.passRate >= minPassRate)
-    .sort((a, b) => compareTier(a, b) || a.economics.averageCostUsd - b.economics.averageCostUsd);
+    .sort((a, b) => compareTier(a, b) || compareCost(a, b));
   if (qualified) return recommendation(qualified, 'lowest-cost-qualified');
 
   if (measured.length < candidates.length) {
