@@ -4894,6 +4894,18 @@ function economicsSampleKey({ runId, jobId, attempt }: ModelRunSample): string {
   return JSON.stringify([runId, jobId ?? '', attempt ?? 0]);
 }
 
+async function appendUnrecordedSamples(
+  path: string, existing: readonly ModelRunSample[], samples: readonly ModelRunSample[],
+): Promise<void> {
+  const recorded = new Set(existing.map(economicsSampleKey));
+  for (const sample of samples) {
+    const key = economicsSampleKey(sample);
+    if (recorded.has(key)) continue;
+    await appendModelRunSample(path, sample);
+    recorded.add(key);
+  }
+}
+
 async function recordEconomicsSamples(args: Invocation, root: string, samples: readonly ModelRunSample[]): Promise<void> {
   try {
     const repoId = economicsRepoId(await gitCommonDir(root), args.env);
@@ -4901,15 +4913,16 @@ async function recordEconomicsSamples(args: Invocation, root: string, samples: r
     const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
     const lockName = `economics-${repoId}`;
     await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
-    const lock = await acquireWorkLockWithRetry(lockDir, lockName);
+    let lock;
     try {
-      const recorded = new Set((await readModelRunSamples(path)).map(economicsSampleKey));
-      for (const sample of samples) {
-        const key = economicsSampleKey(sample);
-        if (recorded.has(key)) continue;
-        await appendModelRunSample(path, sample);
-        recorded.add(key);
-      }
+      lock = await acquireWorkLockWithRetry(lockDir, lockName, 30_000);
+    } catch (error) {
+      if (!(error instanceof Error && error.message.startsWith(`Lock ${lockName} is held by PID `))) throw error;
+      await appendUnrecordedSamples(path, await readModelRunSamples(path).catch(() => []), samples);
+      return;
+    }
+    try {
+      await appendUnrecordedSamples(path, await readModelRunSamples(path), samples);
     } finally {
       await releaseLock(lock);
     }

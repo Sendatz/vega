@@ -243,6 +243,31 @@ test('concurrent job-run finish processes record the builder target once', async
     [[run.runId, run.jobs[0].jobId, 1]]);
 });
 
+test('job-run finish appends the sample once when the economics lock outlasts the 30s wait', async (t) => {
+  const { repo, env, start, succeed, stored } = setupRepo(t);
+  const run = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
+  const lock = await acquireLock(join(env.SVEGA_CACHE_DIR ?? '', 'locks'), `economics-${repoId}`);
+  t.after(() => releaseLock(lock));
+  const speedUp = 100;
+  const fastClock = `const now = Date.now, start = now(); Date.now = () => start + (now() - start) * ${speedUp};`;
+  env.NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(fastClock)}`;
+  const finish = async () => {
+    const result = await start('job-run', 'finish', run.runId, run.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stderr, /Could not record model economics/);
+  };
+
+  const startedAt = performance.now();
+  await finish();
+  assert.ok(performance.now() - startedAt >= 30_000 / speedUp, 'gave up on the lock before 30s');
+  await finish();
+
+  assert.deepEqual(stored().map(({ runId, jobId, attempt }) => [runId, jobId, attempt]),
+    [[run.runId, run.jobs[0].jobId, 1]]);
+});
+
 test('headless job-run records every round', (t) => {
   const { bin, run, stored } = setupRepo(t);
   writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
