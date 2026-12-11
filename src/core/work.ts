@@ -1163,7 +1163,9 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
           stage: item.stage,
           stageLabel,
           actor: 'owner',
-          action: `address reviewer feedback (${item.lastVerdict.summary}), then run svega task run-checks ${displayId}`,
+          action: item.failedVerdicts >= 2
+            ? `challenge the premise, close the contract, or split ${displayId} after ${item.failedVerdicts} failed reviews (${item.lastVerdict.summary}), then run svega task run-checks ${displayId}`
+            : `address reviewer feedback (${item.lastVerdict.summary}), then run svega task run-checks ${displayId}`,
           command: `svega task run-checks ${displayId}`,
           kickoff: builderKickoff(item, context),
         };
