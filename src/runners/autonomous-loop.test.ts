@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
@@ -378,6 +379,43 @@ test('runs the headless stages, feeds failures into retries, and escalates exhau
   assert.equal(await execGit(repoRoot, ['show', `${accepted.branchName}:tracked.txt`]), 'fixed-with-proof');
   await assert.rejects(execGit(repoRoot, ['show-ref', '--verify', `refs/heads/${exhausted.branchName}`]));
   assert.match(formatMissionReportText(report), /unfixable.*escalate/);
+});
+
+test('runs disjoint mission jobs in one wave and holds overlapping jobs for the next', { timeout: 20000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const ids = ['job-1', 'job-2', 'job-3'];
+  const events: string[] = [];
+  const jobByWorktree = new Map<string, string>();
+  let release: (() => void) | undefined;
+  const bothStarted = new Promise<void>((resolve) => { release = resolve; });
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, parallel: 2, maxFixRounds: 0,
+    jobs: ids.map((id) => ({ id, role: 'implement', prompt: `Change for ${id}.` })),
+    jobPaths: { 'job-1': ['src/a.ts'], 'job-2': ['src/b.ts'], 'job-3': ['src/a.ts'] },
+    gateVerifier: async () => ({ passed: true }),
+    executor: async ({ command, stdin, cwd }) => {
+      if (command === 'codex') {
+        const id = ids.find((candidate) => stdin?.includes(`Change for ${candidate}.`));
+        assert.ok(id);
+        jobByWorktree.set(cwd, id);
+        events.push(`start ${id}`);
+        if (id !== 'job-3') {
+          if (jobByWorktree.size === 2) release?.();
+          await bothStarted;
+        }
+        await writeFile(join(cwd, 'tracked.txt'), `${id}\n`);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      const id = jobByWorktree.get(cwd);
+      if (id === 'job-2') await delay(500);
+      events.push(`reviewed ${id}`);
+      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
+    },
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+  assert.deepEqual(events.slice(0, 2).sort(), ['start job-1', 'start job-2']);
+  assert.deepEqual(events.slice(2), ['reviewed job-1', 'reviewed job-2', 'start job-3', 'reviewed job-3']);
+  assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ids);
 });
 
 test('strict headless retries keep the prepared verifier out of the builder role', async (t) => {
