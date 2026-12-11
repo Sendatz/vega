@@ -44,6 +44,7 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
+import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
@@ -319,8 +320,8 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec>',
-    options: {},
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics --samples <path> [--recommend]',
+    options: { samples: option, recommend: flag },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
   },
@@ -4564,11 +4565,48 @@ ${content.trimEnd()}`).join('\n\n'));
   return 0;
 }
 
+function isModelRunSample(value: unknown): value is ModelRunSample {
+  if (!isRecord(value)) return false;
+  const { runId, targetId, passed, timestamp, costUsd, escalatedFromTargetId } = value;
+  return typeof runId === 'string' && typeof targetId === 'string' && typeof passed === 'boolean' && typeof timestamp === 'string'
+    && (costUsd === undefined || (typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0))
+    && (escalatedFromTargetId === undefined || typeof escalatedFromTargetId === 'string');
+}
+
+async function loadModelRunSamples(path: string): Promise<readonly ModelRunSample[]> {
+  const source = await readFile(path, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch (error) {
+    throw new Error(`--samples is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!Array.isArray(parsed)) throw new Error('--samples must contain a JSON array of run samples');
+  return parsed.map((sample: unknown, index) => {
+    if (isModelRunSample(sample)) return sample;
+    throw new Error(`--samples entry ${index} is malformed: expected string runId, targetId and timestamp, boolean passed, `
+      + 'optional nonnegative number costUsd and optional string escalatedFromTargetId');
+  });
+}
+
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
+    return 0;
+  }
+  if (action === 'economics') {
+    const samples = await loadModelRunSamples(resolve(args.cwd, required(args.value('samples'), '--samples')));
+    const economics = summarizeModelEconomics(samples);
+    const recommendation = args.flag('recommend')
+      ? recommendTargetForTask({ targets: routing.targets, economics }) : undefined;
+    args.print({ economics, ...(recommendation === undefined ? {} : { recommendation }) }, [
+      'target\truns\tpassed\tpass rate\tavg cost (USD)\tescalations',
+      ...economics.map((summary) => [summary.targetId, summary.totalRuns, summary.passedRuns,
+        `${(summary.passRate * 100).toFixed(1)}%`, summary.averageCostUsd.toFixed(4), summary.escalationCount].join('\t')),
+      ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})`]),
+    ].join('\n'));
     return 0;
   }
   let updated = routing;
@@ -5544,7 +5582,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
     case 'pack': return action === 'register' || action === 'add' || action === 'unregister' || action === 'remove'
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
