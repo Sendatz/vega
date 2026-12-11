@@ -403,6 +403,60 @@ test('strict headless retries keep the prepared verifier out of the builder role
   assert.deepEqual(calls, ['codex build', 'codex build']);
 });
 
+function recordingMissionExecutor(onBuild: (jobId: string) => Promise<void>) {
+  const events: string[] = [];
+  const executor = async ({ stdin }: { readonly stdin?: string }) => {
+    const [, stage, jobId = ''] = /^(Implement|Independently review) job (\S+)/.exec(stdin ?? '') ?? [];
+    if (stage === 'Implement') {
+      events.push(`build ${jobId}`);
+      await onBuild(jobId);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    events.push(`review ${jobId}`);
+    return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: jobId }), stderr: '' };
+  };
+  return { events, executor };
+}
+
+const orderedJobs = ['first', 'second', 'third'].map((id) => ({ id, role: 'implement' }));
+
+test('runs headless jobs up to the parallel limit and reports them in input order', { timeout: 10000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  let release: (() => void) | undefined;
+  const thirdStarted = new Promise<void>((resolve) => { release = resolve; });
+  const { events, executor } = recordingMissionExecutor(async (jobId) => {
+    if (jobId === 'first') await thirdStarted;
+    if (jobId === 'third') release?.();
+  });
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, jobs: orderedJobs, parallel: 2, executor, gateVerifier: async () => ({ passed: true }),
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+  assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ['first', 'second', 'third']);
+  assert.ok(events.indexOf('review second') < events.indexOf('build third'));
+  assert.ok(events.indexOf('build third') < events.indexOf('review first'));
+});
+
+test('runs headless jobs one at a time by default', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const { events, executor } = recordingMissionExecutor(() => new Promise((resolve) => { setTimeout(resolve, 50); }));
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, jobs: orderedJobs, executor, gateVerifier: async () => ({ passed: true }),
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+  assert.deepEqual(events, ['build first', 'review first', 'build second', 'review second', 'build third', 'review third']);
+});
+
+test('rejects invalid mission parallelism before creating worktrees', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  for (const parallel of [0, -1, 1.5, Number.NaN]) {
+    await assert.rejects(runMission({ repoRoot, cacheRoot, routing, jobs: orderedJobs, parallel }),
+      { message: 'Mission parallelism must be a positive integer' });
+  }
+  await assert.rejects(realpath(cacheRoot), { code: 'ENOENT' });
+  assert.equal(await execGit(repoRoot, ['branch', '--list', 'svega/mission/*']), '');
+});
+
 test('runs required Policy Pack workflows directly from a persisted native plan', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const policy = mergePolicyPacks([], { overlay: { workflows: [
