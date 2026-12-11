@@ -9,6 +9,7 @@ import type { TestContext } from 'node:test';
 import { cliVersion, runCli } from './cli.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { computeDirectorySha256 } from './core/pack-sources.js';
+import type { GithubRulesetConfig } from './core/review-proof.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 
 async function invoke(...args: string[]) {
@@ -3107,4 +3108,29 @@ test('check --agent-feedback reports success when the gate passes', async (t) =>
   const result = await checkSource(t, 'export const answer: number = 42;\n', '--agent-feedback');
   assert.equal(result.code, 0, result.stderr || result.stdout);
   assert.equal(result.stdout, 'All checks passed.\n');
+});
+
+test('pr export-ruleset --json outputs a default-branch ruleset requiring one approval', async () => {
+  const result = await invoke('pr', 'export-ruleset', '--json');
+  assert.equal(result.code, 0, result.stderr);
+  const config: GithubRulesetConfig = JSON.parse(result.stdout);
+  assert.equal(config.name, 'vega-protected-main');
+  assert.equal(config.target, 'branch');
+  assert.deepEqual(config.conditions.ref_name.include, ['~DEFAULT_BRANCH']);
+  const pullRequest = config.rules.find((rule) => rule.type === 'pull_request');
+  assert.equal(pullRequest?.parameters.required_approving_review_count, 1);
+  assert.equal(config.rules.some((rule) => rule.type === 'required_status_checks'), false);
+});
+
+test('pr export-ruleset applies name, branch, required check, and zero approvals', async () => {
+  const result = await invoke('pr', 'export-ruleset', '--name', 'custom-main', '--branch', 'main',
+    '--required-check', 'check (ubuntu-latest)', '--required-approvals', '0');
+  assert.equal(result.code, 0, result.stderr);
+  const config: GithubRulesetConfig = JSON.parse(result.stdout);
+  assert.equal(config.name, 'custom-main');
+  assert.deepEqual(config.conditions.ref_name.include, ['refs/heads/main']);
+  const pullRequest = config.rules.find((rule) => rule.type === 'pull_request');
+  assert.equal(pullRequest?.parameters.required_approving_review_count, 0);
+  const statusChecks = config.rules.find((rule) => rule.type === 'required_status_checks');
+  assert.deepEqual(statusChecks?.parameters.required_status_checks, [{ context: 'check (ubuntu-latest)' }]);
 });
