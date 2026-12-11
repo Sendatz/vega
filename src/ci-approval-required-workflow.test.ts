@@ -50,4 +50,3 @@ test('reusable approval workflow is additive, least-privilege, and uses the reso
   assert.match(docs, /squash commit/);
   assert.match(docs, /Do not use `main`, a moving tag/);
 });
-
