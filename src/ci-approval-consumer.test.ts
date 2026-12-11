@@ -13,7 +13,9 @@ import { deflateRawSync } from 'node:zlib';
 
 const project = fileURLToPath(new URL('..', import.meta.url));
 const consumerScript = join(project, 'scripts', 'ci-approval-consumer.mjs');
+const producerScript = join(project, 'scripts', 'ci-approval-producer.mjs');
 const approvalSchema = 'svega/executable-config-approval/v1';
+const approvalVariable = 'SVEGA_APPROVED_CONFIG_SHA256';
 const approvalWorkflowPath = '.github/workflows/ci-approval.yml';
 const prNumber = 42;
 const headSha = '2'.repeat(40);
@@ -345,6 +347,166 @@ function approvalNameForRun(run: number): string {
   return `svega-executable-config-approval-pr-${prNumber}-head-${headSha}-run-${run}-attempt-${runAttempt}`;
 }
 
+interface ProducedEvidence {
+  readonly runId: number;
+  readonly artifactId: number;
+  readonly artifactName: string;
+  readonly zip: Buffer;
+  readonly record: Record<string, unknown>;
+}
+
+interface ProduceEvidenceOptions {
+  readonly runId: number;
+  readonly mergeSha?: string | null;
+  readonly parents?: readonly [string, string];
+  readonly authorization?: string | null;
+  readonly files?: ReadonlyMap<string, string>;
+  readonly fork?: boolean;
+}
+
+function producerPullRequestEvent(fork: boolean): Record<string, unknown> {
+  return {
+    number: prNumber,
+    pull_request: {
+      number: prNumber,
+      base: { ref: 'main', sha: '1'.repeat(40) },
+      head: {
+        ref: fork ? 'contributor-branch' : 'maintainer-branch',
+        sha: headSha,
+        repo: {
+          full_name: fork ? 'contributor/vega' : 'upstream/vega',
+          id: fork ? 222 : 111,
+          fork,
+        },
+      },
+    },
+    repository: { full_name: 'upstream/vega', id: 111, default_branch: 'main' },
+  };
+}
+
+async function produceEvidence(t: TestContext, options: ProduceEvidenceOptions): Promise<ProducedEvidence> {
+  const outer = mkdtempSync(join(tmpdir(), 'svega-approval-produced-evidence-'));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  const evidenceMergeSha = options.mergeSha === undefined ? mergeSha : options.mergeSha;
+  const files = options.files ?? defaultCandidateFiles;
+  const parents = options.parents ?? [testedBaseSha, headSha];
+  const api = await apiServer(t, (request, response) => {
+    const url = new URL(request.url ?? '/', 'http://fixture.local');
+    const prefix = '/repos/upstream/vega';
+    if (request.method === 'GET' && url.pathname === `${prefix}/git/matching-refs/pull/${prNumber}/merge`) {
+      jsonResponse(response, 200, evidenceMergeSha === null ? [] : [{ ref: `refs/pull/${prNumber}/merge`, object: { type: 'commit', sha: evidenceMergeSha } }]);
+      return;
+    }
+    if (request.method === 'GET' && evidenceMergeSha !== null && url.pathname === `${prefix}/commits/${evidenceMergeSha}`) {
+      jsonResponse(response, 200, { sha: evidenceMergeSha, parents: parents.map((sha) => ({ sha })) });
+      return;
+    }
+    if (request.method === 'GET' && url.pathname.startsWith(`${prefix}/contents/`)) {
+      const path = decodeURIComponent(url.pathname.slice(`${prefix}/contents/`.length));
+      const content = files.get(path);
+      if (content === undefined || evidenceMergeSha === null || url.searchParams.get('ref') !== evidenceMergeSha) {
+        jsonResponse(response, 404, { message: 'Not Found' });
+        return;
+      }
+      jsonResponse(response, 200, {
+        type: 'file',
+        size: Buffer.byteLength(content, 'utf8'),
+        encoding: 'base64',
+        content: Buffer.from(content, 'utf8').toString('base64'),
+      });
+      return;
+    }
+    jsonResponse(response, 404, { message: 'Not Found' });
+  });
+  const eventPath = join(outer, 'event.json');
+  const outPath = join(outer, 'approval-record.json');
+  writeFileSync(eventPath, JSON.stringify(producerPullRequestEvent(options.fork ?? true)));
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GITHUB_EVENT_NAME: 'pull_request_target',
+    GITHUB_REPOSITORY: 'upstream/vega',
+    GITHUB_API_URL: api.apiUrl,
+    GITHUB_SERVER_URL: 'https://github.test',
+    GITHUB_TOKEN: 'fixture-token',
+    GITHUB_RUN_ID: String(options.runId),
+    GITHUB_RUN_ATTEMPT: String(runAttempt),
+    GITHUB_JOB: 'produce',
+    GITHUB_WORKFLOW_REF: `upstream/vega/${approvalWorkflowPath}@refs/heads/main`,
+    GITHUB_WORKFLOW_SHA: '6'.repeat(40),
+  };
+  if (options.authorization === null) delete env[approvalVariable];
+  else env[approvalVariable] = options.authorization ?? digest;
+  const child = spawn(process.execPath, [
+    producerScript,
+    '--event-path', eventPath,
+    '--out', outPath,
+  ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  const status = await new Promise<number>((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) => resolve(code ?? 1));
+  });
+  assert.equal(status, 0, `${stdout}${stderr}`);
+  const parsed: unknown = JSON.parse(readFileSync(outPath, 'utf8'));
+  assert.ok(isRecord(parsed));
+  const producer = parsed.producer;
+  assert.ok(isRecord(producer));
+  const artifactNameValue = producer.artifactName;
+  if (typeof artifactNameValue !== 'string') throw new Error('producer did not record an artifact name');
+  return {
+    runId: options.runId,
+    artifactId: options.runId + 1000,
+    artifactName: artifactNameValue,
+    zip: zipSingleFile('approval-record.json', readFileSync(outPath, 'utf8')),
+    record: parsed,
+  };
+}
+
+async function producedEvidenceApiFixture(
+  t: TestContext,
+  evidence: readonly ProducedEvidence[],
+  visibilityDelays: ReadonlyMap<number, number> = new Map(),
+) {
+  const started = Date.now();
+  const visible = (item: ProducedEvidence) => Date.now() - started >= (visibilityDelays.get(item.runId) ?? 0);
+  return apiServer(t, (request, response) => {
+    const url = new URL(request.url ?? '/', 'http://fixture.local');
+    if (request.method === 'GET' && url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
+      jsonResponse(response, 200, { workflow_runs: evidence.filter(visible).map((item) => approvalRun(item.runId)) });
+      return;
+    }
+    const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
+    if (request.method === 'GET' && artifactListMatch !== null) {
+      const item = evidence.find((entry) => entry.runId === Number(artifactListMatch[1]));
+      jsonResponse(response, 200, {
+        artifacts: item === undefined || !visible(item) ? [] : [{ id: item.artifactId, name: item.artifactName, expired: false }],
+      });
+      return;
+    }
+    const zipMatch = /^\/repos\/upstream\/vega\/actions\/artifacts\/(\d+)\/zip$/.exec(url.pathname);
+    if (request.method === 'GET' && zipMatch !== null) {
+      const item = evidence.find((entry) => entry.artifactId === Number(zipMatch[1]));
+      if (item === undefined || !visible(item)) {
+        jsonResponse(response, 404, { message: 'not found' });
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/zip' });
+      response.end(item.zip);
+      return;
+    }
+    jsonResponse(response, 404, { message: 'not found' });
+  });
+}
+
 async function staleThenCurrentApiFixture(t: TestContext, revealCurrentAfterMs?: number) {
   const stale = revisionEvidence(runId + 100, artifactId + 100, '7'.repeat(40));
   const current = revisionEvidence(runId + 200, artifactId + 200, mergeSha);
@@ -653,6 +815,102 @@ test('a record bound to an older merge revision is inapplicable and never approv
 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /missing|absent|no approval/i);
+  assert.equal(result.output, '');
+});
+
+test('consumer treats genuine merge-ref-missing evidence as unbound and uses exact approval already available', async (t) => {
+  const unbound = await produceEvidence(t, { runId: runId + 300, mergeSha: null });
+  const approved = await produceEvidence(t, { runId: runId + 400, authorization: digest });
+  const pullRequest = unbound.record.pullRequest;
+  assert.ok(isRecord(pullRequest));
+  assert.equal(unbound.record.decision, 'denied');
+  assert.equal(unbound.record.reason, 'merge-ref-missing');
+  assert.equal('mergeSha' in pullRequest, false);
+  const api = await producedEvidenceApiFixture(t, [unbound, approved]);
+  const result = await runConsumer(t, api.apiUrl, ['--once']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${approved.runId}`));
+  assert.match(result.output, /decision=approved\n/);
+  assert.deepEqual(
+    api.requests.filter((request) => request.url?.includes('/actions/artifacts/')).map((request) => request.url),
+    [
+      `/repos/upstream/vega/actions/artifacts/${unbound.artifactId}/zip`,
+      `/repos/upstream/vega/actions/artifacts/${approved.artifactId}/zip`,
+    ],
+  );
+});
+
+test('consumer keeps polling past genuine unbound evidence until exact approval arrives', async (t) => {
+  const unbound = await produceEvidence(t, { runId: runId + 310, mergeSha: null });
+  const approved = await produceEvidence(t, { runId: runId + 410, authorization: digest });
+  const api = await producedEvidenceApiFixture(t, [unbound, approved], new Map([[approved.runId, 120]]));
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '1000', '--interval-ms', '15']);
+  const runListRequests = api.requests.filter((request) => request.url?.includes('/actions/workflows/ci-approval.yml/runs'));
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${approved.runId}`));
+  assert.ok(runListRequests.length >= 2, `expected polling, saw ${runListRequests.length} run list requests`);
+});
+
+test('genuine unbound evidence alone times out without approval or denial', async (t) => {
+  const unbound = await produceEvidence(t, { runId: runId + 320, mergeSha: null });
+  const api = await producedEvidenceApiFixture(t, [unbound]);
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '180', '--interval-ms', '30']);
+  const runListRequests = api.requests.filter((request) => request.url?.includes('/actions/workflows/ci-approval.yml/runs'));
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /absent|still unavailable|no approval/i);
+  assert.equal(result.output, '');
+  assert.ok(runListRequests.length >= 2, `expected polling, saw ${runListRequests.length} run list requests`);
+});
+
+test('a genuine denial for the intended merge stops before an older approval', async (t) => {
+  const denied = await produceEvidence(t, { runId: runId + 330, authorization: '9'.repeat(64) });
+  const olderApproval = await produceEvidence(t, { runId: runId + 430, authorization: digest });
+  assert.equal(denied.record.decision, 'denied');
+  assert.equal(denied.record.reason, 'digest-mismatch');
+  const api = await producedEvidenceApiFixture(t, [denied, olderApproval]);
+  const result = await runConsumer(t, api.apiUrl, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /denied|digest-mismatch/);
+  assert.equal(result.output, '');
+  assert.equal(api.requests.some((request) => request.url?.includes(`/actions/runs/${olderApproval.runId}/artifacts`)), false);
+  assert.equal(api.requests.some((request) => request.url?.includes(`/actions/artifacts/${olderApproval.artifactId}/zip`)), false);
+});
+
+test('consumer accepts a genuine not-required record for an empty tested revision', async (t) => {
+  const notRequired = await produceEvidence(t, {
+    runId: runId + 440,
+    files: new Map<string, string>(),
+    authorization: null,
+  });
+  assert.equal(notRequired.record.decision, 'not-required');
+  assert.equal(notRequired.record.reason, 'no-executable-config');
+  const api = await producedEvidenceApiFixture(t, [notRequired]);
+  const result = await runConsumer(t, api.apiUrl, ['--once'], new Map<string, string>());
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.output, /decision=not-required\n/);
+});
+
+test('an unbound record cannot become positive approval without an evaluated merge', async (t) => {
+  const record = approvalRecord({ decision: 'approved' });
+  const pullRequest = record.pullRequest;
+  assert.ok(isRecord(pullRequest));
+  delete pullRequest.mergeSha;
+  const executable = record.executableConfig;
+  assert.ok(isRecord(executable));
+  executable.configHash = null;
+  executable.hasExecutableConfig = false;
+  executable.inputs = [];
+  executable.unsupported = [];
+  const api = await consumerApiFixture(t, { record });
+  const result = await runConsumer(t, api.apiUrl, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /evaluated merge|merge-ref-missing|positive approval|malformed/i);
   assert.equal(result.output, '');
 });
 
