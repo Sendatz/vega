@@ -516,6 +516,7 @@ async function addedLines(worktreeRoot: string, range: string, change: ChangedPa
     const hunk = /^@@ -\S+ \+(\d+)/.exec(line)?.[1];
     if (hunk !== undefined) number = Number(hunk);
     else if (number !== undefined && line.startsWith('+')) lines.push({ number: number++, text: line.slice(1) });
+    else if (number !== undefined && line.startsWith(' ')) number++;
   }
   return lines;
 }

@@ -6,7 +6,9 @@ import { resolveCacheRoot } from './cache.js';
 import { execGit } from './git.js';
 import { detectGateLoosening } from './verdict-ledger.js';
 
-async function suppressions(t: TestContext, path: string, after: string, before = '') {
+async function suppressions(
+  t: TestContext, path: string, after: string, before = '', config: readonly (readonly [string, string])[] = [],
+) {
   const cache = resolveCacheRoot();
   await mkdir(cache, { recursive: true });
   const repo = await mkdtemp(join(cache, 'verdict-suppression-test-'));
@@ -17,6 +19,7 @@ async function suppressions(t: TestContext, path: string, after: string, before 
   await git('config', 'user.email', 'verdict@example.test');
   await git('config', 'commit.gpgSign', 'false');
   await git('config', 'core.hooksPath', join(repo, '.git', 'no-hooks'));
+  for (const [key, value] of config) await git('config', key, value);
   const commit = async (contents: string) => {
     await writeFile(join(repo, path), contents);
     await git('add', '-A');
@@ -69,4 +72,10 @@ test('only added lines of an existing block comment are reported', async (t) => 
     (await suppressions(t, 'app.ts', '/*\n eslint-disable\n @ts-nocheck\n*/\nrun();\n', before)).map(({ detail }) => detail),
     ['Added @ts-nocheck'],
   );
+});
+
+test('context lines in joined hunks keep added line numbers exact', async (t) => {
+  const before = '// eslint-disable-next-line\nrun();\n';
+  const after = `first();\n${before}const s = 'eslint-disable';\n`;
+  assert.deepEqual(await suppressions(t, 'app.ts', after, before, [['diff.interHunkContext', '8']]), []);
 });
