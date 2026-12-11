@@ -38,6 +38,7 @@ Open the matching file and copy its steps into the todo list before any other ac
 - One deliverable has one implementer.
 - When two tasks edit the same file, split the target or run them in sequence.
 - When `svega pack find-recurring-issues --json` shows a recurring problem with 2+ occurrences in the paths this work touches, fix that cause first.
+- Split multi-concern work into single-responsibility tasks with a closed contract (exact types, inputs, outputs, and boundary rules) before starting workers; avoid open-ended custom parsers in one task.
 
 ## Required rules
 
@@ -63,6 +64,8 @@ Proceed without asking on reversible work: worktrees, branches, workers, commits
 
 When `pstack.enabled` is true and `pstack.skillPath` exists, read that file and follow its matching steps for engineering craft, and include `pstack.skillPath` in every worker request. Otherwise read `discipline.md`.
 Vega's instructions fix the steps, their order, and the required checks. `pstack.skillPath` or `discipline.md` guides how each step is performed. When an external skill names a tool this host lacks, follow Worker delegation above.
+
+When pstack.enabled is true, read the matching principle-* leaf files next to pstack.skillPath, include the pstack worker guide alongside worker.md in worker requests, and name in the reply which principle changed which decision.
 
 ## Reply
 
