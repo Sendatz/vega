@@ -308,6 +308,23 @@ test('applyVerdict rejects same owner and stops item on third failure with retry
   assert.equal(stopped.stop.reason, 'retry-limit-reached');
 });
 
+test('nextAction asks to challenge the premise or split only from the second failed review', () => {
+  const { gatedBug } = makeItemsByStage();
+  const ctx = { svegaRoot: '/opt/svega' };
+  const failedOnce = applyVerdict(gatedBug, { decision: 'fail', verifierId: 'ben', summary: 'issue 1' }, T4);
+  assert.equal(failedOnce.stage, 'in-progress');
+  assert.equal(failedOnce.failedVerdicts, 1);
+  assert.ok(nextAction(failedOnce, OFFLINE_EMPTY, ctx).action.startsWith('address reviewer feedback ('));
+
+  const failedTwice = applyVerdict(applyGate(failedOnce, PASS_GATE, T4), { decision: 'fail', verifierId: 'ben', summary: 'issue 2' }, T5);
+  assert.equal(failedTwice.stage, 'in-progress');
+  assert.equal(failedTwice.failedVerdicts, 2);
+  const next = nextAction(failedTwice, OFFLINE_EMPTY, ctx);
+  assert.equal(next.action, 'challenge the premise, close the contract, or split task-1 after 2 failed reviews (issue 2), then run svega task run-checks task-1');
+  assert.equal(next.actor, 'owner');
+  assert.equal(next.command, 'svega task run-checks task-1');
+});
+
 test('stopWork requires note for high-risk and user-requested-stop', () => {
   const { framedBug } = makeItemsByStage();
   assert.throws(() => stopWork(framedBug, 'high-risk', '   ', T1), /requires --note/);
