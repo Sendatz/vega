@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { resolveRepoStateDir } from './core/cache.js';
+import { acquireLock, releaseLock } from './core/lock.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -80,12 +82,21 @@ function setupRepo(t: test.TestContext) {
     assert.equal(result.status, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
     return result.stdout;
   };
+  const start = (...args: string[]) => new Promise<{ status: number | null; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 });
+    let stderr = '';
+    child.stdout.resume();
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stderr }));
+  });
   const stored = () => {
     const directory = join(root, 'cache', 'economics');
+    if (!existsSync(directory)) return [];
     return readdirSync(directory).flatMap((file) => readFileSync(join(directory, file), 'utf8').trim().split('\n'))
       .map((line) => JSON.parse(line));
   };
-  return { repo, bin, env, run, succeed, stored };
+  return { repo, bin, env, run, start, succeed, stored };
 }
 
 test('agents economics summarizes run samples per target', (t) => {
@@ -201,6 +212,35 @@ test('job-run finish records the builder target once', (t) => {
 
   assert.deepEqual(stored().map(({ runId, attempt, passed, targetId }) => [runId, attempt, passed, targetId]),
     [[run.runId, 1, false, 'cheap']]);
+});
+
+test('concurrent job-run finish processes record the builder target once', async (t) => {
+  const { repo, env, start, succeed, stored } = setupRepo(t);
+  const run = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+  const finish = async () => {
+    for (;;) {
+      const result = await start('job-run', 'finish', run.runId, run.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
+      if (!/Lock job is held by PID/.test(result.stderr)) return result;
+    }
+  };
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
+  const lock = await acquireLock(join(env.SVEGA_CACHE_DIR ?? '', 'locks'), `economics-${repoId}`);
+  let pending;
+  try {
+    pending = Promise.all([finish(), finish()]);
+    await delay(2_000);
+    assert.deepEqual(stored(), []);
+  } finally {
+    await releaseLock(lock);
+  }
+
+  for (const { status, stderr } of await pending) {
+    assert.equal(status, 0, stderr);
+    assert.doesNotMatch(stderr, /Could not record model economics/);
+  }
+  assert.deepEqual(stored().map(({ runId, jobId, attempt }) => [runId, jobId, attempt]),
+    [[run.runId, run.jobs[0].jobId, 1]]);
 });
 
 test('headless job-run records every round', (t) => {

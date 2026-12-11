@@ -64,7 +64,7 @@ import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './c
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
-import { allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
+import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, reconcile, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
@@ -4881,19 +4881,37 @@ async function loadModelRunSamples(path: string): Promise<readonly ModelRunSampl
   });
 }
 
+function economicsRepoId(commonDir: string, env: NodeJS.ProcessEnv): string {
+  return basename(dirname(resolveRepoStateDir(commonDir, env)));
+}
+
 async function economicsStorePath(args: Invocation, root: string): Promise<string> {
-  const repoId = basename(dirname(resolveRepoStateDir(await gitCommonDir(root), args.env)));
+  const repoId = economicsRepoId(await gitCommonDir(root), args.env);
   return resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
+}
+
+function economicsSampleKey({ runId, jobId, attempt }: ModelRunSample): string {
+  return JSON.stringify([runId, jobId ?? '', attempt ?? 0]);
 }
 
 async function recordEconomicsSamples(args: Invocation, root: string, samples: readonly ModelRunSample[]): Promise<void> {
   try {
-    const path = await economicsStorePath(args, root);
-    await assertOutsideWorktree(root, path);
-    const recorded = new Set((await readModelRunSamples(path))
-      .map(({ runId, jobId, attempt }) => JSON.stringify([runId, jobId, attempt])));
-    for (const sample of samples) {
-      if (!recorded.has(JSON.stringify([sample.runId, sample.jobId, sample.attempt]))) await appendModelRunSample(path, sample);
+    const repoId = economicsRepoId(await gitCommonDir(root), args.env);
+    const path = resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
+    const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
+    const lockName = `economics-${repoId}`;
+    await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
+    const lock = await acquireWorkLockWithRetry(lockDir, lockName);
+    try {
+      const recorded = new Set((await readModelRunSamples(path)).map(economicsSampleKey));
+      for (const sample of samples) {
+        const key = economicsSampleKey(sample);
+        if (recorded.has(key)) continue;
+        await appendModelRunSample(path, sample);
+        recorded.add(key);
+      }
+    } finally {
+      await releaseLock(lock);
     }
   } catch (error) {
     process.stderr.write(`Could not record model economics: ${error instanceof Error ? error.message : String(error)}\n`);
