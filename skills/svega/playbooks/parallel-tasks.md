@@ -9,7 +9,7 @@
 5. Loop on `svega task next` until every task reaches `merged`, terminal `stopped`, or waiting for user approval:
    - `svega task status` and `svega task next` refresh remote branches, CI, and pull request state automatically.
    - Stalled task → close or release the superseded orchestrator worker, then start a fresh implementer from its last commit.
-   - Implementer finished → close or release the implementer worker through the orchestrator, then run `playbooks/change.md` steps 5-7 (`svega task run-checks <id>`, independent reviewer, pull request, `svega task record-review <id>`). Close or release each reviewer worker once it reports.
+   - Implementer finished → close or release the implementer worker through the orchestrator, then run `playbooks/change.md` steps 5-7 (`svega task run-checks <id>`, independent reviewer, pull request, `svega task record-review <id>`). Close or release each reviewer worker once it reports. When `svega task run-checks <id>` prints a `Scope review advisory` (`needs-ai-scope-review`), include that prompt in the reviewer request and split the task when the reviewer returns `split`.
    - Two consecutive --fail reviews on one task -> challenge the premise, close the contract, or split the task into smaller units before a third attempt.
    - A diff deletes a test, adds a suppression, or weakens rules → record `--fail`, leave the task open and waiting for approval, and ask the user for `svega pr approve-rule-change`.
 6. When merging was included in the request, run `playbooks/merge-pr.md` for each task in `review-passed`. Otherwise stop at `review-passed`. Close or release any remaining orchestrator worker when a task stops or merges.

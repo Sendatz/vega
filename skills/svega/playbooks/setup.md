@@ -10,5 +10,6 @@
 4. For each confirmed pattern rule, run `svega pack add-pattern-check` and test any command or write restrictions with `svega pack test-restriction`.
 5. When `pstack.enabled` is true and a verification target needs a custom skill, run `/create-verification-skill`, then run `svega pack generate --apply --include skill:verify-<kind>`.
 6. Run `svega check`, `svega test --mode unit` (when defined), and `svega pack show-active`. Confirm every configured check reports its status and check setup moved past `built-in-only`.
+7. Run `svega doctor` and report its `tsconfig-strictness` and `repo-hygiene` results. When the user wants branch protection, run `svega pr export-ruleset` to generate the ruleset.
 
 **Reply:** check setup before and after, each configured command and its source, each omitted item and why, the rule file path, and three tasks the user can now request.
