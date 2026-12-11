@@ -14,6 +14,7 @@ import { acquireLock, releaseLock } from '../core/lock.js';
 import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
 import type { TrailEntry } from '../core/outcome-trail.js';
 import { matchesPolicyPattern } from '../core/policy-pack.js';
+import { partitionTaskWaves } from '../core/task-wave-planner.js';
 import type { PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 
@@ -924,6 +925,7 @@ export interface RunMissionOptions extends Omit<PrepareMissionOptions, 'executio
   readonly executionMode?: 'headless';
   readonly maxFixRounds?: number;
   readonly parallel?: number;
+  readonly jobPaths?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface MissionAttempt {
@@ -1056,12 +1058,24 @@ export async function runMission(options: RunMissionOptions): Promise<MissionRep
     || !targets.some(({ id }) => id === escalation.target))) throw new Error('Invalid mission escalation policy');
   const run = await prepareMission({ ...options, cacheRoot, executionMode: 'headless' });
   const jobs: HeadlessMissionJobOutcome[] = [];
-  const pending = run.jobs.entries();
-  await Promise.all(Array.from({ length: Math.min(parallel, run.jobs.length) }, async () => {
-    for (const [index, job] of pending) {
-      jobs[index] = await runHeadlessJob(options, job, { cacheRoot, runId: run.runId, jobId: job.jobId }, maxFixRounds);
-    }
-  }));
+  const runPool = async (entries: readonly (readonly [number, PreparedMissionJob])[]) => {
+    const pending = entries.values();
+    await Promise.all(Array.from({ length: Math.min(parallel, entries.length) }, async () => {
+      for (const [index, job] of pending) {
+        jobs[index] = await runHeadlessJob(options, job, { cacheRoot, runId: run.runId, jobId: job.jobId }, maxFixRounds);
+      }
+    }));
+  };
+  if (options.jobPaths === undefined) {
+    await runPool([...run.jobs.entries()]);
+  } else {
+    const { jobPaths } = options;
+    const waves = partitionTaskWaves(run.jobs.map((job, index) => {
+      const paths = Object.hasOwn(jobPaths, job.jobId) ? jobPaths[job.jobId] : undefined;
+      return { id: job.jobId, index, job, ...(paths === undefined ? {} : { paths }) };
+    }));
+    for (const wave of waves) await runPool(wave.tasks.map(({ index, job }) => [index, job] as const));
+  }
   return { runId: run.runId, repoRoot: run.repoRoot, status: jobs.every(({ verdict }) => verdict === 'approve') ? 'pass' : 'fail', jobs };
 }
 
