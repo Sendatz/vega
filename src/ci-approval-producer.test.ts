@@ -283,6 +283,17 @@ test('producer accepts the exact Vega trust digest for overlay-only executable c
   assert.match(result.githubOutput, new RegExp(`digest=${digest}\\n`));
 });
 
+test('producer accepts the exact Vega trust digest for overlay and dependency-cruiser inputs', async (t) => {
+  const digest = vegaConfigDigest(t, configFiles);
+  const result = await runProducer(t, { fork: false, authorization: digest });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.record.decision, 'approved');
+  assert.equal(result.record.reason, 'digest-match');
+  const executable = nested(result.record, 'executableConfig');
+  assert.equal(executable.configHash, digest);
+  assert.equal(digest, fixtureDigest);
+});
+
 test('producer reports the Vega empty-input digest when approval is not required', async (t) => {
   const files = new Map<string, string>();
   const digest = vegaConfigDigest(t, files);
