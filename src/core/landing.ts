@@ -3,7 +3,8 @@ import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import type { GateLooseningFinding, TrunkImpactVerdict, VerdictAuthPolicy, VerdictRecord } from '../types.js';
 import { execGit } from './git.js';
-import type { LandingRiskVerdict } from './risk-policy.js';
+import { checkDiffTestDelta } from './review-proof.js';
+import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -130,6 +131,35 @@ export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<Eval
     return { ...changes, action: 'check-merge-result', reasons };
   }
   return { ...changes, action: 'merge', evaluatedRefs: { head, trunk } };
+}
+
+export interface DiffLandingRiskInput {
+  readonly changedFiles: readonly string[];
+  readonly addedLines: number;
+  readonly deletedLines: number;
+  readonly protectedPathHits?: readonly string[];
+  readonly gateLoosening?: readonly GateLooseningFinding[];
+  readonly maxAutoMergeFiles?: number;
+  readonly maxAutoMergeLines?: number;
+}
+
+export function assessLandingRiskFromDiff(input: DiffLandingRiskInput): LandingRiskVerdict {
+  const testDelta = checkDiffTestDelta({
+    changedFiles: input.changedFiles.map((path) => ({ path, status: 'modified' })),
+  });
+  const testsChanged = testDelta.testFiles.length > 0;
+  const lockfileChanged = input.changedFiles.some((file) => lockfiles.has(basename(file)));
+  return evaluateLandingRisk({
+    changedFiles: input.changedFiles,
+    addedLines: input.addedLines,
+    deletedLines: input.deletedLines,
+    testsChanged,
+    lockfileChanged,
+    protectedPathHits: input.protectedPathHits ?? [],
+    gateLoosening: input.gateLoosening ?? [],
+    ...(input.maxAutoMergeFiles === undefined ? {} : { maxAutoMergeFiles: input.maxAutoMergeFiles }),
+    ...(input.maxAutoMergeLines === undefined ? {} : { maxAutoMergeLines: input.maxAutoMergeLines }),
+  });
 }
 
 export type LandingExecutor = (

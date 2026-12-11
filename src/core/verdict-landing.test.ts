@@ -5,7 +5,9 @@ import { test, type TestContext } from 'node:test';
 import type { TrunkImpactVerdict, VerdictRecord } from '../types.js';
 import { resolveCachePaths, resolveCacheRoot } from './cache.js';
 import { execGit } from './git.js';
-import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText, type LandingExecutor } from './landing.js';
+import {
+  assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText, type LandingExecutor,
+} from './landing.js';
 import {
   attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath,
   detectGateLoosening, loadVerdictLedger, recordVerdict, saveVerdictLedger, signReceiptDigest,
@@ -1244,4 +1246,23 @@ test('includes binary changes in both the stable patch ID and the delta fingerpr
   assert.match(second, /^[a-f0-9]{40}$/);
   assert.notEqual(first, second);
   assert.notEqual(await computeDeltaFingerprint(repo, base), firstFingerprint);
+});
+
+test('auto-merges a small production change that includes a test', () => {
+  const { tier, decision } = assessLandingRiskFromDiff({
+    changedFiles: ['src/a.ts', 'src/a.test.ts'], addedLines: 20, deletedLines: 5,
+  });
+  assert.deepEqual({ tier, decision }, { tier: 'low', decision: 'auto-merge' });
+});
+
+test('requires human review for a production change without a test', () => {
+  const { tier, decision } = assessLandingRiskFromDiff({ changedFiles: ['src/a.ts'], addedLines: 20, deletedLines: 5 });
+  assert.deepEqual({ tier, decision }, { tier: 'medium', decision: 'human-review' });
+});
+
+test('requires human review for a lockfile change', () => {
+  const { tier, decision } = assessLandingRiskFromDiff({
+    changedFiles: ['package-lock.json', 'src/a.test.ts'], addedLines: 10, deletedLines: 2,
+  });
+  assert.deepEqual({ tier, decision }, { tier: 'medium', decision: 'human-review' });
 });
