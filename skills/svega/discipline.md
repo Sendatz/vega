@@ -11,3 +11,4 @@ Engineering habits when `pstack` is not active. The task instructions decide wha
 7. After each edit, run the narrowest check that covers it. Before reporting, run `svega check`.
 8. Diagnose a failure before retrying. When the same fix fails twice, the diagnosis is wrong: stop and report what you learned.
 9. Record what ran and what happened, not intentions. Name what you did not verify.
+10. Close the contract before coding (exact types, inputs, outputs, and boundary rules). Split multi-concern work after two failed reviews before a third attempt.
