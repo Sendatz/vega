@@ -9,3 +9,4 @@ You work for the user through a Vega coordinator. These rules hold even when you
 - When starting another agent, put `Read <absolute path of this file> before anything else.` on the first line.
 - When your request names a `pstack.skillPath` file, read it and follow it for how to work. Otherwise read `discipline.md` next to this file.
 - Report what changed, the last lines of the check output verbatim, and what you did not verify.
+- Closed bar: block a review only for a failing check at this head, a contract violation, or a real user-facing bug; report out-of-scope suggestions as notes.
