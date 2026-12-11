@@ -312,8 +312,23 @@ function validateEvidenceRecord(recordValue, intended, artifact, run, actualInpu
   if (!validExecutableInputs(executable.inputs) || !validUnsupportedInputs(executable.unsupported)) {
     throw new RejectedEvidence('approval artifact executable-config inputs are malformed');
   }
-  if (!isSha256(executable.configHash)) throw new RejectedEvidence('approval artifact executable-config digest is missing or malformed');
   if (authorization.variable !== approvalVariable) throw new RejectedEvidence('approval artifact authorization variable does not match the executable-config approval variable');
+  if (pullRequest.mergeSha === undefined) {
+    const base = nested(pullRequest, 'base', 'pull request base');
+    const mergeRefMissing = record.decision === 'denied'
+      && record.reason === 'merge-ref-missing'
+      && base.testedSha === undefined
+      && executable.configHash === null
+      && executable.hasExecutableConfig === false
+      && executable.inputs.length === 0
+      && executable.unsupported.length === 0;
+    if (!mergeRefMissing) {
+      throw new RejectedEvidence('approval artifact has no evaluated merge revision and is not the producer merge-ref-missing outcome');
+    }
+    throw new InapplicableEvidence('approval artifact evaluated no merge revision and does not speak for the tested merge');
+  }
+  if (!isCommitSha(pullRequest.mergeSha)) throw new RejectedEvidence('approval artifact merge revision is missing or malformed');
+  if (!isSha256(executable.configHash)) throw new RejectedEvidence('approval artifact executable-config digest is missing or malformed');
   if (pullRequest.mergeSha !== intended.mergeSha) {
     throw new InapplicableEvidence(`approval artifact is stale or mismatched: merge revision ${String(pullRequest.mergeSha)} is not the tested merge ${intended.mergeSha}`);
   }

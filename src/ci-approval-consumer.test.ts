@@ -477,10 +477,12 @@ async function producedEvidenceApiFixture(
   visibilityDelays: ReadonlyMap<number, number> = new Map(),
 ) {
   const started = Date.now();
-  const visible = (item: ProducedEvidence) => Date.now() - started >= (visibilityDelays.get(item.runId) ?? 0);
+  let firstRunListAt: number | undefined;
+  const visible = (item: ProducedEvidence) => Date.now() - (firstRunListAt ?? started) >= (visibilityDelays.get(item.runId) ?? 0);
   return apiServer(t, (request, response) => {
     const url = new URL(request.url ?? '/', 'http://fixture.local');
     if (request.method === 'GET' && url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
+      firstRunListAt ??= Date.now();
       jsonResponse(response, 200, { workflow_runs: evidence.filter(visible).map((item) => approvalRun(item.runId)) });
       return;
     }
@@ -820,7 +822,7 @@ test('a record bound to an older merge revision is inapplicable and never approv
 
 test('consumer treats genuine merge-ref-missing evidence as unbound and uses exact approval already available', async (t) => {
   const unbound = await produceEvidence(t, { runId: runId + 300, mergeSha: null });
-  const approved = await produceEvidence(t, { runId: runId + 400, authorization: digest });
+  const approved = await produceEvidence(t, { runId: runId + 400, authorization: digest, fork: false });
   const pullRequest = unbound.record.pullRequest;
   assert.ok(isRecord(pullRequest));
   assert.equal(unbound.record.decision, 'denied');
@@ -880,6 +882,24 @@ test('a genuine denial for the intended merge stops before an older approval', a
   assert.equal(api.requests.some((request) => request.url?.includes(`/actions/artifacts/${olderApproval.artifactId}/zip`)), false);
 });
 
+test('a genuine revision-binding denial for the intended merge remains authoritative', async (t) => {
+  const bindingDenied = await produceEvidence(t, {
+    runId: runId + 340,
+    parents: [testedBaseSha, '8'.repeat(40)],
+    authorization: digest,
+  });
+  const olderApproval = await produceEvidence(t, { runId: runId + 450, authorization: digest });
+  assert.equal(bindingDenied.record.decision, 'denied');
+  assert.equal(bindingDenied.record.reason, 'revision-binding-mismatch');
+  const api = await producedEvidenceApiFixture(t, [bindingDenied, olderApproval]);
+  const result = await runConsumer(t, api.apiUrl, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /denied|revision-binding-mismatch/);
+  assert.equal(result.output, '');
+  assert.equal(api.requests.some((request) => request.url?.includes(`/actions/artifacts/${olderApproval.artifactId}/zip`)), false);
+});
+
 test('consumer accepts a genuine not-required record for an empty tested revision', async (t) => {
   const notRequired = await produceEvidence(t, {
     runId: runId + 440,
@@ -920,6 +940,8 @@ test('mismatched revision, repository, schema, and producer identity are rejecte
     { name: 'repository', record: approvalRecord({ repositoryFullName: 'other/vega' }), pattern: /repository/i },
     { name: 'pull request', record: approvalRecord({ pullRequestNumber: prNumber + 1 }), pattern: /pull request|number/i },
     { name: 'head', record: approvalRecord({ headSha: '8'.repeat(40) }), pattern: /head/i },
+    { name: 'malformed merge revision', record: approvalRecord({ mergeSha: 'not-a-commit-sha' }), pattern: /merge revision|malformed/i },
+    { name: 'malformed digest', record: approvalRecord({ configHash: '0'.repeat(63) }), pattern: /digest|malformed/i },
     { name: 'workflow path', record: approvalRecord({ workflowPath: '.github/workflows/ci.yml' }), pattern: /workflow.*path|ci-approval/i },
     { name: 'event', record: approvalRecord({ eventName: 'pull_request' }), pattern: /event|pull_request_target/i },
     { name: 'run id', record: approvalRecord({ producerRunId: String(runId + 1) }), pattern: /run id|runId/i },

@@ -28,10 +28,10 @@ The artifact contains one JSON object with schema `svega/executable-config-appro
 | `pullRequest.number` | Pull request number. |
 | `pullRequest.base.ref` | Pull request base branch. |
 | `pullRequest.base.sha` | Base SHA reported by the pull request event. |
-| `pullRequest.base.testedSha` | First parent of the tested merge commit. |
+| `pullRequest.base.testedSha` | First parent of the tested merge commit when a merge was evaluated. |
 | `pullRequest.head` | Head ref, head SHA, head repository, and fork flag. |
-| `pullRequest.mergeSha` | Current commit at `refs/pull/<number>/merge`. |
-| `executableConfig.configHash` | Exact executable-config digest evaluated at `mergeSha`. |
+| `pullRequest.mergeSha` | Current commit at `refs/pull/<number>/merge` when the ref exists. It is omitted when no merge could be evaluated. |
+| `executableConfig.configHash` | Exact executable-config digest evaluated at `mergeSha`, or null when no merge could be evaluated. |
 | `executableConfig.inputs` | Regular files used in the digest and their content digests. |
 | `executableConfig.unsupported` | Executable input paths that are not regular content API files. |
 | `authorization.variable` | `SVEGA_APPROVED_CONFIG_SHA256`. |
@@ -61,12 +61,13 @@ The consumer needs `actions: read` permission to list and download artifacts, in
 2. Require `path` to be `.github/workflows/ci-approval.yml` and the run conclusion to be `success`. This proves that production finished, not that the decision is positive.
 3. List artifacts attached to that workflow run. Select artifacts with the pull request and head SHA prefix.
 4. Download the artifact and parse the JSON as data.
-5. Reject the artifact unless the schema, repository, pull request number, head SHA, and merge SHA exactly match the intended tuple.
+5. Reject the artifact unless the schema, repository, pull request number, and head SHA exactly match the intended tuple.
 6. Reject the artifact unless `producer.workflowPath` is `.github/workflows/ci-approval.yml`, `producer.eventName` is `pull_request_target`, `producer.runId` equals the decimal-string form of the containing numeric run id, `producer.runAttempt` equals the decimal-string form of the containing run attempt, and `producer.artifactName` equals the artifact name.
-7. Compute the consumer-side executable-config digest for the tested merge revision with Vega's algorithm. Require exact string equality with `executableConfig.configHash` before releasing protected executable configuration.
-8. Treat absent evidence as missing, revision differences as stale or mismatched, and `denied` as a negative independent decision.
-9. Let only an exact `approved` decision release protected executable configuration. Let `not-required` release only a revision with no executable-config input.
-10. Never use a candidate-created commit status, a candidate-created check run, a link supplied by the candidate, or the producer job conclusion alone as authority.
+7. Classify whether the record speaks for the tested merge before applying its decision. An authentic `denied` / `merge-ref-missing` record has no evaluated merge, so it is unbound rather than a denial; continue scanning or polling without letting it approve or deny the candidate. Treat a record for a different merge SHA as stale. Only a record whose merge SHA exactly matches the tested merge speaks for this revision, and an exact `denied` record is authoritative.
+8. Compute the consumer-side executable-config digest for the tested merge revision with Vega's algorithm. Require exact string equality with `executableConfig.configHash` before releasing protected executable configuration.
+9. Treat absent evidence as missing, revision differences as stale or mismatched, and exact `denied` evidence as a negative independent decision.
+10. Let only an exact `approved` decision release protected executable configuration. Let `not-required` release only a revision with no executable-config input.
+11. Never use a candidate-created commit status, a candidate-created check run, a link supplied by the candidate, or the producer job conclusion alone as authority.
 
 `producer.runId` and `producer.runAttempt` are decimal strings because GitHub exposes them to the producer as environment strings. Convert numeric API values with `String` before comparing them.
 
