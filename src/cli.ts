@@ -48,7 +48,7 @@ import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSo
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
-import { backtestPatternRule, type PatternBacktestSample } from './core/pattern-rule-backtest.js';
+import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
@@ -236,7 +236,7 @@ const commands = {
       + '       svega pack sync [--update-all-checksums] [--ttl-seconds <n>]\n'
       + '       svega pack migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
       + '       svega pack add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
-      + '       svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--regex] [--files <glob>] [--suggested-fix <hint>] [--severity <error|warn>] [--ratchet-mode <diff-lines|diff-files|baseline-fingerprint>] [--samples <path>]\n'
+      + '       svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--regex] [--files <glob>] [--suggested-fix <hint>] [--severity <error|warn>] [--ratchet-mode <diff-lines|diff-files|baseline-fingerprint>] [--samples <path> [--promote <pack-dir>]]\n'
       + '       svega pack test-restriction <path> (--command <cmd> | --write <file>)\n'
       + '       svega pack export-shared <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--include-checks-tests-and-verify]\n'
       + '       svega pack find-recurring-issues [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
@@ -252,7 +252,7 @@ const commands = {
       pattern: option, regex: flag, files: repeated, reason: option, message: option, fix: option,
       'finding-scope': option, ratchet: option, severity: option, locked: flag,
       lookback: option, 'min-occurrences': option, format: option, 'rules-file': option, pack: option, ids: option, 'dry-run': flag,
-      samples: option, 'suggested-fix': option, 'ratchet-mode': option,
+      samples: option, promote: option, 'suggested-fix': option, 'ratchet-mode': option,
     },
     summary: 'Create and manage rule packs for checks, tests and restricted operations.',
     group: 'checks',
@@ -1559,17 +1559,89 @@ async function packSynthRule(args: Invocation): Promise<number> {
       : { ratchetMode: choose(ratchetMode, ['diff-lines', 'diff-files', 'baseline-fingerprint'], '--ratchet-mode') }),
   });
   const samplesPath = args.value('samples');
+  const promoteArg = args.value('promote');
+  if (promoteArg !== undefined && samplesPath === undefined) {
+    throw new Error('--promote requires --samples so the rule is backtested before promotion');
+  }
   if (samplesPath === undefined) {
     args.print({ rule }, JSON.stringify(rule, null, 2));
     return 0;
   }
-  const backtest = backtestPatternRule(rule, await loadPatternBacktestSamples(resolve(args.cwd, samplesPath)));
-  args.print({ rule, backtest }, [
+  const samples = await loadPatternBacktestSamples(resolve(args.cwd, samplesPath));
+  const backtest = backtestPatternRule(rule, samples);
+  const promotion = promoteArg === undefined || !backtest.passed
+    ? undefined
+    : await promoteSynthesizedRule(args, required(promoteArg, '--promote'), rule, samples);
+  args.print({ rule, backtest, ...promotion }, [
     `Backtest ${backtest.passed ? 'passed' : 'failed'} for ${rule.id}: ${backtest.truePositives} true positives, `
       + `${backtest.trueNegatives} true negatives, ${backtest.falsePositives} false positives, ${backtest.falseNegatives} false negatives`,
     ...backtest.failures.map(({ file, expected }) => `  ${file}: expected ${expected ? 'a match' : 'no match'}`),
+    ...(promotion === undefined ? [] : [promotion.notice]),
   ].join('\n'));
   return backtest.passed ? 0 : 1;
+}
+
+async function promoteSynthesizedRule(
+  args: Invocation,
+  promoteDir: string,
+  rule: PatternCheckDefinition,
+  samples: readonly PatternBacktestSample[],
+) {
+  const packDir = await realpath(resolve(args.cwd, promoteDir));
+  const manifestPath = join(packDir, 'svega-pack.json');
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  const registryPath = join(args.configDir, 'packs.json');
+  const registrations = await loadPackRegistry(registryPath);
+  const registration = await findLocalPackRegistration(registrations, packDir, root ?? args.cwd);
+  await assertStatePaths(args, registration === undefined ? [manifestPath] : [manifestPath, registryPath]);
+  if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
+    throw new Error(`In-repo pack ${registration?.id ?? packDir} cannot be rewritten by Vega; edit it in the repository.`);
+  }
+  if (registration !== undefined) await assertPackMatchesPin(registration, packDir);
+  const rawManifest = await readJsonIfExists(manifestPath);
+  if (rawManifest === undefined) throw new Error(`Missing pack manifest: ${manifestPath}`);
+  const manifest = validatePolicyPack(rawManifest);
+  const updated = promoteVerifiedPatternRule(manifest, rule, samples);
+  if (updated === manifest) {
+    const sha256 = await computeDirectorySha256(packDir);
+    const notice = `Pattern check ${rule.id} is already in ${manifestPath}; pack checksum unchanged (${sha256}).`;
+    return { promoted: true, manifestPath, sha256, notice };
+  }
+  const { sha256 } = await applyPackManifestMigration(
+    args, packDir, manifestPath, registryPath, registrations, registration, validatePolicyPack(updated), root,
+  );
+  const pinNotice = registration === undefined
+    ? 'Vega did not trust the new checksum; update any pin that references this pack after reviewing the change.'
+    : `Re-pinned registered pack ${registration.id}. Command trust was not approved; if this pack needs it, review the change and run: svega trust approve`;
+  const notice = `Added pattern check ${rule.id} to ${manifestPath}. Pack checksum changed to ${sha256}. ${pinNotice}`;
+  return { promoted: true, manifestPath, sha256, notice };
+}
+
+async function findLocalPackRegistration(
+  registrations: readonly PackRegistration[],
+  packDir: string,
+  baseDir: string,
+): Promise<PackRegistration | undefined> {
+  for (const entry of registrations) {
+    const parsed = parsePackSource(entry.source, baseDir);
+    if (parsed.kind === 'file' || parsed.kind === 'in-repo') {
+      if (await realpath(parsed.path).catch(() => undefined) === packDir) return entry;
+    }
+  }
+  return undefined;
+}
+
+async function assertPackMatchesPin(registration: PackRegistration, packDir: string): Promise<void> {
+  if (registration.sha256 === undefined) {
+    throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
+  }
+  const currentSha = await computeDirectorySha256(packDir);
+  const expectedSha = registration.sha256.toLowerCase();
+  if (currentSha !== expectedSha) {
+    throw new Error(
+      `SHA-256 mismatch for pack ${registration.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`,
+    );
+  }
 }
 
 async function applyPackManifestMigration(
@@ -1650,16 +1722,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
       const resolvedOperand = resolve(args.cwd, operand);
       const realOperand = await realpath(resolvedOperand);
       packDir = (await lstat(realOperand)).isDirectory() ? realOperand : dirname(realOperand);
-      for (const entry of registrations) {
-        const parsed = parsePackSource(entry.source, root ?? args.cwd);
-        if (parsed.kind === 'file' || parsed.kind === 'in-repo') {
-          const entryReal = await realpath(parsed.path).catch(() => undefined);
-          if (entryReal === packDir) {
-            registration = entry;
-            break;
-          }
-        }
-      }
+      registration = await findLocalPackRegistration(registrations, packDir, root ?? args.cwd);
     }
 
     if (!(await lstat(packDir)).isDirectory()) {
@@ -1674,18 +1737,7 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
       }
     }
 
-    if (registration !== undefined) {
-      if (registration.sha256 === undefined) {
-        throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
-      }
-      const currentSha = await computeDirectorySha256(packDir);
-      const expectedSha = registration.sha256.toLowerCase();
-      if (currentSha !== expectedSha) {
-        throw new Error(
-          `SHA-256 mismatch for pack ${registration.id}: expected ${expectedSha}, got ${currentSha}. The pack changed after it was pinned. Review the diff, then run: svega pack sync --update-all-checksums`,
-        );
-      }
-    }
+    if (registration !== undefined) await assertPackMatchesPin(registration, packDir);
 
     const rawManifest = await readJsonIfExists(manifestPath);
     if (rawManifest === undefined) throw new Error(`Missing pack manifest: ${manifestPath}`);
@@ -5841,6 +5893,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
     case 'trust': return action === 'approve' || action === 'revoke' || action === 'add-source' || action === 'remove-source';
     case 'pack': return action === 'register' || action === 'add' || action === 'unregister' || action === 'remove'
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
+      || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
     case 'agents': return action !== undefined && action !== 'list' && action !== 'economics';
     case 'repositories': return action !== undefined && action !== 'show';

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { computeDirectorySha256 } from './core/pack-sources.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const rule = { id: 'no-console', pattern: 'console.log(', reason: 'Use structured logger' };
@@ -13,6 +14,8 @@ function setup(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-pack-synth-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'home');
+  const cwd = join(root, 'work');
+  mkdirSync(cwd);
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
@@ -20,12 +23,21 @@ function setup(t: test.TestContext) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
-  const synth = (...args: string[]) => spawnSync(process.execPath, [
-    cli, 'pack', 'synth-rule', '--id', rule.id, '--pattern', rule.pattern, '--reason', rule.reason,
-    '--cwd', root, '--home', home, '--json', ...args,
+  const run = (...args: string[]) => spawnSync(process.execPath, [
+    cli, 'pack', ...args, '--cwd', cwd, '--home', home, '--json',
   ], { env, encoding: 'utf8', timeout: 60_000 });
-  const write = (content: string) => writeFileSync(join(root, 'samples.json'), content);
-  return { synth, write };
+  const synth = (...args: string[]) => run(
+    'synth-rule', '--id', rule.id, '--pattern', rule.pattern, '--reason', rule.reason, ...args,
+  );
+  const write = (content: string) => writeFileSync(join(cwd, 'samples.json'), content);
+  const createPack = (name: string, extra: object = {}) => {
+    const dir = join(cwd, name);
+    mkdirSync(dir, { recursive: true });
+    const manifestPath = join(dir, 'svega-pack.json');
+    writeFileSync(manifestPath, JSON.stringify({ version: 1, id: 'team-pack', name: 'Team Pack', scope: 'team', ...extra }));
+    return { dir, manifestPath, read: () => readFileSync(manifestPath, 'utf8') };
+  };
+  return { home, cwd, run, synth, write, createPack };
 }
 
 const sample = (content: string, expectMatch: boolean) => ({ file: 'src/app.ts', content, expectMatch });
@@ -75,4 +87,115 @@ test('pack synth-rule rejects malformed samples', (t) => {
   fails('{not json', /--samples is not valid JSON/);
   fails('{}', /--samples must contain a JSON array/);
   fails(JSON.stringify([sample('x', true), { file: 'a.ts', content: 'x' }]), /--samples entry 1 is malformed/);
+});
+
+const passingSamples = JSON.stringify([sample('console.log(value);', true), sample('logger.info(value);', false)]);
+
+test('pack synth-rule --promote requires --samples', (t) => {
+  const { synth, createPack } = setup(t);
+  const pack = createPack('pack');
+  const before = pack.read();
+
+  const result = synth('--promote', 'pack');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /--promote requires --samples/);
+  assert.equal(pack.read(), before);
+});
+
+test('pack synth-rule --promote leaves the manifest untouched when the backtest fails', (t) => {
+  const { synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  const before = pack.read();
+  write(JSON.stringify([sample('logger.info(value);', true), sample('other();', false)]));
+
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 1, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.backtest.passed, false);
+  assert.equal(output.promoted, undefined);
+  assert.equal(pack.read(), before);
+});
+
+test('pack synth-rule --promote requires matching and non-matching samples', (t) => {
+  const { synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  const before = pack.read();
+  write(JSON.stringify([sample('console.log(value);', true)]));
+
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /needs at least one matching and one non-matching sample/);
+  assert.equal(pack.read(), before);
+});
+
+test('pack synth-rule --promote rejects a pack inside a git worktree', (t) => {
+  const { cwd, synth, write, createPack } = setup(t);
+  const pack = createPack('repo/pack');
+  assert.equal(spawnSync('git', ['init', '--quiet', join(cwd, 'repo')]).status, 0);
+  const before = pack.read();
+  write(passingSamples);
+
+  const result = synth('--samples', 'samples.json', '--promote', 'repo/pack');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /cannot be rewritten by Vega; edit it in the repository/);
+  assert.equal(pack.read(), before);
+});
+
+test('pack synth-rule --promote adds the rule to an external pack once', async (t) => {
+  const { synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  write(passingSamples);
+
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.promoted, true);
+  assert.equal(output.manifestPath, pack.manifestPath);
+  assert.equal(output.sha256, await computeDirectorySha256(pack.dir));
+  assert.match(output.notice, /Pack checksum changed/);
+  assert.deepEqual(JSON.parse(pack.read()).filePatternChecks, [rule]);
+
+  const promoted = pack.read();
+  const repeat = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(repeat.status, 0, repeat.stderr);
+  assert.match(JSON.parse(repeat.stdout).notice, /checksum unchanged/);
+  assert.equal(pack.read(), promoted);
+});
+
+test('pack synth-rule --promote rejects a conflicting rule ID', (t) => {
+  const { synth, write, createPack } = setup(t);
+  const pack = createPack('pack', { filePatternChecks: [{ ...rule, reason: 'Different reason' }] });
+  const before = pack.read();
+  write(passingSamples);
+
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /already exists with a different definition/);
+  assert.equal(pack.read(), before);
+});
+
+test('pack synth-rule --promote re-pins a registered pack only when it matches its pin', async (t) => {
+  const { home, run, synth, write, createPack } = setup(t);
+  const pack = createPack('pack');
+  const registered = run('register', pack.dir, '--id', 'team-pack');
+  assert.equal(registered.status, 0, registered.stderr);
+  write(passingSamples);
+  const registry = () => readFileSync(join(home, '.config', 'svega', 'packs.json'), 'utf8');
+
+  writeFileSync(join(pack.dir, 'unreviewed.txt'), 'change');
+  const before = pack.read();
+  const pinned = registry();
+  const drifted = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(drifted.status, 1);
+  assert.match(drifted.stderr, /SHA-256 mismatch/);
+  assert.equal(pack.read(), before);
+  assert.equal(registry(), pinned);
+
+  rmSync(join(pack.dir, 'unreviewed.txt'));
+  const result = synth('--samples', 'samples.json', '--promote', 'pack');
+  assert.equal(result.status, 0, result.stderr);
+  const sha256 = await computeDirectorySha256(pack.dir);
+  assert.equal(JSON.parse(result.stdout).sha256, sha256);
+  assert.match(JSON.parse(result.stdout).notice, /Re-pinned registered pack team-pack/);
+  assert.ok(registry().includes(sha256));
 });
