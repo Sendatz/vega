@@ -506,6 +506,7 @@ async function addedLines(worktreeRoot: string, range: string, change: ChangedPa
   if (change.after === undefined) return [];
   const paths = [...new Set([change.before, change.after].filter(isString))];
   const patch = await execGit(worktreeRoot, [
+    '-c', 'diff.interHunkContext=0', '-c', 'diff.suppressBlankEmpty=false',
     '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color',
     '--find-renames', '--unified=0', '--output-indicator-new=+', range, '--', ...paths,
   ]);
@@ -524,19 +525,23 @@ async function addedLines(worktreeRoot: string, range: string, change: ChangedPa
 function commentLines(path: string, source: string): Map<number, string> {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const comments = new Map<number, number>();
+  const jsxText: ts.Node[] = [];
   const visit = (node: ts.Node): void => {
-    if (node.kind === ts.SyntaxKind.JsxText || ts.isJSDoc(node)) return;
-    const children = node.getChildren(file);
-    if (children.length > 0) {
-      children.forEach(visit);
+    if (ts.isJSDoc(node)) return;
+    if (node.kind === ts.SyntaxKind.JsxText) {
+      jsxText.push(node);
       return;
     }
     for (const { pos, end } of [
       ...ts.getLeadingCommentRanges(source, node.pos) ?? [],
-      ...ts.getTrailingCommentRanges(source, node.pos) ?? [],
+      ...ts.getTrailingCommentRanges(source, node.end) ?? [],
     ]) comments.set(pos, end);
+    node.getChildren(file).forEach(visit);
   };
   visit(file);
+  for (const pos of comments.keys()) {
+    if (jsxText.some((text) => pos >= text.pos && pos < text.end)) comments.delete(pos);
+  }
   const lines = new Map<number, string>();
   let offset = 0;
   let number = 1;

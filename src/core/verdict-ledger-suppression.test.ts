@@ -79,3 +79,18 @@ test('context lines in joined hunks keep added line numbers exact', async (t) =>
   const after = `first();\n${before}const s = 'eslint-disable';\n`;
   assert.deepEqual(await suppressions(t, 'app.ts', after, before, [['diff.interHunkContext', '8']]), []);
 });
+
+test('a trailing comment before JSDoc at end of file is a new suppression', async (t) => {
+  assert.deepEqual(await suppressions(t, 'app.ts', 'run(); // eslint-disable-line\n/** docs */\n'), [
+    { kind: 'new-suppression', file: 'app.ts', detail: 'Added eslint-disable' },
+  ]);
+});
+
+test('diff config that reshapes hunks does not hide a new suppression', async (t) => {
+  const before = 'run();\n\nrun();\n';
+  const after = `start();\n${before}// @ts-ignore\nnext();\n`;
+  assert.deepEqual(
+    await suppressions(t, 'app.ts', after, before, [['diff.interHunkContext', '8'], ['diff.suppressBlankEmpty', 'true']]),
+    [{ kind: 'new-suppression', file: 'app.ts', detail: 'Added @ts-ignore' }],
+  );
+});
