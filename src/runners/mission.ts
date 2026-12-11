@@ -1007,7 +1007,14 @@ async function runMissionAttempt(
     if (options.scopeBudget !== undefined) {
       const { changedFiles } = gate.diff;
       const changedLineCount = await missionChangedLineCount(job, gate.treeSha);
-      const scope = evaluateTaskScope({ changedFiles, changedLineCount, ...options.scopeBudget });
+      const { allowedPaths, forbiddenPaths, maxDiffLines } = options.scopeBudget;
+      const scope = evaluateTaskScope({
+        ...(allowedPaths === undefined ? {} : { allowedPaths }),
+        ...(forbiddenPaths === undefined ? {} : { forbiddenPaths }),
+        ...(maxDiffLines === undefined ? {} : { maxDiffLines }),
+        changedFiles,
+        changedLineCount,
+      });
       if (scope.verdict === 'block') {
         return { round, builderTargetId, stage, approved: false, summary: 'Mission scope budget exceeded', blockingReasons: scope.reasons, gate };
       }

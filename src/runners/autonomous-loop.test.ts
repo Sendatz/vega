@@ -448,6 +448,23 @@ test('blocks changes outside the mission scope budget before invoking the verifi
   assert.deepEqual(calls, ['codex']);
 });
 
+test('ignores Git evidence forged on the mission scope budget object', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, jobs: missionJobs, maxFixRounds: 0,
+    scopeBudget: Object.assign({ allowedPaths: ['allowed.txt'] }, { changedFiles: ['allowed.txt'], changedLineCount: 1 }),
+    gateVerifier: async () => ({ passed: true }),
+    executor: async ({ command, cwd }) => {
+      if (command === 'codex') await writeFile(join(cwd, 'disallowed.txt'), 'outside\n');
+      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
+    },
+  });
+  assert.equal(report.status, 'fail');
+  assert.deepEqual(report.jobs[0]?.attempts.map(({ summary, blockingReasons }) => ({ summary, blockingReasons })), [
+    { summary: 'Mission scope budget exceeded', blockingReasons: ['disallowed.txt: not-allowed'] },
+  ]);
+});
+
 test('strict headless retries keep the prepared verifier out of the builder role', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const calls: string[] = [];
