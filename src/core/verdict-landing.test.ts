@@ -754,6 +754,32 @@ test('blocks a trunk advance when the PR still reports the evaluated base', asyn
   }
 });
 
+test('gates on the live trunk commit when the PR merge-base is older', async () => {
+  const mergeBase = '0'.repeat(40);
+  const refs = { head: 'a'.repeat(40), trunk: '1'.repeat(40) };
+  for (const [liveTrunk, expected] of [[refs.trunk, 'merged'], ['2'.repeat(40), 'blocked']] as const) {
+    let merged = false;
+    const executor: LandingExecutor = async (_command, args) => {
+      if (args[0] === 'repo') {
+        return { stdout: JSON.stringify({ defaultBranchRef: { name: 'trunk', target: { oid: liveTrunk } } }) };
+      }
+      if (args[1] === 'merge') {
+        merged = true;
+        return { stdout: '' };
+      }
+      return { stdout: JSON.stringify({
+        state: merged ? 'MERGED' : 'OPEN', baseRefName: 'trunk', headRefOid: refs.head, baseRefOid: mergeBase,
+        mergedAt: merged ? '2026-10-01T12:00:00Z' : null, mergeCommit: { oid: 'd'.repeat(40) },
+      }) };
+    };
+    const impact = { ...mergeImpact, evaluatedRefs: refs };
+    const result = await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact, executor });
+    assert.equal(result.status, expected, result.reason);
+    assert.equal(merged, expected === 'merged');
+    if (expected === 'blocked') assert.match(result.reason, /Trunk advanced since impact evaluation/);
+  }
+});
+
 function fakeGithub(
   baseRefName: string, state: string, mergedAt: string | null, readBack: Record<string, unknown> = {},
 ) {

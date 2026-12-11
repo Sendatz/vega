@@ -240,7 +240,7 @@ export async function executeSafeLanding({
       liveTrunk = isGitHubObject(object) ? object.sha : undefined;
       if (!isCommitSha(liveTrunk)) return { status: 'blocked', reason: 'GitHub did not identify the live trunk commit.' };
     }
-    if (before.baseRefOid !== refs.trunk || liveTrunk !== refs.trunk) {
+    if (liveTrunk !== refs.trunk) {
       return { status: 'blocked', reason: 'Trunk advanced since impact evaluation. Evaluate trunk impact again.' };
     }
     if (before.state !== 'OPEN') return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
