@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { resolveRepoStateDir } from './core/cache.js';
+import { defaultWorkStorePath } from './core/work.js';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+function fakeGhScript(logFile: string, headSha: string, trunkSha: string): string {
+  return `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const log = ${JSON.stringify(logFile)};
+fs.appendFileSync(log, args.slice(0, 2).join(' ') + '\\n');
+const merged = fs.readFileSync(log, 'utf8').includes('pr merge');
+if (args[0] === 'repo') {
+  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: ${JSON.stringify(trunkSha)} } } }));
+} else if (args[1] === 'view') {
+  process.stdout.write(JSON.stringify({
+    number: 42,
+    state: merged ? 'MERGED' : 'OPEN',
+    baseRefName: 'main',
+    baseRefOid: ${JSON.stringify(trunkSha)},
+    headRefOid: ${JSON.stringify(headSha)},
+    mergedAt: merged ? '2026-01-01T06:00:00.000Z' : null,
+    mergeCommit: merged ? { oid: '${'9'.repeat(40)}' } : null,
+    statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
+  }));
+}
+`;
+}
+
+async function reviewedTask(
+  t: test.TestContext,
+  baseFiles: Readonly<Record<string, string>>,
+  change: (worktree: string) => void,
+) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-risk-landing-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  const ghLog = join(root, 'gh.log');
+  for (const dir of [repo, home, bin]) mkdirSync(dir);
+  git(repo, 'init', '-b', 'main');
+  git(repo, 'config', 'user.name', 'Test User');
+  git(repo, 'config', 'user.email', 'test@example.com');
+  writeFiles(repo, baseFiles);
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'init');
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: join(root, 'cache'),
+    PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+  };
+  writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+  const run = async (...args: string[]) => {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 },
+      );
+      return { code: 0, stdout, stderr };
+    } catch (error) {
+      const failed = error as { code?: number; stdout?: string; stderr?: string };
+      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
+    }
+  };
+  const succeed = async (...args: string[]) => {
+    const result = await run(...args);
+    assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+  };
+
+  await succeed('task', 'add', 'Change search', '--change', '--owner', 'implementer');
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
+  const worktree = store.items[0].binding.worktreeRoot as string;
+  change(worktree);
+  git(worktree, 'add', '-A');
+  git(worktree, 'commit', '-m', 'change search');
+  await succeed('task', 'run-checks', 'task-1');
+  await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified');
+  writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
+
+  return { run, ghCalls: () => readFileSync(ghLog, 'utf8').trim().split('\n') };
+}
+
+const source = 'export const empty = null;\n';
+const changedSource = 'export const empty = [];\n';
+const testSource = "import test from 'node:test';\ntest('search', () => {});\n";
+
+test('small change with a test is low risk and merges with --risk-auto', async (t) => {
+  const task = await reviewedTask(t, { 'search.js': source }, (worktree) => {
+    writeFiles(worktree, { 'search.js': changedSource, 'search.test.js': testSource });
+  });
+
+  const preview = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
+  const report = JSON.parse(preview.stdout);
+  assert.equal(report.risk.tier, 'low');
+  assert.equal(report.risk.decision, 'auto-merge');
+  assert.equal(report.next, 'svega task merge task-1');
+
+  const merged = await task.run('task', 'merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
+  assert.equal(JSON.parse(merged.stdout).risk.decision, 'auto-merge');
+  assert.ok(task.ghCalls().includes('pr merge'));
+});
+
+test('change without a test needs human review and --risk-auto blocks before landing calls gh', async (t) => {
+  const task = await reviewedTask(t, { 'search.js': source }, (worktree) => {
+    writeFiles(worktree, { 'search.js': changedSource });
+  });
+
+  const preview = await task.run('task', 'check-merge', 'task-1');
+  assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
+  assert.match(preview.stdout, /^Risk: medium \(human-review\) — non-doc change without test changes$/m);
+  assert.match(preview.stdout, /^next: svega task merge task-1$/m);
+
+  const gated = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(gated.code, 1, `${gated.stdout}\n${gated.stderr}`);
+  assert.match(JSON.parse(gated.stdout).next, /human review/);
+
+  const blocked = await task.run('task', 'merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(blocked.code, 1, `${blocked.stdout}\n${blocked.stderr}`);
+  const report = JSON.parse(blocked.stdout);
+  assert.equal(report.result.status, 'blocked');
+  assert.match(report.result.reason, /Risk policy \(medium\/human-review\)/);
+  assert.equal(report.risk.decision, 'human-review');
+  assert.deepEqual(task.ghCalls().filter((call) => call !== 'pr view'), []);
+
+  const merged = await task.run('task', 'merge', 'task-1');
+  assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
+  assert.ok(task.ghCalls().includes('pr merge'));
+});
+
+test('deleting a test does not count as a test change', async (t) => {
+  const task = await reviewedTask(t, { 'search.js': source, '__tests__/search.js': testSource }, (worktree) => {
+    writeFiles(worktree, { 'search.js': changedSource });
+    rmSync(join(worktree, '__tests__/search.js'));
+  });
+
+  const preview = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(preview.code, 1, `${preview.stdout}\n${preview.stderr}`);
+  const { risk } = JSON.parse(preview.stdout);
+  assert.deepEqual(risk, { tier: 'medium', decision: 'human-review', reasons: ['non-doc change without test changes'] });
+});
+
+test('renames keep the previous path for protected-path and lockfile risk, and binary files count no lines', async (t) => {
+  const overlay = JSON.stringify({
+    guard: { protectedPaths: [{ id: 'secrets', pattern: 'secrets/**', reason: 'Secrets need review.', enforce: 'default', suggestedCommand: 'ask a maintainer' }] },
+  });
+  const baseFiles = { '.svega.json': overlay, 'secrets/a b.txt': 'one\ntwo\nthree\n', 'package-lock.json': '{\n  "a": 1\n}\n' };
+  const task = await reviewedTask(t, baseFiles, (worktree) => {
+    git(worktree, 'mv', 'secrets/a b.txt', 'moved.txt');
+    git(worktree, 'mv', 'package-lock.json', 'old-lock.txt');
+    writeFiles(worktree, { 'image.bin': '\0\u0001\u0002', 'search.test.js': testSource });
+  });
+
+  const preview = await task.run('task', 'check-merge', 'task-1', '--json');
+  assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
+  const { risk } = JSON.parse(preview.stdout);
+  assert.equal(risk.tier, 'high');
+  assert.deepEqual(risk.reasons, ['protected paths changed: secrets/a b.txt', 'lockfile changed']);
+});

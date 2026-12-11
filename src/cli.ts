@@ -31,7 +31,8 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
-import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import type { LandingDiffFile } from './core/landing.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
 import type { ResolvedPullRequest } from './core/landing-guard.js';
 import { acquireLock, releaseLock } from './core/lock.js';
@@ -47,7 +48,7 @@ import { runPatternAudit } from './core/pattern-audit.js';
 import { backtestPatternRule, type PatternBacktestSample } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
-import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
+import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesPolicyPattern, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
@@ -296,8 +297,8 @@ const commands = {
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
-      + '       svega task check-merge <id> [--stacked] [--trunk <ref>]\n'
-      + '       svega task merge <id> [--auto-merge] [--trunk <ref>]\n'
+      + '       svega task check-merge <id> [--stacked] [--risk-auto] [--trunk <ref>]\n'
+      + '       svega task merge <id> [--auto-merge] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next',
@@ -305,7 +306,7 @@ const commands = {
       bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
       base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
-      stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, reason: option, note: option,
+      stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, reason: option, note: option,
     },
     summary: 'Track a bug fix or change from creation through review and merge.',
     group: 'tasks',
@@ -3507,6 +3508,38 @@ async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) 
   return { changedFiles, changedLineCount };
 }
 
+async function collectLandingDiffStats(worktreeRoot: string, baseSha: string, headSha: string) {
+  const [nameStatus, numstat] = await Promise.all([
+    execGit(worktreeRoot, ['diff', '--name-status', '-z', '-M', `${baseSha}..${headSha}`]),
+    execGit(worktreeRoot, ['diff', '--numstat', '-z', `${baseSha}..${headSha}`]),
+  ]);
+  const files: LandingDiffFile[] = [];
+  const fields = nameStatus.split('\0').values();
+  for (const code of fields) {
+    if (code === '') continue;
+    const path = required(fields.next().value, 'Changed path');
+    if (code.startsWith('R')) {
+      files.push({ path: required(fields.next().value, 'Renamed path'), previousPath: path, status: 'renamed' });
+    } else {
+      files.push({ path, status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified' });
+    }
+  }
+  let addedLines = 0;
+  let deletedLines = 0;
+  const rows = numstat.split('\0').values();
+  for (const row of rows) {
+    if (row === '') continue;
+    const [added, deleted, ...path] = row.split('\t');
+    addedLines += added === '-' ? 0 : Number(added);
+    deletedLines += deleted === '-' ? 0 : Number(deleted);
+    if (path.join('\t') === '') {
+      rows.next();
+      rows.next();
+    }
+  }
+  return { files, addedLines, deletedLines };
+}
+
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
@@ -3878,18 +3911,38 @@ async function workLand(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
+  const [diffStats, { policy }] = await Promise.all([
+    collectLandingDiffStats(worktreeRoot, patch.baseSha, patch.headSha),
+    repository(args, worktreeRoot).then((repo) => resolvePolicy(args, repo)),
+  ]);
+  const protectedPathHits = diffStats.files
+    .flatMap(({ path, previousPath }) => previousPath === undefined ? [path] : [path, previousPath])
+    .filter((path) => policy.protectedPaths.some(({ pattern }) => matchesPolicyPattern(pattern, path)));
+  const riskVerdict = assessLandingRiskFromDiff({
+    changedFiles: diffStats.files,
+    addedLines: diffStats.addedLines,
+    deletedLines: diffStats.deletedLines,
+    protectedPathHits,
+    gateLoosening: patch.gateLoosening,
+  });
+  const riskAutoOnly = args.flag('risk-auto');
 
   if (!doMerge) {
     const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
     const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
-    const nextLine = mode === 'stack' && impact.action === 'merge'
-      ? `merge the parent PR, then run svega task check-merge ${displayId}`
-      : impact.action === 'merge'
-        ? `svega task merge ${displayId}`
-        : (next.command ?? next.action);
+    const riskBlocked = riskAutoOnly && riskVerdict.decision !== 'auto-merge';
+    const nextLine = riskBlocked
+      ? `request human review of PR #${prNumber} before merging ${displayId}`
+      : mode === 'stack' && impact.action === 'merge'
+        ? `merge the parent PR, then run svega task check-merge ${displayId}`
+        : impact.action === 'merge'
+          ? `svega task merge ${displayId}`
+          : (next.command ?? next.action);
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
-    args.print({ item, prNumber, impact, next: nextLine }, `${header}${formatLandingReportText(impact)}\nnext: ${nextLine}`);
-    return impact.action === 'merge' ? 0 : 1;
+    const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
+    args.print({ item, prNumber, impact, risk: riskVerdict, next: nextLine },
+      `${header}${formatLandingReportText(impact)}\n${riskLine}\nnext: ${nextLine}`);
+    return impact.action === 'merge' && !riskBlocked ? 0 : 1;
   }
 
   const result = await executeSafeLanding({
@@ -3899,6 +3952,8 @@ async function workLand(
     impact,
     executor: ghExecutor,
     mergeQueue,
+    riskAutoOnly,
+    riskVerdict,
   });
 
   const now = new Date().toISOString();
@@ -3923,7 +3978,7 @@ async function workLand(
     }
     if (!confirmed) {
       const nextLine = 'svega task status';
-      args.print({ item, impact, result, error: 'GitHub did not confirm the merge.', next: nextLine },
+      args.print({ item, impact, result, risk: riskVerdict, error: 'GitHub did not confirm the merge.', next: nextLine },
         `GitHub did not confirm the merge.\nnext: ${nextLine}`);
       return 1;
     }
@@ -3955,7 +4010,7 @@ async function workLand(
       }
     }
     const nextLine = 'svega task status';
-    args.print({ item: updated, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item: updated, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
@@ -3969,18 +4024,18 @@ async function workLand(
       };
     });
     const nextLine = 'svega task status';
-    args.print({ item: updated, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item: updated, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   if (result.status === 'verified') {
     const nextLine = `merge the parent PR before merging ${displayId}`;
-    args.print({ item, impact, result, next: nextLine }, `Review valid for dependent PR.\n${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `Review valid for dependent PR.\n${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   const nextLine = 'svega task status';
-  args.print({ item, impact, result, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+  args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
   return 1;
 }
 
