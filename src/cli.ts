@@ -48,7 +48,7 @@ import { runPatternAudit } from './core/pattern-audit.js';
 import { backtestPatternRule, type PatternBacktestSample } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
-import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesPolicyPattern, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
+import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
@@ -3917,7 +3917,7 @@ async function workLand(
   ]);
   const protectedPathHits = diffStats.files
     .flatMap(({ path, previousPath }) => previousPath === undefined ? [path] : [path, previousPath])
-    .filter((path) => policy.protectedPaths.some(({ pattern }) => matchesPolicyPattern(pattern, path)));
+    .filter((path) => policy.protectedPaths.some((rule) => matchesProtectedPath(rule, path)));
   const riskVerdict = assessLandingRiskFromDiff({
     changedFiles: diffStats.files,
     addedLines: diffStats.addedLines,
