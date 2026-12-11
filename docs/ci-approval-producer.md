@@ -39,7 +39,7 @@ The artifact contains one JSON object with schema `svega/executable-config-appro
 | `authorization.digest` | Configured digest when it has a valid SHA-256 shape. Invalid values are never copied into evidence. |
 | `decision` | `approved`, `denied`, or `not-required`. |
 | `reason` | Machine-readable reason for the decision. |
-| `producer` | Workflow path, workflow ref, workflow SHA, run id, run attempt, job, artifact name, trusted actor, and evidence channel. |
+| `producer` | Workflow path, event name, workflow ref, workflow SHA, decimal-string run id, decimal-string run attempt, job, artifact name, trusted actor, and evidence channel. |
 | `createdAt` | UTC production time. |
 
 Only `decision: approved` is a positive approval. `not-required` means the tested merge has no executable-config input. It is not an approval. Candidate-state failures produce `denied` when the producer can finish. Missing artifacts, malformed records, infrastructure failures, and producer failures have no positive approval.
@@ -60,10 +60,12 @@ The consumer needs `actions: read` permission to list and download artifacts, in
 3. List artifacts attached to that workflow run. Select artifacts with the pull request and head SHA prefix.
 4. Download the artifact and parse the JSON as data.
 5. Reject the artifact unless the schema, repository, pull request number, head SHA, and merge SHA exactly match the intended tuple.
-6. Reject the artifact unless `producer.workflowPath` is `.github/workflows/ci-approval.yml`, `producer.eventName` is `pull_request_target`, `producer.runId` equals the containing run id, and `producer.artifactName` equals the artifact name.
+6. Reject the artifact unless `producer.workflowPath` is `.github/workflows/ci-approval.yml`, `producer.eventName` is `pull_request_target`, `producer.runId` equals the decimal-string form of the containing numeric run id, `producer.runAttempt` equals the decimal-string form of the containing run attempt, and `producer.artifactName` equals the artifact name.
 7. Treat absent evidence as missing, revision differences as stale or mismatched, and `denied` as a negative independent decision.
 8. Let only an exact `approved` decision release protected executable configuration. Let `not-required` release only a revision with no executable-config input.
 9. Never use a candidate-created commit status, a candidate-created check run, a link supplied by the candidate, or the producer job conclusion alone as authority.
+
+`producer.runId` and `producer.runAttempt` are decimal strings because GitHub exposes them to the producer as environment strings. Convert numeric API values with `String` before comparing them.
 
 ## Hosted activation prerequisites
 
