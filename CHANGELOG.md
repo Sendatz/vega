@@ -10,7 +10,7 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 - Parallel task wave planning (`svega task plan-waves --tasks <file|->`) with dependency DAG ordering and directory-prefix overlap detection, plus scope-budget review advisories (`needs-ai-scope-review`) in `svega task run-checks`.
 - Model routing economics: automatic `ModelRunSample` recording on `svega task record-review` and mission runs into `$SVEGA_CACHE_DIR`, default cache-store reading in `svega agents economics`, and opt-in cost-aware target selection via `svega select-agent --economics`.
 - Structured agent fix feedback (`formatAgentFixFeedback`) injected into `svega check --agent-feedback`, `svega task run-checks` failures, and headless mission retries while preserving all non-line failures.
-- Pattern rule synthesis, backtesting, and verified promotion (`svega pack synth-rule [--samples <path>] [--promote <pack-dir>]`) with external-manifest-only, shared-lock, multi-pin verification, and full-mode rollback guards.
+- Pattern rule synthesis, backtesting, and verified promotion (`svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--samples <path> [--promote <pack-dir>]]`) with external-manifest-only, shared-lock, multi-pin verification, and full-mode rollback guards.
 - Repository foundation diagnostics (`tsconfig-strictness` and `repo-hygiene` checks in `svega doctor`) and GitHub ruleset export (`svega pr export-ruleset`).
 - Updated `skills/svega/discipline.md` (14-line contract) and playbooks (`setup`, `change`, `parallel-tasks`, `merge-pr`, `prevent-recurring-issues`) integrating all new workflow commands out of the box.
 
