@@ -44,6 +44,8 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
+import { backtestPatternRule, type PatternBacktestSample } from './core/pattern-rule-backtest.js';
+import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
@@ -230,6 +232,7 @@ const commands = {
       + '       svega pack sync [--update-all-checksums] [--ttl-seconds <n>]\n'
       + '       svega pack migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
       + '       svega pack add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
+      + '       svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--regex] [--files <glob>] [--suggested-fix <hint>] [--severity <error|warn>] [--ratchet-mode <diff-lines|diff-files|baseline-fingerprint>] [--samples <path>]\n'
       + '       svega pack test-restriction <path> (--command <cmd> | --write <file>)\n'
       + '       svega pack export-shared <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--include-checks-tests-and-verify]\n'
       + '       svega pack find-recurring-issues [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
@@ -245,6 +248,7 @@ const commands = {
       pattern: option, regex: flag, files: repeated, reason: option, message: option, fix: option,
       'finding-scope': option, ratchet: option, severity: option, locked: flag,
       lookback: option, 'min-occurrences': option, format: option, 'rules-file': option, pack: option, ids: option, 'dry-run': flag,
+      samples: option, 'suggested-fix': option, 'ratchet-mode': option,
     },
     summary: 'Create and manage rule packs for checks, tests and restricted operations.',
     group: 'checks',
@@ -1510,6 +1514,57 @@ async function packAddRule(args: Invocation, operand: string | undefined): Promi
   return 0;
 }
 
+function isPatternBacktestSample(value: unknown): value is PatternBacktestSample {
+  if (!isRecord(value)) return false;
+  const { file, content, expectMatch } = value;
+  return typeof file === 'string' && typeof content === 'string' && typeof expectMatch === 'boolean';
+}
+
+async function loadPatternBacktestSamples(path: string): Promise<readonly PatternBacktestSample[]> {
+  const source = await readFile(path, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch (error) {
+    throw new Error(`--samples is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!Array.isArray(parsed)) throw new Error('--samples must contain a JSON array of backtest samples');
+  return parsed.map((sample: unknown, index) => {
+    if (isPatternBacktestSample(sample)) return sample;
+    throw new Error(`--samples entry ${index} is malformed: expected string file and content and boolean expectMatch`);
+  });
+}
+
+async function packSynthRule(args: Invocation): Promise<number> {
+  const files = args.list('files');
+  const suggestedFix = args.value('suggested-fix');
+  const severity = args.value('severity');
+  const ratchetMode = args.value('ratchet-mode');
+  const rule = synthesizePatternRule({
+    id: required(args.value('id'), '--id'),
+    pattern: required(args.value('pattern'), '--pattern'),
+    reason: required(args.value('reason'), '--reason'),
+    ...(args.flag('regex') ? { isRegex: true } : {}),
+    ...(files.length === 0 ? {} : { files: files.join(',') }),
+    ...(severity === undefined ? {} : { severity: choose(severity, ['error', 'warn'], '--severity') }),
+    ...(suggestedFix === undefined ? {} : { suggestedFix }),
+    ...(ratchetMode === undefined ? {}
+      : { ratchetMode: choose(ratchetMode, ['diff-lines', 'diff-files', 'baseline-fingerprint'], '--ratchet-mode') }),
+  });
+  const samplesPath = args.value('samples');
+  if (samplesPath === undefined) {
+    args.print({ rule }, JSON.stringify(rule, null, 2));
+    return 0;
+  }
+  const backtest = backtestPatternRule(rule, await loadPatternBacktestSamples(resolve(args.cwd, samplesPath)));
+  args.print({ rule, backtest }, [
+    `Backtest ${backtest.passed ? 'passed' : 'failed'} for ${rule.id}: ${backtest.truePositives} true positives, `
+      + `${backtest.trueNegatives} true negatives, ${backtest.falsePositives} false positives, ${backtest.falseNegatives} false negatives`,
+    ...backtest.failures.map(({ file, expected }) => `  ${file}: expected ${expected ? 'a match' : 'no match'}`),
+  ].join('\n'));
+  return backtest.passed ? 0 : 1;
+}
+
 async function applyPackManifestMigration(
   args: Invocation,
   packDir: string,
@@ -1790,6 +1845,7 @@ async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
     migrate: 'migrate',
     'add-pattern-check': 'add-rule',
     'add-rule': 'add-rule',
+    'synth-rule': 'synth-rule',
     'test-restriction': 'test-guard',
     'test-guard': 'test-guard',
     'export-shared': 'promote',
@@ -1812,6 +1868,7 @@ async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
   if (action === 'migrate') return packMigrate(args, operand);
   if (action === 'promote') return packPromote(args, operand);
   if (action === 'add-rule') return packAddRule(args, operand);
+  if (action === 'synth-rule') return packSynthRule(args);
   if (action === 'list') {
     const entries = await registries();
     args.print(entries, entries.map(({ id, scope, source }) => `${id} (${scope ?? 'manifest'}) — ${source}`).join('\n') || 'No registered policy packs');
