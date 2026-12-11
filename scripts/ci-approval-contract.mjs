@@ -32,7 +32,8 @@ export function canonicalDigest(value) {
 
 export function executableConfigDigest({ overlayText, inputs }) {
   const configs = inputs.map((input) => [input.path, input.sha256]);
-  return canonicalDigest(configs.length === 0 ? overlayText ?? '' : [overlayText ?? null, configs]);
+  if (configs.length === 0) return sha256Text(overlayText ?? '');
+  return canonicalDigest([overlayText ?? null, configs]);
 }
 
 export function isSha256(value) {

@@ -42,6 +42,8 @@ The artifact contains one JSON object with schema `svega/executable-config-appro
 | `producer` | Workflow path, event name, workflow ref, workflow SHA, decimal-string run id, decimal-string run attempt, job, artifact name, trusted actor, and evidence channel. |
 | `createdAt` | UTC production time. |
 
+`executableConfig.configHash` is the digest that `svega trust status` reports as `currentHash` for the same regular-file inputs. When no dependency-cruiser or Playwright input exists, the digest is the SHA-256 of the raw UTF-8 overlay text. When no overlay exists, the digest is the SHA-256 of empty text. When those inputs exist, the digest is Vega's canonical digest of the overlay and the `[path, content-sha256]` entries. The overlay is never encoded as a JSON string before hashing.
+
 Only `decision: approved` is a positive approval. `not-required` means the tested merge has no executable-config input. It is not an approval. Candidate-state failures produce `denied` when the producer can finish. Missing artifacts, malformed records, infrastructure failures, and producer failures have no positive approval.
 
 ## Phase two consumer contract
@@ -61,9 +63,10 @@ The consumer needs `actions: read` permission to list and download artifacts, in
 4. Download the artifact and parse the JSON as data.
 5. Reject the artifact unless the schema, repository, pull request number, head SHA, and merge SHA exactly match the intended tuple.
 6. Reject the artifact unless `producer.workflowPath` is `.github/workflows/ci-approval.yml`, `producer.eventName` is `pull_request_target`, `producer.runId` equals the decimal-string form of the containing numeric run id, `producer.runAttempt` equals the decimal-string form of the containing run attempt, and `producer.artifactName` equals the artifact name.
-7. Treat absent evidence as missing, revision differences as stale or mismatched, and `denied` as a negative independent decision.
-8. Let only an exact `approved` decision release protected executable configuration. Let `not-required` release only a revision with no executable-config input.
-9. Never use a candidate-created commit status, a candidate-created check run, a link supplied by the candidate, or the producer job conclusion alone as authority.
+7. Compute the consumer-side executable-config digest for the tested merge revision with Vega's algorithm. Require exact string equality with `executableConfig.configHash` before releasing protected executable configuration.
+8. Treat absent evidence as missing, revision differences as stale or mismatched, and `denied` as a negative independent decision.
+9. Let only an exact `approved` decision release protected executable configuration. Let `not-required` release only a revision with no executable-config input.
+10. Never use a candidate-created commit status, a candidate-created check run, a link supplied by the candidate, or the producer job conclusion alone as authority.
 
 `producer.runId` and `producer.runAttempt` are decimal strings because GitHub exposes them to the producer as environment strings. Convert numeric API values with `String` before comparing them.
 
