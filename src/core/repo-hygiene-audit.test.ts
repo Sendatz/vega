@@ -83,3 +83,30 @@ test('repo hygiene scores an empty directory 50', async () => {
     });
   });
 });
+
+test('repo hygiene ignores suppression text in string, RegExp, template and JSX literals', async () => {
+  await withFixture({
+    'src/literals.ts': [
+      "export const text = '// @ts-ignore';",
+      'export const pattern = /\\/\\/\\s*@ts-ignore/;',
+      'export const classPattern = /[//] eslint-disable/;',
+      'export const template = `${text} // eslint-disable`;',
+    ].join('\n'),
+    'src/view.tsx': 'export const view = <p>// @ts-ignore</p>;\n',
+  }, async (worktreeRoot) => {
+    assert.equal((await auditRepoHygiene({ worktreeRoot })).suppressionCount, 0);
+  });
+});
+
+test('repo hygiene counts a real suppression comment next to literals', async () => {
+  await withFixture({
+    'src/real.ts': [
+      "export const text = '// @ts-ignore';",
+      'export const template = `${text}`;',
+      '// @ts-ignore',
+      'export const tail = `done`;',
+    ].join('\n'),
+  }, async (worktreeRoot) => {
+    assert.equal((await auditRepoHygiene({ worktreeRoot })).suppressionCount, 1);
+  });
+});

@@ -1,5 +1,6 @@
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import ts from 'typescript';
 import { dependencyCruiserConfigs } from './stack-detector.js';
 
 export interface OversizedFile {
@@ -22,7 +23,7 @@ const defaultMaxFileLines = 500;
 const skippedDirectories = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage']);
 const scriptFile = /\.(?:[mc]?[jt]s|[jt]sx)$/;
 const testFile = /\.(?:test|spec)\.[^/]+$/i;
-const suppressionLine = new RegExp('/[/*].*(?:@ts-(?:ignore|expect-error|nocheck)|eslint-disable)');
+const suppressionMarker = /@ts-(?:ignore|expect-error|nocheck)|eslint-disable/;
 
 async function findDepcruiseConfig(worktreeRoot: string): Promise<string | undefined> {
   for (const name of dependencyCruiserConfigs) {
@@ -54,6 +55,38 @@ function splitLines(source: string): string[] {
   return lines;
 }
 
+function commentRanges(file: string, source: string): ts.CommentRange[] {
+  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+  const ranges = new Map<number, ts.CommentRange>();
+  const jsxTexts: ts.Node[] = [];
+  function visit(node: ts.Node): void {
+    if (ts.isJSDoc(node)) return;
+    if (ts.isJsxText(node)) {
+      jsxTexts.push(node);
+      return;
+    }
+    const children = node.getChildren(sourceFile);
+    if (children.length > 0) {
+      children.forEach(visit);
+      return;
+    }
+    for (const range of [
+      ...ts.getLeadingCommentRanges(source, node.pos) ?? [],
+      ...ts.getTrailingCommentRanges(source, node.end) ?? [],
+    ]) {
+      ranges.set(range.pos, range);
+    }
+  }
+  visit(sourceFile);
+  return [...ranges.values()].filter((range) => !jsxTexts.some((text) => range.pos >= text.pos && range.pos < text.end));
+}
+
+function countSuppressions(file: string, source: string): number {
+  return commentRanges(file, source)
+    .flatMap((range) => source.slice(range.pos, range.end).split('\n'))
+    .filter((line) => suppressionMarker.test(line)).length;
+}
+
 function penalized(count: number): number {
   return Math.max(0, 25 - count * 5);
 }
@@ -67,9 +100,10 @@ export async function auditRepoHygiene(
   const oversizedFiles: OversizedFile[] = [];
   let suppressionCount = 0;
   for (const file of sourceFiles) {
-    const lines = splitLines(await readFile(join(worktreeRoot, file), 'utf8'));
+    const source = await readFile(join(worktreeRoot, file), 'utf8');
+    const lines = splitLines(source);
     if (lines.length > maxFileLines) oversizedFiles.push({ file, lines: lines.length });
-    suppressionCount += lines.filter((line) => suppressionLine.test(line)).length;
+    suppressionCount += countSuppressions(file, source);
   }
   oversizedFiles.sort((a, b) => b.lines - a.lines || (a.file < b.file ? -1 : 1));
 
