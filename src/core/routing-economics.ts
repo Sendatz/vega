@@ -77,8 +77,8 @@ function comparePrecedence(a: ModelRunSample, b: ModelRunSample): number {
     || compareText(a.escalatedFromTargetId ?? '', b.escalatedFromTargetId ?? '');
 }
 
-function runIdentity({ runId, jobId = '', attempt = 0 }: ModelRunSample): string {
-  return JSON.stringify([runId, jobId, attempt]);
+function runIdentity({ runId, jobId, attempt }: ModelRunSample): string {
+  return JSON.stringify([runId, jobId ?? '', attempt ?? 0]);
 }
 
 function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample[] {
@@ -127,6 +127,14 @@ function compareCost(a: MeasuredCandidate, b: MeasuredCandidate): number {
   return b.economics.passRate - a.economics.passRate || compareText(a.target.id, b.target.id);
 }
 
+function compareMeasuredCost(a: Candidate, b: Candidate): number {
+  const aCost = a.economics && a.economics.costSampleCount > 0 ? a.economics.averageCostUsd : undefined;
+  const bCost = b.economics && b.economics.costSampleCount > 0 ? b.economics.averageCostUsd : undefined;
+  if (aCost !== undefined && bCost !== undefined && aCost !== bCost) return aCost - bCost;
+  if ((aCost === undefined) !== (bCost === undefined)) return aCost === undefined ? 1 : -1;
+  return compareText(a.target.id, b.target.id);
+}
+
 function recommendation(
   { target, economics }: Candidate,
   reason: TargetRecommendation['reason'],
@@ -152,11 +160,12 @@ export function recommendTargetForTask(input: {
   if (qualified) return recommendation(qualified, 'lowest-cost-qualified');
 
   if (measured.length < candidates.length) {
-    const [cheapest] = [...candidates].sort(compareTier);
+    const [cheapest] = [...candidates].sort((a, b) => compareTier(a, b) || compareMeasuredCost(a, b));
     if (cheapest) return recommendation(cheapest, 'fallback-insufficient-samples');
   }
 
-  const [strongest] = [...measured].sort((a, b) => b.economics.passRate - a.economics.passRate || compareTier(a, b));
+  const [strongest] = [...measured].sort((a, b) =>
+    b.economics.passRate - a.economics.passRate || compareTier(a, b) || compareMeasuredCost(a, b));
   if (strongest) return recommendation(strongest, 'fallback-none-qualified');
 
   throw new Error('Cannot recommend a target from an empty target list');

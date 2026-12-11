@@ -245,3 +245,24 @@ test('recommendTargetForTask ranks unmeasured same-tier targets by pass rate, th
     ['first', 'lowest-cost-qualified'],
   );
 });
+
+test('summarizeModelEconomics treats omitted and null jobId and attempt as the same run', () => {
+  const nulled = { ...sample('run-1', 'a'), jobId: null, attempt: null } as unknown as ModelRunSample;
+
+  assert.equal(summarizeModelEconomics([sample('run-1', 'a'), nulled])[0]?.totalRuns, 1);
+});
+
+test('recommendTargetForTask prefers a measured target over an unmeasured one in tied fallbacks', () => {
+  const unmeasured: AgentTarget = { id: 'a-unmeasured', harness: 'claude' };
+  const measured: AgentTarget = { id: 'b-measured', harness: 'codex' };
+  const history = (count: number) => [
+    ...Array.from({ length: count }, (_, index) =>
+      sample(`unmeasured-${index}`, unmeasured.id, { passed: false })),
+    ...runs(measured.id, 0, count, 0.02),
+  ];
+
+  for (const candidates of [[unmeasured, measured], [measured, unmeasured]]) {
+    assert.deepEqual(recommend(history(1), candidates), ['b-measured', 'fallback-insufficient-samples']);
+    assert.deepEqual(recommend(history(3), candidates), ['b-measured', 'fallback-none-qualified']);
+  }
+});
