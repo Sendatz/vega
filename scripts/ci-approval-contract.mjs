@@ -47,3 +47,23 @@ export function isCommitSha(value) {
 export function approvalArtifactName({ pullRequestNumber, headSha, runId, runAttempt }) {
   return `svega-executable-config-approval-pr-${pullRequestNumber}-head-${headSha}-run-${runId}-attempt-${runAttempt}`;
 }
+
+export function requireSha(value, label, length) {
+  if (typeof value !== 'string' || !new RegExp(`^[a-f0-9]{${length}}$`).test(value)) {
+    throw new Error(`${label} must be a lowercase ${length}-character hexadecimal SHA`);
+  }
+  return value;
+}
+
+export function repositoryParts(repository) {
+  if (typeof repository !== 'string' || repository.length === 0) throw new Error('GITHUB_REPOSITORY is missing');
+  const parts = repository.split('/');
+  if (parts.length !== 2 || parts.some((part) => !/^[A-Za-z0-9_.-]+$/.test(part))) {
+    throw new Error(`GITHUB_REPOSITORY must be owner/repo, got ${repository}`);
+  }
+  return parts;
+}
+
+export function apiBaseUrl(value) {
+  return (value ?? 'https://api.github.com').replace(/\/+$/, '');
+}
