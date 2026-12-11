@@ -9,6 +9,7 @@ export interface PostMergeWatchInput {
   readonly prNumber: number;
   readonly branch: string;
   readonly checks: readonly PostMergeCheckRun[];
+  readonly expectedChecks?: readonly string[];
 }
 
 export interface PostMergeWatchVerdict {
@@ -20,6 +21,8 @@ export interface PostMergeWatchVerdict {
 }
 
 const COMMIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+const HEALTHY_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'skipped', 'neutral']);
 
 const FAILING_CONCLUSIONS: ReadonlySet<string> = new Set([
   'failure',
@@ -45,6 +48,17 @@ function isFailed({ status, conclusion }: PostMergeCheckRun): boolean {
   return status === 'completed' && conclusion !== null && FAILING_CONCLUSIONS.has(conclusion);
 }
 
+function isHealthy({ status, conclusion }: PostMergeCheckRun): boolean {
+  return status === 'completed' && conclusion !== null && HEALTHY_CONCLUSIONS.has(conclusion);
+}
+
+function isPending({ checks, expectedChecks = [] }: PostMergeWatchInput): boolean {
+  const present = new Set(checks.map(({ name }) => name));
+  return checks.length === 0
+    || !checks.every(isHealthy)
+    || expectedChecks.some((name) => name.trim() !== '' && !present.has(name));
+}
+
 export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWatchVerdict {
   assertValidInput(input);
   const { mergeCommitSha, prNumber, branch, checks } = input;
@@ -60,7 +74,7 @@ export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWat
       summary: `${subject}: revert recommended, failed checks: ${failedChecks.join(', ')}`,
     };
   }
-  if (checks.length === 0 || checks.some(({ status }) => status !== 'completed')) {
+  if (isPending(input)) {
     return { status: 'pending', failedChecks, summary: `${subject}: waiting for checks to complete` };
   }
   return { status: 'healthy', failedChecks, summary: `${subject}: all checks passed` };
