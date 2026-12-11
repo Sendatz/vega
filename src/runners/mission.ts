@@ -923,6 +923,7 @@ export interface RunMissionOptions extends Omit<PrepareMissionOptions, 'executio
   Omit<MissionGateOptions, keyof MissionJobKey>, Omit<FinalizeMissionJobOptions, keyof MissionJobKey | 'verdict' | 'summary' | 'blockingReasons'> {
   readonly executionMode?: 'headless';
   readonly maxFixRounds?: number;
+  readonly parallel?: number;
 }
 
 export interface MissionAttempt {
@@ -1047,14 +1048,20 @@ async function branchExists(repoRoot: string, branchName: string): Promise<boole
 }
 
 export async function runMission(options: RunMissionOptions): Promise<MissionReport> {
-  const { maxFixRounds = 1, cacheRoot = resolveCacheRoot() } = options;
+  const { maxFixRounds = 1, parallel = 1, cacheRoot = resolveCacheRoot() } = options;
   if (!Number.isSafeInteger(maxFixRounds) || maxFixRounds < 0) throw new Error('Mission fix rounds must be a non-negative integer');
+  if (!Number.isSafeInteger(parallel) || parallel < 1) throw new Error('Mission parallelism must be a positive integer');
   const { escalation, targets } = options.routing;
   if (escalation && (!Number.isSafeInteger(escalation.afterFailures) || escalation.afterFailures < 1
     || !targets.some(({ id }) => id === escalation.target))) throw new Error('Invalid mission escalation policy');
   const run = await prepareMission({ ...options, cacheRoot, executionMode: 'headless' });
   const jobs: HeadlessMissionJobOutcome[] = [];
-  for (const job of run.jobs) jobs.push(await runHeadlessJob(options, job, { cacheRoot, runId: run.runId, jobId: job.jobId }, maxFixRounds));
+  const pending = run.jobs.entries();
+  await Promise.all(Array.from({ length: Math.min(parallel, run.jobs.length) }, async () => {
+    for (const [index, job] of pending) {
+      jobs[index] = await runHeadlessJob(options, job, { cacheRoot, runId: run.runId, jobId: job.jobId }, maxFixRounds);
+    }
+  }));
   return { runId: run.runId, repoRoot: run.repoRoot, status: jobs.every(({ verdict }) => verdict === 'approve') ? 'pass' : 'fail', jobs };
 }
 
