@@ -158,3 +158,25 @@ test('summarizeModelEconomics orders same-millisecond timestamps by sub-millisec
     assert.equal(summarizeModelEconomics(ordered)[0]?.passedRuns, 1);
   }
 });
+
+test('summarizeModelEconomics reads fractional digits from lowercase t and z timestamps', () => {
+  const samples = [
+    sample('1', 'a', { passed: false, timestamp: '2026-01-01T00:00:00.123Z' }),
+    sample('1', 'a', { passed: true, timestamp: '2026-01-01t00:00:00.123456z' }),
+  ];
+
+  for (const ordered of [samples, [...samples].reverse()]) {
+    assert.equal(summarizeModelEconomics(ordered)[0]?.passedRuns, 1);
+  }
+});
+
+test('summarizeModelEconomics orders timestamps that differ only in the tenth fractional digit', () => {
+  const samples = [
+    sample('1', 'a', { passed: false, timestamp: '2026-01-01T01:00:00.1234567890+01:00' }),
+    sample('1', 'a', { passed: true, timestamp: '2026-01-01T00:00:00.1234567891Z' }),
+  ];
+
+  for (const ordered of [samples, [...samples].reverse()]) {
+    assert.equal(summarizeModelEconomics(ordered)[0]?.passedRuns, 1);
+  }
+});
