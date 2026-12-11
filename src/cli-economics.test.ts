@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -277,4 +277,33 @@ test('headless job-run records every round', (t) => {
   assert.equal(result.status, 1, result.stderr);
   assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]),
     [[1, false, 'cheap'], [2, false, 'cheap']]);
+});
+
+test('job-run finish rejects a dangling economics store symlink into the worktree', (t) => {
+  const { repo, env, run, succeed } = setupRepo(t);
+  const prepared = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
+  const directory = join(env.SVEGA_CACHE_DIR ?? '', 'economics');
+  mkdirSync(directory, { recursive: true });
+  const target = join(repo, 'leaked.jsonl');
+  symlinkSync(target, join(directory, `${repoId}.jsonl`));
+
+  const result = run('job-run', 'finish', prepared.runId, prepared.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /Economics store path .* must be a regular file\./);
+  assert.equal(existsSync(target), false);
+});
+
+test('headless job-run records attempts when finalization fails', (t) => {
+  const { bin, run, stored } = setupRepo(t);
+  writeFileSync(join(bin, 'claude'),
+    '#!/bin/sh\nfor run in "$SVEGA_CACHE_DIR"/runs/*.json; do mkdir -p "${run%.json}/job-1/finalization.json"; done\nexit 1\n', { mode: 0o755 });
+
+  const result = run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--max-fix-rounds', '0', '--json');
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(JSON.parse(result.stdout).jobs[0].finalized, false);
+  assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]), [[1, false, 'cheap']]);
 });

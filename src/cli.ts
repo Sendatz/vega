@@ -4507,7 +4507,7 @@ function missionWorkflowAuthorization(args: Invocation, source: Repository): Non
 
 function missionSamples(report: MissionReport): readonly ModelRunSample[] {
   const timestamp = new Date().toISOString();
-  return report.jobs.filter((job) => job.finalized).flatMap(({ jobId, attempts }) =>
+  return report.jobs.flatMap(({ jobId, attempts }) =>
     attempts.map(({ round, builderTargetId, approved }, index) => {
       const previous = attempts[index - 1]?.builderTargetId;
       return {
@@ -4913,6 +4913,11 @@ async function recordEconomicsSamples(args: Invocation, root: string, samples: r
     const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
     const lockName = `economics-${repoId}`;
     await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
+    const pathStat = await lstat(path).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (pathStat !== undefined && !pathStat.isFile()) throw new Error(`Economics store path ${path} must be a regular file.`);
     let lock;
     try {
       lock = await acquireWorkLockWithRetry(lockDir, lockName, 30_000);
