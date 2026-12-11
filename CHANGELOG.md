@@ -2,6 +2,25 @@
 
 This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog format](https://keepachangelog.com/en/1.1.0/)
 
+## [0.4.0] - 2026-12-12
+
+### Added
+
+- Risk-tiered unattended landing (`svega task check-merge` risk tiering and `svega task merge --risk-auto`) that blocks medium/high-risk changes before calling GitHub, plus post-merge CI monitoring (`svega pr watch-post-merge <pr> [--expected-check <name>]`) with automatic revert recommendations.
+- Parallel task wave planning (`svega task plan-waves --tasks <file|->`) with dependency DAG ordering and directory-prefix overlap detection, plus scope-budget review advisories (`needs-ai-scope-review`) in `svega task run-checks`.
+- Model routing economics: automatic `ModelRunSample` recording on `svega task record-review` and mission runs into `$SVEGA_CACHE_DIR`, default cache-store reading in `svega agents economics`, and opt-in cost-aware target selection via `svega select-agent --economics`.
+- Structured agent fix feedback (`formatAgentFixFeedback`) injected into `svega check --agent-feedback`, `svega task run-checks` failures, and headless mission retries while preserving all non-line failures.
+- Pattern rule synthesis, backtesting, and verified promotion (`svega pack synth-rule [--samples <path>] [--promote <pack-dir>]`) with external-manifest-only, shared-lock, multi-pin verification, and full-mode rollback guards.
+- Repository foundation diagnostics (`tsconfig-strictness` and `repo-hygiene` checks in `svega doctor`) and GitHub ruleset export (`svega pr export-ruleset`).
+- Updated `skills/svega/discipline.md` (14-line contract) and playbooks (`setup`, `change`, `parallel-tasks`, `merge-pr`, `prevent-recurring-issues`) integrating all new workflow commands out of the box.
+
+### Fixed
+
+- `post-merge-watch` now requires explicit healthy conclusions instead of treating `completed` + `null` as healthy, and `watch-post-merge` projects only `{name, status, conclusion}` via `--jq` to prevent 1 MiB pagination truncation.
+- `assessLandingRiskFromDiff` is now status-aware and rename-aware (deleted test files no longer count as test coverage; renamed lockfiles trigger lockfile risk).
+- `task-wave-planner` now catches non-slash directory prefix overlaps (`src/core` vs `src/core/landing.ts`), enforces unique non-blank IDs, and respects `dependsOn` ordering.
+- `routing-economics` deduplicates by `(runId, jobId, attempt)` cleanly and breaks ties by measured cost without treating missing costs as zero.
+
 ## [0.3.2] - 2026-12-10
 
 ### Added
