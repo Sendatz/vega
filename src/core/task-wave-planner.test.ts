@@ -36,3 +36,7 @@ test('empty input yields no waves', () => {
 test('paths are normalized before comparison', () => {
   assert.deepEqual(waveIds([{ id: 'a', paths: ['./src/a.ts'] }, { id: 'b', paths: ['src/a.ts'] }]), [['a'], ['b']]);
 });
+
+test('a repository root path runs alone', () => {
+  assert.deepEqual(waveIds([{ id: 'root', paths: ['./'] }, { id: 'file', paths: ['src/a.ts'] }]), [['root'], ['file']]);
+});

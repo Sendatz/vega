@@ -18,6 +18,10 @@ function normalizePath(path: string): string {
   return path.replaceAll('\\', '/').replace(/\/{2,}/g, '/').replace(/^(\.\/)+/, '');
 }
 
+function isRepositoryRoot(path: string): boolean {
+  return path === '' || path === '.';
+}
+
 function covers(directory: string, path: string): boolean {
   return directory.endsWith('/') && (path.startsWith(directory) || `${path}/` === directory);
 }
@@ -30,7 +34,7 @@ export function partitionTaskWaves<T extends WaveTaskInput>(tasks: readonly T[])
   const waves: OpenWave<T>[] = [];
   for (const task of tasks) {
     const paths = (task.paths ?? []).map(normalizePath);
-    const exclusive = paths.length === 0;
+    const exclusive = paths.length === 0 || paths.some(isRepositoryRoot);
     const open = exclusive
       ? undefined
       : waves.find((wave) => !wave.exclusive && !wave.paths.some((taken) => paths.some((path) => pathsOverlap(taken, path))));
