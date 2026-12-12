@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { constants, type BigIntStats } from 'node:fs';
+import { lstat, mkdir, open, readFile, realpath, rename, rm, type FileHandle } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import {
   createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt,
@@ -49,6 +50,16 @@ interface Plan {
   readonly requiredFeatures: readonly string[];
   readonly uncoveredPaths: readonly string[];
   readonly reasons: readonly string[];
+}
+
+interface PinnedDirectory {
+  readonly path: string;
+  readonly identity: string;
+}
+
+interface ReceiptStore {
+  readonly directory: string;
+  readonly pins: readonly PinnedDirectory[];
 }
 
 interface Outcome {
@@ -263,41 +274,98 @@ async function assertPlainDirectories(root: string, segments: readonly string[])
   }
 }
 
-async function writeAtomically(path: string, data: string | Uint8Array): Promise<void> {
-  const staged = `${path}.${randomUUID()}`;
-  await writeFile(staged, data, { flag: 'wx', mode: 0o600 });
-  await rename(staged, path);
+function identityOf({ dev, ino }: BigIntStats): string {
+  return `${dev}:${ino}`;
 }
 
-async function writeBlob(directory: string, data: string | Uint8Array): Promise<string> {
+async function pinDirectory(path: string): Promise<PinnedDirectory> {
+  const stats = await lstat(path, { bigint: true });
+  if (!stats.isDirectory()) throw new Error(`Cache path is not a plain directory: ${path}`);
+  return { path, identity: identityOf(stats) };
+}
+
+async function pinStore(directory: string): Promise<ReceiptStore> {
+  const levels = [dirname(dirname(directory)), dirname(directory), directory, join(directory, 'blobs')];
+  return { directory, pins: await Promise.all(levels.map(pinDirectory)) };
+}
+
+async function assertPinned({ pins }: ReceiptStore): Promise<void> {
+  for (const { path, identity } of pins) {
+    const current = await pinDirectory(path);
+    if (current.identity !== identity) throw new Error(`Cache directory was replaced: ${path}`);
+  }
+}
+
+async function assertSameFile(path: string, opened: BigIntStats): Promise<void> {
+  const current = await lstat(path, { bigint: true });
+  if (!current.isFile() || identityOf(current) !== identityOf(opened)) {
+    throw new Error(`Cache file was replaced: ${path}`);
+  }
+}
+
+async function withRegularFile<T>(
+  store: ReceiptStore, path: string, flags: number, use: (handle: FileHandle, opened: BigIntStats) => Promise<T>,
+): Promise<T> {
+  await assertPinned(store);
+  const handle = await open(path, flags | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    await assertSameFile(path, opened);
+    await assertPinned(store);
+    return await use(handle, opened);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function writeAtomically(store: ReceiptStore, ref: string, data: string | Uint8Array): Promise<void> {
+  const path = join(store.directory, ref);
+  const staged = `${path}.${randomUUID()}`;
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
+  await withRegularFile(store, staged, flags, async (handle, opened) => {
+    await handle.writeFile(data);
+    await assertSameFile(staged, opened);
+    await assertPinned(store);
+    await rename(staged, path);
+    await assertSameFile(path, opened);
+    await assertPinned(store);
+  });
+}
+
+async function writeBlob(store: ReceiptStore, data: string | Uint8Array): Promise<string> {
   const bytes = Buffer.from(data);
   const ref = `blobs/${sha256(bytes)}`;
-  await writeAtomically(join(directory, ref), bytes);
+  await writeAtomically(store, ref, bytes);
   return ref;
 }
 
-async function storeObservation(directory: string, record: FeatureRecord): Promise<object> {
+async function storeObservation(store: ReceiptStore, record: FeatureRecord): Promise<object> {
   const { featureId, driverId, scenario, exitCode, stdoutSha256, stderrSha256, observed, artifacts, before } = record;
+  const storedBefore = before === undefined ? undefined : await storeObservation(store, before);
+  const storedArtifacts: { readonly path: string; readonly ref: string }[] = [];
+  for (const { path, bytes } of artifacts) storedArtifacts.push({ path, ref: await writeBlob(store, bytes) });
   return {
-    ...(before === undefined ? {} : { before: await storeObservation(directory, before) }),
+    ...(storedBefore === undefined ? {} : { before: storedBefore }),
     featureId, driverId, ...(scenario === undefined ? {} : { scenario }), exitCode, stdoutSha256, stderrSha256,
-    observed: await writeBlob(directory, observed),
-    artifacts: await Promise.all(artifacts.map(async ({ path, bytes }) => ({ path, ref: await writeBlob(directory, bytes) }))),
+    observed: await writeBlob(store, observed),
+    artifacts: storedArtifacts,
   };
 }
 
-async function openReceiptDirectory(options: VerifiedCandidateOptions): Promise<string> {
+async function openReceiptDirectory(options: VerifiedCandidateOptions): Promise<ReceiptStore> {
   const cacheRoot = await canonicalPath(resolve(options.cacheRoot));
   await assertPlainDirectories(cacheRoot, ['runs']);
   await assertPlainDirectories(cacheRoot, ['verified-candidates', options.headSha, 'blobs']);
   const directory = await receiptDirectory(options);
   await mkdir(join(directory, 'blobs'), { recursive: true, mode: 0o700 });
+  const store = await pinStore(directory);
+  await assertPinned(store);
   await rm(join(directory, 'receipt.json'), { force: true });
-  return directory;
+  return store;
 }
 
 async function issue(candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions): Promise<Outcome> {
-  const directory = await openReceiptDirectory(options);
+  const store = await openReceiptDirectory(options);
   const observation = await observe(candidate, plan, options);
   if (!('records' in observation)) return observation;
   const expectation = expectationOf(candidate, plan, options, observation.records);
@@ -306,10 +374,10 @@ async function issue(candidate: Candidate, plan: Plan, options: VerifiedCandidat
   });
   const verification = verifyFeatureReceipt(receipt, expectation);
   if (!verification.valid) return { reasons: [verification.reason] };
-  const observations = await Promise.all(observation.records.map((record) => storeObservation(directory, record)));
-  const receiptPath = join(directory, 'receipt.json');
-  await writeAtomically(receiptPath, JSON.stringify({ receipt, observations }));
-  return { reasons: [], receiptPath };
+  const observations: object[] = [];
+  for (const record of observation.records) observations.push(await storeObservation(store, record));
+  await writeAtomically(store, 'receipt.json', JSON.stringify({ receipt, observations }));
+  return { reasons: [], receiptPath: join(store.directory, 'receipt.json') };
 }
 
 async function readStored(directory: string, ref: string): Promise<Buffer> {
@@ -319,7 +387,14 @@ async function readStored(directory: string, ref: string): Promise<Buffer> {
   if (resolved !== path || !(await lstat(path)).isFile()) {
     throw new Error(`Stored evidence is not a regular file inside the cache: ${ref}`);
   }
-  return readFile(path);
+  const store = await pinStore(directory);
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+  return withRegularFile(store, path, flags, async (handle, opened) => {
+    const bytes = await handle.readFile();
+    await assertSameFile(path, opened);
+    await assertPinned(store);
+    return bytes;
+  });
 }
 
 async function readBlob(directory: string, ref: unknown): Promise<Buffer> {
