@@ -122,3 +122,16 @@ test('recording the identical cost again writes nothing', async (context) => {
 
   assert.equal(await readFile(path, 'utf8'), before);
 });
+
+test('recording a cost for an unknown attempt fails without creating a trial', async (context) => {
+  const path = await storeWith(context, unpriced, minimal);
+  const before = await readFile(path, 'utf8');
+
+  for (const unknown of [{ runId: 'run-9' }, { jobId: 'job-9' }, { attempt: 2 }]) {
+    await assert.rejects(recordMeasuredCost(path, { ...measured, ...unknown }), /No economics sample/);
+  }
+  await assert.rejects(recordMeasuredCost(`${path}.absent`, measured), /No economics sample/);
+
+  assert.equal(await readFile(path, 'utf8'), before);
+  assert.deepStrictEqual(await readModelRunSamples(`${path}.absent`), []);
+});

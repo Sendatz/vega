@@ -96,6 +96,7 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
     .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
   if (matches.some((sample) => sample.costUsd === costUsd)) return 'unchanged';
   const [known] = matches;
-  if (known) await appendModelRunSample(filePath, { ...known, costUsd });
+  if (!known) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
+  await appendModelRunSample(filePath, { ...known, costUsd });
   return 'recorded';
 }
