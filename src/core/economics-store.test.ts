@@ -180,3 +180,14 @@ test('recording an unusable cost is rejected and writes nothing', async (context
 
   assert.equal(await readFile(path, 'utf8'), before);
 });
+
+test('recording after a truncated final line keeps both the fragment and the cost', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await appendFile(path, '{"runId":"trunc', 'utf8');
+  const before = await readFile(path, 'utf8');
+
+  await recordMeasuredCost(path, measured);
+
+  assert.ok((await readFile(path, 'utf8')).startsWith(`${before}\n`));
+  assert.deepStrictEqual(await readModelRunSamples(path), [unpriced, { ...unpriced, costUsd: 0.5 }]);
+});
