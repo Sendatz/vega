@@ -135,3 +135,13 @@ test('recording a cost for an unknown attempt fails without creating a trial', a
   assert.equal(await readFile(path, 'utf8'), before);
   assert.deepStrictEqual(await readModelRunSamples(`${path}.absent`), []);
 });
+
+test('recording a different cost for a priced attempt is rejected', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  const before = await readFile(path, 'utf8');
+
+  await assert.rejects(recordMeasuredCost(path, { ...measured, costUsd: 0.75 }), /already has a different cost/);
+
+  assert.equal(await readFile(path, 'utf8'), before);
+});

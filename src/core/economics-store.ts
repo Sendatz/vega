@@ -94,6 +94,9 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
   const { runId, jobId, attempt, costUsd } = measured;
   const matches = (await readModelRunSamples(filePath))
     .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
+  if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
+    throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} already has a different cost`);
+  }
   if (matches.some((sample) => sample.costUsd === costUsd)) return 'unchanged';
   const [known] = matches;
   if (!known) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
