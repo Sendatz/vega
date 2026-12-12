@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -157,6 +157,34 @@ test('runReproCommand captures exit code, uncapped SHA-256 digests, exit 127, ti
   assert.equal(capped.stdoutTruncated, true);
   assert.equal(capped.run.stdoutDigest, sha256(huge));
   assert.ok(capped.stdout.toString('utf8').endsWith('... [truncated]\n'));
+});
+
+test('runReproCommand does not count an empty extensionless Node entry as an executed test', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'svega-repro-load-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cwd = join(dir, 'worktree');
+  mkdirSync(join(cwd, 'checks'), { recursive: true });
+  writeFileSync(join(cwd, 'checks', 'load'), '');
+  writeFileSync(join(cwd, 'route.test.mjs'), "import test from 'node:test'; test('/health', () => {});\n");
+
+  for (const reporter of ['tap', 'spec']) {
+    const statusOf = async (entry: string) => {
+      const output = await runReproCommand({
+        argv: [process.execPath, '--test', `--test-reporter=${reporter}`, entry],
+        cwd,
+        env: process.env,
+        timeoutMs: 30_000,
+        scratchRoot: join(dir, 'scratch'),
+        baseSha: BASE_SHA,
+        isolated: false,
+      });
+      assert.equal(output.run.exitCode, 0);
+      assert.equal('execution' in output.run, false);
+      return output.execution.status;
+    };
+    assert.equal(await statusOf('checks/load'), 'unknown', reporter);
+    assert.equal(await statusOf('route.test.mjs'), 'success', reporter);
+  }
 });
 
 test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and repro rerun', async () => {
