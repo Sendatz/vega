@@ -32,8 +32,6 @@ export interface ArchitectureAuditResult {
   readonly sourceFiles: number;
 }
 
-const maxSourceBytes = 1024 * 1024;
-
 async function resolveCommit(repoRoot: string, rev: string): Promise<string> {
   if (rev.startsWith('-') || rev === '') throw new Error(`Invalid git revision "${rev}"`);
   return (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`])).trim();
@@ -79,7 +77,7 @@ async function readCommitSources(repoRoot: string, commit: string): Promise<Map<
     const length = Number(size);
     if (type !== 'blob' || !Number.isInteger(length)) throw new Error(`Unexpected git object ${blob.object} for ${blob.path}`);
     const start = newline + 1;
-    if (length <= maxSourceBytes) sources.set(blob.path, output.subarray(start, start + length).toString('utf8'));
+    sources.set(blob.path, output.subarray(start, start + length).toString('utf8'));
     offset = start + length + 1;
   }
   return sources;

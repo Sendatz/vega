@@ -169,3 +169,17 @@ test('proposals cover unreferenced exports, duplicate functions and invalid stat
   ]);
   assert.deepEqual(report.proposals[0]?.relatedLocations, ['src/a.ts:1 sumA', 'src/b.ts:1 sumB']);
 });
+
+test('audit analyzes a tracked source one byte past 1 MiB like one at 1 MiB', async (t) => {
+  const root = repo(t);
+  const policy = parseArchitecturePolicy(policyInput);
+  const baseSha = commit(root, coreFiles, 'base');
+  const forbidden = "export { view } from '../ui/view.js';\n";
+
+  for (const bytes of [1024 * 1024, 1024 * 1024 + 1]) {
+    const headSha = commit(root, { 'src/core/large.ts': forbidden + ' '.repeat(bytes - forbidden.length) }, `${bytes} bytes`);
+    const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+    assert.equal(result.status, 'fail', `${bytes} bytes`);
+    assert.deepEqual(result.blocking.map((finding) => finding.ruleId), ['architecture/forbidden-edge'], `${bytes} bytes`);
+  }
+});
