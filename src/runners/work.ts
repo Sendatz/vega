@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
   GateProof,
   GateReport,
@@ -26,6 +26,7 @@ import {
 } from '../core/verdict-ledger.js';
 import type { GateOutcome, ReproRun } from '../core/work.js';
 import { withoutReceiptSigningKeys } from './generic.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 export const MAX_CAPTURE_BYTES = 1024 * 1024;
 const TRUNCATION_MARKER = '\n... [truncated]\n';
@@ -78,7 +79,7 @@ export interface RunWorkGateOptions {
   readonly check: () => Promise<GateReport>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'execution' | 'exitCode' | 'stderr'>>;
   readonly testModeName?: string;
-  readonly rerunRepro?: () => Promise<ReproRun>;
+  readonly rerunRepro?: () => Promise<ReproRun & { readonly stdout?: Buffer; readonly stderr?: Buffer }>;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
 }
@@ -290,6 +291,40 @@ export async function writeReproArtifacts(
   return { stdoutPath, stderrPath };
 }
 
+type CommandKind = 'test' | 'syntax' | 'other';
+
+function commandKind(argv: readonly string[]): CommandKind {
+  const [first = '', ...args] = argv;
+  const executable = basename(first);
+  if (/^(?:ba|z)?sh$/.test(executable)) {
+    const flag = args.findIndex((arg) => /^-[a-z]*c$/.test(arg));
+    const script = flag === -1 ? '' : args[flag + 1] ?? '';
+    const kinds = script.split(/&&|\|\||[;|\n]/).map((part) => part.trim())
+      .filter((part) => part !== '' && !part.startsWith('cd '))
+      .map((part) => commandKind(part.split(/\s+/).map((word) => word.replace(/^['"]|['"]$/g, ''))));
+    if (kinds.includes('test')) return 'test';
+    return kinds.length > 0 && kinds.every((kind) => kind === 'syntax') ? 'syntax' : 'other';
+  }
+  if (/^node(?:\.exe)?$/.test(executable)) {
+    const end = args.findIndex((arg) => /^(?:--|-e|-p|--eval|--print)$|^[^-].*\.[cm]?[jt]sx?$/.test(arg));
+    const flags = end === -1 ? args : args.slice(0, end);
+    if (flags.includes('--check') || flags.includes('-c')) return 'syntax';
+    return flags.includes('--test') ? 'test' : 'other';
+  }
+  const runsTests = /^(?:jest|vitest)$/.test(executable)
+    || (/^(?:npm|pnpm|yarn|bun|npx|bunx)$/.test(executable)
+      && args.some((arg) => /^(?:jest|vitest|t|test(?::.*)?)$/.test(arg)));
+  return runsTests ? 'test' : 'other';
+}
+
+function reproExercises(run: ReproRun, stdout: string, stderr: string): boolean {
+  const kind = commandKind(run.command);
+  if (kind === 'syntax') return false;
+  const evidence = classifyTestExecution({ exitCode: 0, stdout, stderr });
+  if (evidence.status === 'success') return true;
+  return kind === 'other' && evidence.status === 'unknown' && evidence.total === undefined;
+}
+
 export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutcome> {
   const ranAt = options.now ?? new Date().toISOString();
   const beforeTree = await options.snapshot();
@@ -348,7 +383,8 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
 
   const hasExercisingCheck =
     (testResult !== undefined && testResult.execution.status === 'success')
-    || reproResult !== undefined
+    || (reproResult !== undefined
+      && reproExercises(reproResult, reproResult.stdout?.toString('utf8') ?? '', reproResult.stderr?.toString('utf8') ?? ''))
     || report.checks.some((check) =>
       check.status === 'pass' && check.execution === 'success' && isExercisingCheckEvidence(check.tool, check.evidence));
 

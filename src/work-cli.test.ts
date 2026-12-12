@@ -1178,3 +1178,65 @@ test('published v0.1 aliases keep working including land merge stack-handoff def
     assert.equal(res.code, 0, `${aliasArgs.join(' ')} failed: ${res.stderr}`);
   }
 });
+
+test('task run-checks counts a base command as exercise only when it shows executed behavior', async (t) => {
+  const fx = makeFixture(t, {
+    'package.json': JSON.stringify({ name: 'repro-evidence-fixture', type: 'module' }),
+    'app.js': 'export const score = (count) => count + 1;\n',
+    'pass.test.mjs': `import test from 'node:test';
+import './app.js';
+test('GET /score answers', () => {});
+`,
+    'skip.test.mjs': `import test from 'node:test';
+test('score', { skip: true }, () => {});
+`,
+    'empty.test.mjs': "import './app.js';\n",
+    'fix.test.mjs': `import assert from 'node:assert/strict';
+import test from 'node:test';
+import { score } from './app.js';
+test('score adds two', () => {
+  assert.equal(score(3), 5);
+});
+`,
+  });
+  const offlineEnv = envWithoutGh(fx.env, fx.root);
+  const node = process.execPath;
+
+  const runScenario = async (kind: '--bug' | '--change', command: readonly string[]) => {
+    const added = await fx.run(['task', 'add', command.join(' '), kind, '--owner', 'ana', '--json'], { env: offlineEnv });
+    assert.equal(added.code, 0, added.stderr);
+    const { item } = JSON.parse(added.stdout) as { item: { id: string; binding: { worktreeRoot: string } } };
+    const accept = kind === '--change' ? ['--accept-passing-base'] : [];
+    const reproduced = await fx.run(['task', 'reproduce', item.id, ...accept, '--', ...command], { env: offlineEnv });
+    assert.equal(reproduced.code, 0, `${reproduced.stdout}\n${reproduced.stderr}`);
+    writeFileSync(join(item.binding.worktreeRoot, 'app.js'), 'export const score = (count) => count + 2;\n');
+    fx.git(item.binding.worktreeRoot, 'add', 'app.js');
+    fx.git(item.binding.worktreeRoot, 'commit', '-m', 'adjust score');
+    const checked = await fx.run(['task', 'run-checks', item.id, '--json'], { env: offlineEnv });
+    const report = JSON.parse(checked.stdout) as { item: { stage: string }; outcome: { reason?: string } };
+    return { code: checked.code, stage: report.item.stage, reason: report.outcome.reason ?? '' };
+  };
+
+  for (const command of [
+    [node, '--check', 'app.js'],
+    ['/bin/sh', '-c', `'${node}' --check app.js`],
+    [node, '--test', 'skip.test.mjs'],
+    [node, 'skip.test.mjs'],
+    [node, '--test', 'empty.test.mjs'],
+    [node, '--test', '--test-reporter=dot', 'pass.test.mjs'],
+  ]) {
+    const result = await runScenario('--change', command);
+    assert.equal(result.code, 1, command.join(' '));
+    assert.equal(result.stage, 'in-progress', command.join(' '));
+    assert.match(result.reason, /Nothing exercised this change/, command.join(' '));
+  }
+
+  for (const [kind, command] of [
+    ['--change', [node, '--test', 'pass.test.mjs']],
+    ['--bug', [node, '--test', 'fix.test.mjs']],
+  ] as const) {
+    const result = await runScenario(kind, command);
+    assert.equal(result.code, 0, `${command.join(' ')}: ${result.reason}`);
+    assert.equal(result.stage, 'checks-passed');
+  }
+});
