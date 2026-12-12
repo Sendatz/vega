@@ -2612,6 +2612,14 @@ function amount(value: string, label: string): number {
   return number;
 }
 
+function plainDecimal(value: string, label: string): number {
+  const number = Number(value);
+  if (!/^\d+(\.\d+)?$/.test(value) || number > Number.MAX_SAFE_INTEGER || (number === 0 && /[1-9]/.test(value))) {
+    throw new Error(`${label} must be a plain nonnegative decimal within range`);
+  }
+  return number;
+}
+
 async function autopilotState(args: Invocation, cwd = args.cwd) {
   const root = await repoRoot(cwd);
   const [repoCommonDir, registered] = await Promise.all([gitCommonDir(root), execGit(root, ['worktree', 'list', '--porcelain', '-z'])]);
@@ -5072,7 +5080,7 @@ async function recordAgentCost(args: Invocation): Promise<number> {
     runId: required(args.value('run-id'), '--run-id'),
     jobId: required(args.value('job-id'), '--job-id'),
     attempt: integer(required(args.value('attempt'), '--attempt'), '--attempt', 1),
-    costUsd: amount(required(args.value('cost-usd'), '--cost-usd'), '--cost-usd'),
+    costUsd: plainDecimal(required(args.value('cost-usd'), '--cost-usd'), '--cost-usd'),
   };
   const { root } = await repository(args);
   const { path } = await writableEconomicsStore(args, root);
