@@ -1,6 +1,8 @@
 export interface WaveTaskInput {
   readonly id: string;
   readonly paths?: readonly string[];
+  readonly features?: readonly string[];
+  readonly resources?: readonly string[];
   readonly dependsOn?: readonly string[];
 }
 
@@ -12,6 +14,8 @@ export interface TaskWave<T extends WaveTaskInput> {
 interface OpenWave<T> {
   readonly tasks: T[];
   readonly paths: string[];
+  readonly features: Set<string>;
+  readonly resources: Set<string>;
   readonly exclusive: boolean;
 }
 
@@ -37,6 +41,9 @@ function validateTasks(tasks: readonly WaveTaskInput[]): void {
     if (id.trim() === '') throw new Error('Task id must not be blank');
     if (ids.has(id)) throw new Error(`Duplicate task id: ${id}`);
     ids.add(id);
+  }
+  for (const { id, features = [], resources = [] } of tasks) {
+    if ([...features, ...resources].some((token) => token.trim() === '')) throw new Error(`Task ${id} declares a blank feature or resource`);
   }
   for (const { id, dependsOn = [] } of tasks) {
     for (const dependency of dependsOn) {
@@ -67,17 +74,24 @@ export function partitionTaskWaves<T extends WaveTaskInput>(tasks: readonly T[])
   for (const task of sortByDependencies(tasks)) {
     const paths = (task.paths ?? []).map(normalizePath);
     const exclusive = paths.length === 0 || paths.some(isRepositoryRoot);
+    const features = task.features ?? [];
+    const resources = task.resources ?? [];
     const earliest = Math.max(-1, ...(task.dependsOn ?? []).map((dependency) => waveOfTask.get(dependency) ?? -1)) + 1;
     const found = exclusive
       ? -1
-      : waves.findIndex((wave, index) => index >= earliest && !wave.exclusive && !wave.paths.some((taken) => paths.some((path) => pathsOverlap(taken, path))));
+      : waves.findIndex((wave, index) => index >= earliest && !wave.exclusive
+        && !wave.paths.some((taken) => paths.some((path) => pathsOverlap(taken, path)))
+        && !features.some((feature) => wave.features.has(feature))
+        && !resources.some((resource) => wave.resources.has(resource)));
     const open = waves[found];
     waveOfTask.set(task.id, open ? found : waves.length);
     if (open) {
       open.tasks.push(task);
       open.paths.push(...paths);
+      for (const feature of features) open.features.add(feature);
+      for (const resource of resources) open.resources.add(resource);
     } else {
-      waves.push({ tasks: [task], paths, exclusive });
+      waves.push({ tasks: [task], paths, features: new Set(features), resources: new Set(resources), exclusive });
     }
   }
   return waves.map((wave, waveIndex) => ({ waveIndex, tasks: wave.tasks }));
