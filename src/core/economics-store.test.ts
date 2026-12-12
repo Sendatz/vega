@@ -191,3 +191,71 @@ test('recording after a truncated final line keeps both the fragment and the cos
   assert.ok((await readFile(path, 'utf8')).startsWith(`${before}\n`));
   assert.deepStrictEqual(await readModelRunSamples(path), [unpriced, { ...unpriced, costUsd: 0.5 }]);
 });
+
+const unnamedTwin: ModelRunSample = { ...minimal, jobId: 'job-1', attempt: 1 };
+
+test('one known model is priced across twins that omit it, in either order', async (context) => {
+  for (const unknown of [unnamedTwin, { ...unnamedTwin, model: ' ' }]) {
+    for (const rows of [[unpriced, unknown], [unknown, unpriced]]) {
+      const path = await storeWith(context, ...rows);
+
+      assert.equal(await recordMeasuredCost(path, measured), 'recorded');
+      const recorded = await readFile(path, 'utf8');
+      assert.equal(await recordMeasuredCost(path, measured), 'unchanged');
+
+      assert.equal(await readFile(path, 'utf8'), recorded);
+      assert.deepStrictEqual(await readModelRunSamples(path), [...rows, { ...unpriced, costUsd: 0.5 }]);
+    }
+  }
+});
+
+test('priced twins that differ only by a missing model are not charged again', async (context) => {
+  const named = { ...unpriced, costUsd: 0.5 };
+  const unnamed = { ...unnamedTwin, costUsd: 0.5 };
+  for (const rows of [[named, unnamed], [unnamed, named]]) {
+    const path = await storeWith(context, ...rows);
+    const before = await readFile(path, 'utf8');
+
+    assert.equal(await recordMeasuredCost(path, measured), 'unchanged');
+
+    assert.equal(await readFile(path, 'utf8'), before);
+  }
+});
+
+test('a later unnamed twin keeps its timestamp and takes the known model', async (context) => {
+  const later = { ...unnamedTwin, timestamp: '2026-01-03T00:00:00.000Z' };
+  const path = await storeWith(context, unpriced, later);
+
+  assert.equal(await recordMeasuredCost(path, measured), 'recorded');
+
+  assert.deepStrictEqual((await readModelRunSamples(path)).at(-1), { ...later, model: 'vendor-large', costUsd: 0.5 });
+});
+
+test('twins with no known model stay unknown and accept a zero cost', async (context) => {
+  const path = await storeWith(context, unnamedTwin, unnamedTwin);
+
+  assert.equal(await recordMeasuredCost(path, { ...measured, costUsd: 0 }), 'recorded');
+  assert.equal(await recordMeasuredCost(path, { ...measured, costUsd: 0 }), 'unchanged');
+
+  assert.deepStrictEqual((await readModelRunSamples(path)).slice(2), [{ ...unnamedTwin, costUsd: 0 }]);
+});
+
+test('an unnamed twin never settles conflicting models, costs or facts', async (context) => {
+  const conflicts: readonly (readonly [Partial<ModelRunSample>, RegExp])[] = [
+    [{ model: 'vendor-small' }, /ambiguous/],
+    [{ targetId: 'target-c' }, /ambiguous/],
+    [{ passed: true }, /ambiguous/],
+    [{ escalatedFromTargetId: 'target-c' }, /ambiguous/],
+    [{ costUsd: 0.75 }, /already has a different cost/],
+  ];
+  for (const [change, message] of conflicts) {
+    for (const rows of [[unpriced, unnamedTwin, { ...unpriced, ...change }], [{ ...unpriced, ...change }, unnamedTwin, unpriced]]) {
+      const path = await storeWith(context, ...rows);
+      const before = await readFile(path, 'utf8');
+
+      await assert.rejects(recordMeasuredCost(path, measured), message);
+
+      assert.equal(await readFile(path, 'utf8'), before);
+    }
+  }
+});
