@@ -772,3 +772,17 @@ test('a process that left the group cannot keep a step open', async () => {
   assert.equal(outlived, true);
   assert.equal(evidence?.status, 'pass', JSON.stringify(evidence?.reasons));
 });
+
+test('a step that exited in time is not timed out by a process still holding its output', async () => {
+  const pidFile = join(tmpdir(), `svega-feature-holder-${process.pid}`);
+  const script = `require('fs').writeFileSync(process.env.SVEGA_OBSERVED_JSON,'{"answer":"42"}');const c=require('child_process').spawn('sleep',['20'],{detached:true,stdio:'inherit'});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref()`;
+  const { evidence } = await runOne({ id: 'd', kind: 'custom', timeoutMs: 1_900, exercise: `${node} -e ${JSON.stringify(script)}` });
+  const holder = Number(await readFile(pidFile, 'utf8'));
+  await rm(pidFile, { force: true });
+  const held = alive(holder);
+  if (held) process.kill(holder, 'SIGKILL');
+  assert.equal(held, true);
+  assert.equal(evidence?.steps.exercise?.exitCode, 0);
+  assert.equal(evidence?.steps.exercise?.timedOut, false);
+  assert.equal(evidence?.status, 'pass', JSON.stringify(evidence?.reasons));
+});
