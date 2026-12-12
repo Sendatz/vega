@@ -23,7 +23,8 @@ function isUnfinishedWorktreeRead(error: unknown): boolean {
     && 'stderr' in error && typeof error.stderr === 'string' && unfinishedWorktreeRead.test(error.stderr);
 }
 
-export async function execGit(cwd: string, args: readonly string[]): Promise<string> {
+export async function execGit(cwd: string, callerArgs: readonly string[]): Promise<string> {
+  const args = [...callerArgs];
   const retryable = args.length === retryableReadArgs.length
     && retryableReadArgs.every((arg, index) => args[index] === arg);
   for (const delayMs of retryable ? [10, 30] : []) {

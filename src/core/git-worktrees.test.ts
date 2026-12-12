@@ -78,6 +78,16 @@ for (const [attempt, failures] of [
   });
 }
 
+test('worktree list keeps its arguments when the caller reuses the array', { skip }, async (t) => {
+  const failure = commondirFailure('.git/worktrees/peer');
+  const fx = makeFixture(t, [failure, failure]);
+  const args = [...listArgs];
+  const read = execGit(fx.repo, args);
+  args.splice(0, args.length, 'worktree', 'add', '-q', '--detach', '../second');
+  assert.equal(await read, fx.listing);
+  assert.deepEqual(fx.calls(), Array.from({ length: 3 }, () => listArgs.join(' ')));
+});
+
 test('worktree list stops after three commondir failures with the last error', { skip }, async (t) => {
   const last = commondirFailure('.git/worktrees/third');
   const fx = makeFixture(t, [commondirFailure('.git/worktrees/first'), commondirFailure('worktrees/second'), last]);
