@@ -863,6 +863,8 @@ test('a start command that asks to daemonize is refused before any step launches
     'setsid true', 'nohup true &', 'FOO=1 exec /usr/bin/nohup true', 'env A=b setsid -f true',
     'true --daemonize \\\n  yes', 'true --daemonize \\\n  ""', 'true --daemonize \\\n', 'true \\\n  --detach',
     'true --daemonize\nno', 'true --daemonize; no', 'true --daemonize \\\\\n  no', 'true # \\\nsetsid true', 'se\\\ntsid true',
+    '2>"$SVEGA_TMP_DIR/start log" nohup true', '>>log <in setsid true', '12> \\\n log nohup true', '2>&1 >|log <>rw nohup true',
+    'true --daemonize >log', 'true --daemonize 0>log', 'true --daemonize <&0 yes', 'true --daemonize=yes>log',
   ];
   try {
     for (const request of requests) {
@@ -896,6 +898,11 @@ test('foreground start commands that only mention or disable daemonization still
     `${mode('serve')} --daemonize \\\n  no`,
     `${mode('serve')} --daemon\\\nize=\\\nno`,
     `${mode('serve')} "--daemonize" "n\\\no"`,
+    `${mode('serve')} --daemonize 2>"$SVEGA_TMP_DIR/start.log" no`,
+    `${mode('serve')} --daemonize >&2 \\\n  no`,
+    `${mode('serve')} --daemonize=0>"$SVEGA_TMP_DIR/start.log"`,
+    `>"$SVEGA_TMP_DIR/nohup" ${mode('serve')} >&2`,
+    `echo a2>"$SVEGA_TMP_DIR/nohup" '>' nohup \\> setsid; ${mode('serve')}`,
   ];
   for (const start of starts) {
     const { evidence } = await runOne({ ...web, id: 'd', start, exercise: mode('cli'), evidenceGlob: [] });

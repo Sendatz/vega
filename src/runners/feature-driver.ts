@@ -99,7 +99,7 @@ const DRAIN_MS = 2_000;
 const OBSERVED_FILE = 'observed.json';
 const REQUESTABLE_SIGNALS: ReadonlySet<NodeJS.Signals> = new Set(['SIGTERM', 'SIGINT', 'SIGKILL']);
 const SIGTERM_EXIT_CODE = 128 + constants.signals.SIGTERM;
-const SHELL_TOKEN = /((?:\\\n)+|#.*)|([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
+const SHELL_TOKEN = /((?:\\\n)+|#.*)|(\d*(?:<[&>]?|>[>&|]?))|([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
 const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
 const DAEMON_LAUNCHER = /^(?:.*\/)?(?:setsid|nohup)$/;
 const DAEMON_FLAG = /^--(?:detach|daemonize)(?:=(.*))?$/;
@@ -130,9 +130,13 @@ function boundedTimeout(driver: VerifyDriverSpec): number {
 function daemonRequest(command: string): string | undefined {
   const words: { readonly text: string; readonly leads: boolean }[] = [];
   let leads = true;
-  for (const [, , separator, raw] of command.matchAll(SHELL_TOKEN)) {
+  let redirected = false;
+  for (const [, skipped, redirect, separator, raw] of command.matchAll(SHELL_TOKEN)) {
+    if (skipped !== undefined) continue;
+    const isTarget = redirected;
+    redirected = redirect !== undefined;
     if (separator !== undefined) leads = true;
-    if (raw === undefined) continue;
+    if (raw === undefined || isTarget) continue;
     const text = raw.replace(/\\\n|["'\\]/g, '');
     words.push({ text, leads });
     leads &&= COMMAND_PREFIX.test(text);
