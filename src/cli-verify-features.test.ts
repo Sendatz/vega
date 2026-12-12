@@ -517,3 +517,25 @@ test('G8b verify-features follows a task verdict recorded before the task had a 
   assert.deepEqual(result.reasons, []);
   assert.deepEqual([result.valid, result.prRef, result.bug], [true, 'work:task-1', false]);
 });
+
+test('G8c check-features exits nonzero for a bad explicit revision even in shadow mode', async (t) => {
+  const task = await fixture(t);
+  const shadow = ['pr', 'check-features', '--pr', '7', '--mode', 'shadow'] as const;
+  const rejected = async (extra: readonly string[], reason: RegExp) => {
+    const result = await task.run([...shadow, ...extra, '--json']);
+    assert.notEqual(result.code, 0, extra.join(' '));
+    assert.equal(result.stdout, '', extra.join(' '));
+    assert.match(result.stderr, reason, extra.join(' '));
+  };
+
+  await rejected(['--base', 'missing-base-ref'], /missing-base-ref/);
+  await rejected(['--head', 'missing-head-ref'], /missing-head-ref/);
+  await rejected(['--trunk', 'missing-trunk-ref'], /missing-trunk-ref/);
+  await rejected(['--base', 'HEAD'], /--base must match the merge base/);
+
+  const accepted = await task.report([...shadow, '--base', 'main', '--head', 'HEAD', '--trunk', 'main']);
+  assert.deepEqual([accepted.code, accepted.eligible], [0, false]);
+  assert.match(accepted.reasons.join('\n'), /Stored evidence is missing/);
+  assert.deepEqual(task.spawns(), []);
+  assert.deepEqual(task.ghCalls(), []);
+});
