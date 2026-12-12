@@ -866,3 +866,22 @@ test('generic runner surfaces custom trustFix when provided', async (context) =>
   assert.equal(res.status, 'error');
   assert.match(res.stderr, /Repository-defined commands require approval\. Run: svega trust add-source '\/tmp\/pack'/);
 });
+
+test('custom test-tool checks report execution success only for an observed passing test', async (context) => {
+  const options = await fixture(context);
+  const root = options.profile.worktreeRoot;
+  await put(root, 'pass.test.cjs', "require('node:test').test('adds numbers', () => {});\n");
+  await put(root, 'skip.test.cjs', "require('node:test').test('adds numbers', { skip: true }, () => {});\n");
+  await put(root, 'smoke.cjs', 'process.exitCode = 0;\n');
+  const policy = mergePolicyPacks([], { overlay: { checks: [
+    { id: 'passing', command: 'node --test --test-reporter=tap pass.test.cjs', tool: 'node-test' },
+    { id: 'skipped', command: 'node --test --test-reporter=tap skip.test.cjs', tool: 'node-test' },
+    { id: 'driver', command: 'node smoke.cjs', evidence: 'exercise' },
+  ] } });
+  const results = await runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted' });
+  assert.deepEqual(results.map(({ customCheckId, execution, findings }) => [customCheckId, execution, findings.length]), [
+    ['passing', 'success', 0],
+    ['skipped', 'not-run', 0],
+    ['driver', 'success', 0],
+  ]);
+});

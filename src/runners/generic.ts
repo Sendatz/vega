@@ -3,6 +3,7 @@ import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { TOOL_EVIDENCE } from '../core/check-evidence.js';
 import { parseFindings } from '../core/finding-parsers.js';
 import type {
   CheckExecutionStatus, CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult,
@@ -100,9 +101,11 @@ async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string
   try {
     const { root, path: cwd } = await resolveWorktreePath(worktreeRoot, check.cwd ?? '.');
     const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, { timeoutMs });
-    const execution: CheckExecutionStatus = failure === undefined
-      ? exitCode === 0 ? 'success' : 'failure'
-      : 'not-run';
+    const provenPass = TOOL_EVIDENCE[tool] !== 'exercise'
+      || classifyTestExecution({ exitCode, stdout, stderr }).status === 'success';
+    const execution: CheckExecutionStatus = failure !== undefined ? 'not-run'
+      : exitCode !== 0 ? 'failure'
+      : provenPass ? 'success' : 'not-run';
     const parsed = failure === undefined
       ? parseFindings(check.parser ?? 'exit-code', { stdout, stderr, exitCode, command, tool, worktreeRoot: root })
       : { findings: [], error: failure };
