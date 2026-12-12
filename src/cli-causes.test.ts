@@ -248,3 +248,23 @@ test('a path co-touched by another detector family stays a candidate control', (
   trail({ jobId: 'once', status: 'failed', invariant: 'unrelated.config', files: ['.env.test', 'db/migrations'] });
   assert.deepEqual(replayed(), expected);
 });
+
+test('paths co-touched by any record of a mechanical occurrence are never its controls', (t) => {
+  const { commit, run, trail } = setup(t);
+  commit('feat: add tables', 'db/README.md', 'db/migrations/a.sql', 'db/migrations/b.sql');
+  const record = (runId: string, status: string, ...files: string[]) => ({ runId, jobId: 'build', status, files });
+  const wide = record('one', 'gate-fail', 'db/migrations/a.sql', 'db/README.md');
+  const narrow = record('one', 'failed', 'db/migrations/a.sql');
+  const other = record('two', 'failed', 'db/migrations/b.sql');
+  const replayed = (...entries: object[]) => {
+    trail(...entries);
+    const cause = run().causes.find(({ id }) => id === 'evolve/protect/db/migrations');
+    return cause && [cause.count, cause.replay.verdict, cleanResults(cause)];
+  };
+  const orders = [[wide, narrow, other], [narrow, wide, other]];
+  for (const order of orders) assert.deepEqual(replayed(...order), [2, 'inconclusive', []]);
+  const unrelated = record('one', 'rejected', '.env.test', 'db/README.md');
+  assert.deepEqual(replayed(narrow, unrelated, other), [2, 'caught', [['db/README.md', 'clean']]]);
+  commit('docs: clean control', 'db/guide.md');
+  for (const order of orders) assert.deepEqual(replayed(...order), [2, 'caught', [['db/guide.md', 'clean']]]);
+});
