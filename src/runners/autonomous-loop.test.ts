@@ -451,6 +451,87 @@ test('runs disjoint mission jobs in one wave and holds overlapping jobs for the 
   assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ids);
 });
 
+function scheduledExecutor(ids: readonly string[], reject: ReadonlySet<string>, log: string[], active: Set<string>, peak: { value: number }) {
+  const jobByWorktree = new Map<string, string>();
+  return async ({ command, stdin, cwd }: { command: string; stdin?: string; cwd: string }) => {
+    if (command === 'codex') {
+      const id = ids.find((candidate) => stdin?.includes(`Change for ${candidate}.`));
+      assert.ok(id);
+      jobByWorktree.set(cwd, id);
+      log.push(`start ${id}`);
+      active.add(id);
+      peak.value = Math.max(peak.value, active.size);
+      await delay(40);
+      await writeFile(join(cwd, 'tracked.txt'), `${id}\n`);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    const id = jobByWorktree.get(cwd);
+    assert.ok(id);
+    active.delete(id);
+    log.push(`reviewed ${id}`);
+    const verdict = reject.has(id) ? { verdict: 'reject', summary: 'Rejected', blockingReasons: ['no'] } : { verdict: 'approve', summary: 'Approved' };
+    return { exitCode: 0, stdout: JSON.stringify(verdict), stderr: '' };
+  };
+}
+
+test('schedules dependent jobs in order and serializes shared features and resources within the parallel bound', { timeout: 30000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const log: string[] = [];
+  const active = new Set<string>();
+  const peak = { value: 0 };
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, parallel: 2, maxFixRounds: 0,
+    jobs: ids.map((id) => ({ id, role: 'implement', prompt: `Change for ${id}.` })),
+    jobPaths: Object.fromEntries(ids.map((id) => [id, [`src/${id}.ts`]])),
+    jobDependencies: { b: ['a'] },
+    jobFeatures: { c: ['auth'], d: ['auth'] },
+    jobResources: { e: ['port:3000'], f: ['port:3000'] },
+    gateVerifier: async () => ({ passed: true }),
+    executor: scheduledExecutor(ids, new Set(), log, active, peak),
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+  assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ids);
+  assert.ok(peak.value <= 2, `peak concurrency ${peak.value}`);
+  assert.ok(log.indexOf('reviewed a') < log.indexOf('start b'));
+  assert.ok(log.indexOf('reviewed c') < log.indexOf('start d'));
+  assert.ok(log.indexOf('reviewed e') < log.indexOf('start f'));
+});
+
+test('never dispatches jobs that transitively depend on a failed job and keeps input order', { timeout: 30000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const ids = ['a', 'b', 'c', 'd'];
+  const log: string[] = [];
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, parallel: 3, maxFixRounds: 0,
+    jobs: ids.map((id) => ({ id, role: 'implement', prompt: `Change for ${id}.` })),
+    jobPaths: Object.fromEntries(ids.map((id) => [id, [`src/${id}.ts`]])),
+    jobDependencies: { c: ['b'], b: ['a'] },
+    gateVerifier: async () => ({ passed: true }),
+    executor: scheduledExecutor(ids, new Set(['a']), log, new Set(), { value: 0 }),
+  });
+  assert.equal(report.status, 'fail');
+  assert.deepEqual(report.jobs.map(({ jobId, verdict }) => [jobId, verdict]), [['a', 'escalate'], ['b', 'escalate'], ['c', 'escalate'], ['d', 'approve']]);
+  assert.deepEqual(log.filter((entry) => entry.startsWith('start')).sort(), ['start a', 'start d']);
+  assert.match(report.jobs[1]?.summary ?? '', /dependency a did not pass/);
+  assert.match(report.jobs[2]?.summary ?? '', /dependency b did not pass/);
+  assert.equal(report.jobs[0]?.attempts.length, 1);
+  assert.deepEqual(report.jobs[1]?.attempts, []);
+  assert.deepEqual(report.jobs[2]?.attempts, []);
+});
+
+test('rejects invalid schedules before preparing any worktree', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const jobs = [{ id: 'a', role: 'implement' as const }, { id: 'b', role: 'implement' as const }];
+  const base = { repoRoot, cacheRoot, routing, jobs, executor: async () => ({ exitCode: 0, stdout: '', stderr: '' }) };
+  await assert.rejects(runMission({ ...base, jobDependencies: { a: ['b'], b: ['a'] } }), /cycle/);
+  await assert.rejects(runMission({ ...base, jobDependencies: { a: ['missing'] } }), /unknown task: missing/);
+  await assert.rejects(runMission({ ...base, jobDependencies: { a: ['a'] } }), /depends on itself/);
+  await assert.rejects(runMission({ ...base, jobFeatures: { ghost: ['x'] } }), /jobFeatures names unknown job: ghost/);
+  await assert.rejects(runMission({ ...base, jobResources: { a: [' '] } }), /blank feature or resource/);
+  await assert.rejects(stat(cacheRoot));
+});
+
 test('treats a job id naming a prototype key as having no declared paths', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const { executor } = recordingMissionExecutor(async () => undefined);
