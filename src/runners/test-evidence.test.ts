@@ -322,3 +322,18 @@ test('counts a genuine nested Node 22 execution in TAP and spec output', () => {
     ...totals('ℹ', 2, 2, 1, 1),
   ), 'success');
 });
+
+test('counts a Node 22 assertion named /health but not a real filename', () => {
+  const tapReport = (name: string) => [
+    'TAP version 13',
+    `# Subtest: ${name}`,
+    ...point('', `ok 1 - ${name}`, 'test'),
+    '1..1',
+    ...totals('#', 1, 0, 1, 0),
+  ];
+  const specReport = (name: string) => [`✔ ${name} (0.359792ms)`, ...totals('ℹ', 1, 0, 1, 0)];
+  for (const report of [tapReport, specReport]) {
+    for (const name of ['/health', '/api/v1/users']) assert.equal(node22(...report(name)), 'success', name);
+    for (const name of ['route.test.mjs', '/repo/test/route.test.mjs']) assert.equal(node22(...report(name)), 'unknown', name);
+  }
+});
