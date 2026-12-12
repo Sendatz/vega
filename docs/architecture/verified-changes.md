@@ -349,10 +349,11 @@ Without `--recheck-features` only check runs are judged, and a `pending` result 
 | --- | --- | --- |
 | A required check failed | `revert-recommended` with a suggested `git revert` | Affected features, reason `ci` |
 | Only release checks failed | `investigate-release` | `@release`, reason `release` |
-| A required check is missing, pending or skipped | `ci` is `not-proven` | Affected features, reason `missing-proof` |
+| A required check is missing, pending or skipped, or the check runs cannot be read | `ci` is `not-proven` | Affected features, reason `missing-proof` |
+| A requested release check is not proven | `release` is `not-proven` | `@release`, reason `missing-proof` |
 | A driver observes a different result | `features` is `regressed` | That feature, reason `feature` |
 | A driver cannot complete | `features` is `not-proven` | That feature, reason `missing-proof` |
-| Missing commit, unreadable GitHub answer, or a path no required feature covers | `not-proven` | `*`, every feature |
+| Unreadable pull request, missing merge commit, or unscoped feature impact, such as a path no required feature covers | `not-proven` | `*`, every feature |
 
 A missing, stale or invalid proof is never treated as a pass. Nothing clears it automatically.
 
