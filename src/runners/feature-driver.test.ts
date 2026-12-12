@@ -685,6 +685,7 @@ test('a start command that asks to daemonize is refused before any step launches
     'true --daemonize\nno', 'true --daemonize; no', 'true --daemonize \\\\\n  no', 'true # \\\nsetsid true', 'se\\\ntsid true',
     '2>"$SVEGA_TMP_DIR/start log" nohup true', '>>log <in setsid true', '12> \\\n log nohup true', '2>&1 >|log <>rw nohup true',
     'true --daemonize >log', 'true --daemonize 0>log', 'true --daemonize <&0 yes', 'true --daemonize=yes>log',
+    'true --daemonize 2\\\n>log', 'true --daemonize 2\\\n\\\n>log',
   ];
   try {
     for (const request of requests) {
@@ -719,6 +720,8 @@ test('foreground start commands that only mention or disable daemonization still
     `${mode('serve')} --daemon\\\nize=\\\nno`,
     `${mode('serve')} "--daemonize" "n\\\no"`,
     `${mode('serve')} --daemonize 2>"$SVEGA_TMP_DIR/start.log" no`,
+    `${mode('serve')} --daemonize 2\\\n>"$SVEGA_TMP_DIR/start.log" no`,
+    `${mode('serve')} --daemonize 2\\\n\\\n>"$SVEGA_TMP_DIR/start.log" no`,
     `${mode('serve')} --daemonize >&2 \\\n  no`,
     `${mode('serve')} --daemonize=0>"$SVEGA_TMP_DIR/start.log"`,
     `>"$SVEGA_TMP_DIR/nohup" ${mode('serve')} >&2`,
