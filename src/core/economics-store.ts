@@ -27,15 +27,16 @@ function isOptionalAttempt(value: unknown): value is number | undefined {
 
 function parseSample(value: unknown): ModelRunSample | undefined {
   if (!isRecord(value)) return undefined;
-  const { runId, targetId, passed, timestamp, costUsd, escalatedFromTargetId, jobId, attempt } = value;
+  const { runId, targetId, model, passed, timestamp, costUsd, escalatedFromTargetId, jobId, attempt } = value;
   if (!isNonBlank(runId) || !isNonBlank(targetId) || !isNonBlank(timestamp) || typeof passed !== 'boolean') {
     return undefined;
   }
   if (!isOptionalCost(costUsd) || !isOptionalAttempt(attempt)) return undefined;
-  if (!isOptionalString(jobId) || !isOptionalString(escalatedFromTargetId)) return undefined;
+  if (!isOptionalString(model) || !isOptionalString(jobId) || !isOptionalString(escalatedFromTargetId)) return undefined;
   return {
     runId,
     targetId,
+    ...(model === undefined ? {} : { model }),
     passed,
     timestamp,
     ...(costUsd === undefined ? {} : { costUsd }),

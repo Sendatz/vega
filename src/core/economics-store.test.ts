@@ -39,6 +39,16 @@ test('appended samples round-trip without inventing optional fields', async (con
   assert.deepStrictEqual(await readModelRunSamples(path), [full, minimal]);
 });
 
+test('a sample keeps its actual model apart from its routing target', async (context) => {
+  const path = economicsSamplesPath(await temporaryCacheRoot(context), 'repo-1');
+  const modelled: ModelRunSample = { ...minimal, model: 'vendor-large' };
+
+  await appendModelRunSample(path, modelled);
+  await appendModelRunSample(path, minimal);
+
+  assert.deepStrictEqual(await readModelRunSamples(path), [modelled, minimal]);
+});
+
 test('a missing file reads as no samples', async (context) => {
   const path = economicsSamplesPath(await temporaryCacheRoot(context));
 
