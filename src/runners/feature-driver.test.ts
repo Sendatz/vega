@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
-import { changedPathsWithPreviousNames, runFeatureDrivers } from './feature-driver.js';
+import { changedPathsWithPreviousNames, runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
 import type { FeatureDriverOptions } from './feature-driver.js';
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'verification', 'feature-driver-fixture.mjs');
@@ -387,4 +387,49 @@ test('drivers see only the evaluated commit, in a disposable tree outside the ca
     assert.deepEqual(written?.reasons, ['Driver modified the target worktree checkout under test.'], write);
   }
   assert.equal((await run('rm -rf "$SVEGA_REPO_ROOT"; exit 3'))?.status, 'fail');
+});
+
+const retryChange = async (root: string): Promise<void> => {
+  await writeFile(join(root, 'src', 'old', 'pay.ts'), 'export const retry = 5;\n');
+};
+
+const retryFeature: FeatureMapEntry = { id: 'f', coveredFiles: ['src/old'], driverId: 'd', scenario: 'retries five times', required: true };
+
+const readRetry = `printf '{"retry":%s}' "$(tr -cd 0-9 < "$SVEGA_REPO_ROOT/src/old/pay.ts")" > "$SVEGA_OBSERVED_JSON"`;
+
+async function retryOptions(
+  driver: Partial<VerifyDriverSpec> = {}, overrides: Partial<FeatureDriverOptions> = {},
+): Promise<FeatureDriverOptions> {
+  const repo = await makeRepo(retryChange);
+  repos.push(repo);
+  return options(repo, {
+    featureMap: [retryFeature],
+    drivers: [{ id: 'd', kind: 'custom', exercise: readRetry, ...driver }],
+    authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
+    expected: { f: '{"retry":5}' },
+    ...overrides,
+  });
+}
+
+test('the baseline runs the same selection on the base commit and the change runs on head', async () => {
+  const run = await retryOptions();
+  const after = await runFeatureDrivers(run);
+  const before = await runFeatureBaseline(run);
+  assert.deepEqual(after.features[0]?.observed, { retry: 5 });
+  assert.deepEqual(before.features[0]?.observed, { retry: 3 });
+  assert.equal(after.status, 'pass');
+  assert.equal(before.status, 'fail');
+  assert.deepEqual([before.baseSha, before.headSha, before.changedPaths, before.requiredFeatureIds],
+    [after.baseSha, after.headSha, after.changedPaths, after.requiredFeatureIds]);
+  assert.equal('reproduced' in (before.features[0] ?? {}), false);
+  assert.equal(git(run.repoRoot, 'rev-parse', 'HEAD'), run.headSha);
+  assert.equal(git(run.repoRoot, 'worktree', 'list').split('\n').length, 1);
+});
+
+test('the baseline is blocked unless the checkout is at the head commit', async () => {
+  const run = await retryOptions();
+  git(run.repoRoot, 'checkout', '-q', '--detach', run.baseSha);
+  const report = await runFeatureBaseline(run);
+  assert.equal(report.features[0]?.status, 'blocked');
+  assert.deepEqual(report.features[0]?.steps, {});
 });
