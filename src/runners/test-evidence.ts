@@ -77,9 +77,7 @@ function hasTapFrame(output: string): boolean {
 }
 
 function isFileFallbackName(name: string): boolean {
-  const normalized = name.trim().replaceAll('\\', '/');
-  const barePath = normalized.includes('/') && !/\s/.test(normalized);
-  return barePath || /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(normalized);
+  return /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(name.trim());
 }
 
 function testPointName(raw: string): string | undefined {
