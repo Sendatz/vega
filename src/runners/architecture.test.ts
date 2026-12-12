@@ -540,3 +540,150 @@ test('a named default interface and its local name are one type binding', () => 
     assert.deepEqual(offered(`${bare}${competing}\n`), []);
   }
 });
+
+test('competing explicit exports of the replacement name withhold the preview', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const before = 'export interface before { id: number }\n';
+  const offered = (files: Record<string, string>) => {
+    const report = analyzeArchitectureSnapshot(new Map(Object.entries({
+      ...files,
+      'app/use.ts': "import type { before as local } from '../lib/index.js';\nexport type Use = local;\n",
+    })), policy);
+    assert.deepEqual(report.findings.map((finding) => [finding.file, finding.ruleId]), [['app/use.ts', 'architecture/retired-import']]);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const declarations = 'interface Factory { id: number }\ninterface Other { unrelated: string }\nexport default Factory;\n';
+  const stars = ['left', 'right'].map((side) => `export type * from './${side}.js';\n`);
+  const starred = (shared: string, order = stars) => offered({
+    'lib/shared.ts': shared,
+    'lib/left.ts': "export type { default as after } from './shared.js';\n",
+    'lib/right.ts': "export type { Factory as after } from './shared.js';\n",
+    'lib/index.ts': `${before}${order.join('')}`,
+  });
+  const forwarded = (shared: string) => offered({
+    'lib/shared.ts': shared,
+    'lib/middle.ts': "export type { Factory as after } from './shared.js';\n",
+    'lib/index.ts': `${before}export type { after } from './middle.js';\n`,
+  });
+  const named = 'export type { Factory };\n';
+  const competing = 'export type { Other as Factory };\n';
+
+  for (const shared of [`${declarations}${competing}${named}`, `${declarations}${named}${competing}`]) {
+    assert.deepEqual(starred(shared), [], shared);
+    assert.deepEqual(starred(shared, [...stars].reverse()), [], shared);
+    assert.deepEqual(forwarded(shared), [], shared);
+  }
+  assert.deepEqual(starred(`${declarations}${named}`), ['after as local']);
+  assert.deepEqual(forwarded(`${declarations}${named}`), ['after as local']);
+  assert.deepEqual(starred(`${declarations}${named}${named}`), ['after as local']);
+  assert.deepEqual(forwarded(`${declarations}${named}`.replace('export default Factory;', 'export default Factory;\nexport default Other;')), ['after as local']);
+  assert.deepEqual(offered({
+    'lib/shared.ts': `${declarations}export default Other;\n`,
+    'lib/index.ts': `${before}export type { default as after } from './shared.js';\n`,
+  }), []);
+
+  const direct = (bindings: string) => offered({
+    'lib/data.ts': 'export interface Data { id: number }\n',
+    'lib/more.ts': 'export interface Data { id: number }\n',
+    'lib/index.ts': `${before}${bindings}`,
+  });
+  const locals = 'interface after { id: number }\ninterface Other { unrelated: string }\n';
+  assert.deepEqual(direct(`${locals}export type { Other as after };\nexport type { after };\n`), []);
+  assert.deepEqual(direct(`${locals}export type { after };\nexport type { Other as after };\n`), []);
+  assert.deepEqual(direct("export * as after from './data.js';\nexport * as after from './more.js';\n"), []);
+  assert.deepEqual(direct("export * as after from './data.js';\n"), ['after as local']);
+  assert.deepEqual(direct('export interface after { id: number }\nexport interface after { name: string }\n'), ['after as local']);
+  assert.deepEqual(direct('export function after(value: string): void;\nexport function after(value: number): void;\nexport function after() {}\n'), ['after as local']);
+  assert.deepEqual(direct("export type { Data as after } from './data.js';\nexport type { Data as after } from './data.js';\n"), ['after as local']);
+});
+
+test('a competing binding without a provable origin still withholds the preview', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const before = 'export interface before { id: number }\n';
+  const offered = (files: Record<string, string>) => {
+    const report = analyzeArchitectureSnapshot(new Map(Object.entries({
+      'lib/types.d.ts': 'interface Other { unrelated: string }\nexport type Marker = 1;\n',
+      'lib/data.ts': 'export interface Data { id: number }\n',
+      ...files,
+      'app/use.ts': "import type { before as local } from '../lib/index.js';\nexport type Use = local;\n",
+    })), policy);
+    assert.deepEqual(report.findings.map((finding) => [finding.file, finding.ruleId]), [['app/use.ts', 'architecture/retired-import']]);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const routes = (shared: string) => {
+    const stars = ['left', 'right'].map((side) => `export type * from './${side}.js';\n`);
+    const arms = {
+      'lib/shared.ts': shared,
+      'lib/left.ts': "export type { Data as after } from './data.js';\n",
+      'lib/right.ts': "export type { Factory as after } from './shared.js';\n",
+    };
+    return [
+      offered({ ...arms, 'lib/index.ts': `${before}export type { Factory as after } from './shared.js';\n` }),
+      offered({ ...arms, 'lib/index.ts': `${before}export type { after } from './right.js';\n` }),
+      offered({ ...arms, 'lib/index.ts': `${before}export type * from './right.js';\n` }),
+      offered({ ...arms, 'lib/right.ts': arms['lib/left.ts'], 'lib/left.ts': arms['lib/right.ts'], 'lib/index.ts': `${before}${stars.join('')}` }),
+      offered({ ...arms, 'lib/index.ts': `${before}${stars.join('')}` }),
+    ];
+  };
+  const factory = 'interface Factory { id: number }\n';
+  const named = 'export type { Factory };\n';
+  const rivals = [
+    "import type { Other } from './types.js';\nexport type { Other as Factory };\n",
+    "export type { Other as Factory };\nimport type { Other } from './types.js';\n",
+    "import type { Absent } from './data.js';\nexport type { Absent as Factory };\n",
+    "export type { Other as Factory } from './types.js';\n",
+    "export type { Absent as Factory } from './data.js';\n",
+    "export type { Other as Factory } from './missing.js';\n",
+    "export type { Other as Factory } from 'package';\n",
+  ];
+  for (const rival of rivals) {
+    for (const shared of [`${factory}${rival}${named}`, `${factory}${named}${rival}`]) {
+      assert.deepEqual(routes(shared), [[], [], [], [], []], shared);
+    }
+  }
+  const unresolved = "export type { A as after } from './missing.js';\nexport type { B as after } from './missing.js';\n";
+  assert.deepEqual(offered({ 'lib/index.ts': `${before}${unresolved}export type * from './good.js';\n`, 'lib/good.ts': 'export interface after { id: number }\n' }), []);
+
+  const single = (index: string) => offered({ 'lib/index.ts': `${before}${index}` });
+  assert.deepEqual(routes(`${factory}${named}${named}`).slice(0, 3), [['after as local'], ['after as local'], ['after as local']]);
+  assert.deepEqual(single("import type { Data } from './data.js';\nexport type { Data as after };\nexport type { Data as after } from './data.js';\n"), ['after as local']);
+  assert.deepEqual(single('export default interface after { id: number }\nexport default class after {}\nexport { after };\n'), ['after as local']);
+  assert.deepEqual(offered({
+    'lib/merged.ts': 'export default interface Merged { id: number }\nexport default class Merged {}\n',
+    'lib/index.ts': `${before}export type { default as after } from './merged.js';\n`,
+  }), ['after as local']);
+});
+
+test('a bare specifier spelled like a resolved path is a competing binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (bindings: string[], barrel: string[]) => {
+    const report = analyzeArchitectureSnapshot(new Map(Object.entries({
+      'lib/provider.js': 'export class Factory { id = 1; }\n',
+      'lib/shared.ts': bindings.join(''),
+      'lib/forward.ts': "export type { Factory as after } from './shared.js';\n",
+      'lib/good.ts': "export type { Factory as after } from './provider.js';\n",
+      'lib/index.ts': `export interface before { id: number }\n${barrel.join('')}`,
+      'app/use.ts': "import type { before as local } from '../lib/index.js';\nexport type Use = local['id'];\n",
+    })), policy);
+    assert.deepEqual(report.findings.map((finding) => [finding.file, finding.ruleId]), [['app/use.ts', 'architecture/retired-import']]);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const relative = "export type { Factory } from './provider.js';\n";
+  const bare = "export type { Factory } from 'lib/provider.js';\n";
+  const named = ["export type { Factory as after } from './shared.js';\n"];
+  const stars = ["export type * from './good.js';\n", "export type * from './forward.js';\n"];
+  for (const barrel of [named, stars, [...stars].reverse()]) {
+    assert.deepEqual(offered([bare, relative], barrel), []);
+    assert.deepEqual(offered([relative, bare], barrel), []);
+    assert.deepEqual(offered([relative], barrel), ['after as local']);
+  }
+});

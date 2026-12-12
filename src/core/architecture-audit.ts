@@ -210,6 +210,13 @@ interface ExportEntry {
   readonly typeOnlyName?: string;
 }
 
+interface UnresolvedSource {
+  readonly specifier: string;
+  readonly imported: string;
+}
+
+type ExplicitBinding = ImportSource | UnresolvedSource | string;
+
 interface ImportBinding {
   readonly imported: string;
   readonly local: string;
@@ -243,6 +250,7 @@ interface FunctionShape {
 
 interface FileFacts {
   readonly exports: Map<string, ExportEntry>;
+  readonly bindings: Map<string, ExplicitBinding[]>;
   readonly stars: string[];
   readonly imports: Map<string, ImportSource>;
   readonly dependencies: Dependency[];
@@ -371,7 +379,7 @@ function binding(
 
 function collectFacts(file: string, text: string, resolve: ReturnType<typeof createSnapshotResolver>): FileFacts {
   const sourceFile = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
-  const facts: FileFacts = { exports: new Map(), stars: [], imports: new Map(), dependencies: [], functions: [], stateCandidates: [] };
+  const facts: FileFacts = { exports: new Map(), bindings: new Map(), stars: [], imports: new Map(), dependencies: [], functions: [], stateCandidates: [] };
   const position = (node: ts.Node): { line: number; column: number } => {
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
     return { line: line + 1, column: character + 1 };
@@ -379,6 +387,10 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
   const addExport = (
     name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local', typeOnlyName?: string,
   ): void => {
+    const declared = name === 'default' && (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)
+      || ts.isInterfaceDeclaration(node)) ? node.name?.text : undefined;
+    const site = kind === 'namespace' || ts.isExportAssignment(node) ? `${node.pos}` : undefined;
+    bindExport(facts, name, from ?? local ?? declared ?? site ?? name);
     facts.exports.set(name, {
       name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
       ...(typeOnlyName === undefined ? {} : { typeOnlyName }),
@@ -489,6 +501,21 @@ function collectDeclaredExports(
   }
 }
 
+function bindExport(facts: FileFacts, name: string, bound: ExplicitBinding): void {
+  facts.bindings.set(name, [...facts.bindings.get(name) ?? [], bound]);
+}
+
+function hasCompetingBindings(facts: FileFacts, name: string): boolean {
+  const identities = (facts.bindings.get(name) ?? []).map((bound) => {
+    const source = typeof bound === 'string' ? facts.imports.get(bound) ?? bound : bound;
+    if (typeof source === 'string') return JSON.stringify(['local', source]);
+    return JSON.stringify('target' in source
+      ? ['resolved', source.target, source.imported]
+      : ['unresolved', source.specifier, source.imported]);
+  });
+  return new Set(identities).size > 1;
+}
+
 function collectExportDeclaration(
   sourceFile: ts.SourceFile,
   statement: ts.ExportDeclaration,
@@ -516,7 +543,10 @@ function collectExportDeclaration(
       sourceFile, element, (element.propertyName ?? element.name).text, element.name.text, statement.isTypeOnly || element.isTypeOnly, true,
     ));
     const target = addDependency(specifier, statement, bindings, false);
-    if (target === undefined) return;
+    if (target === undefined) {
+      for (const element of bindings) bindExport(facts, element.local, { specifier, imported: element.imported });
+      return;
+    }
     for (const element of bindings) {
       const exportedName = clause.elements.find((candidate) => candidate.name.text === element.local);
       if (exportedName !== undefined) addExport(element.local, exportedName, { target, imported: element.imported });
@@ -589,6 +619,8 @@ function resolveExportChain(
   return undefined;
 }
 
+const competingOrigin = 'competing';
+
 function exportOrigins(
   facts: ReadonlyMap<string, FileFacts>,
   file: string,
@@ -600,6 +632,7 @@ function exportOrigins(
   if (seen.has(key)) return new Set();
   seen.add(key);
   const fileFacts = facts.get(file);
+  if (fileFacts !== undefined && hasCompetingBindings(fileFacts, name)) return new Set([competingOrigin]);
   const entry = fileFacts?.exports.get(name);
   if (entry !== undefined) {
     const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
@@ -646,8 +679,8 @@ function detectViolations(
           return module === undefined || module.id === owner?.id ? undefined : retired.get(`${module.id}\0${site.name}`);
         }).find((match) => match !== undefined);
         if (entry === undefined) continue;
-        const supplied = identifierPattern.test(entry.replacement)
-          && exportOrigins(facts, dependency.target, entry.replacement, bound.typeOnly).size === 1;
+        const origins = exportOrigins(facts, dependency.target, entry.replacement, bound.typeOnly);
+        const supplied = identifierPattern.test(entry.replacement) && origins.size === 1 && !origins.has(competingOrigin);
         findings.push({
           ruleId: 'architecture/retired-import',
           file,
