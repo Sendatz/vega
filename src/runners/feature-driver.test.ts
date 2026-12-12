@@ -1,0 +1,437 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
+import { changedPathsWithPreviousNames, runFeatureDrivers } from './feature-driver.js';
+import type { FeatureDriverOptions } from './feature-driver.js';
+
+const fixture = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'verification', 'feature-driver-fixture.mjs');
+const node = JSON.stringify(process.execPath);
+const mode = (name: string): string => `${node} ${JSON.stringify(fixture)} ${name}`;
+
+interface Repo {
+  readonly root: string;
+  readonly cache: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+}
+
+const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+async function makeRepo(change: (root: string) => Promise<void>): Promise<Repo> {
+  const parent = await mkdtemp(join(await realpath(tmpdir()), 'svega-feature-driver-'));
+  const root = join(parent, 'repo');
+  await mkdir(join(root, 'src', 'old'), { recursive: true });
+  git(parent, 'init', '-q', root);
+  git(root, 'config', 'user.email', 'test@example.com');
+  git(root, 'config', 'user.name', 'Test');
+  await writeFile(join(root, 'src', 'old', 'pay.ts'), 'export const pay = "capture the payment line";\nexport const retry = 3;\n');
+  await writeFile(join(root, 'README.md'), 'readme\n');
+  git(root, 'add', '.');
+  git(root, 'commit', '-q', '-m', 'base');
+  const baseSha = git(root, 'rev-parse', 'HEAD');
+  await change(root);
+  git(root, 'add', '.');
+  git(root, 'commit', '-q', '-m', 'head');
+  return { root, cache: join(parent, 'cache'), baseSha, headSha: git(root, 'rev-parse', 'HEAD') };
+}
+
+const renameChange = async (root: string): Promise<void> => {
+  await mkdir(join(root, 'src', 'new'), { recursive: true });
+  await rename(join(root, 'src', 'old', 'pay.ts'), join(root, 'src', 'new', 'pay.ts'));
+  await writeFile(join(root, 'README.md'), 'readme changed\n');
+};
+
+const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
+
+const web: VerifyDriverSpec = {
+  id: 'web', kind: 'web', start: mode('serve'), diagnose: mode('probe'), exercise: mode('web'),
+  teardown: mode('teardown'), evidenceGlob: ['page.html'], timeoutMs: 10_000,
+};
+const api: VerifyDriverSpec = { ...web, id: 'api', kind: 'api', exercise: mode('api'), evidenceGlob: ['api.json'] };
+const cli: VerifyDriverSpec = { id: 'cli', kind: 'cli', exercise: mode('cli'), evidenceGlob: ['env.json'], timeoutMs: 10_000 };
+
+const features: readonly FeatureMapEntry[] = [
+  { id: 'pay-web', coveredFiles: ['src/old'], driverId: 'web', scenario: 'checkout page shows paid', required: true },
+  { id: 'pay-api', coveredFiles: ['src/new/pay.ts'], driverId: 'api', scenario: 'total is 42' },
+  { id: 'pay-cli', coveredFiles: ['src/old/pay.ts'], driverId: 'cli', scenario: 'cli computes answer' },
+  { id: 'unrelated', coveredFiles: ['docs'], driverId: 'cli' },
+];
+
+const expectedByFeature = {
+  'pay-web': '{"status":"paid","title":"Fixture Checkout"}',
+  'pay-api': '{"currency":"USD","total":42}',
+  'pay-cli': '{"answer":"42"}',
+  unrelated: '{"answer":"42"}',
+};
+
+function options(repo: Repo, overrides: Partial<FeatureDriverOptions> = {}): FeatureDriverOptions {
+  return {
+    repoRoot: repo.root, baseSha: repo.baseSha, headSha: repo.headSha, cacheRoot: repo.cache,
+    featureMap: features, drivers: [web, api, cli],
+    authorization: { trust: 'trusted', approvedDriverIds: ['web', 'api', 'cli'] },
+    expected: expectedByFeature,
+    ...overrides,
+  };
+}
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const repos: Repo[] = [];
+
+async function cleanup(repo: Repo): Promise<void> {
+  await rm(dirname(repo.root), { recursive: true, force: true });
+}
+
+test.after(async () => {
+  await Promise.all(repos.map(cleanup));
+});
+
+test('changed paths include previous names of renamed files', async () => {
+  const repo = await makeRepo(renameChange);
+  try {
+    assert.deepEqual(await changedPathsWithPreviousNames(repo.root, repo.baseSha, repo.headSha), [
+      'README.md', 'src/new/pay.ts', 'src/old/pay.ts',
+    ]);
+  } finally {
+    await cleanup(repo);
+  }
+});
+
+test('runs real CLI, API, and web-style drivers and records digests, artifacts, and uncovered paths', async () => {
+  const repo = await makeRepo(renameChange);
+  try {
+    const report = await runFeatureDrivers(options(repo));
+    assert.equal(report.status, 'pass', JSON.stringify(report.features.map((f) => f.reasons)));
+    assert.deepEqual(report.changedPaths, ['README.md', 'src/new/pay.ts', 'src/old/pay.ts']);
+    assert.deepEqual(report.uncoveredPaths, ['README.md']);
+    assert.deepEqual(report.requiredFeatureIds, ['pay-web']);
+    assert.deepEqual(report.features.map((f) => f.featureId), ['pay-web', 'pay-api', 'pay-cli']);
+
+    const [webEvidence, apiEvidence, cliEvidence] = report.features;
+    assert.equal(webEvidence?.scenario, 'checkout page shows paid');
+    assert.equal(webEvidence?.driverId, 'web');
+    assert.deepEqual(webEvidence?.expected, webEvidence?.observed);
+    assert.deepEqual(webEvidence?.observed, { status: 'paid', title: 'Fixture Checkout' });
+    assert.equal(webEvidence?.steps.exercise?.command, mode('web'));
+    assert.equal(webEvidence?.steps.exercise?.exitCode, 0);
+    assert.equal(webEvidence?.steps.exercise?.stdoutSha256, digest(''));
+    assert.equal(webEvidence?.steps.teardown?.exitCode, 0);
+    assert.deepEqual(webEvidence?.artifacts, [{
+      path: 'page.html',
+      sha256: digest('<!doctype html><title>Fixture Checkout</title><h1 id="status">paid</h1>'),
+    }]);
+    assert.deepEqual(apiEvidence?.observed, { currency: 'USD', total: 42 });
+    assert.deepEqual(cliEvidence?.observed, { answer: '42' });
+    assert.notEqual(webEvidence?.port, apiEvidence?.port);
+    assert.ok(webEvidence?.workdir?.startsWith(report.runDir ?? 'missing'));
+    assert.notEqual(webEvidence?.workdir, apiEvidence?.workdir);
+    assert.equal(git(repo.root, 'status', '--porcelain'), '');
+    assert.ok(report.runDir?.startsWith(repo.cache));
+
+    const pid = Number(await readFile(join(webEvidence?.workdir ?? '', 'tmp', 'service.pid'), 'utf8'));
+    assert.equal(alive(pid), false);
+    const env = JSON.parse(await readFile(join(cliEvidence?.workdir ?? '', 'evidence', 'env.json'), 'utf8')) as { db: string };
+    assert.ok(env.db.startsWith(cliEvidence?.workdir ?? 'missing'));
+  } finally {
+    await cleanup(repo);
+  }
+});
+
+test('neighboring unrelated features are not run and do not mask a failing feature', async () => {
+  const repo = await makeRepo(renameChange);
+  try {
+    const report = await runFeatureDrivers(options(repo, {
+      expected: { ...expectedByFeature, 'pay-web': '{"status":"refunded","title":"Fixture Checkout"}' },
+    }));
+    assert.equal(report.status, 'fail');
+    assert.deepEqual(report.features.map((f) => [f.featureId, f.status]), [
+      ['pay-web', 'fail'], ['pay-api', 'pass'], ['pay-cli', 'pass'],
+    ]);
+    assert.match(report.features[0]?.reasons.join('\n') ?? '', /does not match the expected value/);
+    assert.equal(report.features[0]?.steps.teardown?.exitCode, 0);
+  } finally {
+    await cleanup(repo);
+  }
+});
+
+test('returns none when no mapped feature is touched', async () => {
+  const repo = await makeRepo(async (root) => writeFile(join(root, 'README.md'), 'again\n'));
+  try {
+    const report = await runFeatureDrivers(options(repo, { featureMap: [features[3] ?? { id: 'x', coveredFiles: [], driverId: 'cli' }] }));
+    assert.equal(report.status, 'none');
+    assert.deepEqual(report.uncoveredPaths, ['README.md']);
+    assert.equal(report.runDir, undefined);
+  } finally {
+    await cleanup(repo);
+  }
+});
+
+const singleFeature: readonly FeatureMapEntry[] = [{ id: 'f', coveredFiles: ['src/new'], driverId: 'd', required: true }];
+
+async function runOne(driver: VerifyDriverSpec, overrides: Partial<FeatureDriverOptions> = {}) {
+  const repo = await makeRepo(renameChange);
+  repos.push(repo);
+  const report = await runFeatureDrivers(options(repo, {
+    featureMap: singleFeature, drivers: [driver],
+    authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
+    expected: { f: '{"answer":"42"}' },
+    ...overrides,
+  }));
+  return { report, evidence: report.features[0], repo };
+}
+
+test('never runs unapproved, untrusted, or undefined drivers', async () => {
+  const marker = join(tmpdir(), `svega-feature-marker-${process.pid}`);
+  const driver: VerifyDriverSpec = { id: 'd', kind: 'custom', exercise: `touch ${JSON.stringify(marker)}` };
+  const cases: readonly Partial<FeatureDriverOptions>[] = [
+    { authorization: { trust: 'trusted', approvedDriverIds: [] } },
+    { authorization: { trust: 'untrusted', approvedDriverIds: ['d'] } },
+    { authorization: { trust: 'changed', approvedDriverIds: ['d'] } },
+    { authorization: { trust: 'not-needed', approvedDriverIds: ['d'] } },
+    { drivers: [] },
+  ];
+  for (const overrides of cases) {
+    const { report, evidence } = await runOne(driver, overrides);
+    assert.equal(evidence?.status, 'blocked');
+    assert.equal(report.status, 'fail');
+    assert.deepEqual(evidence?.steps, {});
+    assert.equal(existsSync(marker), false);
+  }
+});
+
+test('blocks when expected policy value is missing or malformed', async () => {
+  const driver: VerifyDriverSpec = { id: 'd', kind: 'cli', exercise: mode('cli') };
+  assert.equal((await runOne(driver, { expected: {} })).evidence?.status, 'blocked');
+  assert.equal((await runOne(driver, { expected: { f: '{nope' } })).evidence?.status, 'blocked');
+  const fromTemplate = await runOne({ ...driver, envTemplate: { SVEGA_EXPECTED_JSON: '{"answer":"42"}' } }, { expected: {} });
+  assert.equal(fromTemplate.evidence?.status, 'pass');
+});
+
+test('exercise cannot read the expected value from its environment', async () => {
+  const driver: VerifyDriverSpec = {
+    id: 'd', kind: 'custom', envTemplate: { SVEGA_EXPECTED_JSON: '{"leak":true}' },
+    exercise: `${node} -e "require('fs').writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify(process.env.SVEGA_EXPECTED_JSON ?? null))"`,
+  };
+  const { evidence } = await runOne(driver, { expected: {} });
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.observed, null);
+});
+
+test('missing, malformed, and failing exercise evidence block the feature', async () => {
+  const write = (body: string): string => `${node} -e ${JSON.stringify(`require('fs').writeFileSync(process.env.SVEGA_OBSERVED_JSON, ${JSON.stringify(body)})`)}`;
+  const missing = await runOne({ id: 'd', kind: 'custom', exercise: 'true' });
+  assert.match(missing.evidence?.reasons.join('\n') ?? '', /did not write observed JSON/);
+  const malformed = await runOne({ id: 'd', kind: 'custom', exercise: write('{oops') });
+  assert.match(malformed.evidence?.reasons.join('\n') ?? '', /malformed/);
+  const failing = await runOne({ id: 'd', kind: 'custom', exercise: 'echo boom >&2; exit 3' });
+  assert.equal(failing.evidence?.steps.exercise?.exitCode, 3);
+  assert.equal(failing.evidence?.steps.exercise?.stderrSha256, digest('boom\n'));
+  for (const result of [missing, malformed, failing]) {
+    assert.equal(result.evidence?.status, 'fail');
+    assert.equal(result.report.status, 'fail');
+  }
+});
+
+test('an absent required artifact fails an otherwise matching run', async () => {
+  const { evidence } = await runOne({ ...cli, id: 'd', evidenceGlob: ['env.json', 'screens/*.png'] });
+  assert.equal(evidence?.status, 'fail');
+  assert.deepEqual(evidence?.reasons, ['Required artifact is absent: screens/*.png']);
+  assert.deepEqual(evidence?.observed, { answer: '42' });
+});
+
+test('failed teardown fails the feature and still reaps the service', async () => {
+  const { evidence } = await runOne({
+    ...web, id: 'd', exercise: mode('cli'), evidenceGlob: [], teardown: 'exit 7',
+  });
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.steps.teardown?.exitCode, 7);
+  assert.equal(evidence?.steps.exercise?.exitCode, 0);
+  assert.equal(evidence?.steps.start?.exitCode, null);
+  const pid = Number(await readFile(join(evidence?.workdir ?? '', 'tmp', 'service.pid'), 'utf8'));
+  assert.equal(alive(pid), false);
+});
+
+test('a hung exercise is bounded and its process group is killed', async () => {
+  const pidFile = join(tmpdir(), `svega-feature-hung-${process.pid}`);
+  const startedAt = Date.now();
+  const { evidence } = await runOne({
+    id: 'd', kind: 'custom', timeoutMs: 500,
+    exercise: `sleep 60 & echo $! > ${JSON.stringify(pidFile)}; wait`,
+  });
+  assert.ok(Date.now() - startedAt < 20_000);
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.steps.exercise?.timedOut, true);
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  await rm(pidFile, { force: true });
+  assert.equal(alive(pid), false);
+});
+
+test('a service that never becomes ready fails diagnosis and is torn down', async () => {
+  const { evidence } = await runOne({
+    ...web, id: 'd', timeoutMs: 600, start: `${mode('serve')} & wait`, diagnose: 'exit 1', evidenceGlob: [],
+  });
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.steps.exercise, undefined);
+  assert.match(evidence?.reasons.join('\n') ?? '', /Diagnose failed/);
+  assert.equal(evidence?.steps.teardown?.exitCode, 0);
+  const pid = Number(await readFile(join(evidence?.workdir ?? '', 'tmp', 'service.pid'), 'utf8').catch(() => '0'));
+  assert.equal(pid === 0 || !alive(pid), true);
+});
+
+test('drivers that write to the target worktree are failed', async () => {
+  const { evidence } = await runOne({
+    id: 'd', kind: 'custom', exercise: `${mode('cli')} && touch "$SVEGA_REPO_ROOT/stray.txt"`,
+  });
+  assert.equal(evidence?.status, 'fail');
+  assert.match(evidence?.reasons.join('\n') ?? '', /modified the target worktree/);
+});
+
+test('rejects a cache root inside the target worktree and a stale checkout', async () => {
+  const repo = await makeRepo(renameChange);
+  try {
+    await assert.rejects(runFeatureDrivers(options(repo, { cacheRoot: join(repo.root, '.cache') })), /outside the target worktree/);
+    assert.equal(existsSync(join(repo.root, '.cache')), false);
+    const stale = await runFeatureDrivers(options(repo, { headSha: repo.baseSha, baseSha: repo.baseSha }));
+    assert.equal(stale.status, 'none');
+    git(repo.root, 'checkout', '-q', '--detach', repo.baseSha);
+    const wrongHead = await runFeatureDrivers(options(repo, { featureMap: singleFeature, drivers: [cli] }));
+    assert.equal(wrongHead.features[0]?.status, 'blocked');
+  } finally {
+    await cleanup(repo);
+  }
+});
+
+test('a service that exits non-zero fails the feature even when the exercise matches', async () => {
+  const { evidence } = await runOne({ id: 'd', kind: 'api', start: 'exit 23', exercise: mode('cli'), teardown: 'true' });
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.steps.start?.exitCode, 23);
+  assert.equal(evidence?.steps.teardown?.exitCode, 0);
+  assert.deepEqual(evidence?.reasons, ['Service exited with 23.']);
+});
+
+test('service exit codes are judged when teardown ends the service, unlike cleanup signals', async () => {
+  const pid = '"$SVEGA_TMP_DIR/service.pid"';
+  const gone = `! kill -0 "$(cat ${pid})" 2>/dev/null`;
+  const waits = (code: number): VerifyDriverSpec => ({
+    id: 'd', kind: 'api', exercise: mode('cli'),
+    start: `echo $$ > ${pid}; while [ ! -e "$SVEGA_TMP_DIR/closing" ]; do sleep 0.05; done; exit ${code}`,
+    diagnose: `test -s ${pid}`,
+    teardown: `touch "$SVEGA_TMP_DIR/closing"; until ${gone}; do sleep 0.05; done`,
+  });
+  const run = async (driver: VerifyDriverSpec) => (await runOne(driver)).evidence;
+
+  const clean = await run(waits(0));
+  assert.equal(clean?.steps.start?.exitCode, 0);
+  assert.deepEqual(clean?.reasons, []);
+  const failed = await run(waits(23));
+  assert.equal(failed?.status, 'fail');
+  assert.equal(failed?.steps.start?.exitCode, 23);
+  assert.equal(failed?.steps.teardown?.exitCode, 0);
+  assert.deepEqual(failed?.reasons, ['Service exited with 23.']);
+  const stopped = await run({ ...waits(0), teardown: 'true' });
+  assert.equal(stopped?.steps.start?.exitCode, null);
+  assert.deepEqual(stopped?.reasons, []);
+  const crashed = await run({ ...waits(0), start: `echo $$ > ${pid}; kill -TERM $$`, diagnose: `until [ -s ${pid} ] && ${gone}; do sleep 0.05; done`, teardown: 'true' });
+  assert.deepEqual(crashed?.reasons, ['Service exited with a signal.']);
+});
+
+test('a step that fails to launch is reported once and leaves no service or tree behind', async () => {
+  const pid = '"$SVEGA_TMP_DIR/service.pid"';
+  const { evidence, repo } = await runOne({
+    id: 'd', kind: 'api', exercise: 'true', teardown: 'true',
+    start: `echo $$ > ${pid}; exec sleep 30`,
+    diagnose: `test -s ${pid} && rm -rf "$SVEGA_REPO_ROOT"`,
+  });
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.steps.exercise?.exitCode, null);
+  assert.equal(evidence?.steps.exercise?.stderrSha256, digest(''));
+  assert.equal(evidence?.steps.teardown?.exitCode, null);
+  assert.deepEqual(evidence?.reasons, [
+    'Exercise exited with null: spawn /bin/sh ENOENT',
+    'Teardown exited with null: spawn /bin/sh ENOENT',
+    'Driver modified the target worktree checkout under test.',
+  ]);
+  const service = Number(await readFile(join(evidence?.workdir ?? '', 'tmp', 'service.pid'), 'utf8'));
+  assert.equal(alive(service), false);
+  assert.equal(git(repo.root, 'worktree', 'list').split('\n').length, 1);
+});
+
+test('only the exercise step can produce the observation', async () => {
+  const stale = await runOne({ id: 'd', kind: 'cli', diagnose: mode('cli'), exercise: 'true' });
+  assert.equal(stale.evidence?.status, 'fail');
+  assert.deepEqual(stale.evidence?.reasons, ['Exercise did not write observed JSON.']);
+  assert.equal(stale.evidence?.observed, undefined);
+  const hidden = await runOne({
+    id: 'd', kind: 'cli', exercise: mode('cli'), envTemplate: { SVEGA_OBSERVED_JSON: '/nonexistent' },
+    diagnose: 'test -z "$SVEGA_OBSERVED_JSON"', teardown: 'test -z "$SVEGA_OBSERVED_JSON"',
+  });
+  assert.equal(hidden.evidence?.status, 'pass', JSON.stringify(hidden.evidence?.reasons));
+});
+
+test('required artifacts must survive teardown unchanged', async () => {
+  const run = async (teardown: string, expected = '{"answer":"42"}') =>
+    (await runOne({ ...cli, id: 'd', teardown }, { expected: { f: expected } })).evidence;
+  const moved = await run('mv "$SVEGA_EVIDENCE_DIR/env.json" "$SVEGA_TMP_DIR/archived.json"');
+  assert.equal(moved?.status, 'fail');
+  assert.deepEqual(moved?.reasons, [
+    'Required artifact is absent: env.json', 'Required artifact was removed after the exercise: env.json',
+  ]);
+  assert.deepEqual(moved?.artifacts, []);
+  const damaged = await run('echo tampered >> "$SVEGA_EVIDENCE_DIR/env.json"');
+  assert.deepEqual(damaged?.reasons, ['Required artifact changed after the exercise: env.json']);
+  const removed = await run('rm -rf "$SVEGA_EVIDENCE_DIR"', '{"answer":"0"}');
+  assert.deepEqual(removed?.reasons, [
+    'Observed JSON does not match the expected value.', 'Required artifact is absent: env.json',
+    'Required artifact was removed after the exercise: env.json',
+  ]);
+});
+
+test('drivers see only the evaluated commit, in a disposable tree outside the caller worktree', async () => {
+  const repo = await makeRepo(renameChange);
+  repos.push(repo);
+  const source = join(repo.root, 'src', 'new', 'pay.ts');
+  const dirty = 'export const retry = 9;\n';
+  await writeFile(source, dirty);
+  const run = async (exercise: string) => {
+    const report = await runFeatureDrivers(options(repo, {
+      featureMap: singleFeature, drivers: [{ id: 'd', kind: 'custom', exercise }],
+      authorization: { trust: 'trusted', approvedDriverIds: ['d'] }, expected: { f: '[3,3]' },
+    }));
+    const evidence = report.features[0];
+    assert.equal(existsSync(join(evidence?.workdir ?? '', 'tree')), false, exercise);
+    assert.equal(git(repo.root, 'worktree', 'list').split('\n').length, 1, exercise);
+    assert.equal(git(repo.root, 'status', '--porcelain'), 'M src/new/pay.ts', exercise);
+    assert.equal(git(repo.root, 'rev-parse', 'HEAD'), repo.headSha, exercise);
+    assert.equal(await readFile(source, 'utf8'), dirty, exercise);
+    return evidence;
+  };
+  const read = `printf '[%s,%s]' "$(tr -cd 0-9 < "$SVEGA_REPO_ROOT/src/new/pay.ts")" "$(tr -cd 0-9 < src/new/pay.ts)" > "$SVEGA_OBSERVED_JSON"`;
+  const clean = await run(read);
+  assert.equal(clean?.status, 'pass', JSON.stringify(clean?.reasons));
+  const writes = [
+    'touch built.js',
+    'echo changed > "$SVEGA_REPO_ROOT/README.md"',
+    'git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved',
+    'rm .git',
+    'git worktree lock . && touch built.js',
+  ];
+  for (const write of writes) {
+    const written = await run(`${read} && ${write}`);
+    assert.deepEqual(written?.reasons, ['Driver modified the target worktree checkout under test.'], write);
+  }
+  assert.equal((await run('rm -rf "$SVEGA_REPO_ROOT"; exit 3'))?.status, 'fail');
+});
