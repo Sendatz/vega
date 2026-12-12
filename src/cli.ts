@@ -37,6 +37,7 @@ import {
   verifierCredentials, type ReviewedCandidate, type VerifierCredentials,
 } from './cli-features.js';
 import { checkVerifiedCandidate, issueVerifiedCandidate } from './runners/verified-candidate.js';
+import { recheckLandedFeatures, type LandedPolicy, type LandedRecheck } from './runners/post-merge-recheck.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
@@ -411,7 +412,7 @@ const commands = {
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--risk-auto] [--auto-merge]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--risk-auto] [--dry-run]\n'
-      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
+      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -420,7 +421,7 @@ const commands = {
       by: option, reason: option, proof: option,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
-      'expected-check': repeated, 'release-check': repeated,
+      'expected-check': repeated, 'release-check': repeated, 'recheck-features': flag,
     },
     summary: 'Record and check PR reviews, rule-change approvals and merges.',
     group: 'advanced',
@@ -2987,12 +2988,19 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const releaseChecks = args.list('release-check');
   const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
   if (overlap.length > 0) throw new Error(`--release-check must not repeat --expected-check: ${[...new Set(overlap)].join(', ')}`);
+  const recheck = args.flag('recheck-features');
   const cwd = await repoRoot(args.cwd);
-  const executor = makeGhExecutor(args.env);
+  const executor = makeGhExecutor(withoutReceiptSigningKeys(args.env));
   const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
-  const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'state,mergeCommit,baseRefName'));
+  const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json',
+    recheck ? 'state,mergeCommit,baseRefName,changedFiles' : 'state,mergeCommit,baseRefName'));
   if (!isRecord(pr) || typeof pr.state !== 'string') throw new Error('GitHub returned a malformed pull request');
   const mergeCommitSha = isRecord(pr.mergeCommit) ? pr.mergeCommit.oid : undefined;
+  if (recheck && pr.state === 'MERGED' && (typeof mergeCommitSha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(mergeCommitSha))) {
+    const summary = `PR #${prNumber} is merged but GitHub reports no merge commit; nothing is proven.`;
+    args.print({ prNumber, status: 'not-proven', summary }, summary);
+    return 1;
+  }
   if (pr.state !== 'MERGED' || typeof mergeCommitSha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(mergeCommitSha)) {
     const summary = `PR #${prNumber} is not merged yet (state: ${pr.state}).`;
     args.print({ prNumber, status: 'pending', summary }, summary);
@@ -3011,8 +3019,41 @@ async function watchPostMerge(args: Invocation): Promise<number> {
     ...(releaseChecks.length > 0 ? { releaseChecks } : {}),
   });
   const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
-  args.print({ prNumber, mergeCommitSha, branch, verdict }, `${verdict.summary}${revert}`);
-  return verdict.status === 'revert-recommended' || verdict.status === 'investigate-release' ? 1 : 0;
+  const failed = verdict.status === 'revert-recommended' || verdict.status === 'investigate-release';
+  if (!recheck) {
+    args.print({ prNumber, mergeCommitSha, branch, verdict }, `${verdict.summary}${revert}`);
+    return failed ? 1 : 0;
+  }
+  const features = await recheckMergedFeatures(args, mergeCommitSha, pr.changedFiles);
+  args.print(
+    { prNumber, mergeCommitSha, branch, verdict, features },
+    [`${verdict.summary}${revert}`, `Features: ${features.status}`, ...features.reasons].join('\n'),
+  );
+  return failed || features.status !== 'passed' ? 1 : 0;
+}
+
+async function recheckMergedFeatures(args: Invocation, mergeCommitSha: string, changedFiles: unknown): Promise<LandedRecheck> {
+  const { root, evidenceDir } = await autopilotState(args);
+  const cacheRoot = join(dirname(evidenceDir), 'post-merge');
+  await assertOutsideWorktree(root, cacheRoot);
+  return recheckLandedFeatures({
+    repoRoot: root, cacheRoot, mergeCommitSha: mergeCommitSha.toLowerCase(),
+    changedFileCount: typeof changedFiles === 'number' ? changedFiles : undefined,
+    loadPolicy: (tree) => landedPolicy(args, root, tree),
+  });
+}
+
+async function landedPolicy(args: Invocation, root: string, tree: string): Promise<LandedPolicy> {
+  const source = await repository(args, root);
+  const repo = await repository(args, tree, root);
+  const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation: false });
+  const stable = resolved.entries.map((entry) => entry.packDir !== undefined && isInside(repo.root, entry.packDir)
+    ? { ...entry, packDir: join(root, relative(repo.root, entry.packDir)) } : entry);
+  return {
+    featureMap: resolved.policy.verify?.featureMap ?? [], drivers: resolved.policy.verify?.drivers ?? [],
+    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
+    policyDigest: computeConfigHash(mergeResolvedPolicy(stable, resolved.policy.policyPreset)),
+  };
 }
 
 function exportRuleset(args: Invocation): number {
@@ -6494,6 +6535,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       const [action = ''] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
       const own = Object.hasOwn(prFeatureActions, action) ? prFeatureActions[action] : undefined;
       if (own !== undefined) options = { ...globalOptions, ...own };
+      if (action !== 'watch-post-merge') delete options['recheck-features'];
     }
     if (canonical === 'agents') {
       const [action] = parseArgs({ args: parsed.options, options, strict: false }).positionals;

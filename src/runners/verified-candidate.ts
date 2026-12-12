@@ -38,7 +38,7 @@ export interface VerifiedCandidateResult {
 type Entry = VerifiedCandidateOptions['featureMap'][number];
 type Driver = VerifiedCandidateOptions['drivers'][number];
 
-interface PlannedFeature {
+export interface PlannedFeature {
   readonly entry: Entry;
   readonly driver: Driver;
   readonly requirement: FeatureRequirement;
@@ -68,7 +68,7 @@ function sha256(value: Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function canonicalValue(value: unknown): string {
+export function canonicalValue(value: unknown): string {
   return JSON.stringify(value, (_key, entry: unknown) => (isRecord(entry)
     ? Object.fromEntries(Object.keys(entry).sort().map((key) => [key, entry[key]]))
     : entry));
@@ -83,7 +83,7 @@ function canonicalJson(raw: string | undefined): string | undefined {
   }
 }
 
-function planFeature(entry: Entry, options: VerifiedCandidateOptions): PlannedFeature | string {
+export function planFeature(entry: Entry, options: VerifiedCandidateOptions): PlannedFeature | string {
   const { id, driverId, scenario } = entry;
   if (!isText(id) || !isText(driverId) || (scenario !== undefined && !isText(scenario))) {
     return `Feature "${id}" has a blank id, driver id, or scenario.`;
