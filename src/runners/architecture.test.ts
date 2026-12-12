@@ -426,3 +426,29 @@ test('a path segment that begins with two dots is inside the repository', () => 
   assert.deepEqual(edges('../..internal/index.mjs'), [['architecture/forbidden-edge', 'app/a.mjs']]);
   assert.deepEqual(edges('../../..internal/index.mjs'), []);
 });
+
+test('a namespace reexport is a different binding from a local of the same name', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (left: string, right: string) => {
+    const report = analyzeArchitectureSnapshot(new Map([
+      ['lib/shared.mjs', "export * as api from './data.mjs';\nconst api = 0;\nexport { api as local };\n"],
+      ['lib/data.mjs', 'export const version = 1;\n'],
+      ['lib/left.mjs', left],
+      ['lib/right.mjs', right],
+      ['lib/index.mjs', "export const before = 1;\nexport * from './left.mjs';\nexport * from './right.mjs';\n"],
+      ['app/use.mjs', "import { before } from '../lib/index.mjs';\n"],
+    ]), policy);
+    assert.deepEqual(report.findings.map((finding) => finding.ruleId), ['architecture/retired-import']);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const namespace = "export { api as after } from './shared.mjs';\n";
+  const local = "export { local as after } from './shared.mjs';\n";
+  const direct = "export * as after from './data.mjs';\n";
+
+  assert.deepEqual(offered(namespace, local), []);
+  assert.deepEqual(offered(direct, direct), []);
+  assert.deepEqual(offered(namespace, namespace), ['after as before']);
+});

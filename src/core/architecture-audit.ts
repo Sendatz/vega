@@ -204,6 +204,7 @@ interface ExportEntry {
   readonly name: string;
   readonly line: number;
   readonly column: number;
+  readonly kind: 'local' | 'namespace';
   readonly from?: ImportSource;
   readonly local?: string;
 }
@@ -374,8 +375,8 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
     return { line: line + 1, column: character + 1 };
   };
-  const addExport = (name: string, node: ts.Node, from?: ImportSource, local?: string): void => {
-    facts.exports.set(name, { name, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }) });
+  const addExport = (name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local'): void => {
+    facts.exports.set(name, { name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }) });
   };
   const addDependency = (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean): string | undefined => {
     const target = resolve(file, specifier);
@@ -441,7 +442,7 @@ function collectExportDeclaration(
   sourceFile: ts.SourceFile,
   statement: ts.ExportDeclaration,
   facts: FileFacts,
-  addExport: (name: string, node: ts.Node, from?: ImportSource, local?: string) => void,
+  addExport: (name: string, node: ts.Node, from?: ImportSource, local?: string, kind?: ExportEntry['kind']) => void,
   addDependency: (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean) => string | undefined,
 ): void {
   const specifier = statement.moduleSpecifier !== undefined && ts.isStringLiteral(statement.moduleSpecifier)
@@ -458,7 +459,7 @@ function collectExportDeclaration(
     if (target !== undefined) facts.stars.push(target);
   } else if (ts.isNamespaceExport(clause)) {
     addDependency(specifier, statement, [], true);
-    addExport(clause.name.text, clause);
+    addExport(clause.name.text, clause, undefined, undefined, 'namespace');
   } else {
     const bindings = clause.elements.map((element) => binding(
       sourceFile, element, (element.propertyName ?? element.name).text, element.name.text, statement.isTypeOnly || element.isTypeOnly, true,
@@ -551,7 +552,7 @@ function exportOrigins(
   if (entry !== undefined) {
     const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
     return source === undefined
-      ? new Set([`${file}\0${entry.local ?? name}`])
+      ? new Set([`${file}\0${entry.kind}\0${entry.local ?? name}`])
       : exportOrigins(facts, source.target, source.imported, seen);
   }
   if (name === 'default') return new Set();
