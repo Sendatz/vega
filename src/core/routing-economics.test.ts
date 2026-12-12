@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AgentTarget } from './agent-router.js';
-import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './routing-economics.js';
+import { recommendTargetForTask, summarizeActualModels, summarizeModelEconomics, type ModelRunSample } from './routing-economics.js';
 
 function sample(runId: string, targetId: string, overrides: Partial<ModelRunSample> = {}): ModelRunSample {
   return { runId, targetId, passed: true, timestamp: '2026-01-01T00:00:00Z', ...overrides };
@@ -265,4 +265,20 @@ test('recommendTargetForTask prefers a measured target over an unmeasured one in
     assert.deepEqual(recommend(history(1), candidates), ['b-measured', 'fallback-insufficient-samples']);
     assert.deepEqual(recommend(history(3), candidates), ['b-measured', 'fallback-none-qualified']);
   }
+});
+
+test('summarizeActualModels reports priced and unpriced runs per actual model, not per target', () => {
+  const models = summarizeActualModels([
+    sample('1', 'a', { model: 'large', costUsd: 2 }),
+    sample('2', 'b', { model: 'large', passed: false }),
+    sample('3', 'a', { model: 'small', costUsd: 0 }),
+    sample('4', 'a'),
+    sample('5', 'a', { model: ' ' }),
+  ]);
+
+  assert.deepEqual(models, [
+    { model: 'large', totalRuns: 2, passedRuns: 1, failedRuns: 1, pricedRuns: 1, unpricedRuns: 1, pricedCostUsd: 2, totalCostUsd: null },
+    { model: 'small', totalRuns: 1, passedRuns: 1, failedRuns: 0, pricedRuns: 1, unpricedRuns: 0, pricedCostUsd: 0, totalCostUsd: 0 },
+    { model: null, totalRuns: 2, passedRuns: 2, failedRuns: 0, pricedRuns: 0, unpricedRuns: 2, pricedCostUsd: null, totalCostUsd: null },
+  ]);
 });
