@@ -58,11 +58,24 @@ function realTarget(path) {
   }
 }
 
+function repositoryRoots() {
+  const worktrees = git(['worktree', 'list', '--porcelain', '-z'])
+    .split('\0')
+    .filter((field) => field.startsWith('worktree '))
+    .map((field) => field.slice('worktree '.length));
+  const commonDir = git(['rev-parse', '--path-format=absolute', '--git-common-dir']).replace(/\n$/, '');
+  return [repoRoot, commonDir, ...worktrees];
+}
+
+function fileIdentity(path) {
+  const stats = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return stats && `${stats.dev}:${stats.ino}`;
+}
+
 function isInsideRepo(path) {
-  const repo = statSync(repoRoot, { bigint: true });
+  const roots = new Set(repositoryRoots().map(fileIdentity).filter(Boolean));
   for (let current = path; ; current = dirname(current)) {
-    const stats = statSync(current, { bigint: true, throwIfNoEntry: false });
-    if (stats?.dev === repo.dev && stats.ino === repo.ino) return true;
+    if (roots.has(fileIdentity(current))) return true;
     if (current === dirname(current)) return false;
   }
 }
