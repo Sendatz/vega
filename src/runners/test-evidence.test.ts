@@ -403,3 +403,20 @@ test('does not count a Node 22 spec suite closing line as a file load or a test'
   assert.equal(node22(...skipped, ...fileLoad, ...totals('ℹ', 2, 2, 1, 1)), 'unknown');
   assert.equal(node22(...skipped, ...laterEmpty, ...totals('ℹ', 2, 3, 1, 1)), 'unknown');
 });
+
+test('does not count an empty nested Node 22 spec suite named like a file as a file load', () => {
+  const suite = (child: string) => [
+    '▶ arithmetic', '  ✔ unimplemented.mjs (0.102ms)', child, '✔ arithmetic (0.581ms)',
+  ];
+  const passing = suite('  ✔ /health (0.108ms)');
+  const skipped = suite('  ﹣ /health (0.114ms) # SKIP');
+  const emptyOnly = ['▶ arithmetic', '  ✔ unimplemented.mjs (0.109ms)', '✔ arithmetic (0.381ms)'];
+  const fileLoad = ['✔ load.mjs (19.7ms)'];
+
+  assert.equal(node22(...passing, ...totals('ℹ', 1, 2, 1, 0)), 'success');
+  assert.equal(node22(...passing, ...fileLoad, ...totals('ℹ', 2, 2, 2, 0)), 'success');
+  assert.equal(node22(...skipped, ...totals('ℹ', 1, 2, 0, 1)), 'skipped');
+  assert.equal(node22(...skipped, ...fileLoad, ...totals('ℹ', 2, 2, 1, 1)), 'unknown');
+  assert.equal(node22(...emptyOnly, ...totals('ℹ', 0, 2, 0, 0)), 'not-run');
+  assert.equal(node22(...emptyOnly, ...fileLoad, ...totals('ℹ', 1, 2, 1, 0)), 'unknown');
+});
