@@ -198,7 +198,10 @@ export PATH="$(dirname "$(node -p process.execPath)"):$PATH"
 
 assert_live_head() {
   local ref="refs/pull/${SVEGA_PR_NUMBER}/head" live
-  live="$(git ls-remote --exit-code "$PR_REPOSITORY_URL" "$ref" | awk -v ref="$ref" '$2 == ref { print $1 }')"
+  live="$(
+    unset $(git rev-parse --local-env-vars)
+    git -C / ls-remote --exit-code "$PR_REPOSITORY_URL" "$ref" | awk -v ref="$ref" '$2 == ref { print $1 }'
+  )"
   if [ "$live" != "$SVEGA_PR_HEAD_SHA" ]; then
     echo "Live head of $ref is '$live', not the event head $SVEGA_PR_HEAD_SHA." >&2
     return 1
@@ -231,6 +234,8 @@ fi
 ```
 
 `assert_live_head` stops the job when the lookup fails, the ref is missing or the head differs. `refs/pull/<n>/head` is GitHub's name for a pull request head; on another host, use its equivalent or an authenticated read-only API call. The script has no fallback to a local ref. The reviewer makes the same comparison before `pr record-review`.
+
+The lookup runs from `/`, so the checkout's Git configuration cannot redirect it. Set `PR_REPOSITORY_URL` to an absolute URL, or to an absolute path for a local rehearsal, not to a remote name or a relative path. Run the script as a clean job that an operator controls, with a protected environment and protected system and global Git configuration, on a runner where `/` is not inside a repository. Put the lookup's credentials where Git finds them without the checkout, such as that configuration, a credential helper or SSH. The lookup drops the variables that `git rev-parse --local-env-vars` lists, including `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS`.
 
 `verify-features` executes the candidate in this checkout, and that code can change the checkout's Git configuration or refs. The disposable runner bounds this. For a stronger boundary, run the enforcing commands in a separate gate job with a fresh checkout at the same path.
 
