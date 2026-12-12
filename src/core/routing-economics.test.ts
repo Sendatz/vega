@@ -324,3 +324,23 @@ test('summarizeActualModels does not move a measured cost onto a twin that diffe
     assert.deepEqual(summarizeActualModels(samples).map(({ model, totalCostUsd }) => [model, totalCostUsd]), [[null, 2]]);
   }
 });
+
+test('summarizeActualModels resolves the model from every top precedence duplicate, whatever the order', () => {
+  const anonymous = sample('1', 'a', { costUsd: 2 });
+  const a = { ...anonymous, model: 'm-a' };
+  const b = { ...anonymous, model: 'm-b' };
+  const older = { ...anonymous, timestamp: '2025-12-31T00:00:00Z', model: 'stale' };
+  const cases: [ModelRunSample[], string | null][] = [
+    [[anonymous, a, b], null], [[anonymous, b, a], null], [[a, anonymous, b], null],
+    [[a, b, anonymous], null], [[b, anonymous, a], null], [[b, a, anonymous], null],
+    [[a, b], null], [[b, a], null],
+    [[anonymous, a, a], 'm-a'], [[a, anonymous], 'm-a'],
+    [[older, a], 'm-a'], [[a, older, anonymous], 'm-a'],
+    [[anonymous, { ...anonymous, model: ' ' }], null],
+  ];
+
+  for (const [samples, expected] of cases) {
+    assert.deepEqual(summarizeActualModels(samples).map(({ model, totalRuns, totalCostUsd }) => [model, totalRuns, totalCostUsd]),
+      [[expected, 1, 2]], JSON.stringify(samples.map((row) => row.model ?? null)));
+  }
+});

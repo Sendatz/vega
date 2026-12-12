@@ -103,14 +103,15 @@ export function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample
     if (rows) rows.push(sample);
     else rowsByIdentity.set(identity, [sample]);
   }
-  return [...rowsByIdentity.values()].flatMap(([winner, ...rest]) => winner ? [namedTwin(winner, rest)] : []);
+  return [...rowsByIdentity.values()].flatMap(([winner, ...rest]) => winner ? [withAgreedModel(winner, rest)] : []);
 }
 
-function namedTwin(winner: ModelRunSample, rest: readonly ModelRunSample[]): ModelRunSample {
-  if (actualModel(winner) !== null) return winner;
-  const twins = rest.filter((row) => actualModel(row) !== null && comparePrecedence(winner, row) === 0);
-  const [twin] = twins;
-  return twin && new Set(twins.map(actualModel)).size === 1 ? twin : winner;
+function withAgreedModel(winner: ModelRunSample, rest: readonly ModelRunSample[]): ModelRunSample {
+  const tied = [winner, ...rest.filter((row) => comparePrecedence(winner, row) === 0)];
+  const [model, ...others] = new Set(tied.map(actualModel).filter((name) => name !== null));
+  if (others.length === 0) return model === undefined ? winner : { ...winner, model };
+  const { model: _winnerModel, ...unnamed } = winner;
+  return unnamed;
 }
 
 export function summarizeModelEconomics(samples: readonly ModelRunSample[]): readonly ModelEconomicsSummary[] {
