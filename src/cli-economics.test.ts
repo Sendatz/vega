@@ -515,3 +515,20 @@ test('agents economics text shows unknown and partial costs instead of zero', (t
   write(JSON.stringify([samples[0], ...unpriced.slice(1)]));
   assert.match(text(), /^cheap\t4\t3\t75\.0%\t0\.5000 \(partial: 1\/4 priced\)\t0$/m);
 });
+
+test('agents economics reports paid counts and completeness per actual model', (t) => {
+  const { economics, write } = setup(t);
+  write(JSON.stringify(samples.map(({ costUsd, ...sample }, index) => ({
+    ...sample, ...(index < 2 ? { model: 'vendor-large', costUsd } : index === 2 ? { model: 'vendor-large' } : {}),
+  }))));
+
+  const text = economics('--samples', 'samples.json');
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^model\truns\tpassed\tpriced\tcost \(USD\)$/m);
+  assert.match(text.stdout, /^vendor-large\t3\t3\t2\/3\tunknown \(partial: 1\.0000 from priced runs\)$/m);
+  assert.match(text.stdout, /^not specified\t1\t0\t0\/1\tunknown$/m);
+
+  const { models } = JSON.parse(economics('--samples', 'samples.json', '--json').stdout);
+  assert.deepEqual(models.map(({ model, pricedRuns, unpricedRuns, totalCostUsd }: Record<string, unknown>) =>
+    [model, pricedRuns, unpricedRuns, totalCostUsd]), [['vendor-large', 2, 1, null], [null, 0, 1, null]]);
+});
