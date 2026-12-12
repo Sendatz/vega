@@ -117,12 +117,16 @@ async function assertOutside(cacheRoot: string, forbiddenRoots: readonly string[
   }
 }
 
+function quoteAlternate(path: string): string {
+  return `"${path.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\n')}"`;
+}
+
 async function createSharedRepository(directory: string, source: Source): Promise<void> {
   const env = isolatedEnvironment();
   await git(directory, env, ['init', '--quiet', '--template=', `--object-format=${source.objectFormat}`]);
   await git(directory, env, ['config', '--local', 'core.hooksPath', '/dev/null']);
   await mkdir(join(directory, '.git', 'objects', 'info'), { recursive: true });
-  await writeFile(join(directory, '.git', 'objects', 'info', 'alternates'), `${source.objects}\n`);
+  await writeFile(join(directory, '.git', 'objects', 'info', 'alternates'), `${quoteAlternate(source.objects)}\n`);
   await copyFile(source.shallow, join(directory, '.git', 'shallow')).catch(missing);
 }
 
