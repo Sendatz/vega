@@ -60,6 +60,7 @@ import type { BaselineSnapshot } from './core/ratchet.js';
 import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatAgentFixFeedback } from './core/agent-fix-feedback.js';
+import { parseArchitecturePolicy } from './core/architecture-audit.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
@@ -71,6 +72,7 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   verifierKickoff, workArtifactsDir } from './core/work.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
+import { runArchitectureAudit } from './runners/architecture.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
@@ -289,6 +291,12 @@ const commands = {
     usage: '[--dir <path>] [--spec <id> | --all] [--verify-mutants]',
     options: { dir: repeated, spec: option, all: flag, 'verify-mutants': flag },
     summary: 'Verify Quint models.',
+    group: 'checks',
+  },
+  'audit-architecture': {
+    usage: '--policy <file> --base <rev> [--head <rev>]',
+    options: { policy: option, base: option, head: option },
+    summary: 'Audit module boundaries between two commits.',
     group: 'checks',
   },
   baseline: {
@@ -4871,6 +4879,19 @@ async function contract(args: Invocation): Promise<number> {
   return report.status === 'pass' ? 0 : 1;
 }
 
+async function auditArchitecture(args: Invocation): Promise<number> {
+  const policyPath = resolve(args.cwd, required(args.value('policy'), '--policy'));
+  const policy = parseArchitecturePolicy(JSON.parse(await readFile(policyPath, 'utf8')));
+  const report = await runArchitectureAudit({
+    repoRoot: await repoRoot(args.cwd),
+    baseSha: required(args.value('base'), '--base'),
+    headSha: args.value('head') ?? 'HEAD',
+    policy,
+  });
+  args.print(report);
+  return report.status === 'pass' ? 0 : 1;
+}
+
 async function formal(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const resolved = await resolvePolicy(args, repo);
@@ -6092,6 +6113,7 @@ async function runCommand(command: CanonicalCommand, args: Invocation, invokedAs
     case 'test': return runTests(args);
     case 'test-ui': return verify(args);
     case 'check-api': return contract(args);
+    case 'audit-architecture': return auditArchitecture(args);
     case 'check-model': return formal(args);
     case 'suggest-tasks': {
       if (invokedAs === 'ticket-harvester') return scout(args, ['tickets']);
