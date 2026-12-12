@@ -221,6 +221,37 @@ test('blocks when expected policy value is missing or malformed', async () => {
   assert.equal(fromTemplate.evidence?.status, 'pass');
 });
 
+const observe = (raw: string): VerifyDriverSpec => ({
+  id: 'd', kind: 'custom', exercise: `printf '%s' '${raw}' > "$SVEGA_OBSERVED_JSON"`,
+});
+const inexact = /cannot be compared exactly; use a string/;
+
+test('numbers that cannot be compared exactly never match', async () => {
+  const pairs: readonly (readonly [string, string])[] = [
+    ['{"rate":0.1}', '{"rate":0.1000000000000000000001}'],
+    ['{"id":null}', '{"id":1e400}'],
+    ['[0]', '[1e-400]'],
+  ];
+  for (const [expected, observed] of pairs) {
+    const { evidence } = await runOne(observe(observed), { expected: { f: expected } });
+    assert.equal(evidence?.status, 'fail', observed);
+    assert.match(evidence?.reasons.join('\n') ?? '', inexact, observed);
+    assert.equal(evidence?.observed, undefined, observed);
+  }
+  for (const expected of ['{"id":9007199254740992}', '[1e400]']) {
+    const { evidence } = await runOne(observe('null'), { expected: { f: expected } });
+    assert.equal(evidence?.status, 'blocked', expected);
+    assert.match(evidence?.reasons.join('\n') ?? '', inexact, expected);
+    assert.deepEqual(evidence?.steps, {}, expected);
+  }
+  const collapsed = await runOne(observe('{"id":9007199254740993}'), { expected: { f: '{"id":9007199254740992}' } });
+  assert.equal(collapsed.evidence?.status, 'blocked');
+  const same = await runOne(observe('{"rate":0.100,"id":"9007199254740993","none":null}'), {
+    expected: { f: '{"rate":1e-1,"id":"9007199254740993","none":null}' },
+  });
+  assert.equal(same.evidence?.status, 'pass', JSON.stringify(same.evidence?.reasons));
+});
+
 test('exercise cannot read the expected value from its environment', async () => {
   const driver: VerifyDriverSpec = {
     id: 'd', kind: 'custom', envTemplate: { SVEGA_EXPECTED_JSON: '{"leak":true}' },
@@ -471,6 +502,25 @@ test('the baseline runs the same selection on the base commit and the change run
   assert.equal('reproduced' in (before.features[0] ?? {}), false);
   assert.equal(git(run.repoRoot, 'rev-parse', 'HEAD'), run.headSha);
   assert.equal(git(run.repoRoot, 'worktree', 'list').split('\n').length, 1);
+});
+
+test('a baseline needs exactly comparable expected, before, and observed numbers', async () => {
+  const unsafe = '{"retry":9007199254740993}';
+  const cases: readonly (readonly [Partial<VerifyDriverSpec>, Partial<FeatureDriverOptions>])[] = [
+    [{}, { expected: { f: unsafe } }],
+    [{ envTemplate: { SVEGA_BEFORE_JSON: unsafe } }, {}],
+  ];
+  for (const [driver, overrides] of cases) {
+    const { evidence } = await baselineOf(driver, overrides);
+    assert.equal(evidence?.status, 'blocked');
+    assert.match(evidence?.reasons.join('\n') ?? '', inexact);
+    assert.deepEqual(evidence?.steps, {});
+  }
+  const rounded = await baselineOf({
+    exercise: `printf '{"retry":3.0000000000000000001}' > "$SVEGA_OBSERVED_JSON"; exit 1`,
+  });
+  assert.match(rounded.evidence?.reasons.join('\n') ?? '', inexact);
+  assert.equal(rounded.evidence?.reproduced, undefined);
 });
 
 test('the baseline is blocked unless the checkout is at the head commit', async () => {
