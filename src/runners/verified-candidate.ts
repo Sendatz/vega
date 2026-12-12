@@ -6,6 +6,7 @@ import {
   createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt,
   type FeatureArtifactBytes, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
 } from '../core/feature-receipt.js';
+import { INEXACT_NUMBER, parseObservationJson } from '../core/observation-json.js';
 import type { PackOrigin, ResolvedVerifyPackConfig } from '../types.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import {
@@ -74,13 +75,12 @@ function canonicalValue(value: unknown): string {
     : entry));
 }
 
-function canonicalJson(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  try {
-    return canonicalValue(JSON.parse(raw) as unknown);
-  } catch {
-    return undefined;
-  }
+type Canonical = { readonly ok: true; readonly json: string } | { readonly ok: false; readonly problem: 'syntax' | 'number' };
+
+function canonicalJson(raw: string | undefined): Canonical {
+  const parsed = raw === undefined ? undefined : parseObservationJson(raw);
+  if (parsed === undefined) return { ok: false, problem: 'syntax' };
+  return parsed.ok ? { ok: true, json: canonicalValue(parsed.value) } : parsed;
 }
 
 function planFeature(entry: Entry, options: VerifiedCandidateOptions): PlannedFeature | string {
@@ -92,19 +92,25 @@ function planFeature(entry: Entry, options: VerifiedCandidateOptions): PlannedFe
   const [driver, ...others] = options.drivers.filter((candidate) => candidate.id === driverId);
   if (driver === undefined || others.length > 0) return `Feature ${id} needs exactly one driver named ${driverId}.`;
   if (!options.isTrusted(driver.origin)) return `Driver ${driverId} is not trusted.`;
-  const expected = canonicalJson(driver.envTemplate?.['SVEGA_EXPECTED_JSON']);
-  if (expected === undefined) return `Driver ${driverId} has no valid expected JSON.`;
+  const parsedExpected = canonicalJson(driver.envTemplate?.['SVEGA_EXPECTED_JSON']);
+  if (!parsedExpected.ok) {
+    return parsedExpected.problem === 'number'
+      ? `Driver ${driverId} expected JSON ${INEXACT_NUMBER}`
+      : `Driver ${driverId} has no valid expected JSON.`;
+  }
+  const expected = parsedExpected.json;
   const requirement: FeatureRequirement = {
     featureId: id, driverId, expected, command: driver.exercise, ...(scenario === undefined ? {} : { scenario }),
   };
   const approved = driver.envTemplate?.['SVEGA_BEFORE_JSON'];
   if (!options.bug && approved === undefined) return { entry, driver, requirement };
   const before = canonicalJson(approved);
-  if (before === undefined || before === expected) {
+  if (!before.ok && before.problem === 'number') return `Driver ${driverId} before observation ${INEXACT_NUMBER}`;
+  if (!before.ok || before.json === expected) {
     return `Driver ${driverId} has no approved before observation that differs from the expected value.`;
   }
   if (scenario === undefined) return `Feature ${id} needs a named scenario for its before-run.`;
-  return { entry, driver, requirement: { ...requirement, bug: { failureReason: before } } };
+  return { entry, driver, requirement: { ...requirement, bug: { failureReason: before.json } } };
 }
 
 function inputReasons(options: VerifiedCandidateOptions): readonly string[] {

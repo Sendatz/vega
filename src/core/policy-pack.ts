@@ -597,14 +597,24 @@ function globTokenSource(token: string): string {
 
 const selectorTokens = /\*\*\/|\*\*|\*|\?|[.+^${}()|[\]]/g;
 const pathGlobTokens = /\*\*\/|\*\*|\*|\?|\[[^\]/]+\]|[.+^${}()|[\]]/g;
+const evidenceGlobTokens = new RegExp(`${pathGlobTokens.source}|\\\\`, 'g');
 
-function matchesGlob(pattern: string, value: string, tokens: RegExp): boolean {
-  const source = pattern.replace(tokens, globTokenSource);
+function evidenceTokenSource(token: string): string {
+  return token === '\\' ? '\\\\' : globTokenSource(token.replaceAll('\\', '\\\\'));
+}
+
+function matchesGlob(pattern: string, value: string, tokens: RegExp, tokenSource = globTokenSource): boolean {
+  const source = pattern.replace(tokens, tokenSource);
   return new RegExp(`^(?:${source})$`, 's').test(value);
 }
 
 export function matchesPolicyPattern(pattern: string, value: string): boolean {
   return matchesGlob(normalizePatternPath(pattern), normalizePatternPath(value), selectorTokens);
+}
+
+export function matchesEvidencePath(pattern: string, relativePath: string): boolean {
+  if (pattern.includes('\0') || relativePath.includes('\0')) return false;
+  return matchesGlob(pattern.replace(/^\.\//, ''), relativePath, evidenceGlobTokens, evidenceTokenSource);
 }
 
 const absolutePatternPath = /^(?:[a-z]:)?\//i;

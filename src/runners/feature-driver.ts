@@ -5,6 +5,8 @@ import { createServer } from 'node:net';
 import { join, posix, sep } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
+import { INEXACT_NUMBER, parseObservationJson } from '../core/observation-json.js';
+import { matchesEvidencePath } from '../core/policy-pack.js';
 import type { FeatureMapEntry, TrustStatus, VerifyDriverSpec } from '../types.js';
 import { isInside } from './generic.js';
 import { canonicalPath } from './verify.js';
@@ -90,6 +92,7 @@ const MAX_TIMEOUT_MS = 300_000;
 const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
 const OBSERVED_FILE = 'observed.json';
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -216,29 +219,6 @@ export async function changedPathsWithPreviousNames(
   return [...paths].sort();
 }
 
-function globRegExp(glob: string): RegExp {
-  let source = '';
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob.charAt(index);
-    if (char === '*' && glob.charAt(index + 1) === '*') {
-      index += 1;
-      if (glob.charAt(index + 1) === '/') {
-        index += 1;
-        source += '(?:.*/)?';
-      } else {
-        source += '.*';
-      }
-    } else if (char === '*') {
-      source += '[^/]*';
-    } else if (char === '?') {
-      source += '[^/]';
-    } else {
-      source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-    }
-  }
-  return new RegExp(`^${source}$`);
-}
-
 async function evidenceFiles(dir: string): Promise<readonly string[]> {
   const entries = await readdir(dir, { recursive: true, withFileTypes: true }).catch((error: unknown) => {
     if (isErrno(error, 'ENOENT')) return [];
@@ -257,8 +237,8 @@ async function requiredArtifacts(
   const matched = new Set<string>();
   const absent: string[] = [];
   for (const glob of globs) {
-    const matcher = globRegExp(glob);
-    const hits = files.filter((file) => matcher.test(file));
+    const pattern = glob.split(sep).join(posix.sep);
+    const hits = files.filter((file) => file === glob || matchesEvidencePath(pattern, file));
     if (hits.length === 0) absent.push(glob);
     for (const file of hits) matched.add(file);
   }
@@ -275,12 +255,19 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function parseJson(raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+function rejection(subject: string, problem: 'syntax' | 'number', syntax: string): string {
+  return `${subject} ${problem === 'syntax' ? syntax : INEXACT_NUMBER}`;
+}
+
+function parseObservedBytes(bytes: Uint8Array): ReturnType<typeof parseObservationJson> {
+  let text: string;
   try {
-    return { ok: true, value: JSON.parse(raw) as unknown };
-  } catch {
-    return { ok: false };
+    text = strictUtf8.decode(bytes);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return { ok: false, problem: 'syntax' };
   }
+  return parseObservationJson(text);
 }
 
 function safeName(id: string): string {
@@ -345,15 +332,17 @@ async function runFeature(
   entry: FeatureMapEntry, driver: VerifyDriverSpec, expectedRaw: string, context: FeatureContext,
 ): Promise<FeatureDriverEvidence> {
   const { options, runDir, operation, revision } = context;
-  const parsedExpected = parseJson(expectedRaw);
-  if (!parsedExpected.ok) return blocked(entry, 'Expected value in trusted policy is not valid JSON.');
+  const parsedExpected = parseObservationJson(expectedRaw);
+  if (!parsedExpected.ok) {
+    return blocked(entry, rejection('Expected value in trusted policy', parsedExpected.problem, 'is not valid JSON.'));
+  }
   let oracle: Oracle = { expected: parsedExpected.value };
   if (operation === 'baseline') {
     if ((entry.scenario ?? '').trim() === '') return blocked(entry, 'A baseline run needs a named scenario.');
     const beforeRaw = driver.envTemplate?.['SVEGA_BEFORE_JSON'];
     if (beforeRaw === undefined) return blocked(entry, 'No approved before observation is fixed in trusted policy.');
-    const before = parseJson(beforeRaw);
-    if (!before.ok) return blocked(entry, 'Approved before observation is not valid JSON.');
+    const before = parseObservationJson(beforeRaw);
+    if (!before.ok) return blocked(entry, rejection('Approved before observation', before.problem, 'is not valid JSON.'));
     if (canonical(before.value) === canonical(oracle.expected)) {
       return blocked(entry, 'Approved before observation must differ from the expected value.');
     }
@@ -446,13 +435,13 @@ async function driveFeature(
     if (exercise.evidence.timedOut) reasons.push(`Exercise exceeded ${timeoutMs}ms.`);
     else if (exercise.evidence.exitCode !== 0) reasons.push(`Exercise exited with ${String(exercise.evidence.exitCode)}: ${exercise.tail.trim()}`);
     if (!exercise.evidence.timedOut && (exercise.evidence.exitCode === 0 || failedOnBase)) {
-      const raw = await readFile(observedPath, 'utf8').catch((error: unknown) => {
+      const bytes = await readFile(observedPath).catch((error: unknown) => {
         if (isErrno(error, 'ENOENT')) return undefined;
         throw error;
       });
-      const parsed = raw === undefined ? undefined : parseJson(raw);
+      const parsed = bytes === undefined ? undefined : parseObservedBytes(bytes);
       if (parsed === undefined) reasons.push('Exercise did not write observed JSON.');
-      else if (!parsed.ok) reasons.push('Observed JSON is malformed.');
+      else if (!parsed.ok) reasons.push(rejection('Observed JSON', parsed.problem, 'is malformed.'));
       else {
         observed = parsed.value;
         if (!failedOnBase) {

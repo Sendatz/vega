@@ -221,6 +221,58 @@ test('blocks when expected policy value is missing or malformed', async () => {
   assert.equal(fromTemplate.evidence?.status, 'pass');
 });
 
+const observe = (raw: string): VerifyDriverSpec => ({
+  id: 'd', kind: 'custom', exercise: `printf '%s' '${raw}' > "$SVEGA_OBSERVED_JSON"`,
+});
+const inexact = /cannot be compared exactly; use a string/;
+
+test('numbers that cannot be compared exactly never match', async () => {
+  const pairs: readonly (readonly [string, string])[] = [
+    ['{"rate":0.1}', '{"rate":0.1000000000000000000001}'],
+    ['{"id":null}', '{"id":1e400}'],
+    ['[0]', '[1e-400]'],
+  ];
+  for (const [expected, observed] of pairs) {
+    const { evidence } = await runOne(observe(observed), { expected: { f: expected } });
+    assert.equal(evidence?.status, 'fail', observed);
+    assert.match(evidence?.reasons.join('\n') ?? '', inexact, observed);
+    assert.equal(evidence?.observed, undefined, observed);
+  }
+  for (const expected of ['{"id":9007199254740992}', '[1e400]']) {
+    const { evidence } = await runOne(observe('null'), { expected: { f: expected } });
+    assert.equal(evidence?.status, 'blocked', expected);
+    assert.match(evidence?.reasons.join('\n') ?? '', inexact, expected);
+    assert.deepEqual(evidence?.steps, {}, expected);
+  }
+  const collapsed = await runOne(observe('{"id":9007199254740993}'), { expected: { f: '{"id":9007199254740992}' } });
+  assert.equal(collapsed.evidence?.status, 'blocked');
+  const same = await runOne(observe('{"rate":0.100,"id":"9007199254740993","none":null}'), {
+    expected: { f: '{"rate":1e-1,"id":"9007199254740993","none":null}' },
+  });
+  assert.equal(same.evidence?.status, 'pass', JSON.stringify(same.evidence?.reasons));
+});
+
+const emitBytes = (hex: string): string =>
+  `${node} -e "require('fs').writeFileSync(process.env.SVEGA_OBSERVED_JSON, Buffer.from('${hex}', 'hex'))"`;
+
+test('observed bytes that are not UTF-8 never match a genuine replacement character', async () => {
+  const expected = { f: '"\\ufffd"' };
+  const genuine = await runOne({ id: 'd', kind: 'custom', exercise: emitBytes('22efbfbd22') }, { expected });
+  assert.equal(genuine.evidence?.status, 'pass', JSON.stringify(genuine.evidence?.reasons));
+  for (const hex of ['22ff22', 'efbbbf22efbfbd22']) {
+    const { evidence } = await runOne({ id: 'd', kind: 'custom', exercise: emitBytes(hex) }, { expected });
+    assert.equal(evidence?.status, 'fail', hex);
+    assert.match(evidence?.reasons.join('\n') ?? '', /Observed JSON is malformed/, hex);
+    assert.equal(evidence?.observed, undefined, hex);
+  }
+  const before = { SVEGA_BEFORE_JSON: '"\\ufffd"' };
+  const failing = (hex: string): Partial<VerifyDriverSpec> => ({ exercise: `${emitBytes(hex)}; exit 1`, envTemplate: before });
+  assert.equal((await baselineOf(failing('22efbfbd22'))).evidence?.reproduced, true);
+  const invalid = await baselineOf(failing('22ff22'));
+  assert.equal(invalid.evidence?.reproduced, undefined);
+  assert.match(invalid.evidence?.reasons.join('\n') ?? '', /Observed JSON is malformed/);
+});
+
 test('exercise cannot read the expected value from its environment', async () => {
   const driver: VerifyDriverSpec = {
     id: 'd', kind: 'custom', envTemplate: { SVEGA_EXPECTED_JSON: '{"leak":true}' },
@@ -251,6 +303,98 @@ test('an absent required artifact fails an otherwise matching run', async () => 
   assert.equal(evidence?.status, 'fail');
   assert.deepEqual(evidence?.reasons, ['Required artifact is absent: screens/*.png']);
   assert.deepEqual(evidence?.observed, { answer: '42' });
+});
+
+test('artifact globs support ranges, negation, and anchored directories without following links', async () => {
+  const exercise = [
+    'cd "$SVEGA_EVIDENCE_DIR"', 'mkdir -p shots/deep', 'echo 1 > page-1.html', 'echo a > page-a.html',
+    'echo x > shots/deep/s1.png', "echo r > 'report[1].json'", 'echo o > "$SVEGA_TMP_DIR/outside.txt"',
+    'ln -s "$SVEGA_TMP_DIR/outside.txt" link-1.txt', 'ln -s "$SVEGA_TMP_DIR" linked',
+    `printf 'true' > "$SVEGA_OBSERVED_JSON"`,
+  ].join(' && ');
+  const run = async (evidenceGlob: readonly string[]) =>
+    (await runOne({ id: 'd', kind: 'custom', exercise, evidenceGlob }, { expected: { f: 'true' } })).evidence;
+  const matched: readonly (readonly [string, readonly string[]])[] = [
+    ['page-[0-9].html', ['page-1.html']],
+    ['page-[!0-9].html', ['page-a.html']],
+    ['page-?.html', ['page-1.html', 'page-a.html']],
+    ['**/s[0-9].png', ['shots/deep/s1.png']],
+    ['report[1].json', ['report[1].json']],
+  ];
+  for (const [glob, paths] of matched) {
+    const evidence = await run([glob]);
+    assert.equal(evidence?.status, 'pass', `${glob} ${JSON.stringify(evidence?.reasons)}`);
+    assert.deepEqual(evidence?.artifacts.map(({ path }) => path).sort(), paths, glob);
+  }
+  const unmatched = [
+    'page-[2-9].html', 's1.png', '*.png', 'deep/s1.png', '../tmp/outside.txt', 'link-[0-9].txt', 'linked/*.txt',
+  ];
+  const evidence = await run(unmatched);
+  assert.deepEqual(evidence?.reasons, unmatched.map((glob) => `Required artifact is absent: ${glob}`));
+  assert.deepEqual(evidence?.artifacts, []);
+});
+
+test('a literal backslash in a POSIX filename never stands in for a directory', { skip: process.platform === 'win32' }, async () => {
+  const exercise = [
+    'cd "$SVEGA_EVIDENCE_DIR"', `echo f > 'shots\\page-1.html'`, `mkdir 'a\\b'`, `echo n > 'a\\b/page-2.html'`,
+    `printf 'true' > "$SVEGA_OBSERVED_JSON"`,
+  ].join(' && ');
+  const run = async (evidenceGlob: readonly string[], script = exercise) =>
+    (await runOne({ id: 'd', kind: 'custom', exercise: script, evidenceGlob }, { expected: { f: 'true' } })).evidence;
+  const unmatched = [
+    'shots/page-1.html', 'shots/page-[0-9].html', 'a/b/page-2.html', 'a/b/page-?.html', '**/page-2.html/x', 'b/page-2.html',
+  ];
+  const flat = await run(unmatched);
+  assert.deepEqual(flat?.reasons, unmatched.map((glob) => `Required artifact is absent: ${glob}`));
+  assert.deepEqual(flat?.artifacts, []);
+  const literal = await run(['shots\\page-1.html', 'a\\b/page-2.html']);
+  assert.equal(literal?.status, 'pass', JSON.stringify(literal?.reasons));
+  assert.deepEqual(literal?.artifacts.map(({ path }) => path).sort(), ['a\\b/page-2.html', 'shots\\page-1.html']);
+  const inPlace = await run(['*.html', '**/page-2.html']);
+  assert.equal(inPlace?.status, 'pass', JSON.stringify(inPlace?.reasons));
+  assert.deepEqual(inPlace?.artifacts.map(({ path }) => path).sort(), ['a\\b/page-2.html', 'shots\\page-1.html']);
+  const nested = await run(['shots/page-1.html', 'shots/page-[0-9].html'], `mkdir "$SVEGA_EVIDENCE_DIR/shots" && echo t > "$SVEGA_EVIDENCE_DIR/shots/page-1.html" && ${exercise}`);
+  assert.equal(nested?.status, 'pass', JSON.stringify(nested?.reasons));
+  assert.deepEqual(nested?.artifacts.map(({ path }) => path), ['shots/page-1.html']);
+});
+
+test('artifact globs treat evidence paths as root-relative with literal backslashes', { skip: process.platform === 'win32' }, async () => {
+  const flat = `echo f > "$SVEGA_EVIDENCE_DIR"/'shots\\page-1.html'`;
+  const nested = 'mkdir "$SVEGA_EVIDENCE_DIR/shots" && echo n > "$SVEGA_EVIDENCE_DIR/shots/page-1.html"';
+  const driveLike = 'mkdir -p "$SVEGA_EVIDENCE_DIR/C:/shots" && echo d > "$SVEGA_EVIDENCE_DIR/C:/shots/page-1.html"';
+  const run = async (writes: readonly string[], glob: string) => {
+    const exercise = [...writes, `printf 'true' > "$SVEGA_OBSERVED_JSON"`].join(' && ');
+    const driver: VerifyDriverSpec = { id: 'd', kind: 'custom', exercise, evidenceGlob: [glob] };
+    return (await runOne(driver, { expected: { f: 'true' } })).evidence;
+  };
+  const matched: readonly (readonly [readonly string[], string, string])[] = [
+    [[flat, nested], 'shots\\page-1.html', 'shots\\page-1.html'],
+    [[flat, nested], 'shots/page-[0-9].html', 'shots/page-1.html'],
+    [[flat], 'shots\\page-[0-9].html', 'shots\\page-1.html'],
+    [[flat], 'shots\\page-?.html', 'shots\\page-1.html'],
+    [[flat], 'shots[\\]page-1.html', 'shots\\page-1.html'],
+    [[flat], './shots*.html', 'shots\\page-1.html'],
+    [[driveLike], '**/page-[0-9].html', 'C:/shots/page-1.html'],
+    [[driveLike], 'C:/shots/page-[0-9].html', 'C:/shots/page-1.html'],
+  ];
+  for (const [writes, glob, path] of matched) {
+    const evidence = await run(writes, glob);
+    assert.equal(evidence?.status, 'pass', `${glob} ${JSON.stringify(evidence?.reasons)}`);
+    assert.deepEqual(evidence?.artifacts.map((artifact) => artifact.path), [path], glob);
+  }
+  const unmatched: readonly (readonly [readonly string[], string])[] = [
+    [[nested], 'shots\\page-1.html'],
+    [[nested], 'shots\\page-[0-9].html'],
+    [[flat], 'shots/page-[0-9].html'],
+    [[driveLike], 'page-[0-9].html'],
+    [[driveLike], 'shots/page-[0-9].html'],
+    [[flat], 'shots\\page-[\\-z].html'],
+  ];
+  for (const [writes, glob] of unmatched) {
+    const evidence = await run(writes, glob);
+    assert.deepEqual(evidence?.reasons, [`Required artifact is absent: ${glob}`], glob);
+    assert.deepEqual(evidence?.artifacts, [], glob);
+  }
 });
 
 test('failed teardown fails the feature and still reaps the service', async () => {
@@ -471,6 +615,25 @@ test('the baseline runs the same selection on the base commit and the change run
   assert.equal('reproduced' in (before.features[0] ?? {}), false);
   assert.equal(git(run.repoRoot, 'rev-parse', 'HEAD'), run.headSha);
   assert.equal(git(run.repoRoot, 'worktree', 'list').split('\n').length, 1);
+});
+
+test('a baseline needs exactly comparable expected, before, and observed numbers', async () => {
+  const unsafe = '{"retry":9007199254740993}';
+  const cases: readonly (readonly [Partial<VerifyDriverSpec>, Partial<FeatureDriverOptions>])[] = [
+    [{}, { expected: { f: unsafe } }],
+    [{ envTemplate: { SVEGA_BEFORE_JSON: unsafe } }, {}],
+  ];
+  for (const [driver, overrides] of cases) {
+    const { evidence } = await baselineOf(driver, overrides);
+    assert.equal(evidence?.status, 'blocked');
+    assert.match(evidence?.reasons.join('\n') ?? '', inexact);
+    assert.deepEqual(evidence?.steps, {});
+  }
+  const rounded = await baselineOf({
+    exercise: `printf '{"retry":3.0000000000000000001}' > "$SVEGA_OBSERVED_JSON"; exit 1`,
+  });
+  assert.match(rounded.evidence?.reasons.join('\n') ?? '', inexact);
+  assert.equal(rounded.evidence?.reproduced, undefined);
 });
 
 test('the baseline is blocked unless the checkout is at the head commit', async () => {
