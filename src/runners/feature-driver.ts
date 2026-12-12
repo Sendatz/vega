@@ -172,6 +172,12 @@ function runStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs
   return startStep(command, cwd, env, timeoutMs).done;
 }
 
+function serviceFailure(step: FeatureDriverStep, endedEarly: boolean, hasTeardown: boolean): string | undefined {
+  if (step.timedOut) return 'Service exceeded its lifetime limit.';
+  const exitedOnItsOwn = endedEarly || (!hasTeardown && step.exitCode !== null);
+  return exitedOnItsOwn && step.exitCode !== 0 ? `Service exited with ${step.exitCode ?? 'a signal'}.` : undefined;
+}
+
 async function freePort(): Promise<number> {
   const server = createServer();
   await new Promise<void>((ready, failed) => {
@@ -371,13 +377,18 @@ async function runFeature(
   } catch (error) {
     reasons.push(`Driver run failed: ${message(error)}`);
   } finally {
+    const endedEarly = service?.exited() === true;
     if (driver.teardown !== undefined) {
       const teardown = await runStep(driver.teardown, workdir, env, timeoutMs);
       steps.teardown = teardown.evidence;
       if (teardown.evidence.timedOut) reasons.push(`Teardown exceeded ${timeoutMs}ms.`);
       else if (teardown.evidence.exitCode !== 0) reasons.push(`Teardown exited with ${String(teardown.evidence.exitCode)}: ${teardown.tail.trim()}`);
     }
-    if (service !== undefined) steps.start = (await service.stop()).evidence;
+    if (service !== undefined) {
+      steps.start = (await service.stop()).evidence;
+      const failure = serviceFailure(steps.start, endedEarly, driver.teardown !== undefined);
+      if (failure !== undefined) reasons.push(failure);
+    }
   }
   if (await worktreeState(options.repoRoot) !== before) reasons.push('Driver modified the target worktree.');
   return evidenceOf(entry, {

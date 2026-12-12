@@ -314,3 +314,11 @@ test('rejects a cache root inside the target worktree and a stale checkout', asy
     await cleanup(repo);
   }
 });
+
+test('a service that exits non-zero fails the feature even when the exercise matches', async () => {
+  const { evidence } = await runOne({ id: 'd', kind: 'api', start: 'exit 23', exercise: mode('cli'), teardown: 'true' });
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.steps.start?.exitCode, 23);
+  assert.equal(evidence?.steps.teardown?.exitCode, 0);
+  assert.deepEqual(evidence?.reasons, ['Service exited with 23.']);
+});
