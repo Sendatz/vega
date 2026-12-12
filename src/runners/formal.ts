@@ -927,7 +927,7 @@ export async function runFormalGateChecks(options: FormalGateRunOptions): Promis
     ...(options.quintBin === undefined ? {} : { quintBin: options.quintBin }),
   });
 
-  const executor = options.typedExecutor ?? defaultFormalExecutor;
+  const executor = options.typedExecutor ?? isolatedFormalExecutor;
   let pendingFiles: Promise<string[]> | undefined;
   const getWorkingFiles = () => (pendingFiles ??= workingFiles(root));
 

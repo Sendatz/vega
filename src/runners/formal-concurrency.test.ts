@@ -4,7 +4,7 @@ import { Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { runFormalChecks } from './formal.js';
+import { runFormalChecks, runFormalGateChecks } from './formal.js';
 
 async function fixture(t: TestContext, args: readonly string[] = []) {
   const root = await mkdtemp(join(tmpdir(), 'svega-formal-endpoint-'));
@@ -73,4 +73,25 @@ test('manual verification is not a success when no local endpoint can be reserve
   assert.equal(report.status, 'inconclusive');
   assert.match(report.results[0]?.detail ?? '', /local Apalache endpoint.*listen EPERM/);
   await assert.rejects(calls(), { code: 'ENOENT' });
+});
+
+test('gate Apalache verification isolates the model and its mutant but not the witness test', async (t) => {
+  const { options, calls } = await fixture(t);
+  const formalDir = join(options.worktreeRoot, 'formal');
+  await mkdir(formalDir);
+  await writeFile(join(formalDir, 'model.qnt'), '');
+  await writeFile(join(formalDir, 'model.broken.qnt'), '');
+  await writeFile(join(formalDir, 'manifest.json'), JSON.stringify([
+    { id: 'model', file: 'model.qnt', invariant: 'safe', witnessTest: 'witness', coveredFiles: ['covered.ts'] },
+  ]));
+  await runFormalGateChecks({
+    worktreeRoot: options.worktreeRoot, baseSha: 'HEAD', changedPaths: [], full: true,
+    quintBin: options.quintBin, env: options.env,
+  });
+  const recorded = await calls();
+  assert.deepEqual(recorded.map(([action]) => action), ['verify', 'verify', 'test']);
+  const [positive, mutant, witness] = endpoints(recorded);
+  assert.match(positive ?? '', /^localhost:(?!8822$)[1-9]\d*$/);
+  assert.match(mutant ?? '', /^localhost:(?!8822$)[1-9]\d*$/);
+  assert.equal(witness, undefined);
 });
