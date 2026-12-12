@@ -85,3 +85,38 @@ test('does not sample a change that is already denied', () => {
   const input = { ...good, verified: false, samplePercent: 100 };
   assert.deepEqual(decideUnattended(input), { eligible: false, reasons: ['evidence-unverified'] });
 });
+
+const holey = (): string[] => {
+  const ids = new Array<string>(3);
+  ids[0] = 'checkout';
+  ids[2] = 'search';
+  return ids;
+};
+
+const unlistedHole: readonly UnattendedReason[] = ['blank-feature-id', 'feature-not-allowed', 'feature-uncovered'];
+const malformed: readonly (readonly [string, Record<string, unknown>, readonly UnattendedReason[]])[] = [
+  ['a sole hole with nothing covered or allowed', { requiredFeatures: new Array(1), coveredFeatures: [], allowedFeatures: [] }, unlistedHole],
+  ['a hole among required ids', { requiredFeatures: holey() }, unlistedHole],
+  ['a hole among covered ids', { coveredFeatures: holey() }, ['blank-feature-id']],
+  ['a hole among allowed ids', { allowedFeatures: holey() }, ['blank-feature-id']],
+  ['a hole among held ids', { heldFeatures: holey() }, ['blank-feature-id', 'feature-held']],
+  ['holes in all four lists', { requiredFeatures: holey(), coveredFeatures: holey(), allowedFeatures: holey(), heldFeatures: holey() }, ['blank-feature-id', 'feature-held']],
+  ['a padded required id', { requiredFeatures: ['checkout', ' search'] }, unlistedHole],
+  ['a padded covered id', { coveredFeatures: ['checkout', 'search', 'api '] }, ['blank-feature-id']],
+  ['a padded allowed id', { allowedFeatures: ['checkout', 'search', '\tapi'] }, ['blank-feature-id']],
+  ['a padded held id', { heldFeatures: ['billing\n'] }, ['blank-feature-id']],
+  ['a non-string id', { heldFeatures: [1] }, ['blank-feature-id']],
+  ['a string as required ids', { requiredFeatures: 'checkout' }, unlistedHole],
+  ['a string as covered ids', { coveredFeatures: 'checkout search' }, ['blank-feature-id', 'feature-uncovered']],
+  ['a string as allowed ids', { allowedFeatures: 'checkout search' }, ['blank-feature-id', 'feature-not-allowed']],
+  ['a string as held ids', { heldFeatures: '' }, ['blank-feature-id']],
+  ['an empty string as uncovered paths', { uncoveredPaths: '' }, ['path-uncovered']],
+  ['a string as verification', { verified: 'false' }, ['evidence-unverified']],
+  ['a truthy number as verification', { verified: 1 }, ['evidence-unverified']],
+];
+
+for (const [name, change, reasons] of malformed) {
+  test(`denies ${name}`, () => {
+    assert.deepEqual(decideUnattended(Object.assign({ ...good }, change)), { eligible: false, reasons });
+  });
+}
