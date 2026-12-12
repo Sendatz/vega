@@ -71,7 +71,7 @@ function completeTapCounts(draft: TapDraft): CompleteCounts | undefined {
 }
 
 function hasTapFrame(output: string): boolean {
-  const [firstLine] = output.split('\n');
+  const [firstLine] = output.replace(/^\n*(?:> [^\n]*\n){2,}\n*/, '').split('\n');
   return firstLine !== undefined && firstLine.trim() === 'TAP version 13'
     && /^\s*\d+\.\.\d+\s*$/m.test(output);
 }

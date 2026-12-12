@@ -223,3 +223,20 @@ test('counts a passing assertion named after a route but not a file-load result'
     assert.equal(statusOfName(name), 'unknown', name);
   }
 });
+
+test('accepts the npm script banner before TAP but not other preambles or contradictory counts', () => {
+  const banner = '\n> fixture@1.0.0 test\n> node --test --test-reporter=tap assert.test.js\n\n';
+  const passing = tap({ tests: 1, pass: 1 });
+  const statusOfOutput = (stdout: string) => classifyTestExecution({ exitCode: 0, stdout, stderr: '' }).status;
+  assert.equal(statusOfOutput(`${banner}${passing}`), 'success');
+  assert.equal(statusOfOutput(`${banner.replaceAll('\n', '\r\n')}${passing}`), 'success');
+  for (const stdout of [
+    `garbage\n${passing}`,
+    `${banner}garbage\n${passing}`,
+    `> fixture@1.0.0 test\n${passing}`,
+    `${banner}${tap({ tests: 1, pass: 1, skipped: 1 })}`,
+    `${banner}${passing}# fail -1\n`,
+  ]) {
+    assert.equal(statusOfOutput(stdout), 'unknown', stdout);
+  }
+});
