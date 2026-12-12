@@ -461,7 +461,7 @@ test('observeWork handles offline gh, no PR, PR states with CI rollup, invalid J
   assert.deepEqual(expiredBudget.remote, { available: false, reason: 'remote budget exceeded' });
 });
 
-test('runWorkGate blocks failing models, persists model evidence, and never lets a model alone satisfy exercising checks', async () => {
+test('runWorkGate blocks on failing model outcomes, persists model evidence, and never lets a model alone satisfy exercising checks', async () => {
   const item = sampleItem('/tmp/wt');
   const policyHash = 'a'.repeat(64);
   const baseCheck = {
