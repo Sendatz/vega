@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -232,4 +232,19 @@ test('a clean file that no correction touched still demonstrates a false positiv
     ['invoice.scale', 'false-positive', [['db/migrations/000.sql', 'false-positive']]],
     ['refund.scale', 'false-positive', [['db/migrations/000.sql', 'false-positive']]],
   ]);
+});
+
+test('a path co-touched by another detector family stays a candidate control', (t) => {
+  const { commit, run, trail, repo } = setup(t);
+  commit('docs: index', 'docs/index.md');
+  commit('fix: one\n\nInvariant: review.schema', 'db/migrations/a.sql');
+  commit('fix: two\n\nInvariant: review.schema', 'db/migrations/b.sql');
+  renameSync(join(repo, 'db/migrations'), join(repo, 'schema'));
+  symlinkSync('../schema', join(repo, 'db/migrations'));
+  commit('refactor: relocate migrations');
+  const replayed = () => run().causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]);
+  const expected = [['review.schema', 'false-positive', [['db/migrations', 'false-positive']]]];
+  assert.deepEqual(replayed(), expected);
+  trail({ jobId: 'once', status: 'failed', invariant: 'unrelated.config', files: ['.env.test', 'db/migrations'] });
+  assert.deepEqual(replayed(), expected);
 });
