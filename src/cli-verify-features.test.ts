@@ -618,6 +618,34 @@ test('G8b a task review that does not match its ledger head never issues a recei
   assert.deepEqual(task.spawns(), []);
 });
 
+test('G8b a numeric review of another revision still refuses unless it is strictly earlier than the task review', async (t) => {
+  const task = await fixture(t);
+  const { env } = await trackTaskReviews(task, ['task-1']);
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const ledger = join(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }), 'verdicts.json');
+  const records = JSON.parse(readFileSync(ledger, 'utf8')) as VerdictRecord[];
+  const taskTime = records.find(({ prRef }) => prRef === 'work:task-1')?.recordedAt ?? '';
+  const refused = async (label: string) => {
+    for (const args of [verify, enforce]) {
+      const result = await task.report(args, env);
+      assert.equal(result.code, 1, label);
+      assert.match(result.reasons.join(), /does not match the reviewed head/, label);
+    }
+    assert.deepEqual(task.spawns(), [], label);
+  };
+
+  for (const [label, recordedAt] of [['equal time', taskTime], ['unreadable time', 'unknown']] as const) {
+    writeFileSync(ledger, JSON.stringify(records.map((record) => record.prRef === '7' ? { ...record, recordedAt } : record)));
+    await refused(label);
+  }
+  writeFileSync(ledger, JSON.stringify(records));
+
+  git(task.repo, 'checkout', '-q', 'HEAD~1');
+  await task.review();
+  git(task.repo, 'checkout', '-q', 'feature');
+  await refused('newer review of the earlier revision');
+});
+
 test('G8c check-features exits nonzero for a bad explicit revision even in shadow mode', async (t) => {
   const task = await fixture(t);
   const shadow = ['pr', 'check-features', '--pr', '7', '--mode', 'shadow'] as const;
