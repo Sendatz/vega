@@ -92,6 +92,11 @@ const MAX_TIMEOUT_MS = 300_000;
 const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
 const OBSERVED_FILE = 'observed.json';
+const SHELL_TOKEN = /([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
+const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
+const DAEMON_LAUNCHER = /^(?:.*\/)?(?:setsid|nohup)$/;
+const DAEMON_FLAG = /^--(?:detach|daemonize)(?:=(.*))?$/;
+const DAEMON_OFF = /^(?:no|false|off|0)$/i;
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -112,6 +117,29 @@ function message(error: unknown): string {
 function boundedTimeout(driver: VerifyDriverSpec): number {
   const requested = driver.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   return Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), MAX_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;
+}
+
+function daemonRequest(command: string): string | undefined {
+  const words: { readonly text: string; readonly leads: boolean }[] = [];
+  let leads = true;
+  let comment = false;
+  for (const [, separator, raw] of command.matchAll(SHELL_TOKEN)) {
+    if (separator !== undefined) {
+      comment &&= !separator.includes('\n');
+      leads = true;
+      continue;
+    }
+    comment ||= raw?.startsWith('#') === true;
+    if (comment || raw === undefined) continue;
+    const text = raw.replace(/["'\\]/g, '');
+    words.push({ text, leads });
+    leads &&= COMMAND_PREFIX.test(text);
+  }
+  return words.find(({ text, leads: isCommand }, index) => {
+    if (isCommand && DAEMON_LAUNCHER.test(text)) return true;
+    const flag = DAEMON_FLAG.exec(text);
+    return flag !== null && !DAEMON_OFF.test(flag[1] ?? words[index + 1]?.text ?? '');
+  })?.text;
 }
 
 function killGroup(pid: number | undefined): void {
@@ -505,10 +533,13 @@ async function evaluate(options: FeatureDriverOptions, operation: 'change' | 'ba
   for (const entry of selected) {
     const driver = options.drivers.find((candidate) => candidate.id === entry.driverId);
     const expectedRaw = options.expected?.[entry.id] ?? driver?.envTemplate?.['SVEGA_EXPECTED_JSON'];
+    const daemon = daemonRequest(driver?.start ?? '');
     if (checkedOut !== headSha) features.push(blocked(entry, 'Target worktree HEAD is not the evaluated head commit.'));
     else if (driver === undefined) features.push(blocked(entry, `No driver is defined for ${entry.driverId}.`));
     else if (options.authorization.trust !== 'trusted' || !options.authorization.approvedDriverIds.includes(driver.id)) {
       features.push(blocked(entry, `Driver ${driver.id} is not authorized by trust policy.`));
+    } else if (daemon !== undefined) {
+      features.push(blocked(entry, `Driver ${driver.id} start command requests background daemonization (${daemon}), which is unsupported. Remove it and run the service in the foreground so the runner can stop it.`));
     } else if (expectedRaw === undefined) features.push(blocked(entry, 'No independent expected value is fixed in trusted policy.'));
     else features.push(await runFeature(entry, driver, expectedRaw, context));
   }
