@@ -93,7 +93,7 @@ function runIdentity({ runId, jobId, attempt }: ModelRunSample): string {
   return JSON.stringify([runId, jobId ?? '', attempt ?? 0]);
 }
 
-function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample[] {
+export function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample[] {
   const ordered = samples
     .map((sample) => ({ identity: runIdentity(sample), sample }))
     .sort((a, b) => compareText(a.identity, b.identity) || comparePrecedence(a.sample, b.sample));

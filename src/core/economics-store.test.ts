@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './economics-store.js';
-import type { ModelRunSample } from './routing-economics.js';
+import { summarizeModelEconomics, type ModelRunSample } from './routing-economics.js';
 
 async function temporaryCacheRoot(context: TestContext): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'svega-economics-'));
@@ -155,4 +155,16 @@ test('recording a cost is rejected when rows for the attempt disagree', async (c
 
     assert.equal(await readFile(path, 'utf8'), before);
   }
+});
+
+test('a later unpriced duplicate row does not hide a cost that is recorded again', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  await appendModelRunSample(path, { ...unpriced, timestamp: '2026-01-03T00:00:00.000Z' });
+
+  assert.equal(await recordMeasuredCost(path, measured), 'recorded');
+  assert.equal(await recordMeasuredCost(path, measured), 'unchanged');
+
+  const [summary] = summarizeModelEconomics(await readModelRunSamples(path));
+  assert.deepStrictEqual([summary?.totalRuns, summary?.costSampleCount, summary?.totalCostUsd], [1, 1, 0.5]);
 });
