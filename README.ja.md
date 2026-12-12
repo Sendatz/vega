@@ -6,6 +6,8 @@
 
 `@sendatz/vega` (`svega`) は、AI 支援によるソフトウェア開発向けの CLI およびルール管理ツールです。設定・キャッシュ・ロック・実行結果を対象の作業ツリーの外に保存し、エージェントによるレビューの前に静的チェックを実行します。どの開発ツールからも、通常のターミナルからも利用できます。
 
+信頼された機能の実行結果を条件に変更を判定するには、[Verified changes（英語）](https://github.com/Sendatz/vega/blob/main/docs/architecture/verified-changes.md)を参照してください。リポジトリをクローンすると、オフラインの[再現スクリプト](https://github.com/Sendatz/vega/blob/main/scripts/vega-replay.mjs)も使えます。
+
 ---
 
 ## 変更を確認する手順
