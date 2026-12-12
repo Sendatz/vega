@@ -9,7 +9,7 @@ import {
 import type { PackOrigin, ResolvedVerifyPackConfig } from '../types.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import {
-  changedPathsWithPreviousNames, runFeatureDrivers, type FeatureDriverEvidence, type FeatureDriverOptions,
+  changedPathsWithPreviousNames, runFeatureBaseline, runFeatureDrivers, type FeatureDriverEvidence, type FeatureDriverOptions, type FeatureDriverReport,
 } from './feature-driver.js';
 import { canonicalPath } from './verify.js';
 
@@ -96,7 +96,14 @@ function planFeature(entry: Entry, options: VerifiedCandidateOptions): PlannedFe
   const requirement: FeatureRequirement = {
     featureId: id, driverId, expected, command: driver.exercise, ...(scenario === undefined ? {} : { scenario }),
   };
-  return { entry, driver, requirement };
+  const approved = driver.envTemplate?.['SVEGA_BEFORE_JSON'];
+  if (!options.bug && approved === undefined) return { entry, driver, requirement };
+  const before = canonicalJson(approved);
+  if (before === undefined || before === expected) {
+    return `Driver ${driverId} has no approved before observation that differs from the expected value.`;
+  }
+  if (scenario === undefined) return `Feature ${id} needs a named scenario for its before-run.`;
+  return { entry, driver, requirement: { ...requirement, bug: { failureReason: before } } };
 }
 
 function inputReasons(options: VerifiedCandidateOptions): readonly string[] {
@@ -139,12 +146,14 @@ async function planSelection(candidate: Candidate, options: VerifiedCandidateOpt
   return { features, requiredFeatures, uncoveredPaths, reasons };
 }
 
-function driverOptions(candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions): FeatureDriverOptions {
-  const drivers = plan.features.map(({ driver }) => driver);
+function driverOptions(
+  candidate: Candidate, features: readonly PlannedFeature[], options: VerifiedCandidateOptions,
+): FeatureDriverOptions {
+  const drivers = features.map(({ driver }) => driver);
   return {
     repoRoot: candidate.repoRoot, baseSha: candidate.trunkSha, headSha: candidate.candidateSha,
     cacheRoot: join(resolve(options.cacheRoot), 'runs'),
-    featureMap: plan.features.map(({ entry }) => entry),
+    featureMap: features.map(({ entry }) => entry),
     drivers: [...new Set(drivers)],
     authorization: { trust: 'trusted', approvedDriverIds: drivers.map(({ id }) => id) },
   };
@@ -179,20 +188,37 @@ async function toRecord(evidence: FeatureDriverEvidence, { requirement }: Planne
   };
 }
 
-async function observe(
-  candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions,
+async function recordsFor(
+  features: readonly PlannedFeature[], report: FeatureDriverReport, succeeded: (evidence: FeatureDriverEvidence) => boolean,
 ): Promise<{ readonly records: readonly FeatureRecord[] } | Outcome> {
-  const report = await runFeatureDrivers(driverOptions(candidate, plan, options));
   const failures = report.features
-    .filter((feature) => feature.status !== 'pass')
-    .map((feature) => `${feature.featureId}: ${feature.reasons.join(' ')}`);
+    .filter((evidence) => !succeeded(evidence))
+    .map((evidence) => `${evidence.featureId}: ${evidence.reasons.join(' ')}`);
   if (failures.length > 0) return { reasons: failures };
-  const records = await Promise.all(plan.features.map((planned) => {
+  const records = await Promise.all(features.map((planned) => {
     const evidence = report.features.find((feature) => feature.featureId === planned.requirement.featureId);
     if (evidence === undefined) throw new Error(`Feature ${planned.requirement.featureId} was not run.`);
     return toRecord(evidence, planned);
   }));
   return { records };
+}
+
+async function observe(
+  candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions,
+): Promise<{ readonly records: readonly FeatureRecord[] } | Outcome> {
+  const report = await runFeatureDrivers(driverOptions(candidate, plan.features, options));
+  const after = await recordsFor(plan.features, report, (evidence) => evidence.status === 'pass');
+  const bugs = plan.features.filter(({ requirement }) => requirement.bug !== undefined);
+  if (!('records' in after) || bugs.length === 0) return after;
+  const baseline = await runFeatureBaseline(driverOptions(candidate, bugs, options));
+  const before = await recordsFor(bugs, baseline, (evidence) => evidence.reproduced === true);
+  if (!('records' in before)) return before;
+  return {
+    records: after.records.map((record) => {
+      const failed = before.records.find(({ featureId }) => featureId === record.featureId);
+      return failed === undefined ? record : { ...record, before: { ...failed, failureReason: failed.observed } };
+    }),
+  };
 }
 
 function expectationOf(
@@ -227,8 +253,9 @@ async function writeBlob(directory: string, data: string | Uint8Array): Promise<
 }
 
 async function storeObservation(directory: string, record: FeatureRecord): Promise<object> {
-  const { featureId, driverId, scenario, exitCode, stdoutSha256, stderrSha256, observed, artifacts } = record;
+  const { featureId, driverId, scenario, exitCode, stdoutSha256, stderrSha256, observed, artifacts, before } = record;
   return {
+    ...(before === undefined ? {} : { before: await storeObservation(directory, before) }),
     featureId, driverId, ...(scenario === undefined ? {} : { scenario }), exitCode, stdoutSha256, stderrSha256,
     observed: await writeBlob(directory, observed),
     artifacts: await Promise.all(artifacts.map(async ({ path, bytes }) => ({ path, ref: await writeBlob(directory, bytes) }))),
@@ -294,7 +321,9 @@ async function loadRecord(directory: string, value: unknown, plan: Plan): Promis
     candidate.featureId === featureId && candidate.driverId === driverId && candidate.scenario === scenario);
   if (requirement === undefined) throw new Error('Stored receipt lists a feature that policy does not require.');
   const artifacts: readonly unknown[] = value['artifacts'];
+  const before = value['before'] === undefined ? undefined : await loadRecord(directory, value['before'], plan);
   return {
+    ...(before === undefined ? {} : { before: { ...before, failureReason: before.observed } }),
     featureId: requirement.featureId,
     driverId: requirement.driverId,
     ...(requirement.scenario === undefined ? {} : { scenario: requirement.scenario }),

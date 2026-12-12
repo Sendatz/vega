@@ -312,3 +312,70 @@ test('G4b rejects altered, missing, malformed, or redirected stored bytes', asyn
   assert.ok((await readdir(directory)).includes('receipt.json'));
   await rejected(/regular file inside the cache/);
 });
+
+const approvedBefore = '{"state":"broken","extra":true}';
+
+function withBefore(driver: Driver, before: string): Driver {
+  return { ...driver, envTemplate: { ...driver.envTemplate, SVEGA_BEFORE_JSON: before } };
+}
+
+test('G4c keeps the approved failing before-run next to the after success and reloads both', async () => {
+  const { options, driver, spawnLog } = await fixture();
+  const bug = { ...options, bug: true, drivers: [withBefore(driver, approvedBefore)] };
+  const result = await issueVerifiedCandidate(bug);
+  assert.deepEqual(result.reasons, []);
+  assert.deepEqual((await spawns(spawnLog)).map(({ state }) => state), ['fixed', 'broken']);
+  assert.deepEqual(await checkVerifiedCandidate(bug), result);
+  assert.deepEqual(await checkVerifiedCandidate({ ...bug, bug: false }), result);
+  assert.equal((await spawns(spawnLog)).length, 2);
+
+  const receiptPath = result.receiptPath ?? '';
+  const original = await readFile(receiptPath, 'utf8');
+  const reasonsFor = async (change: Partial<VerifiedCandidateOptions>): Promise<string> =>
+    (await checkVerifiedCandidate({ ...bug, ...change })).reasons.join('\n');
+  assert.match(await reasonsFor({ bug: false, drivers: [driver] }), /before-run that policy does not call for/);
+  assert.match(await reasonsFor({ drivers: [withBefore(driver, '{"state":"other"}')] }), /before-run differs/);
+  const stored = JSON.parse(original) as { observations: { before?: { artifacts: { ref: string }[] } }[] };
+  const ref = stored.observations[0]?.before?.artifacts[0]?.ref ?? '';
+  assert.equal(await readFile(join(dirname(receiptPath), ref), 'utf8'), 'screen: broken');
+  delete stored.observations[0]?.before;
+  await writeFile(receiptPath, JSON.stringify(stored));
+  assert.match(await reasonsFor({}), /no failing before-run/);
+});
+
+test('G4c applies to a trusted before observation even when the change is not labeled a bug', async () => {
+  const { options, driver, spawnLog } = await fixture();
+  const result = await issueVerifiedCandidate({ ...options, drivers: [withBefore(driver, approvedBefore)] });
+  assert.equal(result.valid, true, result.reasons.join(' '));
+  assert.equal((await spawns(spawnLog)).length, 2);
+});
+
+test('G4c declines before spawning without a usable approved before observation', async () => {
+  const { options, driver, feature, spawnLog } = await fixture();
+  const { scenario: _scenario, ...unscoped } = feature;
+  const cases: readonly [Partial<VerifiedCandidateOptions>, RegExp][] = [
+    [{ bug: true }, /approved before observation/],
+    [{ drivers: [withBefore(driver, '{no')] }, /approved before observation/],
+    [{ drivers: [withBefore(driver, '{"state":"fixed","extra":true}')] }, /approved before observation/],
+    [{ bug: true, drivers: [withBefore(driver, approvedBefore)], featureMap: [unscoped] }, /named scenario/],
+  ];
+  for (const [change, reason] of cases) {
+    const result = await issueVerifiedCandidate({ ...options, ...change });
+    assert.match(result.reasons.join('\n'), reason);
+    assert.equal(existsSync(spawnLog), false);
+  }
+});
+
+test('G4c declines an unreproduced failure and skips the before-run after a failed exercise', async () => {
+  const { options, driver, spawnLog } = await fixture();
+  const other = await issueVerifiedCandidate({ ...options, drivers: [withBefore(driver, '{"state":"other"}')] });
+  assert.match(other.reasons.join('\n'), /does not match the approved before observation/);
+  assert.equal(other.receiptPath, undefined);
+  await rm(spawnLog);
+  const broken = await fixture({ 'src/app.txt': 'wrong\n' });
+  const failed = await issueVerifiedCandidate({
+    ...broken.options, drivers: [withBefore(broken.driver, approvedBefore)],
+  });
+  assert.equal(failed.valid, false);
+  assert.deepEqual((await spawns(broken.spawnLog)).map(({ state }) => state), ['wrong']);
+});
