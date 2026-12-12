@@ -389,3 +389,17 @@ test('treats a Node point naming a file under the execution root as a file load'
     ...totals('ℹ', 1, 1, 1, 0),
   ]), 'success');
 });
+
+test('does not count a Node 22 spec suite closing line as a file load or a test', () => {
+  const suite = (child: string) => ['▶ routes.mjs', '  ▶ inner', `    ${child}`, '  ✔ inner (0.7ms)', '✔ routes.mjs (1.0ms)'];
+  const passing = suite('✔ /health (0.2ms)');
+  const skipped = suite('﹣ /health (0.1ms) # SKIP');
+  const todoSuite = passing.map((line) => (line.startsWith('  ✔ inner') ? `${line} # later` : line));
+  const laterEmpty = ['✔ routes.mjs (0.1ms)'];
+  const fileLoad = ['✔ file-load.test.mjs (26.4ms)'];
+
+  assert.equal(node22(...passing, ...totals('ℹ', 1, 2, 1, 0)), 'success');
+  assert.equal(node22(...todoSuite, ...totals('ℹ', 1, 2, 1, 0)), 'success');
+  assert.equal(node22(...skipped, ...fileLoad, ...totals('ℹ', 2, 2, 1, 1)), 'unknown');
+  assert.equal(node22(...skipped, ...laterEmpty, ...totals('ℹ', 2, 3, 1, 1)), 'unknown');
+});
