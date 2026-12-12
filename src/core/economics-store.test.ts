@@ -168,3 +168,15 @@ test('a later unpriced duplicate row does not hide a cost that is recorded again
   const [summary] = summarizeModelEconomics(await readModelRunSamples(path));
   assert.deepStrictEqual([summary?.totalRuns, summary?.costSampleCount, summary?.totalCostUsd], [1, 1, 0.5]);
 });
+
+test('recording an unusable cost is rejected and writes nothing', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  const before = await readFile(path, 'utf8');
+
+  for (const costUsd of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(recordMeasuredCost(path, { ...measured, costUsd }), /finite nonnegative/);
+  }
+
+  assert.equal(await readFile(path, 'utf8'), before);
+});
