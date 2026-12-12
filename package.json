@@ -59,6 +59,6 @@
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
-    "dependency-cruiser": "^17.3.0"
+    "dependency-cruiser": "^18.9.0"
   }
 }
