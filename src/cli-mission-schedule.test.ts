@@ -11,7 +11,8 @@ const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const posixOnly = { skip: process.platform === 'win32', timeout: 120_000 };
 
 const builder = `#!/usr/bin/env node
-const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { dirname } = require('node:path');
 const { execFileSync } = require('node:child_process');
 const prompt = readFileSync(0, 'utf8');
 const task = /^Task: (.*)$/m.exec(prompt)[1];
@@ -32,6 +33,7 @@ for (const step of task.match(/(write|move|remove)=\\S+/g) ?? []) {
   const [action, value] = step.split('=');
   if (action === 'write') {
     const [file, lines = '1'] = value.split(':');
+    mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, id + '\\n'.repeat(Number(lines)));
   }
   if (action === 'move') execFileSync('git', ['mv', ...value.split(':')]);
@@ -168,6 +170,68 @@ test('job-run rejects malformed --parallel before dispatch and keeps it off othe
     assert.equal(result.status, 1, args.join(' '));
     assert.match(result.stderr, /Unknown option '--parallel'/, args.join(' '));
   }
+  assert.deepEqual(events(), []);
+  assert.equal(existsSync(join(cache, 'runs')), false);
+});
+
+test('job-run blocks every changed path outside ownedPaths, including the old side of a rename', posixOnly, (t) => {
+  const { jobRun } = setup(t);
+  const scoped = (id: string, steps: string, ownedPaths: readonly string[]) =>
+    ({ id, role: 'implement', prompt: steps, ownedPaths });
+
+  const report = jobRun([
+    scoped('untracked', 'write=owned.txt write=stray.txt', ['owned.txt']),
+    scoped('renamed', 'move=keep.txt:moved.txt', ['moved.txt']),
+    scoped('deleted', 'write=owned.txt remove=keep.txt', ['owned.txt']),
+    scoped('sibling', 'write=owned-not.txt', ['owned']),
+    scoped('backslash', 'write=owned\\x.txt', ['owned']),
+    scoped('file-as-directory', 'write=owned.txt', ['owned.txt/']),
+    scoped('nothing', 'write=owned.txt', []),
+    scoped('inside', 'write=owned/a.txt write=deep/b.txt move=keep.txt:owned/kept.txt', ['keep.txt', 'owned', 'deep/']),
+  ]);
+
+  assert.equal(report.code, 1);
+  assert.deepEqual(report.jobs.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]), [
+    ['untracked', 'escalate', ['Mission scope budget exceeded', 'stray.txt: not-allowed']],
+    ['renamed', 'escalate', ['Mission scope budget exceeded', 'keep.txt: not-allowed']],
+    ['deleted', 'escalate', ['Mission scope budget exceeded', 'keep.txt: not-allowed']],
+    ['sibling', 'escalate', ['Mission scope budget exceeded', 'owned-not.txt: not-allowed']],
+    ['backslash', 'escalate', ['Mission scope budget exceeded', 'owned\\x.txt: not-allowed']],
+    ['file-as-directory', 'escalate', ['Mission scope budget exceeded', 'owned.txt: not-allowed']],
+    ['nothing', 'escalate', ['Mission scope budget exceeded', 'owned.txt: not-allowed']],
+    ['inside', 'approve', []],
+  ]);
+});
+
+test('job-run enforces --max-diff-lines on the actual diff', posixOnly, (t) => {
+  const { jobRun } = setup(t);
+
+  const report = jobRun([
+    { id: 'over', role: 'implement', prompt: 'write=over.txt:4' },
+    { id: 'deletion', role: 'implement', prompt: 'write=new.txt:3 remove=keep.txt' },
+    { id: 'within', role: 'implement', prompt: 'write=within.txt:3' },
+  ], '--max-diff-lines', '3');
+
+  assert.deepEqual(report.jobs.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]), [
+    ['over', 'escalate', ['Mission scope budget exceeded', 'changed lines 4 exceed budget 3']],
+    ['deletion', 'escalate', ['Mission scope budget exceeded', 'changed lines 4 exceed budget 3']],
+    ['within', 'approve', []],
+  ]);
+});
+
+test('job-run rejects malformed --max-diff-lines before dispatch and keeps it off other actions', posixOnly, (t) => {
+  const { root, cache, run, events } = setup(t);
+  const manifest = join(root, 'jobs.json');
+  writeFileSync(manifest, JSON.stringify([job('a', '')]));
+
+  for (const value of ['0', '-1', '1.5', '']) {
+    const result = run('job-run', 'run', '--jobs', manifest, `--max-diff-lines=${value}`);
+    assert.equal(result.status, 1, value);
+    assert.match(result.stderr, /--max-diff-lines must be an integer of at least 1/, value);
+  }
+  const prepare = run('job-run', 'prepare', '--jobs', manifest, '--max-diff-lines', '5');
+  assert.equal(prepare.status, 1);
+  assert.match(prepare.stderr, /Unknown option '--max-diff-lines'/);
   assert.deepEqual(events(), []);
   assert.equal(existsSync(join(cache, 'runs')), false);
 });
