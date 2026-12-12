@@ -6260,8 +6260,11 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const definition = commands[canonical];
     const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
-    if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
-      delete options.input;
+    if (canonical === 'agents') {
+      const [action] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
+      if (action !== 'compare') delete options.input;
+      const unused = action === 'record-cost' ? ['samples', 'recommend'] : ['run-id', 'job-id', 'attempt', 'cost-usd'];
+      for (const name of unused) delete options[name];
     }
     const { values, positionals } = parseArgs({
       args: canonical === 'check' ? expandFileOptions(parsed.options) : parsed.options,
