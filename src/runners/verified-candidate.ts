@@ -9,7 +9,8 @@ import {
 import type { PackOrigin, ResolvedVerifyPackConfig } from '../types.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import {
-  changedPathsWithPreviousNames, runFeatureBaseline, runFeatureDrivers, type FeatureDriverEvidence, type FeatureDriverOptions, type FeatureDriverReport,
+  changedPathsWithPreviousNames, runFeatureBaseline, runFeatureDrivers,
+  type FeatureDriverEvidence, type FeatureDriverOptions, type FeatureDriverReport,
 } from './feature-driver.js';
 import { canonicalPath } from './verify.js';
 
