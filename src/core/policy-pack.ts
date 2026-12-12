@@ -1,11 +1,12 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
-  BlockedCommandRule, EnforcementLevel, LandingVerdictRule, ModelRequirementSelector, PackLayer, PackMatch, PackOrigin,
-  PatternCheckDefinition, PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifyTarget,
+  BlockedCommandRule, EnforcementLevel, FeatureMapEntry, LandingVerdictRule, ModelRequirementSelector, PackLayer, PackMatch, PackOrigin,
+  PatternCheckDefinition, PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifyDriverSpec, VerifyTarget,
   WithOrigin,
 } from '../types.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
+import { normalizeFeaturePath } from './feature-map.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
 
@@ -140,6 +141,63 @@ const repoRelativeDir: Validator = (value, field) => {
   if (!normalized.ok) throw new Error(`${field} is invalid: ${normalized.reason}`);
 };
 
+const featureCoveredPath: Validator = (value, field) => {
+  if (typeof value !== 'string') throw new Error(`${field} must be a non-empty string`);
+  const normalized = normalizeFeaturePath(value);
+  if (!normalized.ok) throw new Error(`${field} is invalid: ${normalized.reason}`);
+};
+
+const verifyCommand: Validator = (value, field) => {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${field} must be a non-empty string`);
+  if (value.includes('\0')) throw new Error(`${field} must not contain NUL bytes`);
+};
+
+function normalizeRepoRelativeGlob(value: string, field: string): string {
+  if (!value.trim()) throw new Error(`${field} must be a non-empty string`);
+  if (value.includes('\0')) throw new Error(`${field} must not contain NUL bytes`);
+  const trimmed = value.trim();
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//') || trimmed.startsWith('/') || trimmed.startsWith('\\')) {
+    throw new Error(`${field} must be a repository-relative glob`);
+  }
+  let normalized = trimmed.replaceAll('\\', '/');
+  while (normalized.startsWith('./')) normalized = normalized.slice(2);
+  if (/^[A-Za-z]:/.test(normalized)) throw new Error(`${field} must be a repository-relative glob`);
+  if (!normalized || normalized === '.') throw new Error(`${field} must not name the repository root`);
+  for (const segment of normalized.split('/')) {
+    if (!segment || segment === '.' || segment === '..') {
+      throw new Error(`${field} contains an invalid or escaping path segment`);
+    }
+  }
+  return normalized;
+}
+
+const repoRelativeGlob: Validator = (value, field) => {
+  if (typeof value !== 'string') throw new Error(`${field} must be a non-empty string`);
+  normalizeRepoRelativeGlob(value, field);
+};
+
+const verifyDriverList = arrayOf(object({
+  id: nonEmpty,
+  kind: oneOf('cli', 'web', 'api', 'mobile', 'custom'),
+  exercise: verifyCommand,
+}, {
+  start: verifyCommand,
+  diagnose: verifyCommand,
+  evidenceGlob: nonEmptyArrayOf(repoRelativeGlob),
+  teardown: verifyCommand,
+  timeoutMs: positiveInteger,
+  envTemplate: recordOf(string),
+}));
+
+const verifyFeatureMapList = arrayOf(object({
+  id: nonEmpty,
+  coveredFiles: nonEmptyArrayOf(featureCoveredPath),
+  driverId: nonEmpty,
+}, {
+  scenario: nonEmpty,
+  required: boolean,
+}));
+
 const modelRequirementSelector = object({
   source: oneOf('repository', 'pack'),
   id: nonEmpty,
@@ -199,6 +257,8 @@ const capabilityFields = {
     env: envVars,
     targets: verifyTargetList,
     surfaces: verifyTargetList,
+    drivers: verifyDriverList,
+    featureMap: verifyFeatureMapList,
   }),
   contract: object({}, { openApiSpec: nonEmpty, routeExtractor: nonEmpty }),
   workflows: arrayOf(object({
@@ -313,6 +373,19 @@ function normalizeCapabilitiesRecord(raw: Record<string, unknown>): Record<strin
   return next ?? raw;
 }
 
+function assertUniqueIds(values: readonly { id: string }[] | undefined, field: string, label: string): void {
+  const seen = new Set<string>();
+  for (const value of values ?? []) {
+    if (seen.has(value.id)) throw new Error(`${field} contains duplicate ${label} id "${value.id}"`);
+    seen.add(value.id);
+  }
+}
+
+function validateVerifyDeclarations(raw: PolicyPackCapabilities, field: string): void {
+  assertUniqueIds(raw.verify?.drivers, `${field}.verify.drivers`, 'driver');
+  assertUniqueIds(raw.verify?.featureMap, `${field}.verify.featureMap`, 'feature map');
+}
+
 export function assertPolicyPackCapabilities(
   raw: unknown,
   field: string,
@@ -320,6 +393,7 @@ export function assertPolicyPackCapabilities(
 ): asserts raw is PolicyPackCapabilities {
   if (isRecord(raw)) assertNoAliasConflicts(raw, field);
   validateCapabilities(raw, field, additionalFields);
+  validateVerifyDeclarations(raw as PolicyPackCapabilities, field);
 }
 
 export function normalizePolicyPackCapabilities(
@@ -474,6 +548,7 @@ export function validatePolicyPack(raw: unknown): PolicyPackManifest {
   validateManifest(raw, 'pack', []);
   const normalized = normalizeCapabilitiesRecord(raw);
   assertPolicyPack(normalized);
+  validateVerifyDeclarations(normalized, 'pack');
   for (const rule of normalized.guard?.blockedCommands ?? []) validateRegex(rule);
   for (const rule of normalized.filePatternChecks ?? []) validatePatternCheck(rule);
   return normalized;
@@ -717,6 +792,65 @@ function mergeVerifyTargets(
   return [...merged.values()];
 }
 
+function mergeVerifyDrivers(
+  before: readonly WithOrigin<VerifyDriverSpec>[] | undefined,
+  incoming: readonly VerifyDriverSpec[] | undefined,
+  origin: PackOrigin,
+): readonly WithOrigin<VerifyDriverSpec>[] | undefined {
+  if (incoming === undefined) return before;
+  const merged = new Map((before ?? []).map((driver) => [driver.id, driver]));
+  for (const driver of incoming) {
+    merged.set(driver.id, {
+      id: driver.id,
+      kind: driver.kind,
+      exercise: expandPackVars(driver.exercise, origin.packDir),
+      ...(driver.start === undefined ? {} : { start: expandPackVars(driver.start, origin.packDir) }),
+      ...(driver.diagnose === undefined ? {} : { diagnose: expandPackVars(driver.diagnose, origin.packDir) }),
+      ...(driver.evidenceGlob === undefined ? {} : {
+        evidenceGlob: driver.evidenceGlob.map((pattern, index) =>
+          normalizeRepoRelativeGlob(pattern, `pack.verify.drivers.${driver.id}.evidenceGlob[${index}]`)),
+      }),
+      ...(driver.teardown === undefined ? {} : { teardown: expandPackVars(driver.teardown, origin.packDir) }),
+      ...(driver.timeoutMs === undefined ? {} : { timeoutMs: driver.timeoutMs }),
+      ...(driver.envTemplate === undefined ? {} : { envTemplate: { ...driver.envTemplate } }),
+      origin,
+    });
+  }
+  return [...merged.values()];
+}
+
+function normalizeFeatureCoveredFiles(entry: FeatureMapEntry): readonly string[] {
+  const normalized = entry.coveredFiles.map((rawPath) => {
+    const path = normalizeFeaturePath(rawPath);
+    if (!path.ok) throw new Error(`pack.verify.featureMap entry "${entry.id}" has invalid coveredFiles path: ${path.reason}`);
+    return path.path;
+  });
+  return [...new Set(normalized)];
+}
+
+function mergeFeatureMapEntries(
+  before: readonly WithOrigin<FeatureMapEntry>[] | undefined,
+  incoming: readonly FeatureMapEntry[] | undefined,
+  origin: PackOrigin,
+): readonly WithOrigin<FeatureMapEntry>[] | undefined {
+  if (incoming === undefined) return before;
+  const merged = new Map((before ?? []).map((entry) => [entry.id, entry]));
+  for (const entry of incoming) {
+    merged.set(entry.id, { ...entry, coveredFiles: normalizeFeatureCoveredFiles(entry), origin });
+  }
+  return [...merged.values()];
+}
+
+function validateResolvedVerifyFeatureMap(verify: ResolvedPolicySet['verify']): void {
+  if (verify?.featureMap === undefined) return;
+  const driverIds = new Set((verify.drivers ?? []).map((driver) => driver.id));
+  for (const entry of verify.featureMap) {
+    if (!driverIds.has(entry.driverId)) {
+      throw new Error(`pack.verify.featureMap entry "${entry.id}" references unknown verify driver "${entry.driverId}". Declare the driver in verify.drivers.`);
+    }
+  }
+}
+
 function mergeRepositoryModelDirs(
   existing: readonly WithOrigin<{ readonly dir: string }>[],
   incoming: readonly string[] | undefined,
@@ -822,12 +956,22 @@ export function mergePolicyPacks(
       })), origin),
       tests: mergeTestModes(resolved.tests, manifest.tests, origin),
       ...(verify === undefined ? {} : { verify: {
-        ...resolved.verify, ...verify, origin,
+        ...resolved.verify,
+        origin,
         ...(verify.config === undefined ? {} : { config: asset(verify.config) }),
         ...(verify.command === undefined ? {} : { command: expand(verify.command) }),
+        ...(verify.env === undefined ? {} : { env: verify.env }),
         ...(() => {
           const targets = mergeVerifyTargets(resolved.verify?.targets, verify.targets);
           return targets === undefined ? {} : { targets };
+        })(),
+        ...(() => {
+          const drivers = mergeVerifyDrivers(resolved.verify?.drivers, verify.drivers, origin);
+          return drivers === undefined ? {} : { drivers };
+        })(),
+        ...(() => {
+          const featureMap = mergeFeatureMapEntries(resolved.verify?.featureMap, verify.featureMap, origin);
+          return featureMap === undefined ? {} : { featureMap };
         })(),
       } }),
       ...(contract === undefined ? {} : { contract: {
@@ -846,6 +990,7 @@ export function mergePolicyPacks(
   }, base);
   for (const rule of merged.blockedCommands) validateRegex(rule);
   for (const rule of merged.patternChecks) validatePatternCheck(rule);
+  validateResolvedVerifyFeatureMap(merged.verify);
   const rules = [...merged.blockedCommands, ...merged.protectedPaths, ...merged.patternChecks, ...merged.reviewCriteria, ...merged.checks];
   const lockedRules = rules.filter((rule) => rule.enforce === 'locked').map((rule) => rule.id);
   const lockedModes = Object.entries(merged.tests)
@@ -888,6 +1033,24 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
         target.skill && `skill=${target.skill}`,
       ].filter(Boolean);
       return describe(parts.join(' '), verify);
+    }),
+    ...(verify.drivers ?? []).map((driver) => {
+      const parts = [
+        `driver ${driver.id}`,
+        `kind=${driver.kind}`,
+        `exercise=${driver.exercise}`,
+        driver.timeoutMs !== undefined && `timeoutMs=${driver.timeoutMs}`,
+      ].filter(Boolean);
+      return describe(parts.join(' '), driver);
+    }),
+    ...(verify.featureMap ?? []).map((entry) => {
+      const parts = [
+        `feature ${entry.id}`,
+        `driver=${entry.driverId}`,
+        `coveredFiles=${entry.coveredFiles.join(',')}`,
+        entry.required === true && 'required',
+      ].filter(Boolean);
+      return describe(parts.join(' '), entry);
     }),
   ].filter((line) => line !== undefined);
   const contractFields = contract === undefined ? [] : [
