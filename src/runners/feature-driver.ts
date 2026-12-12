@@ -6,7 +6,7 @@ import { join, posix, sep } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
 import { INEXACT_NUMBER, parseObservationJson } from '../core/observation-json.js';
-import { matchesProtectedPath } from '../core/policy-pack.js';
+import { matchesEvidencePath } from '../core/policy-pack.js';
 import type { FeatureMapEntry, TrustStatus, VerifyDriverSpec } from '../types.js';
 import { isInside } from './generic.js';
 import { canonicalPath } from './verify.js';
@@ -237,9 +237,8 @@ async function requiredArtifacts(
   const matched = new Set<string>();
   const absent: string[] = [];
   for (const glob of globs) {
-    // The shared matcher reads a backslash as a separator, so hide literal ones behind a byte no filename can hold.
-    const hits = files.filter((file) => file === glob
-      || matchesProtectedPath({ pattern: glob, matchMode: 'glob' }, file.replaceAll('\\', '\0')));
+    const pattern = glob.split(sep).join(posix.sep);
+    const hits = files.filter((file) => file === glob || matchesEvidencePath(pattern, file));
     if (hits.length === 0) absent.push(glob);
     for (const file of hits) matched.add(file);
   }

@@ -358,6 +358,45 @@ test('a literal backslash in a POSIX filename never stands in for a directory', 
   assert.deepEqual(nested?.artifacts.map(({ path }) => path), ['shots/page-1.html']);
 });
 
+test('artifact globs treat evidence paths as root-relative with literal backslashes', { skip: process.platform === 'win32' }, async () => {
+  const flat = `echo f > "$SVEGA_EVIDENCE_DIR"/'shots\\page-1.html'`;
+  const nested = 'mkdir "$SVEGA_EVIDENCE_DIR/shots" && echo n > "$SVEGA_EVIDENCE_DIR/shots/page-1.html"';
+  const driveLike = 'mkdir -p "$SVEGA_EVIDENCE_DIR/C:/shots" && echo d > "$SVEGA_EVIDENCE_DIR/C:/shots/page-1.html"';
+  const run = async (writes: readonly string[], glob: string) => {
+    const exercise = [...writes, `printf 'true' > "$SVEGA_OBSERVED_JSON"`].join(' && ');
+    const driver: VerifyDriverSpec = { id: 'd', kind: 'custom', exercise, evidenceGlob: [glob] };
+    return (await runOne(driver, { expected: { f: 'true' } })).evidence;
+  };
+  const matched: readonly (readonly [readonly string[], string, string])[] = [
+    [[flat, nested], 'shots\\page-1.html', 'shots\\page-1.html'],
+    [[flat, nested], 'shots/page-[0-9].html', 'shots/page-1.html'],
+    [[flat], 'shots\\page-[0-9].html', 'shots\\page-1.html'],
+    [[flat], 'shots\\page-?.html', 'shots\\page-1.html'],
+    [[flat], 'shots[\\]page-1.html', 'shots\\page-1.html'],
+    [[flat], './shots*.html', 'shots\\page-1.html'],
+    [[driveLike], '**/page-[0-9].html', 'C:/shots/page-1.html'],
+    [[driveLike], 'C:/shots/page-[0-9].html', 'C:/shots/page-1.html'],
+  ];
+  for (const [writes, glob, path] of matched) {
+    const evidence = await run(writes, glob);
+    assert.equal(evidence?.status, 'pass', `${glob} ${JSON.stringify(evidence?.reasons)}`);
+    assert.deepEqual(evidence?.artifacts.map((artifact) => artifact.path), [path], glob);
+  }
+  const unmatched: readonly (readonly [readonly string[], string])[] = [
+    [[nested], 'shots\\page-1.html'],
+    [[nested], 'shots\\page-[0-9].html'],
+    [[flat], 'shots/page-[0-9].html'],
+    [[driveLike], 'page-[0-9].html'],
+    [[driveLike], 'shots/page-[0-9].html'],
+    [[flat], 'shots\\page-[\\-z].html'],
+  ];
+  for (const [writes, glob] of unmatched) {
+    const evidence = await run(writes, glob);
+    assert.deepEqual(evidence?.reasons, [`Required artifact is absent: ${glob}`], glob);
+    assert.deepEqual(evidence?.artifacts, [], glob);
+  }
+});
+
 test('failed teardown fails the feature and still reaps the service', async () => {
   const { evidence } = await runOne({
     ...web, id: 'd', exercise: mode('cli'), evidenceGlob: [], teardown: 'exit 7',
