@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
 import type { WorkStage, WorkStore } from './types.js';
@@ -40,6 +40,10 @@ const predicted: readonly Step<ModelState>[] = [
   { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
   { action: 'passChecks', state: { stage: 'checks-passed', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 0 } },
   { action: 'recordReviewFail(2)', state: { stage: 'in-progress', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1 } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 2, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1 } },
+  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: -1, failedVerdicts: 1 } },
+  { action: 'recordReviewPass(2)', state: { stage: 'review-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1 } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 3, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1 } },
 ];
 
 const stagesHoldingProof: ReadonlySet<WorkStage> = new Set<WorkStage>(['checks-passed', 'review-passed', 'merged']);
@@ -53,6 +57,30 @@ function project(model: ModelState): SavedState {
     reviewedHead: proof(model.verdictHeadSha),
     failedVerdicts: model.failedVerdicts,
   };
+}
+
+interface Divergence {
+  readonly index: number;
+  readonly action: string | undefined;
+  readonly expected: SavedState | undefined;
+  readonly actual: SavedState | undefined;
+}
+
+function firstDivergence(expected: readonly Step<SavedState>[], actual: readonly Step<SavedState>[]): Divergence | undefined {
+  for (let index = 0; index < Math.max(expected.length, actual.length); index++) {
+    const [want, got] = [expected[index], actual[index]];
+    if (!isDeepStrictEqual(want, got)) {
+      return { index, action: want?.action ?? got?.action, expected: want?.state, actual: got?.state };
+    }
+  }
+  return undefined;
+}
+
+function breakFrom(index: number, change: Partial<ModelState>): readonly Step<SavedState>[] {
+  return predicted.map(({ action, state }, position) => ({
+    action,
+    state: project(position < index ? state : { ...state, ...change }),
+  }));
 }
 
 function makeBugFixture(t: test.TestContext) {
@@ -131,24 +159,24 @@ function makeBugFixture(t: test.TestContext) {
     });
   };
 
-  const commit = (source: string) => {
+  const commit = (file: string, source: string) => {
     const worktree = savedItem().binding.worktreeRoot;
-    writeFileSync(join(worktree, 'total.js'), source);
-    git(worktree, 'commit', '-am', 'change total');
+    writeFileSync(join(worktree, file), source);
+    git(worktree, 'commit', '-am', `change ${file}`);
     heads.push(git(worktree, 'rev-parse', 'HEAD'));
   };
 
   return { svega, observe, commit, trace };
 }
 
-test('saved task states follow the lifecycle model through a failed independent review', async (t) => {
+test('saved task states follow the lifecycle model through failed review, retry, pass and a stale head', async (t) => {
   const fx = makeBugFixture(t);
 
   await fx.svega('task', 'add', 'Total counts items', '--bug', '--owner', 'implementer');
   fx.observe('init');
   await fx.svega('task', 'reproduce', 'task-1', '--', process.execPath, '--test', 'total.test.js');
   fx.observe('recordRepro');
-  fx.commit('exports.total = (items) => items.reduce((sum, price) => sum + price, 0);\n');
+  fx.commit('total.js', 'exports.total = (items) => items.reduce((sum, price) => sum + price, 0);\n');
   await fx.svega('task', 'status');
   fx.observe('commitChange');
   await fx.svega('task', 'run-checks', 'task-1');
@@ -156,5 +184,34 @@ test('saved task states follow the lifecycle model through a failed independent 
   await fx.svega('task', 'record-review', 'task-1', '--fail', '--by', 'reviewer', '--evidence', 'empty list untested');
   fx.observe('recordReviewFail(2)');
 
-  assert.deepEqual(fx.trace, predicted.map(({ action, state }) => ({ action, state: project(state) })));
+  fx.commit('total.test.js', [
+    "const assert = require('node:assert/strict');",
+    "const { total } = require('./total.js');",
+    "require('node:test')('sums item prices', () => assert.equal(total([2, 3]), 5));",
+    "require('node:test')('an empty list totals zero', () => assert.equal(total([]), 0));",
+    '',
+  ].join('\n'));
+  await fx.svega('task', 'status');
+  fx.observe('commitChange');
+  await fx.svega('task', 'run-checks', 'task-1');
+  fx.observe('passChecks');
+  await fx.svega('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'empty list returns 0');
+  fx.observe('recordReviewPass(2)');
+  fx.commit('total.js', 'exports.total = (items) => items.reduce((sum, { price }) => sum + price, 0);\n');
+  await fx.svega('task', 'status');
+  fx.observe('commitChange');
+
+  assert.deepEqual(firstDivergence(breakFrom(0, {}), fx.trace), undefined);
+
+  const reviewSurvivesCommit = firstDivergence(breakFrom(8, { stage: 'review-passed' }), fx.trace);
+  assert.deepEqual(reviewSurvivesCommit, {
+    index: 8,
+    action: 'commitChange',
+    expected: { stage: 'review-passed', head: 3, checkedHead: 2, reviewedHead: 2, failedVerdicts: 1 },
+    actual: { stage: 'in-progress', head: 3, checkedHead: null, reviewedHead: null, failedVerdicts: 1 },
+  });
+
+  const failureNotCounted = firstDivergence(breakFrom(4, { failedVerdicts: 0 }), fx.trace);
+  assert.equal(failureNotCounted?.index, 4);
+  assert.equal(failureNotCounted?.action, 'recordReviewFail(2)');
 });
