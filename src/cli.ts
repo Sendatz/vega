@@ -2782,7 +2782,7 @@ function candidateVerdict(
   const atHead = taskReviews.filter(({ record, verdict }) => record.headSha === headSha
     && (record.decision === 'fail' || verdict?.headSha === headSha));
   if (atHead.length > 0) return atHead.length === 1 ? atHead[0]?.record : undefined;
-  const earlier = taskReviews.filter(({ verdict }) => verdict !== undefined);
+  const earlier = taskReviews.filter(({ record, verdict }) => verdict !== undefined && record.headSha !== headSha);
   return findVerdict(direct, pr) ?? (earlier.length === 1 ? earlier[0]?.record : undefined);
 }
 
