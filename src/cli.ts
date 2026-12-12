@@ -403,7 +403,7 @@ const commands = {
     usage: 'record-review --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>]\n'
       + '       svega pr check-review --pr <ref> [--base <ref>] [--head <ref>]\n'
       + '       svega pr verify-features --pr <n> --by <verifierId> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
-      + '       svega pr check-features --pr <n> --mode enforce [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
+      + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
@@ -3105,7 +3105,7 @@ function featureArguments(args: Invocation): number {
 
 async function checkFeatures(args: Invocation): Promise<number> {
   const prNumber = featureArguments(args);
-  const mode = choose(required(args.value('mode'), '--mode'), ['enforce'], '--mode');
+  const mode = choose(required(args.value('mode'), '--mode'), ['shadow', 'enforce'], '--mode');
   let report: Record<string, unknown> & { readonly eligible: boolean; readonly reasons: readonly string[] };
   try {
     report = await unattendedEligibility(args, prNumber);
@@ -3115,7 +3115,7 @@ async function checkFeatures(args: Invocation): Promise<number> {
   args.print({ mode, ...report }, report.eligible
     ? `PR ${prNumber} is eligible for unattended handling.`
     : `PR ${prNumber} is not eligible:\n${report.reasons.join('\n')}`);
-  return report.eligible ? 0 : 1;
+  return mode === 'shadow' || report.eligible ? 0 : 1;
 }
 
 async function verifyFeatures(args: Invocation): Promise<number> {
