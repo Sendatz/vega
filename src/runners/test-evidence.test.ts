@@ -201,3 +201,25 @@ test('duplicate consistent summaries do not multiply execution counts', () => {
     status: 'success', format: 'tap', total: 2, passed: 1, failed: 0, skipped: 1, cancelled: 0,
   });
 });
+
+test('counts a passing assertion named after a route but not a file-load result', () => {
+  const report = (name: string) => [
+    'TAP version 13',
+    `# Subtest: ${name}`,
+    `ok 1 - ${name}`,
+    '1..1',
+    '# tests 1',
+    '# suites 0',
+    '# pass 1',
+    '# fail 0',
+    '# cancelled 0',
+    '# skipped 0',
+    '# todo 0',
+    '',
+  ].join('\n');
+  const statusOfName = (name: string) => classifyTestExecution({ exitCode: 0, stdout: report(name), stderr: '' }).status;
+  assert.equal(statusOfName('GET /health'), 'success');
+  for (const name of ['no-assertion.mjs', 'test/no-assertion.mjs', '/repo/test/empty.test.js', 'test\\empty.test.ts']) {
+    assert.equal(statusOfName(name), 'unknown', name);
+  }
+});
