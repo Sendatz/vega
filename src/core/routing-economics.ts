@@ -160,17 +160,24 @@ function compareTier(a: Candidate, b: Candidate): number {
   return tierRank[a.target.costTier ?? 'medium'] - tierRank[b.target.costTier ?? 'medium'];
 }
 
+function completeAverageCost(economics: ModelEconomicsSummary | undefined): number | undefined {
+  return economics && economics.costSampleCount > 0 && economics.costSampleCount === economics.totalRuns
+    ? economics.averageCostUsd : undefined;
+}
+
 function compareCost(a: MeasuredCandidate, b: MeasuredCandidate): number {
-  const aPriced = a.economics.costSampleCount > 0;
-  const bPriced = b.economics.costSampleCount > 0;
-  if (aPriced && bPriced) return a.economics.averageCostUsd - b.economics.averageCostUsd;
+  const aCost = completeAverageCost(a.economics);
+  const bCost = completeAverageCost(b.economics);
+  const aPriced = aCost !== undefined;
+  const bPriced = bCost !== undefined;
+  if (aPriced && bPriced) return aCost - bCost;
   if (aPriced !== bPriced) return aPriced ? -1 : 1;
   return b.economics.passRate - a.economics.passRate || compareText(a.target.id, b.target.id);
 }
 
 function compareMeasuredCost(a: Candidate, b: Candidate): number {
-  const aCost = a.economics && a.economics.costSampleCount > 0 ? a.economics.averageCostUsd : undefined;
-  const bCost = b.economics && b.economics.costSampleCount > 0 ? b.economics.averageCostUsd : undefined;
+  const aCost = completeAverageCost(a.economics);
+  const bCost = completeAverageCost(b.economics);
   if (aCost !== undefined && bCost !== undefined && aCost !== bCost) return aCost - bCost;
   if ((aCost === undefined) !== (bCost === undefined)) return aCost === undefined ? 1 : -1;
   return compareText(a.target.id, b.target.id);

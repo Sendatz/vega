@@ -282,3 +282,18 @@ test('summarizeActualModels reports priced and unpriced runs per actual model, n
     { model: null, totalRuns: 2, passedRuns: 2, failedRuns: 0, pricedRuns: 0, unpricedRuns: 2, pricedCostUsd: null, totalCostUsd: null },
   ]);
 });
+
+test('recommendTargetForTask does not rank a partially priced target as a measured saving', () => {
+  const partial: AgentTarget = { id: 'a-partial', harness: 'claude' };
+  const complete: AgentTarget = { id: 'b-complete', harness: 'codex' };
+  const samples = [
+    sample('partial-1', partial.id, { costUsd: 0.01 }),
+    sample('partial-2', partial.id),
+    sample('partial-3', partial.id),
+    ...runs(complete.id, 3, 0, 5),
+  ];
+
+  for (const candidates of [[partial, complete], [complete, partial]]) {
+    assert.deepEqual(recommend(samples, candidates), ['b-complete', 'lowest-cost-qualified']);
+  }
+});
