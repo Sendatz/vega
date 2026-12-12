@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { classifyTestExecution } from './test-evidence.js';
 
 const tap = (counts: { tests: number; pass: number; fail?: number; skipped?: number; cancelled?: number; todo?: number }) => [
@@ -402,4 +402,16 @@ test('does not count a Node 22 spec suite closing line as a file load or a test'
   assert.equal(node22(...todoSuite, ...totals('ℹ', 1, 2, 1, 0)), 'success');
   assert.equal(node22(...skipped, ...fileLoad, ...totals('ℹ', 2, 2, 1, 1)), 'unknown');
   assert.equal(node22(...skipped, ...laterEmpty, ...totals('ℹ', 2, 3, 1, 1)), 'unknown');
+});
+
+const specStatusWithFiles = (context: TestContext, files: readonly string[], lines: readonly string[]) => {
+  const root = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const file of files) writeFileSync(join(root, file), '');
+  return classifyTestExecution({ exitCode: 0, stdout: lines.join('\n'), stderr: '', workspace: { cwd: root, root } }).status;
+};
+
+test('keeps timing-like text inside a Node 22 spec file load name', (context) => {
+  const file = ' load (10ms) #1 ';
+  assert.equal(specStatusWithFiles(context, [file], [`✔ ${file} (27.980791ms)`, ...totals('ℹ', 1, 0, 1, 0)]), 'unknown');
 });
