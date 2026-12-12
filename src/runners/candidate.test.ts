@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -281,3 +281,23 @@ test('keeps global hooks away from Git run by the callback', async (t) => {
   assert.equal(await readFile(join(repo, '.git', 'config'), 'utf8'), sourceConfig);
   assert.equal(await readFile(globalConfig, 'utf8'), `[core]\n\thooksPath = ${hooks}\n`);
 });
+
+for (const name of ['line\nbreak', 'carriage\rreturn', 'back\\slash\\n', '"quoted"', 'spaced dir ', 'ユニコード']) {
+  test(`reads source objects from a checkout path containing ${JSON.stringify(name)}`, async (t) => {
+    const { root, repo, input, base, head } = await fixture(t);
+    const renamed = join(root, name);
+    await rename(repo, renamed);
+    const linked = join(root, `linked ${name}`);
+    git(renamed, 'worktree', 'add', '-q', '--detach', linked, head);
+    const local = await commit(linked, { 'local.txt': 'l\n' });
+    for (const repoRoot of [renamed, linked]) {
+      await withCandidate({ ...input, repoRoot, headSha: local }, async (c) => {
+        assert.equal(git(c.repoRoot, 'rev-parse', 'HEAD'), local);
+        assert.equal(git(c.repoRoot, 'cat-file', 'blob', `${base}:a.txt`), 'a');
+        git(c.repoRoot, 'fsck', '--connectivity-only');
+      });
+    }
+    await rejectsWithoutUse({ ...input, repoRoot: renamed, headSha: '0'.repeat(base.length) }, /commit/);
+    assert.equal(git(renamed, 'status', '--porcelain'), '');
+  });
+}
