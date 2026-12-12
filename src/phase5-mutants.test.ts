@@ -278,7 +278,12 @@ test('Phase 5 init and install link every skill and install hooks without MCP re
   await json(['init']);
   await checkSkillLinks(join(claude, 'skills'));
   await checkSkillLinks(shared);
-  assert.match(await readFile(join(claude, 'settings.json'), 'utf8'), /PreToolUse[\s\S]*svega hook claude/);
+  const bin = join(project, 'bin', 'svega');
+  const word = /^[\w./-]+$/.test(bin) ? bin : `'${bin.replaceAll("'", `'"'"'`)}'`;
+  const settings = record(JSON.parse(await readFile(join(claude, 'settings.json'), 'utf8')));
+  const preToolUse = record(settings.hooks).PreToolUse;
+  assert.ok(Array.isArray(preToolUse));
+  assert.deepEqual(preToolUse.flatMap((group) => record(group).hooks), [{ type: 'command', command: `${word} hook claude` }]);
   await checkZeroMcp();
 
   await json(['install', '--harness', 'all']);
