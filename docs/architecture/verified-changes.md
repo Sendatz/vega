@@ -221,6 +221,7 @@ pinned=(--pr "$SVEGA_PR_NUMBER" --base "$base" --head "$SVEGA_PR_HEAD_SHA")
 svega pr check-review "${pinned[@]}"
 head="$(git rev-parse --verify HEAD)"
 issued=0
+assert_live_head
 verification="$(svega pr verify-features "${pinned[@]}" --by "$VERIFIER_ID" --trunk "$trunk" --json)" || issued=$?
 printf '%s\n' "$verification"
 assert_live_head
@@ -248,6 +249,7 @@ if [ "${VEGA_ENFORCE:-0}" = 1 ]; then
   fi
   assert_live_head
   svega pr check-features "${pinned[@]}" --mode enforce --trunk "$trunk"
+  assert_live_head
   svega pr check-merge "${pinned[@]}" --risk-auto --trunk "$trunk"
 fi
 ```
