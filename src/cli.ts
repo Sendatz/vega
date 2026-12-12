@@ -2704,10 +2704,16 @@ async function assertCheckoutMatchesPolicyHead(root: string, headSha: string): P
   }
 }
 
+async function repositoryPolicy(args: Invocation, root: string) {
+  const repo = await repository(args, root);
+  return { repo, resolved: await resolvePolicy(args, repo) };
+}
+
 async function verdictPatch(
   args: Invocation,
   { root, repoCommonDir, legacy }: Awaited<ReturnType<typeof autopilotState>>,
-  { trunk, mission, recordedPolicyHash, legacyRoots = [] }: {
+  { trunk, mission, recordedPolicyHash, legacyRoots = [], snapshot }: {
+    snapshot?: Awaited<ReturnType<typeof repositoryPolicy>>;
     trunk?: string;
     mission?: { headSha: string; baseSha: string; treeSha: string } | undefined;
     recordedPolicyHash?: string | undefined;
@@ -2726,9 +2732,9 @@ async function verdictPatch(
     const treeSha = (await execGit(root, ['rev-parse', `${headSha}^{tree}`])).trim();
     if (treeSha !== mission.treeSha) throw new Error('The finalized mission commit does not match the gated mission tree');
   }
-  const [patchId, gateLoosening, deltaFingerprint, { policy, entries }] = await Promise.all([
+  const [patchId, gateLoosening, deltaFingerprint, { resolved: { policy, entries } }] = await Promise.all([
     computeGitPatchId(root, baseSha, headSha), detectGateLoosening(root, baseSha, headSha),
-    computeDeltaFingerprint(root, baseSha, headSha), repository(args, root).then((repo) => resolvePolicy(args, repo)),
+    computeDeltaFingerprint(root, baseSha, headSha), snapshot ?? repositoryPolicy(args, root),
   ]);
   const checkoutPolicy = entries.some(({ packDir }) => packDir === root);
   const hashAt = (packDir: string) => computeConfigHash(packDir === root ? policy
@@ -3244,7 +3250,9 @@ async function reviewedCandidate(
   assertReviewedVerifier(credentials, record, caller);
 
   const trunk = await trunkSha(root, args.value('trunk'));
-  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots });
+  await assertCheckoutMatchesPolicyHead(root, await resolveCommit(root, args.value('head') ?? 'HEAD'));
+  const snapshot = await repositoryPolicy(args, root);
+  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, snapshot });
   const checkedOutSha = await resolveCommit(root, 'HEAD');
   if (checkedOutSha !== patch.headSha) throw new Error(`Check out ${patch.headSha} before verifying features.`);
   assertExpectedSource(args.env, prNumber, checkedOutSha, record.headSha);
@@ -3264,8 +3272,7 @@ async function reviewedCandidate(
   });
   if (impact.action !== 'merge') throw new Error(`The review is not current (${impact.action}): ${impact.reasons.join(' ')}`);
 
-  const repo = await repository(args, root);
-  const resolved = await resolvePolicy(args, repo);
+  const { repo, resolved } = snapshot;
   const cacheRoot = join(dirname(evidenceDir), 'features');
   await assertOutsideWorktree(root, cacheRoot);
   return {
