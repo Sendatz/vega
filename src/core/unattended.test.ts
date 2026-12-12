@@ -120,3 +120,34 @@ for (const [name, change, reasons] of malformed) {
     assert.deepEqual(decideUnattended(Object.assign({ ...good }, change)), { eligible: false, reasons });
   });
 }
+
+const badTreeIds: readonly (readonly [string, unknown])[] = [
+  ['null sha1 tree id', '0'.repeat(40)],
+  ['null sha256 tree id', '0'.repeat(64)],
+  ['tree id wrapped in a list', ['a'.repeat(40)]],
+  ['tree id with a string conversion', { toString: () => 'a'.repeat(40) }],
+  ['numeric tree id', 1],
+  ['missing tree id', undefined],
+  ['tree id with a trailing newline', `${'a'.repeat(40)}\n`],
+  ['padded tree id', ` ${'a'.repeat(40)}`],
+];
+
+for (const [name, candidateTreeSha] of badTreeIds) {
+  test(`denies ${name}`, () => {
+    const input = Object.assign({ ...good }, { candidateTreeSha });
+    assert.deepEqual(decideUnattended(input), { eligible: false, reasons: ['invalid-tree-sha'] });
+  });
+}
+
+const mixedCase: readonly (readonly [string, string])[] = [
+  ['uppercase', 'A'.repeat(40)],
+  ['mixed-case', 'aA'.repeat(20)],
+];
+
+for (const [name, candidateTreeSha] of mixedCase) {
+  test(`samples a tree id in ${name} like its lowercase form`, () => {
+    const input = { ...good, candidateTreeSha };
+    assert.deepEqual(decideUnattended({ ...input, samplePercent: 40 }), { eligible: true, reasons: [] });
+    assert.deepEqual(decideUnattended({ ...input, samplePercent: 41 }), { eligible: false, reasons: ['sampled-for-review'] });
+  });
+}

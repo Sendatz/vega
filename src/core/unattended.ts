@@ -33,7 +33,10 @@ export interface UnattendedDecision {
   readonly reasons: readonly UnattendedReason[];
 }
 
-const fullObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const fullObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const nullObjectId = /^0+$/;
+
+const isObjectId = (id: unknown): id is string => typeof id === 'string' && fullObjectId.test(id) && !nullObjectId.test(id);
 
 const isFeatureId = (id: unknown): id is string => typeof id === 'string' && id !== '' && id === id.trim();
 
@@ -58,13 +61,13 @@ export function decideUnattended(input: UnattendedInput): UnattendedDecision {
     [held.includes('*') || required.some((id) => held.includes(id)), 'feature-held'],
     [required.some((id) => !covered.includes(id)), 'feature-uncovered'],
     [!Array.isArray(uncoveredPaths) || uncoveredPaths.length > 0, 'path-uncovered'],
-    [!fullObjectId.test(input.candidateTreeSha), 'invalid-tree-sha'],
+    [!isObjectId(input.candidateTreeSha), 'invalid-tree-sha'],
     [!Number.isInteger(samplePercent) || samplePercent < 0 || samplePercent > 100, 'invalid-sample-percent'],
   ];
   const reasons = checks.filter(([denied]) => denied).map(([, reason]) => reason);
   if (reasons.length > 0) return { eligible: false, reasons };
 
-  const seed = JSON.stringify([input.candidateTreeSha, [...input.requiredFeatures].sort()]);
+  const seed = JSON.stringify([input.candidateTreeSha.toLowerCase(), [...input.requiredFeatures].sort()]);
   const bucket = createHash('sha256').update(seed).digest().readUInt32BE(0) % 100;
   if (bucket < samplePercent) return { eligible: false, reasons: ['sampled-for-review'] };
   return { eligible: true, reasons: [] };
