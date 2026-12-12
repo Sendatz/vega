@@ -151,3 +151,25 @@ for (const [name, candidateTreeSha] of mixedCase) {
     assert.deepEqual(decideUnattended({ ...input, samplePercent: 41 }), { eligible: false, reasons: ['sampled-for-review'] });
   });
 }
+
+const spellings: readonly string[] = [
+  '520432ae8af42b688c5fadddec766d47b23e2323',
+  '520432AE8AF42B688C5FADDDEC766D47B23E2323',
+  '520432aE8Af42B688C5FaDdDeC766D47b23E2323',
+];
+const canonicalThreshold: readonly (readonly [number, boolean])[] = [
+  [48, true],
+  [53, true],
+  [54, false],
+];
+
+for (const [samplePercent, eligible] of canonicalThreshold) {
+  test(`samples every spelling of one tree at its canonical bucket, percent ${samplePercent}`, () => {
+    const features = ['docs'];
+    const input = { ...good, requiredFeatures: features, coveredFeatures: features, allowedFeatures: features, samplePercent };
+    assert.deepEqual(
+      spellings.map((candidateTreeSha) => decideUnattended({ ...input, candidateTreeSha }).eligible),
+      spellings.map(() => eligible),
+    );
+  });
+}
