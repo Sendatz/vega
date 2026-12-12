@@ -200,3 +200,24 @@ test('inline import types are one dependency edge: forbidden fails and permitted
   assert.deepEqual(permitted.findings, []);
   assert.deepEqual(permitted.modules.map((entry) => [entry.id, entry.dependsOn]), [['core', []], ['ui', ['core']]]);
 });
+
+test('a retired public reexport imported under an alias is blocked and its replacement passes', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'impl', root: 'src/impl', allow: [] },
+      { id: 'api', root: 'src/api', allow: ['impl'] },
+      { id: 'view', root: 'src/view', allow: ['api'] },
+    ],
+    retired: [{ module: 'api', export: 'legacyApi', replacement: 'modernApi' }],
+  });
+  const audit = (imported: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/impl/types.ts', 'export const shared = 3;\n'],
+    ['src/api/index.ts', "export { shared as legacyApi, shared as modernApi } from '../impl/types.js';\n"],
+    ['src/view/use.ts', `import { ${imported} as value } from '../api/index.js';\nexport const myValue = value;\n`],
+  ]), policy);
+
+  const retired = audit('legacyApi');
+  assert.deepEqual(retired.findings.map((finding) => [finding.ruleId, finding.file]), [['architecture/retired-import', 'src/view/use.ts']]);
+  assert.deepEqual(retired.migrationPreview.map((edit) => edit.newText), ['modernApi as value']);
+  assert.deepEqual(audit('modernApi').findings, []);
+});

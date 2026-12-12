@@ -513,22 +513,25 @@ interface Definition {
   readonly name: string;
 }
 
-function resolveDefinition(
+function resolveExportChain(
   facts: ReadonlyMap<string, FileFacts>,
   file: string,
   name: string,
   seen = new Set<string>(),
-): Definition | undefined {
+): readonly [...Definition[], Definition] | undefined {
   const key = `${file}\0${name}`;
   if (seen.has(key)) return undefined;
   seen.add(key);
   const fileFacts = facts.get(file);
   const entry = fileFacts?.exports.get(name);
-  if (entry?.from !== undefined) return resolveDefinition(facts, entry.from.target, entry.from.imported, seen);
-  if (entry !== undefined) return { file, name };
+  if (entry?.from !== undefined) {
+    const rest = resolveExportChain(facts, entry.from.target, entry.from.imported, seen);
+    return rest === undefined ? undefined : [{ file, name }, ...rest];
+  }
+  if (entry !== undefined) return [{ file, name }];
   if (name === 'default') return undefined;
   for (const star of fileFacts?.stars ?? []) {
-    const found = resolveDefinition(facts, star, name, seen);
+    const found = resolveExportChain(facts, star, name, seen);
     if (found !== undefined) return found;
   }
   return undefined;
@@ -561,12 +564,14 @@ function detectViolations(
         });
       }
       for (const bound of dependency.bindings) {
-        const definition = resolveDefinition(facts, dependency.target, bound.imported) ?? { file: dependency.target, name: bound.imported };
-        const definer = moduleOf(policy, definition.file);
-        const entry = definer === undefined ? undefined : retired.get(`${definer.id}\0${definition.name}`);
-        if (entry === undefined || definer?.id === owner?.id) continue;
+        const chain = resolveExportChain(facts, dependency.target, bound.imported) ?? [{ file: dependency.target, name: bound.imported }];
+        const entry = chain.map((site) => {
+          const module = moduleOf(policy, site.file);
+          return module === undefined || module.id === owner?.id ? undefined : retired.get(`${module.id}\0${site.name}`);
+        }).find((match) => match !== undefined);
+        if (entry === undefined) continue;
         const supplied = identifierPattern.test(entry.replacement)
-          && resolveDefinition(facts, dependency.target, entry.replacement) !== undefined;
+          && resolveExportChain(facts, dependency.target, entry.replacement) !== undefined;
         findings.push({
           ruleId: 'architecture/retired-import',
           file,
@@ -596,7 +601,7 @@ function referencedExports(facts: ReadonlyMap<string, FileFacts>): { names: Set<
     for (const dependency of fileFacts.dependencies) {
       if (dependency.wholeFile) files.add(dependency.target);
       for (const bound of dependency.bindings) {
-        const definition = resolveDefinition(facts, dependency.target, bound.imported);
+        const definition = resolveExportChain(facts, dependency.target, bound.imported)?.at(-1);
         if (definition !== undefined) names.add(`${definition.file}\0${definition.name}`);
       }
     }
