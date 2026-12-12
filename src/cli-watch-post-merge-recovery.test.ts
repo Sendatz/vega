@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+const signingKeys = {
+  SVEGA_SIGNING_KEY: 'owner-secret', SVEGA_VERIFIER_SIGNING_KEY: 'verifier-secret', SVEGA_ROOT_SIGNING_KEY: 'root-secret',
+};
+
+const driver = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const [spawnLog, path] = process.argv.slice(2);
+const keys = Object.keys(process.env).filter((name) => name.endsWith('SIGNING_KEY'));
+appendFileSync(spawnLog, [process.env.SVEGA_FEATURE_ID, process.env.SVEGA_HEAD_SHA, ...keys].join(' ') + '\\n');
+const state = readFileSync(process.env.SVEGA_REPO_ROOT + '/' + path, 'utf8').trim();
+writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state }));
+`;
+
+interface Feature { readonly id: string; readonly status?: string }
+
+interface Report {
+  readonly mergeCommitSha?: string;
+  readonly verdict?: { readonly status: string; readonly failedChecks: readonly string[] };
+  readonly features?: {
+    readonly status: string;
+    readonly reasons: readonly string[];
+    readonly selected: readonly string[];
+    readonly regressed: readonly string[];
+    readonly unproven: readonly string[];
+    readonly unscoped: boolean;
+  };
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+function commit(repo: string, files: Readonly<Record<string, string>>, message: string): string {
+  writeFiles(repo, files);
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', message);
+  return git(repo, 'rev-parse', 'HEAD');
+}
+
+interface FixtureOptions {
+  readonly change?: Readonly<Record<string, string>>;
+  readonly features?: readonly Feature[];
+  readonly trusted?: boolean;
+}
+
+async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'svega-post-merge-recovery-')));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const [repo, home, bin, pack, cache] = ['repo', 'home', 'bin', 'pack', 'cache'].map((name) => join(parent, name)) as [
+    string, string, string, string, string,
+  ];
+  const spawnLog = join(parent, 'spawns.log');
+  const ghLog = join(parent, 'gh.log');
+  const ghState = join(parent, 'gh.json');
+  for (const dir of [repo, home, bin]) mkdirSync(dir);
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 'Test User');
+  git(repo, 'config', 'user.email', 'test@example.com');
+  commit(repo, { 'app/state.txt': 'ready\n', 'search/state.txt': 'ready\n', 'README.md': 'readme\n' }, 'init');
+  git(repo, 'checkout', '-q', '-b', 'feature');
+  const change = options.change ?? { 'app/state.txt': 'fixed\n' };
+  commit(repo, change, 'change');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'feature');
+  const mergeSha = git(repo, 'rev-parse', 'HEAD');
+
+  const features = options.features ?? [{ id: 'app' }, { id: 'search' }];
+  writeFiles(pack, {
+    'svega-pack.json': JSON.stringify({
+      version: 1, id: 'fixture-features', name: 'fixture-features', scope: 'project',
+      verify: {
+        drivers: features.map(({ id }) => ({
+          id, kind: 'cli',
+          exercise: `${JSON.stringify(process.execPath)} "\${packDir}/drive.mjs" ${JSON.stringify(spawnLog)} ${id}/state.txt`,
+          envTemplate: { SVEGA_EXPECTED_JSON: '{"state":"fixed"}' },
+        })),
+        featureMap: features.map(({ id }) => ({ id, coveredFiles: [id], driverId: id, required: true })),
+      },
+    }),
+    'drive.mjs': driver,
+  });
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const keys = Object.keys(process.env).filter((name) => name.endsWith('SIGNING_KEY'));
+fs.appendFileSync(${JSON.stringify(ghLog)}, [...args, ...keys].join(' ') + '\\n');
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(ghState)}, 'utf8'));
+if (args[0] === 'pr') process.stdout.write(JSON.stringify(state.pr));
+else if (args[0] === 'repo') process.stdout.write(JSON.stringify({ nameWithOwner: 'owner/repo' }));
+else process.stdout.write(JSON.stringify(state.checks) + '\\n');
+`, { mode: 0o755 });
+
+  const passed = { name: 'build', status: 'completed', conclusion: 'success' };
+  const gh = {
+    pr: { state: 'MERGED', mergeCommit: { oid: mergeSha }, baseRefName: 'main', changedFiles: Object.keys(change).length },
+    checks: [passed] as object[],
+  };
+  const setGh = (next: { readonly pr?: object; readonly checks?: readonly object[] } = {}) =>
+    writeFileSync(ghState, JSON.stringify({ pr: { ...gh.pr, ...next.pr }, checks: next.checks ?? gh.checks }));
+  setGh();
+
+  const env: NodeJS.ProcessEnv = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SVEGA_'))),
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: cache,
+    PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+    ...signingKeys,
+  };
+  const run = async (args: readonly string[], extra: NodeJS.ProcessEnv = {}) => {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env: { ...env, ...extra }, timeout: 120_000 },
+      );
+      return { code: 0, stdout, stderr };
+    } catch (error) {
+      const failed = error as { code?: number; stdout?: string; stderr?: string };
+      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
+    }
+  };
+  const registered = await run(['pack', 'register', pack, ...(options.trusted === false ? [] : ['--trust'])]);
+  assert.equal(registered.code, 0, registered.stderr);
+
+  const watch = async (...args: string[]) => {
+    const result = await run(['pr', 'watch-post-merge', '42', ...args, '--json']);
+    assert.notEqual(result.stdout, '', result.stderr);
+    return { code: result.code, ...(JSON.parse(result.stdout) as Report) };
+  };
+  const lines = (path: string) => existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n') : [];
+  return {
+    parent, repo, cache, pack, mergeSha, run, watch, setGh, passed,
+    spawns: () => lines(spawnLog), ghCalls: () => lines(ghLog),
+  };
+}
+
+const recheck = ['--expected-check', 'build', '--recheck-features'] as const;
+
+test('rechecks the merged commit instead of the current branch head and leaves the repository alone', async (t) => {
+  const task = await fixture(t);
+  commit(task.repo, { 'app/state.txt': 'changed again\n' }, 'later');
+  const observe = () => [
+    git(task.repo, 'rev-parse', 'HEAD'), git(task.repo, 'status', '--porcelain', '--untracked-files=all'),
+    git(task.repo, 'worktree', 'list', '--porcelain'), git(task.repo, 'for-each-ref'),
+  ];
+  const before = observe();
+  const gitFiles = () => readdirSync(join(task.repo, '.git'), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => `${join(entry.parentPath, entry.name)} ${readFileSync(join(entry.parentPath, entry.name), 'base64')}`)
+    .sort();
+  const stored = gitFiles();
+
+  const result = await task.watch(...recheck);
+  assert.deepEqual(gitFiles(), stored);
+
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.features?.status, 'passed');
+  assert.deepEqual(result.features.selected, ['app']);
+  assert.deepEqual(task.spawns(), [`app ${task.mergeSha}`]);
+  assert.ok(task.ghCalls().every((call) => !call.includes('SIGNING_KEY')), task.ghCalls().join('\n'));
+  assert.deepEqual(observe(), before);
+});
+
+test('reports a feature regression at the merged commit even when the branch head is fixed', async (t) => {
+  const task = await fixture(t, { change: { 'app/state.txt': 'broken\n' } });
+  commit(task.repo, { 'app/state.txt': 'fixed\n' }, 'later fix');
+
+  const result = await task.watch(...recheck);
+
+  assert.equal(result.code, 1);
+  assert.equal(result.features?.status, 'regressed');
+  assert.deepEqual(result.features.regressed, ['app']);
+  assert.equal(result.verdict?.status, 'healthy');
+});
+
+test('is not proven when the merge commit or its first parent cannot be read', async (t) => {
+  const task = await fixture(t);
+  for (const oid of ['b'.repeat(40), git(task.repo, 'rev-list', '--max-parents=0', 'HEAD')]) {
+    task.setGh({ pr: { mergeCommit: { oid } } });
+    const result = await task.watch(...recheck);
+    assert.equal(result.code, 1, oid);
+    assert.equal(result.features?.status, 'not-proven', oid);
+    assert.equal(result.features.unscoped, true, oid);
+  }
+  assert.deepEqual(task.spawns(), []);
+});
+
+test('is not proven when no required feature covers part of the first-parent diff', async (t) => {
+  const task = await fixture(t, { change: { 'app/state.txt': 'fixed\n', 'README.md': 'changed\n' } });
+
+  const result = await task.watch(...recheck);
+
+  assert.equal(result.code, 1);
+  assert.equal(result.features?.status, 'not-proven');
+  assert.equal(result.features.unscoped, true);
+  assert.match(result.features.reasons.join('\n'), /README\.md/);
+});
+
+test('is not proven when the first-parent diff is smaller than the pull request', async (t) => {
+  const task = await fixture(t);
+  task.setGh({ pr: { changedFiles: 2 } });
+
+  const result = await task.watch(...recheck);
+
+  assert.equal(result.code, 1);
+  assert.equal(result.features?.status, 'not-proven');
+  assert.equal(result.features.unscoped, true);
+});
+
+test('is not proven when the drivers are untrusted or the merged repository policy was never approved', async (t) => {
+  const untrusted = await fixture(t, { trusted: false });
+  const first = await untrusted.watch(...recheck);
+  assert.equal(first.code, 1);
+  assert.equal(first.features?.status, 'not-proven');
+  assert.deepEqual(first.features.unproven, ['app']);
+  assert.deepEqual(untrusted.spawns(), []);
+
+  const stale = await fixture(t, {
+    change: {
+      'app/state.txt': 'fixed\n',
+      '.svega.json': JSON.stringify({
+        verify: {
+          drivers: [{ id: 'own', kind: 'cli', exercise: 'true', envTemplate: { SVEGA_EXPECTED_JSON: '{}' } }],
+          featureMap: [{ id: 'own', coveredFiles: ['.svega.json'], driverId: 'own', required: true }],
+        },
+      }),
+    },
+  });
+  const second = await stale.watch(...recheck);
+  assert.equal(second.code, 1);
+  assert.equal(second.features?.status, 'not-proven');
+  assert.deepEqual(second.features.unproven, ['own'], second.features.reasons.join('\n'));
+  assert.match(second.features.reasons.join('\n'), /not trusted/);
+});
+
+test('does not accept the recheck flag on other pr actions', async (t) => {
+  const task = await fixture(t);
+  const result = await task.run(['pr', 'check-merge', '--pr', '42', '--recheck-features']);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /recheck-features/);
+});
