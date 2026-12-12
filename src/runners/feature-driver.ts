@@ -237,11 +237,30 @@ function globRegExp(glob: string): RegExp {
 }
 
 async function evidenceFiles(dir: string): Promise<readonly string[]> {
-  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true }).catch((error: unknown) => {
+    if (isErrno(error, 'ENOENT')) return [];
+    throw error;
+  });
   return entries
     .filter((entry) => entry.isFile())
     .map((entry) => posix.join(...join(entry.parentPath, entry.name).slice(dir.length + 1).split(sep)))
     .sort();
+}
+
+async function requiredArtifacts(
+  dir: string, globs: readonly string[],
+): Promise<{ readonly artifacts: readonly FeatureDriverArtifact[]; readonly absent: readonly string[] }> {
+  const files = await evidenceFiles(dir);
+  const matched = new Set<string>();
+  const absent: string[] = [];
+  for (const glob of globs) {
+    const matcher = globRegExp(glob);
+    const hits = files.filter((file) => matcher.test(file));
+    if (hits.length === 0) absent.push(glob);
+    for (const file of hits) matched.add(file);
+  }
+  const artifacts = await Promise.all([...matched].map(async (path) => ({ path, sha256: sha256(await readFile(join(dir, path))) })));
+  return { artifacts, absent };
 }
 
 function canonical(value: unknown): string {
@@ -323,7 +342,8 @@ async function runFeature(
   const exerciseEnv: NodeJS.ProcessEnv = { ...env, SVEGA_OBSERVED_JSON: observedPath };
   const reasons: string[] = [];
   const steps: MutableSteps = {};
-  const artifacts: FeatureDriverArtifact[] = [];
+  let artifacts: readonly FeatureDriverArtifact[] = [];
+  let exercised: readonly FeatureDriverArtifact[] = [];
   let observed: unknown;
   let service: RunningStep | undefined;
   const before = await worktreeState(options.repoRoot);
@@ -368,16 +388,7 @@ async function runFeature(
         if (canonical(observed) !== canonical(expected)) reasons.push('Observed JSON does not match the expected value.');
       }
     }
-    const files = await evidenceFiles(evidenceDir);
-    for (const glob of driver.evidenceGlob ?? []) {
-      const matcher = globRegExp(glob);
-      const matched = files.filter((file) => matcher.test(file));
-      if (matched.length === 0) reasons.push(`Required artifact is absent: ${glob}`);
-      for (const file of matched) {
-        if (artifacts.some((artifact) => artifact.path === file)) continue;
-        artifacts.push({ path: file, sha256: sha256(await readFile(join(evidenceDir, file))) });
-      }
-    }
+    exercised = (await requiredArtifacts(evidenceDir, driver.evidenceGlob ?? [])).artifacts;
   } catch (error) {
     reasons.push(`Driver run failed: ${message(error)}`);
   } finally {
@@ -392,6 +403,20 @@ async function runFeature(
       steps.start = (await service.stop()).evidence;
       const failure = serviceFailure(steps.start, endedEarly, driver.teardown !== undefined);
       if (failure !== undefined) reasons.push(failure);
+    }
+  }
+  if (steps.exercise !== undefined) {
+    try {
+      const final = await requiredArtifacts(evidenceDir, driver.evidenceGlob ?? []);
+      artifacts = final.artifacts;
+      for (const glob of final.absent) reasons.push(`Required artifact is absent: ${glob}`);
+      for (const { path, sha256: digest } of exercised) {
+        const kept = artifacts.find((artifact) => artifact.path === path);
+        if (kept === undefined) reasons.push(`Required artifact was removed after the exercise: ${path}`);
+        else if (kept.sha256 !== digest) reasons.push(`Required artifact changed after the exercise: ${path}`);
+      }
+    } catch (error) {
+      reasons.push(`Artifact check failed: ${message(error)}`);
     }
   }
   if (await worktreeState(options.repoRoot) !== before) reasons.push('Driver modified the target worktree.');
