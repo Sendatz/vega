@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { resolveRepoStateDir } from './core/cache.js';
+import { createWork, defaultWorkStorePath } from './core/work.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -139,6 +141,10 @@ interface Report {
   readonly bug?: boolean;
   readonly headSha?: string;
   readonly trunkSha?: string;
+  readonly requiredFeatures?: readonly string[];
+  readonly coveredFeatures?: readonly string[];
+  readonly uncoveredPaths?: readonly string[];
+  readonly receiptPath?: string;
 }
 
 const verify = ['pr', 'verify-features', '--pr', '7', '--by', 'reviewer'] as const;
@@ -179,4 +185,69 @@ test('G5a1 verify-features resolves the reviewed identity and declines anyone el
     assert.notEqual(rejected.code, 0, extra.join(' '));
     assert.equal(rejected.stdout, '', extra.join(' '));
   }
+});
+
+test('G5a2 verify-features issues a receipt from the reviewed checkout', async (t) => {
+  const task = await fixture(t);
+  const result = await task.report(verify);
+  assert.deepEqual(result.reasons, []);
+  assert.equal(result.code, 0);
+  assert.equal(result.valid, true);
+  assert.deepEqual([result.requiredFeatures, result.coveredFeatures, result.uncoveredPaths], [['app'], ['app'], []]);
+  assert.deepEqual(task.spawns(), ['fixed']);
+  assert.ok(result.receiptPath?.startsWith(join(task.cache, 'repos')), result.receiptPath);
+  assert.ok(existsSync(result.receiptPath ?? ''));
+  assert.equal(git(task.repo, 'status', '--porcelain', '--untracked-files=all'), '');
+  assert.deepEqual(task.ghCalls(), []);
+});
+
+test('G5a2 verify-features declines uncovered paths and a failing observation', async (t) => {
+  const uncovered = await fixture(t, { files: { ...appFiles, 'README.md': 'changed\n' } });
+  const missing = await uncovered.report(verify);
+  assert.equal(missing.code, 1);
+  assert.deepEqual(missing.reasons, ['No required feature covers: README.md']);
+  assert.deepEqual(uncovered.spawns(), []);
+
+  const wrong = await fixture(t, { files: { ...appFiles, 'src/app.txt': 'wrong\n' } });
+  const failed = await wrong.report(verify);
+  assert.equal(failed.code, 1);
+  assert.match(failed.reasons.join('\n'), /Observed JSON does not match/);
+  assert.equal(failed.receiptPath, undefined);
+});
+
+test('G5a2 verify-features spawns no driver from an unapproved repository overlay', async (t) => {
+  const overlay = JSON.stringify({
+    verify: { drivers: [{ id: 'cli', kind: 'cli', exercise: 'false', envTemplate: { SVEGA_EXPECTED_JSON: '{}' } }] },
+  });
+  const task = await fixture(t, { files: { ...appFiles, '.svega.json': overlay }, review: false });
+  await task.succeed(['pr', 'record-review', '--pr', '7', '--owner', 'builder', '--verifier', 'reviewer',
+    '--decision', 'pass', '--summary', 'reviewed', '--evidence', 'observed']);
+  const result = await task.report(verify);
+  assert.equal(result.code, 1);
+  assert.match(result.reasons.join('\n'), /Driver cli is not trusted/);
+  assert.deepEqual(task.spawns(), []);
+});
+
+test('G5a2 verify-features requires the before observation for a task-backed bug or an approved baseline', async (t) => {
+  const approved = await fixture(t, { envTemplate: { SVEGA_BEFORE_JSON: '{"state":"broken"}' } });
+  const reproduced = await approved.report(verify);
+  assert.deepEqual(reproduced.reasons, []);
+  assert.deepEqual(approved.spawns(), ['fixed', 'broken']);
+
+  const task = await fixture(t);
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const storePath = defaultWorkStorePath(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }));
+  const at = new Date().toISOString();
+  const item = createWork({
+    title: 'Fix app', kind: 'bug', ownerId: 'builder',
+    binding: { ownership: 'external', worktreeRoot: task.repo, branch: 'feature', baseRef: 'main', baseSha: git(task.repo, 'rev-parse', 'main') },
+  }, 'task-1', at);
+  writeFiles(dirname(storePath), {
+    [basename(storePath)]: JSON.stringify({ version: 1, updatedAt: at, nextSeq: 2, items: [{ ...item, pr: 7 }] }),
+  });
+  const bug = await task.report(verify);
+  assert.equal(bug.code, 1);
+  assert.equal(bug.bug, true);
+  assert.match(bug.reasons.join('\n'), /no approved before observation/);
+  assert.deepEqual(task.spawns(), []);
 });
