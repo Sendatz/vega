@@ -1,3 +1,5 @@
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { TestExecutionEvidence, TestExecutionFormat } from '../types.js';
 
 export interface TestExecutionInput {
@@ -5,7 +7,18 @@ export interface TestExecutionInput {
   readonly stdout: string;
   readonly stderr: string;
   readonly startupFailure?: string;
+  readonly workspace?: TestWorkspace;
 }
+
+export interface TestWorkspace {
+  readonly cwd: string;
+  readonly root: string;
+}
+
+type NamesFile = (name: string) => boolean;
+
+const MAX_FILE_PROBES = 256;
+const MAX_SYMLINK_HOPS = 8;
 
 interface CompleteCounts {
   readonly total: number;
@@ -80,18 +93,68 @@ function isFileFallbackName(name: string): boolean {
   return /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(name.trim());
 }
 
-function testPointName(raw: string): string | undefined {
-  if (/\s+#\s*(?:SKIP|TODO)\b/i.test(raw)) return undefined;
-  return raw.replace(/\s+#\s*(?:SKIP|TODO)\b.*$/i, '').trim();
+function isInside(root: string, path: string): boolean {
+  const fromRoot = relative(root, path);
+  return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`);
+}
+
+function isFileWithin(root: string, path: string): boolean {
+  let pending = relative(root, path).split(sep);
+  let current = root;
+  let hops = 0;
+  while (pending.length > 0) {
+    const next = join(current, pending.shift() ?? '');
+    if (!lstatSync(next).isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+    const target = resolve(current, readlinkSync(next));
+    hops += 1;
+    if (hops > MAX_SYMLINK_HOPS || !isInside(root, target)) return true;
+    pending = [...relative(root, target).split(sep), ...pending];
+    current = root;
+  }
+  return lstatSync(current).isFile();
+}
+
+// Node reports a file without assertions as a passing point named after its path, so a test or
+// spec suite named like a real file cannot be told apart and is not counted. A shell `cd` inside
+// the command is not followed.
+function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile {
+  if (workspace === undefined) return () => false;
+  const known = new Map<string, boolean>();
+  const probe = (name: string): boolean => {
+    try {
+      const path = resolve(workspace.cwd, name);
+      const root = [resolve(workspace.root), realpathSync(workspace.root)].find((entry) => isInside(entry, path));
+      return root !== undefined && isFileWithin(root, path);
+    } catch {
+      return false;
+    }
+  };
+  return (name) => {
+    const cached = known.get(name);
+    if (cached !== undefined) return cached;
+    if (known.size >= MAX_FILE_PROBES) return true;
+    const result = probe(name);
+    known.set(name, result);
+    return result;
+  };
+}
+
+const CONTROL_CHARACTERS: Readonly<Record<string, string>> = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+
+// Node prints control characters in a name as backslash sequences, which a file name can also hold.
+function namesReportedFile(namesFile: NamesFile, name: string): boolean {
+  return namesFile(name)
+    || namesFile(name.replace(/\\([bfnrtv])/g, (sequence, letter: string) => CONTROL_CHARACTERS[letter] ?? sequence));
 }
 
 type PassingPoint = 'test' | 'file-load';
 
-function passingPoint(raw: string | undefined): PassingPoint | undefined {
-  if (raw === undefined) return undefined;
-  const name = testPointName(raw);
-  if (name === undefined) return undefined;
-  return isFileFallbackName(name) ? 'file-load' : 'test';
+function passingPoint(name: string | undefined, namesFile: NamesFile): PassingPoint | undefined {
+  if (name === undefined || /\s+#\s*(?:SKIP|TODO)\b/i.test(name)) return undefined;
+  return isFileFallbackName(name) || namesFile(name) ? 'file-load' : 'test';
 }
 
 function isTapSuitePoint(lines: readonly string[], index: number, indent: string): boolean {
@@ -102,21 +165,50 @@ function isTapSuitePoint(lines: readonly string[], index: number, indent: string
   return false;
 }
 
-function tapPassingPoint(lines: readonly string[], index: number): PassingPoint | undefined {
-  const match = /^(\s*)ok\s+\d+\s+-\s+(.+?)\s*$/.exec(lines[index] ?? '');
+function tapPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
+  const match = /^(\s*)ok\s+\d+\s+- (.+)$/.exec(lines[index] ?? '');
   if (match === null || isTapSuitePoint(lines, index, match[1] ?? '')) return undefined;
-  return passingPoint(match[2]);
+  return passingPoint(match[2], match[1] === ''
+    ? (name) => namesReportedFile(namesFile, name.replace(/\\([\\#])/g, '$1'))
+    : () => false);
 }
 
-function specPassingPoint(lines: readonly string[], index: number): PassingPoint | undefined {
-  const match = /^\s*✔\s+(.+?)\s*$/.exec(lines[index] ?? '');
-  return passingPoint(match?.[1]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''));
+function specPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
+  const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
+  if (match === null) return undefined;
+  const [, indent, text = ''] = match;
+  const name = text.replace(/^(.*) \([^()]*ms\)(?=$| #)/, '$1');
+  const namesTopLevelFile = indent === '' ? (entry: string) => namesReportedFile(namesFile, entry) : () => false;
+  if (/ \([^()]*ms\)$/.test(text) && namesTopLevelFile(name)) return 'file-load';
+  return passingPoint(name, namesTopLevelFile);
+}
+
+// The spec reporter repeats a suite's name on its closing line, which reads like a passing point.
+function withoutSpecSuiteClosers(lines: readonly string[]): readonly string[] {
+  const open: { readonly indent: number; readonly name: string; hasChild: boolean }[] = [];
+  return lines.map((line) => {
+    const match = /^(\s*)([▶✔✖﹣]) (.+)$/.exec(line);
+    if (match === null) return line;
+    const [, spaces = '', symbol = '', text = ''] = match;
+    const indent = spaces.length;
+    const top = open.at(-1);
+    if (top !== undefined && indent > top.indent) top.hasChild = true;
+    if (symbol === '▶') {
+      open.push({ indent, name: text, hasChild: false });
+      return line;
+    }
+    const name = text.replace(/ \([^()]*ms\)(?: #.*)?$/, '');
+    if (top?.hasChild !== true || top.indent !== indent || top.name !== name) return line;
+    open.pop();
+    return '';
+  });
 }
 
 function parseNodeCountReports(
   output: string,
   format: 'tap' | 'node-spec',
   framed: boolean,
+  namesFile: NamesFile,
 ): ParsedReports {
   if (!framed) return { reports: [], malformed: false };
   const marker = format === 'tap' ? '#' : 'ℹ';
@@ -138,7 +230,7 @@ function parseNodeCountReports(
     fileLoads = 0;
   };
   const pointAt = format === 'tap' ? tapPassingPoint : specPassingPoint;
-  const lines = output.split('\n');
+  const lines = format === 'tap' ? output.split('\n') : withoutSpecSuiteClosers(output.split('\n'));
   for (const [index, line] of lines.entries()) {
     const match = countLine.exec(line);
     if (match === null) {
@@ -149,7 +241,7 @@ function parseNodeCountReports(
         malformed = true;
         draft = undefined;
       } else if (draft !== undefined) finishDraft();
-      const point = pointAt(lines, index);
+      const point = pointAt(lines, index, namesFile);
       if (point === 'test') namedPass = true;
       else if (point === 'file-load') fileLoads += 1;
       continue;
@@ -182,9 +274,9 @@ function parseNodeCountReports(
   return { reports, malformed };
 }
 
-function parseNodeReports(output: string): ParsedReports {
-  const tap = parseNodeCountReports(output, 'tap', hasTapFrame(output));
-  const spec = parseNodeCountReports(output, 'node-spec', true);
+function parseNodeReports(output: string, namesFile: NamesFile): ParsedReports {
+  const tap = parseNodeCountReports(output, 'tap', hasTapFrame(output), namesFile);
+  const spec = parseNodeCountReports(output, 'node-spec', true, namesFile);
   return { reports: [...tap.reports, ...spec.reports], malformed: tap.malformed || spec.malformed };
 }
 
@@ -350,20 +442,21 @@ function consensus(reports: readonly ExecutionReport[]): {
   };
 }
 
-function parseOutput(output: string): ParsedReports {
-  const node = parseNodeReports(output);
+function parseOutput(output: string, namesFile: NamesFile): ParsedReports {
+  const node = parseNodeReports(output, namesFile);
   const framework = parseFrameworkReports(output);
   return { reports: [...node.reports, ...framework.reports], malformed: node.malformed || framework.malformed };
 }
 
-function parseStream(output: string): ParsedReports {
-  return parseOutput(stripAnsi(output).replace(/\r\n?/g, '\n'));
+function parseStream(output: string, namesFile: NamesFile): ParsedReports {
+  return parseOutput(stripAnsi(output).replace(/\r\n?/g, '\n'), namesFile);
 }
 
 export function classifyTestExecution(input: TestExecutionInput): TestExecutionEvidence {
   if (input.startupFailure !== undefined) return { status: 'not-run' };
-  const stdout = parseStream(input.stdout);
-  const stderr = parseStream(input.stderr);
+  const namesFile = workspaceFiles(input.workspace);
+  const stdout = parseStream(input.stdout, namesFile);
+  const stderr = parseStream(input.stderr, namesFile);
   const reports = dedupeReports([...stdout.reports, ...stderr.reports]);
   const malformed = stdout.malformed || stderr.malformed;
   const hasFailure = reports.some((report) => report.counts.failed > 0 || report.counts.cancelled > 0);

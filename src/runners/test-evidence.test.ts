@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
 import { classifyTestExecution } from './test-evidence.js';
 
 const tap = (counts: { tests: number; pass: number; fail?: number; skipped?: number; cancelled?: number; todo?: number }) => [
@@ -335,5 +338,95 @@ test('counts a Node 22 assertion named /health but not a real filename', () => {
   for (const report of [tapReport, specReport]) {
     for (const name of ['/health', '/api/v1/users']) assert.equal(node22(...report(name)), 'success', name);
     for (const name of ['route.test.mjs', '/repo/test/route.test.mjs']) assert.equal(node22(...report(name)), 'unknown', name);
+  }
+});
+
+test('treats a Node point naming a file under the execution root as a file load', (context) => {
+  const base = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
+  context.after(() => rmSync(base, { recursive: true, force: true }));
+  const root = join(base, 'root');
+  const cwd = join(root, 'client');
+  mkdirSync(join(cwd, 'checks'), { recursive: true });
+  mkdirSync(join(cwd, 'api'));
+  mkdirSync(join(base, 'outside'));
+  for (const file of ['load', 'checks/load', 'a#b', '../shared']) writeFileSync(join(cwd, file), '');
+  writeFileSync(join(base, 'secret'), '');
+  writeFileSync(join(base, 'outside', 'secret'), '');
+  symlinkSync(join(base, 'outside'), join(cwd, 'escape'));
+  symlinkSync('load', join(cwd, 'alias'));
+  const workspace = { cwd, root };
+  const tapReport = (name: string) => [
+    'TAP version 13',
+    ...point('', `ok 1 - ${name.replaceAll('#', '\\#')}`, 'test'),
+    '1..1',
+    ...totals('#', 1, 0, 1, 0),
+  ];
+  const specReport = (name: string) => [`✔ ${name} (0.359792ms)`, ...totals('ℹ', 1, 0, 1, 0)];
+  const statusIn = (lines: readonly string[]) =>
+    classifyTestExecution({ exitCode: 0, stdout: lines.join('\n'), stderr: '', workspace }).status;
+
+  for (const report of [tapReport, specReport]) {
+    for (const name of ['load', 'checks/load', 'a#b', '../shared', join(cwd, 'load'), 'alias', 'escape/secret', 'escape/absent']) {
+      assert.equal(statusIn(report(name)), 'unknown', name);
+    }
+    for (const name of ['/health', 'api/ping', 'api', 'checks', '../../secret', join(base, 'secret'), 'checks/load/more']) {
+      assert.equal(statusIn(report(name)), 'success', name);
+    }
+    assert.equal(node22(...report('load')), 'success');
+  }
+  assert.equal(statusIn([
+    'TAP version 13',
+    ...point('', 'ok 1 - load', 'test'),
+    ...point('', 'ok 2 - rejects bad input', 'test'),
+    '1..2',
+    ...totals('#', 2, 0, 2, 0),
+  ]), 'success');
+  assert.equal(statusIn(['✔ load (1.5ms)', '✔ rejects bad input (0.5ms)', ...totals('ℹ', 2, 0, 2, 0)]), 'success');
+  assert.equal(statusIn([
+    '▶ arithmetic',
+    '  ✔ load (0.084ms)',
+    '✔ arithmetic (1.287ms)',
+    ...totals('ℹ', 1, 1, 1, 0),
+  ]), 'success');
+});
+
+test('does not count a Node 22 spec suite closing line as a file load or a test', () => {
+  const suite = (child: string) => ['▶ routes.mjs', '  ▶ inner', `    ${child}`, '  ✔ inner (0.7ms)', '✔ routes.mjs (1.0ms)'];
+  const passing = suite('✔ /health (0.2ms)');
+  const skipped = suite('﹣ /health (0.1ms) # SKIP');
+  const todoSuite = passing.map((line) => (line.startsWith('  ✔ inner') ? `${line} # later` : line));
+  const laterEmpty = ['✔ routes.mjs (0.1ms)'];
+  const fileLoad = ['✔ file-load.test.mjs (26.4ms)'];
+
+  assert.equal(node22(...passing, ...totals('ℹ', 1, 2, 1, 0)), 'success');
+  assert.equal(node22(...todoSuite, ...totals('ℹ', 1, 2, 1, 0)), 'success');
+  assert.equal(node22(...skipped, ...fileLoad, ...totals('ℹ', 2, 2, 1, 1)), 'unknown');
+  assert.equal(node22(...skipped, ...laterEmpty, ...totals('ℹ', 2, 3, 1, 1)), 'unknown');
+});
+
+const specStatusWithFiles = (context: TestContext, files: readonly string[], lines: readonly string[]) => {
+  const root = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const file of files) writeFileSync(join(root, file), '');
+  return classifyTestExecution({ exitCode: 0, stdout: lines.join('\n'), stderr: '', workspace: { cwd: root, root } }).status;
+};
+
+test('keeps timing-like text inside a Node 22 spec file load name', (context) => {
+  const file = ' load (10ms) #1 ';
+  assert.equal(specStatusWithFiles(context, [file], [`✔ ${file} (27.980791ms)`, ...totals('ℹ', 1, 0, 1, 0)]), 'unknown');
+});
+
+test('reads a top-level Node 22 spec file load name before its directive-like text', (context) => {
+  const emptySuite = '✔ queue (0.297542ms)';
+  for (const file of ['load # TODO item', 'load # SKIP item', ' load (1ms) # TODO ', 'load # SKIP (2ms)']) {
+    const report = [emptySuite, `✔ ${file} (25.119584ms)`, ...totals('ℹ', 1, 1, 1, 0)];
+    assert.equal(specStatusWithFiles(context, [file], report), 'unknown', file);
+    assert.equal(specStatusWithFiles(context, [file], ['✔ /health (0.2ms)', ...report.slice(1, 2), ...totals('ℹ', 2, 0, 2, 0)]), 'success', file);
+  }
+  for (const directive of ['TODO', 'SKIP']) {
+    const marked = `✔ later (0.2ms) # ${directive}`;
+    const counts = ['ℹ tests 2', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 1'];
+    assert.equal(specStatusWithFiles(context, [], [marked, ...counts]), 'unknown', directive);
+    assert.equal(specStatusWithFiles(context, [`later # ${directive}`], ['✔ /health (0.2ms)', marked, ...counts]), 'success', directive);
   }
 });
