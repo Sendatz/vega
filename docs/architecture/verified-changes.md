@@ -175,7 +175,7 @@ trunk="$(git rev-parse --verify "${TRUNK_REF}^{commit}")"
 test -z "$(git status --porcelain --untracked-files=all)"
 git checkout --quiet --detach "$PR_HEAD_SHA"
 
-svega pr check-review --pr "$PR_NUMBER" --head "$PR_HEAD_SHA"
+svega pr check-review --pr "$PR_NUMBER" --base "$(git merge-base "$trunk" "$PR_HEAD_SHA")" --head "$PR_HEAD_SHA"
 svega pr verify-features --pr "$PR_NUMBER" --by "$VERIFIER_ID" --trunk "$trunk" --json
 svega pr check-features --pr "$PR_NUMBER" --mode shadow --trunk "$trunk" --json
 if [ "${VEGA_ENFORCE:-0}" = 1 ]; then
