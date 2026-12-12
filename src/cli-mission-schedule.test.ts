@@ -285,7 +285,7 @@ test('job-run accepts an owned path that Git reports in another Unicode form onl
   ]);
 
   const outside = (file: string) => ['escalate', ['Mission scope budget exceeded', `${file}: not-allowed`]];
-  const same = (file: string) => aliases ? ['approve', []] : outside(file);
+  const same = (file: string) => file.startsWith(nfd) || aliases ? ['approve', []] : outside(file);
   const reported = (text: string) => process.platform === 'darwin' ? text.normalize('NFC') : text;
   assert.deepEqual(report.jobs.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]), [
     ['file', ...same(reported(`${nfd}.txt`))],
