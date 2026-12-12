@@ -105,7 +105,7 @@ function makeBugFixture(t: test.TestContext) {
   };
   delete env.NODE_TEST_CONTEXT;
 
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
   git(repo, 'init', '-b', 'main');
   git(repo, 'config', 'user.name', 'Test User');
   git(repo, 'config', 'user.email', 'test@example.com');
