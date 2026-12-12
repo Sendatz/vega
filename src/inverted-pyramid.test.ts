@@ -531,6 +531,7 @@ test('land checks trunk overlap and requires a confirmed read-back for a full me
   ].join('\n'));
   git('add', 'shared.test.js');
   const head = commit('shared.txt', 'Topic\n', 'Update shared file on topic');
+  Object.assign(env, { SVEGA_PR_NUMBER: '42', SVEGA_PR_HEAD_SHA: head });
   json([...recordArgs('#42'), '--base', base]);
   git('switch', '-q', 'main');
   const trunk = commit('disjoint.txt', 'Trunk\n', 'Update disjoint file');
