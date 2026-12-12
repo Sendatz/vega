@@ -410,7 +410,7 @@ const commands = {
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--risk-auto] [--auto-merge]\n'
-      + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
+      + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--risk-auto] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
@@ -2953,11 +2953,13 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     args.print(automation === undefined ? impact : { ...impact, automation }, text);
     return impact.action === 'merge' && automation?.eligible !== false ? 0 : 1;
   }
-  const result = await executeSafeLanding({
-    repoRoot: root, prNumber: integer(prRef, '--pr', 1), impact, mode,
-    dryRun: args.flag('dry-run'), mergeQueue: args.flag('auto-merge') || args.flag('merge-queue'),
-  });
-  args.print({ impact, result }, formatLandingReportText(impact, result));
+  const result = automation?.eligible === false
+    ? refusedLanding(automation)
+    : await executeSafeLanding({
+        repoRoot: root, prNumber: integer(prRef, '--pr', 1), impact, mode,
+        dryRun: args.flag('dry-run'), mergeQueue: args.flag('auto-merge') || args.flag('merge-queue'),
+      });
+  args.print({ impact, result, ...(automation === undefined ? {} : { automation }) }, formatLandingReportText(impact, result));
   return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
 }
 
