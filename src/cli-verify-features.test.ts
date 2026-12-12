@@ -36,6 +36,14 @@ const appFiles = { 'src/app.txt': 'fixed\n', 'src/app.test.js': "import test fro
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
+// Fixture children and their Git descendants must not read the caller's Git or Vega configuration.
+const isolatedEnv: NodeJS.ProcessEnv = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_') && !name.startsWith('SVEGA_'))),
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  XDG_CONFIG_HOME: '/dev/null',
+};
+
 interface FixtureOptions {
   readonly files?: Readonly<Record<string, string>>;
   readonly envTemplate?: Readonly<Record<string, string>>;
@@ -49,7 +57,7 @@ interface Run {
 }
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  return execFileSync('git', args, { cwd, env: isolatedEnv, encoding: 'utf8' }).trim();
 }
 
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
@@ -102,7 +110,7 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
   writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho "$@" >> '${ghLog}'\nexit 1\n`, { mode: 0o755 });
 
   const base: NodeJS.ProcessEnv = {
-    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SVEGA_'))),
+    ...isolatedEnv,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
