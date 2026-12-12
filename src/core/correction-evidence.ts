@@ -49,7 +49,7 @@ export interface CauseOccurrence {
   readonly summary: string;
   readonly files: readonly string[];
   readonly features: readonly string[];
-  readonly repro?: string;
+  readonly repros?: readonly string[];
 }
 
 export interface RecurringCause {
@@ -97,19 +97,33 @@ export function parseCorrectionTrailers(trailerBlock: string): CorrectionFields 
   return sanitizeCorrectionFields(found);
 }
 
+type Occurrence = { readonly entry: CorrectionEvidence }
+  & Record<'keys' | 'files' | 'refs' | 'features' | 'repros', Set<string>>;
+
 export function groupByInvariant(evidence: readonly CorrectionEvidence[], minOccurrences: number): readonly RecurringCause[] {
-  const groups = new Map<string, Map<string,
-    { entry: CorrectionEvidence; files: Set<string>; refs: Set<string>; features: Set<string> }>>();
+  const groups = new Map<string, Set<Occurrence>>();
   for (const entry of evidence) {
     if (entry.invariant === undefined) continue;
     const origin = entry.source === 'git-revert' || entry.source === 'git-fix' ? 'git' : 'trail';
-    const key = entry.repro === undefined ? `${origin}:${entry.ref}` : `repro:${entry.repro}`;
-    const occurrences = groups.get(entry.invariant) ?? new Map();
-    const existing = occurrences.get(key) ?? { entry, files: new Set<string>(), refs: new Set<string>(), features: new Set<string>() };
-    entry.files.forEach((file) => existing.files.add(file));
-    existing.refs.add(`${entry.source}:${entry.ref}`);
-    if (entry.feature !== undefined) existing.features.add(entry.feature);
-    occurrences.set(key, existing);
+    const occurrence: Occurrence = {
+      entry, keys: new Set([`${origin}:${entry.ref}`]), files: new Set(entry.files),
+      refs: new Set([`${entry.source}:${entry.ref}`]), features: new Set(), repros: new Set(),
+    };
+    if (entry.feature !== undefined) occurrence.features.add(entry.feature);
+    if (entry.repro !== undefined) {
+      occurrence.keys.add(`repro:${entry.repro}`);
+      occurrence.repros.add(entry.repro);
+    }
+    const occurrences = groups.get(entry.invariant) ?? new Set<Occurrence>();
+    const shared = [...occurrences].filter(({ keys }) => [...occurrence.keys].some((key) => keys.has(key)));
+    const [target = occurrence, ...absorbed] = shared;
+    for (const other of shared.length === 0 ? [] : [...absorbed, occurrence]) {
+      for (const field of ['keys', 'files', 'refs', 'features', 'repros'] as const) {
+        other[field].forEach((value) => target[field].add(value));
+      }
+      occurrences.delete(other);
+    }
+    occurrences.add(target);
     groups.set(entry.invariant, occurrences);
   }
   return [...groups].flatMap(([invariant, occurrences]) => {
@@ -120,12 +134,12 @@ export function groupByInvariant(evidence: readonly CorrectionEvidence[], minOcc
     return [{
       id: invariant, invariant, basis: 'invariant' as const, confidence: 'high' as const, count: merged.length,
       features: unique(merged.flatMap(({ features }) => [...features])),
-      repros: unique(merged.map(({ entry }) => entry.repro)),
+      repros: unique(merged.flatMap(({ repros }) => [...repros])),
       recommendedLevel: interventionLadder[0] ?? 'architecture',
       interventions: interventionLadder,
-      occurrences: merged.map(({ entry, files, features }) => ({
+      occurrences: merged.map(({ entry, files, features, repros }) => ({
         source: entry.source, ref: entry.ref, summary: entry.summary, files: [...files].sort(), features: [...features].sort(),
-        ...(entry.repro === undefined ? {} : { repro: entry.repro }),
+        ...(repros.size === 0 ? {} : { repros: [...repros].sort() }),
       })),
       sourceRefs: unique(merged.flatMap(({ refs }) => [...refs])),
       replay: { verdict: 'inconclusive' as const, basis: replayBasis, reason: 'no detector replayed', results: [] },
