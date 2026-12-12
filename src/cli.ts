@@ -31,10 +31,9 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
-import { assertReviewedVerifier, unattendedDeployment, unattendedDigest, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
+import { assertReviewedVerifier, assessPatchRisk, unattendedDeployment, unattendedDigest, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
 import { issueVerifiedCandidate } from './runners/verified-candidate.js';
-import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
-import type { LandingDiffFile } from './core/landing.js';
+import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
@@ -58,7 +57,7 @@ import {
   recommendTargetForTask, summarizeActualModels, summarizeModelEconomics,
   type ActualModelSummary, type ModelEconomicsSummary, type ModelRunSample,
 } from './core/routing-economics.js';
-import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
+import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
@@ -3785,43 +3784,6 @@ async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) 
   return { changedFiles, changedLineCount };
 }
 
-async function collectLandingDiffStats(worktreeRoot: string, baseSha: string, headSha: string) {
-  const [nameStatus, numstat] = await Promise.all([
-    execGit(worktreeRoot, ['diff', '--name-status', '-z', '-M', `${baseSha}..${headSha}`]),
-    execGit(worktreeRoot, ['diff', '--numstat', '-z', '-M', `${baseSha}..${headSha}`]),
-  ]);
-  const files: LandingDiffFile[] = [];
-  const fields = nameStatus.split('\0').values();
-  const nextPath = (label: string): string => {
-    const path = fields.next().value;
-    if (path === undefined || path.length === 0) throw new Error(`${label} is required`);
-    return path;
-  };
-  for (const code of fields) {
-    if (code === '') continue;
-    const path = nextPath('Changed path');
-    if (code.startsWith('R')) {
-      files.push({ path: nextPath('Renamed path'), previousPath: path, status: 'renamed' });
-    } else {
-      files.push({ path, status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified' });
-    }
-  }
-  let addedLines = 0;
-  let deletedLines = 0;
-  const rows = numstat.split('\0').values();
-  for (const row of rows) {
-    if (row === '') continue;
-    const [added, deleted, ...path] = row.split('\t');
-    addedLines += added === '-' ? 0 : Number(added);
-    deletedLines += deleted === '-' ? 0 : Number(deleted);
-    if (path.join('\t') === '') {
-      rows.next();
-      rows.next();
-    }
-  }
-  return { files, addedLines, deletedLines };
-}
-
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
@@ -4183,19 +4145,10 @@ async function assessWorkLanding(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
-  const [diffStats, { policy }] = await Promise.all([
-    collectLandingDiffStats(worktreeRoot, patch.baseSha, patch.headSha),
-    repository(args, worktreeRoot).then((repo) => resolvePolicy(args, repo)),
-  ]);
-  const protectedPathHits = diffStats.files
-    .flatMap(({ path, previousPath }) => previousPath === undefined ? [path] : [path, previousPath])
-    .filter((path) => policy.protectedPaths.some((rule) => matchesProtectedPath(rule, join(worktreeRoot, path), worktreeRoot)));
-  const riskVerdict = assessLandingRiskFromDiff({
-    changedFiles: diffStats.files,
-    addedLines: diffStats.addedLines,
-    deletedLines: diffStats.deletedLines,
-    protectedPathHits,
-    gateLoosening: patch.gateLoosening,
+  const { policy } = await resolvePolicy(args, await repository(args, worktreeRoot));
+  const riskVerdict = await assessPatchRisk({
+    worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha,
+    gateLoosening: patch.gateLoosening, protectedPaths: policy.protectedPaths,
   });
   return { patch, impact, riskVerdict };
 }
