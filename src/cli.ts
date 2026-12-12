@@ -33,7 +33,7 @@ import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from '.
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import {
-  assertReviewedVerifier, assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest,
+  assertExpectedSource, assertReviewedVerifier, assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest,
   verifierCredentials, type ReviewedCandidate, type VerifierCredentials,
 } from './cli-features.js';
 import { checkVerifiedCandidate, issueVerifiedCandidate } from './runners/verified-candidate.js';
@@ -3245,7 +3245,9 @@ async function reviewedCandidate(
 
   const trunk = await trunkSha(root, args.value('trunk'));
   const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots });
-  if (await resolveCommit(root, 'HEAD') !== patch.headSha) throw new Error(`Check out ${patch.headSha} before verifying features.`);
+  const checkedOutSha = await resolveCommit(root, 'HEAD');
+  if (checkedOutSha !== patch.headSha) throw new Error(`Check out ${patch.headSha} before verifying features.`);
+  assertExpectedSource(args.env, prNumber, checkedOutSha, record.headSha);
   if (patch.baseSha !== (await execGit(root, ['merge-base', trunk, patch.headSha])).trim()) {
     throw new Error('--base must match the merge base of the PR head and trunk');
   }
