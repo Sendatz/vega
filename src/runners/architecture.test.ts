@@ -507,4 +507,19 @@ test('a named default interface and its local name are one type binding', () => 
   }
   assert.deepEqual(offered('interface Other { id: number }\nexport default Other;\nexport interface Factory { id: number }\n'), []);
   assert.deepEqual(offered('const Factory = 1;\nexport default Factory;\nexport { Factory };\n'), []);
+  const assigned = (statement: string) =>
+    offered(`interface Factory { id: number }\n${statement}\nexport default Factory;\nexport type { Factory };\n`);
+  for (const hoisted of [
+    'if (true) { var Factory = 1; }',
+    'for (var Factory = 0; Factory < 1; Factory++) {}',
+    'for (const item of []) { try {} finally { var { Factory } = item; } }',
+  ]) assert.deepEqual(assigned(hoisted), []);
+  for (const scoped of [
+    '{ let Factory = 1; }',
+    '{ const Factory = 1; }',
+    'function make() { var Factory = 1; }',
+    'const make = () => { var Factory = 1; };',
+    'class Maker { static { var Factory = 1; } }',
+    'namespace Maker { export var Factory = 1; }',
+  ]) assert.deepEqual(assigned(scoped), ['after as local']);
 });
