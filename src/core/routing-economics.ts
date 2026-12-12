@@ -24,6 +24,17 @@ export interface ModelEconomicsSummary {
   readonly averageCostUsd: number;
 }
 
+export interface ActualModelSummary {
+  readonly model: string | null;
+  readonly totalRuns: number;
+  readonly passedRuns: number;
+  readonly failedRuns: number;
+  readonly pricedRuns: number;
+  readonly unpricedRuns: number;
+  readonly pricedCostUsd: number | null;
+  readonly totalCostUsd: number | null;
+}
+
 export interface TargetRecommendation {
   readonly target: AgentTarget;
   readonly reason: 'lowest-cost-qualified' | 'fallback-insufficient-samples' | 'fallback-none-qualified';
@@ -112,6 +123,35 @@ export function summarizeModelEconomics(samples: readonly ModelRunSample[]): rea
       costSampleCount,
       totalCostUsd,
       averageCostUsd: costSampleCount === 0 ? 0 : totalCostUsd / costSampleCount,
+    };
+  });
+}
+
+function actualModel({ model }: ModelRunSample): string | null {
+  return model?.trim() ? model : null;
+}
+
+function compareModel(a: string | null, b: string | null): number {
+  if (a === null || b === null) return Number(a === null) - Number(b === null);
+  return compareText(a, b);
+}
+
+export function summarizeActualModels(samples: readonly ModelRunSample[]): readonly ActualModelSummary[] {
+  const runs = latestPerRun(samples);
+  return [...new Set(runs.map(actualModel))].sort(compareModel).map((model) => {
+    const own = runs.filter((run) => actualModel(run) === model);
+    const passedRuns = own.filter((run) => run.passed).length;
+    const costs = own.map(measuredCost).filter((cost) => cost !== undefined);
+    const pricedCostUsd = costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0);
+    return {
+      model,
+      totalRuns: own.length,
+      passedRuns,
+      failedRuns: own.length - passedRuns,
+      pricedRuns: costs.length,
+      unpricedRuns: own.length - costs.length,
+      pricedCostUsd,
+      totalCostUsd: costs.length === own.length ? pricedCostUsd : null,
     };
   });
 }
