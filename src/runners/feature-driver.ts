@@ -91,6 +91,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
 const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
+const DRAIN_MS = 2_000;
 const OBSERVED_FILE = 'observed.json';
 const SHELL_TOKEN = /([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
 const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
@@ -170,9 +171,14 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
     timedOut = true;
     killGroup(child.pid);
   }, timeoutMs);
+  let drain: NodeJS.Timeout | undefined;
   child.on('exit', () => {
     exited = true;
     killGroup(child.pid);
+    drain = setTimeout(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, DRAIN_MS);
   });
   let launchError = '';
   child.on('error', (error) => {
@@ -181,6 +187,7 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
   const done = new Promise<StepOutcome>((resolveDone) => {
     child.on('close', (code) => {
       clearTimeout(timer);
+      clearTimeout(drain);
       exited = true;
       resolveDone({
         evidence: {
@@ -208,7 +215,8 @@ function runStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs
 function serviceFailure(step: FeatureDriverStep, endedEarly: boolean): string | undefined {
   if (step.timedOut) return 'Service exceeded its lifetime limit.';
   if (step.exitCode === null) return endedEarly ? 'Service exited with a signal.' : undefined;
-  return step.exitCode === 0 ? undefined : `Service exited with ${step.exitCode}.`;
+  if (step.exitCode !== 0) return `Service exited with ${step.exitCode}.`;
+  return endedEarly ? 'Service exited before teardown; the start command must stay in the foreground.' : undefined;
 }
 
 async function freePort(): Promise<number> {
@@ -470,16 +478,21 @@ async function driveFeature(
     reasons.push(`Driver run failed: ${message(error)}`);
   } finally {
     const endedEarly = service?.exited() === true;
-    if (driver.teardown !== undefined) {
-      const teardown = await runStep(driver.teardown, tree, env, timeoutMs);
-      steps.teardown = teardown.evidence;
-      if (teardown.evidence.timedOut) reasons.push(`Teardown exceeded ${timeoutMs}ms.`);
-      else if (teardown.evidence.exitCode !== 0) reasons.push(`Teardown exited with ${String(teardown.evidence.exitCode)}: ${teardown.tail.trim()}`);
-    }
-    if (service !== undefined) {
-      steps.start = (await service.stop()).evidence;
-      const failure = serviceFailure(steps.start, endedEarly);
-      if (failure !== undefined) reasons.push(failure);
+    try {
+      if (driver.teardown !== undefined) {
+        const teardown = await runStep(driver.teardown, tree, env, timeoutMs);
+        steps.teardown = teardown.evidence;
+        if (teardown.evidence.timedOut) reasons.push(`Teardown exceeded ${timeoutMs}ms.`);
+        else if (teardown.evidence.exitCode !== 0) reasons.push(`Teardown exited with ${String(teardown.evidence.exitCode)}: ${teardown.tail.trim()}`);
+      }
+    } catch (error) {
+      reasons.push(`Teardown failed: ${message(error)}`);
+    } finally {
+      if (service !== undefined) {
+        steps.start = (await service.stop()).evidence;
+        const failure = serviceFailure(steps.start, endedEarly);
+        if (failure !== undefined) reasons.push(failure);
+      }
     }
   }
   if (steps.exercise !== undefined) {

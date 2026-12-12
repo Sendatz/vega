@@ -664,7 +664,8 @@ test('no subprocess sees either oracle in either operation', async () => {
   const hidden = 'test -z "$SVEGA_BEFORE_JSON$SVEGA_EXPECTED_JSON"';
   const envTemplate = { ...oracle, SVEGA_EXPECTED_JSON: '{"retry":5}' };
   const run = await retryOptions({
-    envTemplate, start: `${hidden} || exit 9`, diagnose: hidden, teardown: hidden,
+    envTemplate, start: `${hidden} || exit 9; touch "$SVEGA_TMP_DIR/start.checked"; exec sleep 30`,
+    diagnose: `${hidden} && test -e "$SVEGA_TMP_DIR/start.checked"`, teardown: hidden,
     exercise: `${hidden} || exit 9; ${failRetry}`,
   }, { expected: {} });
   const before = await runFeatureBaseline(run);
@@ -715,4 +716,54 @@ test('foreground start commands that only mention or disable daemonization still
     const { evidence } = await runOne({ ...web, id: 'd', start, exercise: mode('cli'), evidenceGlob: [] });
     assert.equal(evidence?.status, 'pass', `${start} ${JSON.stringify(evidence?.reasons)}`);
   }
+});
+
+test('a service that exits zero before the runner stops it is not a foreground service', async () => {
+  const early = { kind: 'api', start: 'exit 0', exercise: mode('cli') } as const;
+  for (const teardown of ['true', undefined]) {
+    const { evidence } = await runOne({ id: 'd', ...early, ...(teardown === undefined ? {} : { teardown }) });
+    assert.equal(evidence?.status, 'fail');
+    assert.equal(evidence?.steps.start?.exitCode, 0);
+    assert.deepEqual(evidence?.reasons, ['Service exited before teardown; the start command must stay in the foreground.']);
+  }
+  const { evidence } = await baselineOf({ start: 'exit 0' });
+  assert.equal(evidence?.steps.start?.exitCode, 0);
+  assert.equal('reproduced' in (evidence ?? {}), false);
+});
+
+const serviceWithChild: VerifyDriverSpec = {
+  id: 'd', kind: 'api', exercise: mode('cli'),
+  start: 'sh -c \'sleep 30 & echo $! > "$SVEGA_TMP_DIR/child.pid"; echo $$ > "$SVEGA_TMP_DIR/service.pid"; wait\'; true',
+  diagnose: 'test -s "$SVEGA_TMP_DIR/service.pid"',
+};
+
+const servicePids = async (workdir: string): Promise<readonly number[]> =>
+  Promise.all(['service.pid', 'child.pid'].map(async (name) => Number(await readFile(join(workdir, 'tmp', name), 'utf8'))));
+
+test('a failed teardown still stops the foreground service and its descendant', async () => {
+  const { evidence } = await runOne({ ...serviceWithChild, teardown: 'exit 7' });
+  assert.equal(evidence?.status, 'fail');
+  assert.deepEqual(evidence?.reasons, ['Teardown exited with 7: ']);
+  for (const pid of await servicePids(evidence?.workdir ?? '')) assert.equal(alive(pid), false);
+});
+
+test('a teardown that throws still stops the foreground service and its descendant', async () => {
+  const { evidence } = await runOne({ ...serviceWithChild, teardown: 'true\0' });
+  assert.equal(evidence?.status, 'fail');
+  assert.match(evidence?.reasons.join('\n') ?? '', /^Teardown failed: .*null bytes/);
+  assert.equal(evidence?.steps.teardown, undefined);
+  assert.notEqual(evidence?.steps.start, undefined);
+  for (const pid of await servicePids(evidence?.workdir ?? '')) assert.equal(alive(pid), false);
+});
+
+test('a process that left the group cannot keep a step open', async () => {
+  const pidFile = join(tmpdir(), `svega-feature-escaped-${process.pid}`);
+  const script = `const c=require('child_process').spawn('sleep',['20'],{detached:true,stdio:'inherit'});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref()`;
+  const { evidence } = await runOne({ id: 'd', kind: 'custom', exercise: `${mode('cli')} && ${node} -e ${JSON.stringify(script)}` });
+  const escaped = Number(await readFile(pidFile, 'utf8'));
+  await rm(pidFile, { force: true });
+  const outlived = alive(escaped);
+  if (outlived) process.kill(escaped, 'SIGKILL');
+  assert.equal(outlived, true);
+  assert.equal(evidence?.status, 'pass', JSON.stringify(evidence?.reasons));
 });
