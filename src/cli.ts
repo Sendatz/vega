@@ -32,6 +32,7 @@ import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoR
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { assertReviewedVerifier, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
+import { issueVerifiedCandidate } from './runners/verified-candidate.js';
 import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import type { LandingDiffFile } from './core/landing.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
@@ -3076,10 +3077,11 @@ async function verifyFeatures(args: Invocation): Promise<number> {
   const caller = required(args.value('by'), '--by').trim();
   let report: Record<string, unknown> & { readonly valid: boolean; readonly reasons: readonly string[] };
   try {
-    const { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk } = await reviewedCandidate(
-      args, prNumber, verifierCredentials(args.env), caller,
-    );
-    report = { valid: false, reasons: ['No feature evidence was issued.'], prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk };
+    const credentials = verifierCredentials(args.env);
+    const reviewed = await reviewedCandidate(args, prNumber, credentials, caller);
+    const { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyHash } = reviewed;
+    const verification = await issueVerifiedCandidate({ ...reviewed, signingKey: credentials.signingKey, policyDigest: policyHash });
+    report = { ...verification, prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyDigest: policyHash };
   } catch (error) {
     report = { valid: false, reasons: [error instanceof Error ? error.message : String(error)] };
   }

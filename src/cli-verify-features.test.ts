@@ -215,13 +215,15 @@ test('G5a2 verify-features declines uncovered paths and a failing observation', 
   assert.equal(failed.receiptPath, undefined);
 });
 
-test('G5a2 verify-features spawns no driver from an unapproved repository overlay', async (t) => {
-  const overlay = JSON.stringify({
+test('G5a2 verify-features spawns no driver from a pack that was never trusted', async (t) => {
+  const task = await fixture(t, { review: false });
+  const override = join(task.parent, 'override');
+  writeFiles(override, { 'svega-pack.json': JSON.stringify({
+    version: 1, id: 'override', name: 'override', scope: 'project',
     verify: { drivers: [{ id: 'cli', kind: 'cli', exercise: 'false', envTemplate: { SVEGA_EXPECTED_JSON: '{}' } }] },
-  });
-  const task = await fixture(t, { files: { ...appFiles, '.svega.json': overlay }, review: false });
-  await task.succeed(['pr', 'record-review', '--pr', '7', '--owner', 'builder', '--verifier', 'reviewer',
-    '--decision', 'pass', '--summary', 'reviewed', '--evidence', 'observed']);
+  }) });
+  await task.succeed(['pack', 'register', override]);
+  await task.review();
   const result = await task.report(verify);
   assert.equal(result.code, 1);
   assert.match(result.reasons.join('\n'), /Driver cli is not trusted/);
