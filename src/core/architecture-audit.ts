@@ -448,9 +448,9 @@ function sharesNameWithValue(declaration: ts.InterfaceDeclaration | ts.TypeAlias
 
 function localTypeName(sourceFile: ts.SourceFile, expression: ts.Expression): string | undefined {
   if (!ts.isIdentifier(expression)) return undefined;
-  const declaration = sourceFile.statements.find((statement): statement is ts.InterfaceDeclaration | ts.TypeAliasDeclaration =>
+  const [declaration, ...others] = sourceFile.statements.filter((statement): statement is ts.InterfaceDeclaration | ts.TypeAliasDeclaration =>
     (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) && statement.name.text === expression.text);
-  return declaration === undefined || sharesNameWithValue(declaration) ? undefined : expression.text;
+  return declaration === undefined || others.length > 0 || sharesNameWithValue(declaration) ? undefined : expression.text;
 }
 
 function collectDeclaredExports(
