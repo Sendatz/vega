@@ -52,6 +52,12 @@ export interface CauseOccurrence {
   readonly repros?: readonly string[];
 }
 
+export interface ReplayCoverage {
+  readonly totalOccurrences: number;
+  readonly representedOccurrences: number;
+  readonly uncoveredRefs: readonly string[];
+}
+
 export interface RecurringCause {
   readonly id: string;
   readonly invariant?: string;
@@ -65,7 +71,10 @@ export interface RecurringCause {
   readonly occurrences: readonly CauseOccurrence[];
   readonly sourceRefs: readonly string[];
   readonly replay: ReplayEvidence;
+  readonly coverage: ReplayCoverage;
 }
+
+export type GroupedCause = Omit<RecurringCause, 'coverage'>;
 
 export const replayBasis = 'tracked-neighbor-heuristic' as const;
 
@@ -100,7 +109,7 @@ export function parseCorrectionTrailers(trailerBlock: string): CorrectionFields 
 type Occurrence = { readonly entry: CorrectionEvidence }
   & Record<'keys' | 'files' | 'refs' | 'features' | 'repros', Set<string>>;
 
-export function groupByInvariant(evidence: readonly CorrectionEvidence[], minOccurrences: number): readonly RecurringCause[] {
+export function groupByInvariant(evidence: readonly CorrectionEvidence[], minOccurrences: number): readonly GroupedCause[] {
   const groups = new Map<string, Set<Occurrence>>();
   for (const entry of evidence) {
     if (entry.invariant === undefined) continue;

@@ -3,7 +3,8 @@ import { isAbsolute, join, posix, relative, sep } from 'node:path';
 import type { CachePaths, MistakeClass, PolicyPackManifest, ProseAuditFinding, ResolvedPolicySet } from '../types.js';
 import {
   groupByInvariant, nearestCorrectPaths, replayBasis, parseCorrectionTrailers, replayDetectors, sanitizeCorrectionFields, interventionLadder,
-  type CauseConfidence, type CorrectionEvidence, type RecurringCause, type ReplayDetector, type ReplayExample,
+  type CauseConfidence, type CauseOccurrence, type CorrectionEvidence, type RecurringCause, type ReplayCoverage,
+  type ReplayDetector, type ReplayExample,
 } from './correction-evidence.js';
 import { discoverRepoConventions } from './extensions.js';
 import { execGit } from './git.js';
@@ -297,6 +298,18 @@ async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
   }
 }
 
+function replayCoverage(
+  occurrences: readonly CauseOccurrence[], detectors: readonly ReplayDetector[], isViolation: (file: string) => boolean,
+): ReplayCoverage {
+  const replaysSummaries = detectors.some(({ kind }) => kind === 'command');
+  const uncovered = occurrences.filter(({ files }) => !replaysSummaries && !files.some(isViolation));
+  return {
+    totalOccurrences: occurrences.length,
+    representedOccurrences: occurrences.length - uncovered.length,
+    uncoveredRefs: uncovered.map(({ source, ref }) => `${source}:${ref}`).sort(),
+  };
+}
+
 async function buildCauses(
   worktreeRoot: string, evidence: readonly CorrectionEvidence[], minOccurrences: number,
 ): Promise<readonly RecurringCause[]> {
@@ -322,15 +335,23 @@ async function buildCauses(
   return [...structured, ...fallback].map(({ cause, entries, rules }) => {
     const touched = new Set(entries.flatMap(({ files }) => files));
     const ruleIds = new Set(rules.map(({ suggestedRule }) => suggestedRule.id));
-    const violating = [...touched]
-      .filter((file) => protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id))).sort();
+    const isViolation = (file: string) =>
+      protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id));
+    const violating = [...touched].filter(isViolation).sort();
     const heldOut = tracked.filter((path) => !touched.has(path));
     const examples: ReplayExample[] = [
       ...violating.map((text) => ({ kind: 'path' as const, text, violating: true })),
       ...nearestCorrectPaths(violating, heldOut).map((text) => ({ kind: 'path' as const, text, violating: false })),
       ...entries.map(({ summary }) => ({ kind: 'command' as const, text: summary, violating: true })),
     ];
-    return { ...cause, replay: replayDetectors(detectorsFor(rules), examples) };
+    const detectors = detectorsFor(rules);
+    const coverage = replayCoverage(cause.occurrences, detectors, isViolation);
+    const replay = replayDetectors(detectors, examples);
+    const partial = replay.verdict === 'caught' && coverage.representedOccurrences < coverage.totalOccurrences;
+    return {
+      ...cause, coverage,
+      replay: partial ? { ...replay, verdict: 'inconclusive' as const, reason: 'uncovered occurrences' } : replay,
+    };
   });
 }
 

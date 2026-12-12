@@ -45,7 +45,8 @@ function setup(t: test.TestContext) {
     return JSON.parse(result.stdout) as {
       causes: { id: string; basis: string; confidence: string; count: number; features: string[]; repros: string[]; sourceRefs: string[];
         occurrences: { files: string[] }[];
-        recommendedLevel: string; replay: { verdict: string; basis: string; results: { text: string; verdict: string }[] } }[];
+        recommendedLevel: string; replay: { verdict: string; basis: string; results: { text: string; verdict: string }[] };
+        coverage: { totalOccurrences: number; representedOccurrences: number; uncoveredRefs: string[] } }[];
       mistakeClasses: { id: string; confidence: string }[];
     };
   };
@@ -164,4 +165,28 @@ test('a co-committed passing test and ordinary file are not violating examples',
   assert.equal(cause?.replay.verdict, 'caught');
   assert.deepEqual(cause?.replay.results.map(({ text, verdict }) => [text, verdict]),
     [['db/migrations/001.sql', 'caught'], ['db/migrations/002.sql', 'caught'], ['tests/README.md', 'clean']]);
+});
+
+test('an occurrence the detector cannot replay is uncovered and blocks a caught verdict', (t) => {
+  const { commit, run, trail } = setup(t);
+  commit('docs: correct usage', 'db/README.md');
+  const sql = commit('fix: sql scale\n\nInvariant: invoice.scale\nRepro: case-sql', 'db/migrations/001.sql', 'app/one.ts');
+  const api = commit('fix: api scale\n\nInvariant: invoice.scale\nRepro: case-api', 'api/scale.ts');
+  trail({ jobId: 'api', status: 'failed', invariant: 'invoice.scale', repro: 'case-api', files: ['api/scale.ts'] });
+  const [cause] = run().causes;
+  assert.equal(cause?.replay.verdict, 'inconclusive');
+  assert.deepEqual(cause?.coverage, { totalOccurrences: 2, representedOccurrences: 1, uncoveredRefs: [`git-fix:${api}`] });
+  assert.ok(cause?.sourceRefs.includes(`git-fix:${sql}`));
+  assert.deepEqual(cause?.replay.results.filter(({ verdict }) => verdict === 'caught').map(({ text }) => text), ['db/migrations/001.sql']);
+});
+
+test('refs merged into one occurrence are covered once by any guarded file among them', (t) => {
+  const { commit, run } = setup(t);
+  commit('docs: correct usage', 'db/README.md');
+  commit('fix: api half\n\nInvariant: one.case\nRepro: case-one', 'api/scale.ts');
+  commit('fix: sql half\n\nInvariant: one.case\nRepro: case-one', 'db/migrations/001.sql');
+  commit('fix: again\n\nInvariant: one.case', 'db/migrations/002.sql', 'app/two.ts');
+  const [cause] = run().causes;
+  assert.equal(cause?.replay.verdict, 'caught');
+  assert.deepEqual(cause?.coverage, { totalOccurrences: 2, representedOccurrences: 2, uncoveredRefs: [] });
 });
