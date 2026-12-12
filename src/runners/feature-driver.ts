@@ -99,7 +99,7 @@ const DRAIN_MS = 2_000;
 const OBSERVED_FILE = 'observed.json';
 const REQUESTABLE_SIGNALS: ReadonlySet<NodeJS.Signals> = new Set(['SIGTERM', 'SIGINT', 'SIGKILL']);
 const SIGTERM_EXIT_CODE = 128 + constants.signals.SIGTERM;
-const SHELL_TOKEN = /((?:\\\n)+|#.*)|(\d*(?:<[&>]?|>[>&|]?))|([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
+const SHELL_TOKEN = /((?:\\\n)+|#.*)|((?:\d(?:\d|\\\n)*)?(?:<[&>]?|>[>&|]?))|([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
 const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
 const DAEMON_LAUNCHER = /^(?:.*\/)?(?:setsid|nohup)$/;
 const DAEMON_FLAG = /^--(?:detach|daemonize)(?:=(.*))?$/;
