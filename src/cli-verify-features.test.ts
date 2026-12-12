@@ -602,6 +602,22 @@ test('G8b verify-features chooses none of two task reviews of the current head',
   assert.deepEqual(task.spawns(), []);
 });
 
+test('G8b a task review that does not match its ledger head never issues a receipt', async (t) => {
+  const task = await fixture(t, { review: false });
+  const { env } = await trackTaskReviews(task, ['task-1']);
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const storePath = defaultWorkStorePath(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }));
+  const store = readFileSync(storePath, 'utf8');
+  const { headSha } = (JSON.parse(store) as { items: [{ verdict: { headSha: string } }] }).items[0].verdict;
+  writeFileSync(storePath, store.replace(`"headSha":"${headSha}","patchId"`, `"headSha":"${git(task.repo, 'rev-parse', 'HEAD~1')}","patchId"`));
+  assert.notEqual(readFileSync(storePath, 'utf8'), store);
+
+  const result = await task.report(verify, env);
+  assert.equal(result.code, 1);
+  assert.match(result.reasons.join(), /No independent verdict was recorded for PR 7/);
+  assert.deepEqual(task.spawns(), []);
+});
+
 test('G8c check-features exits nonzero for a bad explicit revision even in shadow mode', async (t) => {
   const task = await fixture(t);
   const shadow = ['pr', 'check-features', '--pr', '7', '--mode', 'shadow'] as const;
