@@ -413,3 +413,41 @@ test('G4d accepts a selected cache root that links to another external directory
   assert.equal(result.receiptPath, join(parent, 'external', 'verified-candidates', options.headSha, 'receipt.json'));
   assert.deepEqual(await checkVerifiedCandidate(linked), result);
 });
+
+const expecting = (driver: Driver, expected: string, before?: string): Driver => ({
+  ...driver,
+  envTemplate: { SVEGA_EXPECTED_JSON: expected, ...(before === undefined ? {} : { SVEGA_BEFORE_JSON: before }) },
+});
+
+test('G4e declines before spawning when an approved number cannot be compared exactly', async () => {
+  const { options, driver, spawnLog } = await fixture();
+  const exact = '{"extra":true,"state":"fixed"}';
+  const cases: readonly [Driver, RegExp][] = [
+    [expecting(driver, '{"id":9007199254740993}'), /expected JSON has a number that cannot be compared exactly/],
+    [expecting(driver, '[[1e400]]'), /expected JSON has a number that cannot be compared exactly/],
+    [expecting(driver, exact, '{"id":1e-400}'), /before observation has a number that cannot be compared exactly/],
+  ];
+  for (const [changed, reason] of cases) {
+    const result = await issueVerifiedCandidate({ ...options, drivers: [changed] });
+    assert.equal(result.valid, false, String(reason));
+    assert.match(result.reasons.join('\n'), reason);
+    assert.equal(result.receiptPath, undefined);
+    assert.equal(existsSync(spawnLog), false, String(reason));
+  }
+});
+
+test('G4e reuses a receipt for an equal spelling and never for a number that only rounds to it', async () => {
+  const { options, driver } = await fixture();
+  const exercise = `printf '{"rate":0.100,"id":"9007199254740993"}' > "$SVEGA_OBSERVED_JSON"`;
+  const rated = (rate: string): VerifiedCandidateOptions => ({
+    ...options,
+    drivers: [{ ...expecting(driver, `{"id":"9007199254740993","rate":${rate}}`), exercise, evidenceGlob: [] }],
+  });
+  const issuedResult = await issueVerifiedCandidate(rated('0.1'));
+  assert.equal(issuedResult.valid, true, issuedResult.reasons.join(' '));
+  assert.deepEqual(await checkVerifiedCandidate(rated('1e-1')), issuedResult);
+  const rounded = await checkVerifiedCandidate(rated('0.10000000000000000555'));
+  assert.equal(rounded.valid, false);
+  assert.match(rounded.reasons.join('\n'), /cannot be compared exactly/);
+  assert.equal(rounded.receiptPath, undefined);
+});
