@@ -52,7 +52,10 @@ import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPattern
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './core/economics-store.js';
-import { recommendTargetForTask, summarizeModelEconomics, type ModelEconomicsSummary, type ModelRunSample } from './core/routing-economics.js';
+import {
+  recommendTargetForTask, summarizeActualModels, summarizeModelEconomics,
+  type ActualModelSummary, type ModelEconomicsSummary, type ModelRunSample,
+} from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
@@ -5108,6 +5111,19 @@ function averageCostText({ averageCostUsd, costSampleCount, totalRuns }: ModelEc
   return costSampleCount === totalRuns ? average : `${average} (partial: ${costSampleCount}/${totalRuns} priced)`;
 }
 
+function modelCostText({ totalCostUsd, pricedCostUsd }: ActualModelSummary): string {
+  if (totalCostUsd !== null) return totalCostUsd.toFixed(4);
+  return pricedCostUsd === null ? 'unknown' : `unknown (partial: ${pricedCostUsd.toFixed(4)} from priced runs)`;
+}
+
+function actualModelLines(models: readonly ActualModelSummary[]): readonly string[] {
+  return models.length === 0 ? [] : [
+    'model\truns\tpassed\tpriced\tcost (USD)',
+    ...models.map((summary) => [summary.model ?? 'not specified', summary.totalRuns, summary.passedRuns,
+      `${summary.pricedRuns}/${summary.totalRuns}`, modelCostText(summary)].join('\t')),
+  ];
+}
+
 async function compareAgents(args: Invocation): Promise<number> {
   const path = resolve(args.cwd, required(args.value('input'), '--input'));
   const input: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -5133,13 +5149,16 @@ async function agents(args: Invocation): Promise<number> {
     return 0;
   }
   if (action === 'economics') {
-    const economics = summarizeModelEconomics(await economicsSamples(args));
+    const recorded = await economicsSamples(args);
+    const economics = summarizeModelEconomics(recorded);
+    const models = summarizeActualModels(recorded);
     const recommendation = args.flag('recommend')
       ? recommendTargetForTask({ targets: routing.targets, economics }) : undefined;
-    args.print({ economics, ...(recommendation === undefined ? {} : { recommendation }) }, [
+    args.print({ economics, ...(models.length === 0 ? {} : { models }), ...(recommendation === undefined ? {} : { recommendation }) }, [
       'target\truns\tpassed\tpass rate\tavg cost (USD)\tescalations',
       ...economics.map((summary) => [summary.targetId, summary.totalRuns, summary.passedRuns,
         `${(summary.passRate * 100).toFixed(1)}%`, averageCostText(summary), summary.escalationCount].join('\t')),
+      ...actualModelLines(models),
       ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})`]),
     ].join('\n'));
     return 0;
