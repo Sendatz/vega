@@ -187,3 +187,25 @@ test('respelling a generated path never changes what it conflicts with', () => {
     assert.equal(waves.length, overlap ? 2 : 1, `seed ${seed}: ${spellings.join(' and ')}`);
   }
 });
+
+test('paths that differ only in case or Unicode form never share a wave', () => {
+  const aliases: readonly (readonly [string, string])[] = [
+    ['tracked.txt', 'TRACKED.txt'],
+    ['docs/café.md', 'docs/café.md'],
+    ['docs/CAFÉ.md', 'docs/café.md'],
+    ['Src/Core', 'src/core/a.ts'],
+    ['src/core/a.ts', 'SRC/'],
+  ];
+  for (const [left, right] of aliases) {
+    const tasks = [{ id: 'left', paths: [left] }, { id: 'right', paths: [right] }];
+    assert.deepEqual(waveIds(tasks), [['left'], ['right']], `${left} and ${right}`);
+    assert.deepEqual(partitionTaskWaves(tasks).flatMap((wave) => wave.tasks), tasks);
+  }
+});
+
+test('case folding leaves distinct siblings and differently cased features or resources in one wave', () => {
+  assert.deepEqual(waveIds([
+    { id: 'core', paths: ['src/Core'], features: ['Auth'], resources: ['db:Main'] },
+    { id: 'extra', paths: ['SRC/core-extra/a.ts'], features: ['auth'], resources: ['db:main'] },
+  ]), [['core', 'extra']]);
+});
