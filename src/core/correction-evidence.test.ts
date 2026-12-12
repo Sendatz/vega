@@ -52,6 +52,17 @@ test('nearest correct paths terminate on absolute and malformed paths', () => {
   assert.deepEqual(nearestCorrectPaths(['/outside/x.ts'], []), []);
 });
 
+test('a repeated repro keeps the features of every merged record', () => {
+  const [cause] = groupByInvariant([
+    fix('1', 'inv.a', ['a.ts'], { repro: 'r1' }),
+    fix('2', 'inv.a', ['b.ts'], { repro: 'r1', feature: 'checkout' }),
+    fix('3', 'inv.a', ['c.ts'], { repro: 'r1', feature: 'billing' }),
+  ], 1);
+  assert.equal(cause?.count, 1);
+  assert.deepEqual(cause?.features, ['billing', 'checkout']);
+  assert.deepEqual(cause?.occurrences[0]?.features, ['billing', 'checkout']);
+});
+
 const path = (text: string, violating: boolean): ReplayExample => ({ kind: 'path', text, violating });
 
 test('replay distinguishes caught, missed, false-positive and inconclusive', () => {

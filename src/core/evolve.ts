@@ -317,7 +317,7 @@ async function buildCauses(
         id: mistake.suggestedRule.id, basis: mistake.confidence === 'low' ? 'directory-fallback' as const : 'mechanical' as const,
         confidence: mistake.confidence, count: mistake.count, features: [], repros: [],
         recommendedLevel: mistake.recommendedLevel, interventions: interventionLadder,
-        occurrences: mistake.evidence.map(({ source, ref, summary, files }) => ({ source, ref, summary, files })),
+        occurrences: mistake.evidence.map(({ source, ref, summary, files }) => ({ source, ref, summary, files, features: [] })),
         sourceRefs: mistake.evidence.map(({ source, ref }) => `${source}:${ref}`).sort(),
         replay: { verdict: 'inconclusive' as const, basis: replayBasis, results: [] },
       },
