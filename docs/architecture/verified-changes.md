@@ -181,15 +181,40 @@ test -z "$(git status --porcelain --untracked-files=all)"
 git checkout --quiet --detach "$PR_HEAD_SHA"
 
 svega pr check-review --pr "$PR_NUMBER" --base "$(git merge-base "$trunk" "$PR_HEAD_SHA")" --head "$PR_HEAD_SHA"
-svega pr verify-features --pr "$PR_NUMBER" --by "$VERIFIER_ID" --trunk "$trunk" --json
-svega pr check-features --pr "$PR_NUMBER" --mode shadow --trunk "$trunk" --json
+head="$(git rev-parse --verify HEAD)"
+issued=0
+verification="$(svega pr verify-features --pr "$PR_NUMBER" --by "$VERIFIER_ID" --trunk "$trunk" --json)" || issued=$?
+printf '%s\n' "$verification"
+shadow="$(svega pr check-features --pr "$PR_NUMBER" --mode shadow --trunk "$trunk" --json)"
+printf '%s\0%s' "$verification" "$shadow" | node -e '
+const [issued, head, trunk] = process.argv.slice(1);
+const [verified, shadow] = require("node:fs").readFileSync(0, "utf8").split("\0").map((text) => JSON.parse(text));
+const passed = issued === "0" && verified.valid === true;
+const refused = issued === "1" && verified.valid === false && verified.headSha === head && verified.trunkSha === trunk
+  && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(verified.candidateTreeSha);
+if (!(passed || refused) || typeof shadow.eligible !== "boolean") {
+  console.error("Unexpected verification or shadow output.");
+  process.exit(1);
+}
+if (refused) {
+  shadow.eligible = false;
+  shadow.reasons = [...new Set([...verified.reasons, ...shadow.reasons])];
+}
+console.log(JSON.stringify(shadow, null, 2));
+' "$issued" "$head" "$trunk"
 if [ "${VEGA_ENFORCE:-0}" = 1 ]; then
+  if [ "$issued" != 0 ]; then
+    echo "Feature verification refused this candidate; not enforcing on earlier evidence." >&2
+    exit 1
+  fi
   svega pr check-features --pr "$PR_NUMBER" --mode enforce --trunk "$trunk"
   svega pr check-merge --pr "$PR_NUMBER" --risk-auto --trunk "$trunk"
 fi
 ```
 
 Start with `VEGA_ENFORCE=0`. `shadow` prints the decision and exits 0 even when the candidate is not eligible, so read `eligible` and `reasons` in its JSON. `enforce` exits 1 when the candidate is not eligible. Once enforcing, require the job that runs this same `enforce` command, and run it again whenever the PR head or trunk changes.
+
+When `verify-features` refuses the candidate, for example because no required feature covers a path or a driver observes a different result, the script still prints the shadow decision. It sets `eligible` to `false` even if earlier evidence is stored, and `VEGA_ENFORCE=1` exits 1. The script takes a refusal to be exit 1 with `valid: false` for the pinned head, trunk and candidate tree. Other verification output stops the job. A failure after the candidate tree is built, such as an unwritable state directory, can have the same shape, so read `reasons`.
 
 ### What `eligible` requires
 
