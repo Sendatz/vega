@@ -559,3 +559,49 @@ test('PR and CI merges, including dry runs, require the same unattended verdict'
   assert.deepEqual([merged.code, merged.result.status], [0, 'merged'], merged.result.reason);
   assert.ok(task.ghCalls().includes('pr merge'));
 });
+
+const taskVerdictSurfaces: readonly (readonly string[])[] = [
+  ...prChecks,
+  ['pr', 'merge', '--pr', '42', '--auto-merge', '--dry-run'],
+  ['land', 'merge', '--pr', '42', '--mode', 'full', '--merge-queue', '--dry-run'],
+];
+
+test('a task review recorded before the PR number satisfies every unattended PR surface', async (t) => {
+  const task = await smallTask(t);
+  await task.verifyCandidate();
+  await task.succeed('task', 'check-merge', 'task-1', '--auto-merge');
+  const inWorktree = (args: readonly string[], env: NodeJS.ProcessEnv = {}) =>
+    task.runWith(env, '--cwd', task.worktree, ...args, '--json');
+
+  for (const args of taskVerdictSurfaces) {
+    const result = await inWorktree(args);
+    const report = JSON.parse(result.stdout);
+    const expected = args.includes('--dry-run') ? [1, 'dry-run'] : [0, undefined];
+    assert.deepEqual([result.code, report.result?.status], expected, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+    assert.deepEqual(report.automation, { eligible: true, reasons: [] }, args.join(' '));
+  }
+  const manual = await inWorktree(['pr', 'check-merge', '--pr', '42']);
+  assert.equal(JSON.parse(manual.stdout).action, 'blocked-no-verdict', manual.stdout);
+  const unrelated = await inWorktree(['pr', 'check-merge', '--pr', '43', '--auto-merge']);
+  assert.equal(JSON.parse(unrelated.stdout).action, 'blocked-no-verdict', unrelated.stdout);
+
+  const refused = async (label: string) => {
+    for (const args of taskVerdictSurfaces) {
+      const result = await inWorktree(args);
+      assert.equal(result.code, 1, `${label} ${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.action ?? report.impact.action, 'blocked-no-verdict', `${label} ${args.join(' ')}`);
+      assert.equal(report.automation.eligible, false, `${label} ${args.join(' ')}`);
+    }
+  };
+  const directReview = (decision: string) => task.succeed(
+    '--cwd', task.worktree, 'pr', 'record-review', '--pr', '42', '--owner', 'implementer',
+    '--verifier', 'reviewer', '--decision', decision, '--summary', 'direct', '--evidence', 'observed',
+  );
+  await directReview('fail');
+  await refused('denying direct review');
+  await task.succeed('pr', 'record-review', '--pr', '42', '--owner', 'implementer',
+    '--verifier', 'reviewer', '--decision', 'pass', '--summary', 'reviewed trunk', '--evidence', 'observed');
+  await refused('stale direct review');
+  assert.ok(!task.ghCalls().includes('pr merge'));
+});
