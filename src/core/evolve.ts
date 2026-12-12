@@ -40,13 +40,16 @@ async function readGitHistory(worktreeRoot: string, lookbackCommits: number) {
   }
   try {
     const head = (await execGit(worktreeRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim();
-    const log = await execGit(worktreeRoot, ['log', '-z', '--format=%H%x00%s%x00%b',
+    const log = await execGit(worktreeRoot, ['log', '-z',
+      '--format=%H%x00%s%x00%b%x00%(trailers:only=true,unfold=true)',
       `--max-count=${lookbackCommits}`, head, '--']);
     const fields = log.split('\0');
-    const commits: { ref: string; subject: string; body: string }[] = [];
-    for (let index = 0; index + 2 < fields.length; index += 3) {
-      const [ref, subject, body] = fields.slice(index, index + 3);
-      if (ref !== undefined && subject !== undefined && body !== undefined) commits.push({ ref, subject, body });
+    const commits: { ref: string; subject: string; body: string; trailers: string }[] = [];
+    for (let index = 0; index + 3 < fields.length; index += 4) {
+      const [ref, subject, body, trailers] = fields.slice(index, index + 4);
+      if (ref !== undefined && subject !== undefined && body !== undefined && trailers !== undefined) {
+        commits.push({ ref, subject, body, trailers });
+      }
     }
     return commits;
   } catch (error) {
@@ -58,8 +61,8 @@ async function readGitHistory(worktreeRoot: string, lookbackCommits: number) {
 async function readGitMistakes(worktreeRoot: string, lookbackCommits: number) {
   const commits = await readGitHistory(worktreeRoot, lookbackCommits);
   const evidence: CorrectionEvidence[] = [];
-  for (const { ref, subject, body } of commits) {
-    const fields = parseCorrectionTrailers(body);
+  for (const { ref, subject, body, trailers } of commits) {
+    const fields = parseCorrectionTrailers(trailers);
     const source = /^Revert ".+"/i.test(subject) ? 'git-revert'
       : /^(?:fix|bugfix|hotfix)\b/i.test(subject) || fields.invariant !== undefined ? 'git-fix' : undefined;
     if (source === undefined) continue;

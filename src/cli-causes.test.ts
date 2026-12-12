@@ -128,3 +128,15 @@ test('absolute and escaping trail paths are normalized or skipped and the report
   const [cause] = run().causes;
   assert.deepEqual(cause?.occurrences.map(({ files }) => files), [['lib/a.ts', 'lib/b.ts'], []]);
 });
+
+test('only the terminal trailer block declares an invariant, not examples in prose', (t) => {
+  const { commit, run } = setup(t);
+  const body = 'The documentation includes this example.\nInvariant: docs.example\n\nThis example is for illustration.';
+  commit(`docs: describe usage\n\n${body}`, 'docs/one.md');
+  commit(`docs: explain notation\n\n${body}`, 'docs/two.md');
+  commit('docs: show a closing example\n\nExample follows.\nInvariant: docs.closing', 'docs/three.md');
+  commit('docs: show it again\n\nExample follows.\nInvariant: docs.closing', 'docs/four.md');
+  commit('fix: first\n\nExplanation.\n\nInvariant: real.case\nSigned-off-by: Fixture <fixture@example.test>', 'a/one.ts');
+  commit('fix: second\n\nInvariant: real.case', 'b/two.ts');
+  assert.deepEqual(run().causes.map(({ id, count }) => [id, count]), [['real.case', 2]]);
+});
