@@ -60,13 +60,17 @@ The [Verified changes guide](https://github.com/Sendatz/vega/blob/main/docs/arch
 | Command | What it does | Writes |
 | --- | --- | --- |
 | `svega pr verify-features --pr <n> --by <verifier>` | Run the trusted drivers for the reviewed head and sign the evidence | Local state |
-| `svega pr check-features --pr <n> --mode <shadow\|enforce>` | Decide unattended eligibility; `shadow` exits 0 even when refused | No evidence or remote writes |
+| `svega pr check-features --pr <n> --mode <shadow\|enforce>` | Decide unattended eligibility; `shadow` exits 0 when refused, but not on an invalid `--base`, `--head` or `--trunk` | No evidence or remote writes |
 | `svega pr check-merge --pr <n> --risk-auto` | Also check review, trunk impact, risk and holds | No remote writes |
 | `svega pr watch-post-merge <n> --recheck-features [--record-holds]` | Recheck a merged change; record holds on request | Local holds |
 | `svega pr list-holds` | List active holds | Nothing |
 | `svega pr resolve-hold --id <holdId> --by <operator> --reason <text>` | Lift one hold | Local state |
 | `svega task plan-waves --tasks <file>` | Group tasks by `ownedPaths` and `dependsOn` | Nothing |
 | `svega agents compare --input <file>` | Summarize a supplied four-arm experiment | Nothing |
+
+`verify-features`, `check-features` and unattended merge commands (`--risk-auto`, `--auto-merge`, `--merge-queue`, under `pr`, `task` or `land`) also require two CI inputs: `SVEGA_PR_NUMBER`, the pull request number equal to `--pr` without padding, and `SVEGA_PR_HEAD_SHA`, the full nonzero object ID of its head commit.
+
+Take both from the trusted CI event, in a job definition the pull request cannot edit, never from the checkout. `svega` does not fetch or authenticate the event: it compares the values with `--pr`, the checked out commit and the recorded review. A missing, invalid or stale value refuses with the reason (`shadow` still exits 0). Compare the live pull head with the event before review, evidence and the unattended check; the guide's CI script does this. When the head moves, review it and run a new job from the new event.
 
 An `@release` hold refuses every unattended merge check until resolved. A feature hold refuses only candidates that require that feature.
 
