@@ -93,7 +93,7 @@ const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
 const DRAIN_MS = 2_000;
 const OBSERVED_FILE = 'observed.json';
-const SHELL_TOKEN = /((?:\\\n)+|#.*)|(\d*(?:<[&>]?|>[>&|]?))|([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
+const SHELL_TOKEN = /((?:\\\n)+|#.*)|((?:\d(?:\d|\\\n)*)?(?:<[&>]?|>[>&|]?))|([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
 const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
 const DAEMON_LAUNCHER = /^(?:.*\/)?(?:setsid|nohup)$/;
 const DAEMON_FLAG = /^--(?:detach|daemonize)(?:=(.*))?$/;
