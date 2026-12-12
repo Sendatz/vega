@@ -749,3 +749,38 @@ test('an unattended task check refused for its review advises a refresh instead 
     assert.match(next, /svega pr record-review --pr 42\b.*svega pr verify-features --pr 42\b.*task-1/, args.join(' '));
   }
 });
+
+for (const ref of ['42', '#42']) {
+  test(`a review of an earlier head under PR ${ref} does not mask the current task review, and a current refusal prevails`, async (t) => {
+    const directReview = (decision: string, succeed: (...args: string[]) => Promise<void>, cwd: string) => succeed(
+      '--cwd', cwd, 'pr', 'record-review', '--pr', ref, '--owner', 'implementer',
+      '--verifier', 'reviewer', '--decision', decision, '--summary', 'direct', '--evidence', 'observed',
+    );
+    const task = await reviewedTask(t, { 'search.js': source }, async (worktree, succeed) => {
+      writeFiles(worktree, { 'search.js': changedSource });
+      git(worktree, 'commit', '-am', 'earlier head');
+      await directReview('pass', succeed, worktree);
+      writeFiles(worktree, { 'search.test.js': testSource });
+    });
+    await task.verifyCandidate();
+    const surfaces: readonly (readonly string[])[] = [
+      ['task', 'check-merge', 'task-1', '--auto-merge'],
+      ['--cwd', task.worktree, 'pr', 'check-merge', '--pr', '42', '--auto-merge'],
+      ['--cwd', task.worktree, 'land', 'check', '--pr', '#42', '--merge-queue'],
+    ];
+    for (const args of surfaces) {
+      const result = await task.run(...args, '--json');
+      assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+      assert.deepEqual(JSON.parse(result.stdout).automation, { eligible: true, reasons: [] }, args.join(' '));
+    }
+
+    await directReview('fail', task.succeed, task.worktree);
+    for (const args of [...surfaces, ['task', 'merge', 'task-1', '--auto-merge']]) {
+      const result = await task.run(...args, '--json');
+      assert.equal(result.code, 1, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.action ?? report.impact.action, 'blocked-no-verdict', args.join(' '));
+    }
+    assert.ok(!task.ghCalls().includes('pr merge'));
+  });
+}

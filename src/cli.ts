@@ -2767,8 +2767,13 @@ function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictR
     ?? records.find((record) => verdictPrKey(record.prRef) === alias);
 }
 
+function isEarlierRevision(earlier: VerdictRecord, current: VerdictRecord): boolean {
+  return earlier.baseSha === current.baseSha && earlier.patchId !== 'empty'
+    && Date.parse(earlier.recordedAt) < Date.parse(current.recordedAt);
+}
+
 function candidateVerdict(
-  records: readonly VerdictRecord[], items: readonly WorkItem[], prNumber: number, headSha?: string,
+  records: readonly VerdictRecord[], items: readonly WorkItem[], prNumber: number, headSha: string,
 ): VerdictRecord | undefined {
   const pr = String(prNumber);
   const direct = records.filter((record) => verdictPrKey(record.prRef) === pr);
@@ -2781,7 +2786,11 @@ function candidateVerdict(
     .map((record) => ({ record, verdict: 'verdict' in item && item.verdict.prRef === record.prRef ? item.verdict : undefined })));
   const atHead = taskReviews.filter(({ record, verdict }) => record.headSha === headSha
     && (record.decision === 'fail' || verdict?.headSha === headSha));
-  if (atHead.length > 0) return atHead.length === 1 ? atHead[0]?.record : undefined;
+  if (atHead.length > 1) return undefined;
+  const current = atHead[0]?.record;
+  if (current !== undefined && (current.decision === 'fail' || direct.every((record) => isEarlierRevision(record, current)))) {
+    return current;
+  }
   const earlier = taskReviews.filter(({ record, verdict }) => verdict !== undefined && record.headSha !== headSha);
   return findVerdict(direct, pr) ?? (earlier.length === 1 ? earlier[0]?.record : undefined);
 }
@@ -2966,11 +2975,10 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const { root, ledger, legacy } = state;
   const [trunk, { records, legacyRoots }] = await Promise.all([trunkSha(root, args.value('trunk')), loadSharedVerdictLedger(ledger, legacy)]);
   const landingRef = isUnattendedLanding(args) ? verdictPrKey(prRef) : prRef;
-  let previous = findVerdict(records, prRef);
-  if (previous === undefined && isUnattendedLanding(args) && /^\d+$/.test(landingRef)) {
-    const work = await loadWorkStore(defaultWorkStorePath(state.evidenceDir));
-    previous = candidateVerdict(records, work.items, integer(landingRef, '--pr', 1));
-  }
+  const previous = isUnattendedLanding(args) && /^\d+$/.test(landingRef)
+    ? candidateVerdict(records, (await loadWorkStore(defaultWorkStorePath(state.evidenceDir))).items,
+        integer(landingRef, '--pr', 1), await resolveCommit(root, args.value('head') ?? 'HEAD'))
+    : findVerdict(records, prRef);
   const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots });
   if (mode !== 'stack' && args.value('base') !== undefined) {
     const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
@@ -4458,7 +4466,12 @@ async function assessWorkLanding(
   prNumber: number | undefined,
 ) {
   const previous = isUnattendedLanding(args) && prNumber !== undefined
-    ? candidateVerdict(sharedLedger.records, [{ ...item, pr: prNumber }], prNumber)
+    ? candidateVerdict(
+        sharedLedger.records,
+        (await loadWorkStore(state.storePath)).items.map((entry) => entry.id === item.id ? { ...item, pr: prNumber } : entry),
+        prNumber,
+        await resolveCommit(worktreeRoot, 'HEAD'),
+      )
     : findVerdict(sharedLedger.records, item.verdict.prRef);
   const trunk = await trunkSha(worktreeRoot, args.value('trunk'));
   const wtState = { ...state, root: worktreeRoot };
