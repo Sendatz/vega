@@ -24,7 +24,7 @@ const state = readFileSync(process.env.SVEGA_REPO_ROOT + '/' + path, 'utf8').tri
 writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state }));
 `;
 
-interface Feature { readonly id: string; readonly status?: string }
+interface Feature { readonly id: string; readonly status?: string; readonly path?: string }
 
 interface Checks { readonly status: string; readonly failedChecks: readonly string[]; readonly unprovenChecks: readonly string[] }
 
@@ -97,12 +97,12 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
     'svega-pack.json': JSON.stringify({
       version: 1, id: 'fixture-features', name: 'fixture-features', scope: 'project',
       verify: {
-        drivers: features.map(({ id }) => ({
+        drivers: features.map(({ id, path = id }) => ({
           id, kind: 'cli',
-          exercise: `${JSON.stringify(process.execPath)} "\${packDir}/drive.mjs" ${JSON.stringify(spawnLog)} ${id}/state.txt`,
+          exercise: `${JSON.stringify(process.execPath)} "\${packDir}/drive.mjs" ${JSON.stringify(spawnLog)} ${path}/state.txt`,
           envTemplate: { SVEGA_EXPECTED_JSON: '{"state":"fixed"}' },
         })),
-        featureMap: features.map(({ id }) => ({ id, coveredFiles: [id], driverId: id, required: true })),
+        featureMap: features.map(({ id, path = id }) => ({ id, coveredFiles: [path], driverId: id, required: true })),
       },
     }),
     'drive.mjs': driver,
@@ -502,4 +502,43 @@ test('keeps prior holds after the policy changes and rejects recovery flags on s
     const result = await task.run(args, operators);
     assert.match(result.stderr, /Unknown option/, args.join(' '));
   }
+});
+
+test('selects the merged pack stack from the managed project override, not from the caller checkout', async (t) => {
+  const task = await fixture(t, { features: [{ id: 'smoke', path: 'app' }] });
+  const infra = join(task.parent, 'infra');
+  const spawns = join(task.parent, 'infra.log');
+  writeFiles(infra, {
+    'svega-pack.json': JSON.stringify({
+      version: 1, id: 'infra-features', name: 'infra-features', scope: 'project', match: { stacks: ['infra'] },
+      verify: {
+        drivers: [{
+          id: 'ship-date', kind: 'cli',
+          exercise: `${JSON.stringify(process.execPath)} "\${packDir}/drive.mjs" ${JSON.stringify(spawns)} app/state.txt`,
+          envTemplate: { SVEGA_EXPECTED_JSON: '{"state":"ready"}' },
+        }],
+        featureMap: [{ id: 'ship-date', coveredFiles: ['app'], driverId: 'ship-date', required: true }],
+      },
+    }),
+    'drive.mjs': driver,
+  });
+  assert.equal((await task.run(['pack', 'register', infra, '--trust'])).code, 0);
+  const configDir = join(task.parent, 'home', '.config', 'svega');
+  const override = (stack: string) => writeFiles(configDir, { 'projects.json': JSON.stringify({
+    version: 1, orgs: [], includeDirs: [task.repo], excludeDirs: [], stackOverrides: { repo: stack },
+  }) });
+  writeFiles(task.repo, { 'main.tf': '' });
+  const detected = await task.watch(...recheck);
+  assert.deepEqual([detected.code, detected.features?.selected], [0, ['smoke']], JSON.stringify(detected));
+
+  rmSync(join(task.repo, 'main.tf'));
+  override('infra');
+  const result = await task.watch(...record);
+
+  assert.equal(result.code, 1, JSON.stringify(result));
+  assert.equal(result.healthy, false);
+  assert.equal(result.features?.status, 'regressed');
+  assert.deepEqual([...result.features.selected].sort(), ['ship-date', 'smoke']);
+  assert.deepEqual(result.features.regressed, ['ship-date']);
+  assert.deepEqual(await held(task), ['ship-date:feature']);
 });
