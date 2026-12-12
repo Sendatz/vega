@@ -2767,6 +2767,13 @@ function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictR
     ?? records.find((record) => verdictPrKey(record.prRef) === alias);
 }
 
+function candidateVerdict(records: readonly VerdictRecord[], items: readonly WorkItem[], prNumber: number): VerdictRecord | undefined {
+  const direct = findVerdict(records, String(prNumber));
+  if (direct !== undefined) return direct;
+  const tracked = items.find((item) => item.pr === prNumber && 'verdict' in item);
+  return tracked !== undefined && 'verdict' in tracked ? findVerdict(records, tracked.verdict.prRef) : undefined;
+}
+
 function verdictAuthPolicy(env: NodeJS.ProcessEnv): VerdictAuthPolicy {
   const signingKey = env.SVEGA_SIGNING_KEY;
   const verifierSigningKey = env.SVEGA_VERIFIER_SIGNING_KEY;
@@ -2946,7 +2953,11 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const state = await autopilotState(args);
   const { root, ledger, legacy } = state;
   const [trunk, { records, legacyRoots }] = await Promise.all([trunkSha(root, args.value('trunk')), loadSharedVerdictLedger(ledger, legacy)]);
-  const previous = findVerdict(records, prRef);
+  let previous = findVerdict(records, prRef);
+  if (previous === undefined && isUnattendedLanding(args) && /^\d+$/.test(prRef)) {
+    const work = await loadWorkStore(defaultWorkStorePath(state.evidenceDir));
+    previous = candidateVerdict(records, work.items, integer(prRef, '--pr', 1));
+  }
   const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots });
   if (mode !== 'stack' && args.value('base') !== undefined) {
     const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
@@ -3243,9 +3254,7 @@ async function reviewedCandidate(
     loadSharedVerdictLedgerReadOnly(ledger, legacy),
     loadWorkStore(defaultWorkStorePath(evidenceDir)),
   ]);
-  const tracked = work.items.find((item) => item.pr === prNumber && 'verdict' in item);
-  const record = findVerdict(records, String(prNumber))
-    ?? (tracked !== undefined && 'verdict' in tracked ? findVerdict(records, tracked.verdict.prRef) : undefined);
+  const record = candidateVerdict(records, work.items, prNumber);
   if (record === undefined) throw new Error(`No independent verdict was recorded for PR ${prNumber}.`);
   assertReviewedVerifier(credentials, record, caller);
 
