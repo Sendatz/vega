@@ -101,7 +101,7 @@ function planRun(target: VerifyTarget, evidenceDir: string, specFilter?: string)
   return { args, plan: { ...paths, command } };
 }
 
-async function canonicalPath(path: string): Promise<string> {
+export async function canonicalPath(path: string): Promise<string> {
   try {
     return await realpath(path);
   } catch (error) {
