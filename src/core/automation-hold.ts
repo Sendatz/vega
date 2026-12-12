@@ -136,9 +136,8 @@ async function readListedHold(dir: string, id: string): Promise<AutomationHold> 
   return hold;
 }
 
-async function isListedResolved(dir: string, id: string): Promise<true> {
+async function requireListedResolution(dir: string, id: string): Promise<void> {
   if (!await isResolved(dir, id)) throw corruptStore(`missing ${resolutionPath(dir, id)}`);
-  return true;
 }
 
 export async function recordAutomationHold(dir: string, incident: AutomationIncident): Promise<AutomationHold> {
@@ -152,14 +151,15 @@ export async function recordAutomationHold(dir: string, incident: AutomationInci
 }
 
 export async function listAutomationHolds(dir: string): Promise<readonly AutomationHold[]> {
-  // Resolutions are read first: each is written after its hold, so a concurrent writer cannot look orphaned.
-  const resolved = await listIds(join(dir, 'resolutions'));
+  // One snapshot, resolutions first: a later resolution must not hide a hold whose successor was not enumerated.
+  // Each resolution is written after its hold, so this order also cannot make a concurrent writer look orphaned.
+  const resolved = new Set(await listIds(join(dir, 'resolutions')));
+  await Promise.all([...resolved].map((id) => requireListedResolution(dir, id)));
   const holds = await Promise.all((await listIds(join(dir, 'holds'))).map((id) => readListedHold(dir, id)));
-  await Promise.all(resolved.map((id) => isListedResolved(dir, id)));
-  const orphan = resolved.find((id) => !holds.some((hold) => hold.id === id));
+  const held = new Set(holds.map((hold) => hold.id));
+  const orphan = [...resolved].find((id) => !held.has(id));
   if (orphan !== undefined) throw corruptStore(`no hold for resolution ${orphan}`);
-  const flags = await Promise.all(holds.map((hold) => isResolved(dir, hold.id)));
-  return holds.filter((_, index) => !flags[index]);
+  return holds.filter((hold) => !resolved.has(hold.id));
 }
 
 export async function resolveAutomationHold(dir: string, id: string, operator: string, note: string): Promise<void> {
