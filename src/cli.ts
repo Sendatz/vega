@@ -2454,7 +2454,7 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
     } else {
       blocked.push({
         tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, command: check.command,
-        findings: [],
+        findings: [], execution: 'not-run',
         error: `Custom check ${check.id} requires trust approval for ${check.origin.scope === 'repo' ? '.svega.json' : check.origin.packId}. Run: ${trust.fix}`,
       });
     }
@@ -3791,7 +3791,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
                 isolated: true,
               }),
             );
-            return output.run;
+            return { ...output.run, stdout: output.stdout, stderr: output.stderr };
           }
           const output = await runReproCommand({
             argv: reproProof.command,
@@ -3802,7 +3802,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
             baseSha: gateBaseSha,
             isolated: false,
           });
-          return output.run;
+          return { ...output.run, stdout: output.stdout, stderr: output.stderr };
         };
 
     let gateReport: GateReport | undefined;
@@ -3821,6 +3821,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
       }),
       ...(rerunRepro === undefined ? {} : { rerunRepro }),
+      changedFiles: async () => (await computeChangedScope(worktreeRoot, gateBaseSha)).changedFiles,
     });
 
     const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
@@ -4781,7 +4782,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
   }
   if (dryRun) {
     const command = await previewTsJsTestCommand(options);
-    return { mode, command, status: 'pass' as const, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
+    return { mode, command, status: 'pass' as const, execution: { status: 'not-run' as const }, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
   }
   await assertOutsideWorktree(repo.root, cacheRoot);
   return runTsJsTest(options);

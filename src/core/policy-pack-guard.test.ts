@@ -39,7 +39,7 @@ test('validates capability fields before accepting a policy pack', () => {
   const path = { id: 'config', pattern: 'config', reason: 'Review', suggestedCommand: 'review', matchMode: 'segment' };
   const check = {
     id: 'lint', command: 'lint', tool: 'eslint', parser: 'eslint-json', ratchetMode: 'diff-lines', cwd: '.',
-    description: 'Lint changed code', required: true, timeoutMs: 500, enforce: 'locked', disabled: false,
+    description: 'Lint changed code', required: true, timeoutMs: 500, evidence: 'static', enforce: 'locked', disabled: false,
   };
   const mode = {
     command: 'test', isolatedCommand: 'test --isolated', scrubEnv: ['TOKEN'], env: { CI: '' },
@@ -59,6 +59,8 @@ test('validates capability fields before accepting a policy pack', () => {
     [{ checks: [{ ...check, disabled: 1 }] }, /\.disabled/],
     [{ checks: [{ ...check, enforce: 'required' }] }, /\.enforce/],
     [{ checks: [{ ...check, timeoutMs: 0 }] }, /\.timeoutMs/],
+    [{ checks: [{ ...check, evidence: 'behavior' }] }, /\.evidence/],
+    [{ checks: [{ ...check, evidence: 'exercise' }] }, /evidence cannot be "exercise" for static tool/],
     [{ tests: [] }, /\.tests/],
     [{ tests: { ' ': mode } }, /\.tests/],
     [{ tests: { unit: { ...mode, command: '' } } }, /\.unit\.command/],
