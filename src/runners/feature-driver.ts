@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { join, posix, sep } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
+import { INEXACT_NUMBER, parseObservationJson } from '../core/observation-json.js';
 import type { FeatureMapEntry, TrustStatus, VerifyDriverSpec } from '../types.js';
 import { isInside } from './generic.js';
 import { canonicalPath } from './verify.js';
@@ -275,12 +276,8 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function parseJson(raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
-  try {
-    return { ok: true, value: JSON.parse(raw) as unknown };
-  } catch {
-    return { ok: false };
-  }
+function rejection(subject: string, problem: 'syntax' | 'number', syntax: string): string {
+  return `${subject} ${problem === 'syntax' ? syntax : INEXACT_NUMBER}`;
 }
 
 function safeName(id: string): string {
@@ -345,15 +342,17 @@ async function runFeature(
   entry: FeatureMapEntry, driver: VerifyDriverSpec, expectedRaw: string, context: FeatureContext,
 ): Promise<FeatureDriverEvidence> {
   const { options, runDir, operation, revision } = context;
-  const parsedExpected = parseJson(expectedRaw);
-  if (!parsedExpected.ok) return blocked(entry, 'Expected value in trusted policy is not valid JSON.');
+  const parsedExpected = parseObservationJson(expectedRaw);
+  if (!parsedExpected.ok) {
+    return blocked(entry, rejection('Expected value in trusted policy', parsedExpected.problem, 'is not valid JSON.'));
+  }
   let oracle: Oracle = { expected: parsedExpected.value };
   if (operation === 'baseline') {
     if ((entry.scenario ?? '').trim() === '') return blocked(entry, 'A baseline run needs a named scenario.');
     const beforeRaw = driver.envTemplate?.['SVEGA_BEFORE_JSON'];
     if (beforeRaw === undefined) return blocked(entry, 'No approved before observation is fixed in trusted policy.');
-    const before = parseJson(beforeRaw);
-    if (!before.ok) return blocked(entry, 'Approved before observation is not valid JSON.');
+    const before = parseObservationJson(beforeRaw);
+    if (!before.ok) return blocked(entry, rejection('Approved before observation', before.problem, 'is not valid JSON.'));
     if (canonical(before.value) === canonical(oracle.expected)) {
       return blocked(entry, 'Approved before observation must differ from the expected value.');
     }
@@ -450,9 +449,9 @@ async function driveFeature(
         if (isErrno(error, 'ENOENT')) return undefined;
         throw error;
       });
-      const parsed = raw === undefined ? undefined : parseJson(raw);
+      const parsed = raw === undefined ? undefined : parseObservationJson(raw);
       if (parsed === undefined) reasons.push('Exercise did not write observed JSON.');
-      else if (!parsed.ok) reasons.push('Observed JSON is malformed.');
+      else if (!parsed.ok) reasons.push(rejection('Observed JSON', parsed.problem, 'is malformed.'));
       else {
         observed = parsed.value;
         if (!failedOnBase) {
