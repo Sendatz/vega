@@ -86,9 +86,9 @@ export function sanitizeCorrectionFields(fields: { readonly [K in keyof Correcti
   return { invariant, ...(feature === undefined ? {} : { feature }), ...(repro === undefined ? {} : { repro }) };
 }
 
-export function parseCorrectionTrailers(message: string): CorrectionFields {
+export function parseCorrectionTrailers(trailerBlock: string): CorrectionFields {
   const found: { invariant?: string; feature?: string; repro?: string } = {};
-  for (const line of message.split(/\r?\n/)) {
+  for (const line of trailerBlock.split(/\r?\n/)) {
     const match = trailerLine.exec(line);
     const key = match?.[1]?.toLowerCase();
     if (match === null || (key !== 'invariant' && key !== 'feature' && key !== 'repro')) continue;
