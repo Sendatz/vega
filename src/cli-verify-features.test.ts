@@ -587,3 +587,16 @@ test('G5c a verdict carried to an unreviewed commit is not accepted for unattend
   assert.match(result.reasons.join('\n'), /SVEGA_PR_HEAD_SHA does not match the reviewed head/);
   assert.deepEqual(task.spawns(), []);
 });
+
+test('G5d each feature command resolves the repository policy exactly once', async (t) => {
+  const task = await fixture(t);
+  const resolutions = async (args: readonly string[]) => {
+    const trace = join(task.parent, `${args[1]}.trace`);
+    const result = await task.run(args, { ...deployment, GIT_TRACE: trace });
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    return readFileSync(trace, 'utf8').split('\n').filter((line) => line.includes('config --get remote.origin.url')).length;
+  };
+
+  assert.equal(await resolutions(verify), 1);
+  assert.equal(await resolutions(enforce), 1);
+});
