@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
@@ -58,11 +58,20 @@ function realTarget(path) {
   }
 }
 
+function isInsideRepo(path) {
+  const repo = statSync(repoRoot, { bigint: true });
+  for (let current = path; ; current = dirname(current)) {
+    const stats = statSync(current, { bigint: true, throwIfNoEntry: false });
+    if (stats?.dev === repo.dev && stats.ino === repo.ino) return true;
+    if (current === dirname(current)) return false;
+  }
+}
+
 function createScratch() {
   const cacheDir = process.env.SVEGA_CACHE_DIR
     || join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'svega');
   const target = realTarget(resolve(cacheDir, 'replay'));
-  if (`${target}${sep}`.startsWith(`${realpathSync(repoRoot)}${sep}`)) {
+  if (isInsideRepo(target)) {
     throw new Error('The cache directory must be outside the repository.');
   }
   mkdirSync(target, { recursive: true });
