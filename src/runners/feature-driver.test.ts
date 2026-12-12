@@ -349,6 +349,27 @@ test('service exit codes are judged when teardown ends the service, unlike clean
   assert.deepEqual(crashed?.reasons, ['Service exited with a signal.']);
 });
 
+test('a step that fails to launch is reported once and leaves no service or tree behind', async () => {
+  const pid = '"$SVEGA_TMP_DIR/service.pid"';
+  const { evidence, repo } = await runOne({
+    id: 'd', kind: 'api', exercise: 'true', teardown: 'true',
+    start: `echo $$ > ${pid}; exec sleep 30`,
+    diagnose: `test -s ${pid} && rm -rf "$SVEGA_REPO_ROOT"`,
+  });
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.steps.exercise?.exitCode, null);
+  assert.equal(evidence?.steps.exercise?.stderrSha256, digest(''));
+  assert.equal(evidence?.steps.teardown?.exitCode, null);
+  assert.deepEqual(evidence?.reasons, [
+    'Exercise exited with null: spawn /bin/sh ENOENT',
+    'Teardown exited with null: spawn /bin/sh ENOENT',
+    'Driver modified the target worktree checkout under test.',
+  ]);
+  const service = Number(await readFile(join(evidence?.workdir ?? '', 'tmp', 'service.pid'), 'utf8'));
+  assert.equal(alive(service), false);
+  assert.equal(git(repo.root, 'worktree', 'list').split('\n').length, 1);
+});
+
 test('only the exercise step can produce the observation', async () => {
   const stale = await runOne({ id: 'd', kind: 'cli', diagnose: mode('cli'), exercise: 'true' });
   assert.equal(stale.evidence?.status, 'fail');
