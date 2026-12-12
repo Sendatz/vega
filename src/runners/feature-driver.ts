@@ -103,6 +103,7 @@ const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
 const DAEMON_LAUNCHER = /^(?:.*\/)?(?:setsid|nohup)$/;
 const DAEMON_FLAG = /^--(?:detach|daemonize)(?:=(.*))?$/;
 const DAEMON_OFF = /^(?:no|false|off|0)$/i;
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -315,6 +316,17 @@ function rejection(subject: string, problem: 'syntax' | 'number', syntax: string
   return `${subject} ${problem === 'syntax' ? syntax : INEXACT_NUMBER}`;
 }
 
+function parseObservedBytes(bytes: Uint8Array): ReturnType<typeof parseObservationJson> {
+  let text: string;
+  try {
+    text = strictUtf8.decode(bytes);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return { ok: false, problem: 'syntax' };
+  }
+  return parseObservationJson(text);
+}
+
 function safeName(id: string): string {
   return id.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 48) || 'feature';
 }
@@ -480,11 +492,11 @@ async function driveFeature(
     if (exercise.evidence.timedOut) reasons.push(`Exercise exceeded ${timeoutMs}ms.`);
     else if (exercise.evidence.exitCode !== 0) reasons.push(`Exercise exited with ${String(exercise.evidence.exitCode)}: ${exercise.tail.trim()}`);
     if (!exercise.evidence.timedOut && (exercise.evidence.exitCode === 0 || failedOnBase)) {
-      const raw = await readFile(observedPath, 'utf8').catch((error: unknown) => {
+      const bytes = await readFile(observedPath).catch((error: unknown) => {
         if (isErrno(error, 'ENOENT')) return undefined;
         throw error;
       });
-      const parsed = raw === undefined ? undefined : parseObservationJson(raw);
+      const parsed = bytes === undefined ? undefined : parseObservedBytes(bytes);
       if (parsed === undefined) reasons.push('Exercise did not write observed JSON.');
       else if (!parsed.ok) reasons.push(rejection('Observed JSON', parsed.problem, 'is malformed.'));
       else {
