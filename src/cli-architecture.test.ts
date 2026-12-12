@@ -82,3 +82,41 @@ test('audit-architecture passes allowed and grandfathered edges and fails a new 
   assert.equal(git('status', '--porcelain', '--ignored'), '');
   assert.equal(git('rev-parse', 'HEAD'), allowed);
 });
+
+test('audit-architecture names the unreadable policy or unknown revision', (t) => {
+  const { commit, policyPath, audit } = sandbox(t);
+  const base = commit(existing);
+  const failsWith = (message: RegExp, ...args: string[]) => {
+    const result = audit(...args, '--json');
+    assert.equal(result.code, 1, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, message);
+  };
+
+  failsWith(/--policy is required/, '--base', base);
+  failsWith(/--base is required/, '--policy', policyPath);
+  failsWith(/Invalid --base revision "nope"/, '--policy', policyPath, '--base', 'nope');
+  failsWith(/Invalid --head revision "gone"/, '--policy', policyPath, '--base', base, '--head', 'gone');
+  failsWith(/Cannot read architecture policy .*missing\.json/, '--policy', 'missing.json', '--base', base);
+  writeFileSync(policyPath, '{');
+  failsWith(/Cannot read architecture policy .*architecture\.json/, '--policy', policyPath, '--base', base);
+  writeFileSync(policyPath, '{"modules":[]}');
+  failsWith(/Invalid architecture policy: policy\.retired must be an array/, '--policy', policyPath, '--base', base);
+});
+
+test('audit-architecture text summary shows modules, blocking paths, rules, proposals and remediation', (t) => {
+  const { commit, policyPath, audit } = sandbox(t);
+  const base = commit(existing);
+  commit({ 'src/core/more.ts': "import { label } from '../ui/label.js';\nexport const more = label;\n" });
+
+  const result = audit('--policy', policyPath, '--base', base);
+  assert.equal(result.code, 1, result.stderr);
+  assert.match(result.stdout, /^Architecture audit: fail \(1 blocking, 1 grandfathered\)$/m);
+  assert.match(result.stdout, /^ {2}core \(src\/core\): 2 files, depends on ui$/m);
+  assert.match(result.stdout, /^ {2}blocking architecture\/forbidden-edge src\/core\/more\.ts:1:\d+$/m);
+  assert.match(result.stdout, /^ {2}grandfathered architecture\/forbidden-edge src\/core\/data\.ts:1:\d+$/m);
+  assert.match(result.stdout, /Module "core" must not depend on module "ui"/);
+  assert.match(result.stdout, /^ {4}Fix: Route the dependency through an allowed module/m);
+  assert.match(result.stdout, /^ {2}unreferenced-export src\/core\/more\.ts:2:\d+$/m);
+  assert.match(result.stdout, /^ {4}Suggestion: Drop the export keyword/m);
+});
