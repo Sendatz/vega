@@ -207,6 +207,7 @@ interface ExportEntry {
   readonly kind: 'local' | 'namespace';
   readonly from?: ImportSource;
   readonly local?: string;
+  readonly typeOnlyName?: string;
 }
 
 interface ImportBinding {
@@ -375,8 +376,13 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
     return { line: line + 1, column: character + 1 };
   };
-  const addExport = (name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local'): void => {
-    facts.exports.set(name, { name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }) });
+  const addExport = (
+    name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local', typeOnlyName?: string,
+  ): void => {
+    facts.exports.set(name, {
+      name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
+      ...(typeOnlyName === undefined ? {} : { typeOnlyName }),
+    });
   };
   const addDependency = (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean): string | undefined => {
     const target = resolve(file, specifier);
@@ -397,7 +403,7 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
     } else if (ts.isExportDeclaration(statement)) {
       collectExportDeclaration(sourceFile, statement, facts, addExport, addDependency);
     } else if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
-      addExport('default', statement, undefined, localTypeName(sourceFile, statement.expression));
+      addExport('default', statement, undefined, undefined, 'local', localTypeName(sourceFile, statement.expression));
     } else if (hasModifier(statement, ts.SyntaxKind.ExportKeyword)) {
       collectDeclaredExports(statement, addExport);
     }
@@ -579,6 +585,7 @@ function exportOrigins(
   facts: ReadonlyMap<string, FileFacts>,
   file: string,
   name: string,
+  typeOnly: boolean,
   seen = new Set<string>(),
 ): ReadonlySet<string> {
   const key = `${file}\0${name}`;
@@ -589,11 +596,11 @@ function exportOrigins(
   if (entry !== undefined) {
     const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
     return source === undefined
-      ? new Set([`${file}\0${entry.kind}\0${entry.local ?? name}`])
-      : exportOrigins(facts, source.target, source.imported, seen);
+      ? new Set([`${file}\0${entry.kind}\0${entry.local ?? (typeOnly ? entry.typeOnlyName : undefined) ?? name}`])
+      : exportOrigins(facts, source.target, source.imported, typeOnly, seen);
   }
   if (name === 'default') return new Set();
-  return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, seen)]));
+  return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, typeOnly, seen)]));
 }
 
 function replacementText(old: ImportBinding, replacement: string): string {
@@ -632,7 +639,7 @@ function detectViolations(
         }).find((match) => match !== undefined);
         if (entry === undefined) continue;
         const supplied = identifierPattern.test(entry.replacement)
-          && exportOrigins(facts, dependency.target, entry.replacement).size === 1;
+          && exportOrigins(facts, dependency.target, entry.replacement, bound.typeOnly).size === 1;
         findings.push({
           ruleId: 'architecture/retired-import',
           file,
