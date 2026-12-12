@@ -242,6 +242,25 @@ test('applies the merge attributes committed on trunk', async (t) => {
   await rejectsWithoutUse({ ...input, baseSha: base, headSha: lockHead, trunkSha: trunk }, /Merge conflict/);
 });
 
+test('ignores merge attributes configured outside the repository', async (t) => {
+  const { root, repo, input } = await fixture(t);
+  const trunk = await diverge(repo, { 'b.txt': 'trunk\n' });
+  const clean = join(root, 'clean-config');
+  const custom = join(root, 'custom-config');
+  await mkdir(join(custom, 'git'), { recursive: true });
+  await writeFile(join(custom, 'git', 'attributes'), 'b.txt merge=union\n');
+  const saved = process.env['XDG_CONFIG_HOME'];
+  try {
+    for (const config of [clean, custom]) {
+      process.env['XDG_CONFIG_HOME'] = config;
+      await rejectsWithoutUse({ ...input, trunkSha: trunk }, /Merge conflict/);
+    }
+  } finally {
+    if (saved === undefined) delete process.env['XDG_CONFIG_HOME'];
+    else process.env['XDG_CONFIG_HOME'] = saved;
+  }
+});
+
 test('uses the real head when the merged tree equals the head tree', async (t) => {
   const { repo, input, base } = await fixture(t);
   git(repo, 'checkout', '-q', 'topic');
