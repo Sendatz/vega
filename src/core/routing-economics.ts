@@ -97,15 +97,18 @@ export function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample
   const ordered = samples
     .map((sample) => ({ identity: runIdentity(sample), sample }))
     .sort((a, b) => compareText(a.identity, b.identity) || comparePrecedence(a.sample, b.sample));
-  return ordered
-    .filter(({ identity }, index) => identity !== ordered[index - 1]?.identity)
-    .map(({ identity, sample }) => actualModel(sample) === null
-      ? namedTwin(sample, ordered.filter((other) => other.identity === identity).map((other) => other.sample))
-      : sample);
+  const rowsByIdentity = new Map<string, ModelRunSample[]>();
+  for (const { identity, sample } of ordered) {
+    const rows = rowsByIdentity.get(identity);
+    if (rows) rows.push(sample);
+    else rowsByIdentity.set(identity, [sample]);
+  }
+  return [...rowsByIdentity.values()].flatMap(([winner, ...rest]) => winner ? [namedTwin(winner, rest)] : []);
 }
 
-function namedTwin(winner: ModelRunSample, rows: readonly ModelRunSample[]): ModelRunSample {
-  const twins = rows.filter((row) => actualModel(row) !== null && comparePrecedence(winner, row) === 0);
+function namedTwin(winner: ModelRunSample, rest: readonly ModelRunSample[]): ModelRunSample {
+  if (actualModel(winner) !== null) return winner;
+  const twins = rest.filter((row) => actualModel(row) !== null && comparePrecedence(winner, row) === 0);
   const [twin] = twins;
   return twin && new Set(twins.map(actualModel)).size === 1 ? twin : winner;
 }
