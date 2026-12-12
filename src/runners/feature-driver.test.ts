@@ -610,6 +610,34 @@ const failRetry = `${readRetry}; grep -q 'retry = 5' "$SVEGA_REPO_ROOT/src/old/p
 const oracle = { SVEGA_BEFORE_JSON: '{ "retry": 3 }' };
 const reproducing: Partial<VerifyDriverSpec> = { exercise: failRetry, envTemplate: oracle };
 
+test('a baseline refuses a dirty caller before any driver step can overwrite its draft', async () => {
+  const cases = [
+    { kind: 'tracked edit', file: 'README.md', staged: false },
+    { kind: 'staged only', file: 'README.md', staged: true },
+    { kind: 'untracked', file: 'draft.txt', staged: false },
+    { kind: 'staged deletion', file: 'README.md', staged: true, deleted: true },
+  ];
+  for (const { kind, file, staged, deleted } of cases) {
+    const run = await retryOptions(reproducing);
+    const draft = join(run.repoRoot, file);
+    if (deleted) await rm(draft);
+    else await writeFile(draft, 'user draft\n');
+    if (staged) git(run.repoRoot, 'add', file);
+    const before = git(run.repoRoot, 'status', '--porcelain');
+    const teardown = `echo finished > ${JSON.stringify(draft)}`;
+    const report = await runFeatureBaseline({ ...run, drivers: [{ id: 'd', kind: 'custom', ...reproducing, exercise: failRetry, teardown }] });
+    const [evidence] = report.features;
+    assert.equal(evidence?.status, 'blocked', kind);
+    assert.deepEqual(evidence?.reasons, ['A baseline run needs a clean target worktree; commit or move uncommitted changes first.'], kind);
+    assert.deepEqual(evidence?.steps, {}, kind);
+    assert.equal('reproduced' in (evidence ?? {}), false, kind);
+    if (deleted) assert.equal(existsSync(draft), false, kind);
+    else assert.equal(await readFile(draft, 'utf8'), 'user draft\n', kind);
+    assert.equal(git(run.repoRoot, 'status', '--porcelain'), before, kind);
+    assert.equal(git(run.repoRoot, 'worktree', 'list').split('\n').length, 1, kind);
+  }
+});
+
 async function baselineOf(driver: Partial<VerifyDriverSpec> = {}, overrides: Partial<FeatureDriverOptions> = {}) {
   const run = await retryOptions({ ...reproducing, ...driver }, overrides);
   const report = await runFeatureBaseline(run);

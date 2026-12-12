@@ -491,7 +491,7 @@ async function evaluate(
 }
 
 export async function issueVerifiedCandidate(options: VerifiedCandidateOptions): Promise<VerifiedCandidateResult> {
-  return evaluate(options, (candidate, plan) => issue(candidate, plan, options));
+  return evaluate({ ...options, materialize: true }, (candidate, plan) => issue(candidate, plan, options));
 }
 
 export async function checkVerifiedCandidate(options: VerifiedCandidateOptions): Promise<VerifiedCandidateResult> {
