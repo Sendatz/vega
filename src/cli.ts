@@ -52,7 +52,8 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
-import { assessLandedChecks, evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
+import { listAutomationHolds, recordAutomationHold, type AutomationHold } from './core/automation-hold.js';
+import { assessLandedChecks, evaluatePostMergeWatch, planLandedHolds, type LandedHold, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
@@ -412,7 +413,7 @@ const commands = {
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--risk-auto] [--auto-merge]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--risk-auto] [--dry-run]\n'
-      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--json]\n'
+      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features [--record-holds]] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -421,7 +422,7 @@ const commands = {
       by: option, reason: option, proof: option,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
-      'expected-check': repeated, 'release-check': repeated, 'recheck-features': flag,
+      'expected-check': repeated, 'release-check': repeated, 'recheck-features': flag, 'record-holds': flag,
     },
     summary: 'Record and check PR reviews, rule-change approvals and merges.',
     group: 'advanced',
@@ -2995,6 +2996,7 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const releaseChecks = args.list('release-check');
   const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
   if (overlap.length > 0) throw new Error(`--release-check must not repeat --expected-check: ${[...new Set(overlap)].join(', ')}`);
+  if (args.flag('record-holds') && !args.flag('recheck-features')) throw new Error('--record-holds requires --recheck-features.');
   if (args.flag('recheck-features')) return recheckPostMerge(args, { prNumber, expectedChecks, releaseChecks });
   const cwd = await repoRoot(args.cwd);
   const executor = makeGhExecutor(args.env);
@@ -3090,7 +3092,11 @@ async function recheckPostMerge(args: Invocation, { prNumber, expectedChecks, re
     return 0;
   }
   if (landing.kind === 'unknown') {
-    args.print({ prNumber, status: 'not-proven', healthy: false, summary: landing.reason }, landing.reason);
+    const recorded = await recordLandedHolds(args, NO_REVISION, undefined, [{ featureId: '*', reason: 'missing-proof' }]);
+    args.print(
+      { prNumber, status: 'not-proven', healthy: false, summary: landing.reason, ...recorded },
+      [landing.reason, ...holdLines(recorded)].join('\n'),
+    );
     return 1;
   }
   const { mergeCommitSha, branch, changedFiles } = landing;
@@ -3106,17 +3112,53 @@ async function recheckPostMerge(args: Invocation, { prNumber, expectedChecks, re
   const verdict = observed.status === 'healthy' && !checksProven
     ? { ...observed, status: 'pending' as const, summary: `PR #${prNumber}: required checks are not proven` }
     : observed;
-  const features = await recheckMergedFeatures(args, mergeCommitSha, changedFiles);
-  const healthy = verdict.status === 'healthy' && checksProven && features.status === 'passed';
+  const features = await recheckMergedFeatures(args, mergeCommitSha, changedFiles).catch((error: unknown): LandedRecheck => ({
+    status: 'not-proven', reasons: [errorText(error)], selected: [], regressed: [], unproven: [], unscoped: true,
+  }));
+  const recorded = await recordLandedHolds(args, mergeCommitSha, features.policyDigest, planLandedHolds(ci, release, features));
+  const healthy = verdict.status === 'healthy' && checksProven && features.status === 'passed'
+    && (recorded?.holdErrors.length ?? 0) === 0;
   const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
   args.print(
-    { prNumber, mergeCommitSha, branch, healthy, verdict, ci, release, features, problems },
+    { prNumber, mergeCommitSha, branch, healthy, verdict, ci, release, features, problems, ...recorded },
     [
       `${verdict.summary}${revert}`, `CI: ${ci.status}`, `Release: ${release.status}`, `Features: ${features.status}`,
-      ...problems, ...features.reasons,
+      ...problems, ...features.reasons, ...holdLines(recorded),
     ].join('\n'),
   );
   return healthy ? 0 : 1;
+}
+
+const NO_REVISION = '0'.repeat(40);
+
+interface RecordedHolds {
+  readonly holds: readonly AutomationHold[];
+  readonly holdErrors: readonly string[];
+}
+
+async function recordLandedHolds(
+  args: Invocation, revision: string, policyDigest: string | undefined, planned: readonly LandedHold[],
+): Promise<RecordedHolds | undefined> {
+  if (!args.flag('record-holds')) return undefined;
+  const directory = automationHoldDir((await autopilotState(args)).evidenceDir);
+  const holds: AutomationHold[] = [];
+  const holdErrors: string[] = [];
+  for (const { featureId, reason } of planned) {
+    try {
+      holds.push(await recordAutomationHold(directory, {
+        featureId, reason, revision, policyDigest: policyDigest ?? computeConfigHash({ unresolvedPolicyAt: revision }),
+      }));
+    } catch (error) {
+      holdErrors.push(`${featureId}: ${errorText(error)}`);
+    }
+  }
+  await listAutomationHolds(directory).catch((error: unknown) => holdErrors.push(errorText(error)));
+  return { holds, holdErrors };
+}
+
+function holdLines(recorded: RecordedHolds | undefined): readonly string[] {
+  if (recorded === undefined) return [];
+  return [...recorded.holds.map(({ featureId, reason, id }) => `Held ${featureId} (${reason}): ${id}`), ...recorded.holdErrors];
 }
 
 async function recheckMergedFeatures(
@@ -6640,7 +6682,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       const [action = ''] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
       const own = Object.hasOwn(prFeatureActions, action) ? prFeatureActions[action] : undefined;
       if (own !== undefined) options = { ...globalOptions, ...own };
-      if (action !== 'watch-post-merge') delete options['recheck-features'];
+      if (action !== 'watch-post-merge') for (const name of ['recheck-features', 'record-holds']) delete options[name];
     }
     if (canonical === 'agents') {
       const [action] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
