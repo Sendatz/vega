@@ -5078,12 +5078,18 @@ async function economicsSamples(args: Invocation): Promise<readonly ModelRunSamp
   return readModelRunSamples(await economicsStorePath(args, root));
 }
 
+function single(args: Invocation, name: string): string {
+  const [value, ...extra] = args.list(name);
+  if (extra.length > 0) throw new Error(`--${name} may be given only once`);
+  return required(value, `--${name}`);
+}
+
 async function recordAgentCost(args: Invocation): Promise<number> {
   const measured = {
-    runId: required(args.value('run-id'), '--run-id'),
-    jobId: required(args.value('job-id'), '--job-id'),
-    attempt: integer(required(args.value('attempt'), '--attempt'), '--attempt', 1),
-    costUsd: plainDecimal(required(args.value('cost-usd'), '--cost-usd'), '--cost-usd'),
+    runId: single(args, 'run-id'),
+    jobId: single(args, 'job-id'),
+    attempt: integer(single(args, 'attempt'), '--attempt', 1),
+    costUsd: plainDecimal(single(args, 'cost-usd'), '--cost-usd'),
   };
   const { root } = await repository(args);
   const { path, lockDir, lockName } = await writableEconomicsStore(args, root);
@@ -6290,6 +6296,9 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       if (action !== 'compare') delete options.input;
       const unused = action === 'record-cost' ? ['samples', 'recommend'] : ['run-id', 'job-id', 'attempt', 'cost-usd'];
       for (const name of unused) delete options[name];
+      if (action === 'record-cost') {
+        for (const name of ['run-id', 'job-id', 'attempt', 'cost-usd']) options[name] = repeated;
+      }
     }
     const { values, positionals } = parseArgs({
       args: canonical === 'check' ? expandFileOptions(parsed.options) : parsed.options,

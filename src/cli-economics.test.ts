@@ -532,3 +532,24 @@ test('agents economics reports paid counts and completeness per actual model', (
   assert.deepEqual(models.map(({ model, pricedRuns, unpricedRuns, totalCostUsd }: Record<string, unknown>) =>
     [model, pricedRuns, unpricedRuns, totalCostUsd]), [['vendor-large', 2, 1, null], [null, 0, 1, null]]);
 });
+
+test('agents record-cost rejects a repeated flag before writing', (t) => {
+  const fixture = setupRepo(t);
+  const { runId, jobId, identity } = finishedJob(fixture);
+  const { run, stored } = fixture;
+  const before = stored();
+  const once = [...identity, '--cost-usd', '1'];
+
+  for (const [name, again] of [
+    ['run-id', ['--run-id', runId]],
+    ['job-id', [`--job-id=${jobId}`]],
+    ['attempt', ['--attempt', '2']],
+    ['cost-usd', ['--cost-usd=2']],
+  ] as const) {
+    const result = run('agents', 'record-cost', ...once, ...again);
+    assert.equal(result.status, 1, `${name}\n${result.stdout}`);
+    assert.match(result.stderr, new RegExp(`--${name} may be given only once`));
+  }
+
+  assert.deepEqual(stored(), before);
+});
