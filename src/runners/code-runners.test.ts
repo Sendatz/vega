@@ -502,18 +502,33 @@ test('trusted custom checks report nonzero exit status through the selected ratc
   const options = await fixture(context);
   const command = 'printf "report"; printf "details" >&2; exit 7';
   const policy = mergePolicyPacks([], {
-    overlay: { checks: [{ id: 'success', command: 'printf "ready"' }, { id: 'failure', command, ratchetMode: 'diff-files' }] },
+    overlay: { checks: [
+      { id: 'success', command: 'printf "ready"', evidence: 'exercise' },
+      { id: 'failure', command, ratchetMode: 'diff-files' },
+    ] },
   });
   const [success, failure] = await runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted' });
   assert.ok(success);
+  assert.equal(success.customCheckId, 'success');
+  assert.equal(success.evidence, 'exercise');
+  assert.equal(success.execution, 'success');
+  const successRatchet = applyRatchet(success, options.profile.scope);
+  assert.equal(successRatchet.customCheckId, 'success');
+  assert.equal(successRatchet.evidence, 'exercise');
+  assert.equal(successRatchet.execution, 'success');
   assert.deepEqual(success.findings, []);
   assert.equal(success.error, undefined);
   assert.ok(failure);
   assert.equal(failure.tool, 'custom');
   assert.equal(failure.command, command);
   assert.equal(failure.mode, 'diff-files');
+  assert.equal(failure.execution, 'failure');
   assert.equal(failure.error, undefined);
   assert.deepEqual(failure.findings.map(({ ruleId, message }) => [ruleId, message]), [['exit-code', 'details']]);
+  const failureRatchet = applyRatchet(failure, options.profile.scope);
+  assert.equal(failureRatchet.status, 'pass');
+  assert.equal(failureRatchet.execution, 'failure');
+  assert.equal(failureRatchet.suppressedBaselineCount, 1);
   assert.ok(failure.durationMs > 0);
 });
 
@@ -850,4 +865,23 @@ test('generic runner surfaces custom trustFix when provided', async (context) =>
   });
   assert.equal(res.status, 'error');
   assert.match(res.stderr, /Repository-defined commands require approval\. Run: svega trust add-source '\/tmp\/pack'/);
+});
+
+test('custom test-tool checks report execution success only for an observed passing test', async (context) => {
+  const options = await fixture(context);
+  const root = options.profile.worktreeRoot;
+  await put(root, 'pass.test.cjs', "require('node:test').test('adds numbers', () => {});\n");
+  await put(root, 'skip.test.cjs', "require('node:test').test('adds numbers', { skip: true }, () => {});\n");
+  await put(root, 'smoke.cjs', 'process.exitCode = 0;\n');
+  const policy = mergePolicyPacks([], { overlay: { checks: [
+    { id: 'passing', command: 'node --test --test-reporter=tap pass.test.cjs', tool: 'node-test' },
+    { id: 'skipped', command: 'node --test --test-reporter=tap skip.test.cjs', tool: 'node-test' },
+    { id: 'driver', command: 'node smoke.cjs', evidence: 'exercise' },
+  ] } });
+  const results = await runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted' });
+  assert.deepEqual(results.map(({ customCheckId, execution, findings }) => [customCheckId, execution, findings.length]), [
+    ['passing', 'success', 0],
+    ['skipped', 'not-run', 0],
+    ['driver', 'success', 0],
+  ]);
 });

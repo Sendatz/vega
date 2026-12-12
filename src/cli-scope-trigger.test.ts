@@ -10,6 +10,31 @@ import { defaultWorkStorePath } from './core/work.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 
+
+function writeExercisePack(root: string): string {
+  const dir = join(root, 'exercise-pack');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'fixture-exercise', name: 'fixture-exercise', scope: 'project',
+    checks: [{ id: 'fixture-exercise-check', command: 'node "${packDir}/exercise.mjs"', parser: 'exit-code', evidence: 'exercise' }],
+  }));
+  writeFileSync(join(dir, 'exercise.mjs'), [
+    "import assert from 'node:assert/strict';",
+    "import { execFileSync } from 'node:child_process';",
+    "import { join } from 'node:path';",
+    "import { pathToFileURL } from 'node:url';",
+    "const files = execFileSync('git', ['ls-files', '*.js'], { encoding: 'utf8' }).split('\\n').filter((file) => file !== '' && !/\\.test\\.js$|__tests__/.test(file));",
+    "assert.ok(files.length > 0, 'fixture has no source modules to exercise');",
+    "for (const file of files) {",
+    "  const exported = await import(pathToFileURL(join(process.cwd(), file)).href);",
+    "  assert.ok(Object.keys(exported).length > 0, `${file} exports nothing`);",
+    "  if (file === 'notes.js') assert.ok(Number.isInteger(exported.v) && exported.v >= 1, 'notes.js v export');",
+    "}",
+    "",
+  ].join('\n'));
+  return dir;
+}
+
 function makeCheckedTask(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-scope-trigger-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -34,7 +59,8 @@ function makeCheckedTask(t: test.TestContext) {
   writeFileSync(join(repo, 'notes.js'), 'export const v = 1;\n');
   git(repo, 'add', '.');
   git(repo, 'commit', '-m', 'init');
-  svega('task', 'add', 'Extend notes', '--change', '--expected-result', 'notes are extended', '--owner', 'implementer');
+  svega('pack', 'register', writeExercisePack(root), '--trust');
+    svega('task', 'add', 'Extend notes', '--change', '--expected-result', 'notes are extended', '--owner', 'implementer');
 
   const stateDir = resolveRepoStateDir(realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')), env);
   const store = JSON.parse(readFileSync(defaultWorkStorePath(stateDir), 'utf8'));

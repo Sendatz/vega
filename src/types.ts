@@ -143,6 +143,8 @@ export type FindingParserId =
   | 'depcruise-json'
   | 'sarif';
 
+export type CustomCheckEvidence = 'static' | 'exercise';
+
 export interface CustomCheckDefinition {
   readonly id: string;
   readonly command: string;
@@ -153,6 +155,7 @@ export interface CustomCheckDefinition {
   readonly description?: string;
   readonly required?: boolean;
   readonly timeoutMs?: number;
+  readonly evidence?: CustomCheckEvidence;
   readonly enforce?: EnforcementLevel;
   readonly disabled?: boolean;
 }
@@ -176,6 +179,27 @@ export interface TestModeSpec {
 
 export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
 export type VerifySurfaceKind = VerifyTargetKind;
+export type VerifyDriverKind = 'cli' | 'web' | 'api' | 'mobile' | 'custom';
+
+export interface VerifyDriverSpec {
+  readonly id: string;
+  readonly kind: VerifyDriverKind;
+  readonly start?: string;
+  readonly diagnose?: string;
+  readonly exercise: string;
+  readonly evidenceGlob?: readonly string[];
+  readonly teardown?: string;
+  readonly timeoutMs?: number;
+  readonly envTemplate?: Readonly<Record<string, string>>;
+}
+
+export interface FeatureMapEntry {
+  readonly id: string;
+  readonly coveredFiles: readonly string[];
+  readonly driverId: string;
+  readonly scenario?: string;
+  readonly required?: boolean;
+}
 
 export interface VerifyTarget {
   readonly kind: VerifyTargetKind;
@@ -191,6 +215,8 @@ export interface VerifyPackConfig {
   readonly command?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly targets?: readonly VerifyTarget[];
+  readonly drivers?: readonly VerifyDriverSpec[];
+  readonly featureMap?: readonly FeatureMapEntry[];
 }
 
 export interface ContractPackConfig {
@@ -382,6 +408,11 @@ export interface PackRegistration {
 
 export type WithOrigin<T> = T & { readonly origin: PackOrigin };
 
+export type ResolvedVerifyPackConfig = Omit<VerifyPackConfig, 'drivers' | 'featureMap'> & {
+  readonly drivers?: readonly WithOrigin<VerifyDriverSpec>[];
+  readonly featureMap?: readonly WithOrigin<FeatureMapEntry>[];
+};
+
 export interface ResolvedPolicySet {
   readonly packs: readonly {
     readonly id: string;
@@ -402,7 +433,7 @@ export interface ResolvedPolicySet {
   }>;
   readonly checks: readonly WithOrigin<CustomCheckDefinition>[];
   readonly tests: Readonly<Record<string, WithOrigin<TestModeSpec>>>;
-  readonly verify?: WithOrigin<VerifyPackConfig>;
+  readonly verify?: WithOrigin<ResolvedVerifyPackConfig>;
   readonly contract?: WithOrigin<ContractPackConfig>;
   readonly workflows: readonly WithOrigin<WorkflowHookDefinition>[];
   readonly skills: readonly WithOrigin<SkillExtensionDefinition>[];
@@ -460,6 +491,8 @@ export interface GateFinding {
 
 export type RatchetMode = 'diff-lines' | 'diff-files' | 'baseline-fingerprint';
 
+export type CheckExecutionStatus = 'success' | 'failure' | 'not-run';
+
 export type ReadinessLevel = 'built-in-only' | 'custom-configured' | 'shared-rules-locked';
 
 export interface CheckSkip {
@@ -510,6 +543,9 @@ export interface RawCheckOutput {
   readonly durationMs: number;
   readonly findings: readonly GateFinding[];
   readonly command: string;
+  readonly customCheckId?: string;
+  readonly evidence?: CustomCheckEvidence;
+  readonly execution?: CheckExecutionStatus;
   readonly error?: string;
   readonly skip?: CheckSkip;
 }
@@ -518,6 +554,9 @@ export interface RatchetedCheckResult {
   readonly tool: GateTool;
   readonly mode: RatchetMode;
   readonly status: 'pass' | 'fail' | 'error' | 'skip';
+  readonly customCheckId?: string;
+  readonly evidence?: CustomCheckEvidence;
+  readonly execution?: CheckExecutionStatus;
   readonly durationMs: number;
   readonly blocking: readonly GateFinding[];
   readonly suppressedBaselineCount: number;
@@ -539,6 +578,19 @@ export interface GateReport {
 
 export type TestRunMode = string;
 
+export type TestExecutionStatus = 'success' | 'failure' | 'skipped' | 'unknown' | 'not-run';
+export type TestExecutionFormat = 'tap' | 'node-spec' | 'jest' | 'vitest';
+
+export interface TestExecutionEvidence {
+  readonly status: TestExecutionStatus;
+  readonly format?: TestExecutionFormat;
+  readonly total?: number;
+  readonly passed?: number;
+  readonly failed?: number;
+  readonly skipped?: number;
+  readonly cancelled?: number;
+}
+
 export interface TestRunOptions {
   readonly worktreeRoot: string;
   readonly mode: TestRunMode;
@@ -554,6 +606,7 @@ export interface TestRunResult {
   readonly tool: 'jest' | 'vitest' | 'node-test' | 'generic-test';
   readonly mode: TestRunMode;
   readonly status: 'pass' | 'fail' | 'error';
+  readonly execution: TestExecutionEvidence;
   readonly exitCode: number;
   readonly durationMs: number;
   readonly command: string;
@@ -910,10 +963,17 @@ export interface GateProof {
   readonly baseSha: string;
   readonly policyHash: string;
   readonly summary: string;
-  readonly checks: readonly { readonly tool: string; readonly status: 'pass' | 'skip' }[];
+  readonly checks: readonly {
+    readonly tool: string;
+    readonly status: 'pass' | 'skip';
+    readonly customCheckId?: string;
+    readonly evidence?: CustomCheckEvidence;
+    readonly execution?: CheckExecutionStatus;
+  }[];
   readonly models?: readonly FormalModelGateOutcome[];
   readonly modelWarnings?: readonly string[];
   readonly testMode?: string;
+  readonly testExecution?: TestExecutionEvidence;
   readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
   readonly ranAt: string;
 }
