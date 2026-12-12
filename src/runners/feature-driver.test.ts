@@ -681,6 +681,8 @@ test('a start command that asks to daemonize is refused before any step launches
   const requests = [
     'true --detach', 'true --daemonize', 'true --daemonize yes', 'true --detach=true', 'true "--detach"',
     'setsid true', 'nohup true &', 'FOO=1 exec /usr/bin/nohup true', 'env A=b setsid -f true',
+    'true --daemonize \\\n  yes', 'true --daemonize \\\n  ""', 'true --daemonize \\\n', 'true \\\n  --detach',
+    'true --daemonize\nno', 'true --daemonize; no', 'true --daemonize \\\\\n  no', 'true # \\\nsetsid true', 'se\\\ntsid true',
   ];
   try {
     for (const request of requests) {
@@ -711,6 +713,9 @@ test('foreground start commands that only mention or disable daemonization still
     `${mode('serve')} --detach=false`,
     `echo "pass --detach to setsid or nohup"; ${mode('serve')}`,
     `echo nohup setsid; ${mode('serve')} # never --daemonize`,
+    `${mode('serve')} --daemonize \\\n  no`,
+    `${mode('serve')} --daemon\\\nize=\\\nno`,
+    `${mode('serve')} "--daemonize" "n\\\no"`,
   ];
   for (const start of starts) {
     const { evidence } = await runOne({ ...web, id: 'd', start, exercise: mode('cli'), evidenceGlob: [] });
