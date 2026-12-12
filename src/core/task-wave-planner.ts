@@ -20,11 +20,10 @@ interface OpenWave<T> {
 }
 
 function normalizePath(path: string): string {
-  return path.replaceAll('\\', '/').replace(/\/{2,}/g, '/').replace(/^(\.\/)+/, '').replace(/\/$/, '');
-}
-
-function isRepositoryRoot(path: string): boolean {
-  return path === '' || path === '.';
+  const unified = path.replaceAll('\\', '/');
+  const segments = unified.split('/').filter((segment) => segment !== '' && segment !== '.');
+  const unplaceable = unified.startsWith('/') || /^[a-z]:/i.test(segments[0] ?? '') || segments.includes('..');
+  return unplaceable ? '' : segments.join('/');
 }
 
 function covers(directory: string, path: string): boolean {
@@ -73,7 +72,7 @@ export function partitionTaskWaves<T extends WaveTaskInput>(tasks: readonly T[])
   const waveOfTask = new Map<string, number>();
   for (const task of sortByDependencies(tasks)) {
     const paths = (task.paths ?? []).map(normalizePath);
-    const exclusive = paths.length === 0 || paths.some(isRepositoryRoot);
+    const exclusive = paths.length === 0 || paths.includes('');
     const features = task.features ?? [];
     const resources = task.resources ?? [];
     const earliest = Math.max(-1, ...(task.dependsOn ?? []).map((dependency) => waveOfTask.get(dependency) ?? -1)) + 1;

@@ -558,6 +558,24 @@ test('checks path map job ids before preparation once dependencies, features, or
   assert.deepEqual(legacy.jobs.map(({ jobId, attempts }) => [jobId, attempts.length]), [['a', 1], ['b', 1]]);
 });
 
+test('serializes respelled and unsafe path scopes through the mission runner', { timeout: 30000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const ids = ['a', 'b', 'c'];
+  const log: string[] = [];
+  const peak = { value: 0 };
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, parallel: 3, maxFixRounds: 0,
+    jobs: ids.map((id) => ({ id, role: 'implement', prompt: `Change for ${id}.` })),
+    jobDependencies: {},
+    jobPaths: { a: ['src/./shared.ts'], b: ['src/shared.ts'], c: ['docs/../src/shared.ts'] },
+    gateVerifier: async () => ({ passed: true }),
+    executor: scheduledExecutor(ids, new Set(), log, new Set(), peak),
+  });
+  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
+  assert.deepEqual(log, ids.flatMap((id) => [`start ${id}`, `reviewed ${id}`]));
+  assert.equal(peak.value, 1);
+});
+
 test('treats a job id naming a prototype key as having no declared paths', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const { executor } = recordingMissionExecutor(async () => undefined);
