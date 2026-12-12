@@ -724,3 +724,28 @@ for (const ref of ['42', '#42']) {
     assert.equal(JSON.parse(merged.stdout).result.status, 'merged');
   });
 }
+
+test('an unattended task check refused for its review advises a refresh instead of a merge', async (t) => {
+  const task = await smallTask(t);
+  await task.succeed('task', 'check-merge', 'task-1');
+  const advice = async (args: readonly string[]) => {
+    const json = await task.run(...args, '--json');
+    const text = await task.run(...args);
+    assert.deepEqual([json.code, text.code], [1, 1], `${args.join(' ')}\n${json.stdout}\n${json.stderr}`);
+    const report = JSON.parse(json.stdout);
+    assert.ok(text.stdout.endsWith(`next: ${report.next}\n`), text.stdout);
+    assert.doesNotMatch(text.stdout, /svega (task|pr|land) (merge|land)\b|gh pr merge/, args.join(' '));
+    return { action: report.impact.action, next: report.next as string };
+  };
+
+  for (const args of unattendedChecks) {
+    assert.deepEqual(await advice(args), { action: 'merge', next: 'request human review of PR #42 before merging task-1' });
+  }
+  await task.succeed('--cwd', task.worktree, 'pr', 'record-review', '--pr', '42', '--owner', 'implementer',
+    '--verifier', 'reviewer', '--decision', 'fail', '--summary', 'direct', '--evidence', 'observed');
+  for (const args of unattendedChecks) {
+    const { action, next } = await advice(args);
+    assert.equal(action, 'blocked-no-verdict');
+    assert.match(next, /svega pr record-review --pr 42\b.*svega pr verify-features --pr 42\b.*task-1/, args.join(' '));
+  }
+});
