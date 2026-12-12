@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveRepoStateDir } from './core/cache.js';
 import { createWork, defaultWorkStorePath } from './core/work.js';
+import { automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest } from './cli-features.js';
+import { recordAutomationHold } from './core/automation-hold.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -25,6 +27,8 @@ process.exit(state === 'broken' ? 1 : 0);
 const deployment = {
   SVEGA_VERIFIER_SIGNING_KEY: 'verifier-key-marker',
   SVEGA_AUTHORIZED_VERIFIERS: 'reviewer',
+  SVEGA_UNATTENDED_FEATURES: 'app',
+  SVEGA_AUDIT_PERCENT: '0',
 };
 
 const appFiles = { 'src/app.txt': 'fixed\n', 'src/app.test.js': "import test from 'node:test';\ntest('app', () => {});\n" };
@@ -145,6 +149,7 @@ interface Report {
   readonly coveredFeatures?: readonly string[];
   readonly uncoveredPaths?: readonly string[];
   readonly receiptPath?: string;
+  readonly policyDigest?: string;
 }
 
 const verify = ['pr', 'verify-features', '--pr', '7', '--by', 'reviewer'] as const;
@@ -252,4 +257,65 @@ test('G5a2 verify-features requires the before observation for a task-backed bug
   assert.equal(bug.bug, true);
   assert.match(bug.reasons.join('\n'), /no approved before observation/);
   assert.deepEqual(task.spawns(), []);
+});
+
+test('G5b1 verify-features needs an explicit unattended deployment and binds it into the digest', async (t) => {
+  const task = await fixture(t);
+  const cases: readonly [Readonly<Record<string, string>>, RegExp][] = [
+    [{ SVEGA_UNATTENDED_FEATURES: '' }, /SVEGA_UNATTENDED_FEATURES must not contain a blank/],
+    [{ SVEGA_UNATTENDED_FEATURES: 'app,,other' }, /blank/],
+    [{ SVEGA_UNATTENDED_FEATURES: 'app, app' }, /SVEGA_UNATTENDED_FEATURES must not contain a duplicate/],
+    [{ SVEGA_AUDIT_PERCENT: '' }, /SVEGA_AUDIT_PERCENT/],
+    [{ SVEGA_AUDIT_PERCENT: '101' }, /SVEGA_AUDIT_PERCENT/],
+    [{ SVEGA_AUDIT_PERCENT: '1.5' }, /SVEGA_AUDIT_PERCENT/],
+    [{ SVEGA_AUDIT_PERCENT: '-1' }, /SVEGA_AUDIT_PERCENT/],
+  ];
+  for (const [change, reason] of cases) {
+    const result = await task.report(verify, { ...deployment, ...change });
+    assert.equal(result.code, 1, JSON.stringify(change));
+    assert.match(result.reasons.join('\n'), reason, JSON.stringify(change));
+  }
+  const { SVEGA_UNATTENDED_FEATURES: _features, ...noFeatures } = deployment;
+  assert.match((await task.report(verify, noFeatures)).reasons.join(), /SVEGA_UNATTENDED_FEATURES is required/);
+  assert.deepEqual(task.spawns(), []);
+
+  const first = await task.report(verify, { ...deployment, SVEGA_UNATTENDED_FEATURES: 'app,other' });
+  const reordered = await task.report(verify, { ...deployment, SVEGA_UNATTENDED_FEATURES: 'other, app' });
+  const resampled = await task.report(verify, { ...deployment, SVEGA_UNATTENDED_FEATURES: 'app,other', SVEGA_AUDIT_PERCENT: '5' });
+  assert.match(first.policyDigest ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(reordered.policyDigest, first.policyDigest);
+  assert.notEqual(resampled.policyDigest, first.policyDigest);
+  assert.equal(JSON.stringify(first).includes('verifier-key-marker'), false);
+});
+
+test('G5b1 the unattended digest covers the roster and the effective policy but no key', () => {
+  const env = { SVEGA_UNATTENDED_FEATURES: 'app', SVEGA_AUDIT_PERCENT: '10' };
+  const digest = (roster: readonly string[], policyHash: string) => unattendedDigest(unattendedDeployment(env, roster), policyHash);
+  assert.equal(digest(['a', 'b'], 'p'), digest(['b', 'a'], 'p'));
+  assert.notEqual(digest(['a'], 'p'), digest(['a', 'b'], 'p'));
+  assert.notEqual(digest(['a'], 'p'), digest(['a'], 'q'));
+});
+
+test('G5b1 the decision needs every selected feature opted in and unheld, and fails on a corrupt hold store', async (t) => {
+  const holdDir = automationHoldDir(mkdtempSync(join(tmpdir(), 'svega-verify-features-holds-')));
+  t.after(() => rmSync(dirname(holdDir), { recursive: true, force: true }));
+  const decide = (features: string, auditPercent = '0') => decideReviewedCandidate({
+    deployment: unattendedDeployment({ SVEGA_UNATTENDED_FEATURES: features, SVEGA_AUDIT_PERCENT: auditPercent }, ['reviewer']),
+    holdDir,
+    risk: { tier: 'low', decision: 'auto-merge', reasons: [] },
+    verification: {
+      valid: true, reasons: [], candidateTreeSha: 'a'.repeat(40),
+      requiredFeatures: ['app', 'search'], coveredFeatures: ['app', 'search'], uncoveredPaths: [],
+    },
+  });
+
+  assert.deepEqual(await decide('app,search'), { eligible: true, reasons: [] });
+  assert.deepEqual(await decide('app'), { eligible: false, reasons: ['feature-not-allowed'] });
+  assert.deepEqual(await decide('app,search', '100'), { eligible: false, reasons: ['sampled-for-review'] });
+  for (const reason of ['ci', 'feature'] as const) {
+    await recordAutomationHold(holdDir, { featureId: 'search', revision: 'b'.repeat(40), reason, policyDigest: 'c'.repeat(64) });
+  }
+  assert.deepEqual(await decide('app,search'), { eligible: false, reasons: ['feature-held'] });
+  writeFiles(holdDir, { 'holds/junk.json': '{}' });
+  await assert.rejects(decide('app,search'), /Corrupt automation hold store/);
 });
