@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './economics-store.js';
+import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './economics-store.js';
 import type { ModelRunSample } from './routing-economics.js';
 
 async function temporaryCacheRoot(context: TestContext): Promise<string> {
@@ -91,4 +91,24 @@ test('economicsSamplesPath defaults to the global file and rejects path traversa
   for (const repoId of ['../evil', 'a/b', '', '.hidden', 'a'.repeat(65)]) {
     assert.throws(() => economicsSamplesPath('cache', repoId), /Invalid repository ID/);
   }
+});
+
+const measured = { runId: 'run-2', jobId: 'job-1', attempt: 1, costUsd: 0.5 };
+const unpriced: ModelRunSample = { ...minimal, jobId: 'job-1', attempt: 1, model: 'vendor-large' };
+
+async function storeWith(context: TestContext, ...samples: readonly ModelRunSample[]): Promise<string> {
+  const path = economicsSamplesPath(await temporaryCacheRoot(context), 'repo-1');
+  for (const sample of samples) await appendModelRunSample(path, sample);
+  return path;
+}
+
+test('recording a cost appends a priced copy of the one known attempt and rewrites nothing', async (context) => {
+  const retry = { ...unpriced, attempt: 2 };
+  const path = await storeWith(context, unpriced, retry);
+  const before = await readFile(path, 'utf8');
+
+  assert.equal(await recordMeasuredCost(path, measured), 'recorded');
+
+  assert.ok((await readFile(path, 'utf8')).startsWith(before));
+  assert.deepStrictEqual(await readModelRunSamples(path), [unpriced, retry, { ...unpriced, costUsd: 0.5 }]);
 });
