@@ -507,6 +507,27 @@ test('does not count the first line of a Node 22 spec file load name split by a 
   assert.equal(run('x\n', 'health.cjs'), 'success');
 });
 
+test('counts a multiline Node 22 spec file load once when its first line looks like a finished test', (context) => {
+  const names = ['load (1ms)\n', 'load (2.45ms)\nnext', 'load (4ms) # text\nend', 'load (1ms) # TODO\n\nmiddle (2ms)\nend'];
+  const run = realSpecRun(context, {
+    ...Object.fromEntries(names.map((name) => [name, ''])),
+    'health.cjs': suiteFile('routes', passingChild),
+    'timed.cjs': "require('node:test')('load (1ms)', () => {});",
+    'several.cjs': "const test = require('node:test'); for (const name of ['a (1ms)', 'b', 'c (2.5ms) # x']) test(name, () => {});",
+  });
+  for (const name of names) {
+    assert.equal(run(name), 'unknown', name);
+    assert.equal(run(name, 'health.cjs'), 'success', name);
+  }
+  assert.equal(run('timed.cjs'), 'success');
+  assert.equal(run('several.cjs'), 'success');
+});
+
+test('keeps a Node 22 spec point followed by unrelated output', (context) => {
+  const report = ['✔ /health (0.2ms)', 'request finished (3ms)', ...totals('ℹ', 1, 0, 1, 0)];
+  assert.equal(specStatusWithFiles(context, [], report), 'success');
+});
+
 test('closes a Node 22 spec suite by its complete name', () => {
   const name = ' plain (1ms) # sample ';
   const report = (child: string, directive = '') => [`▶ ${name}`, `  ${child}`, `✔ ${name} (0.5ms)${directive}`];
