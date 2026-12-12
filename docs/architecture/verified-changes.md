@@ -1,6 +1,6 @@
 # Verified changes: from trusted evidence to a merge decision
 
-This guide takes one feature from a trusted driver to a `shadow` or `enforce` decision. It describes the current `main` branch. An installed `svega` supports it only if `svega pr --help` lists `verify-features`; otherwise run `node <checkout>/bin/svega`.
+This guide takes one feature from a trusted driver to a `shadow` or `enforce` decision. It describes the revision containing this guide. An installed `svega` supports it only if `svega pr --help` lists `verify-features`; otherwise build that revision and run `node <checkout>/bin/svega`.
 
 ## Prerequisites
 
@@ -39,14 +39,24 @@ The policy and the driver live outside the code under test. The example uses [`e
 
 The empty arrays stand for the two arrays in `verify.json`. Without a `match` field a registered rule set applies to every repository that uses the same configuration directory; set `match.repos` outside a disposable fixture.
 
-The following block builds a disposable fixture under a new temporary directory. It registers and trusts a rule set only inside that directory's `XDG_CONFIG_HOME`. It makes no GitHub call. Run it with `bash`.
+The fixture below is disposable. It registers and trusts a rule set only inside its own temporary `XDG_CONFIG_HOME`, ignores your Git configuration (including signing and hooks) and makes no GitHub call. `npm ci` can download packages.
+
+Start in a trusted local clone of this repository, checked out at the revision containing this guide. Open a fresh shell so that fixture variables do not remain in yours, then paste the block. Type `exit` when you are done.
+
+```bash
+env -i HOME="$HOME" PATH="$PATH" bash --noprofile --norc
+```
+
+The block clones the current commit of that local clone. Set `VEGA_SOURCE` to use another trusted local clone.
 
 ```sh
 set -euo pipefail
 export PATH="$(dirname "$(node -p process.execPath)"):$PATH"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export DEMO="$(mktemp -d)"
-git clone -q "${VEGA_SOURCE:-https://github.com/Sendatz/vega.git}" "$DEMO/trusted"
+git clone -q "${VEGA_SOURCE:-$(git rev-parse --show-toplevel)}" "$DEMO/trusted"
 npm ci --prefix "$DEMO/trusted" --silent
+npm run --prefix "$DEMO/trusted" --silent build
 svega() { node "$DEMO/trusted/bin/svega" "$@"; }
 
 git clone -q "$DEMO/trusted" "$DEMO/checkout"
@@ -74,7 +84,7 @@ export SVEGA_AUDIT_PERCENT=0
 svega pack validate "$DEMO/policy"
 svega pack register "$DEMO/policy" --trust
 
-svega pr record-review --pr 1 --owner author --verifier reviewer-bot --decision pass \
+svega pr record-review --pr 1 --base fixture-trunk --owner author --verifier reviewer-bot --decision pass \
   --summary 'fixture review' --evidence 'read the two-line diff'
 svega pr verify-features --pr 1 --by reviewer-bot --trunk fixture-trunk --json
 svega pr check-features --pr 1 --mode shadow --trunk fixture-trunk --json
@@ -223,3 +233,126 @@ test "$tree" = "$(git rev-parse "${MERGE_GROUP_SHA}^{tree}")"
 | `svega land check`, `svega verdict` | Older names. `svega land merge` defaults to `--mode stack`; `svega pr merge` does not. |
 
 `pr merge` and `task merge` write to GitHub. The script above does not call them.
+
+## After the merge: recheck, holds and recovery
+
+```text
+svega pr watch-post-merge <pr> --expected-check <name> --release-check <name> --recheck-features --record-holds --json
+```
+
+`watch-post-merge` reads the PR and its check runs with `gh`. With `--recheck-features` it also runs the required, trusted drivers on the merge commit against its first parent, with the policy of that commit. Fetch the merge commit first; the command does not fetch. It never reverts, deploys, approves or edits the remote.
+
+| Flag | Effect |
+| --- | --- |
+| `--expected-check <name>` | A check that must pass. Repeat it. Without it, every observed non-release check is required. |
+| `--release-check <name>` | A publish check, judged apart from the required checks. |
+| `--recheck-features` | Reports `ci`, `release`, `features` and `healthy`. Exits 0 only when healthy, or when the PR is open or closed unmerged. |
+| `--record-holds` | Writes holds for what failed or could not be proven. Needs `--recheck-features`. |
+
+Without `--recheck-features` only check runs are judged, and a `pending` result exits 0. Do not use that exit code as proof.
+
+| Signal | Report | Hold |
+| --- | --- | --- |
+| A required check failed | `revert-recommended` with a suggested `git revert` | Affected features, reason `ci` |
+| Only release checks failed | `investigate-release` | `@release`, reason `release` |
+| A required check is missing, pending or skipped | `ci` is `not-proven` | Reason `missing-proof` |
+| A driver observes a different result | `features` is `regressed` | That feature, reason `feature` |
+| Missing commit, unreadable GitHub answer, or a path no required feature covers | `not-proven` | `*`, every feature |
+
+A missing, stale or invalid proof is never treated as a pass. Nothing clears it automatically.
+
+### Holds
+
+| Hold | Blocks unattended handling of |
+| --- | --- |
+| A feature id | Candidates that require that feature. Unrelated features stay eligible. |
+| `*` | Every candidate: the affected features could not be determined. |
+| `@release` | Every candidate, with reason `release-held`, until resolved. It is separate from feature holds. |
+
+Holds apply to `check-features` and to unattended merge checks (`--risk-auto`, `--auto-merge`, `--merge-queue`). Holds live in the local state directory, so the watch job and the gate job must share it.
+
+```text
+svega pr list-holds --json
+svega pr resolve-hold --id <holdId> --by <operator> --reason <text>
+```
+
+`list-holds` is read-only. `resolve-hold` takes one exact id and requires `<operator>` in `SVEGA_AUTHORIZED_ROOTS`.
+
+### Recovery
+
+1. Save the JSON report outside the checkout. Recheck driver files are deleted after the run, so the report is the record. Holds and resolutions stay under `$SVEGA_CACHE_DIR/repos/<repository-key>/evidence/automation/`.
+2. Read `reasons` and `problems`. Fix forward, or revert through your normal reviewed process.
+3. Resolve each hold by id, with the cause in `--reason`.
+4. Run `check-features --mode enforce` for the next candidate.
+
+A resolved incident for the same revision is not held again: replaying it exits 1. A hold store that cannot be read makes the gate fail; do not delete files to clear it.
+
+### Practice the failure and recovery
+
+Run the setup block above, then this block in the same fresh shell. It introduces a regression, repairs it and moves trunk. Lines starting with `!` are expected to fail.
+
+```sh
+review() {
+  svega pr record-review --pr 1 --base fixture-trunk --owner author --verifier reviewer-bot --decision pass \
+    --summary 'fixture review' --evidence 'read the diff'
+}
+
+sed -i.bak "s/status: 'investigate-release',/status: 'pending',/" src/core/post-merge-watch.ts
+rm src/core/post-merge-watch.ts.bak
+git -c user.name=fixture -c user.email=fixture@example.invalid commit -qam 'fixture: regression'
+! svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
+review
+! svega pr verify-features --pr 1 --by reviewer-bot --trunk fixture-trunk
+
+git -c user.name=fixture -c user.email=fixture@example.invalid revert --no-edit HEAD >/dev/null
+review
+svega pr verify-features --pr 1 --by reviewer-bot --trunk fixture-trunk
+svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
+
+git switch -q fixture-trunk
+printf '\nfixture\n' >> CONTRIBUTING.md
+git -c user.name=fixture -c user.email=fixture@example.invalid commit -qam 'fixture: trunk moves'
+git switch -q candidate
+! svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
+svega pr verify-features --pr 1 --by reviewer-bot --trunk fixture-trunk
+svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
+```
+
+This last block records holds and resolves them. A local script stands in for the three read-only `gh` calls.
+
+```sh
+git switch -q -c landed fixture-trunk
+git -c user.name=fixture -c user.email=fixture@example.invalid merge -q --no-ff -m 'fixture: landed' candidate
+MERGE_SHA="$(git rev-parse HEAD)"
+CHANGED="$(git diff --name-only HEAD^1 HEAD | wc -l | tr -d ' ')"
+git switch -q candidate
+mkdir "$DEMO/bin"
+cat > "$DEMO/bin/gh" <<'GH'
+#!/bin/sh
+case "$1 $2" in
+  'pr view') printf '{"state":"MERGED","mergeCommit":{"oid":"%s"},"baseRefName":"main","changedFiles":%s}\n' "$MERGE_SHA" "$CHANGED" ;;
+  'repo view') echo '{"nameWithOwner":"fixture/demo"}' ;;
+  api\ *) printf '[{"name":"build","status":"completed","conclusion":"%s"},{"name":"publish","status":"completed","conclusion":"%s"}]\n' "$BUILD" "$PUBLISH" ;;
+  *) exit 9 ;;
+esac
+GH
+chmod +x "$DEMO/bin/gh"
+export PATH="$DEMO/bin:$PATH" MERGE_SHA CHANGED
+
+watch() {
+  BUILD="$1" PUBLISH="$2" svega pr watch-post-merge 1 \
+    --expected-check build --release-check publish --recheck-features --record-holds
+}
+watch success success
+! watch success failure
+! watch failure success
+svega pr list-holds
+! svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
+
+export SVEGA_AUTHORIZED_ROOTS=operator
+for id in $(svega pr list-holds --json | node -pe 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).holds.map((hold) => hold.id).join(" ")'); do
+  svega pr resolve-hold --id "$id" --by operator --reason 'fixture: cause checked and repaired'
+done
+svega pr list-holds
+svega pr check-merge --pr 1 --risk-auto --trunk fixture-trunk
+```
