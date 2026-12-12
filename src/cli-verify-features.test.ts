@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveRepoStateDir } from './core/cache.js';
 import { createWork, defaultWorkStorePath } from './core/work.js';
-import { automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest } from './cli-features.js';
+import { assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest } from './cli-features.js';
 import { recordAutomationHold } from './core/automation-hold.js';
 
 const execFileAsync = promisify(execFile);
@@ -318,4 +318,30 @@ test('G5b1 the decision needs every selected feature opted in and unheld, and fa
   assert.deepEqual(await decide('app,search'), { eligible: false, reasons: ['feature-held'] });
   writeFiles(holdDir, { 'holds/junk.json': '{}' });
   await assert.rejects(decide('app,search'), /Corrupt automation hold store/);
+});
+
+test('G5b2 patch risk keeps both sides of a rename and matches the task landing verdict', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-verify-features-risk-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'config', 'user.name', 'Test User');
+  git(root, 'config', 'user.email', 'test@example.com');
+  writeFiles(root, { 'secrets/key.txt': 'one\ntwo\nthree\n' });
+  git(root, 'add', '.');
+  git(root, 'commit', '-q', '-m', 'init');
+  const baseSha = git(root, 'rev-parse', 'HEAD');
+  mkdirSync(join(root, 'src'));
+  git(root, 'mv', 'secrets/key.txt', 'src/key.txt');
+  writeFiles(root, { 'src/key.test.js': "test('key', () => {});\n" });
+  git(root, 'add', '.');
+  git(root, 'commit', '-q', '-m', 'move');
+  const risk = (protectedPaths: Parameters<typeof assessPatchRisk>[0]['protectedPaths']) => assessPatchRisk({
+    worktreeRoot: root, baseSha, headSha: git(root, 'rev-parse', 'HEAD'), gateLoosening: [], protectedPaths,
+  });
+
+  assert.equal((await risk([])).decision, 'auto-merge');
+  assert.deepEqual(await risk([{
+    id: 'secrets', pattern: 'secrets/**', reason: 'Secrets need review.', suggestedCommand: 'ask', enforce: 'default',
+    origin: { packId: 'fixture', scope: 'project' },
+  }]), { tier: 'high', decision: 'human-review', reasons: ['protected paths changed: secrets/key.txt'] });
 });
