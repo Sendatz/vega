@@ -553,3 +553,31 @@ test('agents record-cost rejects a repeated flag before writing', (t) => {
 
   assert.deepEqual(stored(), before);
 });
+
+test('agents record-cost rejects a decimal it cannot store exactly', (t) => {
+  const fixture = setupRepo(t);
+  const { identity } = finishedJob(fixture);
+  const { run, stored } = fixture;
+  const before = stored();
+
+  for (const cost of ['9007199254740991.1', '0.1000000000000000000001', '1.00000000000000001', '007', `0.${'0'.repeat(400)}1`]) {
+    const result = run('agents', 'record-cost', ...identity, `--cost-usd=${cost}`);
+    assert.equal(result.status, 1, `${cost}\n${result.stdout}`);
+    assert.match(result.stderr, /--cost-usd must be a plain nonnegative decimal/);
+  }
+  assert.deepEqual(stored(), before);
+});
+
+test('agents record-cost accepts decimals that round-trip, including tiny ones and trailing zeros', (t) => {
+  const fixture = setupRepo(t);
+  const { succeed, stored } = fixture;
+
+  for (const [cost, expected] of [
+    ['0', 0], ['0.0', 0], ['0.1', 0.1], ['0.50', 0.5], ['10.00', 10], ['100', 100],
+    ['0.0000001', 1e-7], ['0.000000150', 1.5e-7], ['9007199254740991', 9007199254740991],
+  ] as const) {
+    const { identity } = finishedJob(fixture);
+    succeed('agents', 'record-cost', ...identity, '--cost-usd', cost);
+    assert.equal(stored().at(-1)?.costUsd, expected, cost);
+  }
+});
