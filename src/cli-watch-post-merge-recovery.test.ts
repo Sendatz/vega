@@ -432,3 +432,74 @@ test('never restores a resolved or corrupt hold', async (t) => {
   assert.deepEqual([corrupt.code, corrupt.healthy], [1, false]);
   assert.match(corrupt.holdErrors?.join('\n') ?? '', /Corrupt automation hold/);
 });
+
+const operators = { SVEGA_AUTHORIZED_ROOTS: ' release-owner , root ' };
+
+test('lists holds read-only and releases exactly one for an authorized operator', async (t) => {
+  const task = await fixture(t, { change: { 'app/state.txt': 'broken\n' } });
+  task.setGh({ checks: [run('build', 'success'), run('publish', 'failure')] });
+  await task.watch(...record, '--release-check', 'publish');
+
+  const list = async () => {
+    const result = await task.run(['pr', 'list-holds', '--json']);
+    assert.equal(result.code, 0, result.stderr);
+    return (JSON.parse(result.stdout) as { holds: { id: string; featureId: string }[] }).holds;
+  };
+  const stored = () => readdirSync(holdDirectory(task), { recursive: true }).map(String).sort();
+  const before = stored();
+  const holds = await list();
+  assert.deepEqual(holds.map(({ featureId }) => featureId).sort(), ['@release', 'app']);
+  assert.deepEqual(stored(), before);
+  const app = holds.find(({ featureId }) => featureId === 'app');
+  assert.ok(app);
+
+  const resolve = (...args: string[]) => task.run(['pr', 'resolve-hold', ...args], operators);
+  const full = ['--id', app.id, '--by', 'release-owner', '--reason', 'fixed forward'];
+  const refusals: readonly (readonly [string, readonly string[], RegExp])[] = [
+    ['unauthorized', ['--id', app.id, '--by', 'builder', '--reason', 'x'], /not an authorized operator/],
+    ['no reason', ['--id', app.id, '--by', 'root'], /--reason/],
+    ['no id', ['--by', 'root', '--reason', 'x'], /exactly one --id/],
+    ['two ids', [...full, '--id', app.id], /exactly one --id/],
+    ['prefix', ['--id', app.id.slice(0, 12), '--by', 'root', '--reason', 'x'], /No automation hold/],
+    ['extra argument', [...full, 'all'], /Unexpected argument/],
+  ];
+  for (const [name, args, message] of refusals) {
+    const result = await resolve(...args);
+    assert.notEqual(result.code, 0, name);
+    assert.match(result.stderr, message, name);
+  }
+  const undeployed = await task.run(['pr', 'resolve-hold', ...full]);
+  assert.notEqual(undeployed.code, 0);
+  assert.deepEqual(stored(), before);
+
+  const released = await resolve(...full);
+  assert.equal(released.code, 0, released.stderr);
+  assert.deepEqual((await list()).map(({ featureId }) => featureId), ['@release']);
+  const retried = await resolve(...full);
+  assert.notEqual(retried.code, 0);
+  assert.match(retried.stderr, /already resolved/);
+  assert.deepEqual((await list()).map(({ featureId }) => featureId), ['@release']);
+});
+
+test('keeps prior holds after the policy changes and rejects recovery flags on sibling actions', async (t) => {
+  const task = await fixture(t, { change: { 'app/state.txt': 'broken\n' } });
+  const [hold] = (await task.watch(...record)).holds ?? [];
+  assert.ok(hold);
+  writeFiles(join(task.parent, 'extra'), { 'svega-pack.json': JSON.stringify({
+    version: 1, id: 'extra', name: 'extra', scope: 'project',
+    guard: { protectedPaths: [{ id: 'docs', pattern: 'docs/**', reason: 'review', suggestedCommand: 'ask' }] },
+  }) });
+  assert.equal((await task.run(['pack', 'register', join(task.parent, 'extra')])).code, 0);
+  assert.match((await task.run(['pr', 'list-holds'])).stdout, new RegExp(hold.id));
+
+  for (const args of [
+    ['pr', 'list-holds', '--record-holds'],
+    ['pr', 'resolve-hold', '--id', hold.id, '--recheck-features'],
+    ['pr', 'check-merge', '--pr', '42', '--record-holds'],
+    ['pr', 'check-merge', '--pr', '42', '--id', hold.id],
+    ['pr', 'watch-post-merge', '42', '--id', hold.id],
+  ]) {
+    const result = await task.run(args, operators);
+    assert.match(result.stderr, /Unknown option/, args.join(' '));
+  }
+});

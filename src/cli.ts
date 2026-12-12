@@ -52,7 +52,7 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
-import { listAutomationHolds, recordAutomationHold, type AutomationHold } from './core/automation-hold.js';
+import { listAutomationHolds, recordAutomationHold, resolveAutomationHold, type AutomationHold } from './core/automation-hold.js';
 import { assessLandedChecks, evaluatePostMergeWatch, planLandedHolds, type LandedHold, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
@@ -148,6 +148,8 @@ const prOptions = { pr: option, base: option, head: option };
 const prFeatureActions: Readonly<Record<string, ParseArgsOptionsConfig>> = {
   'verify-features': { ...prOptions, trunk: option, by: option },
   'check-features': { ...prOptions, trunk: option, mode: option },
+  'list-holds': {},
+  'resolve-hold': { id: repeated, by: option, reason: option },
 };
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
 type CommandGroup = 'setup' | 'repository' | 'checks' | 'tasks' | 'automation' | 'advanced';
@@ -414,6 +416,8 @@ const commands = {
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--risk-auto] [--auto-merge]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--risk-auto] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features [--record-holds]] [--json]\n'
+      + '       svega pr list-holds [--json]\n'
+      + '       svega pr resolve-hold --id <holdId> --by <operator> --reason <text> [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -3192,6 +3196,31 @@ function exportRuleset(args: Invocation): number {
   return 0;
 }
 
+async function holdDirectory(args: Invocation): Promise<string> {
+  if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
+  return automationHoldDir((await autopilotState(args)).evidenceDir);
+}
+
+async function listHolds(args: Invocation): Promise<number> {
+  const holds = await listAutomationHolds(await holdDirectory(args));
+  args.print({ holds }, holds.map(({ id, featureId, reason, revision }) => `${id} ${featureId} ${reason} ${revision}`).join('\n')
+    || 'No active automation holds.');
+  return 0;
+}
+
+async function resolveHold(args: Invocation): Promise<number> {
+  const directory = await holdDirectory(args);
+  const [id, ...others] = args.list('id');
+  if (id === undefined || others.length > 0) throw new Error('resolve-hold takes exactly one --id.');
+  const operator = required(args.value('by'), '--by').trim();
+  const reason = required(args.value('reason'), '--reason');
+  const roots = (args.env.SVEGA_AUTHORIZED_ROOTS ?? '').split(',').map((entry) => entry.trim()).filter(Boolean);
+  if (!roots.includes(operator)) throw new Error(`${operator} is not an authorized operator in SVEGA_AUTHORIZED_ROOTS.`);
+  await resolveAutomationHold(directory, id, operator, reason);
+  args.print({ id, operator, reason, resolved: true }, `Resolved automation hold ${id}.`);
+  return 0;
+}
+
 async function reviewedCandidate(
   args: Invocation, prNumber: number, credentials: VerifierCredentials, caller?: string,
 ): Promise<ReviewedCandidate> {
@@ -3349,6 +3378,8 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
   if (action === 'verify-features') return verifyFeatures(args);
   if (action === 'check-features') return checkFeatures(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
+  if (action === 'list-holds') return listHolds(args);
+  if (action === 'resolve-hold') return resolveHold(args);
   return verdict(args);
 }
 
