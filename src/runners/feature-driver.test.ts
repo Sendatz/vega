@@ -334,6 +334,30 @@ test('artifact globs support ranges, negation, and anchored directories without 
   assert.deepEqual(evidence?.artifacts, []);
 });
 
+test('a literal backslash in a POSIX filename never stands in for a directory', { skip: process.platform === 'win32' }, async () => {
+  const exercise = [
+    'cd "$SVEGA_EVIDENCE_DIR"', `echo f > 'shots\\page-1.html'`, `mkdir 'a\\b'`, `echo n > 'a\\b/page-2.html'`,
+    `printf 'true' > "$SVEGA_OBSERVED_JSON"`,
+  ].join(' && ');
+  const run = async (evidenceGlob: readonly string[], script = exercise) =>
+    (await runOne({ id: 'd', kind: 'custom', exercise: script, evidenceGlob }, { expected: { f: 'true' } })).evidence;
+  const unmatched = [
+    'shots/page-1.html', 'shots/page-[0-9].html', 'a/b/page-2.html', 'a/b/page-?.html', '**/page-2.html/x', 'b/page-2.html',
+  ];
+  const flat = await run(unmatched);
+  assert.deepEqual(flat?.reasons, unmatched.map((glob) => `Required artifact is absent: ${glob}`));
+  assert.deepEqual(flat?.artifacts, []);
+  const literal = await run(['shots\\page-1.html', 'a\\b/page-2.html']);
+  assert.equal(literal?.status, 'pass', JSON.stringify(literal?.reasons));
+  assert.deepEqual(literal?.artifacts.map(({ path }) => path).sort(), ['a\\b/page-2.html', 'shots\\page-1.html']);
+  const inPlace = await run(['*.html', '**/page-2.html']);
+  assert.equal(inPlace?.status, 'pass', JSON.stringify(inPlace?.reasons));
+  assert.deepEqual(inPlace?.artifacts.map(({ path }) => path).sort(), ['a\\b/page-2.html', 'shots\\page-1.html']);
+  const nested = await run(['shots/page-1.html', 'shots/page-[0-9].html'], `mkdir "$SVEGA_EVIDENCE_DIR/shots" && echo t > "$SVEGA_EVIDENCE_DIR/shots/page-1.html" && ${exercise}`);
+  assert.equal(nested?.status, 'pass', JSON.stringify(nested?.reasons));
+  assert.deepEqual(nested?.artifacts.map(({ path }) => path), ['shots/page-1.html']);
+});
+
 test('failed teardown fails the feature and still reaps the service', async () => {
   const { evidence } = await runOne({
     ...web, id: 'd', exercise: mode('cli'), evidenceGlob: [], teardown: 'exit 7',
