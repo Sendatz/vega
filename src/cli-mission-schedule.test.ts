@@ -100,7 +100,7 @@ function setup(t: TestContext) {
     return { code: result.status, ...report };
   };
   const events = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
-  return { root, cache, run, jobRun, events };
+  return { root, cache, git, run, jobRun, events };
 }
 
 function job(id: string, task: string, fields: object = {}) {
@@ -265,4 +265,56 @@ test('job-run run rejects repeated or unusable scheduling flags before dispatch'
     '--parallel', '2', '--max-diff-lines=5');
   assert.equal(valid.status, 0, valid.stderr);
   assert.deepEqual(events(), ['start a', 'end a']);
+});
+
+test('job-run accepts an owned path that Git reports in another Unicode form only for the same file', posixOnly, (t) => {
+  const { root, jobRun } = setup(t);
+  const nfc = 'café';
+  const nfd = 'café';
+  writeFileSync(join(root, nfd), '');
+  const aliases = existsSync(join(root, nfc));
+  const scoped = (id: string, steps: string, ownedPaths: readonly string[]) =>
+    ({ id, role: 'implement', prompt: steps, ownedPaths });
+
+  const report = jobRun([
+    scoped('file', `write=${nfd}.txt`, [`${nfd}.txt`]),
+    scoped('directory', `write=${nfd}/a.txt`, [`${nfd}/`]),
+    scoped('case', `write=${nfd}.txt`, [`Café.txt`]),
+    scoped('sibling', `write=${nfd}.txt write=${nfd}-not.txt`, [`${nfd}.txt`]),
+    scoped('file-as-directory', `write=${nfd}.txt`, [`${nfd}.txt/`]),
+  ]);
+
+  const outside = (file: string) => ['escalate', ['Mission scope budget exceeded', `${file}: not-allowed`]];
+  const same = (file: string) => aliases ? ['approve', []] : outside(file);
+  const reported = (text: string) => process.platform === 'darwin' ? text.normalize('NFC') : text;
+  assert.deepEqual(report.jobs.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]), [
+    ['file', ...same(reported(`${nfd}.txt`))],
+    ['directory', ...same(reported(`${nfd}/a.txt`))],
+    ['case', ...outside(reported(`${nfd}.txt`))],
+    ['sibling', ...outside(reported(`${nfd}-not.txt`))],
+    ['file-as-directory', ...outside(reported(`${nfd}.txt`))],
+  ]);
+});
+
+test('job-run keeps distinct Unicode spellings apart when Git does', posixOnly, (t) => {
+  const nfc = 'café.txt';
+  const nfd = 'café.txt';
+  const literal = setup(t);
+  literal.git('config', 'core.precomposeunicode', 'false');
+  const distinct = literal.jobRun([{ id: 'literal', role: 'implement', prompt: `write=${nfd}`, ownedPaths: [nfc] }]);
+  assert.deepEqual(distinct.jobs.map(({ verdict, blockingReasons }) => [verdict, blockingReasons]),
+    [['escalate', ['Mission scope budget exceeded', `${nfd}: not-allowed`]]]);
+
+  const tracked = setup(t);
+  const blob = tracked.git('hash-object', '-w', 'seed.txt');
+  for (const name of [nfc, nfd]) {
+    writeFileSync(join(tracked.root, 'repo', name), 'seed\n');
+    tracked.git('-c', 'core.precomposeunicode=false', 'update-index', '--add', '--cacheinfo', `100644,${blob},${name}`);
+  }
+  tracked.git('commit', '-qm', 'both spellings');
+  const both = tracked.jobRun([{ id: 'both', role: 'implement', prompt: `write=${nfd}`, ownedPaths: [nfd] }]);
+  if (existsSync(join(tracked.root, 'repo', nfc)) && process.platform === 'darwin') {
+    assert.deepEqual(both.jobs.map(({ verdict, blockingReasons }) => [verdict, blockingReasons]),
+      [['escalate', ['Mission scope budget exceeded', `${nfc}: not-allowed`]]]);
+  }
 });
