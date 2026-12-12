@@ -3114,7 +3114,8 @@ async function recheckPostMerge(args: Invocation, { prNumber, expectedChecks, re
     return 0;
   }
   if (landing.kind === 'unknown') {
-    const recorded = await recordLandedHolds(args, NO_REVISION, undefined, [{ featureId: '*', reason: 'missing-proof' }]);
+    const incident = computeConfigHash({ unresolvedPolicyAt: NO_REVISION, prNumber });
+    const recorded = await recordLandedHolds(args, NO_REVISION, incident, [{ featureId: '*', reason: 'missing-proof' }]);
     args.print(
       { prNumber, status: 'not-proven', healthy: false, summary: landing.reason, ...recorded },
       [landing.reason, ...holdLines(recorded)].join('\n'),
