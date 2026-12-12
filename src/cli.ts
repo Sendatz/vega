@@ -15,7 +15,7 @@ import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './ad
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
-import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
+import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
@@ -4622,12 +4622,15 @@ function missionWorkflowAuthorization(args: Invocation, source: Repository): Non
   };
 }
 
-function missionSamples(report: MissionReport): readonly ModelRunSample[] {
+function missionSamples(report: MissionReport, targets: readonly AgentTarget[]): readonly ModelRunSample[] {
+  const models = new Map(targets.map(({ id, model }) => [id, model]));
   const timestamp = new Date().toISOString();
   return report.jobs.flatMap(({ jobId, attempts }) =>
     attempts.map(({ round, builderTargetId, approved }, index) => {
       const previous = attempts[index - 1]?.builderTargetId;
+      const model = models.get(builderTargetId);
       return {
+        ...(model === undefined ? {} : { model }),
         runId: report.runId, jobId, attempt: round, targetId: builderTargetId, passed: approved, timestamp,
         ...(previous === undefined || previous === builderTargetId ? {} : { escalatedFromTargetId: previous }),
       };
@@ -4745,7 +4748,7 @@ ${outcome.summary}`);
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
   });
-  await recordEconomicsSamples(args, repo.root, missionSamples(report));
+  await recordEconomicsSamples(args, repo.root, missionSamples(report, routing.targets));
   args.print(report, formatMissionReportText(report));
   return report.status === 'pass' ? 0 : 1;
 }
