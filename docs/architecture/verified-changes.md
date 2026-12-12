@@ -159,7 +159,7 @@ A driver's `start` command must stay in the foreground, inside the process group
 
 ### Script
 
-`PR_NUMBER`, `PR_HEAD_SHA`, `TRUNK_REF` (for example `origin/main`), `VERIFIER_ID` and `VEGA_ENFORCE` are names this script chooses; set them from your CI event. The `SVEGA_*` and `XDG_CONFIG_HOME` variables are read by `svega`. `git fetch` updates local refs. Nothing in the script writes to a remote.
+`PR_NUMBER`, `PR_HEAD_SHA`, `TRUNK_REF` (`refs/remotes/origin/<branch>`, for example `refs/remotes/origin/main`), `VERIFIER_ID` and `VEGA_ENFORCE` are names this script chooses; set them from your CI event. The `SVEGA_*` and `XDG_CONFIG_HOME` variables are read by `svega`. The script fetches that one branch from `origin` and pins the fetched commit for the rest of the job. It does not read or update the tracking ref, so a narrow `remote.origin.fetch` cannot leave it on an old trunk. An invalid `TRUNK_REF`, a missing branch or a failed fetch stops the job. The fetch writes `FETCH_HEAD`; nothing in the script writes to a remote.
 
 ```bash
 #!/usr/bin/env bash
@@ -170,8 +170,13 @@ set -euo pipefail
 : "${SVEGA_UNATTENDED_FEATURES:?}" "${SVEGA_AUDIT_PERCENT:?}"
 export PATH="$(dirname "$(node -p process.execPath)"):$PATH"
 
-git fetch --quiet --no-tags origin
-trunk="$(git rev-parse --verify "${TRUNK_REF}^{commit}")"
+case "$TRUNK_REF" in
+  refs/remotes/origin/*) branch="${TRUNK_REF#refs/remotes/origin/}" ;;
+  *) echo "TRUNK_REF must be refs/remotes/origin/<branch>." >&2; exit 1 ;;
+esac
+git check-ref-format "refs/heads/$branch"
+git fetch --quiet --no-tags --refmap= origin "refs/heads/$branch"
+trunk="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
 test -z "$(git status --porcelain --untracked-files=all)"
 git checkout --quiet --detach "$PR_HEAD_SHA"
 
