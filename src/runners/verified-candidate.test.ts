@@ -379,6 +379,49 @@ test('O2 reloads a legitimate replacement character and rejects bytes that only 
   }
 });
 
+const swapScript = `
+import { mkdirSync, readdirSync, renameSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+const [target, replacement, link, ...kept] = process.argv.slice(2);
+renameSync(target, target + '.moved');
+mkdirSync(join(replacement, ...kept), { recursive: true });
+for (const name of readdirSync(target + '.moved')) {
+  if (name !== kept[0]) renameSync(join(target + '.moved', name), join(replacement, name));
+}
+if (link === 'link') symlinkSync(replacement, target);
+`;
+
+async function files(directory: string): Promise<readonly string[]> {
+  const entries = await readdir(directory, { recursive: true, withFileTypes: true });
+  return entries.filter((entry) => !entry.isDirectory()).map((entry) => join(entry.parentPath, entry.name));
+}
+
+test('O3 writes nothing into a cache directory replaced during observation', async () => {
+  const { options, parent, driver, spawnLog } = await fixture();
+  const swap = join(parent, 'swap.mjs');
+  await writeFile(swap, swapScript);
+  const chain = ['verified-candidates', options.headSha, 'blobs'];
+  const cases = [
+    [0, 'directory'], [1, 'link'], [1, 'directory'], [2, 'link'], [2, 'directory'], [3, 'link'], [3, 'directory'],
+  ] as const;
+  for (const [depth, link] of cases) {
+    const name = `${depth}-${link}`;
+    const cacheRoot = join(parent, `cache-${name}`);
+    const target = join(cacheRoot, ...chain.slice(0, depth));
+    const replacement = link === 'link' ? join(parent, `outside-${name}`) : target;
+    const command = [process.execPath, swap, target, replacement, link, ...chain.slice(depth)]
+      .map((part) => JSON.stringify(part)).join(' ');
+    const drivers = [{ ...driver, exercise: `${command} && ${driver.exercise}` }];
+    const result = await issueVerifiedCandidate({ ...options, cacheRoot, drivers });
+    assert.equal(result.valid, false, name);
+    assert.match(result.reasons.join('\n'), /Cache (directory was replaced|path is not a plain directory)/, name);
+    assert.equal(result.receiptPath, undefined, name);
+    const written = await files(join(replacement, ...chain.slice(depth)));
+    assert.deepEqual(written, [], name);
+  }
+  assert.equal((await spawns(spawnLog)).length, cases.length);
+});
+
 const approvedBefore = '{"state":"broken","extra":true}';
 
 function withBefore(driver: Driver, before: string): Driver {
