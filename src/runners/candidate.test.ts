@@ -242,6 +242,25 @@ test('applies the merge attributes committed on trunk', async (t) => {
   await rejectsWithoutUse({ ...input, baseSha: base, headSha: lockHead, trunkSha: trunk }, /Merge conflict/);
 });
 
+test('ignores merge attributes configured outside the repository', async (t) => {
+  const { root, repo, input } = await fixture(t);
+  const trunk = await diverge(repo, { 'b.txt': 'trunk\n' });
+  const clean = join(root, 'clean-config');
+  const custom = join(root, 'custom-config');
+  await mkdir(join(custom, 'git'), { recursive: true });
+  await writeFile(join(custom, 'git', 'attributes'), 'b.txt merge=union\n');
+  const saved = process.env['XDG_CONFIG_HOME'];
+  try {
+    for (const config of [clean, custom]) {
+      process.env['XDG_CONFIG_HOME'] = config;
+      await rejectsWithoutUse({ ...input, trunkSha: trunk }, /Merge conflict/);
+    }
+  } finally {
+    if (saved === undefined) delete process.env['XDG_CONFIG_HOME'];
+    else process.env['XDG_CONFIG_HOME'] = saved;
+  }
+});
+
 test('uses the real head when the merged tree equals the head tree', async (t) => {
   const { repo, input, base } = await fixture(t);
   git(repo, 'checkout', '-q', 'topic');
@@ -254,6 +273,33 @@ test('uses the real head when the merged tree equals the head tree', async (t) =
       assert.equal(c.candidateSha, head);
       assert.equal(c.candidateTreeSha, git(repo, 'rev-parse', `${head}^{tree}`));
       assert.equal(git(c.repoRoot, 'rev-parse', 'HEAD'), head);
+    });
+  }
+});
+
+function commitNames(repo: string, parent: string, names: readonly Buffer[]): string {
+  const blob = git(repo, 'rev-parse', `${parent}:a.txt`);
+  const entries = [Buffer.from('a.txt'), ...names].map((name) => Buffer.concat([Buffer.from(`100644 blob ${blob}\t`), name, Buffer.from([0])]));
+  const tree = execFileSync('git', ['mktree', '-z'], { cwd: repo, input: Buffer.concat(entries), encoding: 'utf8' }).trim();
+  return git(repo, 'commit-tree', tree, '-p', parent, '-m', 'names');
+}
+
+test('rejects a changed path that is not valid UTF-8 without calling use', async (t) => {
+  const { repo, cache, input, base } = await fixture(t);
+  const names = [0xfe, 0xff].map((byte) => Buffer.concat([Buffer.from('legacy-'), Buffer.from([byte])]));
+  const head = commitNames(repo, base, names);
+  const before = await snapshot(repo);
+  await rejectsWithoutUse({ ...input, headSha: head }, /not valid UTF-8/);
+  assert.deepEqual(await leftovers(cache), []);
+  assert.equal(await snapshot(repo), before);
+});
+
+test('preserves unusual valid path names exactly', async (t) => {
+  const { repo, input, base } = await fixture(t);
+  for (const names of [['\uFEFFleading-bom'], ['\n', ' ', ' padded ', 'line\nbreak', 'replacement-\uFFFD']]) {
+    const head = commitNames(repo, base, names.map((name) => Buffer.from(name)));
+    await withCandidate({ ...input, headSha: head }, async (c) => {
+      assert.deepEqual(c.changedPaths, [...names].sort());
     });
   }
 });
