@@ -15,11 +15,13 @@ export interface TestWorkspace {
   readonly root: string;
 }
 
-type NamesFile = (name: string) => boolean;
+type NamesFile = (name: string, whenExhausted?: boolean) => boolean;
 
 const MAX_FILE_PROBES = 256;
 const MAX_SYMLINK_HOPS = 8;
 const MAX_SPLIT_NAME_LENGTH = 4096;
+const MAX_SPLIT_CROSSING_PROBES = 32;
+const SPEC_POINT_LINE = /^\s*[▶✔✖﹣] /;
 
 interface CompleteCounts {
   readonly total: number;
@@ -134,10 +136,10 @@ function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile {
       return false;
     }
   };
-  return (name) => {
+  return (name, whenExhausted = true) => {
     const cached = known.get(name);
     if (cached !== undefined) return cached;
-    if (known.size >= MAX_FILE_PROBES) return true;
+    if (known.size >= MAX_FILE_PROBES) return whenExhausted;
     const result = probe(name);
     known.set(name, result);
     return result;
@@ -147,9 +149,11 @@ function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile {
 const CONTROL_CHARACTERS: Readonly<Record<string, string>> = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
 
 // Node prints control characters in a name as backslash sequences, which a file name can also hold.
-function namesReportedFile(namesFile: NamesFile, name: string): boolean {
-  return namesFile(name)
-    || namesFile(name.replace(/\\([bfnrtv])/g, (sequence, letter: string) => CONTROL_CHARACTERS[letter] ?? sequence));
+function namesReportedFile(namesFile: NamesFile, name: string, whenExhausted?: boolean): boolean {
+  return namesFile(name, whenExhausted) || namesFile(
+    name.replace(/\\([bfnrtv])/g, (sequence, letter: string) => CONTROL_CHARACTERS[letter] ?? sequence),
+    whenExhausted,
+  );
 }
 
 type PassingPoint = 'test' | 'file-load';
@@ -175,19 +179,6 @@ function tapPassingPoint(lines: readonly string[], index: number, namesFile: Nam
     : () => false);
 }
 
-// Node prints a line feed in a file name as is, so the label of its load can end on a later line.
-function namesSplitFile(lines: readonly string[], index: number, text: string, namesFile: NamesFile): boolean {
-  let label = text;
-  for (let next = index + 1; next < lines.length && label.length <= MAX_SPLIT_NAME_LENGTH; next += 1) {
-    const line = lines[next] ?? '';
-    if (/^\s*[▶✔✖﹣ℹ] /.test(line)) return false;
-    const end = /^(.*) \(\d+(?:\.\d+)?ms\)$/.exec(line);
-    if (end !== null && namesReportedFile(namesFile, `${label}\n${end[1] ?? ''}`)) return true;
-    label = `${label}\n${line}`;
-  }
-  return false;
-}
-
 function specPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
   const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
   if (match === null) return undefined;
@@ -195,7 +186,6 @@ function specPassingPoint(lines: readonly string[], index: number, namesFile: Na
   const record = /^(.*) \(\d+(?:\.\d+)?ms\)( #.*)?$/.exec(text);
   if (record === null) return undefined;
   const [, title = '', directive] = record;
-  if (indent === '' && namesSplitFile(lines, index, text, namesFile)) return 'file-load';
   const name = `${title}${directive ?? ''}`;
   const namesTopLevelFile = indent === '' ? (entry: string) => namesReportedFile(namesFile, entry) : () => false;
   if (directive === undefined && namesTopLevelFile(name)) return 'file-load';
@@ -225,6 +215,60 @@ function specCloserIndexes(lines: readonly string[]): ReadonlySet<number> {
     closers.add(index);
   });
   return closers;
+}
+
+// A real report has one point line per test or suite, besides the closing lines.
+function surplusPointLines(lines: readonly string[]): number {
+  let surplus = -specCloserIndexes(lines).size;
+  for (const line of lines) {
+    if (SPEC_POINT_LINE.test(line)) surplus += 1;
+    else surplus -= integer(/^ℹ\s+(?:tests|suites)\s+(\d+)\s*$/.exec(line)?.[1]) ?? 0;
+  }
+  return surplus;
+}
+
+interface FoldedLines {
+  readonly lines: readonly string[];
+  readonly fileLoads: ReadonlySet<number>;
+}
+
+// Node prints a line feed in a file name as is, so the label of its load can span lines that read
+// like counts or points. Blank each label that names a file and keep where it started.
+function foldSplitFileLoads(lines: readonly string[], namesFile: NamesFile): FoldedLines {
+  const folded = [...lines];
+  const fileLoads = new Set<number>();
+  const surplus = surplusPointLines(lines);
+  let crossingProbes = MAX_SPLIT_CROSSING_PROBES;
+  const endOfLabel = (start: number, text: string): number | undefined => {
+    let label = text;
+    let crossed = 0;
+    for (let next = start + 1; next < lines.length && label.length <= MAX_SPLIT_NAME_LENGTH; next += 1) {
+      const line = lines[next] ?? '';
+      if (SPEC_POINT_LINE.test(line)) {
+        crossed += 1;
+        if (crossed > surplus) return undefined;
+      }
+      const end = /^(.*) \(\d+(?:\.\d+)?ms\)$/.exec(line);
+      if (end !== null) {
+        if (crossed > 0) {
+          if (crossingProbes === 0) return undefined;
+          crossingProbes -= 1;
+        }
+        if (namesReportedFile(namesFile, `${label}\n${end[1] ?? ''}`, false)) return next;
+      }
+      label = `${label}\n${line}`;
+    }
+    return undefined;
+  };
+  for (let index = 0; index < lines.length; index += 1) {
+    const text = /^✔ (.+)$/.exec(lines[index] ?? '')?.[1];
+    const end = text === undefined ? undefined : endOfLabel(index, text);
+    if (end === undefined) continue;
+    folded.fill('', index, end + 1);
+    fileLoads.add(index);
+    index = end;
+  }
+  return { lines: folded, fileLoads };
 }
 
 function parseNodeCountReports(
@@ -259,7 +303,10 @@ function parseNodeCountReports(
     fileLoads = 0;
   };
   const pointAt = format === 'tap' ? tapPassingPoint : specPassingPoint;
-  const lines = output.split('\n');
+  const rawLines = output.split('\n');
+  const { lines, fileLoads: splitLoads } = format === 'tap'
+    ? { lines: rawLines, fileLoads: new Set<number>() }
+    : foldSplitFileLoads(rawLines, namesFile);
   const closers = format === 'tap' ? new Set<number>() : specCloserIndexes(lines);
   for (const [index, line] of lines.entries()) {
     const match = countLine.exec(line);
@@ -274,7 +321,7 @@ function parseNodeCountReports(
         malformed = true;
         draft = undefined;
       } else if (draft !== undefined) finishDraft();
-      const point = pointAt(lines, index, namesFile);
+      const point = splitLoads.has(index) ? 'file-load' : pointAt(lines, index, namesFile);
       if (closers.has(index)) closerPass ||= point === 'test';
       else if (point === 'test') namedPass = true;
       else if (point === 'file-load') fileLoads += 1;
