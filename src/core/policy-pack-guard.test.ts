@@ -81,6 +81,89 @@ test('validates capability fields before accepting a policy pack', () => {
   }
 });
 
+test('validates and resolves verify drivers and feature maps across layered packs', () => {
+  const packDir = resolve('packs', 'verify-pack');
+  const driver = {
+    id: 'web-smoke',
+    kind: 'web',
+    start: 'npm run dev',
+    diagnose: 'node "${packDir}/verify/diagnose.mjs"',
+    exercise: 'node "${packDir}/verify/exercise.mjs"',
+    evidenceGlob: ['./artifacts/**/*.png'],
+    teardown: 'node "${packDir}/verify/teardown.mjs"',
+    timeoutMs: 30_000,
+    envTemplate: { APP_ENV: 'test' },
+  } as const;
+  const feature = {
+    id: 'search-empty-state',
+    coveredFiles: ['./src/search/', 'src/checkout/order.ts'],
+    driverId: 'web-smoke',
+    scenario: 'empty search results',
+    required: true,
+  } as const;
+  const legacyTarget = {
+    kind: 'web',
+    startCommand: 'npm run dev',
+    checkInstructions: 'Open /search and confirm the empty state.',
+  } as const;
+
+  const org = validatePolicyPack({
+    ...manifest,
+    verify: { drivers: [driver], targets: [legacyTarget] },
+  });
+  const project = validatePolicyPack({
+    ...manifest,
+    id: 'project',
+    scope: 'project',
+    verify: { featureMap: [feature] },
+  });
+  const resolved = mergePolicyPacks([
+    { manifest: org, source: 'file:org', packDir },
+    { manifest: project, source: 'file:project' },
+  ]);
+
+  assert.equal(resolved.verify?.drivers?.length, 1);
+  assert.equal(resolved.verify?.drivers?.[0]?.exercise, `node "${packDir}/verify/exercise.mjs"`);
+  assert.equal(resolved.verify?.drivers?.[0]?.diagnose, `node "${packDir}/verify/diagnose.mjs"`);
+  assert.equal(resolved.verify?.drivers?.[0]?.teardown, `node "${packDir}/verify/teardown.mjs"`);
+  assert.deepEqual(resolved.verify?.drivers?.[0]?.evidenceGlob, ['artifacts/**/*.png']);
+  assert.deepEqual(resolved.verify?.featureMap?.[0], {
+    ...feature,
+    coveredFiles: ['src/search', 'src/checkout/order.ts'],
+    origin: { packId: 'project', scope: 'project', source: 'file:project' },
+  });
+  assert.deepEqual(resolved.verify?.targets, [legacyTarget]);
+  const explanation = formatPolicyExplainText(resolved);
+  assert.match(explanation, /driver web-smoke.*kind=web.*exercise=/);
+  assert.match(explanation, /feature search-empty-state.*driver=web-smoke.*coveredFiles=src\/search,src\/checkout\/order\.ts.*required/);
+
+  assert.throws(
+    () => mergePolicyPacks([{ manifest: project, source: 'file:project' }]),
+    /featureMap.*unknown verify driver.*web-smoke/i,
+  );
+
+  for (const [verify, pattern] of [
+    [{ drivers: [{ ...driver, kind: 'desktop' }] }, /kind/],
+    [{ drivers: [{ ...driver, exercise: '' }] }, /exercise/],
+    [{ drivers: [{ ...driver, exercise: 'node smoke.mjs\0' }] }, /exercise/],
+    [{ drivers: [{ ...driver, timeoutMs: 0 }] }, /timeoutMs/],
+    [{ drivers: [{ ...driver, evidenceGlob: ['../secret.png'] }] }, /evidenceGlob/],
+    [{ drivers: [{ ...driver, evidenceGlob: ['./C:secret.png'] }] }, /evidenceGlob/],
+    [{ drivers: [driver, driver] }, /duplicate driver id/i],
+    [{ drivers: [driver], featureMap: [{ ...feature, coveredFiles: [] }] }, /coveredFiles/],
+    [{ drivers: [driver], featureMap: [{ ...feature, coveredFiles: ['../src/search'] }] }, /coveredFiles/],
+    [{ drivers: [driver], featureMap: [{ ...feature, coveredFiles: ['C:secret'] }] }, /coveredFiles/],
+    [{ drivers: [driver], featureMap: [{ ...feature, coveredFiles: ['./C:secret'] }] }, /coveredFiles/],
+    [{ drivers: [driver], featureMap: [feature, feature] }, /duplicate feature map id/i],
+  ] as const) {
+    assert.throws(() => validatePolicyPack({ ...manifest, verify }), pattern);
+  }
+  assert.doesNotThrow(() => validatePolicyPack({
+    ...manifest,
+    verify: { drivers: [driver], featureMap: [{ ...feature, coveredFiles: ['src/C:secret'] }] },
+  }));
+});
+
 test('rejects retired top-level test and OpenAPI fields in policy packs', () => {
   assert.throws(() => validatePolicyPack({ ...manifest, testCommand: 'npm test' }), /pack\.testCommand/);
   assert.throws(() => validatePolicyPack({ ...manifest, openApiSpec: 'api.json' }), /pack\.openApiSpec/);

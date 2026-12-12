@@ -405,6 +405,11 @@ export interface PackRegistration {
 
 export type WithOrigin<T> = T & { readonly origin: PackOrigin };
 
+export type ResolvedVerifyPackConfig = Omit<VerifyPackConfig, 'drivers' | 'featureMap'> & {
+  readonly drivers?: readonly WithOrigin<VerifyDriverSpec>[];
+  readonly featureMap?: readonly WithOrigin<FeatureMapEntry>[];
+};
+
 export interface ResolvedPolicySet {
   readonly packs: readonly {
     readonly id: string;
@@ -425,7 +430,7 @@ export interface ResolvedPolicySet {
   }>;
   readonly checks: readonly WithOrigin<CustomCheckDefinition>[];
   readonly tests: Readonly<Record<string, WithOrigin<TestModeSpec>>>;
-  readonly verify?: WithOrigin<VerifyPackConfig>;
+  readonly verify?: WithOrigin<ResolvedVerifyPackConfig>;
   readonly contract?: WithOrigin<ContractPackConfig>;
   readonly workflows: readonly WithOrigin<WorkflowHookDefinition>[];
   readonly skills: readonly WithOrigin<SkillExtensionDefinition>[];
