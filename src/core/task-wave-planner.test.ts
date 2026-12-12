@@ -41,6 +41,24 @@ test('a repository root path runs alone', () => {
   assert.deepEqual(waveIds([{ id: 'root', paths: ['./'] }, { id: 'file', paths: ['src/a.ts'] }]), [['root'], ['file']]);
 });
 
+test('dot segments and either separator name the same scope', () => {
+  for (const alias of ['src/./shared.ts', 'src\\.\\shared.ts', './/src/.//shared.ts', 'src/shared.ts/.']) {
+    assert.deepEqual(waveIds([{ id: 'a', paths: [alias] }, { id: 'b', paths: ['src/shared.ts'] }]), [['a'], ['b']], alias);
+  }
+  assert.deepEqual(waveIds([{ id: 'dir', paths: ['src/./core/.'] }, { id: 'file', paths: ['src//core/a.ts'] }]), [['dir'], ['file']]);
+});
+
+test('absolute paths and parent traversals run alone', () => {
+  for (const unsafe of ['/repo/src/a.ts', 'C:\\repo\\a.ts', './C:/repo/a.ts', '\\\\host\\share', '..', '../repo/src/a.ts', 'lib/../src/a.ts']) {
+    assert.deepEqual(waveIds([{ id: 'unsafe', paths: [unsafe] }, { id: 'file', paths: ['docs/a.md'] }]), [['unsafe'], ['file']], unsafe);
+  }
+});
+
+test('scopes with distinct prefixes and dotted names still share a wave', () => {
+  const paths = ['src/a.ts', 'lib/src/a.ts', '.src/a.ts', '..src/a.ts', 'src./a.ts'];
+  assert.deepEqual(waveIds(paths.map((path) => ({ id: path, paths: [path] }))), [paths]);
+});
+
 test('a directory without a trailing slash conflicts with a file inside it', () => {
   assert.deepEqual(waveIds([{ id: 'dir', paths: ['src/core'] }, { id: 'file', paths: ['src/core/landing.ts'] }]), [['dir'], ['file']]);
   assert.deepEqual(waveIds([{ id: 'file', paths: ['src/core/landing.ts'] }, { id: 'dir', paths: ['src/core'] }]), [['file'], ['dir']]);
@@ -151,5 +169,21 @@ test('generated task graphs keep dependencies ordered and conflicting tasks apar
         }
       }
     }
+  }
+});
+
+test('respelling a generated path never changes what it conflicts with', () => {
+  const pool = ['src', 'src/a.ts', 'src/core', 'src/core/a.ts', 'src-extra/a.ts', 'lib/src/a.ts'];
+  const joins = ['/', '//', '/./', '\\', '\\.\\'];
+  for (let seed = 1; seed <= 300; seed++) {
+    const random = lcg(seed);
+    const any = (values: readonly string[]) => values[Math.floor(random() * values.length)] ?? '';
+    const respell = (path: string) => `${any(['', './', '././'])}${path.split('/').reduce((spelled, segment) => `${spelled}${any(joins)}${segment}`)}${any(['', '/', '/.'])}`;
+    const left = any(pool);
+    const right = any(pool);
+    const overlap = left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+    const spellings = [respell(left), respell(right)];
+    const waves = partitionTaskWaves(spellings.map((path, index) => ({ id: `t${index}`, paths: [path] })));
+    assert.equal(waves.length, overlap ? 2 : 1, `seed ${seed}: ${spellings.join(' and ')}`);
   }
 });
