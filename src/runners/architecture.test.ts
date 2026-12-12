@@ -277,3 +277,34 @@ test('a dynamic import with options is the same edge as without them', () => {
   assert.deepEqual(edges('src/core/load.ts', "export const load = () => import('./data.js', {});\n"), []);
   assert.deepEqual(edges('src/core/load.ts', "export const load = () => require('../ui/view.js', {});\n"), []);
 });
+
+test('a tracked declaration file is a dependency target under TypeScript extension substitution', async (t) => {
+  const root = repo(t);
+  const policy = parseArchitecturePolicy(policyInput);
+  const declaration = 'export type Mode = string;\n';
+  const uses = (specifier: string): string => `import type { Mode } from '${specifier}';\nexport type Local = Mode;\n`;
+  const baseSha = commit(root, {
+    'src/ui/a.d.ts': declaration,
+    'src/ui/b.d.mts': declaration,
+    'src/ui/c.d.cts': declaration,
+    'src/ui/d/index.d.ts': declaration,
+    'src/core/a.d.ts': declaration,
+  }, 'declarations');
+  const headSha = commit(root, {
+    'src/core/js.ts': uses('../ui/a.js'),
+    'src/core/mjs.ts': uses('../ui/b.mjs'),
+    'src/core/cjs.ts': uses('../ui/c.cjs'),
+    'src/core/bare.ts': uses('../ui/a'),
+    'src/core/directory.ts': uses('../ui/d'),
+    'src/ui/permitted.ts': uses('../core/a.js'),
+  }, 'imports');
+
+  const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+  assert.deepEqual(result.blocking.map((finding) => [finding.ruleId, finding.file]), [
+    ['architecture/forbidden-edge', 'src/core/bare.ts'],
+    ['architecture/forbidden-edge', 'src/core/cjs.ts'],
+    ['architecture/forbidden-edge', 'src/core/directory.ts'],
+    ['architecture/forbidden-edge', 'src/core/js.ts'],
+    ['architecture/forbidden-edge', 'src/core/mjs.ts'],
+  ]);
+});
