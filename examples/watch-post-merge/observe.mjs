@@ -90,16 +90,27 @@ function fakeGh(bin, data, log) {
 const args = process.argv.slice(2);
 const { checks } = JSON.parse(fs.readFileSync(${JSON.stringify(data)}, 'utf8'));
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
-const call = args.slice(0, 2).join(' ');
-if (call === 'pr view') process.stdout.write(JSON.stringify({ state: 'MERGED', mergeCommit: { oid: '${mergeSha}' }, baseRefName: 'main' }));
-else if (call === 'repo view') process.stdout.write(JSON.stringify({ nameWithOwner: '${repoName}' }));
-else {
+const reject = () => { process.stderr.write('unexpected gh call: ' + args.join(' ')); process.exit(1); };
+const views = {
+  'pr view': { positionals: ['${prNumber}'], fields: { state: 'MERGED', mergeCommit: { oid: '${mergeSha}' }, baseRefName: 'main' } },
+  'repo view': { positionals: [], fields: { nameWithOwner: '${repoName}' } },
+};
+const view = views[args.slice(0, 2).join(' ')];
+if (view) {
+  const rest = args.slice(2);
+  const jsonAt = rest.indexOf('--json');
+  if (jsonAt < 0) reject();
+  const requested = (rest.splice(jsonAt, 2)[1] ?? '').split(',');
+  const exact = JSON.stringify(rest) === JSON.stringify(view.positionals);
+  if (!exact || !requested.every((field) => Object.hasOwn(view.fields, field))) reject();
+  process.stdout.write(JSON.stringify(Object.fromEntries(requested.map((field) => [field, view.fields[field]]))));
+} else {
   const rest = args.slice(1);
   const jqAt = rest.indexOf('--jq');
   const jq = jqAt < 0 ? undefined : rest.splice(jqAt, 2)[1];
   const expected = args[0] === 'api' && rest.length === 2 && rest.includes('--paginate') && rest.includes('${checkRunsEndpoint}')
     && (jqAt < 0 || jq === '${checkRunsProjection}');
-  if (!expected) { process.stderr.write('unexpected gh call: ' + args.join(' ')); process.exit(1); }
+  if (!expected) reject();
   const page = { total_count: checks.length, check_runs: checks.map((check, index) => ({ id: index + 1, head_sha: '${mergeSha}', ...check })) };
   const projected = () => page.check_runs.map(({ name, status, conclusion }) => ({ name, status, conclusion }));
   process.stdout.write(JSON.stringify(jqAt < 0 ? page : projected()) + '\\n');
