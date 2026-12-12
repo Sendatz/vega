@@ -2635,9 +2635,16 @@ function amount(value: string, label: string): number {
   return number;
 }
 
+function shortestPlainDecimal(number: number): string {
+  const [digits = '', negativeExponent] = String(number).split('e-');
+  return negativeExponent === undefined
+    ? digits : `0.${'0'.repeat(Number(negativeExponent) - 1)}${digits.replace('.', '')}`;
+}
+
 function plainDecimal(value: string, label: string): number {
   const number = Number(value);
-  if (!/^\d+(\.\d+)?$/.test(value) || number > Number.MAX_SAFE_INTEGER || (number === 0 && /[1-9]/.test(value))) {
+  const canonical = value.includes('.') ? value.replace(/\.?0+$/, '') : value;
+  if (!/^\d+(\.\d+)?$/.test(value) || number > Number.MAX_SAFE_INTEGER || shortestPlainDecimal(number) !== canonical) {
     throw new Error(`${label} must be a plain nonnegative decimal within range`);
   }
   return number;
