@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { resolveRepoStateDir } from './core/cache.js';
+import { defaultWorkStorePath } from './core/work.js';
+import type { WorkStage, WorkStore } from './types.js';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+
+interface ModelState {
+  readonly stage: WorkStage;
+  readonly headSha: number;
+  readonly gateHeadSha: number;
+  readonly verdictHeadSha: number;
+  readonly failedVerdicts: number;
+}
+
+interface SavedState {
+  readonly stage: WorkStage;
+  readonly head: number;
+  readonly checkedHead: number | null;
+  readonly reviewedHead: number | null;
+  readonly failedVerdicts: number;
+}
+
+interface Step<State> {
+  readonly action: string;
+  readonly state: State;
+}
+
+const predicted: readonly Step<ModelState>[] = [
+  { action: 'init', state: { stage: 'created', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
+  { action: 'recordRepro', state: { stage: 'base-result-recorded', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
+  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 0 } },
+  { action: 'recordReviewFail(2)', state: { stage: 'in-progress', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1 } },
+];
+
+const stagesHoldingProof: ReadonlySet<WorkStage> = new Set<WorkStage>(['checks-passed', 'review-passed', 'merged']);
+
+function project(model: ModelState): SavedState {
+  const proof = (head: number) => stagesHoldingProof.has(model.stage) && head !== -1 ? head : null;
+  return {
+    stage: model.stage,
+    head: model.headSha,
+    checkedHead: proof(model.gateHeadSha),
+    reviewedHead: proof(model.verdictHeadSha),
+    failedVerdicts: model.failedVerdicts,
+  };
+}
+
+function makeBugFixture(t: test.TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-model-trace-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  for (const dir of [repo, home, bin]) mkdirSync(dir, { recursive: true });
+
+  const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const gitShim = join(bin, 'git');
+  writeFileSync(gitShim, `#!/bin/sh\nexec ${JSON.stringify(gitPath)} "$@"\n`);
+  chmodSync(gitShim, 0o755);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: join(root, 'cache'),
+    PATH: `${bin}:${dirname(process.execPath)}`,
+  };
+  delete env.NODE_TEST_CONTEXT;
+
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git(repo, 'init', '-b', 'main');
+  git(repo, 'config', 'user.name', 'Test User');
+  git(repo, 'config', 'user.email', 'test@example.com');
+  writeFileSync(join(repo, 'total.js'), 'exports.total = (items) => items.length;\n');
+  writeFileSync(join(repo, 'total.test.js'), [
+    "const assert = require('node:assert/strict');",
+    "require('node:test')('sums item prices', () => {",
+    "  assert.equal(require('./total.js').total([2, 3]), 5);",
+    '});',
+    '',
+  ].join('\n'));
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'init');
+
+  const svega = async (...args: string[]) => {
+    await execFileAsync(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 });
+  };
+
+  const storePath = () => {
+    const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+    return defaultWorkStorePath(resolveRepoStateDir(commonDir, env));
+  };
+
+  const savedItem = () => {
+    const store = JSON.parse(readFileSync(storePath(), 'utf8')) as WorkStore;
+    const item = store.items[0];
+    assert.ok(item);
+    return item;
+  };
+
+  const heads: string[] = [];
+  const ordinal = (sha: string) => {
+    const index = heads.indexOf(sha);
+    assert.notEqual(index, -1, `unknown commit ${sha}`);
+    return index;
+  };
+
+  const trace: Step<SavedState>[] = [];
+  const observe = (action: string) => {
+    const item = savedItem();
+    if (heads.length === 0) heads.push(item.binding.baseSha);
+    trace.push({
+      action,
+      state: {
+        stage: item.stage,
+        head: ordinal(git(item.binding.worktreeRoot, 'rev-parse', 'HEAD')),
+        checkedHead: 'gate' in item ? ordinal(item.gate.headSha) : null,
+        reviewedHead: 'verdict' in item ? ordinal(item.verdict.headSha) : null,
+        failedVerdicts: item.failedVerdicts,
+      },
+    });
+  };
+
+  const commit = (source: string) => {
+    const worktree = savedItem().binding.worktreeRoot;
+    writeFileSync(join(worktree, 'total.js'), source);
+    git(worktree, 'commit', '-am', 'change total');
+    heads.push(git(worktree, 'rev-parse', 'HEAD'));
+  };
+
+  return { svega, observe, commit, trace };
+}
+
+test('saved task states follow the lifecycle model through a failed independent review', async (t) => {
+  const fx = makeBugFixture(t);
+
+  await fx.svega('task', 'add', 'Total counts items', '--bug', '--owner', 'implementer');
+  fx.observe('init');
+  await fx.svega('task', 'reproduce', 'task-1', '--', process.execPath, '--test', 'total.test.js');
+  fx.observe('recordRepro');
+  fx.commit('exports.total = (items) => items.reduce((sum, price) => sum + price, 0);\n');
+  await fx.svega('task', 'status');
+  fx.observe('commitChange');
+  await fx.svega('task', 'run-checks', 'task-1');
+  fx.observe('passChecks');
+  await fx.svega('task', 'record-review', 'task-1', '--fail', '--by', 'reviewer', '--evidence', 'empty list untested');
+  fx.observe('recordReviewFail(2)');
+
+  assert.deepEqual(fx.trace, predicted.map(({ action, state }) => ({ action, state: project(state) })));
+});
