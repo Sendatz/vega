@@ -8,6 +8,7 @@ import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
 import { INEXACT_NUMBER, parseObservationJson } from '../core/observation-json.js';
 import { matchesProtectedPath } from '../core/policy-pack.js';
+import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { FeatureMapEntry, TrustStatus, VerifyDriverSpec } from '../types.js';
 import { isInside } from './generic.js';
 import { canonicalPath } from './verify.js';
@@ -431,10 +432,8 @@ async function driveFeature(
   await Promise.all([workdir, tmpDir, evidenceDir, serviceEvidenceDir].map((dir) => mkdir(dir, { recursive: true })));
   const port = await freePort();
   const observedPath = join(evidenceDir, OBSERVED_FILE);
-  const {
-    SVEGA_EXPECTED_JSON: _expected, SVEGA_BEFORE_JSON: _before, SVEGA_OBSERVED_JSON: _observed, ...template
-  } = driver.envTemplate ?? {};
-  const env: NodeJS.ProcessEnv = {
+  const { SVEGA_OBSERVED_JSON: _observed, ...template } = driver.envTemplate ?? {};
+  const env = withoutReceiptSigningKeys({
     ...(process.env['PATH'] === undefined ? {} : { PATH: process.env['PATH'] }),
     ...template,
     HOME: workdir,
@@ -449,7 +448,7 @@ async function driveFeature(
     SVEGA_DB_PATH: join(tmpDir, 'state.db'),
     SVEGA_PORT: String(port),
     SVEGA_EVIDENCE_DIR: evidenceDir,
-  };
+  });
   const serviceEnv: NodeJS.ProcessEnv = { ...env, SVEGA_EVIDENCE_DIR: serviceEvidenceDir };
   const exerciseEnv: NodeJS.ProcessEnv = { ...env, SVEGA_OBSERVED_JSON: observedPath };
   const reasons: string[] = [];

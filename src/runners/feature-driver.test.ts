@@ -899,3 +899,27 @@ test('a step that exited in time is not timed out by a process still holding its
   assert.equal(evidence?.steps.exercise?.timedOut, false);
   assert.equal(evidence?.status, 'pass', JSON.stringify(evidence?.reasons));
 });
+
+test('no subprocess receives a signing key from a trusted template in either operation', async () => {
+  const hidden = 'test -z "$SVEGA_SIGNING_KEY$SVEGA_VERIFIER_SIGNING_KEY$SVEGA_ROOT_SIGNING_KEY$SVEGA_BEFORE_JSON$SVEGA_EXPECTED_JSON"'
+    + ' && test "$FIXTURE_ORDINARY" = kept';
+  const unobserved = `${hidden} && test -z "$SVEGA_OBSERVED_JSON"`;
+  const envTemplate = {
+    ...oracle, SVEGA_EXPECTED_JSON: '{"retry":5}', FIXTURE_ORDINARY: 'kept', SVEGA_OBSERVED_JSON: '/nonexistent',
+    SVEGA_SIGNING_KEY: 'inert-test-marker', SVEGA_VERIFIER_SIGNING_KEY: 'inert-test-marker',
+    SVEGA_ROOT_SIGNING_KEY: 'inert-test-marker',
+  };
+  const run = await retryOptions({
+    envTemplate, start: `${unobserved} && ${mode('serve')}`, diagnose: `${unobserved} && ${mode('probe')}`,
+    teardown: `${unobserved} && ${mode('teardown')}`,
+    exercise: `${hidden} && test "$SVEGA_OBSERVED_JSON" = "$SVEGA_EVIDENCE_DIR/observed.json" || exit 9; ${failRetry}`,
+  }, { expected: {} });
+  const before = await runFeatureBaseline(run);
+  const after = await runFeatureDrivers(run);
+  assert.equal(before.features[0]?.reproduced, true, JSON.stringify(before.features[0]?.reasons));
+  assert.equal(after.status, 'pass', JSON.stringify(after.features[0]?.reasons));
+  for (const report of [before, after]) {
+    const pid = Number(await readFile(join(report.features[0]?.workdir ?? '', 'tmp', 'service.pid'), 'utf8'));
+    assert.equal(alive(pid), false);
+  }
+});
