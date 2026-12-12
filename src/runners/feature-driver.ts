@@ -288,6 +288,30 @@ async function worktreeState(repoRoot: string): Promise<string> {
   return execGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
 }
 
+async function testedTreeChanged(tree: string, headSha: string): Promise<boolean> {
+  try {
+    const [top, head, status] = await Promise.all([
+      execGit(tree, ['rev-parse', '--show-toplevel']), execGit(tree, ['rev-parse', 'HEAD']), worktreeState(tree),
+    ]);
+    return top.trim() !== tree || head.trim() !== headSha || status !== '';
+  } catch {
+    return true;
+  }
+}
+
+async function removeTestedTree(repoRoot: string, tree: string): Promise<string | undefined> {
+  const remove = (): Promise<string> => execGit(repoRoot, ['worktree', 'remove', '--force', '--force', '--', tree]);
+  try {
+    await remove().catch(async () => {
+      await rm(tree, { recursive: true, force: true });
+      await remove();
+    });
+    return undefined;
+  } catch (error) {
+    return `Could not remove the tested tree: ${message(error)}`;
+  }
+}
+
 interface FeatureContext {
   readonly options: FeatureDriverOptions;
   readonly runDir: string;
@@ -313,9 +337,26 @@ async function runFeature(
   const { options, runDir } = context;
   const parsedExpected = parseJson(expectedRaw);
   if (!parsedExpected.ok) return blocked(entry, 'Expected value in trusted policy is not valid JSON.');
-  const expected = parsedExpected.value;
-  const timeoutMs = boundedTimeout(driver);
   const featureDir = await mkdtemp(join(runDir, `${safeName(entry.id)}-`));
+  const tree = join(featureDir, 'tree');
+  await execGit(options.repoRoot, [
+    '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+    'worktree', 'add', '--detach', '--', tree, options.headSha,
+  ]);
+  let cleanupFailure: string | undefined;
+  const evidence = await driveFeature(entry, driver, parsedExpected.value, options, featureDir, tree)
+    .finally(async () => {
+      cleanupFailure = await removeTestedTree(options.repoRoot, tree);
+    });
+  if (cleanupFailure === undefined) return evidence;
+  return { ...evidence, status: 'fail', reasons: [...evidence.reasons, cleanupFailure] };
+}
+
+async function driveFeature(
+  entry: FeatureMapEntry, driver: VerifyDriverSpec, expected: unknown, options: FeatureDriverOptions,
+  featureDir: string, tree: string,
+): Promise<FeatureDriverEvidence> {
+  const timeoutMs = boundedTimeout(driver);
   const [workdir, tmpDir, evidenceDir] = [join(featureDir, 'work'), join(featureDir, 'tmp'), join(featureDir, 'evidence')];
   const serviceEvidenceDir = join(featureDir, 'service-evidence');
   await Promise.all([workdir, tmpDir, evidenceDir, serviceEvidenceDir].map((dir) => mkdir(dir, { recursive: true })));
@@ -327,7 +368,7 @@ async function runFeature(
     ...template,
     HOME: workdir,
     TMPDIR: tmpDir,
-    SVEGA_REPO_ROOT: options.repoRoot,
+    SVEGA_REPO_ROOT: tree,
     SVEGA_BASE_SHA: options.baseSha,
     SVEGA_HEAD_SHA: options.headSha,
     SVEGA_FEATURE_ID: entry.id,
@@ -349,13 +390,13 @@ async function runFeature(
   const before = await worktreeState(options.repoRoot);
   try {
     if (driver.start !== undefined) {
-      service = startStep(driver.start, workdir, serviceEnv, timeoutMs * 4);
+      service = startStep(driver.start, tree, serviceEnv, timeoutMs * 4);
     }
     if (driver.diagnose !== undefined) {
       const deadline = Date.now() + timeoutMs;
       let ready = false;
       for (;;) {
-        const probe = await runStep(driver.diagnose, workdir, serviceEnv, Math.max(1, deadline - Date.now()));
+        const probe = await runStep(driver.diagnose, tree, serviceEnv, Math.max(1, deadline - Date.now()));
         steps.diagnose = probe.evidence;
         if (probe.evidence.exitCode === 0) {
           ready = true;
@@ -371,7 +412,7 @@ async function runFeature(
     }
     await rm(evidenceDir, { recursive: true, force: true });
     await mkdir(evidenceDir);
-    const exercise = await runStep(driver.exercise, workdir, exerciseEnv, timeoutMs);
+    const exercise = await runStep(driver.exercise, tree, exerciseEnv, timeoutMs);
     steps.exercise = exercise.evidence;
     if (exercise.evidence.timedOut) reasons.push(`Exercise exceeded ${timeoutMs}ms.`);
     else if (exercise.evidence.exitCode !== 0) reasons.push(`Exercise exited with ${String(exercise.evidence.exitCode)}: ${exercise.tail.trim()}`);
@@ -394,7 +435,7 @@ async function runFeature(
   } finally {
     const endedEarly = service?.exited() === true;
     if (driver.teardown !== undefined) {
-      const teardown = await runStep(driver.teardown, workdir, env, timeoutMs);
+      const teardown = await runStep(driver.teardown, tree, env, timeoutMs);
       steps.teardown = teardown.evidence;
       if (teardown.evidence.timedOut) reasons.push(`Teardown exceeded ${timeoutMs}ms.`);
       else if (teardown.evidence.exitCode !== 0) reasons.push(`Teardown exited with ${String(teardown.evidence.exitCode)}: ${teardown.tail.trim()}`);
@@ -420,6 +461,7 @@ async function runFeature(
     }
   }
   if (await worktreeState(options.repoRoot) !== before) reasons.push('Driver modified the target worktree.');
+  if (await testedTreeChanged(tree, options.headSha)) reasons.push('Driver modified the target worktree checkout under test.');
   return evidenceOf(entry, {
     status: reasons.length === 0 ? 'pass' : 'fail', reasons, expected,
     ...(observed === undefined ? {} : { observed }),
