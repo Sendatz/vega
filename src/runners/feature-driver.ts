@@ -92,6 +92,7 @@ const MAX_TIMEOUT_MS = 300_000;
 const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
 const OBSERVED_FILE = 'observed.json';
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -255,6 +256,17 @@ function canonical(value: unknown): string {
 
 function rejection(subject: string, problem: 'syntax' | 'number', syntax: string): string {
   return `${subject} ${problem === 'syntax' ? syntax : INEXACT_NUMBER}`;
+}
+
+function parseObservedBytes(bytes: Uint8Array): ReturnType<typeof parseObservationJson> {
+  let text: string;
+  try {
+    text = strictUtf8.decode(bytes);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return { ok: false, problem: 'syntax' };
+  }
+  return parseObservationJson(text);
 }
 
 function safeName(id: string): string {
@@ -422,11 +434,11 @@ async function driveFeature(
     if (exercise.evidence.timedOut) reasons.push(`Exercise exceeded ${timeoutMs}ms.`);
     else if (exercise.evidence.exitCode !== 0) reasons.push(`Exercise exited with ${String(exercise.evidence.exitCode)}: ${exercise.tail.trim()}`);
     if (!exercise.evidence.timedOut && (exercise.evidence.exitCode === 0 || failedOnBase)) {
-      const raw = await readFile(observedPath, 'utf8').catch((error: unknown) => {
+      const bytes = await readFile(observedPath).catch((error: unknown) => {
         if (isErrno(error, 'ENOENT')) return undefined;
         throw error;
       });
-      const parsed = raw === undefined ? undefined : parseObservationJson(raw);
+      const parsed = bytes === undefined ? undefined : parseObservedBytes(bytes);
       if (parsed === undefined) reasons.push('Exercise did not write observed JSON.');
       else if (!parsed.ok) reasons.push(rejection('Observed JSON', parsed.problem, 'is malformed.'));
       else {

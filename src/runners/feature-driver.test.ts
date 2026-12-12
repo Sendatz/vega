@@ -252,6 +252,27 @@ test('numbers that cannot be compared exactly never match', async () => {
   assert.equal(same.evidence?.status, 'pass', JSON.stringify(same.evidence?.reasons));
 });
 
+const emitBytes = (hex: string): string =>
+  `${node} -e "require('fs').writeFileSync(process.env.SVEGA_OBSERVED_JSON, Buffer.from('${hex}', 'hex'))"`;
+
+test('observed bytes that are not UTF-8 never match a genuine replacement character', async () => {
+  const expected = { f: '"\\ufffd"' };
+  const genuine = await runOne({ id: 'd', kind: 'custom', exercise: emitBytes('22efbfbd22') }, { expected });
+  assert.equal(genuine.evidence?.status, 'pass', JSON.stringify(genuine.evidence?.reasons));
+  for (const hex of ['22ff22', 'efbbbf22efbfbd22']) {
+    const { evidence } = await runOne({ id: 'd', kind: 'custom', exercise: emitBytes(hex) }, { expected });
+    assert.equal(evidence?.status, 'fail', hex);
+    assert.match(evidence?.reasons.join('\n') ?? '', /Observed JSON is malformed/, hex);
+    assert.equal(evidence?.observed, undefined, hex);
+  }
+  const before = { SVEGA_BEFORE_JSON: '"\\ufffd"' };
+  const failing = (hex: string): Partial<VerifyDriverSpec> => ({ exercise: `${emitBytes(hex)}; exit 1`, envTemplate: before });
+  assert.equal((await baselineOf(failing('22efbfbd22'))).evidence?.reproduced, true);
+  const invalid = await baselineOf(failing('22ff22'));
+  assert.equal(invalid.evidence?.reproduced, undefined);
+  assert.match(invalid.evidence?.reasons.join('\n') ?? '', /Observed JSON is malformed/);
+});
+
 test('exercise cannot read the expected value from its environment', async () => {
   const driver: VerifyDriverSpec = {
     id: 'd', kind: 'custom', envTemplate: { SVEGA_EXPECTED_JSON: '{"leak":true}' },
