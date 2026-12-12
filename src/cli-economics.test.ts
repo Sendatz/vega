@@ -40,6 +40,18 @@ function setup(t: test.TestContext) {
   return { economics, write };
 }
 
+function giveTargetsModels(repo: string, escalation?: { afterFailures: number; target: string }) {
+  writeFileSync(join(dirname(repo), 'home', '.config', 'svega', 'agents.json'), JSON.stringify({
+    version: 1,
+    targets: [
+      { id: 'cheap', harness: 'claude', costTier: 'low', model: 'vendor-small' },
+      { id: 'strong', harness: 'claude', costTier: 'high', model: 'vendor-large' },
+    ],
+    strategy: { kind: 'fixed', target: 'strong' },
+    ...(escalation === undefined ? {} : { escalation }),
+  }));
+}
+
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
@@ -372,4 +384,14 @@ test('task record-review stores the task model apart from its owner and the revi
 
   assert.deepEqual(stored().map(({ targetId, model }) => [targetId, model]),
     [['cheap', 'vendor-large'], ['cheap', undefined]]);
+});
+
+test('job-run finish records the builder target model, not the verifier model', (t) => {
+  const { repo, succeed, stored } = setupRepo(t);
+  giveTargetsModels(repo);
+  const run = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+
+  succeed('job-run', 'finish', run.runId, run.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
+
+  assert.deepEqual(stored().map(({ targetId, model }) => [targetId, model]), [['cheap', 'vendor-small']]);
 });
