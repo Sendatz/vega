@@ -488,7 +488,7 @@ const suiteFile = (name: string, child: string) =>
 const passingChild = "it('/health', () => {});";
 const skippedChild = "it.skip('pending', () => {});";
 
-const realSpecRun = (context: TestContext, files: Readonly<Record<string, string>>) => {
+const realSpecExecution = (context: TestContext, files: Readonly<Record<string, string>>) => {
   const root = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   for (const [name, contents] of Object.entries(files)) writeFileSync(join(root, name), contents);
@@ -497,8 +497,13 @@ const realSpecRun = (context: TestContext, files: Readonly<Record<string, string
       cwd: root, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined },
     });
     assert.equal(status, 0, stdout + stderr);
-    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } }).status;
+    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } });
   };
+};
+
+const realSpecRun = (context: TestContext, files: Readonly<Record<string, string>>) => {
+  const execute = realSpecExecution(context, files);
+  return (...args: readonly string[]) => execute(...args).status;
 };
 
 test('does not count the first line of a Node 22 spec file load name split by a line feed', (context) => {
@@ -575,5 +580,19 @@ test('tells a decorated Node 22 spec suite from the file load sharing its name',
     assert.equal(run(name), 'unknown', name);
     assert.equal(run(name, 'passing.cjs'), 'success', name);
     assert.equal(run(name, 'skipped.cjs'), 'unknown', name);
+  }
+});
+
+test('does not take a numeric count inside a split Node 22 spec file load name as a report total', (context) => {
+  const names = ['batch (12ms)\nℹ tests 1\n✔ last', 'batch (12ms)\nℹ tests 0\n✔ last', 'batch (12ms)\nℹ suites 3\n✔ last'];
+  const execute = realSpecExecution(context, {
+    ...Object.fromEntries(names.map((name) => [name, ''])),
+    'health.cjs': suiteFile('routes', passingChild),
+  });
+  for (const name of names) {
+    const alone = execute(name);
+    assert.deepEqual([alone.status, alone.total, alone.passed], ['unknown', 1, 1], name);
+    const beside = execute(name, 'health.cjs');
+    assert.deepEqual([beside.status, beside.total, beside.passed], ['success', 2, 2], name);
   }
 });

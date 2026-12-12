@@ -217,12 +217,25 @@ function specCloserIndexes(lines: readonly string[]): ReadonlySet<number> {
   return closers;
 }
 
+// The points a Node summary block accounts for. A file name can hold a line that reads like one count.
+function summarizedPoints(lines: readonly string[], index: number): number | undefined {
+  const count = (at: number, key: string) =>
+    integer(new RegExp(`^ℹ\\s+${key}\\s+(\\d+)\\s*$`).exec(lines[at] ?? '')?.[1]);
+  const tests = count(index, 'tests');
+  if (tests === undefined) return undefined;
+  const suites = count(index + 1, 'suites');
+  const first = index + (suites === undefined ? 1 : 2);
+  const complete = ['pass', 'fail', 'cancelled', 'skipped', 'todo']
+    .every((key, offset) => count(first + offset, key) !== undefined);
+  return complete ? tests + (suites ?? 0) : undefined;
+}
+
 // A real report has one point line per test or suite, besides the closing lines.
 function surplusPointLines(lines: readonly string[]): number {
   let surplus = -specCloserIndexes(lines).size;
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
     if (SPEC_POINT_LINE.test(line)) surplus += 1;
-    else surplus -= integer(/^ℹ\s+(?:tests|suites)\s+(\d+)\s*$/.exec(line)?.[1]) ?? 0;
+    else surplus -= summarizedPoints(lines, index) ?? 0;
   }
   return surplus;
 }
