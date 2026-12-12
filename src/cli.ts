@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -866,7 +866,10 @@ async function missionPackRegistration(registration: PackRegistration, repoRoot:
 }
 
 async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof repository>>, files?: readonly string[],
-  mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean },
+  mission?: {
+    readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean;
+    readonly register?: typeof missionPackRegistration;
+  },
   readOnly = false) {
   const { root, global, overlay, stack, name, org, dependencies } = repo;
   const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
@@ -883,7 +886,8 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
   const resolved = await Promise.all([...registrations, ...local].map(async (registration) => {
     const repoLocal = !registeredIds.has(registration.id);
     if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
-    const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
+    const source = mission === undefined || repoLocal ? registration
+      : await (mission.register ?? missionPackRegistration)(registration, mission.source.root);
     const directory = mission?.forPreparation && repoLocal ? await readWorktreeDirectoryPack(source.source, root) : undefined;
     const resolved = directory ?? await (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions));
     return { ...resolved, registration, repoLocal };
@@ -2279,6 +2283,7 @@ function quoteShellArg(value: string): string {
 
 function executableOriginTrust(
   origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root,
+  isRepositoryPack = (path: string) => isInside(sourceRoot, realpathSync(path)),
 ): OriginTrust {
   if (origin.source === 'repo:overlay') {
     return repo.trust.status === 'trusted' ? { trusted: true } : { trusted: false, fix: 'svega trust approve' };
@@ -2298,13 +2303,14 @@ function executableOriginTrust(
     return repo.trust.status === 'trusted' ? { trusted: true } : { trusted: false, fix: 'svega trust approve' };
   }
   if (parsed.kind !== 'file') return { trusted: true };
-  return !isInside(sourceRoot, realpathSync(parsed.path)) || repo.trust.status === 'trusted'
+  return !isRepositoryPack(parsed.path) || repo.trust.status === 'trusted'
     ? { trusted: true }
     : { trusted: false, fix: 'svega trust approve' };
 }
 
-function isExecutableOriginTrusted(origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root): boolean {
-  return executableOriginTrust(origin, repo, resolved, sourceRoot).trusted;
+function isExecutableOriginTrusted(origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root,
+  isRepositoryPack?: (path: string) => boolean): boolean {
+  return executableOriginTrust(origin, repo, resolved, sourceRoot, isRepositoryPack).trusted;
 }
 
 function readinessExecutables(repo: Repository, resolved: PolicyResolution): readonly ReadinessExecutable[] {
@@ -3216,15 +3222,30 @@ async function recheckMergedFeatures(
   });
 }
 
+function repositoryPackPath(root: string, path: string): string | undefined {
+  if (isInside(root, path)) return relative(root, path);
+  const ancestors = [path];
+  for (let parent = dirname(path); parent !== ancestors[0]; parent = dirname(parent)) ancestors.unshift(parent);
+  const alias = ancestors.find((ancestor) => existsSync(ancestor) && realpathSync(ancestor) === root);
+  return alias === undefined ? undefined : relative(alias, path);
+}
+
+async function landedPackRegistration(registration: PackRegistration, root: string): Promise<PackRegistration> {
+  const parsed = parsePackSource(registration.source, root);
+  const path = parsed.kind === 'file' ? repositoryPackPath(root, parsed.path) : undefined;
+  return path === undefined ? missionPackRegistration(registration, root) : { ...registration, source: `./${path}` };
+}
+
 async function landedPolicy(args: Invocation, root: string, tree: string): Promise<LandedPolicy> {
   const repo = await repository(args, tree, root, root);
   const source = { root, name: repo.name, org: repo.org };
-  const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation: false });
+  const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation: false, register: landedPackRegistration });
   const stable = resolved.entries.map((entry) => entry.packDir !== undefined && isInside(repo.root, entry.packDir)
     ? { ...entry, packDir: join(root, relative(repo.root, entry.packDir)) } : entry);
   return {
     featureMap: resolved.policy.verify?.featureMap ?? [], drivers: resolved.policy.verify?.drivers ?? [],
-    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved, source.root),
+    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved, root,
+      (path) => repositoryPackPath(root, path) !== undefined || isInside(root, realpathSync(path))),
     policyDigest: computeConfigHash(mergeResolvedPolicy(stable, resolved.policy.policyPreset)),
   };
 }

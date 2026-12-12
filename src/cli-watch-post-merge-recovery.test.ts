@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -548,10 +548,8 @@ test('selects the merged pack stack from the managed project override, not from 
   assert.deepEqual(await held(task), ['ship-date:feature']);
 });
 
-test('does not authorize a registered pack inside the repository by its source registration alone', async (t) => {
-  const spawns = join(mkdtempSync(join(tmpdir(), 'svega-local-pack-')), 'local.log');
-  t.after(() => rmSync(dirname(spawns), { recursive: true, force: true }));
-  const task = await fixture(t, { base: {
+function localPackFiles(spawns: string): Readonly<Record<string, string>> {
+  return {
     'tools/pack/svega-pack.json': JSON.stringify({
       version: 1, id: 'local-features', name: 'local-features', scope: 'project',
       verify: {
@@ -564,7 +562,13 @@ test('does not authorize a registered pack inside the repository by its source r
       },
     }),
     'tools/pack/drive.mjs': driver,
-  } });
+  };
+}
+
+test('does not authorize a registered pack inside the repository by its source registration alone', async (t) => {
+  const spawns = join(mkdtempSync(join(tmpdir(), 'svega-local-pack-')), 'local.log');
+  t.after(() => rmSync(dirname(spawns), { recursive: true, force: true }));
+  const task = await fixture(t, { base: localPackFiles(spawns) });
   const local = join(task.repo, 'tools', 'pack');
   for (const args of [['pack', 'register', local], ['trust', 'add-source', local]]) {
     assert.equal((await task.run(args)).code, 0, args.join(' '));
@@ -633,4 +637,73 @@ test('keeps the merged package identity for managed overrides after the caller r
   assert.equal(existsSync(holdDirectory(task)), false);
   await regressed('recording', ...record);
   assert.deepEqual(await held(task), ['ship-date:feature']);
+});
+
+test('rechecks with the repository-local registered pack of the merge after the caller moves it', async (t) => {
+  const outside = mkdtempSync(join(tmpdir(), 'svega-moved-pack-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const spawns = join(outside, 'local.log');
+  const files = localPackFiles(spawns);
+  const task = await fixture(t, { base: files });
+  const local = join(task.repo, 'tools', 'pack');
+  const svega = async (...args: readonly string[]) => {
+    const result = await task.run(args);
+    assert.equal(result.code, 0, `${args.join(' ')}: ${result.stderr}`);
+  };
+  await svega('pack', 'register', local);
+  await svega('trust', 'add-source', local);
+  await svega('trust', 'approve');
+  const passes = async (state: string) => {
+    const result = await task.watch(...record);
+    assert.deepEqual(
+      [result.code, result.healthy, result.features?.status, result.holds], [0, true, 'passed', []],
+      `${state}: ${JSON.stringify(result)}`,
+    );
+    assert.deepEqual([...result.features?.selected ?? []].sort(), ['app', 'local'], state);
+  };
+  const refuses = async (state: string, reason: RegExp) => {
+    const before = existsSync(spawns) ? readFileSync(spawns, 'utf8') : '';
+    const result = await task.watch(...recheck);
+    assert.deepEqual([result.code, result.healthy, result.features?.status], [1, false, 'not-proven'], state);
+    assert.match(result.features?.reasons.join('\n') ?? '', reason, state);
+    assert.equal(existsSync(spawns) ? readFileSync(spawns, 'utf8') : '', before, state);
+  };
+
+  await passes('at the merge');
+  git(task.repo, 'mv', 'tools/pack', 'tools/renamed');
+  git(task.repo, 'commit', '-q', '-m', 'move the pack');
+  await passes('after the move');
+
+  const copy = join(outside, 'copy');
+  writeFiles(copy, Object.fromEntries(Object.entries(files).map(([path, content]) => [path.slice('tools/pack/'.length), content])));
+  symlinkSync(copy, local);
+  await passes('with a later link to an identical pack');
+  await svega('trust', 'revoke');
+  await refuses('later link without approval', /not trusted/);
+  rmSync(local);
+  await refuses('moved without approval', /not trusted/);
+
+  commit(task.repo, { '.svega.json': '{}' }, 'add repository config');
+  await svega('trust', 'approve');
+  await refuses('approval of a config the merge does not have', /not trusted/);
+  git(task.repo, 'rm', '-q', '.svega.json');
+  git(task.repo, 'commit', '-q', '-m', 'remove repository config');
+  await svega('trust', 'approve');
+  await passes('approved again');
+
+  const configDir = join(task.parent, 'home', '.config', 'svega');
+  const registry = join(configDir, 'packs.json');
+  const registered = readFileSync(registry, 'utf8');
+  const alias = join(outside, 'alias');
+  symlinkSync(task.repo, alias);
+  writeFileSync(registry, registered.replaceAll(local, join(alias, 'tools', 'pack')));
+  await svega('trust', 'add-source', `${outside}/*`);
+  await passes('registered through an alias of the repository');
+  const packs = JSON.parse(registered) as { readonly packs: readonly { readonly id: string }[] };
+  writeFileSync(registry, JSON.stringify({
+    ...packs, packs: packs.packs.map((pack) => pack.id === 'local-features' ? { ...pack, sha256: 'f'.repeat(64) } : pack),
+  }));
+  await refuses('changed pin', /SHA-256/i);
+  writeFileSync(registry, registered.replaceAll(local, join(task.repo, 'tools', 'renamed')));
+  await refuses('source that the merge does not have', /ENOENT|no such file/i);
 });
