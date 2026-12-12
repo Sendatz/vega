@@ -3,6 +3,7 @@ import type { AgentTarget, CostTier } from './agent-router.js';
 export interface ModelRunSample {
   readonly runId: string;
   readonly targetId: string;
+  readonly model?: string;
   readonly passed: boolean;
   readonly timestamp: string;
   readonly costUsd?: number;
