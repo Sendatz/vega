@@ -456,3 +456,29 @@ test('agents record-cost prices a recorded attempt and a rerun keeps the run cou
   const [summary] = JSON.parse(succeed('agents', 'economics', '--json')).economics;
   assert.deepEqual([summary.totalRuns, summary.costSampleCount, summary.totalCostUsd], [1, 1, 0.25]);
 });
+
+test('agents record-cost rejects loose or out-of-range numbers and unknown attempts without writing', (t) => {
+  const fixture = setupRepo(t);
+  const { runId, jobId, identity } = finishedJob(fixture);
+  const { run, stored } = fixture;
+  const before = stored();
+  const fails = (message: RegExp, ...args: string[]) => {
+    const result = run('agents', 'record-cost', ...args);
+    assert.equal(result.status, 1, `${args.join(' ')}\n${result.stdout}`);
+    assert.match(result.stderr, message, args.join(' '));
+  };
+
+  const huge = '9'.repeat(400);
+  const vanishing = `0.${'0'.repeat(400)}1`;
+  for (const cost of ['', ' ', ' 1', '1 ', '1e3', '0x10', '.5', '1.', '+1', '-1', 'NaN', 'Infinity', huge, vanishing]) {
+    fails(/--cost-usd/, ...identity, `--cost-usd=${cost}`);
+  }
+  for (const attempt of ['0', '', ' 1', '1.0', '1e0', '-1', huge]) {
+    fails(/--attempt/, '--run-id', runId, '--job-id', jobId, `--attempt=${attempt}`, '--cost-usd', '1');
+  }
+  fails(/--run-id is required/, '--job-id', jobId, '--attempt', '1', '--cost-usd', '1');
+  fails(/--job-id is required/, '--run-id', runId, '--job-id', ' ', '--attempt', '1', '--cost-usd', '1');
+  fails(/No economics sample/, '--run-id', runId, '--job-id', jobId, '--attempt', '2', '--cost-usd', '1');
+
+  assert.deepEqual(stored(), before);
+});
