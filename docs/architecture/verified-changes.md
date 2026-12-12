@@ -185,7 +185,7 @@ A driver's `start` command must stay in the foreground, inside the process group
 
 ### Script
 
-Save the script outside every checkout and run it with the checkout as the working directory. `TRUNK_REF` (`refs/remotes/origin/<branch>`, for example `refs/remotes/origin/main`), `PR_REPOSITORY_URL`, `VERIFIER_ID` and `VEGA_ENFORCE` are names this script chooses; set them in the trusted job definition. `PR_REPOSITORY_URL` is the repository that holds the pull request. The `SVEGA_*` and `XDG_CONFIG_HOME` variables are read by `svega`. The script fetches that one branch from `origin` and pins the fetched commit for the rest of the job. It does not read or update the tracking ref, so a narrow `remote.origin.fetch` cannot leave it on an old trunk. An invalid `TRUNK_REF`, a missing branch or a failed fetch stops the job. The fetch writes `FETCH_HEAD`; nothing in the script writes to a remote.
+Save the script outside every checkout and run it with the checkout as the working directory. `TRUNK_REF` (a full ref, for example `refs/remotes/origin/main`), `PR_REPOSITORY_URL`, `VERIFIER_ID` and `VEGA_ENFORCE` are names this script chooses; set them in the trusted job definition. `PR_REPOSITORY_URL` is the repository that holds the pull request. The `SVEGA_*` and `XDG_CONFIG_HOME` variables are read by `svega`. The script fetches that one trunk branch from `origin` and pins the fetched commit for the rest of the job. It does not read or update the tracking ref, so a narrow `remote.origin.fetch` cannot leave it on an old trunk. An invalid `TRUNK_REF`, a missing branch or a failed fetch stops the job. The fetch writes `FETCH_HEAD`; nothing in the script writes to a remote.
 
 ```bash
 #!/usr/bin/env bash
@@ -207,7 +207,7 @@ assert_live_head() {
 
 case "$TRUNK_REF" in
   refs/remotes/origin/*) branch="${TRUNK_REF#refs/remotes/origin/}" ;;
-  *) echo "TRUNK_REF must be refs/remotes/origin/<branch>." >&2; exit 1 ;;
+  *) echo "TRUNK_REF must be a full refs/remotes/origin/ ref." >&2; exit 1 ;;
 esac
 git check-ref-format "refs/heads/$branch"
 git fetch --quiet --no-tags --refmap= origin "refs/heads/$branch"
@@ -252,7 +252,7 @@ The audit draw depends only on the candidate tree and the required feature ids, 
 
 Evidence names the head, base, trunk commit, merged candidate tree and a digest of the policy, opt-in list, audit percent and verifier list. A change to any of them needs new evidence: run `verify-features` again. Feature evidence is never carried to a new head.
 
-A review can be. When the new head has the same patch ID, delta fingerprint and review policy, such as after an empty commit, `pr check-review` accepts the earlier passing review and reports `carriedByPatchId: true`. `verify-features` and the gates accept it too, but `verify-features` must still observe the new head. Otherwise record a new independent review.
+A manual review check can carry. When the new head has the same patch ID, delta fingerprint and review policy, such as after an empty commit, `pr check-review` accepts the earlier passing review and reports `carriedByPatchId: true`, and `pr check-merge` without an unattended flag accepts it too. `verify-features`, `check-features` and unattended merge checks do not: the event head must be the reviewed commit, so record a new independent review of the new head.
 
 When the head moves, stop the old job and start a new one from the new event, after the new head is reviewed. Do not edit `SVEGA_PR_HEAD_SHA` to match a newer checkout. When only trunk moves, run the script again with the same event values; it pins the new trunk and merge base and issues new evidence.
 
@@ -274,7 +274,7 @@ Where a merge queue builds a merge-group commit, verify and enforce against the 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-: "${SVEGA_PR_NUMBER:?}" "${MERGE_GROUP_BASE_SHA:?}" "${MERGE_GROUP_SHA:?}"
+: "${SVEGA_PR_NUMBER:?}" "${SVEGA_PR_HEAD_SHA:?}" "${MERGE_GROUP_BASE_SHA:?}" "${MERGE_GROUP_SHA:?}"
 if ! decision="$(svega pr check-features --pr "$SVEGA_PR_NUMBER" --mode enforce --trunk "$MERGE_GROUP_BASE_SHA" --json)"; then
   printf '%s\n' "$decision" >&2
   exit 1
