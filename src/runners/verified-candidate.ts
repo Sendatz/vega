@@ -140,7 +140,7 @@ async function planSelection(candidate: Candidate, options: VerifiedCandidateOpt
   if (options.featureMap.length === 0) reasons.push('No feature map is defined.');
   if (paths.length === 0) reasons.push('The candidate changes no paths.');
   if (uncoveredPaths.length > 0) reasons.push(`No required feature covers: ${uncoveredPaths.join(', ')}`);
-  if (!selected.every((entry) => touches(entry, checkout))) {
+  if (!selected.every((entry) => touches(entry, checkout) && touches(entry, reviewed))) {
     reasons.push('Required features differ between the reviewed change and the candidate checkout.');
   }
   if (new Set(requiredFeatures).size !== requiredFeatures.length) reasons.push('A required feature id is listed more than once.');
