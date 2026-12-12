@@ -356,3 +356,153 @@ done
 svega pr list-holds
 svega pr check-merge --pr 1 --risk-auto --trunk fixture-trunk
 ```
+
+## Evaluate and maintain
+
+### Architecture, custom checks, corrections and jobs
+
+Run the setup block, then this block in the same fresh shell.
+
+```sh
+git init -q -b main "$DEMO/audit" && cd "$DEMO/audit"
+commit() { git add -A && git -c user.name=fixture -c user.email=fixture@example.invalid commit -q "$@"; }
+mkdir -p src/core src/app
+printf 'export const oldApi = 1;\nexport const newApi = 2;\n' > src/core/api.ts
+printf "import { newApi } from '../core/api.js';\nexport const main = newApi;\n" > src/app/main.ts
+commit -m base
+cat > "$DEMO/architecture.json" <<'JSON'
+{
+  "modules": [
+    { "id": "core", "root": "src/core", "allow": [] },
+    { "id": "app", "root": "src/app", "allow": ["core"] }
+  ],
+  "retired": [{ "module": "core", "export": "oldApi", "replacement": "newApi" }]
+}
+JSON
+svega audit-architecture --base main --policy "$DEMO/architecture.json"
+git switch -q -c change
+printf "import { oldApi } from '../core/api.js';\nexport const legacy = oldApi;\n" > src/app/legacy.ts
+commit -m 'use retired api'
+! svega audit-architecture --base main --policy "$DEMO/architecture.json"
+
+mkdir "$DEMO/checks"
+cat > "$DEMO/checks/svega-pack.json" <<'JSON'
+{
+  "version": 1,
+  "id": "checks-demo",
+  "name": "checks demo",
+  "scope": "project",
+  "checks": [{ "id": "no-legacy-file", "command": "test ! -e src/app/legacy.ts", "tool": "custom", "parser": "exit-code" }]
+}
+JSON
+svega pack register "$DEMO/checks" --trust
+! svega check --base main
+svega pack unregister checks-demo
+
+for n in 1 2; do
+  printf '// fix %s\n' "$n" >> src/core/api.ts
+  commit -m "fix: retired api came back $n" -m 'Invariant: core-api/use-new-api
+Feature: core-api'
+done
+svega pack find-recurring-issues --min-occurrences 2 --format markdown
+
+cat > "$DEMO/tasks.json" <<'JSON'
+[
+  { "id": "a", "ownedPaths": ["src/core"] },
+  { "id": "b", "ownedPaths": ["src/app"] },
+  { "id": "c", "ownedPaths": ["src/core/api.ts"] }
+]
+JSON
+svega task plan-waves --tasks "$DEMO/tasks.json"
+svega agents economics
+cd "$DEMO/checkout"
+```
+
+| Step | What it shows |
+| --- | --- |
+| `audit-architecture` | The policy is a declarative file outside the repository. It blocks new forbidden imports and imports of a retired export. Findings already on the base do not block. Proposals are advisory. It does not edit files. |
+| Custom check | A command from a trusted rule set runs in `svega check`. Trust it only if you would run the command yourself. |
+| Correction replay | `Invariant:`, `Feature:` and `Repro:` commit trailers group repeated fixes. Each cause reports a replay of its detectors against tracked files; `inconclusive` means the rule was not shown to catch the mistake. The replay is a heuristic. |
+| `task plan-waves` | Splits tasks with overlapping `ownedPaths` or a `dependsOn` order into waves. It reads only those two fields. |
+
+`job-run run --jobs <file>` also separates jobs that share a `features` or `resources` name. It starts coding-tool processes, so it is not part of this fixture:
+
+```json
+{
+  "jobs": [
+    { "id": "api", "role": "builder", "prompt": "change the api", "ownedPaths": ["src/core"], "features": ["core-api"] },
+    { "id": "app", "role": "builder", "prompt": "change the app", "ownedPaths": ["src/app"], "features": ["core-api"] },
+    { "id": "db", "role": "builder", "prompt": "change the db", "ownedPaths": ["db"], "resources": ["test-db"] }
+  ]
+}
+```
+
+### Cost and model records
+
+| Record | Command |
+| --- | --- |
+| Review metrics | `svega pr record-review ... --model <name> --cost <usd> --attempts <n> --duration-ms <ms>` |
+| Measured cost of a `job-run` attempt | `svega agents record-cost --run-id <id> --job-id <id> --attempt <n> --cost-usd <usd>` |
+| Summary by coding tool and model | `svega agents economics` |
+
+A model name is what the configuration or `--model` says; Vega does not confirm it with the provider. Spend that was not recorded is reported as unknown or partial. Do not enter 0 for it.
+
+### Four-arm comparison
+
+`agents compare` summarizes results you supply; it runs no model. This generator writes a synthetic input with four arms, the same task, base and repeat set in each, and one observation window. Run it after the setup block.
+
+```sh
+node -e '
+const { execFileSync } = require("node:child_process");
+const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+const models = { low: "synthetic-low", reference: "synthetic-reference" };
+const trials = [];
+for (const [priceTier, model] of Object.entries(models))
+  for (const gate of ["legacy", "hardened"])
+    for (const taskId of ["future-case-1", "future-case-2"])
+      for (const repeat of [1, 2])
+        trials.push({
+          taskId, baseSha, repeat, model, priceTier, gate, observationDays: 7,
+          attempts: [{ implementationUsd: 1, verificationUsd: 0.1, ciUsd: null, humanMinutes: 3, firstFeedbackMs: 750 }],
+          accepted: true, heldOutPassed: true, regressed: false,
+        });
+require("node:fs").writeFileSync(process.argv[1], JSON.stringify({ trials }, null, 2));
+' "$DEMO/synthetic-input.json"
+svega agents compare --input "$DEMO/synthetic-input.json" --json
+```
+
+The numbers are invented and `ciUsd` is `null`, so `totalUsd` and `costPerSuccessUsd` are `null`.
+
+For a real comparison, write this down before the first trial:
+
+| Item | Rule |
+| --- | --- |
+| Future cases | Choose them before any run. Withhold them and their checks from builders, reviewers and policy authors. |
+| Excluded | Development fixtures: `examples/`, repository test fixtures, synthetic inputs and the `vega-replay` cases. |
+| Success | `accepted`, `heldOutPassed` and not `regressed` within `observationDays`. |
+| Failure | Report `wrongAccepts` (accepted, then held-out failure or regression) and `wrongRejects`. |
+| Intervention | Count every person's minutes in `humanMinutes`. |
+| Cost | Include retries and failed trials. Leave unknown values `null`. |
+| Promote `hardened` | A starting rule: no more wrong accepts or regressions than `legacy`, and known cost per success and human minutes within a limit you set in advance. |
+| Stop | A starting rule: stop on a wrong accept that reaches trunk, a leaked key, a changed held-out case, or spend above your limit. |
+
+The command computes summaries only. It does not decide promotion, and a few trials do not establish a general difference.
+
+### Replay, tests and models
+
+These run from a clone of this repository, not from the npm package.
+
+```text
+node scripts/vega-replay.mjs
+```
+
+[`scripts/vega-replay.mjs`](../../scripts/vega-replay.mjs) takes no arguments, works offline and needs the full Git history: a shallow clone reports `missing`. It checks that three earlier defects fail their later tests and that the fixes pass them. It is not a performance measure, and its cases cannot serve as held-out tests.
+
+```text
+npm run build
+node --test dist/cli-verify-features.test.js dist/cli-watch-post-merge-recovery.test.js dist/cli-compare.test.js \
+  dist/cli-architecture.test.js dist/cli-plan-waves.test.js dist/cli-mission-schedule.test.js dist/cli-economics.test.js
+node bin/svega check-model --dir formal --all --verify-mutants
+```
+
+CLI tests are the `src/cli-*.test.ts` files. [`formal/manifest.json`](../../formal/manifest.json) lists each model's invariant, bound, positive witness test and covered files; `*.broken.qnt` files are variants that must produce a counterexample. A model explores a bounded abstraction. It does not prove the TypeScript, the filesystem, Git or GitHub behavior. `check-model` needs Quint and its verifier's Java runtime.
