@@ -368,3 +368,27 @@ test('does not count an empty nested Node 22 spec suite named like a file as a f
   assert.equal(node22(...emptyOnly, ...totals('ℹ', 0, 2, 0, 0)), 'not-run');
   assert.equal(node22(...emptyOnly, ...fileLoad, ...totals('ℹ', 1, 2, 1, 0)), 'unknown');
 });
+
+test('counts a passing Node 22 spec parent test only when its report has no suites', () => {
+  const parent = (closer = '✔ /health (0.478ms)') => ['▶ /health', '  ﹣ optional (0.199ms) # SKIP', closer];
+  const fileLoad = ['✔ load.mjs (19.4ms)'];
+  const counts = totals('ℹ', 2, 0, 1, 1);
+  const withoutSuites = counts.filter((line) => !line.startsWith('ℹ suites'));
+  const withSuiteLines = (...suites: readonly string[]) =>
+    counts.flatMap((line) => (line.startsWith('ℹ suites') ? suites : [line]));
+  const emptySuite = ['✔ arithmetic (0.2ms)', ...totals('ℹ', 0, 1, 0, 0)];
+
+  assert.equal(node22(...parent(), ...counts), 'success');
+  assert.equal(node22(...parent(), ...fileLoad, ...totals('ℹ', 3, 0, 2, 1)), 'success');
+  assert.equal(node22(...parent(), ...withoutSuites), 'unknown');
+  assert.equal(node22(...parent(), ...totals('ℹ', 2, 1, 1, 1)), 'unknown');
+  assert.equal(node22(...parent(), ...withSuiteLines('ℹ suites 0', 'ℹ suites 0')), 'unknown');
+  assert.equal(node22(...parent(), ...withSuiteLines('ℹ suites 1', 'ℹ suites 0')), 'unknown');
+  assert.equal(node22(...parent(), ...withSuiteLines('ℹ suites none')), 'unknown');
+  assert.equal(node22(...parent('✔ /health (0.443ms) # TODO'), ...counts), 'unknown');
+  assert.equal(node22(...parent('✔ routes.mjs (0.4ms)'), ...counts), 'unknown');
+  assert.equal(node22(...parent(), ...totals('ℹ', 1, 0, 0, 1)), 'skipped');
+  assert.equal(node22(...fileLoad, ...totals('ℹ', 1, 0, 1, 0)), 'unknown');
+  assert.equal(node22(...parent(), ...totals('ℹ', 2, 1, 1, 1), ...fileLoad, ...totals('ℹ', 2, 0, 1, 1)), 'unknown');
+  assert.equal(node22(...emptySuite, ...parent(), ...counts), 'unknown');
+});
