@@ -52,7 +52,7 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
-import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
+import { assessLandedChecks, evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
@@ -2988,19 +2988,13 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const releaseChecks = args.list('release-check');
   const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
   if (overlap.length > 0) throw new Error(`--release-check must not repeat --expected-check: ${[...new Set(overlap)].join(', ')}`);
-  const recheck = args.flag('recheck-features');
+  if (args.flag('recheck-features')) return recheckPostMerge(args, { prNumber, expectedChecks, releaseChecks });
   const cwd = await repoRoot(args.cwd);
-  const executor = makeGhExecutor(withoutReceiptSigningKeys(args.env));
+  const executor = makeGhExecutor(args.env);
   const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
-  const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json',
-    recheck ? 'state,mergeCommit,baseRefName,changedFiles' : 'state,mergeCommit,baseRefName'));
+  const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'state,mergeCommit,baseRefName'));
   if (!isRecord(pr) || typeof pr.state !== 'string') throw new Error('GitHub returned a malformed pull request');
   const mergeCommitSha = isRecord(pr.mergeCommit) ? pr.mergeCommit.oid : undefined;
-  if (recheck && pr.state === 'MERGED' && (typeof mergeCommitSha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(mergeCommitSha))) {
-    const summary = `PR #${prNumber} is merged but GitHub reports no merge commit; nothing is proven.`;
-    args.print({ prNumber, status: 'not-proven', summary }, summary);
-    return 1;
-  }
   if (pr.state !== 'MERGED' || typeof mergeCommitSha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(mergeCommitSha)) {
     const summary = `PR #${prNumber} is not merged yet (state: ${pr.state}).`;
     args.print({ prNumber, status: 'pending', summary }, summary);
@@ -3019,26 +3013,113 @@ async function watchPostMerge(args: Invocation): Promise<number> {
     ...(releaseChecks.length > 0 ? { releaseChecks } : {}),
   });
   const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
-  const failed = verdict.status === 'revert-recommended' || verdict.status === 'investigate-release';
-  if (!recheck) {
-    args.print({ prNumber, mergeCommitSha, branch, verdict }, `${verdict.summary}${revert}`);
-    return failed ? 1 : 0;
-  }
-  const features = await recheckMergedFeatures(args, mergeCommitSha, pr.changedFiles);
-  args.print(
-    { prNumber, mergeCommitSha, branch, verdict, features },
-    [`${verdict.summary}${revert}`, `Features: ${features.status}`, ...features.reasons].join('\n'),
-  );
-  return failed || features.status !== 'passed' ? 1 : 0;
+  args.print({ prNumber, mergeCommitSha, branch, verdict }, `${verdict.summary}${revert}`);
+  return verdict.status === 'revert-recommended' || verdict.status === 'investigate-release' ? 1 : 0;
 }
 
-async function recheckMergedFeatures(args: Invocation, mergeCommitSha: string, changedFiles: unknown): Promise<LandedRecheck> {
+interface WatchRequest {
+  readonly prNumber: number;
+  readonly expectedChecks: readonly string[];
+  readonly releaseChecks: readonly string[];
+}
+
+type Gh = (...ghArgs: string[]) => Promise<string>;
+
+type Landing =
+  | { readonly kind: 'open'; readonly state: string }
+  | { readonly kind: 'unknown'; readonly reason: string }
+  | {
+      readonly kind: 'merged'; readonly mergeCommitSha: string;
+      readonly branch: string | undefined; readonly changedFiles: number | undefined;
+    };
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function readLanding(gh: Gh, prNumber: number): Promise<Landing> {
+  try {
+    const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'state,mergeCommit,baseRefName,changedFiles'));
+    if (!isRecord(pr) || typeof pr.state !== 'string') return { kind: 'unknown', reason: 'GitHub returned a malformed pull request.' };
+    if (pr.state === 'OPEN' || pr.state === 'CLOSED') return { kind: 'open', state: pr.state };
+    if (pr.state !== 'MERGED') return { kind: 'unknown', reason: `GitHub returned an unknown pull request state: ${pr.state}` };
+    const oid = isRecord(pr.mergeCommit) ? pr.mergeCommit.oid : undefined;
+    if (typeof oid !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(oid)) {
+      return { kind: 'unknown', reason: 'The pull request is merged but GitHub reports no merge commit.' };
+    }
+    return {
+      kind: 'merged', mergeCommitSha: oid.toLowerCase(),
+      branch: typeof pr.baseRefName === 'string' && pr.baseRefName.trim() !== '' ? pr.baseRefName : undefined,
+      changedFiles: typeof pr.changedFiles === 'number' ? pr.changedFiles : undefined,
+    };
+  } catch (error) {
+    return { kind: 'unknown', reason: `Could not read the pull request: ${errorText(error)}` };
+  }
+}
+
+async function readCheckRuns(
+  gh: Gh, mergeCommitSha: string,
+): Promise<{ readonly checks: readonly PostMergeCheckRun[]; readonly problems: string[] }> {
+  try {
+    const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
+    if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string') throw new Error('GitHub returned a repository without a name');
+    const checks = parseCheckRunPages(await gh(
+      'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${mergeCommitSha}/check-runs`, '--jq', '[.check_runs[] | {name, status, conclusion}]',
+    ));
+    return { checks, problems: [] };
+  } catch (error) {
+    return { checks: [], problems: [`Could not read the check runs: ${errorText(error)}`] };
+  }
+}
+
+async function recheckPostMerge(args: Invocation, { prNumber, expectedChecks, releaseChecks }: WatchRequest): Promise<number> {
+  const cwd = await repoRoot(args.cwd);
+  const executor = makeGhExecutor(withoutReceiptSigningKeys(args.env));
+  const gh: Gh = async (...ghArgs) => (await executor('gh', ghArgs, { cwd })).stdout;
+  const landing = await readLanding(gh, prNumber);
+  if (landing.kind === 'open') {
+    const summary = `PR #${prNumber} is not merged yet (state: ${landing.state}).`;
+    args.print({ prNumber, status: 'pending', summary }, summary);
+    return 0;
+  }
+  if (landing.kind === 'unknown') {
+    args.print({ prNumber, status: 'not-proven', healthy: false, summary: landing.reason }, landing.reason);
+    return 1;
+  }
+  const { mergeCommitSha, branch, changedFiles } = landing;
+  const { checks, problems } = await readCheckRuns(gh, mergeCommitSha);
+  if (branch === undefined) problems.push('GitHub returned a pull request without a base branch.');
+  const assessed = assessLandedChecks({ checks, expectedChecks, releaseChecks });
+  const ci = problems.length > 0 && assessed.ci.status === 'passed' ? { ...assessed.ci, status: 'not-proven' as const } : assessed.ci;
+  const { release } = assessed;
+  const observed = evaluatePostMergeWatch({
+    mergeCommitSha, prNumber, branch: branch ?? 'unknown', checks, expectedChecks, releaseChecks,
+  });
+  const checksProven = ci.status === 'passed' && (release.status === 'passed' || release.status === 'not-required');
+  const verdict = observed.status === 'healthy' && !checksProven
+    ? { ...observed, status: 'pending' as const, summary: `PR #${prNumber}: required checks are not proven` }
+    : observed;
+  const features = await recheckMergedFeatures(args, mergeCommitSha, changedFiles);
+  const healthy = verdict.status === 'healthy' && checksProven && features.status === 'passed';
+  const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
+  args.print(
+    { prNumber, mergeCommitSha, branch, healthy, verdict, ci, release, features, problems },
+    [
+      `${verdict.summary}${revert}`, `CI: ${ci.status}`, `Release: ${release.status}`, `Features: ${features.status}`,
+      ...problems, ...features.reasons,
+    ].join('\n'),
+  );
+  return healthy ? 0 : 1;
+}
+
+async function recheckMergedFeatures(
+  args: Invocation, mergeCommitSha: string, changedFileCount: number | undefined,
+): Promise<LandedRecheck> {
   const { root, evidenceDir } = await autopilotState(args);
   const cacheRoot = join(dirname(evidenceDir), 'post-merge');
   await assertOutsideWorktree(root, cacheRoot);
   return recheckLandedFeatures({
-    repoRoot: root, cacheRoot, mergeCommitSha: mergeCommitSha.toLowerCase(),
-    changedFileCount: typeof changedFiles === 'number' ? changedFiles : undefined,
+    repoRoot: root, cacheRoot, mergeCommitSha, changedFileCount,
     loadPolicy: (tree) => landedPolicy(args, root, tree),
   });
 }
