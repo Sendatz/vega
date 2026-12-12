@@ -206,7 +206,9 @@ The audit draw depends only on the candidate tree and the required feature ids, 
 
 ### Head and trunk drift
 
-Evidence names the head, base, trunk commit, merged candidate tree and a digest of the policy, opt-in list, audit percent and verifier list. A change to any of them needs new evidence: run `verify-features` again. A new head also needs a new review.
+Evidence names the head, base, trunk commit, merged candidate tree and a digest of the policy, opt-in list, audit percent and verifier list. A change to any of them needs new evidence: run `verify-features` again. Feature evidence is never carried to a new head.
+
+A review can be. When the new head has the same patch ID, delta fingerprint and review policy, such as after an empty commit, `pr check-review` accepts the earlier passing review and reports `carriedByPatchId: true`. `verify-features` and the gates accept it too, but `verify-features` must still observe the new head. Otherwise record a new independent review.
 
 | Failure | Action |
 | --- | --- |
