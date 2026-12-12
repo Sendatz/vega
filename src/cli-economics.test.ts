@@ -477,3 +477,25 @@ test('agents record-cost flags are rejected everywhere else, before or after the
     assert.match(result.stderr, new RegExp(`Unknown option '${extra[0]}'`));
   }
 });
+
+test('concurrent agents record-cost writers wait for the store lock and only one amount wins', async (t) => {
+  const fixture = setupRepo(t);
+  const { identity } = finishedJob(fixture);
+  const { repo, env, start, stored } = fixture;
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
+  const lock = await acquireLock(join(env.SVEGA_CACHE_DIR ?? '', 'locks'), `economics-${repoId}`);
+  let pending;
+  try {
+    pending = Promise.all(['0.25', '0.75'].map((cost) => start('agents', 'record-cost', ...identity, '--cost-usd', cost)));
+    await delay(2_000);
+    assert.equal(stored().length, 1);
+  } finally {
+    await releaseLock(lock);
+  }
+
+  const results = await pending;
+  assert.deepEqual(results.map(({ status }) => status).sort(), [0, 1]);
+  assert.match(results.map(({ stderr }) => stderr).join(''), /already has a different cost/);
+  assert.equal(stored().length, 2);
+});
