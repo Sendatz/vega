@@ -178,9 +178,12 @@ function specPassingPoint(lines: readonly string[], index: number, namesFile: Na
   const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
   if (match === null) return undefined;
   const [, indent, text = ''] = match;
-  const name = text.replace(/^(.*) \([^()]*ms\)(?=$| #)/, '$1');
+  const record = /^(.*) \(\d+(?:\.\d+)?ms\)( #.*)?$/.exec(text);
+  if (record === null) return undefined;
+  const [, title = '', directive] = record;
+  const name = `${title}${directive ?? ''}`;
   const namesTopLevelFile = indent === '' ? (entry: string) => namesReportedFile(namesFile, entry) : () => false;
-  if (/ \([^()]*ms\)$/.test(text) && namesTopLevelFile(name)) return 'file-load';
+  if (directive === undefined && namesTopLevelFile(name)) return 'file-load';
   const point = passingPoint(name, namesTopLevelFile);
   // Node reports a file without tests only as a top-level point.
   return point === 'file-load' && indent !== '' ? undefined : point;
@@ -201,8 +204,8 @@ function specCloserIndexes(lines: readonly string[]): ReadonlySet<number> {
       open.push({ indent, name: text, hasChild: false });
       return;
     }
-    const name = text.replace(/ \([^()]*ms\)(?: #.*)?$/, '');
-    if (top?.hasChild !== true || top.indent !== indent || top.name !== name) return;
+    if (top?.hasChild !== true || top.indent !== indent || !text.startsWith(top.name)
+      || !/^ \(\d+(?:\.\d+)?ms\)(?: #.*)?$/.test(text.slice(top.name.length))) return;
     open.pop();
     closers.add(index);
   });

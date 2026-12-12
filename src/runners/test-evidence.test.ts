@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -469,5 +470,60 @@ test('reads a top-level Node 22 spec file load name before its directive-like te
     const counts = ['ℹ tests 2', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 1'];
     assert.equal(specStatusWithFiles(context, [], [marked, ...counts]), 'unknown', directive);
     assert.equal(specStatusWithFiles(context, [`later # ${directive}`], ['✔ /health (0.2ms)', marked, ...counts]), 'success', directive);
+  }
+});
+
+test('requires a numeric duration to complete a Node 22 spec point', () => {
+  const statusOfPoint = (...lines: readonly string[]) => node22(...lines, ...totals('ℹ', 1, 0, 1, 0));
+  for (const lines of [['✔ x', ' (12.3ms)'], ['✔ /health'], ['✔ /health (soon ms)'], ['✔ /health (1ms) trailing']]) {
+    assert.equal(statusOfPoint(...lines), 'unknown', lines.join('\n'));
+  }
+  for (const line of ['✔ /health (2ms)', '✔ /health (0.25ms)', '✔ /health (0.25ms) # reason']) {
+    assert.equal(statusOfPoint(line), 'success', line);
+  }
+});
+
+const suiteFile = (name: string, child: string) =>
+  `const { describe, it } = require('node:test'); describe(${JSON.stringify(name)}, () => { ${child} });`;
+const passingChild = "it('/health', () => {});";
+const skippedChild = "it.skip('pending', () => {});";
+
+const realSpecRun = (context: TestContext, files: Readonly<Record<string, string>>) => {
+  const root = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [name, contents] of Object.entries(files)) writeFileSync(join(root, name), contents);
+  return (...args: readonly string[]) => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, ['--test', '--test-reporter', 'spec', ...args], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    });
+    assert.equal(status, 0, stdout + stderr);
+    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } }).status;
+  };
+};
+
+test('does not count the first line of a Node 22 spec file load name split by a line feed', (context) => {
+  const run = realSpecRun(context, { 'x\n': '', 'health.cjs': suiteFile('routes', passingChild) });
+  assert.equal(run('x\n'), 'unknown');
+  assert.equal(run('x\n', 'health.cjs'), 'success');
+});
+
+test('closes a Node 22 spec suite by its complete name', () => {
+  const name = ' plain (1ms) # sample ';
+  const report = (child: string, directive = '') => [`▶ ${name}`, `  ${child}`, `✔ ${name} (0.5ms)${directive}`];
+  const passing = '✔ /health (0.2ms)';
+  assert.equal(node22(...report(passing), ...totals('ℹ', 1, 1, 1, 0)), 'success');
+  assert.equal(node22(...report(passing, ' # TODO'), ...totals('ℹ', 1, 1, 1, 0)), 'success');
+  assert.equal(node22(...report('﹣ pending (0.1ms) # SKIP'), ...totals('ℹ', 1, 1, 0, 1)), 'skipped');
+});
+
+test('tells a decorated Node 22 spec suite from the file load sharing its name', (context) => {
+  const names = [' plain (1ms) # sample ', ' empty '];
+  for (const name of names) {
+    const run = realSpecRun(context, {
+      [name]: '', 'passing.cjs': suiteFile(name, passingChild), 'skipped.cjs': suiteFile(name, skippedChild),
+    });
+    assert.equal(run(name), 'unknown', name);
+    assert.equal(run(name, 'passing.cjs'), 'success', name);
+    assert.equal(run(name, 'skipped.cjs'), 'unknown', name);
   }
 });
