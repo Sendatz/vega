@@ -580,3 +580,27 @@ test('does not authorize a registered pack inside the repository by its source r
   assert.deepEqual([approved.code, approved.features?.status], [0, 'passed'], JSON.stringify(approved));
   assert.equal(readFileSync(spawns, 'utf8').trim(), `local ${task.mergeSha}`);
 });
+
+test('keeps missing-revision incidents of different pull requests separate', async (t) => {
+  const task = await fixture(t);
+  task.setGh({ pr: { mergeCommit: null } });
+  const watch = async (number: string) => {
+    const result = await task.run(['pr', 'watch-post-merge', number, ...record, '--json']);
+    return { code: result.code, ...(JSON.parse(result.stdout) as Report) };
+  };
+  const first = await watch('42');
+  const second = await watch('43');
+  const [held42] = first.holds ?? [];
+  const [held43] = second.holds ?? [];
+  assert.ok(held42 && held43);
+  assert.notEqual(held42.id, held43.id);
+  assert.deepEqual(await held(task), ['*:missing-proof', '*:missing-proof']);
+
+  await resolveAutomationHold(holdDirectory(task), held42.id, 'root', 'operator verified PR 42');
+  const replayed = await watch('43');
+
+  assert.deepEqual([replayed.code, replayed.holds, replayed.holdErrors], [1, second.holds, []]);
+  assert.deepEqual((await listAutomationHolds(holdDirectory(task))).map(({ id }) => id), [held43.id]);
+  const resolved = await watch('42');
+  assert.match(resolved.holdErrors?.join('\n') ?? '', /already resolved/);
+});
