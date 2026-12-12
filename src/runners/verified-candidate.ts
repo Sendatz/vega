@@ -64,6 +64,16 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function decodeStored(bytes: Uint8Array, ref: string): string {
+  try {
+    return strictUtf8.decode(bytes);
+  } catch {
+    throw new Error(`Stored evidence is not valid UTF-8: ${ref}`);
+  }
+}
+
 function sha256(value: Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -319,6 +329,10 @@ async function readBlob(directory: string, ref: unknown): Promise<Buffer> {
   return bytes;
 }
 
+async function readText(directory: string, ref: unknown): Promise<string> {
+  return decodeStored(await readBlob(directory, ref), String(ref));
+}
+
 function malformed(): Error {
   return new Error('Stored receipt is malformed.');
 }
@@ -344,7 +358,7 @@ async function loadRecord(directory: string, value: unknown, plan: Plan): Promis
     ...(requirement.scenario === undefined ? {} : { scenario: requirement.scenario }),
     expected: requirement.expected,
     command: requirement.command,
-    observed: (await readBlob(directory, value['observed'])).toString('utf8'),
+    observed: await readText(directory, value['observed']),
     exitCode, stdoutSha256, stderrSha256,
     artifacts: await Promise.all(artifacts.map((artifact) => loadArtifact(directory, artifact))),
   };
@@ -363,7 +377,7 @@ function parseBundle(raw: string): { readonly receipt: unknown; readonly observa
 
 async function reload(candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions): Promise<Outcome> {
   const directory = await receiptDirectory(options);
-  const bundle = parseBundle((await readStored(directory, 'receipt.json')).toString('utf8'));
+  const bundle = parseBundle(decodeStored(await readStored(directory, 'receipt.json'), 'receipt.json'));
   const records = await Promise.all(bundle.observations.map((value) => loadRecord(directory, value, plan)));
   const verification = verifyFeatureReceipt(bundle.receipt, expectationOf(candidate, plan, options, records));
   return verification.valid

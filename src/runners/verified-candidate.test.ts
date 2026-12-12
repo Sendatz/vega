@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -334,6 +335,48 @@ test('G4b rejects altered, missing, malformed, or redirected stored bytes', asyn
   await symlink(join(parent, 'moved'), directory);
   assert.ok((await readdir(directory)).includes('receipt.json'));
   await rejected(/regular file inside the cache/);
+});
+
+test('O2 reloads a legitimate replacement character and rejects bytes that only decode to one', async () => {
+  const { options, driver, feature, spawnLog } = await fixture();
+  const named = {
+    ...options,
+    featureMap: [{ ...feature, scenario: 'app \uFFFD starts' }],
+    drivers: [{ ...driver, envTemplate: { SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed","label":"\uFFFD"}' } }],
+    signingKey,
+  };
+  const script = join(dirname(spawnLog), 'driver.mjs');
+  await writeFile(script, driverScript.replace('extra: true', "extra: true, label: '\\uFFFD'"));
+  const result = await issueVerifiedCandidate(named);
+  assert.deepEqual(result.reasons, []);
+  assert.deepEqual(await checkVerifiedCandidate(named), result);
+
+  const receiptPath = result.receiptPath ?? '';
+  const directory = dirname(receiptPath);
+  const original = await readFile(receiptPath);
+  const stored = JSON.parse(original.toString('utf8')) as { observations: { observed: string }[] };
+  const [observation] = stored.observations;
+  assert.ok(observation);
+  const replacement = Buffer.from('\uFFFD');
+  const corrupt = (bytes: Buffer): Buffer => {
+    const at = bytes.indexOf(replacement);
+    assert.ok(at >= 0);
+    return Buffer.concat([bytes.subarray(0, at), Buffer.from([0xff]), bytes.subarray(at + replacement.length)]);
+  };
+  const bom = (bytes: Buffer): Buffer => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bytes]);
+  const observed = await readFile(join(directory, observation.observed));
+  for (const [change, reason] of [[corrupt, /not valid UTF-8/], [bom, /did not produce/]] as const) {
+    const bytes = change(observed);
+    const ref = `blobs/${createHash('sha256').update(bytes).digest('hex')}`;
+    await writeFile(join(directory, ref), bytes);
+    observation.observed = ref;
+    await writeFile(receiptPath, JSON.stringify(stored));
+    assert.match((await checkVerifiedCandidate(named)).reasons.join('\n'), reason);
+  }
+  for (const [change, reason] of [[corrupt, /not valid UTF-8/], [bom, /malformed/]] as const) {
+    await writeFile(receiptPath, change(original));
+    assert.match((await checkVerifiedCandidate(named)).reasons.join('\n'), reason);
+  }
 });
 
 const approvedBefore = '{"state":"broken","extra":true}';
