@@ -1,3 +1,5 @@
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { TestExecutionEvidence, TestExecutionFormat } from '../types.js';
 
 export interface TestExecutionInput {
@@ -5,7 +7,18 @@ export interface TestExecutionInput {
   readonly stdout: string;
   readonly stderr: string;
   readonly startupFailure?: string;
+  readonly workspace?: TestWorkspace;
 }
+
+export interface TestWorkspace {
+  readonly cwd: string;
+  readonly root: string;
+}
+
+type NamesFile = (name: string) => boolean;
+
+const MAX_FILE_PROBES = 256;
+const MAX_SYMLINK_HOPS = 8;
 
 interface CompleteCounts {
   readonly total: number;
@@ -85,13 +98,59 @@ function testPointName(raw: string): string | undefined {
   return raw.replace(/\s+#\s*(?:SKIP|TODO)\b.*$/i, '').trim();
 }
 
+function isInside(root: string, path: string): boolean {
+  const fromRoot = relative(root, path);
+  return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`);
+}
+
+function isFileWithin(root: string, path: string): boolean {
+  let pending = relative(root, path).split(sep);
+  let current = root;
+  let hops = 0;
+  while (pending.length > 0) {
+    const next = join(current, pending.shift() ?? '');
+    if (!lstatSync(next).isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+    const target = resolve(current, readlinkSync(next));
+    hops += 1;
+    if (hops > MAX_SYMLINK_HOPS || !isInside(root, target)) return true;
+    pending = [...relative(root, target).split(sep), ...pending];
+    current = root;
+  }
+  return lstatSync(current).isFile();
+}
+
+function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile {
+  if (workspace === undefined) return () => false;
+  const known = new Map<string, boolean>();
+  const probe = (name: string): boolean => {
+    try {
+      const path = resolve(workspace.cwd, name);
+      const root = [resolve(workspace.root), realpathSync(workspace.root)].find((entry) => isInside(entry, path));
+      return root !== undefined && isFileWithin(root, path);
+    } catch {
+      return false;
+    }
+  };
+  return (name) => {
+    const cached = known.get(name);
+    if (cached !== undefined) return cached;
+    if (known.size >= MAX_FILE_PROBES) return true;
+    const result = probe(name);
+    known.set(name, result);
+    return result;
+  };
+}
+
 type PassingPoint = 'test' | 'file-load';
 
-function passingPoint(raw: string | undefined): PassingPoint | undefined {
+function passingPoint(raw: string | undefined, namesFile: NamesFile): PassingPoint | undefined {
   if (raw === undefined) return undefined;
   const name = testPointName(raw);
   if (name === undefined) return undefined;
-  return isFileFallbackName(name) ? 'file-load' : 'test';
+  return isFileFallbackName(name) || namesFile(name) ? 'file-load' : 'test';
 }
 
 function isTapSuitePoint(lines: readonly string[], index: number, indent: string): boolean {
@@ -102,21 +161,25 @@ function isTapSuitePoint(lines: readonly string[], index: number, indent: string
   return false;
 }
 
-function tapPassingPoint(lines: readonly string[], index: number): PassingPoint | undefined {
+function tapPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
   const match = /^(\s*)ok\s+\d+\s+-\s+(.+?)\s*$/.exec(lines[index] ?? '');
   if (match === null || isTapSuitePoint(lines, index, match[1] ?? '')) return undefined;
-  return passingPoint(match[2]);
+  return passingPoint(match[2], match[1] === '' ? (name) => namesFile(name.replace(/\\([\\#])/g, '$1')) : () => false);
 }
 
-function specPassingPoint(lines: readonly string[], index: number): PassingPoint | undefined {
-  const match = /^\s*✔\s+(.+?)\s*$/.exec(lines[index] ?? '');
-  return passingPoint(match?.[1]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''));
+function specPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
+  const match = /^(\s*)✔\s+(.+?)\s*$/.exec(lines[index] ?? '');
+  return passingPoint(
+    match?.[2]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''),
+    match?.[1] === '' ? namesFile : () => false,
+  );
 }
 
 function parseNodeCountReports(
   output: string,
   format: 'tap' | 'node-spec',
   framed: boolean,
+  namesFile: NamesFile,
 ): ParsedReports {
   if (!framed) return { reports: [], malformed: false };
   const marker = format === 'tap' ? '#' : 'ℹ';
@@ -149,7 +212,7 @@ function parseNodeCountReports(
         malformed = true;
         draft = undefined;
       } else if (draft !== undefined) finishDraft();
-      const point = pointAt(lines, index);
+      const point = pointAt(lines, index, namesFile);
       if (point === 'test') namedPass = true;
       else if (point === 'file-load') fileLoads += 1;
       continue;
@@ -182,9 +245,9 @@ function parseNodeCountReports(
   return { reports, malformed };
 }
 
-function parseNodeReports(output: string): ParsedReports {
-  const tap = parseNodeCountReports(output, 'tap', hasTapFrame(output));
-  const spec = parseNodeCountReports(output, 'node-spec', true);
+function parseNodeReports(output: string, namesFile: NamesFile): ParsedReports {
+  const tap = parseNodeCountReports(output, 'tap', hasTapFrame(output), namesFile);
+  const spec = parseNodeCountReports(output, 'node-spec', true, namesFile);
   return { reports: [...tap.reports, ...spec.reports], malformed: tap.malformed || spec.malformed };
 }
 
@@ -350,20 +413,21 @@ function consensus(reports: readonly ExecutionReport[]): {
   };
 }
 
-function parseOutput(output: string): ParsedReports {
-  const node = parseNodeReports(output);
+function parseOutput(output: string, namesFile: NamesFile): ParsedReports {
+  const node = parseNodeReports(output, namesFile);
   const framework = parseFrameworkReports(output);
   return { reports: [...node.reports, ...framework.reports], malformed: node.malformed || framework.malformed };
 }
 
-function parseStream(output: string): ParsedReports {
-  return parseOutput(stripAnsi(output).replace(/\r\n?/g, '\n'));
+function parseStream(output: string, namesFile: NamesFile): ParsedReports {
+  return parseOutput(stripAnsi(output).replace(/\r\n?/g, '\n'), namesFile);
 }
 
 export function classifyTestExecution(input: TestExecutionInput): TestExecutionEvidence {
   if (input.startupFailure !== undefined) return { status: 'not-run' };
-  const stdout = parseStream(input.stdout);
-  const stderr = parseStream(input.stderr);
+  const namesFile = workspaceFiles(input.workspace);
+  const stdout = parseStream(input.stdout, namesFile);
+  const stderr = parseStream(input.stderr, namesFile);
   const reports = dedupeReports([...stdout.reports, ...stderr.reports]);
   const malformed = stdout.malformed || stderr.malformed;
   const hasFailure = reports.some((report) => report.counts.failed > 0 || report.counts.cancelled > 0);
