@@ -11,6 +11,7 @@ import { dependencyCruiserConfigs, detectPackageManager } from '../core/stack-de
 import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../core/typecheck-config.js';
 import type { CheckSkip, GateFinding, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
 import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 const runFile = promisify(execFile);
 const requireSvega = createRequire(import.meta.url);
@@ -493,6 +494,10 @@ export async function runTsJsTest(options: TestRunOptions): Promise<TestRunResul
       return {
         tool, mode, command, durationMs: performance.now() - start, exitCode: output.exitCode,
         status: output.error !== undefined ? 'error' : output.exitCode === 0 ? 'pass' : 'fail',
+        execution: classifyTestExecution({
+          exitCode: output.exitCode, stdout: output.stdout, stderr: output.stderr,
+          ...(output.error === undefined ? {} : { startupFailure: output.error }),
+        }),
         stdout: output.stdout, stderr: output.error === undefined ? output.stderr : output.error,
       };
     } finally {
@@ -501,7 +506,7 @@ export async function runTsJsTest(options: TestRunOptions): Promise<TestRunResul
   } catch (cause) {
     return {
       tool, mode, command, durationMs: performance.now() - start, exitCode: 1,
-      status: 'error', stdout: '', stderr: messageOf(cause),
+      status: 'error', execution: { status: 'not-run' }, stdout: '', stderr: messageOf(cause),
     };
   }
 }
