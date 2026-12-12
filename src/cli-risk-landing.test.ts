@@ -525,3 +525,37 @@ test('PR and CI checks return the same unattended verdict as the task check', as
   git(task.repo, 'commit', '-m', 'trunk moves');
   await agree(false, /evidence-unverified/);
 });
+
+const prMerges: readonly (readonly string[])[] = [
+  ['pr', 'merge', '--pr', '42', '--auto-merge'],
+  ['pr', 'merge', '--pr', '42', '--risk-auto'],
+  ['pr', 'merge', '--pr', '42', '--auto-merge', '--dry-run'],
+  ['land', 'merge', '--pr', '42', '--mode', 'full', '--merge-queue'],
+  ['land', 'merge', '--pr', '42', '--auto-merge'],
+];
+
+test('PR and CI merges, including dry runs, require the same unattended verdict', async (t) => {
+  const task = await prReviewedTask(t);
+  await task.succeed('task', 'check-merge', 'task-1');
+  const land = async (args: readonly string[]) => {
+    const result = await task.run('--cwd', task.worktree, ...args, '--json');
+    assert.notEqual(result.stdout, '', `${args.join(' ')}\n${result.stderr}`);
+    return { code: result.code, ...JSON.parse(result.stdout) };
+  };
+
+  for (const args of prMerges) {
+    const refused = await land(args);
+    assert.deepEqual([refused.code, refused.result.status], [1, 'blocked'], args.join(' '));
+    assert.match(refused.result.reason, /Stored evidence is missing/, args.join(' '));
+    assert.equal(refused.automation.eligible, false);
+  }
+  assert.ok(!task.ghCalls().includes('pr merge'));
+
+  await task.verifyCandidate();
+  const preview = await land(prMerges[2] ?? []);
+  assert.deepEqual([preview.result.status, preview.automation], ['dry-run', { eligible: true, reasons: [] }]);
+  assert.ok(!task.ghCalls().includes('pr merge'));
+  const merged = await land(prMerges[0] ?? []);
+  assert.deepEqual([merged.code, merged.result.status], [0, 'merged'], merged.result.reason);
+  assert.ok(task.ghCalls().includes('pr merge'));
+});
