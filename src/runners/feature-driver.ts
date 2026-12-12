@@ -143,20 +143,22 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
     exited = true;
     killGroup(child.pid);
   });
+  let launchError = '';
+  child.on('error', (error) => {
+    launchError = error.message;
+  });
   const done = new Promise<StepOutcome>((resolveDone) => {
-    const finish = (exitCode: number | null, extra: string): void => {
+    child.on('close', (code) => {
       clearTimeout(timer);
       exited = true;
       resolveDone({
         evidence: {
-          command, exitCode, timedOut,
+          command, exitCode: launchError === '' ? code : null, timedOut,
           stdoutSha256: stdoutHash.digest('hex'), stderrSha256: stderrHash.digest('hex'),
         },
-        tail: extra === '' ? tail : `${tail}${extra}`,
+        tail: `${tail}${launchError}`,
       });
-    };
-    child.on('error', (error) => finish(null, error.message));
-    child.on('close', (code) => finish(code, ''));
+    });
   });
   return {
     done,
