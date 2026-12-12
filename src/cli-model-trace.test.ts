@@ -76,14 +76,18 @@ function firstDivergence(expected: readonly Step<SavedState>[], actual: readonly
   return undefined;
 }
 
-function breakFrom(index: number, change: Partial<ModelState>): readonly Step<SavedState>[] {
-  return predicted.map(({ action, state }, position) => ({
-    action,
-    state: project(position < index ? state : { ...state, ...change }),
-  }));
+function projectAll(steps: readonly Step<ModelState>[]): readonly Step<SavedState>[] {
+  return steps.map(({ action, state }) => ({ action, state: project(state) }));
 }
 
-function makeBugFixture(t: test.TestContext) {
+function breakFrom(index: number, change: Partial<ModelState>): readonly Step<SavedState>[] {
+  return projectAll(predicted.map(({ action, state }, position) => ({
+    action,
+    state: position < index ? state : { ...state, ...change },
+  })));
+}
+
+function makeTaskFixture(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-model-trace-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -170,7 +174,7 @@ function makeBugFixture(t: test.TestContext) {
 }
 
 test('saved task states follow the lifecycle model through failed review, retry, pass and a stale head', async (t) => {
-  const fx = makeBugFixture(t);
+  const fx = makeTaskFixture(t);
 
   await fx.svega('task', 'add', 'Total counts items', '--bug', '--owner', 'implementer');
   fx.observe('init');
@@ -214,4 +218,36 @@ test('saved task states follow the lifecycle model through failed review, retry,
   const failureNotCounted = firstDivergence(breakFrom(4, { failedVerdicts: 0 }), fx.trace);
   assert.equal(failureNotCounted?.index, 4);
   assert.equal(failureNotCounted?.action, 'recordReviewFail(2)');
+});
+
+const changePredicted: readonly Step<ModelState>[] = [
+  { action: 'init', state: { stage: 'created', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
+];
+
+async function traceFirstCommit(t: test.TestContext, kind: '--change' | '--bug') {
+  const fx = makeTaskFixture(t);
+  await fx.svega('task', 'add', 'Total counts items', kind, '--owner', 'implementer');
+  fx.observe('init');
+  fx.commit('total.js', 'exports.total = (items) => items.reduce((sum, price) => sum + price, 0);\n');
+  await fx.svega('task', 'status');
+  fx.observe('commitChange');
+  return fx.trace;
+}
+
+test('a planned change follows the lifecycle model from creation to its first commit', async (t) => {
+  const trace = await traceFirstCommit(t, '--change');
+
+  assert.deepEqual(firstDivergence(projectAll(changePredicted), trace), undefined);
+});
+
+test('a bug fix cannot take the planned change shortcut to its first commit', async (t) => {
+  const trace = await traceFirstCommit(t, '--bug');
+
+  assert.deepEqual(firstDivergence(projectAll(changePredicted), trace), {
+    index: 1,
+    action: 'commitChange',
+    expected: { stage: 'in-progress', head: 1, checkedHead: null, reviewedHead: null, failedVerdicts: 0 },
+    actual: { stage: 'created', head: 1, checkedHead: null, reviewedHead: null, failedVerdicts: 0 },
+  });
 });
