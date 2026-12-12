@@ -27,6 +27,11 @@ const defaultSafeDocPatterns: readonly string[] = ['README.md', 'README.*.md', '
 const defaultMaxAutoMergeFiles = 10;
 const defaultMaxAutoMergeLines = 300;
 
+export function isDocumentationOnly(changedFiles: readonly string[]): boolean {
+  return changedFiles.length > 0 && changedFiles.every((file) =>
+    defaultSafeDocPatterns.some((pattern) => matchesPolicyPattern(pattern, file)));
+}
+
 interface RiskTrigger {
   readonly applies: boolean;
   readonly tier: 'medium' | 'high';

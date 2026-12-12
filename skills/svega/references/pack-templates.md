@@ -199,6 +199,8 @@ Use `baseline-fingerprint` for locationless `exit-code` checks, because both dif
 
 `${packDir}` expands to the directory of the rule set that defines the command. Checks run from the target worktree by default. Set `cwd` to a directory inside that worktree when a tool needs a different working directory. Emit absolute or repository-relative file paths so the finding filter can match the Git diff.
 
+A custom check does not count as exercising evidence by default, even when it exits zero. Checks with the `jest`, `vitest`, `node-test`, or `generic-test` tool count from their tool identity unless they declare `"evidence": "static"`. For a behavioral check with the default `custom` tool, declare `"evidence": "exercise"`. Omit `evidence` or use `"evidence": "static"` for syntax, type, lint, and other static checks. Known static tool identities remain non-exercising even when a check ID or exit code passes, and Vega rejects `"evidence": "exercise"` on those tools. Vega cannot verify that a declared exercise command really exercises behavior. The declaration is part of the trusted command configuration, so approve that source only after reviewing both the command and the declaration.
+
 Resolve bundled dependencies from the rule set directory. For target-repository dependencies, use `createRequire(join(targetPackageDir, 'package.json'))` from `node:module` and `node:path`. Some ESM-only packages require dynamic `import()`.
 
 Supported parsers: `sarif` (SARIF 2.1.0), `eslint-json` (ESLint JSON), `depcruise-json` (dependency-cruiser JSON), `tsc` (TypeScript diagnostics), `vega-json`, and `exit-code` (nonzero exit produces a single locationless finding). With `vega-json`, print a findings array or an object with a `findings` array:
