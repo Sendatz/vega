@@ -16,11 +16,22 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string> {
 }
 
 const retryableReadArgs = ['worktree', 'list', '--porcelain', '-z'];
-const unfinishedWorktreeRead = /^fatal: failed to read (?:[^\n]*\/)?worktrees\/[^/\n]+\/commondir(?::|$)/m;
+const gitMessageStart = /\n(?=(?:fatal|error|warning|hint): )/;
+const failedRead = 'fatal: failed to read ';
+const unfinishedCommondirPath = /(?:^|\/)worktrees\/[^/]+\/commondir$/;
+
+function readsUnfinishedCommondir(stderr: string): boolean {
+  const last = stderr.split(gitMessageStart).at(-1) ?? '';
+  if (!last.startsWith(failedRead)) return false;
+  const message = last.slice(failedRead.length).replace(/\n$/, '');
+  const colon = message.lastIndexOf('/commondir:');
+  const end = colon > message.lastIndexOf('\n') ? colon + '/commondir'.length : message.length;
+  return unfinishedCommondirPath.test(message.slice(0, end));
+}
 
 function isUnfinishedWorktreeRead(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 128
-    && 'stderr' in error && typeof error.stderr === 'string' && unfinishedWorktreeRead.test(error.stderr);
+    && 'stderr' in error && typeof error.stderr === 'string' && readsUnfinishedCommondir(error.stderr);
 }
 
 export async function execGit(cwd: string, callerArgs: readonly string[]): Promise<string> {

@@ -78,6 +78,19 @@ for (const [attempt, failures] of [
   });
 }
 
+for (const [name, failure] of [
+  ['a line feed in the directory', commondirFailure('/srv/line\nbreak/repo.git/worktrees/peer')],
+  ['a line feed in the worktree identifier', commondirFailure('.git/worktrees/pe\ner')],
+  ['no reason after the path', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir\n' }],
+  ['an earlier warning', { stderr: `warning: unrelated\n${commondirFailure('.git/worktrees/peer').stderr}` }],
+] as const) {
+  test(`worktree list retries a commondir failure with ${name}`, { skip }, async (t) => {
+    const fx = makeFixture(t, [failure]);
+    assert.equal(await execGit(fx.repo, listArgs), fx.listing);
+    assert.equal(fx.calls().length, 2);
+  });
+}
+
 test('worktree list keeps its arguments when the caller reuses the array', { skip }, async (t) => {
   const failure = commondirFailure('.git/worktrees/peer');
   const fx = makeFixture(t, [failure, failure]);
@@ -104,6 +117,19 @@ test('worktree list stops at an unrelated failure after a commondir failure', { 
 for (const [name, failure] of [
   ['an unrelated failure', unrelated],
   ['another metadata file', { stderr: 'fatal: failed to read .git/worktrees/peer/gitdir: Success\n' }],
+  ['a nested path', commondirFailure('.git/worktrees/peer/nested')],
+  ['a suffixed file name', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir.lock: Success\n' }],
+  ['a path below commondir', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir/extra: Success\n' }],
+  ['an empty worktree identifier', commondirFailure('.git/worktrees/')],
+  ['a commondir path in a later warning', {
+    stderr: 'fatal: failed to read .git/HEAD: Success\nwarning: /srv/worktrees/peer/commondir: Success\n',
+  }],
+  ['a commondir path in a later error', {
+    stderr: 'fatal: failed to read .git/config\nerror: /srv/worktrees/peer/commondir: Success\n',
+  }],
+  ['a commondir failure before an unrelated fatal', {
+    stderr: `${commondirFailure('.git/worktrees/peer').stderr}${unrelated.stderr}`,
+  }],
   ['another exit status', { ...commondirFailure('.git/worktrees/peer'), exitCode: 1 }],
 ] as const) {
   test(`worktree list does not retry ${name}`, { skip }, async (t) => {
