@@ -1374,7 +1374,8 @@ test('grouped help, help --all, bare svega, status, doctor pack warn, and init N
   assert.equal(allHelpJson.code, 0, allHelpJson.stderr);
   const helpData = JSON.parse(allHelpJson.stdout);
   assert.deepEqual(helpData.primary, ['init', 'doctor', 'status', 'check', 'pack', 'trust', 'task']);
-  assert.equal(helpData.commands.length, 33);
+  assert.equal(helpData.commands.length, 34);
+  assert.ok((helpData.commands as { name: string }[]).some(({ name }) => name === 'audit-architecture'));
 
   const allHelpText = await invoke('help', '--all', '--cwd', outside, '--home', home);
   assert.equal(allHelpText.code, 0, allHelpText.stderr);

@@ -60,6 +60,7 @@ import type { BaselineSnapshot } from './core/ratchet.js';
 import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatAgentFixFeedback } from './core/agent-fix-feedback.js';
+import { parseArchitecturePolicy } from './core/architecture-audit.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
@@ -71,6 +72,8 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   verifierKickoff, workArtifactsDir } from './core/work.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
+import { runArchitectureAudit } from './runners/architecture.js';
+import type { ArchitectureAuditResult } from './runners/architecture.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
@@ -289,6 +292,12 @@ const commands = {
     usage: '[--dir <path>] [--spec <id> | --all] [--verify-mutants]',
     options: { dir: repeated, spec: option, all: flag, 'verify-mutants': flag },
     summary: 'Verify Quint models.',
+    group: 'checks',
+  },
+  'audit-architecture': {
+    usage: '--policy <file> --base <rev> [--head <rev>]',
+    options: { policy: option, base: option, head: option },
+    summary: 'Audit module boundaries between two commits.',
     group: 'checks',
   },
   baseline: {
@@ -4871,6 +4880,47 @@ async function contract(args: Invocation): Promise<number> {
   return report.status === 'pass' ? 0 : 1;
 }
 
+async function auditArchitecture(args: Invocation): Promise<number> {
+  const policyPath = resolve(args.cwd, required(args.value('policy'), '--policy'));
+  const base = required(args.value('base'), '--base');
+  const input: unknown = await readFile(policyPath, 'utf8').then(JSON.parse).catch((error: unknown) => {
+    throw new Error(`Cannot read architecture policy ${policyPath}: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  const policy = parseArchitecturePolicy(input);
+  const root = await repoRoot(args.cwd);
+  const commit = (rev: string, label: string) => execGit(root, ['rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`])
+    .then((sha) => sha.trim(), () => { throw new Error(`Invalid ${label} revision "${rev}": no such commit`); });
+  const report = await runArchitectureAudit({
+    repoRoot: root,
+    baseSha: await commit(base, '--base'),
+    headSha: await commit(args.value('head') ?? 'HEAD', '--head'),
+    policy,
+  });
+  args.print(report, formatArchitectureAuditText(report));
+  return report.status === 'pass' ? 0 : 1;
+}
+
+function formatArchitectureAuditText(report: ArchitectureAuditResult): string {
+  return [
+    `Architecture audit: ${report.status} (${report.blocking.length} blocking, ${report.findings.length - report.blocking.length} grandfathered)`,
+    'Modules:',
+    ...report.modules.map(({ id, root, files, dependsOn }) =>
+      `  ${id} (${root}): ${files} files, depends on ${dependsOn.join(', ') || 'none'}`),
+    'Findings:',
+    ...report.findings.flatMap(({ introduced, ruleId, file, line, column, message, fixHint }) => [
+      `  ${introduced ? 'blocking' : 'grandfathered'} ${ruleId} ${file}:${line}:${column}`,
+      `    ${message}`,
+      `    Fix: ${fixHint}`,
+    ]),
+    'Proposals (advisory):',
+    ...report.proposals.flatMap(({ kind, file, line, column, message, suggestion }) => [
+      `  ${kind} ${file}:${line}:${column}`,
+      `    ${message}`,
+      `    Suggestion: ${suggestion}`,
+    ]),
+  ].join('\n');
+}
+
 async function formal(args: Invocation): Promise<number> {
   const repo = await repository(args);
   const resolved = await resolvePolicy(args, repo);
@@ -6092,6 +6142,7 @@ async function runCommand(command: CanonicalCommand, args: Invocation, invokedAs
     case 'test': return runTests(args);
     case 'test-ui': return verify(args);
     case 'check-api': return contract(args);
+    case 'audit-architecture': return auditArchitecture(args);
     case 'check-model': return formal(args);
     case 'suggest-tasks': {
       if (invokedAs === 'ticket-harvester') return scout(args, ['tickets']);
