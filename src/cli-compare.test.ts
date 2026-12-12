@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -28,13 +28,15 @@ function setup(t: test.TestContext) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
+  const agents = (...args: string[]) => spawnSync(process.execPath, [cli, 'agents', ...args,
+    '--cwd', root, '--home', home], { env, encoding: 'utf8', timeout: 60_000 });
+  const writeInput = (input: unknown) => writeFileSync(join(root, 'input.json'), JSON.stringify(input));
   const compare = (input: unknown, ...args: string[]) => {
-    writeFileSync(join(root, 'input.json'), JSON.stringify(input));
-    return spawnSync(process.execPath, [cli, 'agents', 'compare', '--cwd', root, '--home', home,
-      '--input', 'input.json', ...args], { env, encoding: 'utf8', timeout: 60_000 });
+    writeInput(input);
+    return agents('compare', '--input', 'input.json', ...args);
   };
   const wroteState = () => existsSync(home) || existsSync(join(root, 'cache'));
-  return { compare, wroteState };
+  return { root, agents, writeInput, compare, wroteState };
 }
 
 test('agents compare reports every arm as JSON and text without writing state', (t) => {
@@ -62,4 +64,36 @@ test('agents compare rejects input missing an arm without partial output', (t) =
     assert.match(result.stderr, /missing arm reference\/hardened/);
   }
   assert.equal(wroteState(), false);
+});
+
+test('agents compare accepts --input before the action', (t) => {
+  const { agents, writeInput, wroteState } = setup(t);
+  writeInput({ trials });
+  const result = agents('--input', 'input.json', 'compare', '--json');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal((JSON.parse(result.stdout) as { pairedTrials: number }).pairedTrials, 1);
+  assert.equal(wroteState(), false);
+});
+
+test('other agents actions reject --input before writing anything', (t) => {
+  const { root, agents } = setup(t);
+  for (const args of [
+    ['init', '--input', 'absent.json'],
+    ['--input', 'absent.json', 'init'],
+    ['init', 'compare', '--input=absent.json'],
+    ['init', '--input'],
+    ['use', 'compare', '--input', 'absent.json'],
+    ['set-role', 'builder', 'target', '--input', 'absent.json'],
+    ['set-weights', 'spec', '--input', 'absent.json'],
+    ['list', '--input', 'absent.json'],
+    ['economics', '--input', 'absent.json'],
+    ['--input', 'compare'],
+    ['--input', 'absent.json', '--help'],
+  ]) {
+    const result = agents(...args, '--json');
+    assert.equal(result.status, 1, args.join(' '));
+    assert.equal(result.stdout, '', args.join(' '));
+    assert.match(result.stderr, /Unknown option '--input'/, args.join(' '));
+    assert.deepEqual(readdirSync(root), [], args.join(' '));
+  }
 });
