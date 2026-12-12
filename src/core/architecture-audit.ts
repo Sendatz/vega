@@ -208,6 +208,7 @@ interface ExportEntry {
   readonly from?: ImportSource;
   readonly local?: string;
   readonly typeOnlyName?: string;
+  readonly site?: string;
 }
 
 interface ImportBinding {
@@ -243,6 +244,7 @@ interface FunctionShape {
 
 interface FileFacts {
   readonly exports: Map<string, ExportEntry>;
+  readonly shadowed: Map<string, ExportEntry[]>;
   readonly stars: string[];
   readonly imports: Map<string, ImportSource>;
   readonly dependencies: Dependency[];
@@ -371,7 +373,7 @@ function binding(
 
 function collectFacts(file: string, text: string, resolve: ReturnType<typeof createSnapshotResolver>): FileFacts {
   const sourceFile = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
-  const facts: FileFacts = { exports: new Map(), stars: [], imports: new Map(), dependencies: [], functions: [], stateCandidates: [] };
+  const facts: FileFacts = { exports: new Map(), shadowed: new Map(), stars: [], imports: new Map(), dependencies: [], functions: [], stateCandidates: [] };
   const position = (node: ts.Node): { line: number; column: number } => {
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
     return { line: line + 1, column: character + 1 };
@@ -379,9 +381,12 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
   const addExport = (
     name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local', typeOnlyName?: string,
   ): void => {
+    const previous = facts.exports.get(name);
+    if (previous !== undefined) facts.shadowed.set(name, [...facts.shadowed.get(name) ?? [], previous]);
     facts.exports.set(name, {
       name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
       ...(typeOnlyName === undefined ? {} : { typeOnlyName }),
+      ...(kind === 'namespace' || ts.isExportAssignment(node) ? { site: `${node.pos}` } : {}),
     });
   };
   const addDependency = (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean): string | undefined => {
@@ -602,10 +607,12 @@ function exportOrigins(
   const fileFacts = facts.get(file);
   const entry = fileFacts?.exports.get(name);
   if (entry !== undefined) {
-    const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
-    return source === undefined
-      ? new Set([`${file}\0${entry.kind}\0${entry.local ?? (typeOnly ? entry.typeOnlyName : undefined) ?? name}`])
-      : exportOrigins(facts, source.target, source.imported, typeOnly, seen);
+    return new Set([...fileFacts?.shadowed.get(name) ?? [], entry].flatMap((bound) => {
+      const source = bound.from ?? (bound.local === undefined ? undefined : fileFacts?.imports.get(bound.local));
+      return source === undefined
+        ? [`${file}\0${bound.kind}\0${bound.local ?? (typeOnly ? bound.typeOnlyName : undefined) ?? bound.site ?? name}`]
+        : [...exportOrigins(facts, source.target, source.imported, typeOnly, seen)];
+    }));
   }
   if (name === 'default') return new Set();
   return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, typeOnly, seen)]));
