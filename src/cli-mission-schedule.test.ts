@@ -235,3 +235,34 @@ test('job-run rejects malformed --max-diff-lines before dispatch and keeps it of
   assert.deepEqual(events(), []);
   assert.equal(existsSync(join(cache, 'runs')), false);
 });
+
+test('job-run run rejects repeated or unusable scheduling flags before dispatch', posixOnly, (t) => {
+  const { root, cache, run, events } = setup(t);
+  const manifest = join(root, 'jobs.json');
+  writeFileSync(manifest, JSON.stringify([job('a', '')]));
+  const rejects = (message: RegExp, ...args: string[]) => {
+    const result = run('job-run', 'run', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong', ...args);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.match(result.stderr, message, args.join(' '));
+    assert.deepEqual(events(), [], args.join(' '));
+  };
+
+  for (const flag of ['--parallel', '--max-diff-lines']) {
+    const once = new RegExp(`${flag} may be given only once`);
+    for (const [first, second] of [['2x', '2'], ['2', '2x'], ['2', '2'], ['2x', '2x']]) {
+      rejects(once, `${flag}=${first}`, `${flag}=${second}`);
+    }
+    rejects(once, flag, '2x', `${flag}=2`);
+    rejects(once, `${flag}=2x`, flag, '2');
+    for (const value of ['junk', '2.5', '9007199254740992', '0', '-2']) {
+      rejects(new RegExp(`${flag} must be an integer of at least 1`), `${flag}=${value}`);
+    }
+    rejects(new RegExp(`Option '${flag}(?: <value>)?' argument`), flag);
+  }
+  assert.equal(existsSync(join(cache, 'runs')), false);
+
+  const valid = run('job-run', 'run', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
+    '--parallel', '2', '--max-diff-lines=5');
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.deepEqual(events(), ['start a', 'end a']);
+});
