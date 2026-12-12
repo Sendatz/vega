@@ -665,3 +665,62 @@ test('unattended PR surfaces read #42 as PR 42 and still reject other spellings'
   assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
   assert.equal(JSON.parse(merged.stdout).result.status, 'merged');
 });
+
+for (const ref of ['42', '#42']) {
+  test(`unattended task landing is covered by the direct review of PR ${ref}, never by a task review it replaced`, async (t) => {
+    const task = await reviewedTask(t, { 'search.js': source }, (worktree) => {
+      writeFiles(worktree, { 'notes.md': 'preparation\n' });
+      git(worktree, 'add', 'notes.md');
+      git(worktree, 'commit', '-m', 'preparation');
+      git(worktree, 'branch', 'next-main');
+      writeFiles(worktree, { 'search.js': changedSource, 'search.test.js': testSource });
+    });
+    await task.succeed('task', 'check-merge', 'task-1');
+    const oldTrunk = git(task.repo, 'rev-parse', 'main');
+    const newTrunk = git(task.worktree, 'rev-parse', 'next-main');
+    const moveTrunk = (sha: string) => {
+      git(task.repo, 'update-ref', 'refs/remotes/origin/main', sha);
+      writeFileSync(join(task.root, 'bin', 'gh'),
+        fakeGhScript(join(task.root, 'gh.log'), git(task.worktree, 'rev-parse', 'HEAD'), sha), { mode: 0o755 });
+    };
+    const inWorktree = (...args: string[]) => task.succeed('--cwd', task.worktree, ...args);
+    const directReview = (decision: string) => inWorktree('pr', 'record-review', '--pr', ref, '--owner', 'implementer',
+      '--verifier', 'reviewer', '--decision', decision, '--summary', 'direct', '--evidence', 'observed');
+    const surfaces: readonly (readonly string[])[] = [
+      ['task', 'check-merge', 'task-1', '--auto-merge'],
+      ['task', 'merge', 'task-1', '--auto-merge'],
+      ['task', 'land', 'task-1', '--merge', '--merge-queue'],
+      ['--cwd', task.worktree, 'pr', 'check-merge', '--pr', ref, '--auto-merge'],
+    ];
+    const refused = async (label: string) => {
+      for (const args of surfaces) {
+        const result = await task.run(...args, '--json');
+        assert.equal(result.code, 1, `${label} ${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+        const report = JSON.parse(result.stdout);
+        assert.equal(report.action ?? report.impact.action, 'blocked-no-verdict', `${label} ${args.join(' ')}`);
+      }
+      assert.ok(!task.ghCalls().includes('pr merge'), label);
+    };
+
+    await directReview('fail');
+    await refused('denying direct review over a current task review');
+    moveTrunk(newTrunk);
+    await refused('denying direct review after the trunk moved');
+    await directReview('pass');
+    moveTrunk(oldTrunk);
+    await refused('stale direct review over a current task review');
+
+    moveTrunk(newTrunk);
+    await inWorktree('pr', 'verify-features', '--pr', '42', '--by', 'reviewer');
+    for (const args of [surfaces[0] ?? [], surfaces[3] ?? []]) {
+      const result = await task.run(...args, '--json');
+      assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+      assert.deepEqual(JSON.parse(result.stdout).automation, { eligible: true, reasons: [] }, args.join(' '));
+    }
+    const manual = await task.run('task', 'check-merge', 'task-1', '--json');
+    assert.equal(JSON.parse(manual.stdout).impact.action, 'blocked-no-verdict', manual.stdout);
+    const merged = await task.run('task', 'merge', 'task-1', '--auto-merge', '--json');
+    assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
+    assert.equal(JSON.parse(merged.stdout).result.status, 'merged');
+  });
+}
