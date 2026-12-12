@@ -412,3 +412,17 @@ test('a migration edit is offered only when the replacement names exactly one bi
     'lib/right.js': "export * from './second.js';\n",
   }), []);
 });
+
+test('a path segment that begins with two dots is inside the repository', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'app', root: 'app', allow: [] }, { id: 'internal', root: '..internal', allow: [] }],
+    retired: [],
+  });
+  const edges = (specifier: string) => analyzeArchitectureSnapshot(new Map([
+    ['..internal/index.mjs', 'export const value = 1;\n'],
+    ['app/a.mjs', `import '${specifier}';\n`],
+  ]), policy).findings.map((finding) => [finding.ruleId, finding.file]);
+
+  assert.deepEqual(edges('../..internal/index.mjs'), [['architecture/forbidden-edge', 'app/a.mjs']]);
+  assert.deepEqual(edges('../../..internal/index.mjs'), []);
+});

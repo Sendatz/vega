@@ -15,7 +15,9 @@ export function createSnapshotResolver(files: ReadonlySet<string>): (from: strin
     readFile: () => undefined,
   };
   return (from, specifier) => {
-    if (!/^\.\.?(?:\/|$)/.test(specifier) || posix.join(posix.dirname(from), specifier).startsWith('..')) return undefined;
+    if (!/^\.\.?(?:\/|$)/.test(specifier)) return undefined;
+    const joined = posix.join(posix.dirname(from), specifier);
+    if (joined === '..' || joined.startsWith('../')) return undefined;
     const resolved = ts.resolveModuleName(specifier, posix.join(snapshotRoot, from), compilerOptions, host).resolvedModule;
     return resolved === undefined ? undefined : relativePath(resolved.resolvedFileName);
   };
