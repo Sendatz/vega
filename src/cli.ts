@@ -324,7 +324,7 @@ const commands = {
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
       + '       svega task check-merge <id> [--stacked] [--risk-auto] [--auto-merge] [--trunk <ref>]\n'
-      + '       svega task merge <id> [--auto-merge] [--risk-auto] [--trunk <ref>]\n'
+      + '       svega task merge <id> [--auto-merge] [--merge-queue] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
@@ -3124,6 +3124,10 @@ function automationLine({ eligible, reasons }: Automation): string {
   return eligible ? 'Automation: eligible' : `Automation: refused — ${reasons.join('; ')}`;
 }
 
+function refusedLanding({ reasons }: Automation) {
+  return { status: 'blocked' as const, reason: `Unattended landing refused: ${reasons.join('; ')}` };
+}
+
 function featureArguments(args: Invocation): number {
   if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
   for (const name of ['base', 'head', 'trunk', 'by']) {
@@ -4244,9 +4248,10 @@ async function workLand(
   const doMerge = landAction === 'merge' || (landAction === 'land' && args.flag('merge'));
   const mergeQueue = args.flag('auto-merge') || args.flag('merge-queue');
   const riskAutoOnly = args.flag('risk-auto');
+  const unattended = isUnattendedLanding(args);
 
   // Runs before reconciliation and PR lookup so that a risk refusal never invokes gh.
-  if (doMerge && riskAutoOnly) {
+  if (doMerge && unattended) {
     const item = findWorkItemOrThrow(await loadWorkStore(state.storePath), rawId);
     if (item.stage === 'review-passed') {
       const worktreeRoot = await realpath(item.binding.worktreeRoot);
@@ -4260,7 +4265,7 @@ async function workLand(
           mode: 'full',
           impact,
           executor: makeGhExecutor(args.env),
-          riskAutoOnly,
+          riskAutoOnly: unattended,
           riskVerdict,
         });
         const nextLine = 'svega task status';
@@ -4296,7 +4301,7 @@ async function workLand(
   }
 
   const { patch, trunk, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
-  const automation = isUnattendedLanding(args)
+  const automation = unattended
     ? await landingAutomation(args, {
         prRef: String(prNumber), worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
       })
@@ -4322,16 +4327,18 @@ async function workLand(
     return impact.action === 'merge' && !riskBlocked && !automationRefused ? 0 : 1;
   }
 
-  const result = await executeSafeLanding({
-    repoRoot: worktreeRoot,
-    prNumber,
-    mode,
-    impact,
-    executor: ghExecutor,
-    mergeQueue,
-    riskAutoOnly,
-    riskVerdict,
-  });
+  const result = automation?.eligible === false
+    ? refusedLanding(automation)
+    : await executeSafeLanding({
+        repoRoot: worktreeRoot,
+        prNumber,
+        mode,
+        impact,
+        executor: ghExecutor,
+        mergeQueue,
+        riskAutoOnly,
+        riskVerdict,
+      });
 
   const now = new Date().toISOString();
   if (result.status === 'merged') {
@@ -4355,7 +4362,7 @@ async function workLand(
     }
     if (!confirmed) {
       const nextLine = 'svega task status';
-      args.print({ item, impact, result, risk: riskVerdict, error: 'GitHub did not confirm the merge.', next: nextLine },
+      args.print({ item, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), error: 'GitHub did not confirm the merge.', next: nextLine },
         `GitHub did not confirm the merge.\nnext: ${nextLine}`);
       return 1;
     }
@@ -4387,7 +4394,7 @@ async function workLand(
       }
     }
     const nextLine = 'svega task status';
-    args.print({ item: updated, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item: updated, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
@@ -4401,18 +4408,18 @@ async function workLand(
       };
     });
     const nextLine = 'svega task status';
-    args.print({ item: updated, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item: updated, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   if (result.status === 'verified') {
     const nextLine = `merge the parent PR before merging ${displayId}`;
-    args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `Review valid for dependent PR.\n${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `Review valid for dependent PR.\n${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   const nextLine = 'svega task status';
-  args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+  args.print({ item, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
   return 1;
 }
 
