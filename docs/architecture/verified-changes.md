@@ -19,7 +19,7 @@ This guide takes one feature from a trusted driver to a `shadow` or `enforce` de
 | Tests | `svega test --mode <name>` | A configured test suite passed in this checkout. | That a test covers the changed feature. |
 | Mapped driver | `svega pr verify-features` | A trusted driver observed the expected JSON for every required feature mapped to the changed paths. | Behavior outside the driver's scenarios. |
 
-Only mapped driver evidence counts toward `check-features`.
+Only mapped driver evidence counts as feature evidence for `check-features`.
 
 ## Set up one feature
 
@@ -255,8 +255,9 @@ Without `--recheck-features` only check runs are judged, and a `pending` result 
 | --- | --- | --- |
 | A required check failed | `revert-recommended` with a suggested `git revert` | Affected features, reason `ci` |
 | Only release checks failed | `investigate-release` | `@release`, reason `release` |
-| A required check is missing, pending or skipped | `ci` is `not-proven` | Reason `missing-proof` |
+| A required check is missing, pending or skipped | `ci` is `not-proven` | Affected features, reason `missing-proof` |
 | A driver observes a different result | `features` is `regressed` | That feature, reason `feature` |
+| A driver cannot complete | `features` is `not-proven` | That feature, reason `missing-proof` |
 | Missing commit, unreadable GitHub answer, or a path no required feature covers | `not-proven` | `*`, every feature |
 
 A missing, stale or invalid proof is never treated as a pass. Nothing clears it automatically.

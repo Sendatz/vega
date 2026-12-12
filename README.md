@@ -6,6 +6,8 @@
 
 `@sendatz/vega` (`svega`) is a CLI and rule engine for AI-assisted software engineering. Vega stores its own configuration, caches, locks, and results outside the target working tree, runs static checks before agent review, and works with any coding tool or a plain terminal.
 
+To gate a change on trusted feature evidence, follow [Verified changes](https://github.com/Sendatz/vega/blob/main/docs/architecture/verified-changes.md). A repository clone also has the offline [replay script](https://github.com/Sendatz/vega/blob/main/scripts/vega-replay.mjs).
+
 ---
 
 ## How Vega checks a change
