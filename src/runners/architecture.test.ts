@@ -452,3 +452,27 @@ test('a namespace reexport is a different binding from a local of the same name'
   assert.deepEqual(offered(direct, direct), []);
   assert.deepEqual(offered(namespace, namespace), ['after as before']);
 });
+
+test('a named default declaration and its local name are one binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (shared: string) => {
+    const report = analyzeArchitectureSnapshot(new Map([
+      ['lib/shared.mjs', shared],
+      ['lib/left.mjs', "export { default as after } from './shared.mjs';\n"],
+      ['lib/right.mjs', "export { Factory as after } from './shared.mjs';\n"],
+      ['lib/index.mjs', "export const before = 1;\nexport * from './left.mjs';\nexport * from './right.mjs';\n"],
+      ['app/use.mjs', "import { before } from '../lib/index.mjs';\n"],
+    ]), policy);
+    assert.deepEqual(report.findings.map((finding) => finding.ruleId), ['architecture/retired-import']);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+
+  assert.deepEqual(offered('export default function Factory() {}\nexport { Factory };\n'), ['after as before']);
+  assert.deepEqual(offered('export default class Factory {}\nexport { Factory };\n'), ['after as before']);
+  assert.deepEqual(offered('export default function () {}\nexport const Factory = 1;\n'), []);
+  assert.deepEqual(offered('export default class {}\nexport const Factory = 1;\n'), []);
+  assert.deepEqual(offered('function Factory() {}\nexport default Factory;\nexport { Factory };\n'), []);
+});
