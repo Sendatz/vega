@@ -385,7 +385,7 @@ const commands = {
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
-      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...]\n'
+      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -394,7 +394,7 @@ const commands = {
       by: option, reason: option, proof: option,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
-      'expected-check': repeated,
+      'expected-check': repeated, 'release-check': repeated,
     },
     summary: 'Record and check PR reviews, rule-change approvals and merges.',
     group: 'advanced',
@@ -2940,6 +2940,10 @@ function parseCheckRunPages(stdout: string): PostMergeCheckRun[] {
 
 async function watchPostMerge(args: Invocation): Promise<number> {
   const prNumber = integer(required(args.positionals[1], 'PR number'), 'PR number', 1);
+  const expectedChecks = args.list('expected-check');
+  const releaseChecks = args.list('release-check');
+  const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
+  if (overlap.length > 0) throw new Error(`--release-check must not repeat --expected-check: ${[...new Set(overlap)].join(', ')}`);
   const cwd = await repoRoot(args.cwd);
   const executor = makeGhExecutor(args.env);
   const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
@@ -2958,13 +2962,14 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const checks = parseCheckRunPages(await gh(
     'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${mergeCommitSha}/check-runs`, '--jq', '[.check_runs[] | {name, status, conclusion}]',
   ));
-  const expectedChecks = args.list('expected-check');
   const verdict = evaluatePostMergeWatch({
-    mergeCommitSha, prNumber, branch, checks, ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
+    mergeCommitSha, prNumber, branch, checks,
+    ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
+    ...(releaseChecks.length > 0 ? { releaseChecks } : {}),
   });
   const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
   args.print({ prNumber, mergeCommitSha, branch, verdict }, `${verdict.summary}${revert}`);
-  return verdict.status === 'revert-recommended' ? 1 : 0;
+  return verdict.status === 'revert-recommended' || verdict.status === 'investigate-release' ? 1 : 0;
 }
 
 function exportRuleset(args: Invocation): number {
