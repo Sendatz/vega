@@ -4335,9 +4335,11 @@ async function workLand(
       : impact.action === 'merge'
         ? `svega task merge ${displayId}`
         : (next.command ?? next.action);
-    const nextLine = riskBlocked || (automationRefused && (impact.action === 'merge' || advised === `svega task merge ${displayId}`))
+    const nextLine = riskBlocked || (automationRefused && impact.action === 'merge')
       ? `request human review of PR #${prNumber} before merging ${displayId}`
-      : advised;
+      : unattended && impact.action === 'blocked-no-verdict'
+        ? `record a fresh independent review with svega pr record-review --pr ${prNumber}, run svega pr verify-features --pr ${prNumber}, then check ${displayId} again`
+        : advised;
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
     const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
     const automationText = automation === undefined ? '' : `\n${automationLine(automation)}`;
