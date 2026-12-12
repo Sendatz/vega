@@ -19,6 +19,7 @@ interface ModelState {
   readonly gateHeadSha: number;
   readonly verdictHeadSha: number;
   readonly failedVerdicts: number;
+  readonly protectedMergeAllowed?: boolean;
 }
 
 interface SavedState {
@@ -35,15 +36,15 @@ interface Step<State> {
 }
 
 const predicted: readonly Step<ModelState>[] = [
-  { action: 'init', state: { stage: 'created', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'recordRepro', state: { stage: 'base-result-recorded', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'recordReviewFail(2)', state: { stage: 'in-progress', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1 } },
-  { action: 'commitChange', state: { stage: 'in-progress', headSha: 2, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1 } },
-  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: -1, failedVerdicts: 1 } },
-  { action: 'recordReviewPass(2)', state: { stage: 'review-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1 } },
-  { action: 'commitChange', state: { stage: 'in-progress', headSha: 3, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1 } },
+  { action: 'init', state: { stage: 'created', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'recordRepro', state: { stage: 'base-result-recorded', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'recordReviewFail(2)', state: { stage: 'in-progress', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1, protectedMergeAllowed: false } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 2, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1, protectedMergeAllowed: false } },
+  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: -1, failedVerdicts: 1, protectedMergeAllowed: false } },
+  { action: 'recordReviewPass(2)', state: { stage: 'review-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1, protectedMergeAllowed: true } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 3, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1, protectedMergeAllowed: false } },
 ];
 
 const stagesHoldingProof: ReadonlySet<WorkStage> = new Set<WorkStage>(['checks-passed', 'review-passed', 'merged']);
@@ -85,6 +86,16 @@ function breakFrom(index: number, change: Partial<ModelState>): readonly Step<Sa
     action,
     state: position < index ? state : { ...state, ...change },
   })));
+}
+
+function quintTraceRun(steps: readonly Step<ModelState>[]): string {
+  const expects = steps.map(({ action, state }, index) => [
+    index === 0 ? '    initBug' : `      .then(${action})`,
+    `      .expect(and { stage == "${state.stage}", headSha == ${state.headSha}, gateHeadSha == ${state.gateHeadSha}, `
+      + `verdictHeadSha == ${state.verdictHeadSha}, failedVerdicts == ${state.failedVerdicts}, `
+      + `protectedMergeAllowed == ${state.protectedMergeAllowed}, safetyInvariant })`,
+  ].join('\n'));
+  return ['  run svegaCliTraceTest =', ...expects].join('\n');
 }
 
 function makeTaskFixture(t: test.TestContext) {
@@ -172,6 +183,13 @@ function makeTaskFixture(t: test.TestContext) {
 
   return { svega, observe, commit, trace };
 }
+
+test('the Quint trace run states the same predictions as the saved task trace', () => {
+  const spec = readFileSync(new URL('../formal/task-lifecycle.qnt', import.meta.url), 'utf8');
+  const run = spec.split('\n\n').find((block) => block.startsWith('  run svegaCliTraceTest ='));
+
+  assert.equal(run, quintTraceRun(predicted));
+});
 
 test('saved task states follow the lifecycle model through failed review, retry, pass and a stale head', async (t) => {
   const fx = makeTaskFixture(t);
