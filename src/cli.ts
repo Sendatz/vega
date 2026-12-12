@@ -31,6 +31,7 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
+import { assertReviewedVerifier, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
 import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import type { LandingDiffFile } from './core/landing.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
@@ -139,6 +140,9 @@ const scoutOptions = { source: repeated, lens: repeated, base: option, backlog: 
 const scoutUsage = '[--source <bugs|tickets|maintenance|impact>] [--base <ref>] [--backlog <path>] [--business-context <text>] [--dry-run]';
 const dispatchOptions = { ...jobOptions, 'dry-run': flag, base: option, parallel: flag, concurrency: option, 'keep-branches': option };
 const prOptions = { pr: option, base: option, head: option };
+const prFeatureActions: Readonly<Record<string, ParseArgsOptionsConfig>> = {
+  'verify-features': { ...prOptions, trunk: option, by: option },
+};
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
 type CommandGroup = 'setup' | 'repository' | 'checks' | 'tasks' | 'automation' | 'advanced';
 
@@ -397,6 +401,7 @@ const commands = {
   pr: {
     usage: 'record-review --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>]\n'
       + '       svega pr check-review --pr <ref> [--base <ref>] [--head <ref>]\n'
+      + '       svega pr verify-features --pr <n> --by <verifierId> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
@@ -3010,6 +3015,78 @@ function exportRuleset(args: Invocation): number {
   return 0;
 }
 
+async function reviewedCandidate(
+  args: Invocation, prNumber: number, credentials: VerifierCredentials, caller?: string,
+): Promise<ReviewedCandidate> {
+  const state = await autopilotState(args);
+  const { root, ledger, legacy, evidenceDir } = state;
+  const [{ records, legacyRoots }, work] = await Promise.all([
+    loadSharedVerdictLedgerReadOnly(ledger, legacy),
+    loadWorkStore(defaultWorkStorePath(evidenceDir)),
+  ]);
+  const tracked = work.items.find((item) => item.pr === prNumber && 'verdict' in item);
+  const record = findVerdict(records, String(prNumber))
+    ?? (tracked !== undefined && 'verdict' in tracked ? findVerdict(records, tracked.verdict.prRef) : undefined);
+  if (record === undefined) throw new Error(`No independent verdict was recorded for PR ${prNumber}.`);
+  assertReviewedVerifier(credentials, record, caller);
+
+  const trunk = await trunkSha(root, args.value('trunk'));
+  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots });
+  if (await resolveCommit(root, 'HEAD') !== patch.headSha) throw new Error(`Check out ${patch.headSha} before verifying features.`);
+  if (patch.baseSha !== (await execGit(root, ['merge-base', trunk, patch.headSha])).trim()) {
+    throw new Error('--base must match the merge base of the PR head and trunk');
+  }
+  const items = work.items.filter((item) => item.pr === prNumber
+    || ('verdict' in item && (item.verdict.prRef === record.prRef || item.verdict.headSha === patch.headSha))
+    || ('gate' in item && item.gate.headSha === patch.headSha));
+  const impact = await evaluateTrunkImpact({
+    worktreeRoot: root, baseRef: patch.baseSha, headRef: patch.headSha, trunkRef: trunk,
+    rebasedCount: Math.max(0, ...items.map((item) => item.rebases)),
+    verdictRecord: record, gateLoosening: patch.gateLoosening,
+    currentHeadSha: patch.headSha, currentPatchId: patch.patchId, currentBaseSha: patch.baseSha,
+    currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
+    authPolicy: verdictAuthPolicy(args.env), stackMode: false,
+  });
+  if (impact.action !== 'merge') throw new Error(`The review is not current (${impact.action}): ${impact.reasons.join(' ')}`);
+
+  const repo = await repository(args, root);
+  const resolved = await resolvePolicy(args, repo);
+  const cacheRoot = join(dirname(evidenceDir), 'features');
+  await assertOutsideWorktree(root, cacheRoot);
+  return {
+    prRef: record.prRef, repoRoot: root, cacheRoot, baseSha: patch.baseSha, headSha: patch.headSha, trunkSha: trunk,
+    ownerId: record.ownerId, verifierId: record.verifierId, policyHash: patch.policyHash,
+    featureMap: resolved.policy.verify?.featureMap ?? [], drivers: resolved.policy.verify?.drivers ?? [],
+    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
+    bug: items.some((item) => item.kind === 'bug'),
+  };
+}
+
+function featureArguments(args: Invocation): number {
+  if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
+  for (const name of ['base', 'head', 'trunk', 'by']) {
+    const value = args.value(name);
+    if (value !== undefined) required(value, `--${name}`);
+  }
+  return integer(required(args.value('pr'), '--pr'), '--pr', 1);
+}
+
+async function verifyFeatures(args: Invocation): Promise<number> {
+  const prNumber = featureArguments(args);
+  const caller = required(args.value('by'), '--by').trim();
+  let report: Record<string, unknown> & { readonly valid: boolean; readonly reasons: readonly string[] };
+  try {
+    const { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk } = await reviewedCandidate(
+      args, prNumber, verifierCredentials(args.env), caller,
+    );
+    report = { valid: false, reasons: ['No feature evidence was issued.'], prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk };
+  } catch (error) {
+    report = { valid: false, reasons: [error instanceof Error ? error.message : String(error)] };
+  }
+  args.print(report, report.valid ? `Feature evidence issued for PR ${prNumber}.` : `No feature evidence:\n${report.reasons.join('\n')}`);
+  return report.valid ? 0 : 1;
+}
+
 async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
   if (invokedAs === 'verdict') return verdict(args);
   if (invokedAs === 'land') return land(args, true);
@@ -3018,6 +3095,7 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
     return land(args, false);
   }
   if (action === 'export-ruleset') return exportRuleset(args);
+  if (action === 'verify-features') return verifyFeatures(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
   return verdict(args);
 }
@@ -6358,8 +6436,13 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (resolved === undefined) throw new Error(`Unknown command: ${command}. Run: svega help --all`);
     const { canonical, invokedAs } = resolved;
     const definition = commands[canonical];
-    const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
+    let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
+    if (invokedAs === 'pr') {
+      const [action = ''] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
+      const own = Object.hasOwn(prFeatureActions, action) ? prFeatureActions[action] : undefined;
+      if (own !== undefined) options = { ...globalOptions, ...own };
+    }
     if (canonical === 'agents') {
       const [action] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
       if (action !== 'compare') delete options.input;
