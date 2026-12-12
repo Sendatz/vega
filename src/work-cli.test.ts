@@ -1332,3 +1332,54 @@ assert.ok(readFileSync('README.md', 'utf8').startsWith('#'));
     assert.match(result.reason, /Nothing exercised this change/, title);
   }
 });
+
+test('task run-checks does not count a replayed empty Node entry as an executed test', async (t) => {
+  const fx = makeFixture(t, {
+    'package.json': JSON.stringify({ name: 'replayed-load-fixture', type: 'module' }),
+    'app.js': 'export const value = 1;\n',
+    'checks/load': 'export {};\n',
+    'route.test.mjs': "import test from 'node:test';\nimport './app.js';\ntest('/health', () => {});\n",
+  });
+  const offlineEnv = envWithoutGh(fx.env, fx.root);
+
+  const runScenario = async (reporter: string, entry: string, isolated: boolean) => {
+    const title = `${reporter} ${entry} isolated=${isolated}`;
+    const added = await fx.run(['task', 'add', title, '--change', '--owner', 'ana', '--json'], { env: offlineEnv });
+    assert.equal(added.code, 0, added.stderr);
+    const { item } = JSON.parse(added.stdout) as { item: { id: string; binding: { worktreeRoot: string } } };
+    const worktree = item.binding.worktreeRoot;
+    const commitChange = () => {
+      writeFileSync(join(worktree, 'app.js'), 'export const value = 2;\n');
+      fx.git(worktree, 'add', 'app.js');
+      fx.git(worktree, 'commit', '-m', 'update value');
+    };
+    if (isolated) commitChange();
+    const command = [process.execPath, '--test', `--test-reporter=${reporter}`, entry];
+    const reproduced = await fx.run(['task', 'reproduce', item.id, '--accept-passing-base', '--json', '--', ...command], { env: offlineEnv });
+    assert.equal(reproduced.code, 0, `${reproduced.stdout}\n${reproduced.stderr}`);
+    const { item: based } = JSON.parse(reproduced.stdout) as { item: { repro: { isolated: boolean } } };
+    assert.equal(based.repro.isolated, isolated, title);
+    if (!isolated) commitChange();
+    const worktrees = fx.git(fx.repo, 'worktree', 'list', '--porcelain');
+
+    const checked = await fx.run(['task', 'run-checks', item.id, '--json'], { env: offlineEnv });
+
+    assert.equal(fx.git(worktree, 'status', '--porcelain', '--untracked-files=all'), '', title);
+    assert.equal(fx.git(fx.repo, 'worktree', 'list', '--porcelain'), worktrees, title);
+    const report = JSON.parse(checked.stdout) as { item: { stage: string }; outcome: { reason?: string } };
+    return { title, code: checked.code, stage: report.item.stage, reason: report.outcome.reason ?? '' };
+  };
+
+  for (const isolated of [false, true]) {
+    for (const reporter of ['tap', 'spec']) {
+      const empty = await runScenario(reporter, 'checks/load', isolated);
+      assert.equal(empty.code, 1, empty.title);
+      assert.equal(empty.stage, 'in-progress', empty.title);
+      assert.match(empty.reason, /Nothing exercised this change/, empty.title);
+
+      const route = await runScenario(reporter, 'route.test.mjs', isolated);
+      assert.equal(route.code, 0, `${route.title}: ${route.reason}`);
+      assert.equal(route.stage, 'checks-passed', route.title);
+    }
+  }
+});

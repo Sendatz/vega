@@ -4174,7 +4174,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
                 isolated: true,
               }),
             );
-            return { ...output.run, stdout: output.stdout, stderr: output.stderr };
+            return { ...output.run, stdout: output.stdout, stderr: output.stderr, execution: output.execution };
           }
           const output = await runReproCommand({
             argv: reproProof.command,
@@ -4185,7 +4185,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
             baseSha: gateBaseSha,
             isolated: false,
           });
-          return { ...output.run, stdout: output.stdout, stderr: output.stderr };
+          return { ...output.run, stdout: output.stdout, stderr: output.stderr, execution: output.execution };
         };
 
     let gateReport: GateReport | undefined;
