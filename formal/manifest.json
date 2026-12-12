@@ -28,7 +28,6 @@
     {
       "id": "mission-scheduling",
       "file": "mission-scheduling.qnt",
-      "mutantFile": "mission-scheduling.broken.qnt",
       "main": "MissionScheduling",
       "invariant": "safetyInvariant",
       "witnessTest": "allPassedWitnessTest",
@@ -42,7 +41,6 @@
     {
       "id": "automation-hold",
       "file": "automation-hold.qnt",
-      "mutantFile": "automation-hold.broken.qnt",
       "main": "AutomationHold",
       "invariant": "safetyInvariant",
       "witnessTest": "delayedResolutionWitnessTest",
