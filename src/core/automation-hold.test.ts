@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { listAutomationHolds, recordAutomationHold, type AutomationIncident } from './automation-hold.js';
+import {
+  listAutomationHolds, recordAutomationHold, resolveAutomationHold, type AutomationIncident,
+} from './automation-hold.js';
 
 const incident: AutomationIncident = {
   featureId: 'checkout',
@@ -119,4 +121,102 @@ test('recording leaves only the published record behind', async (t) => {
   await recordAutomationHold(dir, incident);
   assert.deepEqual(await readdir(dir), ['holds']);
   assert.deepEqual(await readdir(join(dir, 'holds')), [`${hold.id}.json`]);
+});
+
+async function audit(dir: string, id: string): Promise<Record<string, unknown>> {
+  return JSON.parse(await readFile(join(dir, 'resolutions', `${id}.json`), 'utf8')) as Record<string, unknown>;
+}
+
+test('resolving a hold removes it from the active list and keeps the original with an audit', async (t) => {
+  const dir = await store(t);
+  const hold = await recordAutomationHold(dir, incident);
+  const original = await readFile(join(dir, 'holds', `${hold.id}.json`), 'utf8');
+  await resolveAutomationHold(dir, hold.id, 'aki', 'reran CI, green');
+  assert.deepEqual(await listAutomationHolds(dir), []);
+  assert.equal(await readFile(join(dir, 'holds', `${hold.id}.json`), 'utf8'), original);
+  const { resolvedAt, ...recorded } = await audit(dir, hold.id);
+  assert.deepEqual(recorded, { id: hold.id, operator: 'aki', note: 'reran CI, green' });
+  assert.equal(new Date(String(resolvedAt)).toISOString(), resolvedAt);
+});
+
+test('a stale second resolution fails and leaves the first audit untouched', async (t) => {
+  const dir = await store(t);
+  const { id } = await recordAutomationHold(dir, incident);
+  await resolveAutomationHold(dir, id, 'first', 'fixed');
+  const before = await audit(dir, id);
+  await assert.rejects(resolveAutomationHold(dir, id, 'second', 'also fixed'), /already resolved/);
+  assert.deepEqual(await audit(dir, id), before);
+});
+
+test('only one of several concurrent resolutions succeeds, and its audit is the one kept', async (t) => {
+  const dir = await store(t);
+  const { id } = await recordAutomationHold(dir, incident);
+  const operators = Array.from({ length: 16 }, (_, index) => `operator-${index}`);
+  const results = await Promise.allSettled(operators.map((operator) => resolveAutomationHold(dir, id, operator, 'done')));
+  const winners = operators.filter((_, index) => results[index]?.status === 'fulfilled');
+  assert.equal(winners.length, 1);
+  assert.equal((await audit(dir, id)).operator, winners[0]);
+});
+
+test('a delayed resolution cannot clear a later revision, another feature, or a newer policy', async (t) => {
+  const dir = await store(t);
+  const old = await recordAutomationHold(dir, incident);
+  const later = await Promise.all([
+    { ...incident, revision: 'c'.repeat(40) },
+    { ...incident, featureId: 'search' },
+    { ...incident, policyDigest: 'd'.repeat(64) },
+  ].map((each) => recordAutomationHold(dir, each)));
+  await resolveAutomationHold(dir, old.id, 'aki', 'old incident');
+  await assert.rejects(resolveAutomationHold(dir, old.id, 'aki', 'delayed'), /already resolved/);
+  assert.deepEqual(
+    (await listAutomationHolds(dir)).map((hold) => hold.id),
+    later.map((hold) => hold.id).sort(),
+  );
+});
+
+test('replaying a resolved incident is refused out loud, with the audit unchanged', async (t) => {
+  const dir = await store(t);
+  const { id } = await recordAutomationHold(dir, incident);
+  await resolveAutomationHold(dir, id, 'aki', 'fixed');
+  const before = await audit(dir, id);
+  await assert.rejects(recordAutomationHold(dir, incident), /already resolved/);
+  assert.deepEqual(await audit(dir, id), before);
+});
+
+test('resolution needs an exact active hold, an operator, and a note', async (t) => {
+  const dir = await store(t);
+  const hold = await recordAutomationHold(dir, incident);
+  const invalid: [string, string, string][] = [
+    ['0'.repeat(64), 'aki', 'note'],
+    [hold.id.slice(0, 12), 'aki', 'note'],
+    [hold.id.toUpperCase(), 'aki', 'note'],
+    [`../holds/${hold.id}`, 'aki', 'note'],
+    [hold.id, '', 'note'],
+    [hold.id, '  ', 'note'],
+    [hold.id, 'aki', ''],
+    [hold.id, 'aki', '\n'],
+  ];
+  for (const [id, operator, note] of invalid) {
+    await assert.rejects(resolveAutomationHold(dir, id, operator, note), JSON.stringify([id, operator, note]));
+  }
+  assert.deepEqual(await listAutomationHolds(dir), [hold]);
+  assert.deepEqual(await readdir(dir), ['holds']);
+});
+
+test('a corrupt or orphaned resolution throws instead of hiding a hold', async (t) => {
+  const id = expectedId(incident);
+  const corruptions: [string, string][] = [
+    [`${id}.json`, '{not-json'],
+    [`${id}.json`, '{}'],
+    [`${id}.json`, JSON.stringify({ id, operator: '', note: 'n', resolvedAt: '2026-01-01T00:00:00.000Z' })],
+    [`${'0'.repeat(64)}.json`, JSON.stringify({ id: '0'.repeat(64), operator: 'a', note: 'n', resolvedAt: '2026-01-01T00:00:00.000Z' })],
+    ['stray.txt', ''],
+  ];
+  for (const [name, content] of corruptions) {
+    const dir = await store(t);
+    await recordAutomationHold(dir, incident);
+    await mkdir(join(dir, 'resolutions'));
+    await writeFile(join(dir, 'resolutions', name), content);
+    await assert.rejects(listAutomationHolds(dir), name);
+  }
 });

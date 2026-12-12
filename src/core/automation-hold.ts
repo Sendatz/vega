@@ -93,15 +93,48 @@ async function requireHold(dir: string, id: string): Promise<AutomationHold> {
   return hold;
 }
 
+function resolutionPath(dir: string, id: string): string {
+  return join(dir, 'resolutions', `${id}.json`);
+}
+
+function isFilled(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+async function isResolved(dir: string, id: string): Promise<boolean> {
+  const path = resolutionPath(dir, id);
+  const stored = await readJsonIfExists(path);
+  if (stored === undefined) return false;
+  const audit = typeof stored === 'object' && stored !== null ? stored as Record<string, unknown> : {};
+  if (audit.id !== id || !isFilled(audit.operator) || !isFilled(audit.note) || !isFilled(audit.resolvedAt)) {
+    throw new Error(`Corrupt automation hold resolution: ${path}`);
+  }
+  return true;
+}
+
 export async function recordAutomationHold(dir: string, incident: AutomationIncident): Promise<AutomationHold> {
   const parsed = parseIncident(incident);
   if (parsed === undefined) throw new Error('Invalid automation incident');
   const hold = toHold(parsed);
-  if (await publish(holdPath(dir, hold.id), hold)) return hold;
-  return requireHold(dir, hold.id);
+  if (!await publish(holdPath(dir, hold.id), hold)) await requireHold(dir, hold.id);
+  if (await isResolved(dir, hold.id)) throw new Error(`Automation hold already resolved: ${hold.id}`);
+  return hold;
 }
 
 export async function listAutomationHolds(dir: string): Promise<readonly AutomationHold[]> {
-  const ids = await listIds(join(dir, 'holds'));
-  return Promise.all(ids.map((id) => requireHold(dir, id)));
+  // Resolutions are read first: each is written after its hold, so a concurrent writer cannot look orphaned.
+  const resolved = await listIds(join(dir, 'resolutions'));
+  const holds = await Promise.all((await listIds(join(dir, 'holds'))).map((id) => requireHold(dir, id)));
+  const orphan = resolved.find((id) => !holds.some((hold) => hold.id === id));
+  if (orphan !== undefined) throw new Error(`Corrupt automation hold store: no hold for resolution ${orphan}`);
+  const flags = await Promise.all(holds.map((hold) => isResolved(dir, hold.id)));
+  return holds.filter((_, index) => !flags[index]);
+}
+
+export async function resolveAutomationHold(dir: string, id: string, operator: string, note: string): Promise<void> {
+  if (!isFilled(operator) || !isFilled(note)) throw new Error('Resolving a hold needs an operator and a note');
+  if (!SHA256.test(id)) throw new Error(`No automation hold: ${id}`);
+  await requireHold(dir, id);
+  const audit = { id, operator, note, resolvedAt: new Date().toISOString() };
+  if (!await publish(resolutionPath(dir, id), audit)) throw new Error(`Automation hold already resolved: ${id}`);
 }
