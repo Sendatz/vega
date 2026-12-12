@@ -113,6 +113,27 @@ function specPassingPoint(lines: readonly string[], index: number): PassingPoint
   return passingPoint(match?.[1]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''));
 }
 
+// The spec reporter repeats a suite's name on its closing line, which reads like a passing point.
+function withoutSpecSuiteClosers(lines: readonly string[]): readonly string[] {
+  const open: { readonly indent: number; readonly name: string; hasChild: boolean }[] = [];
+  return lines.map((line) => {
+    const match = /^(\s*)([▶✔✖﹣])\s+(.+?)\s*$/.exec(line);
+    if (match === null) return line;
+    const [, spaces = '', symbol = '', text = ''] = match;
+    const indent = spaces.length;
+    const top = open.at(-1);
+    if (top !== undefined && indent > top.indent) top.hasChild = true;
+    if (symbol === '▶') {
+      open.push({ indent, name: text, hasChild: false });
+      return line;
+    }
+    const name = text.replace(/\s+\([^()]*ms\)(?:\s+#.*)?$/, '');
+    if (top?.hasChild !== true || top.indent !== indent || top.name !== name) return line;
+    open.pop();
+    return '';
+  });
+}
+
 function parseNodeCountReports(
   output: string,
   format: 'tap' | 'node-spec',
@@ -138,7 +159,7 @@ function parseNodeCountReports(
     fileLoads = 0;
   };
   const pointAt = format === 'tap' ? tapPassingPoint : specPassingPoint;
-  const lines = output.split('\n');
+  const lines = format === 'tap' ? output.split('\n') : withoutSpecSuiteClosers(output.split('\n'));
   for (const [index, line] of lines.entries()) {
     const match = countLine.exec(line);
     if (match === null) {
