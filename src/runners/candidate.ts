@@ -35,6 +35,10 @@ const repositoryVariables = new Set([
   'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE',
 ]);
 const readOnly = { GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' };
+const identityVariables = {
+  GIT_AUTHOR_NAME: 'svega', GIT_AUTHOR_EMAIL: 'svega@localhost', GIT_AUTHOR_DATE: '@0 +0000',
+  GIT_COMMITTER_NAME: 'svega', GIT_COMMITTER_EMAIL: 'svega@localhost', GIT_COMMITTER_DATE: '@0 +0000',
+};
 
 function sourceEnvironment(): NodeJS.ProcessEnv {
   const inherited = Object.entries(process.env).filter(([name]) => !repositoryVariables.has(name));
@@ -53,6 +57,17 @@ async function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[])
   return stdout;
 }
 
+function exitedWithOne(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 1;
+}
+
+async function isAncestor(cwd: string, env: NodeJS.ProcessEnv, ancestor: string, descendant: string): Promise<boolean> {
+  return git(cwd, env, ['merge-base', '--is-ancestor', ancestor, descendant]).then(() => true, (error: unknown) => {
+    if (exitedWithOne(error)) return false;
+    throw error;
+  });
+}
+
 async function inspectSource(input: CandidateInput): Promise<Source> {
   const env = sourceEnvironment();
   const read = async (...args: string[]): Promise<string> => (await git(input.repoRoot, env, args)).replace(/\r?\n$/, '');
@@ -63,12 +78,9 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
     if (commit !== sha) throw new Error(`Not a commit in the target repository: ${sha}`);
   }
   for (const tip of [headSha, trunkSha]) {
-    await read('merge-base', '--is-ancestor', baseSha, tip).catch((error: unknown) => {
-      if (error instanceof Error && 'code' in error && error.code === 1) {
-        throw new Error(`Base ${baseSha} is not an ancestor of ${tip}`);
-      }
-      throw error;
-    });
+    if (!(await isAncestor(input.repoRoot, env, baseSha, tip))) {
+      throw new Error(`Base ${baseSha} is not an ancestor of ${tip}`);
+    }
   }
   const gitPath = async (name: string): Promise<string> => resolve(input.repoRoot, await read('rev-parse', '--git-path', name));
   const commonDir = resolve(input.repoRoot, await read('rev-parse', '--git-common-dir'));
@@ -113,12 +125,24 @@ async function createSharedRepository(directory: string, source: Source): Promis
   await copyFile(source.shallow, join(directory, '.git', 'shallow')).catch(missing);
 }
 
+async function merge(directory: string, trunkSha: string, headSha: string): Promise<string> {
+  const env = isolatedEnvironment();
+  if (await isAncestor(directory, env, trunkSha, headSha)) return headSha;
+  if (await isAncestor(directory, env, headSha, trunkSha)) return trunkSha;
+  const args = [`--attr-source=${trunkSha}`, 'merge-tree', '--write-tree', trunkSha, headSha];
+  const output = await git(directory, env, args).catch((error: unknown) => {
+    if (exitedWithOne(error)) throw new Error(`Merge conflict between trunk ${trunkSha} and head ${headSha}`);
+    throw error;
+  });
+  const commit = ['commit-tree', output.trim(), '-p', trunkSha, '-p', headSha, '-m', 'svega candidate'];
+  return (await git(directory, { ...env, ...identityVariables }, commit)).trim();
+}
+
 async function snapshot(directory: string, input: CandidateInput): Promise<Candidate> {
   const env = isolatedEnvironment();
   const run = (...args: string[]): Promise<string> => git(directory, env, args);
   const { baseSha, headSha, trunkSha } = input;
-  await run('merge-base', '--is-ancestor', trunkSha, headSha);
-  const candidateSha = headSha;
+  const candidateSha = await merge(directory, trunkSha, headSha);
   const candidateTreeSha = (await run('rev-parse', `${candidateSha}^{tree}`)).trim();
   await run('update-ref', '--no-deref', 'HEAD', candidateSha);
   const diff = await run('diff', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', '--name-only', '-z', trunkSha, candidateSha, '--');
