@@ -46,10 +46,13 @@ function hasOnlyExactNumbers(json: string): boolean {
   return true;
 }
 
+// A reviver makes JSON.parse recurse, so it rejects nesting that would overflow the recursive comparisons in callers.
+const keepValue = (_key: string, value: unknown): unknown => value;
+
 export function parseObservationJson(raw: string): ObservationJson {
   let value: unknown;
   try {
-    value = JSON.parse(raw) as unknown;
+    value = JSON.parse(raw, keepValue) as unknown;
   } catch {
     return { ok: false, problem: 'syntax' };
   }

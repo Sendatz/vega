@@ -60,3 +60,9 @@ test('reports a syntax problem ahead of a number problem', () => {
     assert.deepEqual(parseObservationJson(raw), { ok: false, problem: 'syntax' }, raw);
   }
 });
+
+test('rejects nesting too deep for the recursive comparison of observations', () => {
+  const nested = (depth: number): string => `${'['.repeat(depth)}1${']'.repeat(depth)}`;
+  assert.deepEqual(parseObservationJson(nested(100_000)), { ok: false, problem: 'syntax' });
+  assert.deepEqual(parseObservationJson(nested(100)), { ok: true, value: JSON.parse(nested(100)) as unknown });
+});
