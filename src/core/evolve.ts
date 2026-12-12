@@ -298,6 +298,10 @@ async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
   }
 }
 
+function matchesPathDetector(detectors: readonly ReplayDetector[], path: string): boolean {
+  return detectors.some((detector) => detector.kind === 'path' && matchesProtectedPath(detector, path));
+}
+
 function replayCoverage(
   occurrences: readonly CauseOccurrence[], detectors: readonly ReplayDetector[], isViolation: (file: string) => boolean,
 ): ReplayCoverage {
@@ -314,6 +318,7 @@ async function buildCauses(
   worktreeRoot: string, evidence: readonly CorrectionEvidence[], minOccurrences: number,
 ): Promise<readonly RecurringCause[]> {
   const tracked = await trackedFiles(worktreeRoot);
+  const corrected = new Set(evidence.flatMap(({ files }) => files));
   const structured = groupByInvariant(evidence, minOccurrences).map((cause) => {
     const entries = evidence.filter(({ invariant }) => invariant === cause.invariant);
     const rules = entries.flatMap(mechanicalRules);
@@ -338,13 +343,13 @@ async function buildCauses(
     const isViolation = (file: string) =>
       protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id));
     const violating = [...touched].filter(isViolation).sort();
-    const heldOut = tracked.filter((path) => !touched.has(path));
+    const detectors = detectorsFor(rules);
+    const heldOut = tracked.filter((path) => !touched.has(path) && !(corrected.has(path) && matchesPathDetector(detectors, path)));
     const examples: ReplayExample[] = [
       ...violating.map((text) => ({ kind: 'path' as const, text, violating: true })),
       ...nearestCorrectPaths(violating, heldOut).map((text) => ({ kind: 'path' as const, text, violating: false })),
       ...entries.map(({ summary }) => ({ kind: 'command' as const, text: summary, violating: true })),
     ];
-    const detectors = detectorsFor(rules);
     const coverage = replayCoverage(cause.occurrences, detectors, isViolation);
     const replay = replayDetectors(detectors, examples);
     const partial = replay.verdict === 'caught' && coverage.representedOccurrences < coverage.totalOccurrences;
