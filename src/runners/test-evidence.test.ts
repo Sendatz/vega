@@ -488,7 +488,7 @@ const suiteFile = (name: string, child: string) =>
 const passingChild = "it('/health', () => {});";
 const skippedChild = "it.skip('pending', () => {});";
 
-const realSpecRun = (context: TestContext, files: Readonly<Record<string, string>>) => {
+const realSpecExecution = (context: TestContext, files: Readonly<Record<string, string>>) => {
   const root = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   for (const [name, contents] of Object.entries(files)) writeFileSync(join(root, name), contents);
@@ -497,14 +497,69 @@ const realSpecRun = (context: TestContext, files: Readonly<Record<string, string
       cwd: root, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined },
     });
     assert.equal(status, 0, stdout + stderr);
-    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } }).status;
+    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } });
   };
+};
+
+const realSpecRun = (context: TestContext, files: Readonly<Record<string, string>>) => {
+  const execute = realSpecExecution(context, files);
+  return (...args: readonly string[]) => execute(...args).status;
 };
 
 test('does not count the first line of a Node 22 spec file load name split by a line feed', (context) => {
   const run = realSpecRun(context, { 'x\n': '', 'health.cjs': suiteFile('routes', passingChild) });
   assert.equal(run('x\n'), 'unknown');
   assert.equal(run('x\n', 'health.cjs'), 'success');
+});
+
+test('counts a multiline Node 22 spec file load once when its first line looks like a finished test', (context) => {
+  const names = ['load (1ms)\n', 'load (2.45ms)\nnext', 'load (4ms) # text\nend', 'load (1ms) # TODO\n\nmiddle (2ms)\nend'];
+  const run = realSpecRun(context, {
+    ...Object.fromEntries(names.map((name) => [name, ''])),
+    'health.cjs': suiteFile('routes', passingChild),
+    'timed.cjs': "require('node:test')('load (1ms)', () => {});",
+    'several.cjs': "const test = require('node:test'); for (const name of ['a (1ms)', 'b', 'c (2.5ms) # x']) test(name, () => {});",
+  });
+  for (const name of names) {
+    assert.equal(run(name), 'unknown', name);
+    assert.equal(run(name, 'health.cjs'), 'success', name);
+  }
+  assert.equal(run('timed.cjs'), 'success');
+  assert.equal(run('several.cjs'), 'success');
+});
+
+test('reads no count or point from inside a split Node 22 spec file load name', (context) => {
+  const names = [
+    'measure (14ms)\nℹ tests archived\nend',
+    'measure (14ms)\nℹ tests archived\nend',
+    'notes\nℹ tests archived',
+    'load (1ms)\n✔ second',
+    'load (1ms)\n▶ second',
+    'load (1ms)\n✖ second (2ms)\n﹣ third',
+    'plain\n✔ second',
+  ];
+  const run = realSpecRun(context, {
+    ...Object.fromEntries(names.map((name) => [name, ''])),
+    'health.cjs': suiteFile('routes', passingChild),
+    'several.cjs': "const test = require('node:test'); test('parent', async (t) => { await t.test('child', () => {}); }); test('other', () => {});",
+  });
+  for (const name of names) {
+    assert.equal(run(name), 'unknown', name);
+    assert.equal(run(name, 'health.cjs'), 'success', name);
+    assert.equal(run(name, 'several.cjs'), 'success', name);
+  }
+});
+
+test('does not join adjacent Node 22 spec tests that together spell a file name', (context) => {
+  const report = ['✔ a (1ms)', '✔ b (2ms)', ...totals('ℹ', 2, 0, 2, 0)];
+  assert.equal(specStatusWithFiles(context, ['a (1ms)\n✔ b'], report), 'success');
+  const many = Array.from({ length: 300 }, (_, index) => `✔ case ${index} (1ms)`);
+  assert.equal(specStatusWithFiles(context, [], [...many, ...totals('ℹ', 300, 0, 300, 0)]), 'success');
+});
+
+test('keeps a Node 22 spec point followed by unrelated output', (context) => {
+  const report = ['✔ /health (0.2ms)', 'request finished (3ms)', ...totals('ℹ', 1, 0, 1, 0)];
+  assert.equal(specStatusWithFiles(context, [], report), 'success');
 });
 
 test('closes a Node 22 spec suite by its complete name', () => {
@@ -526,4 +581,44 @@ test('tells a decorated Node 22 spec suite from the file load sharing its name',
     assert.equal(run(name, 'passing.cjs'), 'success', name);
     assert.equal(run(name, 'skipped.cjs'), 'unknown', name);
   }
+});
+
+test('does not take a numeric count inside a split Node 22 spec file load name as a report total', (context) => {
+  const names = ['batch (12ms)\nℹ tests 1\n✔ last', 'batch (12ms)\nℹ tests 0\n✔ last', 'batch (12ms)\nℹ suites 3\n✔ last'];
+  const execute = realSpecExecution(context, {
+    ...Object.fromEntries(names.map((name) => [name, ''])),
+    'health.cjs': suiteFile('routes', passingChild),
+  });
+  for (const name of names) {
+    const alone = execute(name);
+    assert.deepEqual([alone.status, alone.total, alone.passed], ['unknown', 1, 1], name);
+    const beside = execute(name, 'health.cjs');
+    assert.deepEqual([beside.status, beside.total, beside.passed], ['success', 2, 2], name);
+  }
+});
+
+test('keeps the longest Node 22 spec file load name when a shorter file matches its start', (context) => {
+  const names = ['run (2ms)\nsegment (3ms)\nℹ tests archived\nend', 'run (2ms)\nsegment (3ms)\n✔ more'];
+  for (const name of names) {
+    const files = { [name]: '', 'health.cjs': suiteFile('routes', passingChild) };
+    const execute = realSpecExecution(context, files);
+    const shorter = realSpecExecution(context, { ...files, 'run (2ms)\nsegment': '' });
+    for (const run of [execute, shorter]) {
+      const alone = run(name);
+      assert.deepEqual([alone.status, alone.total, alone.passed], ['unknown', 1, 1], name);
+      const beside = run(name, 'health.cjs');
+      assert.deepEqual([beside.status, beside.total, beside.passed], ['success', 2, 2], name);
+    }
+  }
+});
+
+test('keeps a Node 22 spec point that only a longer file name would cover', (context) => {
+  const report = ['✔ a (1ms)', 'b (2ms)', '✔ c (3ms)', ...totals('ℹ', 2, 0, 2, 0)];
+  assert.equal(specStatusWithFiles(context, ['a (1ms)\nb', 'a (1ms)\nb (2ms)\n✔ c'], report), 'success');
+});
+
+test('finds every split Node 22 spec file load before trying longer names', (context) => {
+  const names = Array.from({ length: 20 }, (_, index) => `load (1ms)\n✔ second${index}`);
+  const run = realSpecRun(context, Object.fromEntries(names.map((name) => [name, ''])));
+  assert.equal(run(...names), 'unknown');
 });
