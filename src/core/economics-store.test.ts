@@ -112,3 +112,13 @@ test('recording a cost appends a priced copy of the one known attempt and rewrit
   assert.ok((await readFile(path, 'utf8')).startsWith(before));
   assert.deepStrictEqual(await readModelRunSamples(path), [unpriced, retry, { ...unpriced, costUsd: 0.5 }]);
 });
+
+test('recording the identical cost again writes nothing', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  const before = await readFile(path, 'utf8');
+
+  assert.equal(await recordMeasuredCost(path, measured), 'unchanged');
+
+  assert.equal(await readFile(path, 'utf8'), before);
+});
