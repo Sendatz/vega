@@ -18,7 +18,9 @@
       "id": "watch-post-merge",
       "coveredFiles": [
         "src/cli.ts",
-        "src/core/post-merge-watch.ts"
+        "src/core/post-merge-watch.ts",
+        "src/cli-watch-post-merge.test.ts",
+        "src/core/post-merge-watch.test.ts"
       ],
       "driverId": "watch-post-merge-offline",
       "scenario": "watch-post-merge-verdicts",
