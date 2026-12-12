@@ -320,8 +320,8 @@ const commands = {
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
-      + '       svega task check-merge <id> [--stacked] [--risk-auto] [--trunk <ref>]\n'
-      + '       svega task merge <id> [--auto-merge] [--risk-auto] [--trunk <ref>]\n'
+      + '       svega task check-merge <id> [--stacked] [--risk-auto] [--auto-merge] [--trunk <ref>]\n'
+      + '       svega task merge <id> [--auto-merge] [--merge-queue] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
@@ -406,8 +406,8 @@ const commands = {
       + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
-      + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
-      + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
+      + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--risk-auto] [--auto-merge]\n'
+      + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--risk-auto] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
@@ -415,7 +415,7 @@ const commands = {
       'from-mission': option, 'job-id': option, 'fleet-id': option,
       evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option,
       by: option, reason: option, proof: option,
-      trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
+      trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
       'expected-check': repeated, 'release-check': repeated,
     },
@@ -2745,6 +2745,13 @@ function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictR
     ?? records.find((record) => verdictPrKey(record.prRef) === alias);
 }
 
+function candidateVerdict(records: readonly VerdictRecord[], items: readonly WorkItem[], prNumber: number): VerdictRecord | undefined {
+  const direct = findVerdict(records, String(prNumber));
+  if (direct !== undefined) return direct;
+  const tracked = items.find((item) => item.pr === prNumber && 'verdict' in item);
+  return tracked !== undefined && 'verdict' in tracked ? findVerdict(records, tracked.verdict.prRef) : undefined;
+}
+
 function verdictAuthPolicy(env: NodeJS.ProcessEnv): VerdictAuthPolicy {
   const signingKey = env.SVEGA_SIGNING_KEY;
   const verifierSigningKey = env.SVEGA_VERIFIER_SIGNING_KEY;
@@ -2924,7 +2931,12 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const state = await autopilotState(args);
   const { root, ledger, legacy } = state;
   const [trunk, { records, legacyRoots }] = await Promise.all([trunkSha(root, args.value('trunk')), loadSharedVerdictLedger(ledger, legacy)]);
-  const previous = findVerdict(records, prRef);
+  const landingRef = isUnattendedLanding(args) ? verdictPrKey(prRef) : prRef;
+  let previous = findVerdict(records, prRef);
+  if (previous === undefined && isUnattendedLanding(args) && /^\d+$/.test(landingRef)) {
+    const work = await loadWorkStore(defaultWorkStorePath(state.evidenceDir));
+    previous = candidateVerdict(records, work.items, integer(landingRef, '--pr', 1));
+  }
   const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots });
   if (mode !== 'stack' && args.value('base') !== undefined) {
     const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
@@ -2937,18 +2949,26 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
     authPolicy: verdictAuthPolicy(args.env), stackMode: mode === 'stack',
   });
+  const automation = isUnattendedLanding(args)
+    ? await landingAutomation(args, {
+        prRef: landingRef, worktreeRoot: root, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
+      })
+    : undefined;
   if (action === 'check') {
-    const text = mode === 'stack' && impact.action === 'merge'
+    const report = mode === 'stack' && impact.action === 'merge'
       ? `Review valid for dependent PR.\n${formatLandingReportText(impact)}`
       : formatLandingReportText(impact);
-    args.print(impact, text);
-    return impact.action === 'merge' ? 0 : 1;
+    const text = automation === undefined ? report : `${report}\n${automationLine(automation)}`;
+    args.print(automation === undefined ? impact : { ...impact, automation }, text);
+    return impact.action === 'merge' && automation?.eligible !== false ? 0 : 1;
   }
-  const result = await executeSafeLanding({
-    repoRoot: root, prNumber: integer(prRef, '--pr', 1), impact, mode,
-    dryRun: args.flag('dry-run'), mergeQueue: args.flag('auto-merge') || args.flag('merge-queue'),
-  });
-  args.print({ impact, result }, formatLandingReportText(impact, result));
+  const result = automation?.eligible === false
+    ? refusedLanding(automation)
+    : await executeSafeLanding({
+        repoRoot: root, prNumber: integer(landingRef, '--pr', 1), impact, mode,
+        dryRun: args.flag('dry-run'), mergeQueue: args.flag('auto-merge') || args.flag('merge-queue'),
+      });
+  args.print({ impact, result, ...(automation === undefined ? {} : { automation }) }, formatLandingReportText(impact, result));
   return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
 }
 
@@ -3026,9 +3046,7 @@ async function reviewedCandidate(
     loadSharedVerdictLedgerReadOnly(ledger, legacy),
     loadWorkStore(defaultWorkStorePath(evidenceDir)),
   ]);
-  const tracked = work.items.find((item) => item.pr === prNumber && 'verdict' in item);
-  const record = findVerdict(records, String(prNumber))
-    ?? (tracked !== undefined && 'verdict' in tracked ? findVerdict(records, tracked.verdict.prRef) : undefined);
+  const record = candidateVerdict(records, work.items, prNumber);
   if (record === undefined) throw new Error(`No independent verdict was recorded for PR ${prNumber}.`);
   assertReviewedVerifier(credentials, record, caller);
 
@@ -3092,6 +3110,37 @@ async function unattendedEligibility(args: Invocation, prNumber: number) {
     ...verification, ...evidenceSummary(candidate), risk,
     eligible: decision.eligible, reasons: [...verification.reasons, ...decision.reasons],
   };
+}
+
+function isUnattendedLanding(args: Invocation): boolean {
+  return args.flag('auto-merge') || args.flag('merge-queue') || args.flag('risk-auto');
+}
+
+interface Automation {
+  readonly eligible: boolean;
+  readonly reasons: readonly string[];
+}
+
+async function landingAutomation(
+  args: Invocation,
+  { prRef, worktreeRoot, baseSha, headSha, trunk }:
+    { prRef: string; worktreeRoot: string; baseSha: string; headSha: string; trunk: string },
+): Promise<Automation> {
+  const pinned = { ...scopedInvocation(args, { base: baseSha, head: headSha, trunk }), cwd: worktreeRoot };
+  try {
+    const { eligible, reasons } = await unattendedEligibility(pinned, integer(prRef, '--pr', 1));
+    return { eligible, reasons };
+  } catch (error) {
+    return { eligible: false, reasons: [error instanceof Error ? error.message : String(error)] };
+  }
+}
+
+function automationLine({ eligible, reasons }: Automation): string {
+  return eligible ? 'Automation: eligible' : `Automation: refused — ${reasons.join('; ')}`;
+}
+
+function refusedLanding({ reasons }: Automation) {
+  return { status: 'blocked' as const, reason: `Unattended landing refused: ${reasons.join('; ')}` };
 }
 
 function featureArguments(args: Invocation): number {
@@ -4163,8 +4212,11 @@ async function assessWorkLanding(
   worktreeRoot: string,
   sharedLedger: Awaited<ReturnType<typeof loadSharedVerdictLedger>>,
   mode: 'full' | 'stack',
+  prNumber: number | undefined,
 ) {
-  const previous = findVerdict(sharedLedger.records, item.verdict.prRef);
+  const previous = isUnattendedLanding(args) && prNumber !== undefined
+    ? candidateVerdict(sharedLedger.records, [{ ...item, pr: prNumber }], prNumber)
+    : findVerdict(sharedLedger.records, item.verdict.prRef);
   const trunk = await trunkSha(worktreeRoot, args.value('trunk'));
   const wtState = { ...state, root: worktreeRoot };
   const patch = await verdictPatch(
@@ -4193,7 +4245,7 @@ async function assessWorkLanding(
     worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha,
     gateLoosening: patch.gateLoosening, protectedPaths: policy.protectedPaths,
   });
-  return { patch, impact, riskVerdict };
+  return { patch, trunk, impact, riskVerdict };
 }
 
 async function workLand(
@@ -4214,14 +4266,15 @@ async function workLand(
   const doMerge = landAction === 'merge' || (landAction === 'land' && args.flag('merge'));
   const mergeQueue = args.flag('auto-merge') || args.flag('merge-queue');
   const riskAutoOnly = args.flag('risk-auto');
+  const unattended = isUnattendedLanding(args);
 
   // Runs before reconciliation and PR lookup so that a risk refusal never invokes gh.
-  if (doMerge && riskAutoOnly) {
+  if (doMerge && unattended) {
     const item = findWorkItemOrThrow(await loadWorkStore(state.storePath), rawId);
     if (item.stage === 'review-passed') {
       const worktreeRoot = await realpath(item.binding.worktreeRoot);
       const sharedLedger = await loadSharedVerdictLedger(state.ledger, state.legacy);
-      const { impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+      const { impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode, item.pr);
       if (riskVerdict.decision !== 'auto-merge') {
         // A refused risk verdict returns before the PR number or executor is used.
         const result = await executeSafeLanding({
@@ -4230,7 +4283,7 @@ async function workLand(
           mode: 'full',
           impact,
           executor: makeGhExecutor(args.env),
-          riskAutoOnly,
+          riskAutoOnly: unattended,
           riskVerdict,
         });
         const nextLine = 'svega task status';
@@ -4265,36 +4318,48 @@ async function workLand(
     return 1;
   }
 
-  const { patch, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+  const { patch, trunk, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode, prNumber);
+  const automation = unattended
+    ? await landingAutomation(args, {
+        prRef: String(prNumber), worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
+      })
+    : undefined;
 
   if (!doMerge) {
     const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
     const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
     const riskBlocked = riskAutoOnly && riskVerdict.decision !== 'auto-merge';
-    const nextLine = riskBlocked
+    const automationRefused = automation?.eligible === false;
+    const advised = mode === 'stack' && impact.action === 'merge'
+      ? `merge the parent PR, then run svega task check-merge ${displayId}`
+      : impact.action === 'merge'
+        ? `svega task merge ${displayId}`
+        : (next.command ?? next.action);
+    const nextLine = riskBlocked || (automationRefused && impact.action === 'merge')
       ? `request human review of PR #${prNumber} before merging ${displayId}`
-      : mode === 'stack' && impact.action === 'merge'
-        ? `merge the parent PR, then run svega task check-merge ${displayId}`
-        : impact.action === 'merge'
-          ? `svega task merge ${displayId}`
-          : (next.command ?? next.action);
+      : unattended && impact.action === 'blocked-no-verdict'
+        ? `record a fresh independent review with svega pr record-review --pr ${prNumber}, run svega pr verify-features --pr ${prNumber}, then check ${displayId} again`
+        : advised;
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
     const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
-    args.print({ item, prNumber, impact, risk: riskVerdict, next: nextLine },
-      `${header}${formatLandingReportText(impact)}\n${riskLine}\nnext: ${nextLine}`);
-    return impact.action === 'merge' && !riskBlocked ? 0 : 1;
+    const automationText = automation === undefined ? '' : `\n${automationLine(automation)}`;
+    args.print({ item, prNumber, impact, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine },
+      `${header}${formatLandingReportText(impact)}\n${riskLine}${automationText}\nnext: ${nextLine}`);
+    return impact.action === 'merge' && !riskBlocked && !automationRefused ? 0 : 1;
   }
 
-  const result = await executeSafeLanding({
-    repoRoot: worktreeRoot,
-    prNumber,
-    mode,
-    impact,
-    executor: ghExecutor,
-    mergeQueue,
-    riskAutoOnly,
-    riskVerdict,
-  });
+  const result = automation?.eligible === false
+    ? refusedLanding(automation)
+    : await executeSafeLanding({
+        repoRoot: worktreeRoot,
+        prNumber,
+        mode,
+        impact,
+        executor: ghExecutor,
+        mergeQueue,
+        riskAutoOnly,
+        riskVerdict,
+      });
 
   const now = new Date().toISOString();
   if (result.status === 'merged') {
@@ -4318,7 +4383,7 @@ async function workLand(
     }
     if (!confirmed) {
       const nextLine = 'svega task status';
-      args.print({ item, impact, result, risk: riskVerdict, error: 'GitHub did not confirm the merge.', next: nextLine },
+      args.print({ item, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), error: 'GitHub did not confirm the merge.', next: nextLine },
         `GitHub did not confirm the merge.\nnext: ${nextLine}`);
       return 1;
     }
@@ -4350,7 +4415,7 @@ async function workLand(
       }
     }
     const nextLine = 'svega task status';
-    args.print({ item: updated, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item: updated, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
@@ -4364,18 +4429,18 @@ async function workLand(
       };
     });
     const nextLine = 'svega task status';
-    args.print({ item: updated, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item: updated, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   if (result.status === 'verified') {
     const nextLine = `merge the parent PR before merging ${displayId}`;
-    args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `Review valid for dependent PR.\n${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    args.print({ item, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `Review valid for dependent PR.\n${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
     return 0;
   }
 
   const nextLine = 'svega task status';
-  args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+  args.print({ item, impact, result, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
   return 1;
 }
 

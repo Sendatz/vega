@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -489,10 +489,47 @@ test('stack landing checks the child delta against changes on trunk', (t) => {
   });
 });
 
+// Registers a feature driver and an unattended deployment so automatic landing can be verified for real.
+function enableUnattended({ root, env, cli }: ReturnType<typeof fixture>) {
+  const pack = join(root, 'feature-pack');
+  mkdirSync(pack);
+  writeFileSync(join(pack, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'fixture-features', name: 'fixture-features', scope: 'project',
+    verify: {
+      drivers: [{
+        id: 'cli', kind: 'cli', evidenceGlob: ['screen.txt'], exercise: 'node "${packDir}/drive.mjs"',
+        envTemplate: { SVEGA_EXPECTED_JSON: '{"shared":"Topic"}' },
+      }],
+      featureMap: [{ id: 'shared', coveredFiles: ['shared.txt', 'shared.test.js'], driverId: 'cli', scenario: 'topic text', required: true }],
+    },
+  }));
+  writeFileSync(join(pack, 'drive.mjs'), [
+    "import { readFileSync, writeFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    "const shared = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'shared.txt'), 'utf8').trim();",
+    "writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), shared);",
+    "writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ shared }));",
+  ].join('\n'));
+  Object.assign(env, {
+    SVEGA_VERIFIER_SIGNING_KEY: 'verifier-key-marker', SVEGA_AUTHORIZED_VERIFIERS: 'reviewer',
+    SVEGA_UNATTENDED_FEATURES: 'shared', SVEGA_AUDIT_PERCENT: '0',
+  });
+  const registered = cli('pack', 'register', pack, '--trust');
+  assert.equal(registered.status, 0, registered.stderr);
+}
+
 test('land checks trunk overlap and requires a confirmed read-back for a full merge', (t) => {
-  const { root, env, git, cli, json, commit } = fixture(t);
+  const repo = fixture(t);
+  const { root, cwd, env, git, cli, json, commit } = repo;
+  enableUnattended(repo);
   const base = commit('shared.txt', 'Original\n', 'Add shared file');
   git('switch', '-qc', 'topic');
+  writeFileSync(join(cwd, 'shared.test.js'), [
+    "const assert = require('node:assert/strict');",
+    "const { readFileSync } = require('node:fs');",
+    "require('node:test')('shared text', () => assert.equal(readFileSync('shared.txt', 'utf8'), 'Topic\\n'));",
+  ].join('\n'));
+  git('add', 'shared.test.js');
   const head = commit('shared.txt', 'Topic\n', 'Update shared file on topic');
   json([...recordArgs('#42'), '--base', base]);
   git('switch', '-q', 'main');
@@ -574,6 +611,9 @@ if (basename(process.execPath).toLowerCase() === 'gh.exe') {
   });
   env.CONFIRM_MERGE = 'queue';
   rmSync(merged);
+  assert.partialDeepStrictEqual(json([...merge, '--mode', 'full', '--merge-queue'], 1), { result: { status: 'blocked' } });
+  assert.equal(existsSync(merged), false);
+  json(['pr', 'verify-features', '--pr', '42', '--by', 'reviewer']);
   assert.partialDeepStrictEqual(json([...merge, '--mode', 'full', '--merge-queue']), {
     result: { status: 'pending-auto-merge', baseRefName: 'main', headRefOid: head },
   });
