@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join, posix, sep } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
@@ -298,10 +298,11 @@ async function runFeature(
   const timeoutMs = boundedTimeout(driver);
   const featureDir = await mkdtemp(join(runDir, `${safeName(entry.id)}-`));
   const [workdir, tmpDir, evidenceDir] = [join(featureDir, 'work'), join(featureDir, 'tmp'), join(featureDir, 'evidence')];
-  await Promise.all([workdir, tmpDir, evidenceDir].map((dir) => mkdir(dir, { recursive: true })));
+  const serviceEvidenceDir = join(featureDir, 'service-evidence');
+  await Promise.all([workdir, tmpDir, evidenceDir, serviceEvidenceDir].map((dir) => mkdir(dir, { recursive: true })));
   const port = await freePort();
   const observedPath = join(evidenceDir, OBSERVED_FILE);
-  const { SVEGA_EXPECTED_JSON: _expected, ...template } = driver.envTemplate ?? {};
+  const { SVEGA_EXPECTED_JSON: _expected, SVEGA_OBSERVED_JSON: _observed, ...template } = driver.envTemplate ?? {};
   const env: NodeJS.ProcessEnv = {
     ...(process.env['PATH'] === undefined ? {} : { PATH: process.env['PATH'] }),
     ...template,
@@ -317,8 +318,9 @@ async function runFeature(
     SVEGA_DB_PATH: join(tmpDir, 'state.db'),
     SVEGA_PORT: String(port),
     SVEGA_EVIDENCE_DIR: evidenceDir,
-    SVEGA_OBSERVED_JSON: observedPath,
   };
+  const serviceEnv: NodeJS.ProcessEnv = { ...env, SVEGA_EVIDENCE_DIR: serviceEvidenceDir };
+  const exerciseEnv: NodeJS.ProcessEnv = { ...env, SVEGA_OBSERVED_JSON: observedPath };
   const reasons: string[] = [];
   const steps: MutableSteps = {};
   const artifacts: FeatureDriverArtifact[] = [];
@@ -327,13 +329,13 @@ async function runFeature(
   const before = await worktreeState(options.repoRoot);
   try {
     if (driver.start !== undefined) {
-      service = startStep(driver.start, workdir, env, timeoutMs * 4);
+      service = startStep(driver.start, workdir, serviceEnv, timeoutMs * 4);
     }
     if (driver.diagnose !== undefined) {
       const deadline = Date.now() + timeoutMs;
       let ready = false;
       for (;;) {
-        const probe = await runStep(driver.diagnose, workdir, env, Math.max(1, deadline - Date.now()));
+        const probe = await runStep(driver.diagnose, workdir, serviceEnv, Math.max(1, deadline - Date.now()));
         steps.diagnose = probe.evidence;
         if (probe.evidence.exitCode === 0) {
           ready = true;
@@ -347,7 +349,9 @@ async function runFeature(
       }
       if (!ready) return evidenceOf(entry, { status: 'fail', reasons, expected, workdir: featureDir, port, steps, artifacts });
     }
-    const exercise = await runStep(driver.exercise, workdir, env, timeoutMs);
+    await rm(evidenceDir, { recursive: true, force: true });
+    await mkdir(evidenceDir);
+    const exercise = await runStep(driver.exercise, workdir, exerciseEnv, timeoutMs);
     steps.exercise = exercise.evidence;
     if (exercise.evidence.timedOut) reasons.push(`Exercise exceeded ${timeoutMs}ms.`);
     else if (exercise.evidence.exitCode !== 0) reasons.push(`Exercise exited with ${String(exercise.evidence.exitCode)}: ${exercise.tail.trim()}`);
