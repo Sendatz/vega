@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { constants } from 'node:os';
 import { join, posix, sep } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
@@ -79,6 +80,8 @@ type MutableSteps = { -readonly [K in keyof FeatureDriverSteps]: FeatureDriverSt
 interface StepOutcome {
   readonly evidence: FeatureDriverStep;
   readonly tail: string;
+  readonly signal: NodeJS.Signals | null;
+  readonly stoppedByRunner: boolean;
 }
 
 interface RunningStep {
@@ -93,6 +96,8 @@ const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
 const DRAIN_MS = 2_000;
 const OBSERVED_FILE = 'observed.json';
+const REQUESTABLE_SIGNALS: ReadonlySet<NodeJS.Signals> = new Set(['SIGTERM', 'SIGINT', 'SIGKILL']);
+const SIGTERM_EXIT_CODE = 128 + constants.signals.SIGTERM;
 const SHELL_TOKEN = /([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
 const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
 const DAEMON_LAUNCHER = /^(?:.*\/)?(?:setsid|nohup)$/;
@@ -158,6 +163,7 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
   let tail = '';
   let timedOut = false;
   let exited = false;
+  let stopping = false;
   const child = spawn(command, { shell: true, cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', (chunk: Buffer) => {
     stdoutHash.update(chunk);
@@ -185,7 +191,7 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
     launchError = error.message;
   });
   const done = new Promise<StepOutcome>((resolveDone) => {
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       clearTimeout(drain);
       exited = true;
@@ -195,6 +201,8 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
           stdoutSha256: stdoutHash.digest('hex'), stderrSha256: stderrHash.digest('hex'),
         },
         tail: `${tail}${launchError}`,
+        signal,
+        stoppedByRunner: stopping && signal === 'SIGKILL',
       });
     });
   });
@@ -202,6 +210,7 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
     done,
     exited: () => exited,
     stop: () => {
+      stopping = !exited;
       killGroup(child.pid);
       return done;
     },
@@ -212,11 +221,24 @@ function runStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs
   return startStep(command, cwd, env, timeoutMs).done;
 }
 
-function serviceFailure(step: FeatureDriverStep, endedEarly: boolean): string | undefined {
-  if (step.timedOut) return 'Service exceeded its lifetime limit.';
-  if (step.exitCode === null) return endedEarly ? 'Service exited with a signal.' : undefined;
-  if (step.exitCode !== 0) return `Service exited with ${step.exitCode}.`;
-  return endedEarly ? 'Service exited before teardown; the start command must stay in the foreground.' : undefined;
+interface Shutdown {
+  readonly endedEarly: boolean;
+  readonly operation: FeatureContext['operation'];
+  readonly teardown: FeatureDriverStep | undefined;
+  readonly teardownDeclared: boolean;
+}
+
+function serviceFailure(outcome: StepOutcome, shutdown: Shutdown): string | undefined {
+  const { timedOut, exitCode } = outcome.evidence;
+  const { endedEarly, operation, teardown, teardownDeclared } = shutdown;
+  if (timedOut) return 'Service exceeded its lifetime limit.';
+  if (exitCode === SIGTERM_EXIT_CODE && !endedEarly && operation === 'change' && teardown?.exitCode === 0) return undefined;
+  if (exitCode !== null && exitCode !== 0) return `Service exited with ${exitCode}.`;
+  if (exitCode === 0) return endedEarly ? 'Service exited before teardown; the start command must stay in the foreground.' : undefined;
+  if (outcome.signal === null) return 'Service ended without an exit status.';
+  if (outcome.stoppedByRunner) return undefined;
+  const requested = !endedEarly && teardownDeclared && REQUESTABLE_SIGNALS.has(outcome.signal);
+  return requested ? undefined : 'Service exited with a signal.';
 }
 
 async function freePort(): Promise<number> {
@@ -489,8 +511,12 @@ async function driveFeature(
       reasons.push(`Teardown failed: ${message(error)}`);
     } finally {
       if (service !== undefined) {
-        steps.start = (await service.stop()).evidence;
-        const failure = serviceFailure(steps.start, endedEarly);
+        const stopped = await service.stop();
+        steps.start = stopped.evidence;
+        const failure = serviceFailure(stopped, {
+          endedEarly, operation: context.operation, teardown: steps.teardown,
+          teardownDeclared: driver.teardown !== undefined,
+        });
         if (failure !== undefined) reasons.push(failure);
       }
     }
