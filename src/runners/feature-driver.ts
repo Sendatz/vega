@@ -77,6 +77,8 @@ type MutableSteps = { -readonly [K in keyof FeatureDriverSteps]: FeatureDriverSt
 interface StepOutcome {
   readonly evidence: FeatureDriverStep;
   readonly tail: string;
+  readonly signal: NodeJS.Signals | null;
+  readonly stoppedByRunner: boolean;
 }
 
 interface RunningStep {
@@ -90,6 +92,7 @@ const MAX_TIMEOUT_MS = 300_000;
 const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
 const OBSERVED_FILE = 'observed.json';
+const REQUESTABLE_SIGNALS: ReadonlySet<NodeJS.Signals> = new Set(['SIGTERM', 'SIGINT', 'SIGKILL']);
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -127,6 +130,7 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
   let tail = '';
   let timedOut = false;
   let exited = false;
+  let stopping = false;
   const child = spawn(command, { shell: true, cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', (chunk: Buffer) => {
     stdoutHash.update(chunk);
@@ -145,7 +149,7 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
     killGroup(child.pid);
   });
   const done = new Promise<StepOutcome>((resolveDone) => {
-    const finish = (exitCode: number | null, extra: string): void => {
+    const finish = (exitCode: number | null, signal: NodeJS.Signals | null, extra: string): void => {
       clearTimeout(timer);
       exited = true;
       resolveDone({
@@ -154,15 +158,18 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
           stdoutSha256: stdoutHash.digest('hex'), stderrSha256: stderrHash.digest('hex'),
         },
         tail: extra === '' ? tail : `${tail}${extra}`,
+        signal,
+        stoppedByRunner: stopping && signal === 'SIGKILL',
       });
     };
-    child.on('error', (error) => finish(null, error.message));
-    child.on('close', (code) => finish(code, ''));
+    child.on('error', (error) => finish(null, null, error.message));
+    child.on('close', (code, signal) => finish(code, signal, ''));
   });
   return {
     done,
     exited: () => exited,
     stop: () => {
+      stopping = !exited;
       killGroup(child.pid);
       return done;
     },
@@ -173,10 +180,14 @@ function runStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs
   return startStep(command, cwd, env, timeoutMs).done;
 }
 
-function serviceFailure(step: FeatureDriverStep, endedEarly: boolean): string | undefined {
-  if (step.timedOut) return 'Service exceeded its lifetime limit.';
-  if (step.exitCode === null) return endedEarly ? 'Service exited with a signal.' : undefined;
-  return step.exitCode === 0 ? undefined : `Service exited with ${step.exitCode}.`;
+function serviceFailure(outcome: StepOutcome, endedEarly: boolean, teardownDeclared: boolean): string | undefined {
+  const { timedOut, exitCode } = outcome.evidence;
+  if (timedOut) return 'Service exceeded its lifetime limit.';
+  if (exitCode !== null) return exitCode === 0 ? undefined : `Service exited with ${exitCode}.`;
+  if (outcome.signal === null) return 'Service ended without an exit status.';
+  if (outcome.stoppedByRunner) return undefined;
+  const requested = !endedEarly && teardownDeclared && REQUESTABLE_SIGNALS.has(outcome.signal);
+  return requested ? undefined : 'Service exited with a signal.';
 }
 
 async function freePort(): Promise<number> {
@@ -471,8 +482,9 @@ async function driveFeature(
       else if (teardown.evidence.exitCode !== 0) reasons.push(`Teardown exited with ${String(teardown.evidence.exitCode)}: ${teardown.tail.trim()}`);
     }
     if (service !== undefined) {
-      steps.start = (await service.stop()).evidence;
-      const failure = serviceFailure(steps.start, endedEarly);
+      const stopped = await service.stop();
+      steps.start = stopped.evidence;
+      const failure = serviceFailure(stopped, endedEarly, driver.teardown !== undefined);
       if (failure !== undefined) reasons.push(failure);
     }
   }

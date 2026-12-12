@@ -543,6 +543,47 @@ test('a service failure during a successful teardown voids the reproduction', as
   assert.equal('reproduced' in (evidence ?? {}), false);
 });
 
+const endsOnClose = (end: string): Partial<VerifyDriverSpec> => ({
+  start: `ulimit -c 0; echo $$ > "$SVEGA_TMP_DIR/service.pid"; while [ ! -e "$SVEGA_TMP_DIR/closing" ]; do sleep 0.05; done; ${end}`,
+  diagnose: 'test -s "$SVEGA_TMP_DIR/service.pid"',
+  teardown: 'touch "$SVEGA_TMP_DIR/closing"; while kill -0 "$(cat "$SVEGA_TMP_DIR/service.pid")" 2>/dev/null; do sleep 0.05; done',
+});
+
+test('a crash signal during a successful teardown fails both operations', async () => {
+  for (const signal of ['ABRT', 'SEGV', 'USR1']) {
+    const crash = endsOnClose(`kill -${signal} $$`);
+    const { evidence: before } = await baselineOf(crash);
+    assert.equal(before?.steps.teardown?.exitCode, 0);
+    assert.equal(before?.steps.start?.exitCode, null);
+    assert.equal(before?.reasons.at(-1), 'Service exited with a signal.', signal);
+    assert.equal('reproduced' in (before ?? {}), false, signal);
+    const after = (await runFeatureDrivers(await retryOptions(crash))).features[0];
+    assert.equal(after?.status, 'fail', signal);
+    assert.deepEqual(after?.reasons, ['Service exited with a signal.'], signal);
+  }
+});
+
+test('a termination signal requested by teardown keeps the result', async () => {
+  for (const signal of ['TERM', 'INT', 'KILL']) {
+    const stop = endsOnClose(`kill -${signal} $$`);
+    const { evidence: before } = await baselineOf(stop);
+    assert.equal(before?.reproduced, true, `${signal} ${JSON.stringify(before?.reasons)}`);
+    const after = (await runFeatureDrivers(await retryOptions(stop))).features[0];
+    assert.deepEqual(after?.reasons, [], signal);
+  }
+});
+
+test('a service that kills itself before teardown is not a requested termination', async () => {
+  const pid = '"$SVEGA_TMP_DIR/service.pid"';
+  const { evidence } = await baselineOf({
+    start: `echo $$ > ${pid}; kill -KILL $$`,
+    diagnose: `until [ -s ${pid} ] && ! kill -0 "$(cat ${pid})" 2>/dev/null; do sleep 0.05; done`,
+    teardown: 'true',
+  });
+  assert.deepEqual(evidence?.reasons.slice(1), ['Service exited with a signal.']);
+  assert.equal('reproduced' in (evidence ?? {}), false);
+});
+
 test('the baseline does not run without a scenario, a distinct before oracle, or trust', async () => {
   const cases: readonly [Partial<VerifyDriverSpec>, Partial<FeatureDriverOptions>][] = [
     [{ envTemplate: {} }, {}],
