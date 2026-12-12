@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { PackOrigin } from '../types.js';
-import { issueVerifiedCandidate, type VerifiedCandidateOptions } from './verified-candidate.js';
+import { checkVerifiedCandidate, issueVerifiedCandidate, type VerifiedCandidateOptions } from './verified-candidate.js';
 
 type Feature = VerifiedCandidateOptions['featureMap'][number];
 type Driver = VerifiedCandidateOptions['drivers'][number];
@@ -209,4 +209,106 @@ test('G4a leaves no receipt for a head after a later failed run', async () => {
   const second = await issueVerifiedCandidate({ ...options, drivers: [failing] });
   assert.equal(second.valid, false);
   assert.equal(existsSync(first.receiptPath ?? ''), false);
+});
+
+async function issued() {
+  const context = await fixture();
+  const result = await issueVerifiedCandidate(context.options);
+  assert.equal(result.valid, true, result.reasons.join(' '));
+  const receiptPath = result.receiptPath ?? '';
+  return { ...context, result, receiptPath, directory: dirname(receiptPath) };
+}
+
+test('G4b reloads a stored receipt without running any driver', async () => {
+  const { options, result, spawnLog } = await issued();
+  assert.deepEqual(await checkVerifiedCandidate(options), result);
+  assert.equal((await spawns(spawnLog)).length, 1);
+});
+
+test('G4b rejects a moved trunk, stale policy, other identities, and a missing receipt', async () => {
+  const { options, driver, feature, receiptPath, spawnLog, commit } = await issued();
+  const before = await readFile(receiptPath, 'utf8');
+  const trunkSha = await commit('main', { 'README.md': 'trunk moved\n' });
+  const cases: readonly [Partial<VerifiedCandidateOptions>, RegExp][] = [
+    [{ trunkSha }, /trunkSha differs/],
+    [{ policyDigest: 'f'.repeat(64) }, /policyDigest differs/],
+    [{ drivers: [{ ...driver, envTemplate: { SVEGA_EXPECTED_JSON: '{"state":"other"}' } }] }, /did not produce the expected result/],
+    [{ drivers: [{ ...driver, exercise: 'true' }] }, /observations differ/],
+    [{ featureMap: [{ ...feature, scenario: 'another scenario' }] }, /does not require/],
+    [{ isTrusted: () => false }, /not trusted/],
+    [{ signingKey: 'another-key' }, /signature-invalid/],
+    [{ verifierId: 'someone-else' }, /assigned reviewer/],
+    [{ ownerId: 'someone-else' }, /owner-mismatch/],
+    [{ cacheRoot: join(options.cacheRoot, 'empty') }, /missing/],
+  ];
+  for (const [change, reason] of cases) {
+    const result = await checkVerifiedCandidate({ ...options, ...change });
+    assert.equal(result.valid, false, String(reason));
+    assert.match(result.reasons.join('\n'), reason);
+    assert.deepEqual(result.coveredFeatures, []);
+    assert.equal(result.receiptPath, undefined);
+  }
+  assert.equal(await readFile(receiptPath, 'utf8'), before);
+  assert.equal((await spawns(spawnLog)).length, 1);
+});
+
+test('G4b rejects a bundle moved from another head', async () => {
+  const { options, directory, commit } = await issued();
+  const headSha = await commit('head', { 'src/more.txt': 'more\n' });
+  await cp(directory, join(dirname(directory), headSha), { recursive: true });
+  const result = await checkVerifiedCandidate({ ...options, headSha });
+  assert.equal(result.valid, false);
+  assert.match(result.reasons.join('\n'), /commit-mismatch/);
+});
+
+test('G4b rejects altered, missing, malformed, or redirected stored bytes', async () => {
+  const { options, parent, receiptPath, directory } = await issued();
+  const original = await readFile(receiptPath, 'utf8');
+  const stored = JSON.parse(original) as {
+    observations: { exitCode: number; observed: string; artifacts: { path: string; ref: string }[] }[];
+  };
+  const observed = stored.observations[0]?.observed ?? '';
+  const artifact = stored.observations[0]?.artifacts[0]?.ref ?? '';
+  const rejected = async (reason: RegExp): Promise<void> => {
+    const result = await checkVerifiedCandidate(options);
+    assert.equal(result.valid, false, String(reason));
+    assert.match(result.reasons.join('\n'), reason);
+  };
+  for (const ref of [observed, artifact]) {
+    const path = join(directory, ref);
+    const bytes = await readFile(path);
+    await writeFile(path, 'altered');
+    await rejected(/altered/);
+    await rm(path);
+    await rejected(/missing/);
+    await writeFile(join(parent, 'outside'), bytes);
+    await symlink(join(parent, 'outside'), path);
+    await rejected(/regular file inside the cache/);
+    await rm(path);
+    await writeFile(path, bytes);
+  }
+  const edited = (change: (value: typeof stored) => void): string => {
+    const value = JSON.parse(original) as typeof stored;
+    change(value);
+    return JSON.stringify(value);
+  };
+  const bundles: readonly [string, RegExp][] = [
+    ['{', /malformed/],
+    ['{"receipt":{}}', /malformed/],
+    ['{"receipt":{},"observations":[null]}', /malformed/],
+    [edited((value) => { const [first] = value.observations; if (first) first.observed = '../../outside'; }), /malformed/],
+    [edited((value) => { const [first] = value.observations; if (first) first.exitCode = 2; }), /did not produce/],
+    [edited((value) => { value.observations[0]?.artifacts.pop(); }), /artifact hashes differ/],
+    [edited((value) => { value.observations.pop(); }), /no observation/],
+  ];
+  for (const [bundle, reason] of bundles) {
+    await writeFile(receiptPath, bundle);
+    await rejected(reason);
+  }
+  await writeFile(receiptPath, original);
+  assert.equal((await checkVerifiedCandidate(options)).valid, true);
+  await rename(directory, join(parent, 'moved'));
+  await symlink(join(parent, 'moved'), directory);
+  assert.ok((await readdir(directory)).includes('receipt.json'));
+  await rejected(/regular file inside the cache/);
 });

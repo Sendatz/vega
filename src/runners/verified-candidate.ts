@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import {
@@ -260,6 +260,73 @@ async function issue(candidate: Candidate, plan: Plan, options: VerifiedCandidat
   return { reasons: [], receiptPath };
 }
 
+async function readStored(directory: string, ref: string): Promise<Buffer> {
+  const path = join(directory, ref);
+  const resolved = await realpath(path).catch(() => undefined);
+  if (resolved === undefined) throw new Error(`Stored evidence is missing: ${ref}`);
+  if (resolved !== path || !(await lstat(path)).isFile()) {
+    throw new Error(`Stored evidence is not a regular file inside the cache: ${ref}`);
+  }
+  return readFile(path);
+}
+
+async function readBlob(directory: string, ref: unknown): Promise<Buffer> {
+  if (typeof ref !== 'string' || !/^blobs\/[0-9a-f]{64}$/.test(ref)) throw malformed();
+  const bytes = await readStored(directory, ref);
+  if (`blobs/${sha256(bytes)}` !== ref) throw new Error(`Stored evidence bytes were altered: ${ref}`);
+  return bytes;
+}
+
+function malformed(): Error {
+  return new Error('Stored receipt is malformed.');
+}
+
+async function loadArtifact(directory: string, value: unknown): Promise<FeatureArtifactBytes> {
+  if (!isRecord(value) || typeof value['path'] !== 'string') throw malformed();
+  return { path: value['path'], bytes: await readBlob(directory, value['ref']) };
+}
+
+async function loadRecord(directory: string, value: unknown, plan: Plan): Promise<FeatureRecord> {
+  if (!isRecord(value) || !Array.isArray(value['artifacts'])) throw malformed();
+  const { featureId, driverId, scenario, exitCode, stdoutSha256, stderrSha256 } = value;
+  if (typeof exitCode !== 'number' || typeof stdoutSha256 !== 'string' || typeof stderrSha256 !== 'string') throw malformed();
+  const requirement = plan.features.map((feature) => feature.requirement).find((candidate) =>
+    candidate.featureId === featureId && candidate.driverId === driverId && candidate.scenario === scenario);
+  if (requirement === undefined) throw new Error('Stored receipt lists a feature that policy does not require.');
+  const artifacts: readonly unknown[] = value['artifacts'];
+  return {
+    featureId: requirement.featureId,
+    driverId: requirement.driverId,
+    ...(requirement.scenario === undefined ? {} : { scenario: requirement.scenario }),
+    expected: requirement.expected,
+    command: requirement.command,
+    observed: (await readBlob(directory, value['observed'])).toString('utf8'),
+    exitCode, stdoutSha256, stderrSha256,
+    artifacts: await Promise.all(artifacts.map((artifact) => loadArtifact(directory, artifact))),
+  };
+}
+
+function parseBundle(raw: string): { readonly receipt: unknown; readonly observations: readonly unknown[] } {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw malformed();
+  }
+  if (!isRecord(value) || !Array.isArray(value['observations'])) throw malformed();
+  return { receipt: value['receipt'], observations: value['observations'] };
+}
+
+async function reload(candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions): Promise<Outcome> {
+  const directory = await receiptDirectory(options);
+  const bundle = parseBundle((await readStored(directory, 'receipt.json')).toString('utf8'));
+  const records = await Promise.all(bundle.observations.map((value) => loadRecord(directory, value, plan)));
+  const verification = verifyFeatureReceipt(bundle.receipt, expectationOf(candidate, plan, options, records));
+  return verification.valid
+    ? { reasons: [], receiptPath: join(directory, 'receipt.json') }
+    : { reasons: [verification.reason] };
+}
+
 async function evaluate(
   options: VerifiedCandidateOptions, use: (candidate: Candidate, plan: Plan) => Promise<Outcome>,
 ): Promise<VerifiedCandidateResult> {
@@ -286,4 +353,8 @@ async function evaluate(
 
 export async function issueVerifiedCandidate(options: VerifiedCandidateOptions): Promise<VerifiedCandidateResult> {
   return evaluate(options, (candidate, plan) => issue(candidate, plan, options));
+}
+
+export async function checkVerifiedCandidate(options: VerifiedCandidateOptions): Promise<VerifiedCandidateResult> {
+  return evaluate(options, (candidate, plan) => reload(candidate, plan, options));
 }
