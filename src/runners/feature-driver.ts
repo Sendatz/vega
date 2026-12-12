@@ -98,7 +98,7 @@ const DRAIN_MS = 2_000;
 const OBSERVED_FILE = 'observed.json';
 const REQUESTABLE_SIGNALS: ReadonlySet<NodeJS.Signals> = new Set(['SIGTERM', 'SIGINT', 'SIGKILL']);
 const SIGTERM_EXIT_CODE = 128 + constants.signals.SIGTERM;
-const SHELL_TOKEN = /([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
+const SHELL_TOKEN = /((?:\\\n)+|#.*)|([;&|()\n]+)|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s;&|()<>'"\\])+)/g;
 const COMMAND_PREFIX = /^(?:exec|env|command|[A-Za-z_]\w*=.*)$/;
 const DAEMON_LAUNCHER = /^(?:.*\/)?(?:setsid|nohup)$/;
 const DAEMON_FLAG = /^--(?:detach|daemonize)(?:=(.*))?$/;
@@ -129,23 +129,18 @@ function boundedTimeout(driver: VerifyDriverSpec): number {
 function daemonRequest(command: string): string | undefined {
   const words: { readonly text: string; readonly leads: boolean }[] = [];
   let leads = true;
-  let comment = false;
-  for (const [, separator, raw] of command.matchAll(SHELL_TOKEN)) {
-    if (separator !== undefined) {
-      comment &&= !separator.includes('\n');
-      leads = true;
-      continue;
-    }
-    comment ||= raw?.startsWith('#') === true;
-    if (comment || raw === undefined) continue;
-    const text = raw.replace(/["'\\]/g, '');
+  for (const [, , separator, raw] of command.matchAll(SHELL_TOKEN)) {
+    if (separator !== undefined) leads = true;
+    if (raw === undefined) continue;
+    const text = raw.replace(/\\\n|["'\\]/g, '');
     words.push({ text, leads });
     leads &&= COMMAND_PREFIX.test(text);
   }
   return words.find(({ text, leads: isCommand }, index) => {
     if (isCommand && DAEMON_LAUNCHER.test(text)) return true;
     const flag = DAEMON_FLAG.exec(text);
-    return flag !== null && !DAEMON_OFF.test(flag[1] ?? words[index + 1]?.text ?? '');
+    const next = words[index + 1];
+    return flag !== null && !DAEMON_OFF.test(flag[1] ?? (next?.leads === false ? next.text : ''));
   })?.text;
 }
 
