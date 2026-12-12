@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { copyFile, lstat, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 
 export interface Candidate {
   readonly repoRoot: string;
@@ -52,7 +53,7 @@ function isolatedEnvironment(): NodeJS.ProcessEnv {
 
 async function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
-    cwd, env, maxBuffer: 64 * 1024 * 1024,
+    cwd, env: withoutReceiptSigningKeys(env), maxBuffer: 64 * 1024 * 1024,
   });
   return stdout;
 }
