@@ -6,15 +6,31 @@ import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { automationHoldDir } from './cli-features.js';
+import { recordAutomationHold } from './core/automation-hold.js';
 import { resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 
+const gitHome = mkdtempSync(join(tmpdir(), 'svega-risk-git-'));
+writeFileSync(join(gitHome, 'gitconfig'), '');
+const gitIsolation = (home: string): NodeJS.ProcessEnv => ({
+  HOME: home, GIT_CONFIG_GLOBAL: join(gitHome, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
+});
+test.after(() => rmSync(gitHome, { recursive: true, force: true }));
+
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...gitIsolation(gitHome) } }).trim();
 }
+
+const deployment = {
+  SVEGA_VERIFIER_SIGNING_KEY: 'verifier-key-marker',
+  SVEGA_AUTHORIZED_VERIFIERS: 'reviewer',
+  SVEGA_UNATTENDED_FEATURES: 'app',
+  SVEGA_AUDIT_PERCENT: '0',
+};
 
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
   for (const [path, content] of Object.entries(files)) {
@@ -48,13 +64,30 @@ if (args[0] === 'repo') {
 }
 
 
-function writeExercisePack(root: string): string {
+const driverScript = `
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const present = existsSync(join(process.env.SVEGA_REPO_ROOT, process.argv[2]));
+writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), 'present: ' + present);
+writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ present }));
+`;
+
+function writeExercisePack(root: string, covered: readonly string[]): string {
   const dir = join(root, 'exercise-pack');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'svega-pack.json'), JSON.stringify({
     version: 1, id: 'fixture-exercise', name: 'fixture-exercise', scope: 'project',
     checks: [{ id: 'fixture-exercise-check', command: 'node "${packDir}/exercise.mjs"', parser: 'exit-code', evidence: 'exercise' }],
+    verify: {
+      drivers: [{
+        id: 'cli', kind: 'cli', evidenceGlob: ['screen.txt'],
+        exercise: `node "\${packDir}/drive.mjs" "${covered[0]}"`,
+        envTemplate: { SVEGA_EXPECTED_JSON: '{"present":true}' },
+      }],
+      featureMap: [{ id: 'app', coveredFiles: covered, driverId: 'cli', scenario: 'module present', required: true }],
+    },
   }));
+  writeFileSync(join(dir, 'drive.mjs'), driverScript);
   writeFileSync(join(dir, 'exercise.mjs'), [
     "import assert from 'node:assert/strict';",
     "import { execFileSync } from 'node:child_process';",
@@ -76,6 +109,7 @@ async function reviewedTask(
   t: test.TestContext,
   baseFiles: Readonly<Record<string, string>>,
   change: (worktree: string, succeed: (...args: string[]) => Promise<void>) => void | Promise<void>,
+  covered: readonly string[] = ['search.js', 'search.test.js'],
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-risk-landing-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -92,8 +126,9 @@ async function reviewedTask(
   git(repo, 'commit', '-m', 'init');
 
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    HOME: home,
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SVEGA_'))),
+    ...gitIsolation(home),
+    ...deployment,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
@@ -101,10 +136,10 @@ async function reviewedTask(
   };
   writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 
-  const run = async (...args: string[]) => {
+  const runWith = async (overrides: NodeJS.ProcessEnv, ...args: string[]) => {
     try {
       const { stdout, stderr } = await execFileAsync(
-        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 },
+        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env: { ...env, ...overrides }, timeout: 60_000 },
       );
       return { code: 0, stdout, stderr };
     } catch (error) {
@@ -112,12 +147,13 @@ async function reviewedTask(
       return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
     }
   };
+  const run = (...args: string[]) => runWith({}, ...args);
   const succeed = async (...args: string[]) => {
     const result = await run(...args);
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
   };
 
-  await succeed('pack', 'register', writeExercisePack(root), '--trust');
+  await succeed('pack', 'register', writeExercisePack(root, covered), '--trust');
   await succeed('task', 'add', 'Change search', '--change', '--owner', 'implementer');
   const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
@@ -130,7 +166,14 @@ async function reviewedTask(
   writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
 
   const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
-  return { run, ghCalls };
+  // Reconciles first so the task records its PR number, then issues signed evidence from the reviewed checkout.
+  const verifyCandidate = async (overrides: NodeJS.ProcessEnv = {}) => {
+    await succeed('task', 'check-merge', 'task-1');
+    const issued = await runWith(overrides, '--cwd', worktree, 'pr', 'verify-features', '--pr', '42', '--by', 'reviewer');
+    assert.equal(issued.code, 0, `${issued.stdout}\n${issued.stderr}`);
+  };
+
+  return { root, repo, worktree, run, runWith, succeed, verifyCandidate, ghCalls };
 }
 
 const source = 'export const empty = null;\n';
@@ -141,10 +184,12 @@ test('small change with a test is low risk and merges with --risk-auto', async (
   const task = await reviewedTask(t, { 'search.js': source }, (worktree) => {
     writeFiles(worktree, { 'search.js': changedSource, 'search.test.js': testSource });
   });
+  await task.verifyCandidate();
 
   const preview = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
   assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
   const report = JSON.parse(preview.stdout);
+  assert.deepEqual(report.automation, { eligible: true, reasons: [] });
   assert.equal(report.risk.tier, 'low');
   assert.equal(report.risk.decision, 'auto-merge');
   assert.equal(report.next, 'svega task merge task-1');
@@ -280,7 +325,8 @@ test('a large pure rename counts no changed lines when diff.renames is disabled'
     git(worktree, 'config', 'diff.renames', 'false');
     git(worktree, 'mv', 'large.js', 'moved.js');
     writeFiles(worktree, { 'search.test.js': testSource });
-  });
+  }, ['moved.js', 'large.js', 'search.test.js']);
+  await task.verifyCandidate();
 
   const preview = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
   assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
@@ -297,4 +343,101 @@ test('check-merge accepts a tracked filename that is a single space', async (t) 
   const preview = await task.run('task', 'check-merge', 'task-1', '--json');
   assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
   assert.ok(JSON.parse(preview.stdout).risk);
+});
+
+const unattendedChecks: readonly (readonly string[])[] = [
+  ['task', 'check-merge', 'task-1', '--risk-auto'],
+  ['task', 'check-merge', 'task-1', '--auto-merge'],
+  ['task', 'check-merge', 'task-1', '--merge-queue'],
+  ['task', 'land', 'task-1', '--auto-merge'],
+];
+
+type ReviewedTask = Awaited<ReturnType<typeof reviewedTask>>;
+
+async function refusedCheck(task: ReviewedTask, reason: RegExp, args = unattendedChecks[0] ?? [], env: NodeJS.ProcessEnv = {}) {
+  const result = await task.runWith(env, ...args, '--json');
+  assert.equal(result.code, 1, `${args.join(' ')} ${reason}\n${result.stdout}\n${result.stderr}`);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.automation.eligible, false, `${reason}`);
+  assert.match(report.automation.reasons.join('\n'), reason);
+  assert.ok(report.risk.tier, 'risk fields are preserved');
+  assert.doesNotMatch(report.next, /svega task merge/, `${reason}`);
+}
+
+async function staleReview(task: ReviewedTask) {
+  const result = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(result.code, 1, result.stdout);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Cannot check merge for task-1 in stage/);
+}
+
+async function smallTask(t: test.TestContext) {
+  return reviewedTask(t, { 'search.js': source }, (worktree) => {
+    writeFiles(worktree, { 'search.js': changedSource, 'search.test.js': testSource });
+  });
+}
+
+test('unattended task checks refuse a candidate without current signed evidence', async (t) => {
+  const task = await smallTask(t);
+  await task.succeed('task', 'check-merge', 'task-1');
+  for (const args of unattendedChecks) await refusedCheck(task, /Stored evidence is missing/, args);
+  await refusedCheck(task, /SVEGA_VERIFIER_SIGNING_KEY|SVEGA_AUTHORIZED_VERIFIERS/, undefined, { SVEGA_AUTHORIZED_VERIFIERS: '' });
+  const manual = await task.run('task', 'check-merge', 'task-1', '--json');
+  assert.equal(manual.code, 0, manual.stdout);
+  assert.equal(JSON.parse(manual.stdout).automation, undefined);
+
+  await task.verifyCandidate();
+  for (const args of unattendedChecks) {
+    const eligible = await task.run(...args, '--json');
+    assert.equal(eligible.code, 0, `${args.join(' ')}\n${eligible.stdout}\n${eligible.stderr}`);
+    assert.deepEqual(JSON.parse(eligible.stdout).automation, { eligible: true, reasons: [] });
+  }
+  await refusedCheck(task, /evidence-unverified/, undefined, { SVEGA_AUDIT_PERCENT: '1' });
+  await refusedCheck(task, /feature-not-allowed/, undefined, { SVEGA_UNATTENDED_FEATURES: 'other' });
+
+  await task.verifyCandidate({ SVEGA_AUDIT_PERCENT: '100' });
+  await refusedCheck(task, /sampled-for-review/, undefined, { SVEGA_AUDIT_PERCENT: '100' });
+  await task.verifyCandidate();
+
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const holds = automationHoldDir(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: join(task.root, 'cache') }));
+  await recordAutomationHold(holds, {
+    featureId: 'app', revision: git(task.worktree, 'rev-parse', 'HEAD'), reason: 'ci', policyDigest: 'c'.repeat(64),
+  });
+  await refusedCheck(task, /feature-held/);
+  rmSync(holds, { recursive: true });
+
+  writeFiles(task.repo, { 'docs/note.md': 'trunk moved\n' });
+  git(task.repo, 'add', 'docs/note.md');
+  git(task.repo, 'commit', '-m', 'trunk moves');
+  await refusedCheck(task, /evidence-unverified/);
+});
+
+test('unattended task checks refuse a changed policy, a new head and unmapped paths', async (t) => {
+  const task = await smallTask(t);
+  await task.verifyCandidate();
+  const extra = join(task.root, 'extra');
+  writeFiles(extra, { 'svega-pack.json': JSON.stringify({
+    version: 1, id: 'extra', name: 'extra', scope: 'project',
+    guard: { protectedPaths: [{ id: 'docs', pattern: 'docs/**', reason: 'review', suggestedCommand: 'ask' }] },
+  }) });
+  await task.succeed('pack', 'register', extra);
+  await staleReview(task);
+
+  const uncovered = await reviewedTask(t, { 'search.js': source, 'old.js': source }, (worktree) => {
+    git(worktree, 'mv', 'old.js', 'renamed.js');
+    writeFiles(worktree, { 'search.js': changedSource, 'search.test.js': testSource });
+  }, ['search.js', 'search.test.js', 'renamed.js']);
+  await uncovered.succeed('task', 'check-merge', 'task-1');
+  await refusedCheck(uncovered, /No required feature covers: old\.js/);
+
+  const unmatched = await reviewedTask(t, { 'search.js': source }, (worktree) => {
+    writeFiles(worktree, { 'search.js': changedSource, 'search.test.js': testSource });
+  }, ['elsewhere.js']);
+  await unmatched.succeed('task', 'check-merge', 'task-1');
+  await refusedCheck(unmatched, /no-required-features|No required feature covers/);
+
+  writeFiles(task.worktree, { 'search.js': 'export const empty = [ ];\n' });
+  git(task.worktree, 'commit', '-am', 'new head');
+  await staleReview(task);
 });

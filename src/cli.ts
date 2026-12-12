@@ -320,7 +320,7 @@ const commands = {
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
-      + '       svega task check-merge <id> [--stacked] [--risk-auto] [--trunk <ref>]\n'
+      + '       svega task check-merge <id> [--stacked] [--risk-auto] [--auto-merge] [--trunk <ref>]\n'
       + '       svega task merge <id> [--auto-merge] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
@@ -3094,6 +3094,33 @@ async function unattendedEligibility(args: Invocation, prNumber: number) {
   };
 }
 
+function isUnattendedLanding(args: Invocation): boolean {
+  return args.flag('auto-merge') || args.flag('merge-queue') || args.flag('risk-auto');
+}
+
+interface Automation {
+  readonly eligible: boolean;
+  readonly reasons: readonly string[];
+}
+
+async function landingAutomation(
+  args: Invocation,
+  { prRef, worktreeRoot, baseSha, headSha, trunk }:
+    { prRef: string; worktreeRoot: string; baseSha: string; headSha: string; trunk: string },
+): Promise<Automation> {
+  const pinned = { ...scopedInvocation(args, { base: baseSha, head: headSha, trunk }), cwd: worktreeRoot };
+  try {
+    const { eligible, reasons } = await unattendedEligibility(pinned, integer(prRef, '--pr', 1));
+    return { eligible, reasons };
+  } catch (error) {
+    return { eligible: false, reasons: [error instanceof Error ? error.message : String(error)] };
+  }
+}
+
+function automationLine({ eligible, reasons }: Automation): string {
+  return eligible ? 'Automation: eligible' : `Automation: refused — ${reasons.join('; ')}`;
+}
+
 function featureArguments(args: Invocation): number {
   if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
   for (const name of ['base', 'head', 'trunk', 'by']) {
@@ -4193,7 +4220,7 @@ async function assessWorkLanding(
     worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha,
     gateLoosening: patch.gateLoosening, protectedPaths: policy.protectedPaths,
   });
-  return { patch, impact, riskVerdict };
+  return { patch, trunk, impact, riskVerdict };
 }
 
 async function workLand(
@@ -4265,13 +4292,19 @@ async function workLand(
     return 1;
   }
 
-  const { patch, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+  const { patch, trunk, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+  const automation = isUnattendedLanding(args)
+    ? await landingAutomation(args, {
+        prRef: String(prNumber), worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
+      })
+    : undefined;
 
   if (!doMerge) {
     const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
     const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
     const riskBlocked = riskAutoOnly && riskVerdict.decision !== 'auto-merge';
-    const nextLine = riskBlocked
+    const automationRefused = automation?.eligible === false;
+    const nextLine = riskBlocked || (automationRefused && impact.action === 'merge')
       ? `request human review of PR #${prNumber} before merging ${displayId}`
       : mode === 'stack' && impact.action === 'merge'
         ? `merge the parent PR, then run svega task check-merge ${displayId}`
@@ -4280,9 +4313,10 @@ async function workLand(
           : (next.command ?? next.action);
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
     const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
-    args.print({ item, prNumber, impact, risk: riskVerdict, next: nextLine },
-      `${header}${formatLandingReportText(impact)}\n${riskLine}\nnext: ${nextLine}`);
-    return impact.action === 'merge' && !riskBlocked ? 0 : 1;
+    const automationText = automation === undefined ? '' : `\n${automationLine(automation)}`;
+    args.print({ item, prNumber, impact, risk: riskVerdict, ...(automation === undefined ? {} : { automation }), next: nextLine },
+      `${header}${formatLandingReportText(impact)}\n${riskLine}${automationText}\nnext: ${nextLine}`);
+    return impact.action === 'merge' && !riskBlocked && !automationRefused ? 0 : 1;
   }
 
   const result = await executeSafeLanding({
