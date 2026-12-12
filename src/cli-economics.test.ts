@@ -354,3 +354,22 @@ test('headless job-run records attempts when finalization fails', (t) => {
   assert.equal(JSON.parse(result.stdout).jobs[0].finalized, false);
   assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]), [[1, false, 'cheap']]);
 });
+
+test('task record-review stores the task model apart from its owner and the reviewer', (t) => {
+  const { repo, env, succeed, stored } = setupRepo(t);
+  succeed('task', 'add', 'Update notes', '--change', '--owner', 'cheap', '--model', 'vendor-large');
+  succeed('task', 'add', 'Update docs', '--change', '--owner', 'cheap');
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
+  for (const [index, { id, binding }] of store.items.entries()) {
+    writeFileSync(join(binding.worktreeRoot, 'search.js'), `export const limit = ${index + 2};\n`);
+    writeFileSync(join(binding.worktreeRoot, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
+    git(binding.worktreeRoot, 'add', '-A');
+    git(binding.worktreeRoot, 'commit', '-m', 'update search');
+    succeed('task', 'run-checks', id);
+    succeed('task', 'record-review', id, '--fail', '--by', 'reviewer', '--evidence', 'verified');
+  }
+
+  assert.deepEqual(stored().map(({ targetId, model }) => [targetId, model]),
+    [['cheap', 'vendor-large'], ['cheap', undefined]]);
+});

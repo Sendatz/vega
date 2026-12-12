@@ -4001,6 +4001,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     jobId: updated.id,
     attempt: updated.history.filter(({ cause }) => cause === 'verdict').length,
     targetId: updated.ownerId,
+    ...(updated.model === undefined ? {} : { model: updated.model }),
     passed: decision !== 'fail',
     timestamp: now,
     ...(updated.stage === 'stopped' ? { escalatedFromTargetId: updated.ownerId } : {}),
