@@ -44,3 +44,12 @@ test('selectMappedFeatures normalizes repository-relative separators before matc
     ['nested-feature'],
   );
 });
+
+test('selectMappedFeatures rejects drive-prefixed paths and keeps nested colon segments', () => {
+  for (const path of ['C:secret', './C:secret']) {
+    const driveMap: readonly FeatureMapEntry[] = [{ id: 'drive-feature', coveredFiles: [path], driverId: 'cli-smoke' }];
+    assert.deepEqual(selectMappedFeatures([path], driveMap), []);
+  }
+  const nestedMap: readonly FeatureMapEntry[] = [{ id: 'colon-feature', coveredFiles: ['src/C:secret'], driverId: 'cli-smoke' }];
+  assert.deepEqual(selectMappedFeatures(['src/C:secret'], nestedMap).map((entry) => entry.id), ['colon-feature']);
+});

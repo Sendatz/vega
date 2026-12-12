@@ -84,7 +84,6 @@ test('discoverModelCatalog unions repository formal/, repositoryModelDirs, and p
 test('normalizeRepoRelativePath normalizes clean paths and rejects escapes, absolutes, UNC, and wildcards', () => {
   assert.deepEqual(normalizeRepoRelativePath('./src/pay/'), { ok: true, path: 'src/pay' });
   assert.deepEqual(normalizeRepoRelativePath('src\\My Folder\\Retry File.ts'), { ok: true, path: 'src/My Folder/Retry File.ts' });
-  assert.deepEqual(normalizeRepoRelativePath('src/C:secret'), { ok: true, path: 'src/C:secret' });
 
   for (const bad of [
     '',
@@ -94,8 +93,6 @@ test('normalizeRepoRelativePath normalizes clean paths and rejects escapes, abso
     '/',
     '/etc/passwd',
     'C:\\Users\\demo\\file.ts',
-    'C:secret',
-    './C:secret',
     '\\\\server\\share\\file.ts',
     '//server/share/file.ts',
     '../secret.ts',

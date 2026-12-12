@@ -164,6 +164,17 @@ test('validates and resolves verify drivers and feature maps across layered pack
   }));
 });
 
+test('keeps model-only repositoryModelDirs behavior for drive-like and absolute paths', () => {
+  for (const [input, expected] of [['C:notes', 'C:notes'], ['./C:notes', 'C:notes'], ['src/C:notes', 'src/C:notes']] as const) {
+    const pack = validatePolicyPack({ ...manifest, repositoryModelDirs: [input] });
+    const resolved = mergePolicyPacks([{ manifest: pack, source: 'file:org' }]);
+    assert.deepEqual(resolved.repositoryModelDirs.map(({ dir }) => dir), [expected]);
+  }
+  for (const input of ['/etc/models', '\\models', 'C:/models', 'C:\\models']) {
+    assert.throws(() => validatePolicyPack({ ...manifest, repositoryModelDirs: [input] }), /repositoryModelDirs/);
+  }
+});
+
 test('rejects retired top-level test and OpenAPI fields in policy packs', () => {
   assert.throws(() => validatePolicyPack({ ...manifest, testCommand: 'npm test' }), /pack\.testCommand/);
   assert.throws(() => validatePolicyPack({ ...manifest, openApiSpec: 'api.json' }), /pack\.openApiSpec/);

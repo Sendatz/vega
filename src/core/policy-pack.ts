@@ -6,6 +6,7 @@ import type {
   WithOrigin,
 } from '../types.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
+import { normalizeFeaturePath } from './feature-map.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
 
@@ -140,6 +141,12 @@ const repoRelativeDir: Validator = (value, field) => {
   if (!normalized.ok) throw new Error(`${field} is invalid: ${normalized.reason}`);
 };
 
+const featureCoveredPath: Validator = (value, field) => {
+  if (typeof value !== 'string') throw new Error(`${field} must be a non-empty string`);
+  const normalized = normalizeFeaturePath(value);
+  if (!normalized.ok) throw new Error(`${field} is invalid: ${normalized.reason}`);
+};
+
 const verifyCommand: Validator = (value, field) => {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${field} must be a non-empty string`);
   if (value.includes('\0')) throw new Error(`${field} must not contain NUL bytes`);
@@ -184,7 +191,7 @@ const verifyDriverList = arrayOf(object({
 
 const verifyFeatureMapList = arrayOf(object({
   id: nonEmpty,
-  coveredFiles: nonEmptyArrayOf(repoRelativeDir),
+  coveredFiles: nonEmptyArrayOf(featureCoveredPath),
   driverId: nonEmpty,
 }, {
   scenario: nonEmpty,
@@ -814,7 +821,7 @@ function mergeVerifyDrivers(
 
 function normalizeFeatureCoveredFiles(entry: FeatureMapEntry): readonly string[] {
   const normalized = entry.coveredFiles.map((rawPath) => {
-    const path = normalizeRepoRelativePath(rawPath);
+    const path = normalizeFeaturePath(rawPath);
     if (!path.ok) throw new Error(`pack.verify.featureMap entry "${entry.id}" has invalid coveredFiles path: ${path.reason}`);
     return path.path;
   });

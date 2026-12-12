@@ -75,6 +75,9 @@ export function normalizeRepoRelativePath(raw: string): PathNormalizationResult 
   if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
     return { ok: false, reason: 'UNC paths are not allowed.' };
   }
+  if (/^[A-Za-z]:[/\\]/.test(trimmed)) {
+    return { ok: false, reason: 'Drive-letter paths are not allowed.' };
+  }
   if (trimmed.startsWith('/') || trimmed.startsWith('\\')) {
     return { ok: false, reason: 'Absolute paths are not allowed.' };
   }
@@ -87,9 +90,6 @@ export function normalizeRepoRelativePath(raw: string): PathNormalizationResult 
   }
   while (normalized.endsWith('/')) {
     normalized = normalized.slice(0, -1);
-  }
-  if (/^[A-Za-z]:/.test(normalized)) {
-    return { ok: false, reason: 'Drive-letter paths are not allowed.' };
   }
   if (!normalized || normalized === '.') {
     return { ok: false, reason: 'Root-only path is not allowed.' };
@@ -900,10 +900,6 @@ function normalizeChangedPathForMatch(raw: string): string | undefined {
   return normalized.ok ? normalized.path : undefined;
 }
 
-export function matchesCoveredFilePath(coveredPath: string, changedPath: string): boolean {
-  return changedPath === coveredPath || changedPath.startsWith(coveredPath + '/');
-}
-
 export function matchCoveredPaths(
   entry: FormalModelCatalogEntry,
   changedPaths: readonly string[],
@@ -931,7 +927,7 @@ export function matchCoveredPaths(
       continue;
     }
     for (const covered of entry.coveredFiles) {
-      if (matchesCoveredFilePath(covered, changed)) {
+      if (changed === covered || changed.startsWith(covered + '/')) {
         matched.add(changed);
         break;
       }
