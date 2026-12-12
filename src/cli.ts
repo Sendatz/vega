@@ -50,6 +50,7 @@ import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
+import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
@@ -331,8 +332,8 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend]',
-    options: { samples: option, recommend: flag },
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path>',
+    options: { samples: option, recommend: flag, input: option },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
   },
@@ -5052,8 +5053,24 @@ async function economicsSamples(args: Invocation): Promise<readonly ModelRunSamp
   return readModelRunSamples(await economicsStorePath(args, root));
 }
 
+async function compareAgents(args: Invocation): Promise<number> {
+  const path = resolve(args.cwd, required(args.value('input'), '--input'));
+  const input: unknown = JSON.parse(await readFile(path, 'utf8'));
+  const report = compareExperiment(input);
+  const shown = (value: number | null) => value === null ? 'unknown' : value.toFixed(4);
+  args.print(report, [
+    `Paired trials: ${report.pairedTrials}; observation days: ${report.observationDays}`,
+    'arm\tmodel\tsuccess\tattempts\tcost per success (USD)\tunknown values',
+    ...report.arms.map((arm) => [`${arm.priceTier}/${arm.gate}`, arm.model, `${arm.successes}/${arm.trials}`,
+      arm.attempts, shown(arm.costPerSuccessUsd),
+      Object.entries(arm).filter(([, value]) => value === null).map(([name]) => name).join(', ') || '-'].join('\t')),
+  ].join('\n'));
+  return 0;
+}
+
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
+  if (action === 'compare') return compareAgents(args);
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
@@ -6054,7 +6071,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
