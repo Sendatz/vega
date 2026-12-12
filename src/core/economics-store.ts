@@ -1,7 +1,7 @@
 import { appendFile, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ensureDir } from './cache.js';
-import type { ModelRunSample } from './routing-economics.js';
+import { latestPerRun, type ModelRunSample } from './routing-economics.js';
 
 const repoIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
@@ -27,15 +27,16 @@ function isOptionalAttempt(value: unknown): value is number | undefined {
 
 function parseSample(value: unknown): ModelRunSample | undefined {
   if (!isRecord(value)) return undefined;
-  const { runId, targetId, passed, timestamp, costUsd, escalatedFromTargetId, jobId, attempt } = value;
+  const { runId, targetId, model, passed, timestamp, costUsd, escalatedFromTargetId, jobId, attempt } = value;
   if (!isNonBlank(runId) || !isNonBlank(targetId) || !isNonBlank(timestamp) || typeof passed !== 'boolean') {
     return undefined;
   }
   if (!isOptionalCost(costUsd) || !isOptionalAttempt(attempt)) return undefined;
-  if (!isOptionalString(jobId) || !isOptionalString(escalatedFromTargetId)) return undefined;
+  if (!isOptionalString(model) || !isOptionalString(jobId) || !isOptionalString(escalatedFromTargetId)) return undefined;
   return {
     runId,
     targetId,
+    ...(model === undefined ? {} : { model }),
     passed,
     timestamp,
     ...(costUsd === undefined ? {} : { costUsd }),
@@ -80,4 +81,33 @@ export async function readModelRunSamples(filePath: string): Promise<readonly Mo
     .filter((line) => line.trim() !== '')
     .map(parseLine)
     .filter((sample) => sample !== undefined);
+}
+
+export interface MeasuredCost {
+  readonly runId: string;
+  readonly jobId: string;
+  readonly attempt: number;
+  readonly costUsd: number;
+}
+
+export async function recordMeasuredCost(filePath: string, measured: MeasuredCost): Promise<'recorded' | 'unchanged'> {
+  const { runId, jobId, attempt, costUsd } = measured;
+  if (!Number.isFinite(costUsd) || costUsd < 0) throw new Error('Cost must be a finite nonnegative number');
+  const matches = (await readModelRunSamples(filePath))
+    .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
+  const facts = ({ targetId, model, passed, escalatedFromTargetId }: ModelRunSample) =>
+    JSON.stringify([targetId, model, passed, escalatedFromTargetId]);
+  if (new Set(matches.map(facts)).size > 1) {
+    throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} is ambiguous: its rows disagree`);
+  }
+  if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
+    throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} already has a different cost`);
+  }
+  const [current] = latestPerRun(matches);
+  if (!current) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
+  if (current.costUsd === costUsd) return 'unchanged';
+  const content = await readFile(filePath, 'utf8');
+  if (!content.endsWith('\n')) await appendFile(filePath, '\n', 'utf8');
+  await appendModelRunSample(filePath, { ...current, costUsd });
+  return 'recorded';
 }

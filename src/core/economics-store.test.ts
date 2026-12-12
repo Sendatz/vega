@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './economics-store.js';
-import type { ModelRunSample } from './routing-economics.js';
+import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './economics-store.js';
+import { summarizeModelEconomics, type ModelRunSample } from './routing-economics.js';
 
 async function temporaryCacheRoot(context: TestContext): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'svega-economics-'));
@@ -37,6 +37,16 @@ test('appended samples round-trip without inventing optional fields', async (con
   await appendModelRunSample(path, minimal);
 
   assert.deepStrictEqual(await readModelRunSamples(path), [full, minimal]);
+});
+
+test('a sample keeps its actual model apart from its routing target', async (context) => {
+  const path = economicsSamplesPath(await temporaryCacheRoot(context), 'repo-1');
+  const modelled: ModelRunSample = { ...minimal, model: 'vendor-large' };
+
+  await appendModelRunSample(path, modelled);
+  await appendModelRunSample(path, minimal);
+
+  assert.deepStrictEqual(await readModelRunSamples(path), [modelled, minimal]);
 });
 
 test('a missing file reads as no samples', async (context) => {
@@ -81,4 +91,103 @@ test('economicsSamplesPath defaults to the global file and rejects path traversa
   for (const repoId of ['../evil', 'a/b', '', '.hidden', 'a'.repeat(65)]) {
     assert.throws(() => economicsSamplesPath('cache', repoId), /Invalid repository ID/);
   }
+});
+
+const measured = { runId: 'run-2', jobId: 'job-1', attempt: 1, costUsd: 0.5 };
+const unpriced: ModelRunSample = { ...minimal, jobId: 'job-1', attempt: 1, model: 'vendor-large' };
+
+async function storeWith(context: TestContext, ...samples: readonly ModelRunSample[]): Promise<string> {
+  const path = economicsSamplesPath(await temporaryCacheRoot(context), 'repo-1');
+  for (const sample of samples) await appendModelRunSample(path, sample);
+  return path;
+}
+
+test('recording a cost appends a priced copy of the one known attempt and rewrites nothing', async (context) => {
+  const retry = { ...unpriced, attempt: 2 };
+  const path = await storeWith(context, unpriced, retry);
+  const before = await readFile(path, 'utf8');
+
+  assert.equal(await recordMeasuredCost(path, measured), 'recorded');
+
+  assert.ok((await readFile(path, 'utf8')).startsWith(before));
+  assert.deepStrictEqual(await readModelRunSamples(path), [unpriced, retry, { ...unpriced, costUsd: 0.5 }]);
+});
+
+test('recording the identical cost again writes nothing', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  const before = await readFile(path, 'utf8');
+
+  assert.equal(await recordMeasuredCost(path, measured), 'unchanged');
+
+  assert.equal(await readFile(path, 'utf8'), before);
+});
+
+test('recording a cost for an unknown attempt fails without creating a trial', async (context) => {
+  const path = await storeWith(context, unpriced, minimal);
+  const before = await readFile(path, 'utf8');
+
+  for (const unknown of [{ runId: 'run-9' }, { jobId: 'job-9' }, { attempt: 2 }]) {
+    await assert.rejects(recordMeasuredCost(path, { ...measured, ...unknown }), /No economics sample/);
+  }
+  await assert.rejects(recordMeasuredCost(`${path}.absent`, measured), /No economics sample/);
+
+  assert.equal(await readFile(path, 'utf8'), before);
+  assert.deepStrictEqual(await readModelRunSamples(`${path}.absent`), []);
+});
+
+test('recording a different cost for a priced attempt is rejected', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  const before = await readFile(path, 'utf8');
+
+  await assert.rejects(recordMeasuredCost(path, { ...measured, costUsd: 0.75 }), /already has a different cost/);
+
+  assert.equal(await readFile(path, 'utf8'), before);
+});
+
+test('recording a cost is rejected when rows for the attempt disagree', async (context) => {
+  for (const other of [{ targetId: 'target-c' }, { model: 'vendor-small' }, { passed: true }, { escalatedFromTargetId: 'target-c' }]) {
+    const path = await storeWith(context, unpriced, { ...unpriced, ...other });
+    const before = await readFile(path, 'utf8');
+
+    await assert.rejects(recordMeasuredCost(path, measured), /ambiguous/);
+
+    assert.equal(await readFile(path, 'utf8'), before);
+  }
+});
+
+test('a later unpriced duplicate row does not hide a cost that is recorded again', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  await appendModelRunSample(path, { ...unpriced, timestamp: '2026-01-03T00:00:00.000Z' });
+
+  assert.equal(await recordMeasuredCost(path, measured), 'recorded');
+  assert.equal(await recordMeasuredCost(path, measured), 'unchanged');
+
+  const [summary] = summarizeModelEconomics(await readModelRunSamples(path));
+  assert.deepStrictEqual([summary?.totalRuns, summary?.costSampleCount, summary?.totalCostUsd], [1, 1, 0.5]);
+});
+
+test('recording an unusable cost is rejected and writes nothing', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await recordMeasuredCost(path, measured);
+  const before = await readFile(path, 'utf8');
+
+  for (const costUsd of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(recordMeasuredCost(path, { ...measured, costUsd }), /finite nonnegative/);
+  }
+
+  assert.equal(await readFile(path, 'utf8'), before);
+});
+
+test('recording after a truncated final line keeps both the fragment and the cost', async (context) => {
+  const path = await storeWith(context, unpriced);
+  await appendFile(path, '{"runId":"trunc', 'utf8');
+  const before = await readFile(path, 'utf8');
+
+  await recordMeasuredCost(path, measured);
+
+  assert.ok((await readFile(path, 'utf8')).startsWith(`${before}\n`));
+  assert.deepStrictEqual(await readModelRunSamples(path), [unpriced, { ...unpriced, costUsd: 0.5 }]);
 });

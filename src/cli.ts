@@ -15,7 +15,7 @@ import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './ad
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
-import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
+import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
@@ -51,8 +51,11 @@ import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merg
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
-import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
-import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
+import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './core/economics-store.js';
+import {
+  recommendTargetForTask, summarizeActualModels, summarizeModelEconomics,
+  type ActualModelSummary, type ModelEconomicsSummary, type ModelRunSample,
+} from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
@@ -332,8 +335,11 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path>',
-    options: { samples: option, recommend: flag, input: option },
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | record-cost --run-id <id> --job-id <id> --attempt <n> --cost-usd <n> | compare --input <path>',
+    options: {
+      samples: option, recommend: flag, input: option,
+      'run-id': option, 'job-id': option, attempt: option, 'cost-usd': option,
+    },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
   },
@@ -2609,6 +2615,21 @@ function amount(value: string, label: string): number {
   return number;
 }
 
+function shortestPlainDecimal(number: number): string {
+  const [digits = '', negativeExponent] = String(number).split('e-');
+  return negativeExponent === undefined
+    ? digits : `0.${'0'.repeat(Number(negativeExponent) - 1)}${digits.replace('.', '')}`;
+}
+
+function plainDecimal(value: string, label: string): number {
+  const number = Number(value);
+  const canonical = value.includes('.') ? value.replace(/\.?0+$/, '') : value;
+  if (!/^\d+(\.\d+)?$/.test(value) || number > Number.MAX_SAFE_INTEGER || shortestPlainDecimal(number) !== canonical) {
+    throw new Error(`${label} must be a plain nonnegative decimal within range`);
+  }
+  return number;
+}
+
 async function autopilotState(args: Invocation, cwd = args.cwd) {
   const root = await repoRoot(cwd);
   const [repoCommonDir, registered] = await Promise.all([gitCommonDir(root), execGit(root, ['worktree', 'list', '--porcelain', '-z'])]);
@@ -4001,6 +4022,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     jobId: updated.id,
     attempt: updated.history.filter(({ cause }) => cause === 'verdict').length,
     targetId: updated.ownerId,
+    ...(updated.model === undefined ? {} : { model: updated.model }),
     passed: decision !== 'fail',
     timestamp: now,
     ...(updated.stage === 'stopped' ? { escalatedFromTargetId: updated.ownerId } : {}),
@@ -4615,12 +4637,15 @@ function missionWorkflowAuthorization(args: Invocation, source: Repository): Non
   };
 }
 
-function missionSamples(report: MissionReport): readonly ModelRunSample[] {
+function missionSamples(report: MissionReport, targets: readonly AgentTarget[]): readonly ModelRunSample[] {
+  const models = new Map(targets.map(({ id, model }) => [id, model]));
   const timestamp = new Date().toISOString();
   return report.jobs.flatMap(({ jobId, attempts }) =>
     attempts.map(({ round, builderTargetId, approved }, index) => {
       const previous = attempts[index - 1]?.builderTargetId;
+      const model = models.get(builderTargetId);
       return {
+        ...(model === undefined ? {} : { model }),
         runId: report.runId, jobId, attempt: round, targetId: builderTargetId, passed: approved, timestamp,
         ...(previous === undefined || previous === builderTargetId ? {} : { escalatedFromTargetId: previous }),
       };
@@ -4671,10 +4696,11 @@ ${report.checks.map(({ id, status, summary }) =>
       ...(verifier === undefined ? {} : { verifierId: required(verifier, '--verifier') }),
       openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
     });
-    const builderTargetId = run.jobs.find((job) => job.jobId === jobId)?.builderTarget.id;
-    if (builderTargetId !== undefined) {
+    const builder = run.jobs.find((job) => job.jobId === jobId)?.builderTarget;
+    if (builder !== undefined) {
       await recordEconomicsSamples(args, repo.root, [{
-        runId, jobId, attempt: 1, targetId: builderTargetId, passed: outcome.verdict === 'approve',
+        runId, jobId, attempt: 1, targetId: builder.id, passed: outcome.verdict === 'approve',
+        ...(builder.model === undefined ? {} : { model: builder.model }),
         timestamp: new Date().toISOString(),
       }]);
     }
@@ -4737,7 +4763,7 @@ ${outcome.summary}`);
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
   });
-  await recordEconomicsSamples(args, repo.root, missionSamples(report));
+  await recordEconomicsSamples(args, repo.root, missionSamples(report, routing.targets));
   args.print(report, formatMissionReportText(report));
   return report.status === 'pass' ? 0 : 1;
 }
@@ -4969,10 +4995,11 @@ ${content.trimEnd()}`).join('\n\n'));
 
 function isModelRunSample(value: unknown): value is ModelRunSample {
   if (!isRecord(value)) return false;
-  const { runId, targetId, passed, timestamp, costUsd, escalatedFromTargetId } = value;
+  const { runId, targetId, model, passed, timestamp, costUsd, escalatedFromTargetId } = value;
   return typeof runId === 'string' && typeof targetId === 'string' && typeof passed === 'boolean' && typeof timestamp === 'string'
     && (costUsd === undefined || (typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0))
-    && (escalatedFromTargetId === undefined || typeof escalatedFromTargetId === 'string');
+    && (escalatedFromTargetId === undefined || typeof escalatedFromTargetId === 'string')
+    && (model === undefined || typeof model === 'string');
 }
 
 async function loadModelRunSamples(path: string): Promise<readonly ModelRunSample[]> {
@@ -4987,7 +5014,7 @@ async function loadModelRunSamples(path: string): Promise<readonly ModelRunSampl
   return parsed.map((sample: unknown, index) => {
     if (isModelRunSample(sample)) return sample;
     throw new Error(`--samples entry ${index} is malformed: expected string runId, targetId and timestamp, boolean passed, `
-      + 'optional nonnegative number costUsd and optional string escalatedFromTargetId');
+      + 'optional nonnegative number costUsd and optional strings model and escalatedFromTargetId');
   });
 }
 
@@ -5016,18 +5043,23 @@ async function appendUnrecordedSamples(
   }
 }
 
+async function writableEconomicsStore(args: Invocation, root: string) {
+  const repoId = economicsRepoId(await gitCommonDir(root), args.env);
+  const path = resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
+  const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
+  const lockName = `economics-${repoId}`;
+  await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
+  const pathStat = await lstat(path).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (pathStat !== undefined && !pathStat.isFile()) throw new Error(`Economics store path ${path} must be a regular file.`);
+  return { path, lockDir, lockName };
+}
+
 async function recordEconomicsSamples(args: Invocation, root: string, samples: readonly ModelRunSample[]): Promise<void> {
   try {
-    const repoId = economicsRepoId(await gitCommonDir(root), args.env);
-    const path = resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
-    const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
-    const lockName = `economics-${repoId}`;
-    await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
-    const pathStat = await lstat(path).catch((error: unknown) => {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
-      throw error;
-    });
-    if (pathStat !== undefined && !pathStat.isFile()) throw new Error(`Economics store path ${path} must be a regular file.`);
+    const { path, lockDir, lockName } = await writableEconomicsStore(args, root);
     let lock;
     try {
       lock = await acquireWorkLockWithRetry(lockDir, lockName, 30_000);
@@ -5053,6 +5085,62 @@ async function economicsSamples(args: Invocation): Promise<readonly ModelRunSamp
   return readModelRunSamples(await economicsStorePath(args, root));
 }
 
+function single(args: Invocation, name: string): string {
+  const [value, ...extra] = args.list(name);
+  if (extra.length > 0) throw new Error(`--${name} may be given only once`);
+  return required(value, `--${name}`);
+}
+
+async function recordAgentCost(args: Invocation): Promise<number> {
+  const measured = {
+    runId: single(args, 'run-id'),
+    jobId: single(args, 'job-id'),
+    attempt: integer(single(args, 'attempt'), '--attempt', 1),
+    costUsd: plainDecimal(single(args, 'cost-usd'), '--cost-usd'),
+  };
+  const { root } = await repository(args);
+  const { path, lockDir, lockName } = await writableEconomicsStore(args, root);
+  const lock = await acquireWorkLockWithRetry(lockDir, lockName, 30_000);
+  let status;
+  try {
+    status = await recordMeasuredCost(path, measured);
+  } finally {
+    await releaseLock(lock);
+  }
+  args.print({ status, ...measured },
+    `${status === 'recorded' ? 'Recorded' : 'Already recorded'} ${measured.costUsd} USD for run ${measured.runId} job ${measured.jobId} attempt ${measured.attempt}`);
+  return 0;
+}
+
+function averageCostText({ averageCostUsd, costSampleCount, totalRuns }: ModelEconomicsSummary): string {
+  if (costSampleCount === 0) return 'unknown';
+  const average = averageCostUsd.toFixed(4);
+  return costSampleCount === totalRuns ? average : `${average} (partial: ${costSampleCount}/${totalRuns} priced)`;
+}
+
+function modelCostText({ totalCostUsd, pricedCostUsd }: ActualModelSummary): string {
+  if (totalCostUsd !== null) return totalCostUsd.toFixed(4);
+  return pricedCostUsd === null ? 'unknown' : `unknown (partial: ${pricedCostUsd.toFixed(4)} from priced runs)`;
+}
+
+function costAdvantageNote(targets: readonly AgentTarget[], economics: readonly ModelEconomicsSummary[]): string {
+  const coverage = targets.map(({ id }) => {
+    const summary = economics.find(({ targetId }) => targetId === id);
+    return { id, priced: summary?.costSampleCount ?? 0, total: summary?.totalRuns ?? 0 };
+  });
+  if (coverage.every(({ priced, total }) => total > 0 && priced === total)) return '';
+  const counts = coverage.map(({ id, priced, total }) => `${id} ${priced}/${total}`).join(', ');
+  return `; no proven cost advantage (priced runs: ${counts})`;
+}
+
+function actualModelLines(models: readonly ActualModelSummary[]): readonly string[] {
+  return models.length === 0 ? [] : [
+    'model\truns\tpassed\tpriced\tcost (USD)',
+    ...models.map((summary) => [summary.model ?? 'not specified', summary.totalRuns, summary.passedRuns,
+      `${summary.pricedRuns}/${summary.totalRuns}`, modelCostText(summary)].join('\t')),
+  ];
+}
+
 async function compareAgents(args: Invocation): Promise<number> {
   const path = resolve(args.cwd, required(args.value('input'), '--input'));
   const input: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -5071,20 +5159,24 @@ async function compareAgents(args: Invocation): Promise<number> {
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
   if (action === 'compare') return compareAgents(args);
+  if (action === 'record-cost') return recordAgentCost(args);
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
     return 0;
   }
   if (action === 'economics') {
-    const economics = summarizeModelEconomics(await economicsSamples(args));
+    const recorded = await economicsSamples(args);
+    const economics = summarizeModelEconomics(recorded);
+    const models = summarizeActualModels(recorded);
     const recommendation = args.flag('recommend')
       ? recommendTargetForTask({ targets: routing.targets, economics }) : undefined;
-    args.print({ economics, ...(recommendation === undefined ? {} : { recommendation }) }, [
+    args.print({ economics, ...(models.length === 0 ? {} : { models }), ...(recommendation === undefined ? {} : { recommendation }) }, [
       'target\truns\tpassed\tpass rate\tavg cost (USD)\tescalations',
       ...economics.map((summary) => [summary.targetId, summary.totalRuns, summary.passedRuns,
-        `${(summary.passRate * 100).toFixed(1)}%`, summary.averageCostUsd.toFixed(4), summary.escalationCount].join('\t')),
-      ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})`]),
+        `${(summary.passRate * 100).toFixed(1)}%`, averageCostText(summary), summary.escalationCount].join('\t')),
+      ...actualModelLines(models),
+      ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})${costAdvantageNote(routing.targets, economics)}`]),
     ].join('\n'));
     return 0;
   }
@@ -5142,7 +5234,8 @@ async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Prom
     const economicsRecommendation = recommendTargetForTask({ targets: routing.targets, economics });
     const recommended = plan.map(({ job }) => ({ job, target: economicsRecommendation.target, economicsRecommendation }));
     args.print(recommended,
-      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`);
+      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`
+      + costAdvantageNote(routing.targets, economics));
     return 0;
   }
   const cacheRoot = resolve(resolveCacheRoot(args.env));
@@ -6071,7 +6164,8 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare'
+      && action !== 'record-cost';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
@@ -6215,8 +6309,14 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const definition = commands[canonical];
     const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
-    if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
-      delete options.input;
+    if (canonical === 'agents') {
+      const [action] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
+      if (action !== 'compare') delete options.input;
+      const unused = action === 'record-cost' ? ['samples', 'recommend'] : ['run-id', 'job-id', 'attempt', 'cost-usd'];
+      for (const name of unused) delete options[name];
+      if (action === 'record-cost') {
+        for (const name of ['run-id', 'job-id', 'attempt', 'cost-usd']) options[name] = repeated;
+      }
     }
     const { values, positionals } = parseArgs({
       args: canonical === 'check' ? expandFileOptions(parsed.options) : parsed.options,
