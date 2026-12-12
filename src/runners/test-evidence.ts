@@ -109,8 +109,10 @@ function tapPassingPoint(lines: readonly string[], index: number): PassingPoint 
 }
 
 function specPassingPoint(lines: readonly string[], index: number): PassingPoint | undefined {
-  const match = /^\s*✔\s+(.+?)\s*$/.exec(lines[index] ?? '');
-  return passingPoint(match?.[1]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''));
+  const match = /^(\s*)✔\s+(.+?)\s*$/.exec(lines[index] ?? '');
+  const point = passingPoint(match?.[2]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''));
+  // Node reports a file without tests only as a top-level point.
+  return point === 'file-load' && match?.[1] !== '' ? undefined : point;
 }
 
 // The spec reporter repeats a suite's name on its closing line, which reads like a passing point.
