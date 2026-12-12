@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -470,4 +471,37 @@ test('reads a top-level Node 22 spec file load name before its directive-like te
     assert.equal(specStatusWithFiles(context, [], [marked, ...counts]), 'unknown', directive);
     assert.equal(specStatusWithFiles(context, [`later # ${directive}`], ['✔ /health (0.2ms)', marked, ...counts]), 'success', directive);
   }
+});
+
+test('requires a numeric duration to complete a Node 22 spec point', () => {
+  const statusOfPoint = (...lines: readonly string[]) => node22(...lines, ...totals('ℹ', 1, 0, 1, 0));
+  for (const lines of [['✔ x', ' (12.3ms)'], ['✔ /health'], ['✔ /health (soon ms)'], ['✔ /health (1ms) trailing']]) {
+    assert.equal(statusOfPoint(...lines), 'unknown', lines.join('\n'));
+  }
+  for (const line of ['✔ /health (2ms)', '✔ /health (0.25ms)', '✔ /health (0.25ms) # reason']) {
+    assert.equal(statusOfPoint(line), 'success', line);
+  }
+});
+
+const suiteFile = (name: string, child: string) =>
+  `const { describe, it } = require('node:test'); describe(${JSON.stringify(name)}, () => { ${child} });`;
+const passingChild = "it('/health', () => {});";
+
+const realSpecRun = (context: TestContext, files: Readonly<Record<string, string>>) => {
+  const root = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [name, contents] of Object.entries(files)) writeFileSync(join(root, name), contents);
+  return (...args: readonly string[]) => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, ['--test', '--test-reporter', 'spec', ...args], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    });
+    assert.equal(status, 0, stdout + stderr);
+    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } }).status;
+  };
+};
+
+test('does not count the first line of a Node 22 spec file load name split by a line feed', (context) => {
+  const run = realSpecRun(context, { 'x\n': '', 'health.cjs': suiteFile('routes', passingChild) });
+  assert.equal(run('x\n'), 'unknown');
+  assert.equal(run('x\n', 'health.cjs'), 'success');
 });
