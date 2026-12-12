@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt,
   type FeatureFailureObservation, type FeatureObservation, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
+  type FeatureResult,
 } from './feature-receipt.js';
 
 const signingKey = 'receipt-key';
@@ -233,4 +234,13 @@ test('an exit code outside the process status range is an unknown outcome', () =
     }
   }
   for (const exitCode of [1, 255]) assert.equal(check(exitCode, 'before'), undefined, `exitCode=${exitCode}`);
+});
+
+test('hashing a typed bug record digests the before-run artifacts without mutating the record', () => {
+  const result: FeatureResult = hashFeatureArtifacts(loginRecord);
+  assert.deepEqual(result.before, hashFeatureArtifacts<FeatureFailureObservation>(beforeRun));
+  assert.equal(loginRecord.before, beforeRun);
+  assert.ok(beforeRun.artifacts[0]?.bytes instanceof Uint8Array);
+  const receipt = createFeatureReceipt({ ...input, features: [result], signingKey });
+  assert.equal(failureOf(receipt, bugExpected), undefined);
 });
