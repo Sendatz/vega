@@ -26,6 +26,20 @@ function normalizePath(path: string): string {
   return unplaceable ? '' : segments.join('/');
 }
 
+function foldCase(text: string): string {
+  return Array.from(text.normalize('NFD'), (point) => point.toLowerCase().toUpperCase()).join('').normalize('NFD');
+}
+
+function comparisonKey(path: string): string {
+  let key = path;
+  let next = foldCase(path);
+  while (next !== key) {
+    key = next;
+    next = foldCase(key);
+  }
+  return key;
+}
+
 function covers(directory: string, path: string): boolean {
   return path.startsWith(`${directory}/`);
 }
@@ -71,7 +85,7 @@ export function partitionTaskWaves<T extends WaveTaskInput>(tasks: readonly T[])
   const waves: OpenWave<T>[] = [];
   const waveOfTask = new Map<string, number>();
   for (const task of sortByDependencies(tasks)) {
-    const paths = (task.paths ?? []).map(normalizePath);
+    const paths = (task.paths ?? []).map((path) => comparisonKey(normalizePath(path)));
     const exclusive = paths.length === 0 || paths.includes('');
     const features = task.features ?? [];
     const resources = task.resources ?? [];

@@ -24,6 +24,19 @@
         "src/core/upgrade-apply.ts"
       ],
       "syncedCommitSha": "6c4e2a305cb036c1f4c3c296abd333db5df35226"
+    },
+    {
+      "id": "mission-scheduling",
+      "file": "mission-scheduling.qnt",
+      "main": "MissionScheduling",
+      "invariant": "safetyInvariant",
+      "witnessTest": "allPassedWitnessTest",
+      "bounds": "8",
+      "coveredFiles": [
+        "src/runners/mission.ts",
+        "src/core/task-wave-planner.ts"
+      ],
+      "syncedCommitSha": "f593fc95076963adc431090a7b8d5e0c499c688a"
     }
   ]
 }

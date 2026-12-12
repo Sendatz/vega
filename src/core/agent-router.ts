@@ -50,6 +50,10 @@ export interface AgentJobSpec {
   readonly prompt?: string;
   readonly cwd?: string;
   readonly worktree?: string;
+  readonly ownedPaths?: readonly string[];
+  readonly dependsOn?: readonly string[];
+  readonly features?: readonly string[];
+  readonly resources?: readonly string[];
 }
 
 export interface ResolvedAgentAssignment {
