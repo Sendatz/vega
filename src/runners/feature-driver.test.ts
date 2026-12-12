@@ -322,3 +322,15 @@ test('a service that exits non-zero fails the feature even when the exercise mat
   assert.equal(evidence?.steps.teardown?.exitCode, 0);
   assert.deepEqual(evidence?.reasons, ['Service exited with 23.']);
 });
+
+test('only the exercise step can produce the observation', async () => {
+  const stale = await runOne({ id: 'd', kind: 'cli', diagnose: mode('cli'), exercise: 'true' });
+  assert.equal(stale.evidence?.status, 'fail');
+  assert.deepEqual(stale.evidence?.reasons, ['Exercise did not write observed JSON.']);
+  assert.equal(stale.evidence?.observed, undefined);
+  const hidden = await runOne({
+    id: 'd', kind: 'cli', exercise: mode('cli'), envTemplate: { SVEGA_OBSERVED_JSON: '/nonexistent' },
+    diagnose: 'test -z "$SVEGA_OBSERVED_JSON"', teardown: 'test -z "$SVEGA_OBSERVED_JSON"',
+  });
+  assert.equal(hidden.evidence?.status, 'pass', JSON.stringify(hidden.evidence?.reasons));
+});
