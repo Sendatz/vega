@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -150,9 +150,36 @@ interface Report {
   readonly uncoveredPaths?: readonly string[];
   readonly receiptPath?: string;
   readonly policyDigest?: string;
+  readonly eligible?: boolean;
+  readonly mode?: string;
 }
 
 const verify = ['pr', 'verify-features', '--pr', '7', '--by', 'reviewer'] as const;
+const enforce = ['pr', 'check-features', '--pr', '7', '--mode', 'enforce'] as const;
+
+type Task = Awaited<ReturnType<typeof fixture>>;
+
+function fileContents(dir: string): readonly string[] {
+  return readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => `${join(entry.parentPath, entry.name)}:${readFileSync(join(entry.parentPath, entry.name), 'utf8')}`)
+    .sort();
+}
+
+function holdDirectory(task: Task): string {
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  return automationHoldDir(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }));
+}
+
+async function denied(task: Task, name: string, reason: RegExp, env?: Readonly<Record<string, string>>): Promise<void> {
+  const spawned = task.spawns().length;
+  const result = await task.report(enforce, env);
+  assert.equal(result.code, 1, name);
+  assert.equal(result.eligible, false, name);
+  assert.match(result.reasons.join('\n'), reason, name);
+  assert.equal(task.spawns().length, spawned, name);
+  assert.deepEqual(task.ghCalls(), [], name);
+}
 
 test('G5a1 verify-features resolves the reviewed identity and declines anyone else before a driver runs', async (t) => {
   const task = await fixture(t, { review: false });
@@ -344,4 +371,82 @@ test('G5b2 patch risk keeps both sides of a rename and matches the task landing 
     id: 'secrets', pattern: 'secrets/**', reason: 'Secrets need review.', suggestedCommand: 'ask', enforce: 'default',
     origin: { packId: 'fixture', scope: 'project' },
   }]), { tier: 'high', decision: 'human-review', reasons: ['protected paths changed: secrets/key.txt'] });
+});
+
+test('G8a check-features accepts a verified candidate without running a driver or writing anywhere', async (t) => {
+  const task = await fixture(t);
+  const remote = join(task.parent, 'remote.git');
+  git(task.parent, 'init', '-q', '--bare', remote);
+  git(task.repo, 'remote', 'add', 'origin', remote);
+  git(task.repo, 'push', '-q', 'origin', 'main', 'feature');
+  await task.succeed(verify);
+  const refs = () => [git(task.repo, 'for-each-ref'), git(remote, 'for-each-ref')];
+  const before = [refs(), fileContents(join(task.home, '.config'))];
+
+  const result = await task.report(enforce);
+  assert.deepEqual(result.reasons, []);
+  assert.deepEqual([result.code, result.eligible, result.mode], [0, true, 'enforce']);
+  assert.deepEqual([result.requiredFeatures, result.coveredFeatures], [['app'], ['app']]);
+  assert.deepEqual(task.spawns(), ['fixed']);
+  assert.deepEqual(task.ghCalls(), []);
+  assert.deepEqual([refs(), fileContents(join(task.home, '.config'))], before);
+  assert.equal(git(task.repo, 'status', '--porcelain', '--untracked-files=all'), '');
+});
+
+test('G8a check-features denies a missing receipt, verifier, coverage or a held feature', async (t) => {
+  const task = await fixture(t);
+  await denied(task, 'never verified', /Stored evidence is missing/);
+  await task.succeed(verify);
+  const { SVEGA_AUTHORIZED_VERIFIERS: _roster, ...noRoster } = deployment;
+  await denied(task, 'no roster', /SVEGA_AUTHORIZED_VERIFIERS is required/, noRoster);
+  await denied(task, 'verifier removed', /reviewer is not an authorized verifier/, { ...deployment, SVEGA_AUTHORIZED_VERIFIERS: 'other' });
+  await denied(task, 'sampling changed', /evidence-unverified/, { ...deployment, SVEGA_AUDIT_PERCENT: '1' });
+  await denied(task, 'not opted in', /feature-not-allowed/, { ...deployment, SVEGA_UNATTENDED_FEATURES: 'other' });
+  await recordAutomationHold(holdDirectory(task), {
+    featureId: 'app', revision: git(task.repo, 'rev-parse', 'HEAD'), reason: 'ci', policyDigest: 'c'.repeat(64),
+  });
+  await denied(task, 'held', /^feature-held$/);
+
+  const uncovered = await fixture(t, { files: { ...appFiles, 'README.md': 'changed\n' } });
+  await uncovered.report(verify);
+  await denied(uncovered, 'uncovered', /No required feature covers: README\.md[\s\S]*path-uncovered/);
+});
+
+test('G8a check-features denies after the trunk moves or the policy changes', async (t) => {
+  const moved = await fixture(t);
+  await moved.succeed(verify);
+  git(moved.repo, 'checkout', '-q', 'main');
+  writeFiles(moved.repo, { 'docs/note.md': 'trunk moved\n' });
+  git(moved.repo, 'add', '.');
+  git(moved.repo, 'commit', '-q', '-m', 'trunk moves');
+  git(moved.repo, 'checkout', '-q', 'feature');
+  await denied(moved, 'moved trunk', /evidence-unverified/);
+
+  const altered = await fixture(t);
+  await altered.succeed(verify);
+  const extra = join(altered.parent, 'extra');
+  writeFiles(extra, { 'svega-pack.json': JSON.stringify({
+    version: 1, id: 'extra', name: 'extra', scope: 'project',
+    guard: { protectedPaths: [{ id: 'docs', pattern: 'docs/**', reason: 'review', suggestedCommand: 'ask' }] },
+  }) });
+  await altered.succeed(['pack', 'register', extra]);
+  await denied(altered, 'altered policy', /Policy changed since verification/);
+});
+
+test('G8a check-features rejects invalid arguments without a report', async (t) => {
+  const task = await fixture(t);
+  const invalid = [
+    ['pr', 'check-features', '--pr', '7'],
+    ['pr', 'check-features', '--pr', '7', '--mode', 'full'],
+    ['pr', 'check-features', '--mode', 'enforce'],
+    ['pr', 'check-features', '--pr', 'seven', '--mode', 'enforce'],
+    ['pr', 'check-features', '--pr', '7', '--mode', 'enforce', '--trunk', ''],
+    [...enforce, '--by', 'reviewer'],
+    [...enforce, 'stray'],
+  ];
+  for (const args of invalid) {
+    const result = await task.run([...args, '--json']);
+    assert.notEqual(result.code, 0, args.join(' '));
+    assert.equal(result.stdout, '', args.join(' '));
+  }
 });
