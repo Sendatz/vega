@@ -659,3 +659,31 @@ test('a competing binding without a provable origin still withholds the preview'
     'lib/index.ts': `${before}export type { default as after } from './merged.js';\n`,
   }), ['after as local']);
 });
+
+test('a bare specifier spelled like a resolved path is a competing binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (bindings: string[], barrel: string[]) => {
+    const report = analyzeArchitectureSnapshot(new Map(Object.entries({
+      'lib/provider.js': 'export class Factory { id = 1; }\n',
+      'lib/shared.ts': bindings.join(''),
+      'lib/forward.ts': "export type { Factory as after } from './shared.js';\n",
+      'lib/good.ts': "export type { Factory as after } from './provider.js';\n",
+      'lib/index.ts': `export interface before { id: number }\n${barrel.join('')}`,
+      'app/use.ts': "import type { before as local } from '../lib/index.js';\nexport type Use = local['id'];\n",
+    })), policy);
+    assert.deepEqual(report.findings.map((finding) => [finding.file, finding.ruleId]), [['app/use.ts', 'architecture/retired-import']]);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const relative = "export type { Factory } from './provider.js';\n";
+  const bare = "export type { Factory } from 'lib/provider.js';\n";
+  const named = ["export type { Factory as after } from './shared.js';\n"];
+  const stars = ["export type * from './good.js';\n", "export type * from './forward.js';\n"];
+  for (const barrel of [named, stars, [...stars].reverse()]) {
+    assert.deepEqual(offered([bare, relative], barrel), []);
+    assert.deepEqual(offered([relative, bare], barrel), []);
+    assert.deepEqual(offered([relative], barrel), ['after as local']);
+  }
+});

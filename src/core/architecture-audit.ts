@@ -210,7 +210,12 @@ interface ExportEntry {
   readonly typeOnlyName?: string;
 }
 
-type ExplicitBinding = ImportSource | string;
+interface UnresolvedSource {
+  readonly specifier: string;
+  readonly imported: string;
+}
+
+type ExplicitBinding = ImportSource | UnresolvedSource | string;
 
 interface ImportBinding {
   readonly imported: string;
@@ -503,7 +508,10 @@ function bindExport(facts: FileFacts, name: string, bound: ExplicitBinding): voi
 function hasCompetingBindings(facts: FileFacts, name: string): boolean {
   const identities = (facts.bindings.get(name) ?? []).map((bound) => {
     const source = typeof bound === 'string' ? facts.imports.get(bound) ?? bound : bound;
-    return typeof source === 'string' ? source : `${source.target}\0${source.imported}`;
+    if (typeof source === 'string') return JSON.stringify(['local', source]);
+    return JSON.stringify('target' in source
+      ? ['resolved', source.target, source.imported]
+      : ['unresolved', source.specifier, source.imported]);
   });
   return new Set(identities).size > 1;
 }
@@ -536,7 +544,7 @@ function collectExportDeclaration(
     ));
     const target = addDependency(specifier, statement, bindings, false);
     if (target === undefined) {
-      for (const element of bindings) bindExport(facts, element.local, { target: specifier, imported: element.imported });
+      for (const element of bindings) bindExport(facts, element.local, { specifier, imported: element.imported });
       return;
     }
     for (const element of bindings) {
