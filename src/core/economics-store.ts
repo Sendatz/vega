@@ -95,9 +95,10 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
   if (!Number.isFinite(costUsd) || costUsd < 0) throw new Error('Cost must be a finite nonnegative number');
   const matches = (await readModelRunSamples(filePath))
     .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
-  const facts = ({ targetId, model, passed, escalatedFromTargetId }: ModelRunSample) =>
-    JSON.stringify([targetId, model, passed, escalatedFromTargetId]);
-  if (new Set(matches.map(facts)).size > 1) {
+  const facts = ({ targetId, passed, escalatedFromTargetId }: ModelRunSample) =>
+    JSON.stringify([targetId, passed, escalatedFromTargetId]);
+  const [model, ...otherModels] = new Set(matches.map((sample) => sample.model).filter(isNonBlank));
+  if (new Set(matches.map(facts)).size > 1 || otherModels.length > 0) {
     throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} is ambiguous: its rows disagree`);
   }
   if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
@@ -108,6 +109,6 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
   if (current.costUsd === costUsd) return 'unchanged';
   const content = await readFile(filePath, 'utf8');
   if (!content.endsWith('\n')) await appendFile(filePath, '\n', 'utf8');
-  await appendModelRunSample(filePath, { ...current, costUsd });
+  await appendModelRunSample(filePath, { ...current, ...(model === undefined ? {} : { model }), costUsd });
   return 'recorded';
 }
