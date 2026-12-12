@@ -145,3 +145,14 @@ test('recording a different cost for a priced attempt is rejected', async (conte
 
   assert.equal(await readFile(path, 'utf8'), before);
 });
+
+test('recording a cost is rejected when rows for the attempt disagree', async (context) => {
+  for (const other of [{ targetId: 'target-c' }, { model: 'vendor-small' }, { passed: true }, { escalatedFromTargetId: 'target-c' }]) {
+    const path = await storeWith(context, unpriced, { ...unpriced, ...other });
+    const before = await readFile(path, 'utf8');
+
+    await assert.rejects(recordMeasuredCost(path, measured), /ambiguous/);
+
+    assert.equal(await readFile(path, 'utf8'), before);
+  }
+});
