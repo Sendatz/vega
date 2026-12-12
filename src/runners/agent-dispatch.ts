@@ -6,6 +6,7 @@ import { buildHarnessCommand, resolveCommandLaunch, routeJobs } from '../core/ag
 import type { AgentJobSpec, AgentRoutingConfig, HarnessCommandSpec, ResolvedAgentAssignment, RoutingOverrides } from '../core/agent-router.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit, gitWorktreeRoot } from '../core/git.js';
+import { partitionTaskWaves } from '../core/task-wave-planner.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 
 export interface CommandExecutionResult {
@@ -64,6 +65,26 @@ export interface DispatchAgentJobsOptions {
 }
 
 
+function isOwnedPath(path: string): boolean {
+  if (path !== path.trim() || /[\\*?\p{Cc}]/u.test(path) || /^(?:\/|[a-z]:)/i.test(path)) return false;
+  return path.replace(/\/$/, '').split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+function schedulingFields(jobId: string, job: Record<string, unknown>) {
+  const list = (field: 'ownedPaths' | 'dependsOn' | 'features' | 'resources') => {
+    const values = job[field];
+    if (values === undefined) return {};
+    if (!Array.isArray(values) || !values.every((value): value is string => typeof value === 'string' && value.trim() !== '')) {
+      throw new Error(`Invalid ${field} for job ${jobId}: expected an array of nonempty strings`);
+    }
+    if (field === 'ownedPaths' && !values.every(isOwnedPath)) {
+      throw new Error(`Invalid ownedPaths for job ${jobId}: expected plain repository-relative paths without "..", "." or globs`);
+    }
+    return { [field]: values };
+  };
+  return { ...list('ownedPaths'), ...list('dependsOn'), ...list('features'), ...list('resources') };
+}
+
 export function parseJobsManifest(rawJson: string): readonly AgentJobSpec[] {
   let value: unknown;
   try {
@@ -74,7 +95,7 @@ export function parseJobsManifest(rawJson: string): readonly AgentJobSpec[] {
   const jobs = isRecord(value) ? value.jobs : value;
   if (!Array.isArray(jobs)) throw new Error('Jobs manifest must contain an array of jobs');
   const ids = new Set<string>();
-  return jobs.map((job: unknown) => {
+  const specs = jobs.map((job: unknown): AgentJobSpec => {
     if (!isRecord(job) || typeof job.id !== 'string' || !job.id.trim()) throw new Error('Job ID is required');
     const { id, role, prompt, cwd, worktree } = job;
     if (typeof role !== 'string' || !role.trim()) throw new Error(`Job ${id} requires a role`);
@@ -88,8 +109,11 @@ export function parseJobsManifest(rawJson: string): readonly AgentJobSpec[] {
       ...(prompt === undefined ? {} : { prompt }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(worktree === undefined ? {} : { worktree }),
+      ...schedulingFields(id, job),
     };
   });
+  partitionTaskWaves(specs.map(({ id, dependsOn = [] }) => ({ id, dependsOn })));
+  return specs;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
