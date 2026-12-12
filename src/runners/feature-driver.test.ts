@@ -334,3 +334,21 @@ test('only the exercise step can produce the observation', async () => {
   });
   assert.equal(hidden.evidence?.status, 'pass', JSON.stringify(hidden.evidence?.reasons));
 });
+
+test('required artifacts must survive teardown unchanged', async () => {
+  const run = async (teardown: string, expected = '{"answer":"42"}') =>
+    (await runOne({ ...cli, id: 'd', teardown }, { expected: { f: expected } })).evidence;
+  const moved = await run('mv "$SVEGA_EVIDENCE_DIR/env.json" "$SVEGA_TMP_DIR/archived.json"');
+  assert.equal(moved?.status, 'fail');
+  assert.deepEqual(moved?.reasons, [
+    'Required artifact is absent: env.json', 'Required artifact was removed after the exercise: env.json',
+  ]);
+  assert.deepEqual(moved?.artifacts, []);
+  const damaged = await run('echo tampered >> "$SVEGA_EVIDENCE_DIR/env.json"');
+  assert.deepEqual(damaged?.reasons, ['Required artifact changed after the exercise: env.json']);
+  const removed = await run('rm -rf "$SVEGA_EVIDENCE_DIR"', '{"answer":"0"}');
+  assert.deepEqual(removed?.reasons, [
+    'Observed JSON does not match the expected value.', 'Required artifact is absent: env.json',
+    'Required artifact was removed after the exercise: env.json',
+  ]);
+});
