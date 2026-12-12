@@ -177,7 +177,7 @@ function tapPassingPoint(lines: readonly string[], index: number, namesFile: Nam
 function specPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
   const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
   const point = passingPoint(
-    match?.[2]?.replace(/ \([^()]*ms\)(?= #|$)/, ''),
+    match?.[2]?.replace(/^(.*) \([^()]*ms\)(?=$| #)/, '$1'),
     match?.[1] === '' ? (name) => namesReportedFile(namesFile, name) : () => false,
   );
   // Node reports a file without tests only as a top-level point.
