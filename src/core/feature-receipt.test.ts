@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt,
-  type FeatureObservation, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
+  type FeatureFailureObservation, type FeatureObservation, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
 } from './feature-receipt.js';
 
 const signingKey = 'receipt-key';
@@ -157,4 +157,60 @@ test('rejection reports omit commands, results, and keys', () => {
   for (const value of ['s3cret', 'file written', signingKey]) {
     assert.equal(JSON.stringify(rejected).includes(value), false, value);
   }
+});
+
+const loginRequirement: FeatureRequirement = {
+  featureId: 'login',
+  driverId: 'browser',
+  scenario: 'expired session',
+  expected: 'sign-in page',
+  command: 'drive login',
+  bug: { failureReason: 'blank page' },
+};
+const { bug: _bug, ...loginTarget } = loginRequirement;
+const beforeRun = {
+  ...exportRecord,
+  ...loginTarget,
+  observed: 'white screen',
+  exitCode: 1,
+  failureReason: 'blank page',
+  artifacts: [{ path: 'shot.png', bytes: bytes('blank') }],
+};
+const loginRecord: FeatureRecord = {
+  ...exportRecord, ...loginTarget, observed: 'sign-in page', artifacts: [], before: beforeRun,
+};
+const bugExpected: FeatureReceiptExpectation = { ...expected, required: [loginRequirement], records: [loginRecord] };
+
+function bugReceipt() {
+  const { before: _before, ...after } = loginRecord;
+  const feature = {
+    ...hashFeatureArtifacts<FeatureObservation>(after),
+    before: hashFeatureArtifacts<FeatureFailureObservation>(beforeRun),
+  };
+  return createFeatureReceipt({ ...input, features: [feature], signingKey });
+}
+
+test('a bug needs a failing before-run with the policy scenario and reason plus an after-success', () => {
+  const receipt = bugReceipt();
+  assert.equal(failureOf(receipt, bugExpected), undefined);
+  assert.equal(JSON.stringify(receipt).includes('blank page'), false);
+  const { before: _before, ...withoutBefore } = loginRecord;
+  const check = (record: FeatureRecord) => failureOf(receipt, { ...bugExpected, records: [record] });
+  assert.equal(check(withoutBefore), 'failure-not-reproduced');
+  assert.equal(check({ ...loginRecord, observed: 'white screen' }), 'feature-failed');
+  const cases: readonly [Partial<typeof beforeRun>, string][] = [
+    [{ failureReason: 'timeout' }, 'expectation-mismatch'],
+    [{ scenario: 'fresh session' }, 'expectation-mismatch'],
+    [{ exitCode: 0 }, 'failure-not-reproduced'],
+    [{ observed: 'sign-in page' }, 'failure-not-reproduced'],
+    [{ exitCode: Number.NaN }, 'unknown-outcome'],
+    [{ artifacts: [] }, 'artifact-mismatch'],
+  ];
+  for (const [change, failure] of cases) {
+    assert.equal(check({ ...loginRecord, before: { ...beforeRun, ...change } }), failure);
+  }
+  const stray = { ...exportRecord, before: beforeRun };
+  assert.equal(failureOf(receipt, withRecords(stray)), 'expectation-mismatch');
+  const { scenario: _scenario, ...unscoped } = loginRequirement;
+  assert.equal(failureOf(receipt, { ...bugExpected, required: [unscoped] }), 'invalid-expectation');
 });
