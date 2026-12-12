@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -43,11 +44,18 @@ function setup(t: test.TestContext) {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout) as {
       causes: { id: string; basis: string; confidence: string; count: number; features: string[]; repros: string[]; sourceRefs: string[];
+        occurrences: { files: string[] }[];
         replay: { verdict: string; basis: string } }[];
       mistakeClasses: { id: string; confidence: string }[];
     };
   };
-  return { commit, run };
+  const trail = (...entries: object[]) => {
+    const key = createHash('sha256').update(repo).digest('hex').slice(0, 12);
+    const directory = join(root, 'cache', 'worktrees', 'generic', key, 'outcomes');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'trail.jsonl'), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+  };
+  return { commit, run, trail, repo };
 }
 
 test('groups structured corrections by invariant across directories and splits one folder', (t) => {
@@ -108,4 +116,15 @@ test('mechanical detection is replayed: a neighbor outside the guarded directory
   commit('fix: migration two', 'db/migrations/002.sql');
   const { causes } = run();
   assert.deepEqual(causes.map(({ id, replay }) => [id, replay.verdict]), [['evolve/protect/db/migrations', 'caught']]);
+});
+
+test('absolute and escaping trail paths are normalized or skipped and the report completes', (t) => {
+  const { commit, run, trail, repo } = setup(t);
+  commit('feat: add source', 'lib/a.ts');
+  trail(
+    { jobId: 'a', status: 'failed', invariant: 'abs.case', files: ['/outside/x.ts', join(repo, 'lib/a.ts'), '../escape.ts', './lib//b.ts', '.'] },
+    { jobId: 'b', status: 'failed', invariant: 'abs.case', files: ['/etc/hosts'] },
+  );
+  const [cause] = run().causes;
+  assert.deepEqual(cause?.occurrences.map(({ files }) => files), [['lib/a.ts', 'lib/b.ts'], []]);
 });

@@ -184,8 +184,9 @@ export function nearestCorrectPaths(
         nearest.add(match);
         break;
       }
-      if (directory === '.') break;
-      directory = posix.dirname(directory);
+      const parent = posix.dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
     }
   }
   return [...nearest].sort();

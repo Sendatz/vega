@@ -47,6 +47,11 @@ test('nearest correct paths prefer siblings then ancestors', () => {
   assert.deepEqual(nearestCorrectPaths(['db/m/a.sql'], ['db/m/a.sql']), []);
 });
 
+test('nearest correct paths terminate on absolute and malformed paths', () => {
+  assert.deepEqual(nearestCorrectPaths(['/outside/x.ts', '/', '', '..', '../x', './y'], ['a.ts']), ['a.ts']);
+  assert.deepEqual(nearestCorrectPaths(['/outside/x.ts'], []), []);
+});
+
 const path = (text: string, violating: boolean): ReplayExample => ({ kind: 'path', text, violating });
 
 test('replay distinguishes caught, missed, false-positive and inconclusive', () => {
