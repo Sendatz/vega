@@ -284,6 +284,35 @@ test('an absent required artifact fails an otherwise matching run', async () => 
   assert.deepEqual(evidence?.observed, { answer: '42' });
 });
 
+test('artifact globs support ranges, negation, and anchored directories without following links', async () => {
+  const exercise = [
+    'cd "$SVEGA_EVIDENCE_DIR"', 'mkdir -p shots/deep', 'echo 1 > page-1.html', 'echo a > page-a.html',
+    'echo x > shots/deep/s1.png', "echo r > 'report[1].json'", 'echo o > "$SVEGA_TMP_DIR/outside.txt"',
+    'ln -s "$SVEGA_TMP_DIR/outside.txt" link-1.txt', 'ln -s "$SVEGA_TMP_DIR" linked',
+    `printf 'true' > "$SVEGA_OBSERVED_JSON"`,
+  ].join(' && ');
+  const run = async (evidenceGlob: readonly string[]) =>
+    (await runOne({ id: 'd', kind: 'custom', exercise, evidenceGlob }, { expected: { f: 'true' } })).evidence;
+  const matched: readonly (readonly [string, readonly string[]])[] = [
+    ['page-[0-9].html', ['page-1.html']],
+    ['page-[!0-9].html', ['page-a.html']],
+    ['page-?.html', ['page-1.html', 'page-a.html']],
+    ['**/s[0-9].png', ['shots/deep/s1.png']],
+    ['report[1].json', ['report[1].json']],
+  ];
+  for (const [glob, paths] of matched) {
+    const evidence = await run([glob]);
+    assert.equal(evidence?.status, 'pass', `${glob} ${JSON.stringify(evidence?.reasons)}`);
+    assert.deepEqual(evidence?.artifacts.map(({ path }) => path).sort(), paths, glob);
+  }
+  const unmatched = [
+    'page-[2-9].html', 's1.png', '*.png', 'deep/s1.png', '../tmp/outside.txt', 'link-[0-9].txt', 'linked/*.txt',
+  ];
+  const evidence = await run(unmatched);
+  assert.deepEqual(evidence?.reasons, unmatched.map((glob) => `Required artifact is absent: ${glob}`));
+  assert.deepEqual(evidence?.artifacts, []);
+});
+
 test('failed teardown fails the feature and still reaps the service', async () => {
   const { evidence } = await runOne({
     ...web, id: 'd', exercise: mode('cli'), evidenceGlob: [], teardown: 'exit 7',
