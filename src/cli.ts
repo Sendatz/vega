@@ -31,9 +31,12 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
-import { assertReviewedVerifier, assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
-import { checkVerifiedCandidate, issueVerifiedCandidate } from './runners/verified-candidate.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import {
+  assertReviewedVerifier, assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest,
+  verifierCredentials, type ReviewedCandidate, type VerifierCredentials,
+} from './cli-features.js';
+import { checkVerifiedCandidate, issueVerifiedCandidate } from './runners/verified-candidate.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
