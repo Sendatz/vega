@@ -5089,8 +5089,14 @@ async function recordAgentCost(args: Invocation): Promise<number> {
     costUsd: plainDecimal(required(args.value('cost-usd'), '--cost-usd'), '--cost-usd'),
   };
   const { root } = await repository(args);
-  const { path } = await writableEconomicsStore(args, root);
-  const status = await recordMeasuredCost(path, measured);
+  const { path, lockDir, lockName } = await writableEconomicsStore(args, root);
+  const lock = await acquireWorkLockWithRetry(lockDir, lockName, 30_000);
+  let status;
+  try {
+    status = await recordMeasuredCost(path, measured);
+  } finally {
+    await releaseLock(lock);
+  }
   args.print({ status, ...measured },
     `${status === 'recorded' ? 'Recorded' : 'Already recorded'} ${measured.costUsd} USD for run ${measured.runId} job ${measured.jobId} attempt ${measured.attempt}`);
   return 0;
