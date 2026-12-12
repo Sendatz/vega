@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+
+import { execGit } from './git.js';
+
+const listArgs = ['worktree', 'list', '--porcelain', '-z'];
+
+interface Failure {
+  readonly stderr: string;
+  readonly exitCode?: number;
+}
+
+function commondirFailure(directory: string): Failure {
+  return { stderr: `fatal: failed to read ${directory}/commondir: Success\n` };
+}
+
+const unrelated: Failure = { stderr: 'fatal: not a git repository\n' };
+
+function makeFixture(t: TestContext, failures: readonly Failure[]) {
+  const root = mkdtempSync(join(tmpdir(), 'svega-git-worktrees-'));
+  const repo = join(root, 'repo');
+  const log = join(root, 'calls');
+  mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  git('init', '-q', '-b', 'main');
+  git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base', '--allow-empty');
+  git('worktree', 'add', '-q', '--detach', join(root, 'peer'));
+  const listing = git(...listArgs);
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  failures.forEach((failure, index) => {
+    writeFileSync(join(root, `${index + 1}.stderr`), failure.stderr);
+    writeFileSync(join(root, `${index + 1}.exit`), String(failure.exitCode ?? 128));
+  });
+  writeFileSync(join(root, 'git'), `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+n=$(($(wc -l < '${log}')))
+if [ -f '${root}'/$n.stderr ]; then
+  cat '${root}'/$n.stderr >&2
+  exit "$(cat '${root}'/$n.exit)"
+fi
+exec '${realGit}' "$@"
+`);
+  chmodSync(join(root, 'git'), 0o755);
+  const path = process.env['PATH'];
+  process.env['PATH'] = `${root}${delimiter}${path ?? ''}`;
+  t.after(() => {
+    process.env['PATH'] = path;
+    rmSync(root, { recursive: true, force: true });
+  });
+  return {
+    root,
+    repo,
+    listing,
+    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []),
+  };
+}
+
+async function assertFails(cwd: string, args: readonly string[], failure: Failure): Promise<void> {
+  await assert.rejects(execGit(cwd, args), { code: failure.exitCode ?? 128, stderr: failure.stderr });
+}
+
+const skip = process.platform === 'win32';
+
+for (const [attempt, failures] of [
+  [1, []],
+  [2, [commondirFailure('.git/worktrees/peer')]],
+  [3, [commondirFailure('.git/worktrees/peer'), commondirFailure('/srv/bare.git/worktrees/peer')]],
+] as const) {
+  test(`worktree list returns the untouched listing on attempt ${attempt}`, { skip }, async (t) => {
+    const fx = makeFixture(t, failures);
+    assert.ok(fx.listing.includes('\0'));
+    assert.equal(await execGit(fx.repo, listArgs), fx.listing);
+    assert.equal(fx.calls().length, attempt);
+  });
+}
+
+test('worktree list stops after three commondir failures with the last error', { skip }, async (t) => {
+  const last = commondirFailure('.git/worktrees/third');
+  const fx = makeFixture(t, [commondirFailure('.git/worktrees/first'), commondirFailure('worktrees/second'), last]);
+  await assertFails(fx.repo, listArgs, last);
+  assert.equal(fx.calls().length, 3);
+});
+
+test('worktree list stops at an unrelated failure after a commondir failure', { skip }, async (t) => {
+  const fx = makeFixture(t, [commondirFailure('.git/worktrees/peer'), unrelated]);
+  await assertFails(fx.repo, listArgs, unrelated);
+  assert.equal(fx.calls().length, 2);
+});
+
+for (const [name, failure] of [
+  ['an unrelated failure', unrelated],
+  ['another metadata file', { stderr: 'fatal: failed to read .git/worktrees/peer/gitdir: Success\n' }],
+  ['another exit status', { ...commondirFailure('.git/worktrees/peer'), exitCode: 1 }],
+] as const) {
+  test(`worktree list does not retry ${name}`, { skip }, async (t) => {
+    const fx = makeFixture(t, [failure]);
+    await assertFails(fx.repo, listArgs, failure);
+    assert.equal(fx.calls().length, 1);
+  });
+}
+
+for (const args of [
+  ['worktree', 'add', '-q', '--detach', '../second'],
+  ['worktree', 'remove', '../peer'],
+  ['worktree', 'list', '--porcelain'],
+  [...listArgs, '--verbose'],
+]) {
+  test(`git ${args.join(' ')} is never retried on a commondir failure`, { skip }, async (t) => {
+    const failure = commondirFailure('.git/worktrees/peer');
+    const fx = makeFixture(t, [failure]);
+    await assertFails(fx.repo, args, failure);
+    assert.deepEqual(fx.calls(), [args.join(' ')]);
+  });
+}

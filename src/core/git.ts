@@ -1,17 +1,40 @@
 import { execFile } from 'node:child_process';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { ChangedScope, LineRange } from '../types.js';
 import { withoutReceiptSigningKeys } from './signing-env.js';
 
 const execFileAsync = promisify(execFile);
 
-export async function execGit(cwd: string, args: readonly string[]): Promise<string> {
+async function runGit(cwd: string, args: readonly string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd, env: withoutReceiptSigningKeys(process.env), maxBuffer: 64 * 1024 * 1024,
   });
   return stdout;
+}
+
+const retryableReadArgs = ['worktree', 'list', '--porcelain', '-z'];
+const unfinishedWorktreeRead = /^fatal: failed to read (?:[^\n]*\/)?worktrees\/[^/\n]+\/commondir(?::|$)/m;
+
+function isUnfinishedWorktreeRead(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 128
+    && 'stderr' in error && typeof error.stderr === 'string' && unfinishedWorktreeRead.test(error.stderr);
+}
+
+export async function execGit(cwd: string, args: readonly string[]): Promise<string> {
+  const retryable = args.length === retryableReadArgs.length
+    && retryableReadArgs.every((arg, index) => args[index] === arg);
+  for (const delayMs of retryable ? [10, 30] : []) {
+    try {
+      return await runGit(cwd, args);
+    } catch (error) {
+      if (!isUnfinishedWorktreeRead(error)) throw error;
+      await delay(delayMs);
+    }
+  }
+  return runGit(cwd, args);
 }
 
 export async function gitWorktreeRoot(cwd: string): Promise<string> {
