@@ -253,11 +253,15 @@ function resolveSpecifier(from: string, specifier: string, files: ReadonlySet<st
   const base = posix.normalize(posix.join(posix.dirname(from), specifier));
   if (base.startsWith('../')) return undefined;
   const stem = base.replace(/\.(?:[cm]?js|jsx)$/, '');
+  const runtime = base.slice(stem.length);
+  const declaration = runtime === '.mjs' ? '.d.mts' : runtime === '.cjs' ? '.d.cts' : '.d.ts';
   const candidates = [
     base,
     ...scriptExtensions.map((extension) => `${stem}${extension}`),
     ...scriptExtensions.map((extension) => `${base}${extension}`),
+    `${stem}${declaration}`,
     ...scriptExtensions.map((extension) => `${base}/index${extension}`),
+    `${base}/index.d.ts`,
   ];
   return candidates.find((candidate) => files.has(candidate));
 }
@@ -683,7 +687,7 @@ function compareLocations(a: { file: string; line: number; column: number }, b: 
 }
 
 export function isArchitectureSourcePath(path: string): boolean {
-  return scriptExtensions.some((extension) => path.endsWith(extension)) && !path.endsWith('.d.ts');
+  return scriptExtensions.some((extension) => path.endsWith(extension));
 }
 
 export function analyzeArchitectureSnapshot(
