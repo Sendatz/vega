@@ -2773,11 +2773,6 @@ function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictR
     ?? records.find((record) => verdictPrKey(record.prRef) === alias);
 }
 
-function isEarlierRevision(earlier: VerdictRecord, current: VerdictRecord): boolean {
-  return earlier.baseSha === current.baseSha && earlier.patchId !== 'empty'
-    && Date.parse(earlier.recordedAt) < Date.parse(current.recordedAt);
-}
-
 function candidateVerdict(
   records: readonly VerdictRecord[], items: readonly WorkItem[], prNumber: number, headSha: string,
 ): VerdictRecord | undefined {
@@ -2793,7 +2788,7 @@ function candidateVerdict(
   const atHead = taskReviews.filter((record) => record.headSha === headSha);
   if (atHead.length > 1) return undefined;
   const current = atHead[0];
-  if (current !== undefined && (current.decision === 'fail' || direct.every((record) => isEarlierRevision(record, current)))) {
+  if (current !== undefined && (current.decision === 'fail' || direct.every((record) => record.patchId !== 'empty'))) {
     return current;
   }
   const earlier = taskReviews.filter((record) => record.headSha !== headSha);
