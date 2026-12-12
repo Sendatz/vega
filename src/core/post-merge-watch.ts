@@ -92,3 +92,38 @@ export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWat
   }
   return { status: 'healthy', failedChecks, summary: `${subject}: all checks passed` };
 }
+
+export interface LandedChecks {
+  readonly status: 'passed' | 'failed' | 'not-proven' | 'not-required';
+  readonly failedChecks: readonly string[];
+  readonly unprovenChecks: readonly string[];
+}
+
+const PROVEN_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'neutral']);
+
+function assessChecks(
+  checks: readonly PostMergeCheckRun[], required: readonly string[], observed: readonly PostMergeCheckRun[],
+): LandedChecks {
+  const failedChecks = [...new Set(observed.filter(isFailed).map(({ name }) => name))].sort();
+  const unprovenChecks = [...new Set(required)].filter((name) => {
+    const runs = checks.filter((check) => check.name === name);
+    return !failedChecks.includes(name) && (runs.length === 0
+      || !runs.every(({ status, conclusion }) => status === 'completed' && PROVEN_CONCLUSIONS.has(conclusion ?? '')));
+  }).sort();
+  const status = failedChecks.length > 0 ? 'failed' : unprovenChecks.length > 0 ? 'not-proven' : 'passed';
+  return { status, failedChecks, unprovenChecks };
+}
+
+export function assessLandedChecks(
+  { checks, expectedChecks = [], releaseChecks = [] }: Pick<PostMergeWatchInput, 'checks' | 'expectedChecks' | 'releaseChecks'>,
+): { readonly ci: LandedChecks; readonly release: LandedChecks } {
+  const ciRuns = checks.filter(({ name }) => !releaseChecks.includes(name));
+  const expected = expectedChecks.filter((name) => name.trim() !== '');
+  const required = expected.length > 0 ? expected : ciRuns.map(({ name }) => name);
+  const ci = assessChecks(checks, required, ciRuns);
+  const release = assessChecks(checks, releaseChecks, checks.filter(({ name }) => releaseChecks.includes(name)));
+  return {
+    ci: required.length === 0 && ci.status === 'passed' ? { ...ci, status: 'not-proven' } : ci,
+    release: releaseChecks.length === 0 ? { ...release, status: 'not-required' } : release,
+  };
+}

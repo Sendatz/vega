@@ -23,8 +23,14 @@ writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state }));
 
 interface Feature { readonly id: string; readonly status?: string }
 
+interface Checks { readonly status: string; readonly failedChecks: readonly string[]; readonly unprovenChecks: readonly string[] }
+
 interface Report {
   readonly mergeCommitSha?: string;
+  readonly status?: string;
+  readonly healthy?: boolean;
+  readonly ci?: Checks;
+  readonly release?: Checks;
   readonly verdict?: { readonly status: string; readonly failedChecks: readonly string[] };
   readonly features?: {
     readonly status: string;
@@ -104,6 +110,7 @@ fs.appendFileSync(${JSON.stringify(ghLog)}, [...args, ...keys].join(' ') + '\\n'
 const state = JSON.parse(fs.readFileSync(${JSON.stringify(ghState)}, 'utf8'));
 if (args[0] === 'pr') process.stdout.write(JSON.stringify(state.pr));
 else if (args[0] === 'repo') process.stdout.write(JSON.stringify({ nameWithOwner: 'owner/repo' }));
+else if (state.checks === null) process.exit(1);
 else process.stdout.write(JSON.stringify(state.checks) + '\\n');
 `, { mode: 0o755 });
 
@@ -112,8 +119,9 @@ else process.stdout.write(JSON.stringify(state.checks) + '\\n');
     pr: { state: 'MERGED', mergeCommit: { oid: mergeSha }, baseRefName: 'main', changedFiles: Object.keys(change).length },
     checks: [passed] as object[],
   };
-  const setGh = (next: { readonly pr?: object; readonly checks?: readonly object[] } = {}) =>
-    writeFileSync(ghState, JSON.stringify({ pr: { ...gh.pr, ...next.pr }, checks: next.checks ?? gh.checks }));
+  const setGh = (next: { readonly pr?: object; readonly checks?: readonly object[] | null } = {}) => writeFileSync(
+    ghState, JSON.stringify({ pr: { ...gh.pr, ...next.pr }, checks: next.checks === undefined ? gh.checks : next.checks }),
+  );
   setGh();
 
   const env: NodeJS.ProcessEnv = {
@@ -255,4 +263,72 @@ test('does not accept the recheck flag on other pr actions', async (t) => {
   const result = await task.run(['pr', 'check-merge', '--pr', '42', '--recheck-features']);
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /recheck-features/);
+});
+
+const run = (name: string, conclusion: string | null, status = 'completed') => ({ name, status, conclusion });
+
+test('reports CI failure, release failure, and feature regression together', async (t) => {
+  const task = await fixture(t, { change: { 'app/state.txt': 'broken\n' } });
+  task.setGh({ checks: [run('build', 'failure'), run('publish', 'failure')] });
+
+  const result = await task.watch(...recheck, '--release-check', 'publish');
+
+  assert.equal(result.code, 1);
+  assert.equal(result.healthy, false);
+  assert.deepEqual([result.ci?.status, result.ci?.failedChecks], ['failed', ['build']]);
+  assert.deepEqual([result.release?.status, result.release?.failedChecks], ['failed', ['publish']]);
+  assert.deepEqual([result.features?.status, result.features?.regressed], ['regressed', ['app']]);
+  assert.equal(result.verdict?.status, 'revert-recommended');
+});
+
+test('a missing, pending, or skipped required check is never healthy', async (t) => {
+  const task = await fixture(t);
+  const cases: readonly (readonly [string, readonly object[]])[] = [
+    ['missing', [run('lint', 'success')]],
+    ['pending', [run('build', null, 'in_progress')]],
+    ['skipped', [run('build', 'skipped')]],
+  ];
+  for (const [name, checks] of cases) {
+    task.setGh({ checks });
+    const result = await task.watch(...recheck);
+    assert.equal(result.code, 1, name);
+    assert.equal(result.healthy, false, name);
+    assert.deepEqual([result.ci?.status, result.ci?.unprovenChecks], ['not-proven', ['build']], name);
+    assert.equal(result.verdict?.status, 'pending', name);
+    assert.equal(result.features?.status, 'passed', name);
+  }
+  task.setGh({ checks: [run('build', 'success')] });
+  const release = await task.watch(...recheck, '--release-check', 'publish');
+  assert.deepEqual([release.ci?.status, release.release?.status, release.healthy, release.code], ['passed', 'not-proven', false, 1]);
+
+  task.setGh({ checks: [] });
+  const none = await task.watch('--recheck-features');
+  assert.deepEqual([none.ci?.status, none.healthy, none.code], ['not-proven', false, 1]);
+});
+
+test('unreadable or malformed GitHub data is never healthy when rechecking', async (t) => {
+  const task = await fixture(t);
+  const cases: readonly (readonly [string, Parameters<typeof task.setGh>[0]])[] = [
+    ['checks fail', { checks: null }],
+    ['check shape', { checks: [{ status: 'completed' }] }],
+    ['base branch', { pr: { baseRefName: 7 } }],
+    ['merge commit', { pr: { mergeCommit: null } }],
+    ['merge oid', { pr: { mergeCommit: { oid: 'nope' } } }],
+    ['state', { pr: { state: 7 } }],
+    ['unknown state', { pr: { state: 'SOMETHING' } }],
+  ];
+  for (const [name, gh] of cases) {
+    task.setGh(gh);
+    const result = await task.watch(...recheck);
+    assert.equal(result.code, 1, name);
+    assert.notEqual(result.healthy, true, name);
+    assert.notEqual(result.verdict?.status, 'healthy', name);
+  }
+  task.setGh({ pr: { changedFiles: 'one' } });
+  const count = await task.watch(...recheck);
+  assert.deepEqual([count.code, count.healthy, count.features?.status], [1, false, 'not-proven']);
+
+  task.setGh({ pr: { state: 'OPEN', mergeCommit: null } });
+  const open = await task.watch(...recheck);
+  assert.deepEqual([open.status, open.code], ['pending', 0]);
 });
