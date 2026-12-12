@@ -297,3 +297,30 @@ test('recommendTargetForTask does not rank a partially priced target as a measur
     assert.deepEqual(recommend(samples, candidates), ['b-complete', 'lowest-cost-qualified']);
   }
 });
+
+test('summarizeActualModels credits a duplicate without a model to its one named twin in either order', () => {
+  const legacy = sample('1', 'a', { costUsd: 2 });
+  const named = { ...legacy, model: 'large' };
+
+  for (const samples of [[legacy, named], [named, legacy]]) {
+    assert.deepEqual(summarizeActualModels(samples).map(({ model, totalRuns, totalCostUsd }) => [model, totalRuns, totalCostUsd]),
+      [['large', 1, 2]]);
+  }
+});
+
+test('summarizeActualModels does not pick between conflicting models for a duplicate without one', () => {
+  const legacy = sample('1', 'a', { costUsd: 2 });
+
+  const models = summarizeActualModels([legacy, { ...legacy, model: 'large' }, { ...legacy, model: 'small' }]);
+
+  assert.deepEqual(models.map(({ model, totalRuns }) => [model, totalRuns]), [[null, 1]]);
+});
+
+test('summarizeActualModels does not move a measured cost onto a twin that differs in more than its model', () => {
+  const legacy = sample('1', 'a', { costUsd: 2 });
+  const unpriced = sample('1', 'a', { model: 'large' });
+
+  for (const samples of [[legacy, unpriced], [unpriced, legacy]]) {
+    assert.deepEqual(summarizeActualModels(samples).map(({ model, totalCostUsd }) => [model, totalCostUsd]), [[null, 2]]);
+  }
+});
