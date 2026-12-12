@@ -402,6 +402,9 @@ async function runFeature(
       return blocked(entry, 'Approved before observation must differ from the expected value.');
     }
     oracle = { ...oracle, before };
+    if (await worktreeState(options.repoRoot) !== '') {
+      return blocked(entry, 'A baseline run needs a clean target worktree; commit or move uncommitted changes first.');
+    }
   }
   const featureDir = await mkdtemp(join(runDir, `${safeName(entry.id)}-`));
   const tree = join(featureDir, 'tree');
