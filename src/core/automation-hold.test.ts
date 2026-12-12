@@ -362,3 +362,22 @@ test('records that are hard linked elsewhere in the store stay valid', async (t)
   await link(join(dir, 'holds', `${active.id}.json`), join(dir, 'active-copy.json'));
   assert.deepEqual(await listAutomationHolds(dir), [active]);
 });
+
+for (const boundary of ['resolutions', 'holds']) {
+  test(`a handoff right after ${boundary} are enumerated never lists as uncovered`, async (t) => {
+    const { dir } = await resolvedStore(t);
+    const current = await recordAutomationHold(dir, { ...incident, featureId: 'billing' });
+    const successor = { ...incident, featureId: 'search' };
+    let handedOff = false;
+    afterListing(t, boundary, async () => {
+      handedOff = true;
+      await recordAutomationHold(dir, successor);
+      await resolveAutomationHold(dir, current.id, 'aki', 'handoff');
+    });
+    const seen = (await listAutomationHolds(dir)).map((hold) => hold.id);
+    assert.ok(handedOff);
+    const expected = boundary === 'resolutions' ? [current.id, expectedId(successor)].sort() : [current.id];
+    assert.deepEqual(seen, expected);
+    assert.deepEqual((await listAutomationHolds(dir)).map((hold) => hold.id), [expectedId(successor)]);
+  });
+}
