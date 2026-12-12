@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { posix } from 'node:path';
 import ts from 'typescript';
+import { createSnapshotResolver } from './snapshot-resolver.js';
 
 export interface ArchitectureModule {
   readonly id: string;
@@ -248,24 +248,6 @@ function scriptKind(file: string): ts.ScriptKind {
   return ts.ScriptKind.TS;
 }
 
-function resolveSpecifier(from: string, specifier: string, files: ReadonlySet<string>): string | undefined {
-  if (!specifier.startsWith('./') && !specifier.startsWith('../')) return undefined;
-  const base = posix.normalize(posix.join(posix.dirname(from), specifier));
-  if (base.startsWith('../')) return undefined;
-  const stem = base.replace(/\.(?:[cm]?js|jsx)$/, '');
-  const runtime = base.slice(stem.length);
-  const declaration = runtime === '.mjs' ? '.d.mts' : runtime === '.cjs' ? '.d.cts' : '.d.ts';
-  const candidates = [
-    base,
-    ...scriptExtensions.map((extension) => `${stem}${extension}`),
-    ...scriptExtensions.map((extension) => `${base}${extension}`),
-    `${stem}${declaration}`,
-    ...scriptExtensions.map((extension) => `${base}/index${extension}`),
-    `${base}/index.d.ts`,
-  ];
-  return candidates.find((candidate) => files.has(candidate));
-}
-
 function moduleOf(policy: ArchitecturePolicy, file: string): ArchitectureModule | undefined {
   let best: ArchitectureModule | undefined;
   for (const entry of policy.modules) {
@@ -378,7 +360,7 @@ function binding(
   return { imported, local, typeOnly, start, end: node.end, oldText: node.getText(sourceFile), importedSpan, line: line + 1, column: character + 1, editable };
 }
 
-function collectFacts(file: string, text: string, files: ReadonlySet<string>): FileFacts {
+function collectFacts(file: string, text: string, resolve: ReturnType<typeof createSnapshotResolver>): FileFacts {
   const sourceFile = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
   const facts: FileFacts = { exports: new Map(), stars: [], dependencies: [], functions: [], stateCandidates: [] };
   const position = (node: ts.Node): { line: number; column: number } => {
@@ -389,7 +371,7 @@ function collectFacts(file: string, text: string, files: ReadonlySet<string>): F
     facts.exports.set(name, { name, ...position(node), ...(from === undefined ? {} : { from }) });
   };
   const addDependency = (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean): string | undefined => {
-    const target = resolveSpecifier(file, specifier, files);
+    const target = resolve(file, specifier);
     if (target !== undefined) facts.dependencies.push({ file, specifier, target, ...position(node), bindings, wholeFile });
     return target;
   };
@@ -695,9 +677,9 @@ export function analyzeArchitectureSnapshot(
   policy: ArchitecturePolicy,
 ): ArchitectureSnapshotReport {
   const paths = [...sources.keys()].filter(isArchitectureSourcePath).sort();
-  const known = new Set(paths);
+  const resolve = createSnapshotResolver(new Set(paths));
   const facts = new Map<string, FileFacts>();
-  for (const path of paths) facts.set(path, collectFacts(path, sources.get(path) ?? '', known));
+  for (const path of paths) facts.set(path, collectFacts(path, sources.get(path) ?? '', resolve));
   const violations = detectViolations(policy, facts);
   const proposals = [
     ...unreferencedExportProposals(facts),
