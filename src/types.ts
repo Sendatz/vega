@@ -176,6 +176,27 @@ export interface TestModeSpec {
 
 export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
 export type VerifySurfaceKind = VerifyTargetKind;
+export type VerifyDriverKind = 'cli' | 'web' | 'api' | 'mobile' | 'custom';
+
+export interface VerifyDriverSpec {
+  readonly id: string;
+  readonly kind: VerifyDriverKind;
+  readonly start?: string;
+  readonly diagnose?: string;
+  readonly exercise: string;
+  readonly evidenceGlob?: readonly string[];
+  readonly teardown?: string;
+  readonly timeoutMs?: number;
+  readonly envTemplate?: Readonly<Record<string, string>>;
+}
+
+export interface FeatureMapEntry {
+  readonly id: string;
+  readonly coveredFiles: readonly string[];
+  readonly driverId: string;
+  readonly scenario?: string;
+  readonly required?: boolean;
+}
 
 export interface VerifyTarget {
   readonly kind: VerifyTargetKind;
@@ -191,6 +212,8 @@ export interface VerifyPackConfig {
   readonly command?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly targets?: readonly VerifyTarget[];
+  readonly drivers?: readonly VerifyDriverSpec[];
+  readonly featureMap?: readonly FeatureMapEntry[];
 }
 
 export interface ContractPackConfig {

@@ -900,6 +900,10 @@ function normalizeChangedPathForMatch(raw: string): string | undefined {
   return normalized.ok ? normalized.path : undefined;
 }
 
+export function matchesCoveredFilePath(coveredPath: string, changedPath: string): boolean {
+  return changedPath === coveredPath || changedPath.startsWith(coveredPath + '/');
+}
+
 export function matchCoveredPaths(
   entry: FormalModelCatalogEntry,
   changedPaths: readonly string[],
@@ -927,7 +931,7 @@ export function matchCoveredPaths(
       continue;
     }
     for (const covered of entry.coveredFiles) {
-      if (changed === covered || changed.startsWith(covered + '/')) {
+      if (matchesCoveredFilePath(covered, changed)) {
         matched.add(changed);
         break;
       }
