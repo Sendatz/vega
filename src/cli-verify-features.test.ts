@@ -409,6 +409,10 @@ test('G8a check-features denies a missing receipt, verifier, coverage or a held 
     featureId: 'app', revision: git(task.repo, 'rev-parse', 'HEAD'), reason: 'ci', policyDigest: 'c'.repeat(64),
   });
   await denied(task, 'held', /^feature-held$/);
+  await recordAutomationHold(holdDirectory(task), {
+    featureId: '@release', revision: git(task.repo, 'rev-parse', 'HEAD'), reason: 'release', policyDigest: 'c'.repeat(64),
+  });
+  await denied(task, 'release held', /release-held/);
 
   const uncovered = await fixture(t, { files: { ...appFiles, 'README.md': 'changed\n' } });
   await uncovered.report(verify);

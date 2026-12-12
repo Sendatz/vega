@@ -1,3 +1,5 @@
+import type { AutomationIncident } from './automation-hold.js';
+
 export interface PostMergeCheckRun {
   readonly name: string;
   readonly status: 'queued' | 'in_progress' | 'completed';
@@ -126,4 +128,32 @@ export function assessLandedChecks(
     ci: required.length === 0 && ci.status === 'passed' ? { ...ci, status: 'not-proven' } : ci,
     release: releaseChecks.length === 0 ? { ...release, status: 'not-required' } : release,
   };
+}
+
+export type LandedHold = Pick<AutomationIncident, 'featureId' | 'reason'>;
+
+export interface LandedFeatureScope {
+  readonly status: 'passed' | 'regressed' | 'not-proven';
+  readonly selected: readonly string[];
+  readonly regressed: readonly string[];
+  readonly unproven: readonly string[];
+  readonly unscoped: boolean;
+}
+
+export function planLandedHolds(
+  ci: LandedChecks, release: LandedChecks, features: LandedFeatureScope,
+): readonly LandedHold[] {
+  const ciReason = ci.status === 'failed' ? 'ci' : 'missing-proof';
+  const holds = new Map<string, LandedHold['reason']>();
+  for (const featureId of features.selected) {
+    if (features.regressed.includes(featureId)) holds.set(featureId, 'feature');
+    else if (!features.unscoped && (ci.status !== 'passed' || features.unproven.includes(featureId))) {
+      holds.set(featureId, ci.status === 'failed' ? 'ci' : 'missing-proof');
+    }
+  }
+  const unattributed = holds.size === 0 && (ci.status !== 'passed' || features.status !== 'passed');
+  if (features.unscoped || unattributed) holds.set('*', ciReason);
+  if (release.status === 'failed') holds.set('@release', 'release');
+  if (release.status === 'not-proven') holds.set('@release', 'missing-proof');
+  return [...holds].map(([featureId, reason]) => ({ featureId, reason }));
 }

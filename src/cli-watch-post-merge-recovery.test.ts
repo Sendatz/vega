@@ -6,6 +6,9 @@ import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { automationHoldDir } from './cli-features.js';
+import { listAutomationHolds, resolveAutomationHold } from './core/automation-hold.js';
+import { resolveRepoStateDir } from './core/cache.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -31,6 +34,8 @@ interface Report {
   readonly healthy?: boolean;
   readonly ci?: Checks;
   readonly release?: Checks;
+  readonly holds?: readonly { readonly id: string; readonly featureId: string; readonly reason: string; readonly revision: string }[];
+  readonly holdErrors?: readonly string[];
   readonly verdict?: { readonly status: string; readonly failedChecks: readonly string[] };
   readonly features?: {
     readonly status: string;
@@ -331,4 +336,99 @@ test('unreadable or malformed GitHub data is never healthy when rechecking', asy
   task.setGh({ pr: { state: 'OPEN', mergeCommit: null } });
   const open = await task.watch(...recheck);
   assert.deepEqual([open.status, open.code], ['pending', 0]);
+});
+
+const record = [...recheck, '--record-holds'] as const;
+
+function holdDirectory(task: { readonly repo: string; readonly cache: string }): string {
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  return automationHoldDir(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }));
+}
+
+async function held(task: { readonly repo: string; readonly cache: string }): Promise<readonly string[]> {
+  return (await listAutomationHolds(holdDirectory(task))).map(({ featureId, reason }) => `${featureId}:${reason}`).sort();
+}
+
+test('records nothing without --record-holds, and nothing when everything is proven', async (t) => {
+  const task = await fixture(t, { change: { 'app/state.txt': 'broken\n' } });
+  await task.watch(...recheck);
+  assert.equal(existsSync(holdDirectory(task)), false);
+
+  const healthy = await fixture(t);
+  const result = await healthy.watch(...record);
+  assert.deepEqual([result.code, result.holds, existsSync(holdDirectory(healthy))], [0, [], false]);
+
+  const alone = await healthy.run(['pr', 'watch-post-merge', '42', '--record-holds']);
+  assert.notEqual(alone.code, 0);
+  assert.match(alone.stderr, /--record-holds requires --recheck-features/);
+});
+
+test('holds the affected feature for a regression, a failed check, or missing proof', async (t) => {
+  const cases = [
+    ['feature', { change: { 'app/state.txt': 'broken\n' } }, 'success', 'app:feature'],
+    ['ci', {}, 'failure', 'app:ci'],
+    ['unproven', {}, 'skipped', 'app:missing-proof'],
+    ['untrusted', { trusted: false }, 'success', 'app:missing-proof'],
+  ] as const;
+  for (const [name, options, conclusion, expected] of cases) {
+    const task = await fixture(t, options);
+    task.setGh({ checks: [run('build', conclusion)] });
+    const result = await task.watch(...record);
+    assert.equal(result.code, 1, name);
+    assert.deepEqual(await held(task), [expected], name);
+    assert.deepEqual(result.holds?.map(({ revision }) => revision), [task.mergeSha], name);
+  }
+});
+
+test('holds @release alone for a release-only problem', async (t) => {
+  const task = await fixture(t);
+  task.setGh({ checks: [run('build', 'success'), run('publish', 'failure')] });
+  const result = await task.watch(...record, '--release-check', 'publish');
+  assert.equal(result.code, 1);
+  assert.deepEqual(await held(task), ['@release:release']);
+});
+
+test('holds everything only when the affected features cannot be determined', async (t) => {
+  const uncovered = await fixture(t, { change: { 'app/state.txt': 'fixed\n', 'README.md': 'changed\n' } });
+  await uncovered.watch(...record);
+  assert.deepEqual(await held(uncovered), ['*:missing-proof']);
+
+  const cases: readonly (readonly [string, Parameters<typeof uncovered.setGh>[0]])[] = [
+    ['absent commit', { pr: { mergeCommit: { oid: 'b'.repeat(40) } } }],
+    ['no merge commit', { pr: { mergeCommit: null } }],
+    ['malformed state', { pr: { state: 7 } }],
+    ['absent commit with failed check', { pr: { mergeCommit: { oid: 'b'.repeat(40) } }, checks: [run('build', 'failure')] }],
+  ];
+  for (const [name, gh] of cases) {
+    const task = await fixture(t);
+    task.setGh(gh);
+    const result = await task.watch(...record);
+    assert.equal(result.code, 1, name);
+    assert.deepEqual(await held(task), [name.endsWith('failed check') ? '*:ci' : '*:missing-proof'], name);
+  }
+  const open = await fixture(t);
+  open.setGh({ pr: { state: 'OPEN', mergeCommit: null } });
+  assert.equal((await open.watch(...record)).code, 0);
+  assert.equal(existsSync(holdDirectory(open)), false);
+});
+
+test('never restores a resolved or corrupt hold', async (t) => {
+  const task = await fixture(t, { change: { 'app/state.txt': 'broken\n' } });
+  const first = await task.watch(...record);
+  const again = await task.watch(...record);
+  assert.deepEqual(again.holds, first.holds);
+  const [hold] = first.holds ?? [];
+  assert.ok(hold);
+  await resolveAutomationHold(holdDirectory(task), hold.id, 'root', 'fixed forward');
+
+  const replayed = await task.watch(...record);
+  assert.equal(replayed.code, 1);
+  assert.match(replayed.holdErrors?.join('\n') ?? '', /already resolved/);
+  assert.deepEqual(await held(task), []);
+
+  const healthy = await fixture(t);
+  writeFiles(holdDirectory(healthy), { [`holds/${'d'.repeat(64)}.json`]: '{}' });
+  const corrupt = await healthy.watch(...record);
+  assert.deepEqual([corrupt.code, corrupt.healthy], [1, false]);
+  assert.match(corrupt.holdErrors?.join('\n') ?? '', /Corrupt automation hold/);
 });

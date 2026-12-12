@@ -41,6 +41,7 @@ const denials: readonly (readonly [string, Partial<UnattendedInput>, readonly Un
   ['wildcard allowlist', { allowedFeatures: ['*'] }, ['feature-not-allowed']],
   ['held feature', { heldFeatures: ['search'] }, ['feature-held']],
   ['wildcard hold', { heldFeatures: ['*'] }, ['feature-held']],
+  ['release hold', { heldFeatures: ['@release'] }, ['release-held']],
   ['missing evidence', { coveredFeatures: ['checkout'] }, ['feature-uncovered']],
   ['uncovered path', { uncoveredPaths: ['src/private/secret.ts'] }, ['path-uncovered']],
   ['abbreviated tree id', { candidateTreeSha: 'abc1234' }, ['invalid-tree-sha']],
