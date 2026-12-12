@@ -190,3 +190,46 @@ test('refs merged into one occurrence are covered once by any guarded file among
   assert.equal(cause?.replay.verdict, 'caught');
   assert.deepEqual(cause?.coverage, { totalOccurrences: 2, representedOccurrences: 2, uncoveredRefs: [] });
 });
+
+const cleanResults = (cause: { replay: { results: { text: string; verdict: string }[] } }) =>
+  cause.replay.results.filter(({ verdict }) => verdict === 'clean' || verdict === 'false-positive')
+    .map(({ text, verdict }) => [text, verdict]);
+
+function commitKnownViolations(commit: ReturnType<typeof setup>['commit']): void {
+  commit('fix: one\n\nInvariant: invoice.scale', 'db/migrations/001.sql');
+  commit('fix: two\n\nInvariant: invoice.scale', 'db/migrations/002.sql');
+  commit('fix: three\n\nInvariant: refund.scale', 'db/migrations/003.sql');
+  commit('fix: four\n\nInvariant: refund.scale', 'db/migrations/004.sql');
+  commit('fix: lone invariant\n\nInvariant: lone.case', 'db/migrations/005.sql');
+  commit('fix: unstructured', 'db/migrations/006.sql');
+}
+
+test('a known violation of the same detector is never a correct control', (t) => {
+  const { commit, run } = setup(t);
+  commit('feat: seed data', 'db/seeds/ok.sql');
+  commitKnownViolations(commit);
+  const { causes } = run();
+  assert.deepEqual(causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]), [
+    ['invoice.scale', 'caught', [['db/seeds/ok.sql', 'clean']]],
+    ['refund.scale', 'caught', [['db/seeds/ok.sql', 'clean']]],
+  ]);
+});
+
+test('a cause with no tracked file outside the known violations is inconclusive', (t) => {
+  const { commit, run } = setup(t);
+  commitKnownViolations(commit);
+  const { causes } = run();
+  assert.deepEqual(causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]),
+    [['invoice.scale', 'inconclusive', []], ['refund.scale', 'inconclusive', []]]);
+});
+
+test('a clean file that no correction touched still demonstrates a false positive', (t) => {
+  const { commit, run } = setup(t);
+  commit('feat: approved migration', 'db/migrations/000.sql');
+  commitKnownViolations(commit);
+  const { causes } = run();
+  assert.deepEqual(causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]), [
+    ['invoice.scale', 'false-positive', [['db/migrations/000.sql', 'false-positive']]],
+    ['refund.scale', 'false-positive', [['db/migrations/000.sql', 'false-positive']]],
+  ]);
+});
