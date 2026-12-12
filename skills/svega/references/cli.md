@@ -29,6 +29,7 @@
 - `test`: Run a configured test suite (`svega test --mode <name>`)
 - `test-ui`: Run configured UI or custom verification
 - `check-api`: Check API clients against OpenAPI and server routes
+- `audit-architecture`: Audit module boundaries and retired exports between two commits (`svega audit-architecture --base <rev> --policy <file>`)
 - `check-model`: Verify Quint models (`svega check-model --spec <id>`). For coverage, missing tools, and reviewing changed files, read `references/model-checks.md`.
 - `baseline`: Show or record saved existing findings (`svega baseline record`)
 
@@ -51,6 +52,23 @@
 - `job-run`: Run an automated implementation, check, and review cycle
 - `parallel-tasks`: Existing parallel-task records
 - `hook`: Coding-tool hook callback entry point
+
+## Verified changes
+
+The [Verified changes guide](https://github.com/Sendatz/vega/blob/main/docs/architecture/verified-changes.md) has the setup, the CI script, the required environment variables and recovery steps. `svega pr --help` shows the full syntax.
+
+| Command | What it does | Writes |
+| --- | --- | --- |
+| `svega pr verify-features --pr <n> --by <verifier>` | Run the trusted drivers for the reviewed head and sign the evidence | Local state |
+| `svega pr check-features --pr <n> --mode <shadow\|enforce>` | Decide unattended eligibility; `shadow` exits 0 even when refused | No evidence or remote writes |
+| `svega pr check-merge --pr <n> --risk-auto` | Also check review, trunk impact, risk and holds | No remote writes |
+| `svega pr watch-post-merge <n> --recheck-features [--record-holds]` | Recheck a merged change; record holds on request | Local holds |
+| `svega pr list-holds` | List active holds | Nothing |
+| `svega pr resolve-hold --id <holdId> --by <operator> --reason <text>` | Lift one hold | Local state |
+| `svega task plan-waves --tasks <file>` | Group tasks by `ownedPaths` and `dependsOn` | Nothing |
+| `svega agents compare --input <file>` | Summarize a supplied four-arm experiment | Nothing |
+
+An `@release` hold refuses every unattended merge check until resolved. A feature hold refuses only candidates that require that feature.
 
 ## Troubleshooting
 
