@@ -56,6 +56,11 @@ export type FeatureRecord = WithArtifactBytes<FeatureObservation> & {
   readonly before?: WithArtifactBytes<FeatureFailureObservation>;
 };
 
+type Hashed<T extends FeatureObservation> = Omit<T, 'artifacts' | 'before'> & {
+  readonly artifacts: readonly FeatureArtifact[];
+  readonly before?: FeatureFailureObservation;
+};
+
 export interface FeatureRequirement extends FeatureIdentity {
   readonly expected: string;
   readonly command: string;
@@ -211,7 +216,7 @@ function hashArtifacts<T extends FeatureObservation>(observation: WithArtifactBy
 }
 
 export function hashFeatureArtifacts(record: FeatureRecord): FeatureResult;
-export function hashFeatureArtifacts<T extends FeatureObservation>(observation: WithArtifactBytes<T> & FeatureRecord): T;
+export function hashFeatureArtifacts<T extends FeatureObservation>(observation: WithArtifactBytes<T> & FeatureRecord): Hashed<T>;
 export function hashFeatureArtifacts({ before, ...after }: FeatureRecord): FeatureResult {
   const result = hashArtifacts<FeatureObservation>(after);
   return before === undefined
