@@ -3,8 +3,10 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
 
+const prNumber = 90;
 const mergeSha = 'a'.repeat(40);
 const repoName = 'fixture/repo';
 const checkRunsEndpoint = `repos/${repoName}/commits/${mergeSha}/check-runs`;
@@ -121,6 +123,15 @@ function run(command, args, options) {
   return result;
 }
 
+function revertAdvice(verdict) {
+  if (typeof verdict !== 'object' || verdict === null) return null;
+  const { revertBranch, revertCommand } = verdict;
+  if (revertBranch === undefined && revertCommand === undefined) return false;
+  const valid = revertBranch === `svega/revert-pr-${prNumber}`
+    && isDeepStrictEqual(revertCommand, ['git', 'revert', '--no-edit', mergeSha]);
+  return valid ? true : null;
+}
+
 function observe(scratch, cli) {
   const [bin, home, repo] = ['bin', 'home', 'repo'].map((name) => join(scratch, name));
   for (const dir of [bin, home, repo]) mkdirSync(dir);
@@ -142,7 +153,7 @@ function observe(scratch, cli) {
   return scenarios.map(({ id, checks, flags }) => {
     writeFileSync(data, JSON.stringify({ checks }));
     writeFileSync(log, '');
-    const args = ['--cwd', repo, '--home', home, 'pr', 'watch-post-merge', '90', ...flags, '--json'];
+    const args = ['--cwd', repo, '--home', home, 'pr', 'watch-post-merge', String(prNumber), ...flags, '--json'];
     const { status, stdout, stderr } = run(process.execPath, [cli, ...args], { cwd: repo, env });
     const report = parseReport(stdout);
     const verdict = report?.verdict;
@@ -153,7 +164,7 @@ function observe(scratch, cli) {
       observation: {
         exit: status,
         status: typeof verdict?.status === 'string' ? verdict.status : null,
-        revertAdvice: verdict?.revertCommand !== undefined || verdict?.revertBranch !== undefined,
+        revertAdvice: revertAdvice(verdict),
       },
       stdout,
       stderr,
