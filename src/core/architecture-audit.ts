@@ -429,9 +429,16 @@ function importsName(clause: ts.ImportClause | undefined, name: string): boolean
   return ts.isNamespaceImport(named) ? named.name.text === name : named.elements.some((element) => element.name.text === name);
 }
 
+function hoistsVar(node: ts.Node, name: string): boolean {
+  if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return false;
+  if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0
+    && node.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))) return true;
+  return ts.forEachChild(node, (child) => hoistsVar(child, name) || undefined) ?? false;
+}
+
 function sharesNameWithValue(declaration: ts.InterfaceDeclaration | ts.TypeAliasDeclaration): boolean {
   const name = declaration.name.text;
-  return declaration.getSourceFile().statements.some((statement) => ts.isVariableStatement(statement)
+  return hoistsVar(declaration.getSourceFile(), name) || declaration.getSourceFile().statements.some((statement) => ts.isVariableStatement(statement)
     ? statement.declarationList.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))
     : ts.isImportDeclaration(statement)
       ? importsName(statement.importClause, name)
