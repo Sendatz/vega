@@ -62,6 +62,14 @@ const armOrder: readonly (readonly [PriceTier, Gate])[] = [
   ['reference', 'hardened'],
 ];
 
+function denseArray(value: unknown, path: string): readonly unknown[] {
+  if (!Array.isArray(value) || value.length === 0) return fail(path, 'a non-empty array');
+  for (let index = 0; index < value.length; index++) {
+    if (!(index in value)) return fail(`${path}[${index}]`, 'present (sparse arrays are not allowed)');
+  }
+  return value;
+}
+
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -112,7 +120,7 @@ function parseTrial(value: unknown, path: string): ExperimentTrial {
   }
   const days = nonNegative(observationDays, `${path}.observationDays`);
   if (days === 0) return fail(`${path}.observationDays`, 'positive');
-  if (!Array.isArray(attempts) || attempts.length === 0) return fail(`${path}.attempts`, 'a non-empty array');
+  const attemptList = denseArray(attempts, `${path}.attempts`);
   return {
     taskId: text(value['taskId'], `${path}.taskId`),
     baseSha: text(value['baseSha'], `${path}.baseSha`),
@@ -121,7 +129,7 @@ function parseTrial(value: unknown, path: string): ExperimentTrial {
     priceTier,
     gate,
     observationDays: days,
-    attempts: attempts.map((attempt, index) => parseAttempt(attempt, `${path}.attempts[${index}]`)),
+    attempts: attemptList.map((attempt, index) => parseAttempt(attempt, `${path}.attempts[${index}]`)),
     accepted: flag(value['accepted'], `${path}.accepted`),
     heldOutPassed: flag(value['heldOutPassed'], `${path}.heldOutPassed`),
     regressed: flag(value['regressed'], `${path}.regressed`),
@@ -134,18 +142,37 @@ function pairKey(trial: ExperimentTrial): string {
 
 export function parseExperiment(input: unknown): Experiment {
   if (!isRecord(input)) return fail('input', 'an object');
-  const trials = input['trials'];
-  if (!Array.isArray(trials) || trials.length === 0) return fail('trials', 'a non-empty array');
+  const trials = denseArray(input['trials'], 'trials');
   return { trials: trials.map((trial, index) => parseTrial(trial, `trials[${index}]`)) };
 }
 
 function sumKnown(values: readonly Unknown<number>[]): Unknown<number> {
-  let total = 0;
+  const known: number[] = [];
   for (const value of values) {
     if (value === null) return null;
-    total += value;
+    known.push(value);
   }
+  // Ascending order makes the float sum independent of input order.
+  known.sort((a, b) => a - b);
+  let total = 0;
+  for (const value of known) total += value;
+  if (!Number.isFinite(total)) throw new Error('unrepresentable experiment: total exceeds the finite number range');
   return total;
+}
+
+function meanKnown(values: readonly Unknown<number>[]): Unknown<number> {
+  const known: number[] = [];
+  for (const value of values) {
+    if (value === null) return null;
+    known.push(value);
+  }
+  if (known.length === 0) return null;
+  known.sort((a, b) => a - b);
+  let mean = 0;
+  known.forEach((value, index) => {
+    mean += (value - mean) / (index + 1);
+  });
+  return mean;
 }
 
 function ratio(numerator: Unknown<number>, denominator: number): Unknown<number> {
@@ -164,7 +191,7 @@ function summarizeArm(priceTier: PriceTier, gate: Gate, trials: readonly Experim
   const clean = (trial: ExperimentTrial): boolean => trial.heldOutPassed && !trial.regressed;
   const successes = trials.filter((trial) => trial.accepted && clean(trial)).length;
   const firstPass = trials.filter((trial) => trial.attempts.length === 1 && trial.accepted).length;
-  const firstFeedback = sumKnown(trials.map((trial) => trial.attempts[0]?.firstFeedbackMs ?? null));
+  const firstFeedbackMsMean = meanKnown(trials.map((trial) => trial.attempts[0]?.firstFeedbackMs ?? null));
   return {
     priceTier,
     gate,
@@ -177,7 +204,7 @@ function summarizeArm(priceTier: PriceTier, gate: Gate, trials: readonly Experim
     successes,
     wrongAccepts: trials.filter((trial) => trial.accepted && !clean(trial)).length,
     wrongRejects: trials.filter((trial) => !trial.accepted && clean(trial)).length,
-    firstFeedbackMsMean: ratio(firstFeedback, trials.length),
+    firstFeedbackMsMean,
     humanMinutes: totalOf((a) => a.humanMinutes),
     implementationUsd,
     verificationUsd,

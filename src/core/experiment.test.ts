@@ -157,3 +157,36 @@ test('requires one model per price tier across gates', () => {
   refMismatch[3] = trial('reference', 'hardened', { model: 'other' });
   assert.throws(() => compareExperiment({ trials: refMismatch }), /one model per price tier/);
 });
+
+test('rejects sparse trials and attempts in both entry points', () => {
+  const sparseAttempts = fourArms();
+  (sparseAttempts[0] as Json)['attempts'] = new Array(1);
+  const sparseTrials = fourArms();
+  delete sparseTrials[1];
+  for (const trials of [sparseAttempts, sparseTrials]) {
+    assert.throws(() => parseExperiment({ trials }), /sparse/);
+    assert.throws(() => compareExperiment({ trials }), /sparse/);
+  }
+});
+
+test('summed costs do not depend on trial order', () => {
+  const trials = fourArms().flatMap((base) =>
+    [0.1, 0.2, 0.3].map((usd, repeat) =>
+      ({ ...base, repeat, attempts: [attempt({ implementationUsd: usd, verificationUsd: 0, ciUsd: 0 })] })),
+  );
+  const forward = compareExperiment({ trials }).arms.map((a) => a.totalUsd);
+  const reverse = compareExperiment({ trials: [...trials].reverse() }).arms.map((a) => a.totalUsd);
+  assert.deepEqual(forward, reverse);
+});
+
+test('first feedback mean does not overflow and totals beyond range are refused', () => {
+  const big = [0, 1].map(() => attempt({ firstFeedbackMs: 1e308, implementationUsd: 1e308 }));
+  const feedbackOnly = fourArms().flatMap((base) =>
+    big.map((a, repeat) => ({ ...base, repeat, attempts: [{ ...a, implementationUsd: 1 }] })));
+  for (const arm of compareExperiment({ trials: feedbackOnly }).arms) {
+    assert.equal(arm.firstFeedbackMsMean, 1e308);
+  }
+  const overflow = fourArms().flatMap((base) =>
+    big.map((a, repeat) => ({ ...base, repeat, attempts: [a] })));
+  assert.throws(() => compareExperiment({ trials: overflow }), /unrepresentable/);
+});
