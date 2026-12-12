@@ -2931,10 +2931,11 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const state = await autopilotState(args);
   const { root, ledger, legacy } = state;
   const [trunk, { records, legacyRoots }] = await Promise.all([trunkSha(root, args.value('trunk')), loadSharedVerdictLedger(ledger, legacy)]);
+  const landingRef = isUnattendedLanding(args) ? verdictPrKey(prRef) : prRef;
   let previous = findVerdict(records, prRef);
-  if (previous === undefined && isUnattendedLanding(args) && /^\d+$/.test(prRef)) {
+  if (previous === undefined && isUnattendedLanding(args) && /^\d+$/.test(landingRef)) {
     const work = await loadWorkStore(defaultWorkStorePath(state.evidenceDir));
-    previous = candidateVerdict(records, work.items, integer(prRef, '--pr', 1));
+    previous = candidateVerdict(records, work.items, integer(landingRef, '--pr', 1));
   }
   const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots });
   if (mode !== 'stack' && args.value('base') !== undefined) {
@@ -2950,7 +2951,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   });
   const automation = isUnattendedLanding(args)
     ? await landingAutomation(args, {
-        prRef, worktreeRoot: root, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
+        prRef: landingRef, worktreeRoot: root, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
       })
     : undefined;
   if (action === 'check') {
@@ -2964,7 +2965,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const result = automation?.eligible === false
     ? refusedLanding(automation)
     : await executeSafeLanding({
-        repoRoot: root, prNumber: integer(prRef, '--pr', 1), impact, mode,
+        repoRoot: root, prNumber: integer(landingRef, '--pr', 1), impact, mode,
         dryRun: args.flag('dry-run'), mergeQueue: args.flag('auto-merge') || args.flag('merge-queue'),
       });
   args.print({ impact, result, ...(automation === undefined ? {} : { automation }) }, formatLandingReportText(impact, result));

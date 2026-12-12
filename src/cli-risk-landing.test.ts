@@ -626,3 +626,26 @@ test('a refused unattended task check never advises an executable merge', async 
     assert.doesNotMatch(text.stdout, /svega (task|pr|land) (merge|land)\b|gh pr merge/, args.join(' '));
   }
 });
+
+test('unattended PR surfaces read #42 as PR 42 and still reject other spellings', async (t) => {
+  const task = await smallTask(t);
+  await task.verifyCandidate();
+  const inWorktree = (args: readonly string[]) => task.run('--cwd', task.worktree, ...args, '--json');
+  const hashed = (args: readonly string[]) => args.map((arg) => arg === '42' ? '#42' : arg);
+
+  for (const args of taskVerdictSurfaces.map(hashed)) {
+    const result = await inWorktree(args);
+    const report = JSON.parse(result.stdout);
+    assert.deepEqual(report.automation, { eligible: true, reasons: [] }, `${args.join(' ')}\n${result.stdout}`);
+    assert.equal(report.action ?? report.impact.action, 'merge', args.join(' '));
+  }
+  for (const ref of ['##42', '#42x', '# 42', '#0', '#-42', '42#', '#']) {
+    const result = await inWorktree(['pr', 'merge', '--pr', ref, '--auto-merge']);
+    assert.notEqual(result.code, 0, `${ref}\n${result.stdout}`);
+  }
+  assert.ok(!task.ghCalls().includes('pr merge'));
+
+  const merged = await inWorktree(['pr', 'merge', '--pr', '#42', '--auto-merge']);
+  assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
+  assert.equal(JSON.parse(merged.stdout).result.status, 'merged');
+});
