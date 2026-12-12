@@ -1,8 +1,13 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
-import type { FeatureRequirement } from '../core/feature-receipt.js';
+import type { FeatureArtifactBytes, FeatureRecord, FeatureRequirement } from '../core/feature-receipt.js';
 import type { PackOrigin, ResolvedVerifyPackConfig } from '../types.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
-import { changedPathsWithPreviousNames } from './feature-driver.js';
+import {
+  changedPathsWithPreviousNames, runFeatureDrivers, type FeatureDriverEvidence, type FeatureDriverOptions,
+} from './feature-driver.js';
 
 export interface VerifiedCandidateOptions extends CandidateInput {
   readonly ownerId: string;
@@ -115,6 +120,62 @@ async function planSelection(candidate: Candidate, options: VerifiedCandidateOpt
   return { features, requiredFeatures, uncoveredPaths, reasons };
 }
 
+function driverOptions(candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions): FeatureDriverOptions {
+  const drivers = plan.features.map(({ driver }) => driver);
+  return {
+    repoRoot: candidate.repoRoot, baseSha: candidate.trunkSha, headSha: candidate.candidateSha,
+    cacheRoot: join(resolve(options.cacheRoot), 'runs'),
+    featureMap: plan.features.map(({ entry }) => entry),
+    drivers: [...new Set(drivers)],
+    authorization: { trust: 'trusted', approvedDriverIds: drivers.map(({ id }) => id) },
+  };
+}
+
+async function readArtifacts(evidence: FeatureDriverEvidence): Promise<readonly FeatureArtifactBytes[]> {
+  const { workdir } = evidence;
+  if (workdir === undefined) throw new Error(`Feature ${evidence.featureId} has no evidence directory.`);
+  return Promise.all(evidence.artifacts.map(async ({ path, sha256 }) => {
+    const bytes = await readFile(join(workdir, 'evidence', path));
+    if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
+      throw new Error(`Feature ${evidence.featureId} artifact changed after the run: ${path}`);
+    }
+    return { path, bytes };
+  }));
+}
+
+async function toRecord(evidence: FeatureDriverEvidence, { requirement }: PlannedFeature): Promise<FeatureRecord> {
+  const { exercise } = evidence.steps;
+  if (exercise === undefined || exercise.exitCode === null || evidence.observed === undefined) {
+    throw new Error(`Feature ${evidence.featureId} has no complete observation.`);
+  }
+  const { featureId, driverId, scenario, expected } = requirement;
+  return {
+    featureId, driverId, expected, ...(scenario === undefined ? {} : { scenario }),
+    observed: canonicalValue(evidence.observed),
+    command: exercise.command,
+    exitCode: exercise.exitCode,
+    stdoutSha256: exercise.stdoutSha256,
+    stderrSha256: exercise.stderrSha256,
+    artifacts: await readArtifacts(evidence),
+  };
+}
+
+async function observe(
+  candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions,
+): Promise<{ readonly records: readonly FeatureRecord[] } | Outcome> {
+  const report = await runFeatureDrivers(driverOptions(candidate, plan, options));
+  const failures = report.features
+    .filter((feature) => feature.status !== 'pass')
+    .map((feature) => `${feature.featureId}: ${feature.reasons.join(' ')}`);
+  if (failures.length > 0) return { reasons: failures };
+  const records = await Promise.all(plan.features.map((planned) => {
+    const evidence = report.features.find((feature) => feature.featureId === planned.requirement.featureId);
+    if (evidence === undefined) throw new Error(`Feature ${planned.requirement.featureId} was not run.`);
+    return toRecord(evidence, planned);
+  }));
+  return { records };
+}
+
 async function evaluate(
   options: VerifiedCandidateOptions, use: (candidate: Candidate, plan: Plan) => Promise<Outcome>,
 ): Promise<VerifiedCandidateResult> {
@@ -140,5 +201,8 @@ async function evaluate(
 }
 
 export async function issueVerifiedCandidate(options: VerifiedCandidateOptions): Promise<VerifiedCandidateResult> {
-  return evaluate(options, async () => ({ reasons: ['Driver observations were not collected.'] }));
+  return evaluate(options, async (candidate, plan) => {
+    const observation = await observe(candidate, plan, options);
+    return 'records' in observation ? { reasons: ['No receipt was stored.'] } : observation;
+  });
 }

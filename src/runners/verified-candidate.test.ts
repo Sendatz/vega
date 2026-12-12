@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -85,6 +85,12 @@ async function fixture(headFiles: Readonly<Record<string, string>> = { 'src/app.
   return { options, parent, root, spawnLog, feature, driver, commit };
 }
 
+async function spawns(log: string): Promise<readonly { readonly state: string; readonly env: Readonly<Record<string, string>> }[]> {
+  if (!existsSync(log)) return [];
+  const lines = (await readFile(log, 'utf8')).trim().split('\n');
+  return lines.map((line) => JSON.parse(line) as { state: string; env: Record<string, string> });
+}
+
 test('G3a declines before spawning when a required feature cannot be trusted or identified', async () => {
   const { options, spawnLog, feature, driver } = await fixture();
   const cases: readonly [string, Partial<VerifiedCandidateOptions>, RegExp][] = [
@@ -127,4 +133,30 @@ test('G3a declines when the candidate checkout would select less than the review
   assert.match(result.reasons.join('\n'), /differ between the reviewed change and the candidate checkout/);
   assert.deepEqual(result.requiredFeatures, ['app']);
   assert.equal(existsSync(spawnLog), false);
+});
+
+test('G3b runs selected drivers on the merged candidate without keys, oracles, or caller writes', async () => {
+  const { options, root, spawnLog, commit } = await fixture();
+  const trunkSha = await commit('main', { 'README.md': 'trunk moved\n' });
+  const callerHead = git(root, 'rev-parse', 'HEAD');
+  const result = await issueVerifiedCandidate({ ...options, trunkSha });
+  assert.doesNotMatch(result.reasons.join('\n'), /did not|does not|exited/);
+  const [run, ...others] = await spawns(spawnLog);
+  assert.equal(others.length, 0);
+  assert.equal(run?.state, 'fixed');
+  const env = JSON.stringify(run?.env);
+  assert.equal(env.includes(signingKey), false);
+  assert.equal(Object.keys(run?.env ?? {}).some((name) => /EXPECTED|BEFORE/.test(name)), false);
+  assert.equal(git(root, 'rev-parse', 'HEAD'), callerHead);
+  assert.equal(git(root, 'status', '--porcelain', '--untracked-files=all'), '');
+});
+
+test('G3b declines when a selected driver does not observe the expected result', async () => {
+  const { options, spawnLog } = await fixture({ 'src/app.txt': 'wrong\n' });
+  const result = await issueVerifiedCandidate(options);
+  assert.equal(result.valid, false);
+  assert.match(result.reasons.join('\n'), /app: Observed JSON does not match the expected value/);
+  assert.deepEqual(result.coveredFeatures, []);
+  assert.equal(result.receiptPath, undefined);
+  assert.equal((await spawns(spawnLog)).length, 1);
 });
