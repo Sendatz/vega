@@ -522,4 +522,7 @@ test('a named default interface and its local name are one type binding', () => 
     'class Maker { static { var Factory = 1; } }',
     'namespace Maker { export var Factory = 1; }',
   ]) assert.deepEqual(assigned(scoped), ['after as local']);
+  for (const conflict of ['type Factory = string;', 'interface Factory { name: string }']) {
+    assert.deepEqual(assigned(conflict), []);
+  }
 });
