@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { constants } from 'node:os';
 import { join, posix, sep } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
@@ -93,6 +94,7 @@ const TAIL_BYTES = 2_048;
 const POLL_MS = 100;
 const OBSERVED_FILE = 'observed.json';
 const REQUESTABLE_SIGNALS: ReadonlySet<NodeJS.Signals> = new Set(['SIGTERM', 'SIGINT', 'SIGKILL']);
+const SIGTERM_EXIT_CODE = 128 + constants.signals.SIGTERM;
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -180,9 +182,18 @@ function runStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs
   return startStep(command, cwd, env, timeoutMs).done;
 }
 
-function serviceFailure(outcome: StepOutcome, endedEarly: boolean, teardownDeclared: boolean): string | undefined {
+interface Shutdown {
+  readonly endedEarly: boolean;
+  readonly operation: FeatureContext['operation'];
+  readonly teardown: FeatureDriverStep | undefined;
+  readonly teardownDeclared: boolean;
+}
+
+function serviceFailure(outcome: StepOutcome, shutdown: Shutdown): string | undefined {
   const { timedOut, exitCode } = outcome.evidence;
+  const { endedEarly, operation, teardown, teardownDeclared } = shutdown;
   if (timedOut) return 'Service exceeded its lifetime limit.';
+  if (exitCode === SIGTERM_EXIT_CODE && !endedEarly && operation === 'change' && teardown?.exitCode === 0) return undefined;
   if (exitCode !== null) return exitCode === 0 ? undefined : `Service exited with ${exitCode}.`;
   if (outcome.signal === null) return 'Service ended without an exit status.';
   if (outcome.stoppedByRunner) return undefined;
@@ -484,7 +495,10 @@ async function driveFeature(
     if (service !== undefined) {
       const stopped = await service.stop();
       steps.start = stopped.evidence;
-      const failure = serviceFailure(stopped, endedEarly, driver.teardown !== undefined);
+      const failure = serviceFailure(stopped, {
+        endedEarly, operation: context.operation, teardown: steps.teardown,
+        teardownDeclared: driver.teardown !== undefined,
+      });
       if (failure !== undefined) reasons.push(failure);
     }
   }

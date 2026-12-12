@@ -573,6 +573,33 @@ test('a termination signal requested by teardown keeps the result', async () => 
   }
 });
 
+test('an exit of 143 is a requested shutdown only for a change run whose teardown succeeded', async () => {
+  const stop = endsOnClose('exit 143');
+  const after = (await runFeatureDrivers(await retryOptions(stop))).features[0];
+  assert.equal(after?.steps.start?.exitCode, 143);
+  assert.deepEqual(after?.reasons, []);
+  const { evidence: before } = await baselineOf(stop);
+  assert.equal(before?.reasons.at(-1), 'Service exited with 143.');
+  assert.equal('reproduced' in (before ?? {}), false);
+
+  const pid = '"$SVEGA_TMP_DIR/service.pid"';
+  const early: Partial<VerifyDriverSpec> = {
+    start: `echo $$ > ${pid}; exit 143`,
+    diagnose: `until [ -s ${pid} ] && ! kill -0 "$(cat ${pid})" 2>/dev/null; do sleep 0.05; done`,
+    teardown: 'true',
+  };
+  const rejected: readonly Partial<VerifyDriverSpec>[] = [
+    early,
+    { ...stop, teardown: `${stop.teardown}; exit 7` },
+    endsOnClose('exit 137'),
+  ];
+  for (const driver of rejected) {
+    const evidence = (await runFeatureDrivers(await retryOptions(driver))).features[0];
+    assert.equal(evidence?.status, 'fail', JSON.stringify(driver));
+    assert.match(evidence?.reasons.at(-1) ?? '', /^Service exited with 1(43|37)\.$/, JSON.stringify(driver));
+  }
+});
+
 test('a service that kills itself before teardown is not a requested termination', async () => {
   const pid = '"$SVEGA_TMP_DIR/service.pid"';
   const { evidence } = await baselineOf({
