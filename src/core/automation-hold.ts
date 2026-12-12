@@ -101,12 +101,18 @@ function isFilled(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
 }
 
+function isIsoInstant(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
+
 async function isResolved(dir: string, id: string): Promise<boolean> {
   const path = resolutionPath(dir, id);
   const stored = await readJsonIfExists(path);
   if (stored === undefined) return false;
   const audit = typeof stored === 'object' && stored !== null ? stored as Record<string, unknown> : {};
-  if (audit.id !== id || !isFilled(audit.operator) || !isFilled(audit.note) || !isFilled(audit.resolvedAt)) {
+  if (audit.id !== id || !isFilled(audit.operator) || !isFilled(audit.note) || !isIsoInstant(audit.resolvedAt)) {
     throw new Error(`Corrupt automation hold resolution: ${path}`);
   }
   return true;

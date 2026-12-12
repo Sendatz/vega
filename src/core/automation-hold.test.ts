@@ -220,3 +220,34 @@ test('a corrupt or orphaned resolution throws instead of hiding a hold', async (
     await assert.rejects(listAutomationHolds(dir), name);
   }
 });
+
+async function storeWithResolution(t: TestContext, resolvedAt: unknown): Promise<string> {
+  const dir = await store(t);
+  const { id } = await recordAutomationHold(dir, incident);
+  await mkdir(join(dir, 'resolutions'));
+  await writeFile(join(dir, 'resolutions', `${id}.json`), JSON.stringify({ id, operator: 'aki', note: 'fixed', resolvedAt }));
+  return dir;
+}
+
+test('a resolution whose timestamp is not an exact ISO instant is corrupt', async (t) => {
+  const malformed: unknown[] = [
+    'not-a-date',
+    '2026-02-30T00:00:00.000Z',
+    '2026-13-01T00:00:00.000Z',
+    '2026-01-01',
+    '2026-01-01T00:00:00Z',
+    '2026-01-01T09:00:00.000+09:00',
+    ' 2026-01-01T00:00:00.000Z',
+    1767225600000,
+  ];
+  for (const resolvedAt of malformed) {
+    const dir = await storeWithResolution(t, resolvedAt);
+    await assert.rejects(listAutomationHolds(dir), /Corrupt automation hold resolution/, String(resolvedAt));
+    await assert.rejects(recordAutomationHold(dir, incident), /Corrupt automation hold resolution/, String(resolvedAt));
+  }
+});
+
+test('a stored resolution with a real leap-day instant stays valid', async (t) => {
+  const dir = await storeWithResolution(t, '2024-02-29T23:59:59.999Z');
+  assert.deepEqual(await listAutomationHolds(dir), []);
+});
