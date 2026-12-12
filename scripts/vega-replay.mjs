@@ -7,13 +7,29 @@ import ts from 'typescript';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
-const testCase = {
-  pr: 63,
-  fixPr: 75,
-  name: 'post-merge-watch',
-  oldRevision: '700b60219bf24a860d40d3a3fe0b9e2bcbe60a36',
-  fixedRevision: '20d5c2b87e2944a8a5427e334488924e6dc320bf',
-};
+const testCases = [
+  {
+    pr: 63,
+    fixPr: 75,
+    name: 'post-merge-watch',
+    oldRevision: '700b60219bf24a860d40d3a3fe0b9e2bcbe60a36',
+    fixedRevision: '20d5c2b87e2944a8a5427e334488924e6dc320bf',
+  },
+  {
+    pr: 50,
+    fixPr: 76,
+    name: 'task-wave-planner',
+    oldRevision: '0ac8fdb7fb2b0d59fd5d3269aa6d22974eb02981',
+    fixedRevision: '26d27e4c1b84f11bbffc4e6471998987820c2836',
+  },
+  {
+    pr: 53,
+    fixPr: 78,
+    name: 'routing-economics',
+    oldRevision: '7710491b5d2252ee5528acaa222ea32ead9cfe09',
+    fixedRevision: 'a35d425d4a026beadaec1a26db84ebb59373fe8d',
+  },
+];
 
 function git(args) {
   return execFileSync('git', args, {
@@ -109,7 +125,7 @@ function main() {
   git(['rev-parse', '--git-dir']);
   const scratch = createScratch();
   try {
-    const cases = [replay(scratch, testCase)];
+    const cases = testCases.map((testCase) => replay(scratch, testCase));
     if (cases.some((item) => item.status === 'missing')) return { status: 'missing', exitCode: 2, cases };
     const reproduced = cases.every((item) => item.status === 'reproduced');
     return { status: reproduced ? 'ok' : 'failed', exitCode: reproduced ? 0 : 1, cases };
