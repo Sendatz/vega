@@ -1,0 +1,235 @@
+export type PriceTier = 'low' | 'reference';
+export type Gate = 'legacy' | 'hardened';
+export type Unknown<T> = T | null;
+
+export interface ExperimentAttempt {
+  readonly implementationUsd: Unknown<number>;
+  readonly verificationUsd: Unknown<number>;
+  readonly ciUsd: Unknown<number>;
+  readonly humanMinutes: Unknown<number>;
+  readonly firstFeedbackMs: Unknown<number>;
+}
+
+export interface ExperimentTrial {
+  readonly taskId: string;
+  readonly baseSha: string;
+  readonly repeat: number;
+  readonly model: string;
+  readonly priceTier: PriceTier;
+  readonly gate: Gate;
+  readonly observationDays: number;
+  readonly attempts: readonly ExperimentAttempt[];
+  readonly accepted: boolean;
+  readonly heldOutPassed: boolean;
+  readonly regressed: boolean;
+}
+
+export interface Experiment {
+  readonly trials: readonly ExperimentTrial[];
+}
+
+export interface ArmSummary {
+  readonly priceTier: PriceTier;
+  readonly gate: Gate;
+  readonly model: string;
+  readonly trials: number;
+  readonly attempts: number;
+  readonly retries: number;
+  readonly firstPass: number;
+  readonly firstPassRate: Unknown<number>;
+  readonly successes: number;
+  readonly wrongAccepts: number;
+  readonly wrongRejects: number;
+  readonly firstFeedbackMsMean: Unknown<number>;
+  readonly humanMinutes: Unknown<number>;
+  readonly implementationUsd: Unknown<number>;
+  readonly verificationUsd: Unknown<number>;
+  readonly ciUsd: Unknown<number>;
+  readonly totalUsd: Unknown<number>;
+  readonly costPerSuccessUsd: Unknown<number>;
+}
+
+export interface ExperimentComparison {
+  readonly observationDays: number;
+  readonly pairedTrials: number;
+  readonly arms: readonly ArmSummary[];
+}
+
+const armOrder: readonly (readonly [PriceTier, Gate])[] = [
+  ['low', 'legacy'],
+  ['low', 'hardened'],
+  ['reference', 'legacy'],
+  ['reference', 'hardened'],
+];
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function fail(path: string, expected: string): never {
+  throw new Error(`invalid experiment: ${path} must be ${expected}`);
+}
+
+function text(value: unknown, path: string): string {
+  if (typeof value !== 'string' || value.trim() === '') return fail(path, 'a non-blank string');
+  return value;
+}
+
+function flag(value: unknown, path: string): boolean {
+  if (typeof value !== 'boolean') return fail(path, 'a boolean');
+  return value;
+}
+
+function nonNegative(value: unknown, path: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return fail(path, 'a finite non-negative number');
+  }
+  return value;
+}
+
+function knownOrNull(value: unknown, path: string): Unknown<number> {
+  return value === null ? null : nonNegative(value, path);
+}
+
+function parseAttempt(value: unknown, path: string): ExperimentAttempt {
+  if (!isRecord(value)) return fail(path, 'an object');
+  return {
+    implementationUsd: knownOrNull(value['implementationUsd'], `${path}.implementationUsd`),
+    verificationUsd: knownOrNull(value['verificationUsd'], `${path}.verificationUsd`),
+    ciUsd: knownOrNull(value['ciUsd'], `${path}.ciUsd`),
+    humanMinutes: knownOrNull(value['humanMinutes'], `${path}.humanMinutes`),
+    firstFeedbackMs: knownOrNull(value['firstFeedbackMs'], `${path}.firstFeedbackMs`),
+  };
+}
+
+function parseTrial(value: unknown, path: string): ExperimentTrial {
+  if (!isRecord(value)) return fail(path, 'an object');
+  const { priceTier, gate, repeat, observationDays, attempts } = value;
+  if (priceTier !== 'low' && priceTier !== 'reference') return fail(`${path}.priceTier`, '"low" or "reference"');
+  if (gate !== 'legacy' && gate !== 'hardened') return fail(`${path}.gate`, '"legacy" or "hardened"');
+  if (typeof repeat !== 'number' || !Number.isInteger(repeat) || repeat < 0) {
+    return fail(`${path}.repeat`, 'a non-negative integer');
+  }
+  const days = nonNegative(observationDays, `${path}.observationDays`);
+  if (days === 0) return fail(`${path}.observationDays`, 'positive');
+  if (!Array.isArray(attempts) || attempts.length === 0) return fail(`${path}.attempts`, 'a non-empty array');
+  return {
+    taskId: text(value['taskId'], `${path}.taskId`),
+    baseSha: text(value['baseSha'], `${path}.baseSha`),
+    repeat,
+    model: text(value['model'], `${path}.model`),
+    priceTier,
+    gate,
+    observationDays: days,
+    attempts: attempts.map((attempt, index) => parseAttempt(attempt, `${path}.attempts[${index}]`)),
+    accepted: flag(value['accepted'], `${path}.accepted`),
+    heldOutPassed: flag(value['heldOutPassed'], `${path}.heldOutPassed`),
+    regressed: flag(value['regressed'], `${path}.regressed`),
+  };
+}
+
+function pairKey(trial: ExperimentTrial): string {
+  return JSON.stringify([trial.taskId, trial.baseSha, trial.repeat]);
+}
+
+export function parseExperiment(input: unknown): Experiment {
+  if (!isRecord(input)) return fail('input', 'an object');
+  const trials = input['trials'];
+  if (!Array.isArray(trials) || trials.length === 0) return fail('trials', 'a non-empty array');
+  return { trials: trials.map((trial, index) => parseTrial(trial, `trials[${index}]`)) };
+}
+
+function sumKnown(values: readonly Unknown<number>[]): Unknown<number> {
+  let total = 0;
+  for (const value of values) {
+    if (value === null) return null;
+    total += value;
+  }
+  return total;
+}
+
+function ratio(numerator: Unknown<number>, denominator: number): Unknown<number> {
+  if (numerator === null || denominator === 0) return null;
+  return numerator / denominator;
+}
+
+function summarizeArm(priceTier: PriceTier, gate: Gate, trials: readonly ExperimentTrial[]): ArmSummary {
+  const attempts = trials.flatMap((trial) => trial.attempts);
+  const totalOf = (pick: (attempt: ExperimentAttempt) => Unknown<number>): Unknown<number> =>
+    sumKnown(attempts.map(pick));
+  const implementationUsd = totalOf((a) => a.implementationUsd);
+  const verificationUsd = totalOf((a) => a.verificationUsd);
+  const ciUsd = totalOf((a) => a.ciUsd);
+  const totalUsd = sumKnown([implementationUsd, verificationUsd, ciUsd]);
+  const clean = (trial: ExperimentTrial): boolean => trial.heldOutPassed && !trial.regressed;
+  const successes = trials.filter((trial) => trial.accepted && clean(trial)).length;
+  const firstPass = trials.filter((trial) => trial.attempts.length === 1 && trial.accepted).length;
+  const firstFeedback = sumKnown(trials.map((trial) => trial.attempts[0]?.firstFeedbackMs ?? null));
+  return {
+    priceTier,
+    gate,
+    model: trials[0]?.model ?? '',
+    trials: trials.length,
+    attempts: attempts.length,
+    retries: attempts.length - trials.length,
+    firstPass,
+    firstPassRate: ratio(firstPass, trials.length),
+    successes,
+    wrongAccepts: trials.filter((trial) => trial.accepted && !clean(trial)).length,
+    wrongRejects: trials.filter((trial) => !trial.accepted && clean(trial)).length,
+    firstFeedbackMsMean: ratio(firstFeedback, trials.length),
+    humanMinutes: totalOf((a) => a.humanMinutes),
+    implementationUsd,
+    verificationUsd,
+    ciUsd,
+    totalUsd,
+    costPerSuccessUsd: ratio(totalUsd, successes),
+  };
+}
+
+export function summarizeExperiment(input: unknown): ExperimentComparison {
+  const { trials } = parseExperiment(input);
+  const horizon = trials[0]?.observationDays ?? 0;
+  if (trials.some((trial) => trial.observationDays !== horizon)) {
+    throw new Error('mismatched experiment: observationDays differ between trials');
+  }
+  const arms = armOrder.flatMap(([priceTier, gate]) => {
+    const armTrials = trials.filter((trial) => trial.priceTier === priceTier && trial.gate === gate);
+    return armTrials.length === 0 ? [] : [{ priceTier, gate, trials: armTrials }];
+  });
+  const tierModels = new Map<PriceTier, string>();
+  let cohort: readonly string[] | undefined;
+  for (const arm of arms) {
+    const label = `${arm.priceTier}/${arm.gate}`;
+    const keys = arm.trials.map(pairKey);
+    if (new Set(keys).size !== keys.length) {
+      throw new Error(`mismatched experiment: duplicate task/base/repeat in arm ${label}`);
+    }
+    const models = new Set(arm.trials.map((trial) => trial.model));
+    const model = [...models][0] ?? '';
+    if (models.size !== 1 || (tierModels.get(arm.priceTier) ?? model) !== model) {
+      throw new Error(`mismatched experiment: arm ${label} must use one model per price tier`);
+    }
+    tierModels.set(arm.priceTier, model);
+    const sorted = [...keys].sort();
+    if (cohort !== undefined && (sorted.length !== cohort.length || sorted.some((key, i) => key !== cohort?.[i]))) {
+      throw new Error(`mismatched experiment: arm ${label} does not cover the same task/base/repeat set`);
+    }
+    cohort ??= sorted;
+  }
+  return {
+    observationDays: horizon,
+    pairedTrials: cohort?.length ?? 0,
+    arms: arms.map((arm) => summarizeArm(arm.priceTier, arm.gate, arm.trials)),
+  };
+}
+
+export function compareExperiment(input: unknown): ExperimentComparison {
+  const comparison = summarizeExperiment(input);
+  for (const [priceTier, gate] of armOrder) {
+    if (!comparison.arms.some((arm) => arm.priceTier === priceTier && arm.gate === gate)) {
+      throw new Error(`mismatched experiment: missing arm ${priceTier}/${gate}`);
+    }
+  }
+  return comparison;
+}
