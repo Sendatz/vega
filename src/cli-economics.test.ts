@@ -456,3 +456,24 @@ test('agents record-cost rejects loose or out-of-range numbers and unknown attem
 
   assert.deepEqual(stored(), before);
 });
+
+test('agents record-cost flags are rejected everywhere else, before or after the subcommand', (t) => {
+  const { run } = setupRepo(t);
+  const flags = [['--run-id', 'r'], ['--job-id', 'j'], ['--attempt', '1'], ['--cost-usd', '1']];
+  const commands = [['init'], ['list'], ['economics'], ['use', 'cheap'], ['compare', '--input', 'x.json'], []];
+
+  for (const [name = '', value = ''] of flags) {
+    for (const command of commands) {
+      for (const args of [['agents', ...command, name, value], ['agents', name, value, ...command]]) {
+        const result = run(...args);
+        assert.equal(result.status, 1, `${args.join(' ')}\n${result.stdout}`);
+        assert.match(result.stderr, new RegExp(`Unknown option '${name}'`), args.join(' '));
+      }
+    }
+  }
+  for (const extra of [['--samples', 'x.json'], ['--recommend']]) {
+    const result = run('agents', 'record-cost', ...extra);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, new RegExp(`Unknown option '${extra[0]}'`));
+  }
+});
