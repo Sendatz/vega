@@ -3232,6 +3232,9 @@ async function landedPackRegistration(registration: PackRegistration, root: stri
 
 async function landedPolicy(args: Invocation, root: string, tree: string): Promise<LandedPolicy> {
   const repo = await repository(args, tree, root, root);
+  if (repo.trust.status === 'changed') {
+    throw new Error('Repository configuration of the merged commit is not trusted: it changed after approval.');
+  }
   const source = { root, name: repo.name, org: repo.org };
   const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation: false, register: landedPackRegistration });
   const stable = resolved.entries.map((entry) => entry.packDir !== undefined && isInside(repo.root, entry.packDir)
