@@ -3821,6 +3821,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
       }),
       ...(rerunRepro === undefined ? {} : { rerunRepro }),
+      changedFiles: async () => (await computeChangedScope(worktreeRoot, gateBaseSha)).changedFiles,
     });
 
     const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');

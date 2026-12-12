@@ -18,6 +18,7 @@ import type {
 import { ensureDir } from '../core/cache.js';
 import { isExercisingCheckEvidence } from '../core/check-evidence.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
+import { isDocumentationOnly } from '../core/risk-policy.js';
 import {
   checkVerdictValidity,
   computeDeltaFingerprint,
@@ -81,6 +82,7 @@ export interface RunWorkGateOptions {
   readonly testModeName?: string;
   readonly rerunRepro?: () => Promise<ReproRun & { readonly stdout?: Buffer; readonly stderr?: Buffer }>;
   readonly snapshot: () => Promise<string>;
+  readonly changedFiles?: () => Promise<readonly string[]>;
   readonly now?: string;
 }
 
@@ -296,15 +298,6 @@ type CommandKind = 'test' | 'syntax' | 'other';
 function commandKind(argv: readonly string[]): CommandKind {
   const [first = '', ...args] = argv;
   const executable = basename(first);
-  if (/^(?:ba|z)?sh$/.test(executable)) {
-    const flag = args.findIndex((arg) => /^-[a-z]*c$/.test(arg));
-    const script = flag === -1 ? '' : args[flag + 1] ?? '';
-    const kinds = script.split(/&&|\|\||[;|\n]/).map((part) => part.trim())
-      .filter((part) => part !== '' && !part.startsWith('cd '))
-      .map((part) => commandKind(part.split(/\s+/).map((word) => word.replace(/^['"]|['"]$/g, ''))));
-    if (kinds.includes('test')) return 'test';
-    return kinds.length > 0 && kinds.every((kind) => kind === 'syntax') ? 'syntax' : 'other';
-  }
   if (/^node(?:\.exe)?$/.test(executable)) {
     const end = args.findIndex((arg) => /^(?:--|-e|-p|--eval|--print)$|^[^-].*\.[cm]?[jt]sx?$/.test(arg));
     const flags = end === -1 ? args : args.slice(0, end);
@@ -317,12 +310,12 @@ function commandKind(argv: readonly string[]): CommandKind {
   return runsTests ? 'test' : 'other';
 }
 
-function reproExercises(run: ReproRun, stdout: string, stderr: string): boolean {
+function reproExercises(run: ReproRun, stdout: string, stderr: string, needsReport: boolean): boolean {
   const kind = commandKind(run.command);
   if (kind === 'syntax') return false;
   const evidence = classifyTestExecution({ exitCode: 0, stdout, stderr });
   if (evidence.status === 'success') return true;
-  return kind === 'other' && evidence.status === 'unknown' && evidence.total === undefined;
+  return !needsReport && kind === 'other' && evidence.status === 'unknown' && evidence.total === undefined;
 }
 
 export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutcome> {
@@ -331,6 +324,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   const report = await options.check();
   const testResult = options.test === undefined ? undefined : await options.test();
   const reproResult = options.rerunRepro === undefined ? undefined : await options.rerunRepro();
+  const changedFiles = await options.changedFiles?.() ?? [];
   const afterTree = await options.snapshot();
 
   const failing: string[] = [];
@@ -381,10 +375,12 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     };
   }
 
+  const passedOnBase = 'repro' in options.item && options.item.repro.expectation === 'pass';
+  const needsReport = passedOnBase && !isDocumentationOnly(changedFiles);
   const hasExercisingCheck =
     (testResult !== undefined && testResult.execution.status === 'success')
     || (reproResult !== undefined
-      && reproExercises(reproResult, reproResult.stdout?.toString('utf8') ?? '', reproResult.stderr?.toString('utf8') ?? ''))
+      && reproExercises(reproResult, reproResult.stdout?.toString('utf8') ?? '', reproResult.stderr?.toString('utf8') ?? '', needsReport))
     || report.checks.some((check) =>
       check.status === 'pass' && check.execution === 'success' && isExercisingCheckEvidence(check.tool, check.evidence));
 

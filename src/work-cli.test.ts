@@ -460,7 +460,7 @@ test('checks 12, 16, 17: vacuous gate rejected, gate loosening requires counters
   await fx.run(['work', 'add', 'Weaken CI', '--change', '--owner', 'ana']);
   const probe2 = await fx.run([
     'work', 'repro', 'task-2', '--accept-passing-base', '--', process.execPath, '-e',
-    "const fs = require('node:fs'); process.exit(fs.readFileSync('app.js', 'utf8').includes('export const value') ? 0 : 1);",
+    "require('node:test')('keeps the export', () => require('node:assert').ok(require('node:fs').readFileSync('app.js', 'utf8').includes('export const value')));",
   ], { env: offlineEnv });
   assert.equal(probe2.code, 0, probe2.stderr);
   const s2 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
@@ -480,7 +480,7 @@ test('checks 12, 16, 17: vacuous gate rejected, gate loosening requires counters
   await fx.run(['work', 'add', 'Three strikes', '--change', '--owner', 'ana']);
   const probe3 = await fx.run([
     'work', 'repro', 'task-3', '--accept-passing-base', '--', process.execPath, '-e',
-    "const fs = require('node:fs'); process.exit(fs.readFileSync('app.js', 'utf8').includes('export const value') ? 0 : 1);",
+    "require('node:test')('keeps the export', () => require('node:assert').ok(require('node:fs').readFileSync('app.js', 'utf8').includes('export const value')));",
   ], { env: offlineEnv });
   assert.equal(probe3.code, 0, probe3.stderr);
   const s3 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
@@ -1015,7 +1015,7 @@ test('canonical task lifecycle: add, reproduce, run-checks, record-review, check
   assert.equal(add2.code, 0, add2.stderr);
   const probe2 = await fx.run([
     'task', 'reproduce', 'task-2', '--accept-passing-base', '--', process.execPath, '-e',
-    "const fs = require('node:fs'); process.exit(fs.readFileSync('search.js', 'utf8').includes('export const empty') ? 0 : 1);",
+    "require('node:test')('keeps the export', () => require('node:assert').ok(require('node:fs').readFileSync('search.js', 'utf8').includes('export const empty')));",
   ], { env: offlineEnv });
   assert.equal(probe2.code, 0, probe2.stderr);
   const store2 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
@@ -1239,4 +1239,38 @@ test('score adds two', () => {
     assert.equal(result.code, 0, `${command.join(' ')}: ${result.reason}`);
     assert.equal(result.stage, 'checks-passed');
   }
+});
+
+test('task run-checks needs a test report before a passing-base command can cover a code change', async (t) => {
+  const fx = makeFixture(t, {
+    'README.md': '# Fixture\n',
+    'app.js': 'export const value = 1;\n',
+  });
+  const offlineEnv = envWithoutGh(fx.env, fx.root);
+  const runScenario = async (kind: '--bug' | '--change', file: string, contents: string, script: string) => {
+    const added = await fx.run(['task', 'add', `Update ${file} ${kind.slice(2)}`, kind, '--owner', 'ana', '--json'], { env: offlineEnv });
+    assert.equal(added.code, 0, added.stderr);
+    const { item } = JSON.parse(added.stdout) as { item: { id: string; binding: { worktreeRoot: string } } };
+    const accept = kind === '--change' ? ['--accept-passing-base'] : [];
+    const reproduced = await fx.run(['task', 'reproduce', item.id, ...accept, '--', process.execPath, '-e', script], { env: offlineEnv });
+    assert.equal(reproduced.code, 0, `${reproduced.stdout}\n${reproduced.stderr}`);
+    writeFileSync(join(item.binding.worktreeRoot, file), contents);
+    fx.git(item.binding.worktreeRoot, 'add', file);
+    fx.git(item.binding.worktreeRoot, 'commit', '-m', 'update');
+    const checked = await fx.run(['task', 'run-checks', item.id, '--json'], { env: offlineEnv });
+    const report = JSON.parse(checked.stdout) as { item: { stage: string }; outcome: { reason?: string } };
+    return { stage: report.item.stage, reason: report.outcome.reason ?? '' };
+  };
+
+  const silent = await runScenario('--change', 'app.js', 'export const value = 2;\n', 'process.exit(0)');
+  assert.equal(silent.stage, 'in-progress');
+  assert.match(silent.reason, /Nothing exercised this change/);
+
+  const docs = await runScenario('--change', 'README.md', '# Fixture guide\n',
+    "process.exit(require('node:fs').readFileSync('README.md', 'utf8').startsWith('# ') ? 0 : 1)");
+  assert.equal(docs.stage, 'checks-passed', docs.reason);
+
+  const fixed = await runScenario('--bug', 'app.js', 'export const value = 3;\n',
+    "process.exit(require('node:fs').readFileSync('app.js', 'utf8').includes('= 3') ? 0 : 1)");
+  assert.equal(fixed.stage, 'checks-passed', fixed.reason);
 });
