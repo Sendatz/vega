@@ -240,3 +240,85 @@ test('accepts the npm script banner before TAP but not other preambles or contra
     assert.equal(statusOfOutput(stdout), 'unknown', stdout);
   }
 });
+
+const point = (indent: string, result: string, type: 'suite' | 'test') => [
+  `${indent}${result}`,
+  `${indent}  ---`,
+  `${indent}  duration_ms: 0.25`,
+  `${indent}  type: '${type}'`,
+  `${indent}  ...`,
+];
+
+const totals = (marker: '#' | 'ℹ', tests: number, suites: number, pass: number, skipped: number) => [
+  `${marker} tests ${tests}`,
+  `${marker} suites ${suites}`,
+  `${marker} pass ${pass}`,
+  `${marker} fail 0`,
+  `${marker} cancelled 0`,
+  `${marker} skipped ${skipped}`,
+  `${marker} todo 0`,
+  `${marker} duration_ms 40.1`,
+  '',
+];
+
+const node22 = (...lines: readonly string[]) => classifyTestExecution({ exitCode: 0, stdout: lines.join('\n'), stderr: '' }).status;
+
+test('never counts a Node 22 TAP suite as an executed test', () => {
+  const emptySuite = ['# Subtest: arithmetic', ...point('', 'ok 1 - arithmetic', 'suite')];
+  const skippedSuite = [
+    '# Subtest: arithmetic',
+    '    # Subtest: adds values',
+    ...point('    ', 'ok 1 - adds values # SKIP', 'test'),
+    '    1..1',
+    ...point('', 'ok 2 - arithmetic', 'suite'),
+  ];
+  const fileLoad = ['# Subtest: file-load.test.mjs', ...point('', 'ok 1 - file-load.test.mjs', 'test')];
+
+  assert.equal(node22('TAP version 13', ...emptySuite, '1..1', ...totals('#', 0, 1, 0, 0)), 'not-run');
+  assert.equal(node22('TAP version 13', ...skippedSuite, '1..1', ...totals('#', 1, 1, 0, 1)), 'skipped');
+  assert.equal(node22('TAP version 13', ...fileLoad, '1..1', ...totals('#', 1, 0, 1, 0)), 'unknown');
+  assert.equal(node22('TAP version 13', ...emptySuite, ...fileLoad, '1..2', ...totals('#', 1, 1, 1, 0)), 'unknown');
+  assert.equal(node22('TAP version 13', ...fileLoad, ...skippedSuite, '1..2', ...totals('#', 2, 1, 1, 1)), 'unknown');
+  assert.equal(node22('TAP version 13', ...emptySuite, '1..1', ...totals('#', 1, 1, 1, 0)), 'unknown');
+});
+
+test('never counts a Node 22 spec suite line as an executed test', () => {
+  const emptySuite = ['✔ arithmetic (0.227208ms)'];
+  const skippedSuite = ['▶ arithmetic', '  ﹣ adds values (0.245333ms) # SKIP', '✔ arithmetic (0.658833ms)'];
+  const nestedEmptySuite = ['▶ arithmetic', '  ✔ addition (0.084ms)', '✔ arithmetic (1.287083ms)'];
+  const fileLoad = ['✔ file-load.test.mjs (26.479541ms)'];
+
+  assert.equal(node22(...emptySuite, ...totals('ℹ', 0, 1, 0, 0)), 'not-run');
+  assert.equal(node22(...skippedSuite, ...totals('ℹ', 1, 1, 0, 1)), 'skipped');
+  assert.equal(node22(...fileLoad, ...totals('ℹ', 1, 0, 1, 0)), 'unknown');
+  assert.equal(node22(...emptySuite, ...fileLoad, ...totals('ℹ', 1, 1, 1, 0)), 'unknown');
+  assert.equal(node22(...fileLoad, ...skippedSuite, ...totals('ℹ', 2, 1, 1, 1)), 'unknown');
+  assert.equal(node22(...nestedEmptySuite, ...fileLoad, ...totals('ℹ', 1, 2, 1, 0)), 'unknown');
+});
+
+test('counts a genuine nested Node 22 execution in TAP and spec output', () => {
+  assert.equal(node22(
+    'TAP version 13',
+    '# Subtest: arithmetic',
+    '    # Subtest: addition',
+    '        # Subtest: adds values',
+    ...point('        ', 'ok 1 - adds values', 'test'),
+    '        # Subtest: later',
+    ...point('        ', 'ok 2 - later # SKIP', 'test'),
+    '        1..2',
+    ...point('    ', 'ok 1 - addition', 'suite'),
+    '    1..1',
+    ...point('', 'ok 1 - arithmetic', 'suite'),
+    '1..1',
+    ...totals('#', 2, 2, 1, 1),
+  ), 'success');
+  assert.equal(node22(
+    '▶ arithmetic',
+    '  ▶ addition',
+    '    ✔ adds values (0.293ms)',
+    '    ﹣ later (0.065625ms) # SKIP',
+    '  ✔ addition (0.763708ms)',
+    '✔ arithmetic (1.029334ms)',
+    ...totals('ℹ', 2, 2, 1, 1),
+  ), 'success');
+});
