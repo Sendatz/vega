@@ -52,7 +52,7 @@ import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPattern
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './core/economics-store.js';
-import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
+import { recommendTargetForTask, summarizeModelEconomics, type ModelEconomicsSummary, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
@@ -5096,6 +5096,12 @@ async function recordAgentCost(args: Invocation): Promise<number> {
   return 0;
 }
 
+function averageCostText({ averageCostUsd, costSampleCount, totalRuns }: ModelEconomicsSummary): string {
+  if (costSampleCount === 0) return 'unknown';
+  const average = averageCostUsd.toFixed(4);
+  return costSampleCount === totalRuns ? average : `${average} (partial: ${costSampleCount}/${totalRuns} priced)`;
+}
+
 async function compareAgents(args: Invocation): Promise<number> {
   const path = resolve(args.cwd, required(args.value('input'), '--input'));
   const input: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -5127,7 +5133,7 @@ async function agents(args: Invocation): Promise<number> {
     args.print({ economics, ...(recommendation === undefined ? {} : { recommendation }) }, [
       'target\truns\tpassed\tpass rate\tavg cost (USD)\tescalations',
       ...economics.map((summary) => [summary.targetId, summary.totalRuns, summary.passedRuns,
-        `${(summary.passRate * 100).toFixed(1)}%`, summary.averageCostUsd.toFixed(4), summary.escalationCount].join('\t')),
+        `${(summary.passRate * 100).toFixed(1)}%`, averageCostText(summary), summary.escalationCount].join('\t')),
       ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})`]),
     ].join('\n'));
     return 0;

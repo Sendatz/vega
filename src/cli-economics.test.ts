@@ -499,3 +499,19 @@ test('concurrent agents record-cost writers wait for the store lock and only one
   assert.match(results.map(({ stderr }) => stderr).join(''), /already has a different cost/);
   assert.equal(stored().length, 2);
 });
+
+test('agents economics text shows unknown and partial costs instead of zero', (t) => {
+  const { economics, write } = setup(t);
+  const unpriced = samples.map(({ costUsd: _costUsd, ...sample }) => sample);
+  const text = () => {
+    const result = economics('--samples', 'samples.json');
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+
+  write(JSON.stringify(unpriced));
+  assert.match(text(), /^cheap\t4\t3\t75\.0%\tunknown\t0$/m);
+
+  write(JSON.stringify([samples[0], ...unpriced.slice(1)]));
+  assert.match(text(), /^cheap\t4\t3\t75\.0%\t0\.5000 \(partial: 1\/4 priced\)\t0$/m);
+});
