@@ -580,6 +580,30 @@ test('agents record-cost rejects a repeated flag before writing', (t) => {
   assert.deepEqual(stored(), before);
 });
 
+test('agents record-cost rejects a stray operand before writing', (t) => {
+  const fixture = setupRepo(t);
+  const { identity } = finishedJob(fixture);
+  const { repo, run, succeed, stored } = fixture;
+  const directory = join(dirname(repo), 'cache', 'economics');
+  const bytes = () => readdirSync(directory).map((file) => [file, readFileSync(join(directory, file), 'base64')]);
+  const before = bytes();
+
+  for (const stray of [
+    ['--cost-usd', '0', '25'],
+    ['--cost-usd', '0.25', 'extra'],
+    ['--cost-usd', '0.25', '--', 'extra'],
+    ['--cost-usd', '0.25', ''],
+  ]) {
+    const result = run('agents', 'record-cost', ...identity, ...stray);
+    assert.equal(result.status, 1, `${JSON.stringify(stray)}\n${result.stdout}`);
+    assert.match(result.stderr, /Unexpected argument/, JSON.stringify(stray));
+    assert.deepEqual(bytes(), before, JSON.stringify(stray));
+  }
+
+  succeed('agents', 'record-cost', ...identity, '--cost-usd', '0.25');
+  assert.deepEqual(stored().flatMap(({ costUsd }) => costUsd ?? []), [0.25]);
+});
+
 test('agents record-cost rejects a decimal it cannot store exactly', (t) => {
   const fixture = setupRepo(t);
   const { identity } = finishedJob(fixture);
