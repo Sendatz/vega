@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
@@ -246,6 +247,37 @@ export function defaultFormalExecutor(
     });
   });
 }
+
+async function reserveLoopbackPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((done, fail) => {
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', done);
+  });
+  const address = server.address();
+  await new Promise<void>((done) => server.close(() => done()));
+  if (address === null || typeof address === 'string') throw new Error('No TCP port was assigned.');
+  return address.port;
+}
+
+function startsApalacheServer(args: readonly string[]): boolean {
+  return args[0] === 'verify' && args.every((arg, index) => {
+    if (arg === '--backend') return args[index + 1] === 'apalache';
+    return !arg.startsWith('--backend=') || arg === '--backend=apalache';
+  });
+}
+
+const isolatedFormalExecutor: FormalTypedExecutor = async (command, args, options) => {
+  if (!startsApalacheServer(args)) return defaultFormalExecutor(command, args, options);
+  let port: number;
+  try {
+    port = await reserveLoopbackPort();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { kind: 'missing', detail: `Could not reserve a local Apalache endpoint: ${reason}` };
+  }
+  return defaultFormalExecutor(command, [...args, '--server-endpoint', `localhost:${port}`], options);
+};
 
 async function isExecutableFile(candidate: string): Promise<boolean> {
   try {
@@ -1356,7 +1388,7 @@ export async function runFormalChecks(options: {
     });
     const binary = resolvedQuint.binary ?? (options.executor !== undefined || options.typedExecutor !== undefined ? 'quint' : undefined);
     const executor: FormalTypedExecutor = options.typedExecutor
-      ?? (options.executor !== undefined ? adaptLegacyExecutor(options.executor, root) : defaultFormalExecutor);
+      ?? (options.executor !== undefined ? adaptLegacyExecutor(options.executor, root) : isolatedFormalExecutor);
 
     const results: FormalSpecResult[] = [];
     let pending: Promise<string[]> | undefined;
