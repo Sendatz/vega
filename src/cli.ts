@@ -2767,11 +2767,23 @@ function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictR
     ?? records.find((record) => verdictPrKey(record.prRef) === alias);
 }
 
-function candidateVerdict(records: readonly VerdictRecord[], items: readonly WorkItem[], prNumber: number): VerdictRecord | undefined {
-  const direct = findVerdict(records, String(prNumber));
-  if (direct !== undefined) return direct;
-  const tracked = items.find((item) => item.pr === prNumber && 'verdict' in item);
-  return tracked !== undefined && 'verdict' in tracked ? findVerdict(records, tracked.verdict.prRef) : undefined;
+function candidateVerdict(
+  records: readonly VerdictRecord[], items: readonly WorkItem[], prNumber: number, headSha?: string,
+): VerdictRecord | undefined {
+  const pr = String(prNumber);
+  const direct = records.filter((record) => verdictPrKey(record.prRef) === pr);
+  const directAtHead = direct.filter((record) => record.headSha === headSha);
+  if (directAtHead.length > 0) {
+    return directAtHead.find((record) => record.decision === 'fail') ?? findVerdict(directAtHead, pr);
+  }
+  const taskReviews = items.filter((item) => item.pr === prNumber).flatMap((item) => records
+    .filter((record) => record.prRef === `work:${item.id}`)
+    .map((record) => ({ record, verdict: 'verdict' in item && item.verdict.prRef === record.prRef ? item.verdict : undefined })));
+  const atHead = taskReviews.filter(({ record, verdict }) => record.headSha === headSha
+    && (record.decision === 'fail' || verdict?.headSha === headSha));
+  if (atHead.length > 0) return atHead.length === 1 ? atHead[0]?.record : undefined;
+  const earlier = taskReviews.filter(({ verdict }) => verdict !== undefined);
+  return findVerdict(direct, pr) ?? (earlier.length === 1 ? earlier[0]?.record : undefined);
 }
 
 function verdictAuthPolicy(env: NodeJS.ProcessEnv): VerdictAuthPolicy {
@@ -3258,12 +3270,13 @@ async function reviewedCandidate(
     loadSharedVerdictLedgerReadOnly(ledger, legacy),
     loadWorkStore(defaultWorkStorePath(evidenceDir)),
   ]);
-  const record = candidateVerdict(records, work.items, prNumber);
+  const headSha = await resolveCommit(root, args.value('head') ?? 'HEAD');
+  const record = candidateVerdict(records, work.items, prNumber, headSha);
   if (record === undefined) throw new Error(`No independent verdict was recorded for PR ${prNumber}.`);
   assertReviewedVerifier(credentials, record, caller);
 
   const trunk = await trunkSha(root, args.value('trunk'));
-  await assertCheckoutMatchesPolicyHead(root, await resolveCommit(root, args.value('head') ?? 'HEAD'));
+  await assertCheckoutMatchesPolicyHead(root, headSha);
   const snapshot = await repositoryPolicy(args, root);
   const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, snapshot });
   const checkedOutSha = await resolveCommit(root, 'HEAD');
