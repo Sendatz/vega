@@ -239,6 +239,19 @@ async function receiptDirectory(options: VerifiedCandidateOptions): Promise<stri
   return join(await canonicalPath(resolve(options.cacheRoot)), 'verified-candidates', options.headSha);
 }
 
+async function assertPlainDirectories(root: string, segments: readonly string[]): Promise<void> {
+  let path = root;
+  for (const segment of segments) {
+    path = join(path, segment);
+    const stats = await lstat(path).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (stats === undefined) return;
+    if (!stats.isDirectory()) throw new Error(`Cache path is not a plain directory: ${path}`);
+  }
+}
+
 async function writeAtomically(path: string, data: string | Uint8Array): Promise<void> {
   const staged = `${path}.${randomUUID()}`;
   await writeFile(staged, data, { flag: 'wx', mode: 0o600 });
@@ -263,10 +276,11 @@ async function storeObservation(directory: string, record: FeatureRecord): Promi
 }
 
 async function openReceiptDirectory(options: VerifiedCandidateOptions): Promise<string> {
+  const cacheRoot = await canonicalPath(resolve(options.cacheRoot));
+  await assertPlainDirectories(cacheRoot, ['runs']);
+  await assertPlainDirectories(cacheRoot, ['verified-candidates', options.headSha, 'blobs']);
   const directory = await receiptDirectory(options);
-  const blobs = join(directory, 'blobs');
-  await mkdir(blobs, { recursive: true, mode: 0o700 });
-  if (await realpath(blobs) !== blobs) throw new Error('Receipt storage resolves outside the cache.');
+  await mkdir(join(directory, 'blobs'), { recursive: true, mode: 0o700 });
   await rm(join(directory, 'receipt.json'), { force: true });
   return directory;
 }

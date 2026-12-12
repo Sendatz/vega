@@ -379,3 +379,37 @@ test('G4c declines an unreproduced failure and skips the before-run after a fail
   assert.equal(failed.valid, false);
   assert.deepEqual((await spawns(broken.spawnLog)).map(({ state }) => state), ['wrong']);
 });
+
+test('G4d creates nothing through a cache child that redirects into the target checkout', async () => {
+  const { options, root, spawnLog } = await fixture();
+  const target = join(root, 'redirected');
+  await mkdir(target);
+  const children = [
+    ['runs'], ['verified-candidates'], ['verified-candidates', options.headSha],
+    ['verified-candidates', options.headSha, 'blobs'],
+  ];
+  for (const destination of [target, join(target, 'dangling')]) {
+    for (const [index, child] of children.entries()) {
+      const cacheRoot = join(dirname(root), `cache-${index}-${destination === target ? 'live' : 'dangling'}`);
+      const link = join(cacheRoot, ...child);
+      await mkdir(dirname(link), { recursive: true });
+      await symlink(destination, link);
+      const result = await issueVerifiedCandidate({ ...options, cacheRoot });
+      assert.equal(result.valid, false, child.join('/'));
+      assert.match(result.reasons.join('\n'), /Cache path is not a plain directory/, child.join('/'));
+      assert.deepEqual(await readdir(target), [], child.join('/'));
+      assert.equal(existsSync(spawnLog), false, child.join('/'));
+    }
+  }
+});
+
+test('G4d accepts a selected cache root that links to another external directory', async () => {
+  const { options, parent } = await fixture();
+  await mkdir(join(parent, 'external', 'runs'), { recursive: true });
+  await symlink(join(parent, 'external'), join(parent, 'linked-cache'));
+  const linked = { ...options, cacheRoot: join(parent, 'linked-cache') };
+  const result = await issueVerifiedCandidate(linked);
+  assert.equal(result.valid, true, result.reasons.join(' '));
+  assert.equal(result.receiptPath, join(parent, 'external', 'verified-candidates', options.headSha, 'receipt.json'));
+  assert.deepEqual(await checkVerifiedCandidate(linked), result);
+});
