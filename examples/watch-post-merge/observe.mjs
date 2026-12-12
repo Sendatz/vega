@@ -6,6 +6,9 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import ts from 'typescript';
 
 const mergeSha = 'a'.repeat(40);
+const repoName = 'fixture/repo';
+const checkRunsEndpoint = `repos/${repoName}/commits/${mergeSha}/check-runs`;
+const checkRunsProjection = '[.check_runs[] | {name, status, conclusion}]';
 const completed = (name, conclusion) => ({ name, status: 'completed', conclusion });
 const build = completed('build', 'success');
 const expectBuild = ['--expected-check', 'build'];
@@ -87,9 +90,18 @@ const { checks } = JSON.parse(fs.readFileSync(${JSON.stringify(data)}, 'utf8'));
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
 const call = args.slice(0, 2).join(' ');
 if (call === 'pr view') process.stdout.write(JSON.stringify({ state: 'MERGED', mergeCommit: { oid: '${mergeSha}' }, baseRefName: 'main' }));
-else if (call === 'repo view') process.stdout.write(JSON.stringify({ nameWithOwner: 'fixture/repo' }));
-else if (args[0] === 'api' && args.some((arg) => arg.endsWith('/commits/${mergeSha}/check-runs'))) process.stdout.write(JSON.stringify(checks) + '\\n');
-else { process.stderr.write('unexpected gh call: ' + args.join(' ')); process.exit(1); }
+else if (call === 'repo view') process.stdout.write(JSON.stringify({ nameWithOwner: '${repoName}' }));
+else {
+  const rest = args.slice(1);
+  const jqAt = rest.indexOf('--jq');
+  const jq = jqAt < 0 ? undefined : rest.splice(jqAt, 2)[1];
+  const expected = args[0] === 'api' && rest.length === 2 && rest.includes('--paginate') && rest.includes('${checkRunsEndpoint}')
+    && (jqAt < 0 || jq === '${checkRunsProjection}');
+  if (!expected) { process.stderr.write('unexpected gh call: ' + args.join(' ')); process.exit(1); }
+  const page = { total_count: checks.length, check_runs: checks.map((check, index) => ({ id: index + 1, head_sha: '${mergeSha}', ...check })) };
+  const projected = () => page.check_runs.map(({ name, status, conclusion }) => ({ name, status, conclusion }));
+  process.stdout.write(JSON.stringify(jqAt < 0 ? page : projected()) + '\\n');
+}
 `);
   writeFileSync(join(bin, 'gh'), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`, { mode: 0o755 });
 }
