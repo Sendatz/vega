@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
-import { changedPathsWithPreviousNames, runFeatureDrivers } from './feature-driver.js';
+import { changedPathsWithPreviousNames, runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
 import type { FeatureDriverOptions } from './feature-driver.js';
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'verification', 'feature-driver-fixture.mjs');
@@ -387,4 +387,147 @@ test('drivers see only the evaluated commit, in a disposable tree outside the ca
     assert.deepEqual(written?.reasons, ['Driver modified the target worktree checkout under test.'], write);
   }
   assert.equal((await run('rm -rf "$SVEGA_REPO_ROOT"; exit 3'))?.status, 'fail');
+});
+
+const retryChange = async (root: string): Promise<void> => {
+  await writeFile(join(root, 'src', 'old', 'pay.ts'), 'export const retry = 5;\n');
+};
+
+const retryFeature: FeatureMapEntry = { id: 'f', coveredFiles: ['src/old'], driverId: 'd', scenario: 'retries five times', required: true };
+
+const readRetry = `printf '{"retry":%s}' "$(tr -cd 0-9 < "$SVEGA_REPO_ROOT/src/old/pay.ts")" > "$SVEGA_OBSERVED_JSON"`;
+
+async function retryOptions(
+  driver: Partial<VerifyDriverSpec> = {}, overrides: Partial<FeatureDriverOptions> = {},
+): Promise<FeatureDriverOptions> {
+  const repo = await makeRepo(retryChange);
+  repos.push(repo);
+  return options(repo, {
+    featureMap: [retryFeature],
+    drivers: [{ id: 'd', kind: 'custom', exercise: readRetry, ...driver }],
+    authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
+    expected: { f: '{"retry":5}' },
+    ...overrides,
+  });
+}
+
+test('the baseline runs the same selection on the base commit and the change runs on head', async () => {
+  const run = await retryOptions({ envTemplate: { SVEGA_BEFORE_JSON: '{"retry":3}' } });
+  const after = await runFeatureDrivers(run);
+  const before = await runFeatureBaseline(run);
+  assert.deepEqual(after.features[0]?.observed, { retry: 5 });
+  assert.deepEqual(before.features[0]?.observed, { retry: 3 });
+  assert.equal(after.status, 'pass');
+  assert.equal(before.status, 'fail');
+  assert.deepEqual([before.baseSha, before.headSha, before.changedPaths, before.requiredFeatureIds],
+    [after.baseSha, after.headSha, after.changedPaths, after.requiredFeatureIds]);
+  assert.equal('reproduced' in (before.features[0] ?? {}), false);
+  assert.equal(git(run.repoRoot, 'rev-parse', 'HEAD'), run.headSha);
+  assert.equal(git(run.repoRoot, 'worktree', 'list').split('\n').length, 1);
+});
+
+test('the baseline is blocked unless the checkout is at the head commit', async () => {
+  const run = await retryOptions();
+  git(run.repoRoot, 'checkout', '-q', '--detach', run.baseSha);
+  const report = await runFeatureBaseline(run);
+  assert.equal(report.features[0]?.status, 'blocked');
+  assert.deepEqual(report.features[0]?.reasons, ['Target worktree HEAD is not the evaluated head commit.']);
+  assert.deepEqual(report.features[0]?.steps, {});
+});
+
+const failRetry = `${readRetry}; grep -q 'retry = 5' "$SVEGA_REPO_ROOT/src/old/pay.ts" || exit 1`;
+const oracle = { SVEGA_BEFORE_JSON: '{ "retry": 3 }' };
+const reproducing: Partial<VerifyDriverSpec> = { exercise: failRetry, envTemplate: oracle };
+
+async function baselineOf(driver: Partial<VerifyDriverSpec> = {}, overrides: Partial<FeatureDriverOptions> = {}) {
+  const run = await retryOptions({ ...reproducing, ...driver }, overrides);
+  const report = await runFeatureBaseline(run);
+  return { run, report, evidence: report.features[0] };
+}
+
+test('the approved failure on base is a reproduction and the same scenario passes on head', async () => {
+  const { run, report, evidence } = await baselineOf();
+  assert.equal(report.status, 'fail');
+  assert.equal(evidence?.status, 'fail');
+  assert.equal(evidence?.reproduced, true, JSON.stringify(evidence?.reasons));
+  assert.deepEqual(evidence?.observed, { retry: 3 });
+  assert.deepEqual(evidence?.expected, { retry: 5 });
+  assert.equal(evidence?.scenario, 'retries five times');
+  const after = await runFeatureDrivers(run);
+  assert.equal(after.status, 'pass', JSON.stringify(after.features[0]?.reasons));
+  assert.equal('reproduced' in (after.features[0] ?? {}), false);
+});
+
+test('a healthy service with diagnostics, artifacts, and teardown still reproduces', async () => {
+  const { evidence } = await baselineOf({
+    start: mode('serve'), diagnose: mode('probe'), teardown: mode('teardown'), evidenceGlob: ['observed.json'],
+  });
+  assert.equal(evidence?.reproduced, true, JSON.stringify(evidence?.reasons));
+});
+
+test('a passing, mismatched, or unobserved baseline is not a reproduction', async () => {
+  const write = (body: string): string => `printf '%s' '${body}' > "$SVEGA_OBSERVED_JSON"; exit 1`;
+  const cases: readonly string[] = [
+    readRetry,
+    `printf '{"retry":3}' > "$SVEGA_OBSERVED_JSON"`,
+    `${readRetry}; exit 2`,
+    write('{"retry":4}'),
+    write('{"retry":5}'),
+    write('{oops'),
+    'exit 1',
+  ];
+  for (const exercise of cases) {
+    const { evidence } = await baselineOf({ exercise });
+    assert.equal('reproduced' in (evidence ?? {}), false, exercise);
+    assert.notEqual(evidence?.steps.exercise, undefined, exercise);
+  }
+});
+
+test('an auxiliary failure voids an otherwise matching reproduction', async () => {
+  const cases: readonly Partial<VerifyDriverSpec>[] = [
+    { exercise: `${readRetry}; sleep 5; exit 1`, timeoutMs: 500 },
+    { start: 'exit 23', teardown: 'true' },
+    { diagnose: 'exit 1' },
+    { teardown: 'exit 7' },
+    { evidenceGlob: ['missing.png'] },
+    { exercise: `touch "$SVEGA_REPO_ROOT/stray.txt"; ${failRetry}` },
+    { exercise: `chmod 500 "$SVEGA_WORKDIR/.."; ${failRetry}` },
+  ];
+  for (const driver of cases) {
+    const { evidence } = await baselineOf(driver);
+    if (evidence?.workdir !== undefined) await chmod(evidence.workdir, 0o700);
+    assert.equal(evidence?.status, 'fail', JSON.stringify(driver));
+    assert.ok(evidence?.reasons.some((reason) => !reason.startsWith('Exercise exited with 1')), JSON.stringify(evidence?.reasons));
+    assert.equal('reproduced' in (evidence ?? {}), false, JSON.stringify(driver));
+  }
+});
+
+test('the baseline does not run without a scenario, a distinct before oracle, or trust', async () => {
+  const cases: readonly [Partial<VerifyDriverSpec>, Partial<FeatureDriverOptions>][] = [
+    [{ envTemplate: {} }, {}],
+    [{ envTemplate: { SVEGA_BEFORE_JSON: '{nope' } }, {}],
+    [{ envTemplate: { SVEGA_BEFORE_JSON: '{ "retry": 5 }' } }, {}],
+    [{}, { featureMap: [{ ...retryFeature, scenario: '  ' }] }],
+    [{}, { featureMap: [{ id: 'f', coveredFiles: ['src/old'], driverId: 'd' }] }],
+    [{}, { authorization: { trust: 'untrusted', approvedDriverIds: ['d'] } }],
+  ];
+  for (const [driver, overrides] of cases) {
+    const { evidence } = await baselineOf(driver, overrides);
+    assert.equal(evidence?.status, 'blocked', JSON.stringify([driver, overrides]));
+    assert.deepEqual(evidence?.steps, {});
+    assert.equal('reproduced' in (evidence ?? {}), false);
+  }
+});
+
+test('no subprocess sees either oracle in either operation', async () => {
+  const hidden = 'test -z "$SVEGA_BEFORE_JSON$SVEGA_EXPECTED_JSON"';
+  const envTemplate = { ...oracle, SVEGA_EXPECTED_JSON: '{"retry":5}' };
+  const run = await retryOptions({
+    envTemplate, start: `${hidden} || exit 9`, diagnose: hidden, teardown: hidden,
+    exercise: `${hidden} || exit 9; ${failRetry}`,
+  }, { expected: {} });
+  const before = await runFeatureBaseline(run);
+  const after = await runFeatureDrivers(run);
+  assert.equal(before.features[0]?.reproduced, true, JSON.stringify(before.features[0]?.reasons));
+  assert.equal(after.status, 'pass', JSON.stringify(after.features[0]?.reasons));
 });
