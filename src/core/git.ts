@@ -16,22 +16,31 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string> {
 }
 
 const retryableReadArgs = ['worktree', 'list', '--porcelain', '-z'];
-const gitMessageStart = /\n(?=(?:fatal|error|warning|hint): )/;
 const failedRead = 'fatal: failed to read ';
+const failedReadStart = /(?<![^\n])fatal: failed to read /g;
+const diagnosticInPath = /\n(?:fatal|error|warning|hint): /;
 const unfinishedCommondirPath = /(?:^|\/)worktrees\/[^/]+\/commondir$/;
 
-function readsUnfinishedCommondir(stderr: string): boolean {
-  const last = stderr.split(gitMessageStart).at(-1) ?? '';
-  if (!last.startsWith(failedRead)) return false;
-  const message = last.slice(failedRead.length).replace(/\n$/, '');
-  const colon = message.lastIndexOf('/commondir: ');
-  const end = colon > message.lastIndexOf('\n') ? colon + '/commondir'.length : message.length;
-  return unfinishedCommondirPath.test(message.slice(0, end));
+function isDirectory(path: string): Promise<boolean> {
+  return lstat(path).then((stats) => stats.isDirectory(), () => false);
 }
 
-function isUnfinishedWorktreeRead(error: unknown): boolean {
+async function readsUnfinishedCommondir(cwd: string, stderr: string): Promise<boolean> {
+  const message = stderr.replace(/\n$/, '');
+  const end = message.lastIndexOf('/commondir') + '/commondir'.length;
+  if (!/^(?:: [^\n]*)?$/.test(message.slice(end))) return false;
+  const throughPath = message.slice(0, end);
+  for (const { index } of throughPath.matchAll(failedReadStart)) {
+    const path = throughPath.slice(index + failedRead.length);
+    if (!unfinishedCommondirPath.test(path)) continue;
+    if (!diagnosticInPath.test(path) || await isDirectory(resolve(cwd, dirname(path)))) return true;
+  }
+  return false;
+}
+
+async function isUnfinishedWorktreeRead(cwd: string, error: unknown): Promise<boolean> {
   return error instanceof Error && 'code' in error && error.code === 128
-    && 'stderr' in error && typeof error.stderr === 'string' && readsUnfinishedCommondir(error.stderr);
+    && 'stderr' in error && typeof error.stderr === 'string' && readsUnfinishedCommondir(cwd, error.stderr);
 }
 
 export async function execGit(cwd: string, callerArgs: readonly string[]): Promise<string> {
@@ -42,7 +51,7 @@ export async function execGit(cwd: string, callerArgs: readonly string[]): Promi
     try {
       return await runGit(cwd, args);
     } catch (error) {
-      if (!isUnfinishedWorktreeRead(error)) throw error;
+      if (!await isUnfinishedWorktreeRead(cwd, error)) throw error;
       await delay(delayMs);
     }
   }

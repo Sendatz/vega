@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 import { execGit } from './git.js';
@@ -31,10 +31,11 @@ function makeFixture(t: TestContext, failures: readonly Failure[]) {
   git('worktree', 'add', '-q', '--detach', join(root, 'peer'));
   const listing = git(...listArgs);
   const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-  failures.forEach((failure, index) => {
+  const fail = (next: readonly Failure[]) => next.forEach((failure, index) => {
     writeFileSync(join(root, `${index + 1}.stderr`), failure.stderr);
     writeFileSync(join(root, `${index + 1}.exit`), String(failure.exitCode ?? 128));
   });
+  fail(failures);
   writeFileSync(join(root, 'git'), `#!/bin/sh
 printf '%s\\n' "$*" >> '${log}'
 n=$(($(wc -l < '${log}')))
@@ -55,6 +56,7 @@ exec '${realGit}' "$@"
     root,
     repo,
     listing,
+    fail,
     calls: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []),
   };
 }
@@ -83,6 +85,7 @@ for (const [name, failure] of [
   ['a line feed in the worktree identifier', commondirFailure('.git/worktrees/pe\ner')],
   ['no reason after the path', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir\n' }],
   ['an earlier warning', { stderr: `warning: unrelated\n${commondirFailure('.git/worktrees/peer').stderr}` }],
+  ['a complete commondir message on the last line', commondirFailure('meta\nfatal: failed to read x/worktrees/peer')],
 ] as const) {
   test(`worktree list retries a commondir failure with ${name}`, { skip }, async (t) => {
     const fx = makeFixture(t, [failure]);
@@ -90,6 +93,46 @@ for (const [name, failure] of [
     assert.equal(fx.calls().length, 2);
   });
 }
+
+const ambiguousDirectories = [
+  ['a warning token in the repository path', 'meta\nwarning: retained/worktrees/peer', true],
+  ['a hint token in the worktree identifier', '.git/worktrees/pe\nhint: er', false],
+  ['an error token in the worktree identifier', '.git/worktrees/pe\nerror: er', false],
+  ['a fatal token in the worktree identifier', '.git/worktrees/pe\nfatal: er', false],
+  ['a failed read token in the worktree identifier', '.git/worktrees/pe\nfatal: failed to read er', false],
+] as const;
+
+for (const [name, directory, absolute] of ambiguousDirectories) {
+  for (const [preamble, leading] of [['', ''], [' after an earlier warning', 'warning: unrelated\n']] as const) {
+    test(`worktree list retries an existing directory with ${name}${preamble}`, { skip }, async (t) => {
+      const fx = makeFixture(t, []);
+      const path = absolute ? join(fx.root, directory) : directory;
+      mkdirSync(resolve(fx.repo, path), { recursive: true });
+      fx.fail([{ stderr: `${leading}${commondirFailure(path).stderr}` }]);
+      assert.equal(await execGit(fx.repo, listArgs), fx.listing);
+      assert.equal(fx.calls().length, 2);
+    });
+  }
+
+  test(`worktree list does not retry a missing directory with ${name}`, { skip }, async (t) => {
+    const fx = makeFixture(t, []);
+    const failure = commondirFailure(absolute ? join(fx.root, directory) : directory);
+    fx.fail([failure]);
+    await assertFails(fx.repo, listArgs, failure);
+    assert.equal(fx.calls().length, 1);
+  });
+}
+
+test('worktree list does not retry when the ambiguous metadata directory is a file', { skip }, async (t) => {
+  const fx = makeFixture(t, []);
+  const directory = '.git/worktrees/pe\nwarning: er';
+  mkdirSync(join(fx.repo, '.git/worktrees'), { recursive: true });
+  writeFileSync(join(fx.repo, directory), '');
+  const failure = commondirFailure(directory);
+  fx.fail([failure]);
+  await assertFails(fx.repo, listArgs, failure);
+  assert.equal(fx.calls().length, 1);
+});
 
 test('worktree list keeps its arguments when the caller reuses the array', { skip }, async (t) => {
   const failure = commondirFailure('.git/worktrees/peer');
