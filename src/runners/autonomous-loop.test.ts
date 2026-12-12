@@ -532,6 +532,32 @@ test('rejects invalid schedules before preparing any worktree', async (t) => {
   await assert.rejects(stat(cacheRoot));
 });
 
+test('checks path map job ids before preparation once dependencies, features, or resources are declared', { timeout: 30000 }, async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const jobs = [{ id: 'a', role: 'implement' as const }, { id: 'b', role: 'implement' as const }];
+  const calls: string[] = [];
+  const base = {
+    repoRoot, cacheRoot, routing, jobs, maxFixRounds: 0,
+    gateVerifier: async () => { calls.push('gate'); return { passed: true }; },
+    executor: async ({ command }: { command: string }) => {
+      calls.push(command);
+      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
+    },
+  };
+  const jobPaths = { a: ['src/a.ts'], typo: ['src/b.ts'] };
+  for (const mode of [{ jobDependencies: {} }, { jobFeatures: {} }, { jobResources: {} }]) {
+    await assert.rejects(runMission({
+      ...base, ...mode, jobPaths, resolveJobPolicy: async (): Promise<never> => { calls.push('prepare'); throw new Error('prepared'); },
+    }), /jobPaths names unknown job: typo/);
+  }
+  assert.deepEqual(calls, []);
+  await assert.rejects(stat(cacheRoot));
+  const known = await runMission({ ...base, jobDependencies: { b: ['a'] }, jobPaths: { a: ['src/a.ts'], b: ['src/b.ts'] } });
+  assert.deepEqual(known.jobs.map(({ jobId, attempts }) => [jobId, attempts.length]), [['a', 1], ['b', 1]]);
+  const legacy = await runMission({ ...base, jobPaths });
+  assert.deepEqual(legacy.jobs.map(({ jobId, attempts }) => [jobId, attempts.length]), [['a', 1], ['b', 1]]);
+});
+
 test('treats a job id naming a prototype key as having no declared paths', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const { executor } = recordingMissionExecutor(async () => undefined);

@@ -1101,7 +1101,8 @@ async function branchExists(repoRoot: string, branchName: string): Promise<boole
   return (await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', ref])).split('\n').includes(ref);
 }
 
-const SCHEDULE_FIELDS = ['jobPaths', 'jobDependencies', 'jobFeatures', 'jobResources'] as const;
+const GRAPH_FIELDS = ['jobDependencies', 'jobFeatures', 'jobResources'] as const;
+const SCHEDULE_FIELDS = ['jobPaths', ...GRAPH_FIELDS] as const;
 
 function declared(record: Readonly<Record<string, readonly string[]>> | undefined, jobId: string): readonly string[] | undefined {
   return record !== undefined && Object.hasOwn(record, jobId) ? record[jobId] : undefined;
@@ -1109,7 +1110,7 @@ function declared(record: Readonly<Record<string, readonly string[]>> | undefine
 
 function validateMissionSchedule(options: RunMissionOptions): void {
   const ids = new Set(options.jobs.map(({ id }) => id));
-  for (const field of SCHEDULE_FIELDS.slice(1)) {
+  for (const field of SCHEDULE_FIELDS) {
     const record = options[field];
     if (record === undefined) continue;
     for (const [jobId, values] of Object.entries(record)) {
@@ -1133,7 +1134,7 @@ export async function runMission(options: RunMissionOptions): Promise<MissionRep
   if (escalation && (!Number.isSafeInteger(escalation.afterFailures) || escalation.afterFailures < 1
     || !targets.some(({ id }) => id === escalation.target))) throw new Error('Invalid mission escalation policy');
   const scheduled = SCHEDULE_FIELDS.some((field) => options[field] !== undefined);
-  if (scheduled) validateMissionSchedule(options);
+  if (GRAPH_FIELDS.some((field) => options[field] !== undefined)) validateMissionSchedule(options);
   const run = await prepareMission({ ...options, cacheRoot, executionMode: 'headless' });
   const jobs: HeadlessMissionJobOutcome[] = [];
   const outcomes = new Map<string, HeadlessMissionJobOutcome>();
