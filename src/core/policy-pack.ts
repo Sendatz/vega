@@ -5,6 +5,7 @@ import type {
   PatternCheckDefinition, PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifyDriverSpec, VerifyTarget,
   WithOrigin,
 } from '../types.js';
+import { isStaticCheckTool } from './check-evidence.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
@@ -238,6 +239,7 @@ const capabilityFields = {
     parser: oneOf('exit-code', 'vega-json', 'eslint-json', 'tsc', 'depcruise-json', 'sarif'),
     ratchetMode: oneOf('diff-lines', 'diff-files', 'baseline-fingerprint'),
     cwd: nonEmpty, description: string, required: boolean, timeoutMs: positiveInteger,
+    evidence: oneOf('static', 'exercise'),
   })),
   tests: recordOf(object({ command: nonEmpty }, {
     ...enforceable, isolatedCommand: nonEmpty, scrubEnv: arrayOf(nonEmpty), env: envVars,
@@ -379,6 +381,15 @@ function validateVerifyDeclarations(raw: PolicyPackCapabilities, field: string):
   assertUniqueIds(raw.verify?.featureMap, `${field}.verify.featureMap`, 'feature map');
 }
 
+function validateCheckEvidenceDeclarations(raw: PolicyPackCapabilities, field: string): void {
+  for (const [index, check] of (raw.checks ?? []).entries()) {
+    const tool = check.tool ?? 'custom';
+    if (check.evidence === 'exercise' && isStaticCheckTool(tool)) {
+      throw new Error(`${field}.checks[${index}].evidence cannot be "exercise" for static tool "${tool}"`);
+    }
+  }
+}
+
 export function assertPolicyPackCapabilities(
   raw: unknown,
   field: string,
@@ -387,6 +398,7 @@ export function assertPolicyPackCapabilities(
   if (isRecord(raw)) assertNoAliasConflicts(raw, field);
   validateCapabilities(raw, field, additionalFields);
   validateVerifyDeclarations(raw as PolicyPackCapabilities, field);
+  validateCheckEvidenceDeclarations(raw as PolicyPackCapabilities, field);
 }
 
 export function normalizePolicyPackCapabilities(
@@ -542,6 +554,7 @@ export function validatePolicyPack(raw: unknown): PolicyPackManifest {
   const normalized = normalizeCapabilitiesRecord(raw);
   assertPolicyPack(normalized);
   validateVerifyDeclarations(normalized, 'pack');
+  validateCheckEvidenceDeclarations(normalized, 'pack');
   for (const rule of normalized.guard?.blockedCommands ?? []) validateRegex(rule);
   for (const rule of normalized.filePatternChecks ?? []) validatePatternCheck(rule);
   return normalized;
@@ -1002,6 +1015,7 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     const tags = [
       check.parser && `parser=${check.parser}`,
       check.ratchetMode && `ratchetMode=${check.ratchetMode}`,
+      check.evidence && `evidence=${check.evidence}`,
     ];
     return describe([check.id, check.command, ...tags.filter(Boolean)].join(' '), check);
   });

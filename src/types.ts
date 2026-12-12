@@ -143,6 +143,8 @@ export type FindingParserId =
   | 'depcruise-json'
   | 'sarif';
 
+export type CustomCheckEvidence = 'static' | 'exercise';
+
 export interface CustomCheckDefinition {
   readonly id: string;
   readonly command: string;
@@ -153,6 +155,7 @@ export interface CustomCheckDefinition {
   readonly description?: string;
   readonly required?: boolean;
   readonly timeoutMs?: number;
+  readonly evidence?: CustomCheckEvidence;
   readonly enforce?: EnforcementLevel;
   readonly disabled?: boolean;
 }
