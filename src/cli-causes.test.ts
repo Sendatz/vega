@@ -147,11 +147,21 @@ test('each mechanical cause replays only its own rule over multi-file fixes', (t
   commit('fix: remove explicit any from second update', '.env.test', 'db/migrations/002.sql');
   const causes = new Map(run().causes.map((cause) => [cause.id, cause]));
   const paths = (id: string) => causes.get(id)?.replay.results.map(({ text, verdict }) => [text, verdict]);
-  assert.deepEqual(paths('evolve/protect/.env.test'),
-    [['.env.test', 'caught'], ['db/migrations/001.sql', 'missed'], ['db/migrations/002.sql', 'missed']]);
+  assert.deepEqual(paths('evolve/protect/.env.test'), [['.env.test', 'caught']]);
   assert.deepEqual(paths('evolve/protect/db/migrations'),
-    [['.env.test', 'missed'], ['db/migrations/001.sql', 'caught'], ['db/migrations/002.sql', 'caught']]);
+    [['db/migrations/001.sql', 'caught'], ['db/migrations/002.sql', 'caught']]);
   assert.equal(causes.get('evolve/protect/.env.test')?.recommendedLevel, 'guard');
   assert.equal(causes.get('evolve/strict-type-policy')?.replay.verdict, 'inconclusive');
   assert.equal(causes.get('evolve/strict-type-policy')?.recommendedLevel, 'lint-or-check');
+});
+
+test('a co-committed passing test and ordinary file are not violating examples', (t) => {
+  const { commit, run } = setup(t);
+  commit('docs: how to test', 'tests/README.md');
+  commit('fix: migration one', 'db/migrations/001.sql', 'tests/migration1.test.mjs', 'app/one.ts');
+  commit('fix: migration two', 'db/migrations/002.sql', 'tests/migration2.test.mjs', 'app/two.ts');
+  const [cause] = run().causes.filter(({ id }) => id === 'evolve/protect/db/migrations');
+  assert.equal(cause?.replay.verdict, 'caught');
+  assert.deepEqual(cause?.replay.results.map(({ text, verdict }) => [text, verdict]),
+    [['db/migrations/001.sql', 'caught'], ['db/migrations/002.sql', 'caught'], ['tests/README.md', 'clean']]);
 });

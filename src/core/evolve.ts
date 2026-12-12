@@ -320,10 +320,14 @@ async function buildCauses(
       rules: [mistake],
     }));
   return [...structured, ...fallback].map(({ cause, entries, rules }) => {
-    const violating = [...new Set(entries.flatMap(({ files }) => files))].sort();
+    const touched = new Set(entries.flatMap(({ files }) => files));
+    const ruleIds = new Set(rules.map(({ suggestedRule }) => suggestedRule.id));
+    const violating = [...touched]
+      .filter((file) => protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id))).sort();
+    const heldOut = tracked.filter((path) => !touched.has(path));
     const examples: ReplayExample[] = [
       ...violating.map((text) => ({ kind: 'path' as const, text, violating: true })),
-      ...nearestCorrectPaths(violating, tracked).map((text) => ({ kind: 'path' as const, text, violating: false })),
+      ...nearestCorrectPaths(violating, heldOut).map((text) => ({ kind: 'path' as const, text, violating: false })),
       ...entries.map(({ summary }) => ({ kind: 'command' as const, text: summary, violating: true })),
     ];
     return { ...cause, replay: replayDetectors(detectorsFor(rules), examples) };
