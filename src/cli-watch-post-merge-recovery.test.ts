@@ -505,8 +505,7 @@ test('keeps prior holds after the policy changes and rejects recovery flags on s
   }
 });
 
-test('selects the merged pack stack from the managed project override, not from the caller checkout', async (t) => {
-  const task = await fixture(t, { features: [{ id: 'smoke', path: 'app' }] });
+async function registerInfraPack(task: Awaited<ReturnType<typeof fixture>>): Promise<void> {
   const infra = join(task.parent, 'infra');
   const spawns = join(task.parent, 'infra.log');
   writeFiles(infra, {
@@ -524,6 +523,11 @@ test('selects the merged pack stack from the managed project override, not from 
     'drive.mjs': driver,
   });
   assert.equal((await task.run(['pack', 'register', infra, '--trust'])).code, 0);
+}
+
+test('selects the merged pack stack from the managed project override, not from the caller checkout', async (t) => {
+  const task = await fixture(t, { features: [{ id: 'smoke', path: 'app' }] });
+  await registerInfraPack(task);
   const configDir = join(task.parent, 'home', '.config', 'svega');
   const override = (stack: string) => writeFiles(configDir, { 'projects.json': JSON.stringify({
     version: 1, orgs: [], includeDirs: [task.repo], excludeDirs: [], stackOverrides: { repo: stack },
@@ -603,4 +607,30 @@ test('keeps missing-revision incidents of different pull requests separate', asy
   assert.deepEqual((await listAutomationHolds(holdDirectory(task))).map(({ id }) => id), [held43.id]);
   const resolved = await watch('42');
   assert.match(resolved.holdErrors?.join('\n') ?? '', /already resolved/);
+});
+
+test('keeps the merged package identity for managed overrides after the caller renames the package', async (t) => {
+  const task = await fixture(t, {
+    features: [{ id: 'smoke', path: 'app' }], base: { 'package.json': '{"name":"ledger-before"}' },
+  });
+  await registerInfraPack(task);
+  writeFiles(join(task.parent, 'home', '.config', 'svega'), { 'projects.json': JSON.stringify({
+    version: 1, orgs: [], includeDirs: [task.repo], excludeDirs: [],
+    stackOverrides: { 'ledger-before': 'infra', 'ledger-after': 'nestjs' },
+  }) });
+  const regressed = async (state: string, ...args: readonly string[]) => {
+    const result = await task.watch(...args);
+    assert.deepEqual(
+      [result.code, result.healthy, result.mergeCommitSha, result.features?.status, result.features?.regressed],
+      [1, false, task.mergeSha, 'regressed', ['ship-date']], `${state}: ${JSON.stringify(result)}`,
+    );
+    assert.deepEqual([...result.features?.selected ?? []].sort(), ['ship-date', 'smoke'], state);
+  };
+
+  await regressed('at the merge', ...recheck);
+  commit(task.repo, { 'package.json': '{"name":"ledger-after"}' }, 'rename the package');
+  await regressed('after the rename', ...recheck);
+  assert.equal(existsSync(holdDirectory(task)), false);
+  await regressed('recording', ...record);
+  assert.deepEqual(await held(task), ['ship-date:feature']);
 });

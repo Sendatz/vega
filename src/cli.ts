@@ -827,7 +827,7 @@ function packResolverOptions(args: Invocation, worktreeRoot: string) {
   return { cachePacksDir: join(resolveCacheRoot(args.env), 'packs'), worktreeRoot, env: args.env };
 }
 
-async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string) {
+async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string, identityRoot?: string) {
   const root = await repoRoot(cwd);
   await assertOutsideWorktree(root, ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json']
     .map((file) => join(args.configDir, file)));
@@ -837,13 +837,13 @@ async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: strin
     loadTrustStore(join(args.configDir, 'trust.json')),
     loadProjectScopeConfig(join(args.configDir, 'projects.json')),
     readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
-    execGit(root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
+    execGit(identityRoot ?? root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
   ]);
   const overlay = raw === undefined ? undefined : parseRepoOverlayConfig(raw, join(root, '.svega.json'));
   const packageName = isRecord(manifest) && typeof manifest.name === 'string' ? manifest.name : undefined;
-  const identity = repoIdentity({ root, remoteUrl: remote, ...(packageName === undefined ? {} : { packageName }) });
+  const identity = repoIdentity({ root: identityRoot ?? root, remoteUrl: remote, ...(packageName === undefined ? {} : { packageName }) });
   const scope = matchWorkspaceScope({
-    cwd: root, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
+    cwd: identityRoot ?? root, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
     ...(packageName === undefined ? {} : { packageName }),
   });
   const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(root);
@@ -3217,10 +3217,8 @@ async function recheckMergedFeatures(
 }
 
 async function landedPolicy(args: Invocation, root: string, tree: string): Promise<LandedPolicy> {
-  const source = await repository(args, root);
-  const merged = await repository(args, tree, root);
-  const stack = merged.overlay?.stack ?? (source.scope.managed ? source.scope.stack : undefined) ?? detectStack(merged.root);
-  const repo = { ...merged, stack };
+  const repo = await repository(args, tree, root, root);
+  const source = { root, name: repo.name, org: repo.org };
   const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation: false });
   const stable = resolved.entries.map((entry) => entry.packDir !== undefined && isInside(repo.root, entry.packDir)
     ? { ...entry, packDir: join(root, relative(repo.root, entry.packDir)) } : entry);
