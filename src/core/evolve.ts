@@ -298,10 +298,6 @@ async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
   }
 }
 
-function matchesPathDetector(detectors: readonly ReplayDetector[], path: string): boolean {
-  return detectors.some((detector) => detector.kind === 'path' && matchesProtectedPath(detector, path));
-}
-
 function replayCoverage(
   occurrences: readonly CauseOccurrence[], detectors: readonly ReplayDetector[], isViolation: (file: string) => boolean,
 ): ReplayCoverage {
@@ -344,7 +340,7 @@ async function buildCauses(
       protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id));
     const violating = [...touched].filter(isViolation).sort();
     const detectors = detectorsFor(rules);
-    const heldOut = tracked.filter((path) => !touched.has(path) && !(corrected.has(path) && matchesPathDetector(detectors, path)));
+    const heldOut = tracked.filter((path) => !touched.has(path) && !(corrected.has(path) && isViolation(path)));
     const examples: ReplayExample[] = [
       ...violating.map((text) => ({ kind: 'path' as const, text, violating: true })),
       ...nearestCorrectPaths(violating, heldOut).map((text) => ({ kind: 'path' as const, text, violating: false })),
