@@ -173,10 +173,10 @@ function runStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs
   return startStep(command, cwd, env, timeoutMs).done;
 }
 
-function serviceFailure(step: FeatureDriverStep, endedEarly: boolean, hasTeardown: boolean): string | undefined {
+function serviceFailure(step: FeatureDriverStep, endedEarly: boolean): string | undefined {
   if (step.timedOut) return 'Service exceeded its lifetime limit.';
-  const exitedOnItsOwn = endedEarly || (!hasTeardown && step.exitCode !== null);
-  return exitedOnItsOwn && step.exitCode !== 0 ? `Service exited with ${step.exitCode ?? 'a signal'}.` : undefined;
+  if (step.exitCode === null) return endedEarly ? 'Service exited with a signal.' : undefined;
+  return step.exitCode === 0 ? undefined : `Service exited with ${step.exitCode}.`;
 }
 
 async function freePort(): Promise<number> {
@@ -472,7 +472,7 @@ async function driveFeature(
     }
     if (service !== undefined) {
       steps.start = (await service.stop()).evidence;
-      const failure = serviceFailure(steps.start, endedEarly, driver.teardown !== undefined);
+      const failure = serviceFailure(steps.start, endedEarly);
       if (failure !== undefined) reasons.push(failure);
     }
   }
