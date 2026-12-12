@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { link, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ensureDir, readJsonIfExists } from './cache.js';
 
@@ -58,17 +58,22 @@ async function publish(path: string, value: unknown): Promise<boolean> {
   }
 }
 
+function corruptStore(detail: string): Error {
+  return new Error(`Corrupt automation hold store: ${detail}`);
+}
+
 async function listIds(path: string): Promise<string[]> {
-  try {
-    return (await readdir(path)).map((name) => {
-      const id = name.replace(/\.json$/, '');
-      if (name !== `${id}.json` || !SHA256.test(id)) throw new Error(`Corrupt automation hold store: ${join(path, name)}`);
-      return id;
-    }).sort();
-  } catch (error) {
-    if (hasCode(error, 'ENOENT')) return [];
+  const stats = await lstat(path).catch((error: unknown) => {
+    if (hasCode(error, 'ENOENT')) return undefined;
     throw error;
-  }
+  });
+  if (stats === undefined) return [];
+  if (!stats.isDirectory()) throw corruptStore(path);
+  return (await readdir(path, { withFileTypes: true })).map((entry) => {
+    const id = entry.name.replace(/\.json$/, '');
+    if (entry.name !== `${id}.json` || !SHA256.test(id) || !entry.isFile()) throw corruptStore(join(path, entry.name));
+    return id;
+  }).sort();
 }
 
 function holdPath(dir: string, id: string): string {
@@ -121,8 +126,19 @@ async function isResolved(dir: string, id: string): Promise<boolean> {
 async function rejectOrphanedResolution(dir: string, id: string): Promise<void> {
   // The resolution is read first: it is written after its hold, so a concurrent writer cannot look orphaned.
   if (await isResolved(dir, id) && await readHold(dir, id) === undefined) {
-    throw new Error(`Corrupt automation hold store: no hold for resolution ${id}`);
+    throw corruptStore(`no hold for resolution ${id}`);
   }
+}
+
+async function readListedHold(dir: string, id: string): Promise<AutomationHold> {
+  const hold = await readHold(dir, id);
+  if (hold === undefined) throw corruptStore(`missing ${holdPath(dir, id)}`);
+  return hold;
+}
+
+async function isListedResolved(dir: string, id: string): Promise<true> {
+  if (!await isResolved(dir, id)) throw corruptStore(`missing ${resolutionPath(dir, id)}`);
+  return true;
 }
 
 export async function recordAutomationHold(dir: string, incident: AutomationIncident): Promise<AutomationHold> {
@@ -138,9 +154,10 @@ export async function recordAutomationHold(dir: string, incident: AutomationInci
 export async function listAutomationHolds(dir: string): Promise<readonly AutomationHold[]> {
   // Resolutions are read first: each is written after its hold, so a concurrent writer cannot look orphaned.
   const resolved = await listIds(join(dir, 'resolutions'));
-  const holds = await Promise.all((await listIds(join(dir, 'holds'))).map((id) => requireHold(dir, id)));
+  const holds = await Promise.all((await listIds(join(dir, 'holds'))).map((id) => readListedHold(dir, id)));
+  await Promise.all(resolved.map((id) => isListedResolved(dir, id)));
   const orphan = resolved.find((id) => !holds.some((hold) => hold.id === id));
-  if (orphan !== undefined) throw new Error(`Corrupt automation hold store: no hold for resolution ${orphan}`);
+  if (orphan !== undefined) throw corruptStore(`no hold for resolution ${orphan}`);
   const flags = await Promise.all(holds.map((hold) => isResolved(dir, hold.id)));
   return holds.filter((_, index) => !flags[index]);
 }
