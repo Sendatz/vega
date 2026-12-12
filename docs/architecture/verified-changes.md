@@ -84,6 +84,10 @@ export SVEGA_AUDIT_PERCENT=0
 svega pack validate "$DEMO/policy"
 svega pack register "$DEMO/policy" --trust
 
+# Fixture event: this block plays CI and states that PR 1 is at the commit it just made.
+export SVEGA_PR_NUMBER=1
+export SVEGA_PR_HEAD_SHA="$(git rev-parse HEAD)"
+
 svega pr record-review --pr 1 --base fixture-trunk --owner author --verifier reviewer-bot --decision pass \
   --summary 'fixture review' --evidence 'read the two-line diff'
 svega pr verify-features --pr 1 --by reviewer-bot --trunk fixture-trunk --json
@@ -92,7 +96,7 @@ svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
 svega pr check-merge --pr 1 --risk-auto --trunk fixture-trunk
 ```
 
-`--pr 1` is a label in the local records; these commands do not look it up on GitHub. The last command prints `Automation: eligible`.
+`--pr 1` is a label in the local records; these commands do not look it up on GitHub. `SVEGA_PR_NUMBER` and `SVEGA_PR_HEAD_SHA` describe the fixture's own event and prove nothing about a real pull request. A real job takes them from its [CI event](#the-trusted-pr-event), never from the checkout. The last command prints `Automation: eligible`.
 
 ### What authorizes the decision
 
@@ -104,8 +108,28 @@ svega pr check-merge --pr 1 --risk-auto --trunk fixture-trunk
 | `SVEGA_VERIFIER_SIGNING_KEY` | HMAC key that signs the evidence. Any process that can verify with it can also sign. |
 | `SVEGA_UNATTENDED_FEATURES` | Opt-in list of feature ids that may be handled unattended. |
 | `SVEGA_AUDIT_PERCENT` | 0 to 100. The share of otherwise eligible candidates sent to a person. |
+| `SVEGA_PR_NUMBER` | The pull request this job is about, from the trusted CI event. |
+| `SVEGA_PR_HEAD_SHA` | The head commit of that pull request, from the same event. |
 
 The names are compared as text. They do not authenticate the caller.
+
+### The trusted PR event
+
+`verify-features`, `check-features` in both modes, and the merge commands with `--risk-auto`, `--auto-merge` or `--merge-queue` require `SVEGA_PR_NUMBER` and `SVEGA_PR_HEAD_SHA`. This covers `pr`, `task` and `land` merge commands. `record-review`, `check-review` and merge checks without those flags do not read them.
+
+The authority for both values is your CI system's record of the event, set by a job definition that the pull request cannot edit. `svega` compares the values with `--pr`, the checked out commit and the recorded review. It does not fetch the pull request, read the event file or authenticate who set the variables. A process that controls the environment controls these values, so a match does not show that GitHub still has that head.
+
+| Input | Refusal reason |
+| --- | --- |
+| Number unset, different from `--pr`, or padded such as `07` | `SVEGA_PR_NUMBER must be the canonical number of PR <n>.` |
+| Head unset or empty | `SVEGA_PR_HEAD_SHA is required.` |
+| Head abbreviated, symbolic such as `HEAD`, uppercase or all zeros | `SVEGA_PR_HEAD_SHA must be a full nonzero commit object ID.` |
+| Head differs from the checked out commit | `SVEGA_PR_HEAD_SHA does not match the checked out commit.` |
+| Head differs from the reviewed commit | `SVEGA_PR_HEAD_SHA does not match the reviewed head.` |
+
+A refusal here runs no driver and issues no evidence. `verify-features`, `check-features --mode enforce` and unattended merge checks exit 1, and unattended merges do not call `gh pr merge`. `check-features --mode shadow` reports `eligible: false` with the reason and exits 0. An earlier failure, such as a missing review, reports its own reason instead.
+
+Shadow mode still exits nonzero when an explicit `--base`, `--head` or `--trunk` does not resolve to a commit, or `--base` is not the merge base of the head and trunk. It then writes the error to stderr and no JSON.
 
 ### Expected observation and artifact
 
@@ -148,43 +172,67 @@ A driver's `start` command must stay in the foreground, inside the process group
 | Policy | The rule set is registered and trusted in that `XDG_CONFIG_HOME` by an operator, as a separate step. The script never approves anything. |
 | Review | The independent reviewer has already run `pr record-review` against the same state. |
 | Secrets | `SVEGA_VERIFIER_SIGNING_KEY` comes from your CI secret store. Do not write it into the script. |
+| Gate code | The job definition, this script and the `svega` install come from a protected location outside the checkout that the pull request cannot edit. Never give the key to a script or workflow the pull request controls. On GitHub, a `pull_request` workflow is taken from the pull request's merge commit, so it is not such a location. |
+| Event | The job definition sets `SVEGA_PR_NUMBER` and `SVEGA_PR_HEAD_SHA` from the CI event, not from any file or ref in the checkout. |
 
 | Role | Runs | Needs |
 | --- | --- | --- |
 | Author | Writes the change | No key, no write access to policy or state |
 | Reviewer | `pr record-review` | Verifier name and key |
 | Verification job | `pr verify-features` | Key, trusted policy and driver; it executes the candidate |
-| Gate job | `pr check-features`, `pr check-merge` | The same key, names, opt-in list and audit percent |
+| Gate job | `pr check-features`, `pr check-merge` | The same key, names, opt-in list and audit percent, and the event values |
 | Operator | Registers policy, `pr resolve-hold` | A name in `SVEGA_AUTHORIZED_ROOTS` |
 
 ### Script
 
-`PR_NUMBER`, `PR_HEAD_SHA`, `TRUNK_REF` (for example `origin/main`), `VERIFIER_ID` and `VEGA_ENFORCE` are names this script chooses; set them from your CI event. The `SVEGA_*` and `XDG_CONFIG_HOME` variables are read by `svega`. `git fetch` updates local refs. Nothing in the script writes to a remote.
+Save the script outside every checkout and run it with the checkout as the working directory. `TRUNK_REF` (a full ref, for example `refs/remotes/origin/main`), `PR_REPOSITORY_URL`, `VERIFIER_ID` and `VEGA_ENFORCE` are names this script chooses; set them in the trusted job definition. `PR_REPOSITORY_URL` is the repository that holds the pull request. The `SVEGA_*` and `XDG_CONFIG_HOME` variables are read by `svega`. `git fetch` updates local refs. Nothing in the script writes to a remote.
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-: "${PR_NUMBER:?}" "${PR_HEAD_SHA:?}" "${TRUNK_REF:?}" "${VERIFIER_ID:?}"
+: "${SVEGA_PR_NUMBER:?}" "${SVEGA_PR_HEAD_SHA:?}" "${PR_REPOSITORY_URL:?}" "${TRUNK_REF:?}" "${VERIFIER_ID:?}"
 : "${SVEGA_CACHE_DIR:?}" "${XDG_CONFIG_HOME:?}"
 : "${SVEGA_AUTHORIZED_VERIFIERS:?}" "${SVEGA_VERIFIER_SIGNING_KEY:?}"
 : "${SVEGA_UNATTENDED_FEATURES:?}" "${SVEGA_AUDIT_PERCENT:?}"
 export PATH="$(dirname "$(node -p process.execPath)"):$PATH"
 
-git fetch --quiet --no-tags origin
+assert_live_head() {
+  local ref="refs/pull/${SVEGA_PR_NUMBER}/head" live
+  live="$(git ls-remote --exit-code "$PR_REPOSITORY_URL" "$ref" | awk -v ref="$ref" '$2 == ref { print $1 }')"
+  if [ "$live" != "$SVEGA_PR_HEAD_SHA" ]; then
+    echo "Live head of $ref is '$live', not the event head $SVEGA_PR_HEAD_SHA." >&2
+    return 1
+  fi
+}
+
+case "$TRUNK_REF" in
+  refs/remotes/origin/*) ;;
+  *) echo "TRUNK_REF must be a full refs/remotes/origin/ ref." >&2; exit 1 ;;
+esac
+git fetch --quiet --no-tags --prune origin
 trunk="$(git rev-parse --verify "${TRUNK_REF}^{commit}")"
 test -z "$(git status --porcelain --untracked-files=all)"
-git checkout --quiet --detach "$PR_HEAD_SHA"
+assert_live_head
+git checkout --quiet --detach "$SVEGA_PR_HEAD_SHA"
+base="$(git merge-base "$trunk" "$SVEGA_PR_HEAD_SHA")"
+pinned=(--pr "$SVEGA_PR_NUMBER" --base "$base" --head "$SVEGA_PR_HEAD_SHA")
 
-svega pr check-review --pr "$PR_NUMBER" --base "$(git merge-base "$trunk" "$PR_HEAD_SHA")" --head "$PR_HEAD_SHA"
-svega pr verify-features --pr "$PR_NUMBER" --by "$VERIFIER_ID" --trunk "$trunk" --json
-svega pr check-features --pr "$PR_NUMBER" --mode shadow --trunk "$trunk" --json
+svega pr check-review "${pinned[@]}"
+svega pr verify-features "${pinned[@]}" --by "$VERIFIER_ID" --trunk "$trunk" --json
+assert_live_head
+svega pr check-features "${pinned[@]}" --mode shadow --trunk "$trunk" --json
 if [ "${VEGA_ENFORCE:-0}" = 1 ]; then
-  svega pr check-features --pr "$PR_NUMBER" --mode enforce --trunk "$trunk"
-  svega pr check-merge --pr "$PR_NUMBER" --risk-auto --trunk "$trunk"
+  assert_live_head
+  svega pr check-features "${pinned[@]}" --mode enforce --trunk "$trunk"
+  svega pr check-merge "${pinned[@]}" --risk-auto --trunk "$trunk"
 fi
 ```
 
-Start with `VEGA_ENFORCE=0`. `shadow` prints the decision and exits 0 even when the candidate is not eligible, so read `eligible` and `reasons` in its JSON. `enforce` exits 1 when the candidate is not eligible. Once enforcing, require the job that runs this same `enforce` command, and run it again whenever the PR head or trunk changes.
+`assert_live_head` stops the job when the lookup fails, the ref is missing or the head differs. `refs/pull/<n>/head` is GitHub's name for a pull request head; on another host, use its equivalent or an authenticated read-only API call. The script has no fallback to a local ref. The reviewer makes the same comparison before `pr record-review`.
+
+`verify-features` executes the candidate in this checkout, and that code can change the checkout's Git configuration or refs. The disposable runner bounds this. For a stronger boundary, run the enforcing commands in a separate gate job with a fresh checkout at the same path.
+
+Start with `VEGA_ENFORCE=0`. `shadow` prints the decision and exits 0 even when the candidate is not eligible, so read `eligible` and `reasons` in its JSON. It exits nonzero on the invalid revisions described in [The trusted PR event](#the-trusted-pr-event). `enforce` exits 1 when the candidate is not eligible. Once enforcing, require the job that runs this same `enforce` command, and run it again whenever the PR head or trunk changes.
 
 ### What `eligible` requires
 
@@ -203,15 +251,20 @@ The audit draw depends only on the candidate tree and the required feature ids, 
 
 Evidence names the head, base, trunk commit, merged candidate tree and a digest of the policy, opt-in list, audit percent and verifier list. A change to any of them needs new evidence: run `verify-features` again. A new head also needs a new review.
 
+When the head moves, stop the old job and start a new one from the new event, after the new head is reviewed. Do not edit `SVEGA_PR_HEAD_SHA` to match a newer checkout. When only trunk moves, run the script again with the same event values; it pins the new trunk and merge base and issues new evidence.
+
 | Failure | Action |
 | --- | --- |
 | `The review is not current` | Get a new independent review of the head. |
+| `does not match the reviewed head` | Get a new independent review of the head. |
+| `does not match the checked out commit`, live head differs | Run a new job from the current event. |
+| `SVEGA_PR_NUMBER`, `SVEGA_PR_HEAD_SHA is required` or `must be a full` | Fix the job definition that reads the event. |
 | `Observed JSON does not match` | Fix the change, or change the policy through its own review if the expectation is wrong. |
 | `Stored evidence is missing`, `Receipt trunkSha differs` | Run `verify-features` for the current head and trunk. |
 | `Merge conflict between trunk` | Update the branch, then review and verify again. |
 | Any other reason | Treat the PR as manual. Do not edit stored evidence. |
 
-`check-merge` reads local commits. It does not ask GitHub for the current head or trunk, and trunk can move after it passes. Use your host's merge restrictions for that; Vega does not configure branch protection, make a server-side merge queue atomic or isolate jobs.
+`check-merge` reads local commits. It does not ask GitHub for the current head or trunk, and either can move after it passes. Use your host's merge restrictions for that; Vega does not configure branch protection, make a server-side merge queue atomic or isolate jobs.
 
 Where a merge queue builds a merge-group commit, verify and enforce against the group's base commit, then require the candidate tree to equal the group's tree:
 
@@ -221,13 +274,13 @@ tree="$(svega pr check-features --pr "$PR_NUMBER" --mode enforce --trunk "$MERGE
 test "$tree" = "$(git rev-parse "${MERGE_GROUP_SHA}^{tree}")"
 ```
 
-`MERGE_GROUP_BASE_SHA` and `MERGE_GROUP_SHA` come from your CI event. A group that combines several pull requests does not match this comparison; handle it manually.
+`MERGE_GROUP_BASE_SHA` and `MERGE_GROUP_SHA` come from your CI event. `SVEGA_PR_NUMBER`, `SVEGA_PR_HEAD_SHA` and the checkout stay those of the pull request, not of the merge group. A group that combines several pull requests does not match this comparison; handle it manually.
 
 ### Other command names and the manual path
 
 | Command | Behavior |
 | --- | --- |
-| `svega pr check-merge --pr <n> --risk-auto` | Review, trunk impact, evidence, risk and holds. `--auto-merge` and `--merge-queue` apply the same conditions. |
+| `svega pr check-merge --pr <n> --risk-auto` | Trusted PR event, review, trunk impact, evidence, risk and holds. `--auto-merge` and `--merge-queue` apply the same conditions. |
 | `svega pr check-merge --pr <n>` | Review and trunk impact only. It reads no feature evidence and no holds. Use it when a person decides the merge. |
 | `svega task check-merge <id> --risk-auto` | The same conditions for a tracked task; it looks the PR up with `gh`. |
 | `svega land check`, `svega verdict` | Older names. `svega land merge` defaults to `--mode stack`; `svega pr merge` does not. |
@@ -290,9 +343,10 @@ A resolved incident for the same revision is not held again: replaying it exits 
 
 ### Practice the failure and recovery
 
-Run the setup block above, then this block in the same fresh shell. It introduces a regression, repairs it and moves trunk. Lines starting with `!` are expected to fail.
+Run the setup block above, then this block in the same fresh shell. It introduces a regression, repairs it and moves trunk. Each `fixture_push` is the fixture's event for a new head. Lines starting with `!` are expected to fail.
 
 ```sh
+fixture_push() { export SVEGA_PR_HEAD_SHA="$(git rev-parse HEAD)"; }
 review() {
   svega pr record-review --pr 1 --base fixture-trunk --owner author --verifier reviewer-bot --decision pass \
     --summary 'fixture review' --evidence 'read the diff'
@@ -301,11 +355,13 @@ review() {
 sed -i.bak "s/status: 'investigate-release',/status: 'pending',/" src/core/post-merge-watch.ts
 rm src/core/post-merge-watch.ts.bak
 git -c user.name=fixture -c user.email=fixture@example.invalid commit -qam 'fixture: regression'
+fixture_push
 ! svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
 review
 ! svega pr verify-features --pr 1 --by reviewer-bot --trunk fixture-trunk
 
 git -c user.name=fixture -c user.email=fixture@example.invalid revert --no-edit HEAD >/dev/null
+fixture_push
 review
 svega pr verify-features --pr 1 --by reviewer-bot --trunk fixture-trunk
 svega pr check-features --pr 1 --mode enforce --trunk fixture-trunk
