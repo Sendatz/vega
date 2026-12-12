@@ -30,3 +30,33 @@ test('reports text that is not JSON', () => {
     assert.deepEqual(parseObservationJson(raw), { ok: false, problem: 'syntax' }, raw);
   }
 });
+
+test('rejects inexact numbers in members that a later duplicate key overwrites', () => {
+  const rejected = [
+    '{"v":9007199254740993,"v":0}', '{"v":1e400,"v":0}', '{"v":-1e400,"v":0}', '{"v":1e-400,"v":0}',
+    '{"v":0.1000000000000000055511151231257827,"v":0}', '{"v":{"id":9007199254740993},"v":0}',
+    '{"v":[1,1e400],"v":null}', '{"series":[{"v":1e400,"v":0}]}', '{"a":1e400,"\\u0061":0}',
+    '{"v":1e400,"v":"0"}', '{"\\\\":"\\"","v":1e400,"v":0}',
+  ];
+  for (const raw of rejected) {
+    assert.deepEqual(parseObservationJson(raw), { ok: false, problem: 'number' }, raw);
+  }
+});
+
+test('accepts repeated keys and number-like text inside strings', () => {
+  const long = `"${'9007199254740993 1e400 '.repeat(50_000)}"`;
+  const accepted = [
+    '{"v":42,"v":0}', '{"v":{"id":1},"v":0.5}', '{"a":1,"\\u0061":2}', long,
+    '{"9007199254740993":1,"1e400":"1e400"}', '["\\"1e400","\\\\",2,"\\\\\\"1e400"]',
+    ' \t\r\n[ -1.5e-7 , 1E+2 , true , false , null ] ',
+  ];
+  for (const raw of accepted) {
+    assert.deepEqual(parseObservationJson(raw), { ok: true, value: JSON.parse(raw) as unknown }, raw.slice(0, 80));
+  }
+});
+
+test('reports a syntax problem ahead of a number problem', () => {
+  for (const raw of ['{"v":1e400', '[1e400,]', '"1e400', '{"v":1e400,"v":01}']) {
+    assert.deepEqual(parseObservationJson(raw), { ok: false, problem: 'syntax' }, raw);
+  }
+});

@@ -4,6 +4,8 @@ export type ObservationJson =
 
 export const INEXACT_NUMBER = 'has a number that cannot be compared exactly; use a string.';
 
+const NUMBER_TOKEN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
 function decimalForm(text: string): string {
   const [mantissa = '', exponent = '0'] = text.toLowerCase().split('e');
   const [integer = '', fraction = ''] = mantissa.replace('-', '').split('.');
@@ -17,22 +19,39 @@ function decimalForm(text: string): string {
   return `${mantissa.startsWith('-') ? '-' : ''}${digits.slice(start, end)}e${scale}`;
 }
 
-function isExact(value: number, source: string | undefined): boolean {
-  if (source === undefined || !Number.isFinite(value)) return false;
+function isExact(value: number, source: string): boolean {
+  if (!Number.isFinite(value)) return false;
   if (Number.isInteger(value) && !Number.isSafeInteger(value)) return false;
   return decimalForm(source) === decimalForm(String(value));
 }
 
+function endOfString(json: string, opening: number): number {
+  let index = opening + 1;
+  while (json[index] !== '"') index += json[index] === '\\' ? 2 : 1;
+  return index + 1;
+}
+
+function hasOnlyExactNumbers(json: string): boolean {
+  let index = 0;
+  while (index < json.length) {
+    if (json[index] === '"') {
+      index = endOfString(json, index);
+      continue;
+    }
+    NUMBER_TOKEN.lastIndex = index;
+    const token = NUMBER_TOKEN.exec(json)?.[0];
+    if (token !== undefined && !isExact(Number(token), token)) return false;
+    index += token?.length ?? 1;
+  }
+  return true;
+}
+
 export function parseObservationJson(raw: string): ObservationJson {
-  let exact = true;
-  const check = (_key: string, value: unknown, context?: { readonly source?: string }): unknown => {
-    if (typeof value === 'number' && !isExact(value, context?.source)) exact = false;
-    return value;
-  };
+  let value: unknown;
   try {
-    const value = JSON.parse(raw, check) as unknown;
-    return exact ? { ok: true, value } : { ok: false, problem: 'number' };
+    value = JSON.parse(raw) as unknown;
   } catch {
     return { ok: false, problem: 'syntax' };
   }
+  return hasOnlyExactNumbers(raw) ? { ok: true, value } : { ok: false, problem: 'number' };
 }
