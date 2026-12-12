@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
 import type { PackOrigin, ResolvedVerifyPackConfig } from '../types.js';
-import { withCandidate, type Candidate } from './candidate.js';
+import { localCommit, withCandidate, type Candidate } from './candidate.js';
 import { runFeatureDrivers, type FeatureDriverEvidence } from './feature-driver.js';
 import { canonicalValue, planFeature, type PlannedFeature } from './verified-candidate.js';
 
@@ -100,12 +100,10 @@ async function evaluate(candidate: Candidate, options: LandedRecheckOptions, cac
 
 export async function recheckLandedFeatures(options: LandedRecheckOptions): Promise<LandedRecheck> {
   const { repoRoot, mergeCommitSha } = options;
-  const commit = (revision: string) => execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`])
-    .then((output) => output.trim(), () => undefined);
-  if (await commit(mergeCommitSha) === undefined) {
+  if (await localCommit(repoRoot, mergeCommitSha) === undefined) {
     return unreadable(`Merge commit ${mergeCommitSha} is not present locally. Fetch it and run again.`);
   }
-  const parent = await commit(`${mergeCommitSha}^1`);
+  const parent = await localCommit(repoRoot, mergeCommitSha, '^1');
   if (parent === undefined) return unreadable(`The first parent of ${mergeCommitSha} is not present locally.`);
   await mkdir(options.cacheRoot, { recursive: true, mode: 0o700 });
   const disposable = await mkdtemp(join(options.cacheRoot, 'run-'));
