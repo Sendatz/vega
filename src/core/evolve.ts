@@ -92,7 +92,15 @@ function parseTrailLine(line: string): unknown {
 
 const trailStatuses = new Set(['planned', 'started', 'succeeded', 'failed', 'skipped', 'rejected', 'gate-fail', 'discarded']);
 
-async function readTrailMistakes(cachePaths: MineOptions['cachePaths']) {
+function repoRelativePath(worktreeRoot: string, file: string): string | undefined {
+  const local = isAbsolute(file) ? relative(worktreeRoot, file) : file;
+  const path = posix.normalize(local.replaceAll('\\', '/')).replace(/\/$/, '');
+  const invalid = !file.trim() || /\p{Cc}/u.test(file) || posix.isAbsolute(path) || /^[A-Za-z]:/.test(path)
+    || path === '.' || path === '..' || path.startsWith('../');
+  return invalid ? undefined : path;
+}
+
+async function readTrailMistakes(worktreeRoot: string, cachePaths: MineOptions['cachePaths']) {
   const text = await readOptionalText(join(resolveOutcomeDir(cachePaths), 'trail.jsonl'));
   const evidence: CorrectionEvidence[] = [];
   let scannedTrailEntries = 0;
@@ -106,7 +114,8 @@ async function readTrailMistakes(cachePaths: MineOptions['cachePaths']) {
     const summary = 'summary' in entry && typeof entry.summary === 'string' ? entry.summary : '';
     const changedFiles = 'files' in entry && Array.isArray(entry.files) ? entry.files
       : 'changedFiles' in entry && Array.isArray(entry.changedFiles) ? entry.changedFiles : [];
-    const files = changedFiles.filter((file): file is string => typeof file === 'string' && Boolean(file.trim()));
+    const files = [...new Set(changedFiles.flatMap((file) =>
+      (typeof file === 'string' ? repoRelativePath(worktreeRoot, file) : undefined) ?? []))];
     const timestamp = 'timestamp' in entry && typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
     const ref = 'runId' in entry && typeof entry.runId === 'string' && entry.runId.trim()
       ? `${entry.runId}:${jobId}` : `${jobId}:${timestamp ?? lineIndex}`;
@@ -253,7 +262,7 @@ function groupMistakes(evidence: readonly CorrectionEvidence[], minOccurrences: 
 async function scanMistakes({
   worktreeRoot, cachePaths, lookbackCommits = 100, minOccurrences = 2,
 }: MineOptions) {
-  const [git, trail] = await Promise.all([readGitMistakes(worktreeRoot, lookbackCommits), readTrailMistakes(cachePaths)]);
+  const [git, trail] = await Promise.all([readGitMistakes(worktreeRoot, lookbackCommits), readTrailMistakes(worktreeRoot, cachePaths)]);
   const evidence = [...git.evidence, ...trail.evidence];
   return {
     scannedCommits: git.scannedCommits,
