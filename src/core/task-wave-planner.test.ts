@@ -41,6 +41,24 @@ test('a repository root path runs alone', () => {
   assert.deepEqual(waveIds([{ id: 'root', paths: ['./'] }, { id: 'file', paths: ['src/a.ts'] }]), [['root'], ['file']]);
 });
 
+test('dot segments and either separator name the same scope', () => {
+  for (const alias of ['src/./shared.ts', 'src\\.\\shared.ts', './/src/.//shared.ts', 'src/shared.ts/.']) {
+    assert.deepEqual(waveIds([{ id: 'a', paths: [alias] }, { id: 'b', paths: ['src/shared.ts'] }]), [['a'], ['b']], alias);
+  }
+  assert.deepEqual(waveIds([{ id: 'dir', paths: ['src/./core/.'] }, { id: 'file', paths: ['src//core/a.ts'] }]), [['dir'], ['file']]);
+});
+
+test('absolute paths and parent traversals run alone', () => {
+  for (const unsafe of ['/repo/src/a.ts', 'C:\\repo\\a.ts', './C:/repo/a.ts', '\\\\host\\share', '..', '../repo/src/a.ts', 'lib/../src/a.ts']) {
+    assert.deepEqual(waveIds([{ id: 'unsafe', paths: [unsafe] }, { id: 'file', paths: ['docs/a.md'] }]), [['unsafe'], ['file']], unsafe);
+  }
+});
+
+test('scopes with distinct prefixes and dotted names still share a wave', () => {
+  const paths = ['src/a.ts', 'lib/src/a.ts', '.src/a.ts', '..src/a.ts', 'src./a.ts'];
+  assert.deepEqual(waveIds(paths.map((path) => ({ id: path, paths: [path] }))), [paths]);
+});
+
 test('a directory without a trailing slash conflicts with a file inside it', () => {
   assert.deepEqual(waveIds([{ id: 'dir', paths: ['src/core'] }, { id: 'file', paths: ['src/core/landing.ts'] }]), [['dir'], ['file']]);
   assert.deepEqual(waveIds([{ id: 'file', paths: ['src/core/landing.ts'] }, { id: 'dir', paths: ['src/core'] }]), [['file'], ['dir']]);
@@ -82,4 +100,112 @@ test('unknown, self, and cyclic dependencies throw', () => {
   assert.throws(() => partitionTaskWaves([{ id: 'a', dependsOn: ['missing'] }]), /unknown task: missing/);
   assert.throws(() => partitionTaskWaves([{ id: 'a', dependsOn: ['a'] }]), /depends on itself/);
   assert.throws(() => partitionTaskWaves([{ id: 'a', dependsOn: ['b'] }, { id: 'b', dependsOn: ['a'] }]), /cycle/);
+});
+
+test('shared features and resources split otherwise disjoint tasks', () => {
+  assert.deepEqual(waveIds([
+    { id: 'a', paths: ['src/a.ts'], features: ['auth'] },
+    { id: 'b', paths: ['src/b.ts'], features: ['auth'] },
+    { id: 'c', paths: ['src/c.ts'], resources: ['port:3000'] },
+    { id: 'd', paths: ['src/d.ts'], resources: ['port:3000'] },
+    { id: 'e', paths: ['src/e.ts'], resources: ['db:main'] },
+  ]), [['a', 'c', 'e'], ['b', 'd']]);
+});
+
+test('a feature id does not collide with an equal resource id', () => {
+  assert.deepEqual(waveIds([
+    { id: 'a', paths: ['src/a.ts'], features: ['db:main'] },
+    { id: 'b', paths: ['src/b.ts'], resources: ['db:main'] },
+  ]), [['a', 'b']]);
+});
+
+test('blank features and resources throw', () => {
+  assert.throws(() => partitionTaskWaves([{ id: 'a', features: [' '] }]), /blank feature or resource/);
+  assert.throws(() => partitionTaskWaves([{ id: 'a', resources: [''] }]), /blank feature or resource/);
+});
+
+function lcg(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
+}
+
+test('generated task graphs keep dependencies ordered and conflicting tasks apart', () => {
+  const pathPool = ['src/a.ts', 'src/core/', 'src/core/x.ts', 'src/b.ts', 'lib', 'lib/y.ts'];
+  const featurePool = ['f1', 'f2', 'f3'];
+  const resourcePool = ['port:3000', 'port:3001', 'db:main'];
+  for (let seed = 1; seed <= 300; seed++) {
+    const random = lcg(seed);
+    const pick = (pool: readonly string[]) => pool.filter(() => random() < 0.25);
+    const count = 1 + Math.floor(random() * 8);
+    const tasks: WaveTaskInput[] = Array.from({ length: count }, (_, index) => ({
+      id: `t${index}`,
+      ...(random() < 0.85 ? { paths: pick(pathPool) } : {}),
+      features: pick(featurePool),
+      resources: pick(resourcePool),
+      dependsOn: Array.from({ length: index }, (_, earlier) => `t${earlier}`).filter(() => random() < 0.3),
+    }));
+    const shuffled = [...tasks].sort(() => random() - 0.5);
+    const waves = partitionTaskWaves(shuffled);
+    const waveOf = new Map(waves.flatMap((wave) => wave.tasks.map((task) => [task.id, wave.waveIndex] as const)));
+    assert.equal(waveOf.size, tasks.length, `seed ${seed}: every task scheduled once`);
+    assert.deepEqual(partitionTaskWaves(shuffled).map((wave) => wave.tasks.map((task) => task.id)), waves.map((wave) => wave.tasks.map((task) => task.id)));
+    for (const task of tasks) {
+      for (const dependency of task.dependsOn ?? []) assert.ok((waveOf.get(dependency) ?? 99) < (waveOf.get(task.id) ?? -1), `seed ${seed}: ${dependency} before ${task.id}`);
+    }
+    for (const wave of waves) {
+      const { tasks: members } = wave;
+      for (const [index, left] of members.entries()) {
+        for (const right of members.slice(index + 1)) {
+          const label = `seed ${seed}: ${left.id}/${right.id} in wave ${wave.waveIndex}`;
+          assert.ok((left.paths ?? []).length > 0 && (right.paths ?? []).length > 0, `${label} must be scoped`);
+          assert.ok(!(left.features ?? []).some((feature) => (right.features ?? []).includes(feature)), `${label} share a feature`);
+          assert.ok(!(left.resources ?? []).some((resource) => (right.resources ?? []).includes(resource)), `${label} share a resource`);
+          const trim = (path: string) => path.replace(/\/$/, '');
+          const clash = (left.paths ?? []).map(trim).some((a) => (right.paths ?? []).map(trim).some((b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)));
+          assert.ok(!clash, `${label} overlap paths`);
+        }
+      }
+    }
+  }
+});
+
+test('respelling a generated path never changes what it conflicts with', () => {
+  const pool = ['src', 'src/a.ts', 'src/core', 'src/core/a.ts', 'src-extra/a.ts', 'lib/src/a.ts'];
+  const joins = ['/', '//', '/./', '\\', '\\.\\'];
+  for (let seed = 1; seed <= 300; seed++) {
+    const random = lcg(seed);
+    const any = (values: readonly string[]) => values[Math.floor(random() * values.length)] ?? '';
+    const respell = (path: string) => `${any(['', './', '././'])}${path.split('/').reduce((spelled, segment) => `${spelled}${any(joins)}${segment}`)}${any(['', '/', '/.'])}`;
+    const left = any(pool);
+    const right = any(pool);
+    const overlap = left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+    const spellings = [respell(left), respell(right)];
+    const waves = partitionTaskWaves(spellings.map((path, index) => ({ id: `t${index}`, paths: [path] })));
+    assert.equal(waves.length, overlap ? 2 : 1, `seed ${seed}: ${spellings.join(' and ')}`);
+  }
+});
+
+test('paths that differ only in case or Unicode form never share a wave', () => {
+  const aliases: readonly (readonly [string, string])[] = [
+    ['tracked.txt', 'TRACKED.txt'],
+    ['docs/café.md', 'docs/café.md'],
+    ['docs/CAFÉ.md', 'docs/café.md'],
+    ['Src/Core', 'src/core/a.ts'],
+    ['src/core/a.ts', 'SRC/'],
+  ];
+  for (const [left, right] of aliases) {
+    const tasks = [{ id: 'left', paths: [left] }, { id: 'right', paths: [right] }];
+    assert.deepEqual(waveIds(tasks), [['left'], ['right']], `${left} and ${right}`);
+    assert.deepEqual(partitionTaskWaves(tasks).flatMap((wave) => wave.tasks), tasks);
+  }
+});
+
+test('case folding leaves distinct siblings and differently cased features or resources in one wave', () => {
+  assert.deepEqual(waveIds([
+    { id: 'core', paths: ['src/Core'], features: ['Auth'], resources: ['db:Main'] },
+    { id: 'extra', paths: ['SRC/core-extra/a.ts'], features: ['auth'], resources: ['db:main'] },
+  ]), [['core', 'extra']]);
 });
