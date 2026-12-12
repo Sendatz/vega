@@ -49,7 +49,10 @@ function sourceEnvironment(): NodeJS.ProcessEnv {
 
 function isolatedEnvironment(): NodeJS.ProcessEnv {
   const inherited = Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'));
-  return { ...Object.fromEntries(inherited), ...readOnly, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  return {
+    ...Object.fromEntries(inherited), ...readOnly, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.attributesFile', GIT_CONFIG_VALUE_0: '/dev/null',
+  };
 }
 
 async function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[]): Promise<string> {
