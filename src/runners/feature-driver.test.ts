@@ -672,3 +672,47 @@ test('no subprocess sees either oracle in either operation', async () => {
   assert.equal(before.features[0]?.reproduced, true, JSON.stringify(before.features[0]?.reasons));
   assert.equal(after.status, 'pass', JSON.stringify(after.features[0]?.reasons));
 });
+
+test('a start command that asks to daemonize is refused before any step launches', async () => {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'svega-feature-daemon-'));
+  const marker = join(dir, 'launched');
+  const touch = `touch ${JSON.stringify(marker)}`;
+  const requests = [
+    'true --detach', 'true --daemonize', 'true --daemonize yes', 'true --detach=true', 'true "--detach"',
+    'setsid true', 'nohup true &', 'FOO=1 exec /usr/bin/nohup true', 'env A=b setsid -f true',
+  ];
+  try {
+    for (const request of requests) {
+      for (const teardown of [touch, `${touch}; exit 7`]) {
+        const { report, evidence } = await runOne({
+          id: 'd', kind: 'api', start: `${touch}; ${request}`, diagnose: touch, exercise: touch, teardown,
+        });
+        assert.equal(report.status, 'fail', request);
+        assert.equal(evidence?.status, 'blocked', request);
+        assert.match(evidence?.reasons.join('\n') ?? '', /run the service in the foreground/, request);
+        assert.deepEqual(evidence?.steps, {}, request);
+        assert.equal(evidence?.workdir, undefined, request);
+        assert.equal(existsSync(marker), false, request);
+      }
+    }
+    const before = await baselineOf({ start: `${touch}; true --detach` });
+    assert.equal(before.evidence?.status, 'blocked');
+    assert.equal('reproduced' in (before.evidence ?? {}), false);
+    assert.equal(existsSync(marker), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('foreground start commands that only mention or disable daemonization still run', async () => {
+  const starts = [
+    `${mode('serve')} --daemonize no`,
+    `${mode('serve')} --detach=false`,
+    `echo "pass --detach to setsid or nohup"; ${mode('serve')}`,
+    `echo nohup setsid; ${mode('serve')} # never --daemonize`,
+  ];
+  for (const start of starts) {
+    const { evidence } = await runOne({ ...web, id: 'd', start, exercise: mode('cli'), evidenceGlob: [] });
+    assert.equal(evidence?.status, 'pass', `${start} ${JSON.stringify(evidence?.reasons)}`);
+  }
+});
