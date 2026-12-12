@@ -94,6 +94,11 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
   const { runId, jobId, attempt, costUsd } = measured;
   const matches = (await readModelRunSamples(filePath))
     .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
+  const facts = ({ targetId, model, passed, escalatedFromTargetId }: ModelRunSample) =>
+    JSON.stringify([targetId, model, passed, escalatedFromTargetId]);
+  if (new Set(matches.map(facts)).size > 1) {
+    throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} is ambiguous: its rows disagree`);
+  }
   if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
     throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} already has a different cost`);
   }
