@@ -19,6 +19,7 @@ type NamesFile = (name: string) => boolean;
 
 const MAX_FILE_PROBES = 256;
 const MAX_SYMLINK_HOPS = 8;
+const MAX_SPLIT_NAME_LENGTH = 4096;
 
 interface CompleteCounts {
   readonly total: number;
@@ -174,6 +175,19 @@ function tapPassingPoint(lines: readonly string[], index: number, namesFile: Nam
     : () => false);
 }
 
+// Node prints a line feed in a file name as is, so the label of its load can end on a later line.
+function namesSplitFile(lines: readonly string[], index: number, text: string, namesFile: NamesFile): boolean {
+  let label = text;
+  for (let next = index + 1; next < lines.length && label.length <= MAX_SPLIT_NAME_LENGTH; next += 1) {
+    const line = lines[next] ?? '';
+    if (/^\s*[▶✔✖﹣ℹ] /.test(line)) return false;
+    const end = /^(.*) \(\d+(?:\.\d+)?ms\)$/.exec(line);
+    if (end !== null && namesReportedFile(namesFile, `${label}\n${end[1] ?? ''}`)) return true;
+    label = `${label}\n${line}`;
+  }
+  return false;
+}
+
 function specPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
   const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
   if (match === null) return undefined;
@@ -181,6 +195,7 @@ function specPassingPoint(lines: readonly string[], index: number, namesFile: Na
   const record = /^(.*) \(\d+(?:\.\d+)?ms\)( #.*)?$/.exec(text);
   if (record === null) return undefined;
   const [, title = '', directive] = record;
+  if (indent === '' && namesSplitFile(lines, index, text, namesFile)) return 'file-load';
   const name = `${title}${directive ?? ''}`;
   const namesTopLevelFile = indent === '' ? (entry: string) => namesReportedFile(namesFile, entry) : () => false;
   if (directive === undefined && namesTopLevelFile(name)) return 'file-load';
