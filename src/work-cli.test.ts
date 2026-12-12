@@ -1274,3 +1274,61 @@ test('task run-checks needs a test report before a passing-base command can cove
     "process.exit(require('node:fs').readFileSync('app.js', 'utf8').includes('= 3') ? 0 : 1)");
   assert.equal(fixed.stage, 'checks-passed', fixed.reason);
 });
+
+test('task run-checks counts a declared static validator only for documentation-only changes', async (t) => {
+  const fx = makeFixture(t, {
+    'README.md': '# Fixture\n',
+    'notes.txt': 'notes\n',
+    'AGENTS.md': '# Rules\n',
+    'app.js': '#!/usr/bin/env node\nexport const value = 1;\n',
+  });
+  const offlineEnv = envWithoutGh(fx.env, fx.root);
+  const packDir = join(fx.root, 'docs-validator-pack');
+  mkdirSync(packDir, { recursive: true });
+  writeFileSync(join(packDir, 'heading.mjs'), `import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+assert.ok(readFileSync('README.md', 'utf8').startsWith('#'));
+`);
+  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
+    version: 1,
+    id: 'docs-validator',
+    name: 'docs-validator',
+    scope: 'project',
+    checks: [{ id: 'readme-heading', command: 'node "${packDir}/heading.mjs"', parser: 'exit-code', evidence: 'static' }],
+  }));
+  const registered = await fx.run(['pack', 'register', packDir, '--trust'], { env: offlineEnv });
+  assert.equal(registered.code, 0, registered.stderr);
+
+  const runScenario = async (title: string, change: (worktree: string) => void) => {
+    const added = await fx.run(['task', 'add', title, '--change', '--owner', 'ana', '--json'], { env: offlineEnv });
+    assert.equal(added.code, 0, added.stderr);
+    const { item } = JSON.parse(added.stdout) as { item: { id: string; binding: { worktreeRoot: string } } };
+    change(item.binding.worktreeRoot);
+    fx.git(item.binding.worktreeRoot, 'add', '--all');
+    fx.git(item.binding.worktreeRoot, 'commit', '--allow-empty', '-m', title);
+    const checked = await fx.run(['task', 'run-checks', item.id, '--json'], { env: offlineEnv });
+    const report = JSON.parse(checked.stdout) as { item: { stage: string }; outcome: { reason?: string } };
+    return { stage: report.item.stage, reason: report.outcome.reason ?? '' };
+  };
+  const edit = (...files: readonly string[]) => (worktree: string) => {
+    for (const file of files) {
+      writeFileSync(join(worktree, file), file.endsWith('.js') ? 'export const value = 2;\n' : '# Updated\n');
+    }
+  };
+
+  const readme = await runScenario('Readme only', edit('README.md'));
+  assert.equal(readme.stage, 'checks-passed', readme.reason);
+
+  for (const [title, change] of [
+    ['Plain notes', edit('notes.txt')],
+    ['Agent rules', edit('AGENTS.md')],
+    ['Code only', edit('app.js')],
+    ['Mixed paths', edit('README.md', 'app.js')],
+    ['Code renamed to readme', (worktree: string) => { fx.git(worktree, 'mv', '-f', 'app.js', 'README.md'); }],
+    ['Empty change', edit()],
+  ] as const) {
+    const result = await runScenario(title, change);
+    assert.equal(result.stage, 'in-progress', title);
+    assert.match(result.reason, /Nothing exercised this change/, title);
+  }
+});

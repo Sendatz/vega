@@ -375,10 +375,13 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     };
   }
 
-  const passedOnBase = 'repro' in options.item && options.item.repro.expectation === 'pass';
-  const needsReport = passedOnBase && !isDocumentationOnly(changedFiles);
+  const documentationOnly = isDocumentationOnly(changedFiles);
+  const needsReport = 'repro' in options.item && options.item.repro.expectation === 'pass' && !documentationOnly;
+  const validatedDocumentation = documentationOnly && report.checks.some((check) =>
+    check.tool === 'custom' && check.evidence === 'static' && check.status === 'pass' && check.execution === 'success');
   const hasExercisingCheck =
     (testResult !== undefined && testResult.execution.status === 'success')
+    || validatedDocumentation
     || (reproResult !== undefined
       && reproExercises(reproResult, reproResult.stdout?.toString('utf8') ?? '', reproResult.stderr?.toString('utf8') ?? '', needsReport))
     || report.checks.some((check) =>
