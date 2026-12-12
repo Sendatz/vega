@@ -407,10 +407,11 @@ function collectFacts(file: string, text: string, files: ReadonlySet<string>): F
   }
 
   const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node) && node.arguments.length === 1) {
-      const argument = node.arguments[0];
+    if (ts.isCallExpression(node)) {
+      const [argument] = node.arguments;
       const dynamic = node.expression.kind === ts.SyntaxKind.ImportKeyword
-        || (ts.isIdentifier(node.expression) && node.expression.text === 'require');
+        ? node.arguments.length <= 2
+        : ts.isIdentifier(node.expression) && node.expression.text === 'require' && node.arguments.length === 1;
       if (dynamic && argument !== undefined && ts.isStringLiteralLike(argument)) addDependency(argument.text, node, [], true);
     }
     if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {

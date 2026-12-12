@@ -262,3 +262,18 @@ test('a retired name is blocked through wildcard public reexports and the adjace
   assert.deepEqual(retired.migrationPreview.map((edit) => [edit.oldText, edit.newText]), [['legacy as read', 'modern as read']]);
   assert.deepEqual(audit('modern').findings, []);
 });
+
+test('a dynamic import with options is the same edge as without them', () => {
+  const policy = parseArchitecturePolicy(policyInput);
+  const edges = (file: string, text: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/core/data.ts', 'export const data = 1;\n'],
+    ['src/ui/view.ts', 'export const view = 1;\n'],
+    [file, text],
+  ]), policy).findings.map((finding) => [finding.ruleId, finding.file, finding.line]);
+
+  assert.deepEqual(edges('src/core/load.ts', "export const load = () => import('../ui/view.js', {});\n"), [
+    ['architecture/forbidden-edge', 'src/core/load.ts', 1],
+  ]);
+  assert.deepEqual(edges('src/core/load.ts', "export const load = () => import('./data.js', {});\n"), []);
+  assert.deepEqual(edges('src/core/load.ts', "export const load = () => require('../ui/view.js', {});\n"), []);
+});
