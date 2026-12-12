@@ -43,6 +43,7 @@ type TapCountKey = 'tests' | 'pass' | 'fail' | 'cancelled' | 'skipped' | 'todo';
 
 interface TapDraft {
   readonly tests?: number;
+  readonly suites?: number;
   readonly pass?: number;
   readonly fail?: number;
   readonly cancelled?: number;
@@ -184,24 +185,26 @@ function specPassingPoint(lines: readonly string[], index: number, namesFile: Na
 }
 
 // The spec reporter repeats a suite's name on its closing line, which reads like a passing point.
-function withoutSpecSuiteClosers(lines: readonly string[]): readonly string[] {
+function specCloserIndexes(lines: readonly string[]): ReadonlySet<number> {
   const open: { readonly indent: number; readonly name: string; hasChild: boolean }[] = [];
-  return lines.map((line) => {
+  const closers = new Set<number>();
+  lines.forEach((line, index) => {
     const match = /^(\s*)([▶✔✖﹣]) (.+)$/.exec(line);
-    if (match === null) return line;
+    if (match === null) return;
     const [, spaces = '', symbol = '', text = ''] = match;
     const indent = spaces.length;
     const top = open.at(-1);
     if (top !== undefined && indent > top.indent) top.hasChild = true;
     if (symbol === '▶') {
       open.push({ indent, name: text, hasChild: false });
-      return line;
+      return;
     }
     const name = text.replace(/ \([^()]*ms\)(?: #.*)?$/, '');
-    if (top?.hasChild !== true || top.indent !== indent || top.name !== name) return line;
+    if (top?.hasChild !== true || top.indent !== indent || top.name !== name) return;
     open.pop();
-    return '';
+    closers.add(index);
   });
+  return closers;
 }
 
 function parseNodeCountReports(
@@ -214,27 +217,37 @@ function parseNodeCountReports(
   const marker = format === 'tap' ? '#' : 'ℹ';
   const countLine = new RegExp(`^${marker}\\s+(tests|pass|fail|cancelled|skipped|todo)\\s+(\\d+)\\s*$`);
   const invalidCountLine = new RegExp(`^${marker}\\s+(tests|suites|pass|fail|cancelled|skipped|todo)(?:\\s+.*)?\\s*$`);
-  const suiteLine = new RegExp(`^${marker}\\s+suites\\s+\\d+\\s*$`);
+  const suiteLine = new RegExp(`^${marker}\\s+suites\\s+(\\d+)\\s*$`);
   const reports: ExecutionReport[] = [];
   let malformed = false;
   let draft: TapDraft | undefined;
   let namedPass = false;
+  let closerPass = false;
   let fileLoads = 0;
   const finishDraft = () => {
     if (draft === undefined) return;
     const complete = completeTapCounts(draft);
     if (complete === undefined) malformed = true;
-    else reports.push({ format, counts: complete, positiveProof: namedPass && complete.passed > fileLoads });
+    else {
+      // Without suites, a spec closing line can only belong to a parent test.
+      const executed = namedPass || (closerPass && draft.suites === 0);
+      reports.push({ format, counts: complete, positiveProof: executed && complete.passed > fileLoads });
+    }
     draft = undefined;
     namedPass = false;
+    closerPass = false;
     fileLoads = 0;
   };
   const pointAt = format === 'tap' ? tapPassingPoint : specPassingPoint;
-  const lines = format === 'tap' ? output.split('\n') : withoutSpecSuiteClosers(output.split('\n'));
+  const lines = output.split('\n');
+  const closers = format === 'tap' ? new Set<number>() : specCloserIndexes(lines);
   for (const [index, line] of lines.entries()) {
     const match = countLine.exec(line);
     if (match === null) {
-      if (suiteLine.test(line)) {
+      const suites = integer(suiteLine.exec(line)?.[1]);
+      if (suites !== undefined) {
+        if (draft?.suites !== undefined) malformed = true;
+        if (draft !== undefined) draft = { ...draft, suites };
         continue;
       }
       if (invalidCountLine.test(line)) {
@@ -242,7 +255,8 @@ function parseNodeCountReports(
         draft = undefined;
       } else if (draft !== undefined) finishDraft();
       const point = pointAt(lines, index, namesFile);
-      if (point === 'test') namedPass = true;
+      if (closers.has(index)) closerPass ||= point === 'test';
+      else if (point === 'test') namedPass = true;
       else if (point === 'file-load') fileLoads += 1;
       continue;
     }
