@@ -655,12 +655,16 @@ test('G8b the stale diagnostic never comes from a task review that does not matc
   assert.deepEqual(task.spawns(), []);
 });
 
-test('G8b a numeric review of another revision still refuses unless it is strictly earlier than the task review', async (t) => {
-  const task = await fixture(t);
+test('G8b a numeric review of trunk with an empty delta still refuses whenever it was recorded', async (t) => {
+  const task = await fixture(t, { review: false });
+  git(task.repo, 'checkout', '-q', 'main');
+  await task.review();
+  git(task.repo, 'checkout', '-q', 'feature');
   const { env } = await trackTaskReviews(task, ['task-1']);
   const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   const ledger = join(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }), 'verdicts.json');
   const records = JSON.parse(readFileSync(ledger, 'utf8')) as VerdictRecord[];
+  assert.equal(records.find(({ prRef }) => prRef === '7')?.patchId, 'empty');
   const taskTime = records.find(({ prRef }) => prRef === 'work:task-1')?.recordedAt ?? '';
   const refused = async (label: string) => {
     for (const args of [verify, enforce]) {
@@ -671,16 +675,45 @@ test('G8b a numeric review of another revision still refuses unless it is strict
     assert.deepEqual(task.spawns(), [], label);
   };
 
+  await refused('earlier time');
   for (const [label, recordedAt] of [['equal time', taskTime], ['unreadable time', 'unknown']] as const) {
     writeFileSync(ledger, JSON.stringify(records.map((record) => record.prRef === '7' ? { ...record, recordedAt } : record)));
     await refused(label);
   }
   writeFileSync(ledger, JSON.stringify(records));
 
+  git(task.repo, 'checkout', '-q', 'main');
+  await task.review();
+  git(task.repo, 'checkout', '-q', 'feature');
+  await refused('newer review of trunk');
+});
+
+test('G8b a numeric review of another nonempty revision recorded after the task review does not mask it', async (t) => {
+  const task = await fixture(t);
+  const { env } = await trackTaskReviews(task, ['task-1']);
   git(task.repo, 'checkout', '-q', 'HEAD~1');
   await task.review();
   git(task.repo, 'checkout', '-q', 'feature');
-  await refused('newer review of the earlier revision');
+
+  const issued = await task.report(verify, env);
+  assert.deepEqual([issued.code, issued.prRef, issued.reasons], [0, 'work:task-1', []]);
+  const checked = await task.report(enforce, env);
+  assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, 'work:task-1']);
+});
+
+test('G8b a numeric review from before a rebase does not mask the task review of the rebased head', async (t) => {
+  const task = await fixture(t);
+  git(task.repo, 'checkout', '-q', 'main');
+  writeFiles(task.repo, { 'README.md': 'trunk advanced\n' });
+  git(task.repo, 'commit', '-q', '-am', 'advance trunk');
+  git(task.repo, 'checkout', '-q', 'feature');
+  git(task.repo, 'rebase', '-q', 'main');
+  const { env } = await trackTaskReviews(task, ['task-1']);
+
+  const issued = await task.report(verify, env);
+  assert.deepEqual([issued.code, issued.prRef, issued.reasons], [0, 'work:task-1', []]);
+  const checked = await task.report(enforce, env);
+  assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, 'work:task-1']);
 });
 
 test('G8c check-features exits nonzero for a bad explicit revision even in shadow mode', async (t) => {
