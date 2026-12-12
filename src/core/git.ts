@@ -3,11 +3,14 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChangedScope, LineRange } from '../types.js';
+import { withoutReceiptSigningKeys } from './signing-env.js';
 
 const execFileAsync = promisify(execFile);
 
 export async function execGit(cwd: string, args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 64 * 1024 * 1024 });
+  const { stdout } = await execFileAsync('git', args, {
+    cwd, env: withoutReceiptSigningKeys(process.env), maxBuffer: 64 * 1024 * 1024,
+  });
   return stdout;
 }
 

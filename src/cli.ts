@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -37,6 +37,7 @@ import {
   verifierCredentials, type ReviewedCandidate, type VerifierCredentials,
 } from './cli-features.js';
 import { checkVerifiedCandidate, issueVerifiedCandidate } from './runners/verified-candidate.js';
+import { recheckLandedFeatures, type LandedPolicy, type LandedRecheck } from './runners/post-merge-recheck.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
@@ -51,7 +52,8 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
-import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
+import { listAutomationHolds, recordAutomationHold, resolveAutomationHold, type AutomationHold } from './core/automation-hold.js';
+import { assessLandedChecks, evaluatePostMergeWatch, planLandedHolds, type LandedHold, type PostMergeCheckRun } from './core/post-merge-watch.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
@@ -146,6 +148,8 @@ const prOptions = { pr: option, base: option, head: option };
 const prFeatureActions: Readonly<Record<string, ParseArgsOptionsConfig>> = {
   'verify-features': { ...prOptions, trunk: option, by: option },
   'check-features': { ...prOptions, trunk: option, mode: option },
+  'list-holds': {},
+  'resolve-hold': { id: repeated, by: option, reason: option },
 };
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
 type CommandGroup = 'setup' | 'repository' | 'checks' | 'tasks' | 'automation' | 'advanced';
@@ -411,7 +415,9 @@ const commands = {
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--risk-auto] [--auto-merge]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--risk-auto] [--dry-run]\n'
-      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
+      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features [--record-holds]] [--json]\n'
+      + '       svega pr list-holds [--json]\n'
+      + '       svega pr resolve-hold --id <holdId> --by <operator> --reason <text> [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -420,7 +426,7 @@ const commands = {
       by: option, reason: option, proof: option,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
-      'expected-check': repeated, 'release-check': repeated,
+      'expected-check': repeated, 'release-check': repeated, 'recheck-features': flag, 'record-holds': flag,
     },
     summary: 'Record and check PR reviews, rule-change approvals and merges.',
     group: 'advanced',
@@ -821,7 +827,7 @@ function packResolverOptions(args: Invocation, worktreeRoot: string) {
   return { cachePacksDir: join(resolveCacheRoot(args.env), 'packs'), worktreeRoot, env: args.env };
 }
 
-async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string) {
+async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string, identityRoot?: string) {
   const root = await repoRoot(cwd);
   await assertOutsideWorktree(root, ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json']
     .map((file) => join(args.configDir, file)));
@@ -831,13 +837,13 @@ async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: strin
     loadTrustStore(join(args.configDir, 'trust.json')),
     loadProjectScopeConfig(join(args.configDir, 'projects.json')),
     readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
-    execGit(root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
+    execGit(identityRoot ?? root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
   ]);
   const overlay = raw === undefined ? undefined : parseRepoOverlayConfig(raw, join(root, '.svega.json'));
   const packageName = isRecord(manifest) && typeof manifest.name === 'string' ? manifest.name : undefined;
-  const identity = repoIdentity({ root, remoteUrl: remote, ...(packageName === undefined ? {} : { packageName }) });
+  const identity = repoIdentity({ root: identityRoot ?? root, remoteUrl: remote, ...(packageName === undefined ? {} : { packageName }) });
   const scope = matchWorkspaceScope({
-    cwd: root, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
+    cwd: identityRoot ?? root, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
     ...(packageName === undefined ? {} : { packageName }),
   });
   const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(root);
@@ -860,7 +866,10 @@ async function missionPackRegistration(registration: PackRegistration, repoRoot:
 }
 
 async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof repository>>, files?: readonly string[],
-  mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean },
+  mission?: {
+    readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean;
+    readonly register?: typeof missionPackRegistration;
+  },
   readOnly = false) {
   const { root, global, overlay, stack, name, org, dependencies } = repo;
   const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
@@ -877,7 +886,8 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
   const resolved = await Promise.all([...registrations, ...local].map(async (registration) => {
     const repoLocal = !registeredIds.has(registration.id);
     if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
-    const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
+    const source = mission === undefined || repoLocal ? registration
+      : await (mission.register ?? missionPackRegistration)(registration, mission.source.root);
     const directory = mission?.forPreparation && repoLocal ? await readWorktreeDirectoryPack(source.source, root) : undefined;
     const resolved = directory ?? await (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions));
     return { ...resolved, registration, repoLocal };
@@ -2273,6 +2283,7 @@ function quoteShellArg(value: string): string {
 
 function executableOriginTrust(
   origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root,
+  isRepositoryPack = (path: string) => isInside(sourceRoot, realpathSync(path)),
 ): OriginTrust {
   if (origin.source === 'repo:overlay') {
     return repo.trust.status === 'trusted' ? { trusted: true } : { trusted: false, fix: 'svega trust approve' };
@@ -2292,13 +2303,14 @@ function executableOriginTrust(
     return repo.trust.status === 'trusted' ? { trusted: true } : { trusted: false, fix: 'svega trust approve' };
   }
   if (parsed.kind !== 'file') return { trusted: true };
-  return !isInside(sourceRoot, realpathSync(parsed.path)) || repo.trust.status === 'trusted'
+  return !isRepositoryPack(parsed.path) || repo.trust.status === 'trusted'
     ? { trusted: true }
     : { trusted: false, fix: 'svega trust approve' };
 }
 
-function isExecutableOriginTrusted(origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root): boolean {
-  return executableOriginTrust(origin, repo, resolved, sourceRoot).trusted;
+function isExecutableOriginTrusted(origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root,
+  isRepositoryPack?: (path: string) => boolean): boolean {
+  return executableOriginTrust(origin, repo, resolved, sourceRoot, isRepositoryPack).trusted;
 }
 
 function readinessExecutables(repo: Repository, resolved: PolicyResolution): readonly ReadinessExecutable[] {
@@ -2987,6 +2999,8 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const releaseChecks = args.list('release-check');
   const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
   if (overlap.length > 0) throw new Error(`--release-check must not repeat --expected-check: ${[...new Set(overlap)].join(', ')}`);
+  if (args.flag('record-holds') && !args.flag('recheck-features')) throw new Error('--record-holds requires --recheck-features.');
+  if (args.flag('recheck-features')) return recheckPostMerge(args, { prNumber, expectedChecks, releaseChecks });
   const cwd = await repoRoot(args.cwd);
   const executor = makeGhExecutor(args.env);
   const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
@@ -3015,6 +3029,182 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   return verdict.status === 'revert-recommended' || verdict.status === 'investigate-release' ? 1 : 0;
 }
 
+interface WatchRequest {
+  readonly prNumber: number;
+  readonly expectedChecks: readonly string[];
+  readonly releaseChecks: readonly string[];
+}
+
+type Gh = (...ghArgs: string[]) => Promise<string>;
+
+type Landing =
+  | { readonly kind: 'open'; readonly state: string }
+  | { readonly kind: 'unknown'; readonly reason: string }
+  | {
+      readonly kind: 'merged'; readonly mergeCommitSha: string;
+      readonly branch: string | undefined; readonly changedFiles: number | undefined;
+    };
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function readLanding(gh: Gh, prNumber: number): Promise<Landing> {
+  try {
+    const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'state,mergeCommit,baseRefName,changedFiles'));
+    if (!isRecord(pr) || typeof pr.state !== 'string') return { kind: 'unknown', reason: 'GitHub returned a malformed pull request.' };
+    if (pr.state === 'OPEN' || pr.state === 'CLOSED') return { kind: 'open', state: pr.state };
+    if (pr.state !== 'MERGED') return { kind: 'unknown', reason: `GitHub returned an unknown pull request state: ${pr.state}` };
+    const oid = isRecord(pr.mergeCommit) ? pr.mergeCommit.oid : undefined;
+    if (typeof oid !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(oid)) {
+      return { kind: 'unknown', reason: 'The pull request is merged but GitHub reports no merge commit.' };
+    }
+    return {
+      kind: 'merged', mergeCommitSha: oid.toLowerCase(),
+      branch: typeof pr.baseRefName === 'string' && pr.baseRefName.trim() !== '' ? pr.baseRefName : undefined,
+      changedFiles: typeof pr.changedFiles === 'number' ? pr.changedFiles : undefined,
+    };
+  } catch (error) {
+    return { kind: 'unknown', reason: `Could not read the pull request: ${errorText(error)}` };
+  }
+}
+
+async function readCheckRuns(
+  gh: Gh, mergeCommitSha: string,
+): Promise<{ readonly checks: readonly PostMergeCheckRun[]; readonly problems: string[] }> {
+  try {
+    const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
+    if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string') throw new Error('GitHub returned a repository without a name');
+    const checks = parseCheckRunPages(await gh(
+      'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${mergeCommitSha}/check-runs`, '--jq', '[.check_runs[] | {name, status, conclusion}]',
+    ));
+    return { checks, problems: [] };
+  } catch (error) {
+    return { checks: [], problems: [`Could not read the check runs: ${errorText(error)}`] };
+  }
+}
+
+async function recheckPostMerge(args: Invocation, { prNumber, expectedChecks, releaseChecks }: WatchRequest): Promise<number> {
+  const cwd = await repoRoot(args.cwd);
+  const executor = makeGhExecutor(withoutReceiptSigningKeys(args.env));
+  const gh: Gh = async (...ghArgs) => (await executor('gh', ghArgs, { cwd })).stdout;
+  const landing = await readLanding(gh, prNumber);
+  if (landing.kind === 'open') {
+    const summary = `PR #${prNumber} is not merged yet (state: ${landing.state}).`;
+    args.print({ prNumber, status: 'pending', summary }, summary);
+    return 0;
+  }
+  if (landing.kind === 'unknown') {
+    const incident = computeConfigHash({ unresolvedPolicyAt: NO_REVISION, prNumber });
+    const recorded = await recordLandedHolds(args, NO_REVISION, incident, [{ featureId: '*', reason: 'missing-proof' }]);
+    args.print(
+      { prNumber, status: 'not-proven', healthy: false, summary: landing.reason, ...recorded },
+      [landing.reason, ...holdLines(recorded)].join('\n'),
+    );
+    return 1;
+  }
+  const { mergeCommitSha, branch, changedFiles } = landing;
+  const { checks, problems } = await readCheckRuns(gh, mergeCommitSha);
+  if (branch === undefined) problems.push('GitHub returned a pull request without a base branch.');
+  const assessed = assessLandedChecks({ checks, expectedChecks, releaseChecks });
+  const ci = problems.length > 0 && assessed.ci.status === 'passed' ? { ...assessed.ci, status: 'not-proven' as const } : assessed.ci;
+  const { release } = assessed;
+  const observed = evaluatePostMergeWatch({
+    mergeCommitSha, prNumber, branch: branch ?? 'unknown', checks, expectedChecks, releaseChecks,
+  });
+  const checksProven = ci.status === 'passed' && (release.status === 'passed' || release.status === 'not-required');
+  const verdict = observed.status === 'healthy' && !checksProven
+    ? { ...observed, status: 'pending' as const, summary: `PR #${prNumber}: required checks are not proven` }
+    : observed;
+  const features = await recheckMergedFeatures(args, mergeCommitSha, changedFiles).catch((error: unknown): LandedRecheck => ({
+    status: 'not-proven', reasons: [errorText(error)], selected: [], regressed: [], unproven: [], unscoped: true,
+  }));
+  const recorded = await recordLandedHolds(args, mergeCommitSha, features.policyDigest, planLandedHolds(ci, release, features));
+  const healthy = verdict.status === 'healthy' && checksProven && features.status === 'passed'
+    && (recorded?.holdErrors.length ?? 0) === 0;
+  const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
+  args.print(
+    { prNumber, mergeCommitSha, branch, healthy, verdict, ci, release, features, problems, ...recorded },
+    [
+      `${verdict.summary}${revert}`, `CI: ${ci.status}`, `Release: ${release.status}`, `Features: ${features.status}`,
+      ...problems, ...features.reasons, ...holdLines(recorded),
+    ].join('\n'),
+  );
+  return healthy ? 0 : 1;
+}
+
+const NO_REVISION = '0'.repeat(40);
+
+interface RecordedHolds {
+  readonly holds: readonly AutomationHold[];
+  readonly holdErrors: readonly string[];
+}
+
+async function recordLandedHolds(
+  args: Invocation, revision: string, policyDigest: string | undefined, planned: readonly LandedHold[],
+): Promise<RecordedHolds | undefined> {
+  if (!args.flag('record-holds')) return undefined;
+  const directory = automationHoldDir((await autopilotState(args)).evidenceDir);
+  const holds: AutomationHold[] = [];
+  const holdErrors: string[] = [];
+  for (const { featureId, reason } of planned) {
+    try {
+      holds.push(await recordAutomationHold(directory, {
+        featureId, reason, revision, policyDigest: policyDigest ?? computeConfigHash({ unresolvedPolicyAt: revision }),
+      }));
+    } catch (error) {
+      holdErrors.push(`${featureId}: ${errorText(error)}`);
+    }
+  }
+  await listAutomationHolds(directory).catch((error: unknown) => holdErrors.push(errorText(error)));
+  return { holds, holdErrors };
+}
+
+function holdLines(recorded: RecordedHolds | undefined): readonly string[] {
+  if (recorded === undefined) return [];
+  return [...recorded.holds.map(({ featureId, reason, id }) => `Held ${featureId} (${reason}): ${id}`), ...recorded.holdErrors];
+}
+
+async function recheckMergedFeatures(
+  args: Invocation, mergeCommitSha: string, changedFileCount: number | undefined,
+): Promise<LandedRecheck> {
+  const { root, evidenceDir } = await autopilotState(args);
+  const cacheRoot = join(dirname(evidenceDir), 'post-merge');
+  await assertOutsideWorktree(root, cacheRoot);
+  return recheckLandedFeatures({
+    repoRoot: root, cacheRoot, mergeCommitSha, changedFileCount,
+    loadPolicy: (tree) => landedPolicy(args, root, tree),
+  });
+}
+
+function repositoryPackPath(root: string, path: string): string | undefined {
+  if (isInside(root, path)) return relative(root, path);
+  const ancestors = [path];
+  for (let parent = dirname(path); parent !== ancestors[0]; parent = dirname(parent)) ancestors.unshift(parent);
+  const alias = ancestors.find((ancestor) => existsSync(ancestor) && realpathSync(ancestor) === root);
+  return alias === undefined ? undefined : relative(alias, path);
+}
+
+async function landedPackRegistration(registration: PackRegistration, root: string): Promise<PackRegistration> {
+  const parsed = parsePackSource(registration.source, root);
+  const path = parsed.kind === 'file' ? repositoryPackPath(root, parsed.path) : undefined;
+  return path === undefined ? missionPackRegistration(registration, root) : { ...registration, source: `./${path}` };
+}
+
+async function landedPolicy(args: Invocation, root: string, tree: string): Promise<LandedPolicy> {
+  const repo = await repository(args, tree, root, root);
+  const source = { root, name: repo.name, org: repo.org };
+  const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation: false, register: landedPackRegistration });
+  const stable = resolved.entries.map((entry) => entry.packDir !== undefined && isInside(repo.root, entry.packDir)
+    ? { ...entry, packDir: join(root, relative(repo.root, entry.packDir)) } : entry);
+  return {
+    featureMap: resolved.policy.verify?.featureMap ?? [], drivers: resolved.policy.verify?.drivers ?? [],
+    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved, root,
+      (path) => repositoryPackPath(root, path) !== undefined || isInside(root, realpathSync(path))),
+    policyDigest: computeConfigHash(mergeResolvedPolicy(stable, resolved.policy.policyPreset)),
+  };
+}
+
 function exportRuleset(args: Invocation): number {
   const branches = args.list('branch');
   const approvals = args.value('required-approvals');
@@ -3025,6 +3215,31 @@ function exportRuleset(args: Invocation): number {
     requiredApprovals: approvals === undefined ? 1 : integer(approvals, '--required-approvals'),
   });
   args.print(config, JSON.stringify(config, null, 2));
+  return 0;
+}
+
+async function holdDirectory(args: Invocation): Promise<string> {
+  if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
+  return automationHoldDir((await autopilotState(args)).evidenceDir);
+}
+
+async function listHolds(args: Invocation): Promise<number> {
+  const holds = await listAutomationHolds(await holdDirectory(args));
+  args.print({ holds }, holds.map(({ id, featureId, reason, revision }) => `${id} ${featureId} ${reason} ${revision}`).join('\n')
+    || 'No active automation holds.');
+  return 0;
+}
+
+async function resolveHold(args: Invocation): Promise<number> {
+  const directory = await holdDirectory(args);
+  const [id, ...others] = args.list('id');
+  if (id === undefined || others.length > 0) throw new Error('resolve-hold takes exactly one --id.');
+  const operator = required(args.value('by'), '--by').trim();
+  const reason = required(args.value('reason'), '--reason');
+  const roots = (args.env.SVEGA_AUTHORIZED_ROOTS ?? '').split(',').map((entry) => entry.trim()).filter(Boolean);
+  if (!roots.includes(operator)) throw new Error(`${operator} is not an authorized operator in SVEGA_AUTHORIZED_ROOTS.`);
+  await resolveAutomationHold(directory, id, operator, reason);
+  args.print({ id, operator, reason, resolved: true }, `Resolved automation hold ${id}.`);
   return 0;
 }
 
@@ -3185,6 +3400,8 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
   if (action === 'verify-features') return verifyFeatures(args);
   if (action === 'check-features') return checkFeatures(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
+  if (action === 'list-holds') return listHolds(args);
+  if (action === 'resolve-hold') return resolveHold(args);
   return verdict(args);
 }
 
@@ -6494,6 +6711,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       const [action = ''] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
       const own = Object.hasOwn(prFeatureActions, action) ? prFeatureActions[action] : undefined;
       if (own !== undefined) options = { ...globalOptions, ...own };
+      if (action !== 'watch-post-merge') for (const name of ['recheck-features', 'record-holds']) delete options[name];
     }
     if (canonical === 'agents') {
       const [action] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
