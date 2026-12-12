@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -45,7 +45,8 @@ function setup(t: test.TestContext) {
     return JSON.parse(result.stdout) as {
       causes: { id: string; basis: string; confidence: string; count: number; features: string[]; repros: string[]; sourceRefs: string[];
         occurrences: { files: string[] }[];
-        recommendedLevel: string; replay: { verdict: string; basis: string; results: { text: string; verdict: string }[] } }[];
+        recommendedLevel: string; replay: { verdict: string; basis: string; results: { text: string; verdict: string }[] };
+        coverage: { totalOccurrences: number; representedOccurrences: number; uncoveredRefs: string[] } }[];
       mistakeClasses: { id: string; confidence: string }[];
     };
   };
@@ -164,4 +165,106 @@ test('a co-committed passing test and ordinary file are not violating examples',
   assert.equal(cause?.replay.verdict, 'caught');
   assert.deepEqual(cause?.replay.results.map(({ text, verdict }) => [text, verdict]),
     [['db/migrations/001.sql', 'caught'], ['db/migrations/002.sql', 'caught'], ['tests/README.md', 'clean']]);
+});
+
+test('an occurrence the detector cannot replay is uncovered and blocks a caught verdict', (t) => {
+  const { commit, run, trail } = setup(t);
+  commit('docs: correct usage', 'db/README.md');
+  const sql = commit('fix: sql scale\n\nInvariant: invoice.scale\nRepro: case-sql', 'db/migrations/001.sql', 'app/one.ts');
+  const api = commit('fix: api scale\n\nInvariant: invoice.scale\nRepro: case-api', 'api/scale.ts');
+  trail({ jobId: 'api', status: 'failed', invariant: 'invoice.scale', repro: 'case-api', files: ['api/scale.ts'] });
+  const [cause] = run().causes;
+  assert.equal(cause?.replay.verdict, 'inconclusive');
+  assert.deepEqual(cause?.coverage, { totalOccurrences: 2, representedOccurrences: 1, uncoveredRefs: [`git-fix:${api}`] });
+  assert.ok(cause?.sourceRefs.includes(`git-fix:${sql}`));
+  assert.deepEqual(cause?.replay.results.filter(({ verdict }) => verdict === 'caught').map(({ text }) => text), ['db/migrations/001.sql']);
+});
+
+test('refs merged into one occurrence are covered once by any guarded file among them', (t) => {
+  const { commit, run } = setup(t);
+  commit('docs: correct usage', 'db/README.md');
+  commit('fix: api half\n\nInvariant: one.case\nRepro: case-one', 'api/scale.ts');
+  commit('fix: sql half\n\nInvariant: one.case\nRepro: case-one', 'db/migrations/001.sql');
+  commit('fix: again\n\nInvariant: one.case', 'db/migrations/002.sql', 'app/two.ts');
+  const [cause] = run().causes;
+  assert.equal(cause?.replay.verdict, 'caught');
+  assert.deepEqual(cause?.coverage, { totalOccurrences: 2, representedOccurrences: 2, uncoveredRefs: [] });
+});
+
+const cleanResults = (cause: { replay: { results: { text: string; verdict: string }[] } }) =>
+  cause.replay.results.filter(({ verdict }) => verdict === 'clean' || verdict === 'false-positive')
+    .map(({ text, verdict }) => [text, verdict]);
+
+function commitKnownViolations(commit: ReturnType<typeof setup>['commit']): void {
+  commit('fix: one\n\nInvariant: invoice.scale', 'db/migrations/001.sql');
+  commit('fix: two\n\nInvariant: invoice.scale', 'db/migrations/002.sql');
+  commit('fix: three\n\nInvariant: refund.scale', 'db/migrations/003.sql');
+  commit('fix: four\n\nInvariant: refund.scale', 'db/migrations/004.sql');
+  commit('fix: lone invariant\n\nInvariant: lone.case', 'db/migrations/005.sql');
+  commit('fix: unstructured', 'db/migrations/006.sql');
+}
+
+test('a known violation of the same detector is never a correct control', (t) => {
+  const { commit, run } = setup(t);
+  commit('feat: seed data', 'db/seeds/ok.sql');
+  commitKnownViolations(commit);
+  const { causes } = run();
+  assert.deepEqual(causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]), [
+    ['invoice.scale', 'caught', [['db/seeds/ok.sql', 'clean']]],
+    ['refund.scale', 'caught', [['db/seeds/ok.sql', 'clean']]],
+  ]);
+});
+
+test('a cause with no tracked file outside the known violations is inconclusive', (t) => {
+  const { commit, run } = setup(t);
+  commitKnownViolations(commit);
+  const { causes } = run();
+  assert.deepEqual(causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]),
+    [['invoice.scale', 'inconclusive', []], ['refund.scale', 'inconclusive', []]]);
+});
+
+test('a clean file that no correction touched still demonstrates a false positive', (t) => {
+  const { commit, run } = setup(t);
+  commit('feat: approved migration', 'db/migrations/000.sql');
+  commitKnownViolations(commit);
+  const { causes } = run();
+  assert.deepEqual(causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]), [
+    ['invoice.scale', 'false-positive', [['db/migrations/000.sql', 'false-positive']]],
+    ['refund.scale', 'false-positive', [['db/migrations/000.sql', 'false-positive']]],
+  ]);
+});
+
+test('a path co-touched by another detector family stays a candidate control', (t) => {
+  const { commit, run, trail, repo } = setup(t);
+  commit('docs: index', 'docs/index.md');
+  commit('fix: one\n\nInvariant: review.schema', 'db/migrations/a.sql');
+  commit('fix: two\n\nInvariant: review.schema', 'db/migrations/b.sql');
+  renameSync(join(repo, 'db/migrations'), join(repo, 'schema'));
+  symlinkSync('../schema', join(repo, 'db/migrations'));
+  commit('refactor: relocate migrations');
+  const replayed = () => run().causes.map((cause) => [cause.id, cause.replay.verdict, cleanResults(cause)]);
+  const expected = [['review.schema', 'false-positive', [['db/migrations', 'false-positive']]]];
+  assert.deepEqual(replayed(), expected);
+  trail({ jobId: 'once', status: 'failed', invariant: 'unrelated.config', files: ['.env.test', 'db/migrations'] });
+  assert.deepEqual(replayed(), expected);
+});
+
+test('paths co-touched by any record of a mechanical occurrence are never its controls', (t) => {
+  const { commit, run, trail } = setup(t);
+  commit('feat: add tables', 'db/README.md', 'db/migrations/a.sql', 'db/migrations/b.sql');
+  const record = (runId: string, status: string, ...files: string[]) => ({ runId, jobId: 'build', status, files });
+  const wide = record('one', 'gate-fail', 'db/migrations/a.sql', 'db/README.md');
+  const narrow = record('one', 'failed', 'db/migrations/a.sql');
+  const other = record('two', 'failed', 'db/migrations/b.sql');
+  const replayed = (...entries: object[]) => {
+    trail(...entries);
+    const cause = run().causes.find(({ id }) => id === 'evolve/protect/db/migrations');
+    return cause && [cause.count, cause.replay.verdict, cleanResults(cause)];
+  };
+  const orders = [[wide, narrow, other], [narrow, wide, other]];
+  for (const order of orders) assert.deepEqual(replayed(...order), [2, 'inconclusive', []]);
+  const unrelated = record('one', 'rejected', '.env.test', 'db/README.md');
+  assert.deepEqual(replayed(narrow, unrelated, other), [2, 'caught', [['db/README.md', 'clean']]]);
+  commit('docs: clean control', 'db/guide.md');
+  for (const order of orders) assert.deepEqual(replayed(...order), [2, 'caught', [['db/guide.md', 'clean']]]);
 });

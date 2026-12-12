@@ -3,7 +3,8 @@ import { isAbsolute, join, posix, relative, sep } from 'node:path';
 import type { CachePaths, MistakeClass, PolicyPackManifest, ProseAuditFinding, ResolvedPolicySet } from '../types.js';
 import {
   groupByInvariant, nearestCorrectPaths, replayBasis, parseCorrectionTrailers, replayDetectors, sanitizeCorrectionFields, interventionLadder,
-  type CauseConfidence, type CorrectionEvidence, type RecurringCause, type ReplayDetector, type ReplayExample,
+  type CauseConfidence, type CauseOccurrence, type CorrectionEvidence, type RecurringCause, type ReplayCoverage,
+  type ReplayDetector, type ReplayExample,
 } from './correction-evidence.js';
 import { discoverRepoConventions } from './extensions.js';
 import { execGit } from './git.js';
@@ -297,16 +298,33 @@ async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
   }
 }
 
+function replayCoverage(
+  occurrences: readonly CauseOccurrence[], detectors: readonly ReplayDetector[], isViolation: (file: string) => boolean,
+): ReplayCoverage {
+  const replaysSummaries = detectors.some(({ kind }) => kind === 'command');
+  const uncovered = occurrences.filter(({ files }) => !replaysSummaries && !files.some(isViolation));
+  return {
+    totalOccurrences: occurrences.length,
+    representedOccurrences: occurrences.length - uncovered.length,
+    uncoveredRefs: uncovered.map(({ source, ref }) => `${source}:${ref}`).sort(),
+  };
+}
+
 async function buildCauses(
   worktreeRoot: string, evidence: readonly CorrectionEvidence[], minOccurrences: number,
 ): Promise<readonly RecurringCause[]> {
   const tracked = await trackedFiles(worktreeRoot);
+  const corrected = new Set(evidence.flatMap(({ files }) => files));
   const structured = groupByInvariant(evidence, minOccurrences).map((cause) => {
     const entries = evidence.filter(({ invariant }) => invariant === cause.invariant);
     const rules = entries.flatMap(mechanicalRules);
-    return { cause: { ...cause, recommendedLevel: rules[0]?.recommendedLevel ?? cause.recommendedLevel }, entries, rules };
+    return {
+      cause: { ...cause, recommendedLevel: rules[0]?.recommendedLevel ?? cause.recommendedLevel },
+      entries, records: entries, rules,
+    };
   });
-  const fallback = groupMistakes(evidence.filter(({ invariant }) => invariant === undefined), minOccurrences)
+  const unstructured = evidence.filter(({ invariant }) => invariant === undefined);
+  const fallback = groupMistakes(unstructured, minOccurrences)
     .map((mistake) => ({
       cause: {
         id: mistake.suggestedRule.id, basis: mistake.confidence === 'low' ? 'directory-fallback' as const : 'mechanical' as const,
@@ -317,20 +335,30 @@ async function buildCauses(
         replay: { verdict: 'inconclusive' as const, basis: replayBasis, results: [] },
       },
       entries: mistake.evidence,
+      records: unstructured.filter((entry) =>
+        classifyMistake(entry).some(({ suggestedRule }) => suggestedRule.id === mistake.suggestedRule.id)),
       rules: [mistake],
     }));
-  return [...structured, ...fallback].map(({ cause, entries, rules }) => {
-    const touched = new Set(entries.flatMap(({ files }) => files));
+  return [...structured, ...fallback].map(({ cause, entries, records, rules }) => {
+    const touched = new Set(records.flatMap(({ files }) => files));
     const ruleIds = new Set(rules.map(({ suggestedRule }) => suggestedRule.id));
-    const violating = [...touched]
-      .filter((file) => protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id))).sort();
-    const heldOut = tracked.filter((path) => !touched.has(path));
+    const isViolation = (file: string) =>
+      protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id));
+    const violating = [...touched].filter(isViolation).sort();
+    const detectors = detectorsFor(rules);
+    const heldOut = tracked.filter((path) => !touched.has(path) && !(corrected.has(path) && isViolation(path)));
     const examples: ReplayExample[] = [
       ...violating.map((text) => ({ kind: 'path' as const, text, violating: true })),
       ...nearestCorrectPaths(violating, heldOut).map((text) => ({ kind: 'path' as const, text, violating: false })),
       ...entries.map(({ summary }) => ({ kind: 'command' as const, text: summary, violating: true })),
     ];
-    return { ...cause, replay: replayDetectors(detectorsFor(rules), examples) };
+    const coverage = replayCoverage(cause.occurrences, detectors, isViolation);
+    const replay = replayDetectors(detectors, examples);
+    const partial = replay.verdict === 'caught' && coverage.representedOccurrences < coverage.totalOccurrences;
+    return {
+      ...cause, coverage,
+      replay: partial ? { ...replay, verdict: 'inconclusive' as const, reason: 'uncovered occurrences' } : replay,
+    };
   });
 }
 
