@@ -207,6 +207,7 @@ interface ExportEntry {
   readonly kind: 'local' | 'namespace';
   readonly from?: ImportSource;
   readonly local?: string;
+  readonly typeOnlyName?: string;
 }
 
 interface ImportBinding {
@@ -375,8 +376,13 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
     return { line: line + 1, column: character + 1 };
   };
-  const addExport = (name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local'): void => {
-    facts.exports.set(name, { name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }) });
+  const addExport = (
+    name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local', typeOnlyName?: string,
+  ): void => {
+    facts.exports.set(name, {
+      name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
+      ...(typeOnlyName === undefined ? {} : { typeOnlyName }),
+    });
   };
   const addDependency = (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean): string | undefined => {
     const target = resolve(file, specifier);
@@ -397,7 +403,7 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
     } else if (ts.isExportDeclaration(statement)) {
       collectExportDeclaration(sourceFile, statement, facts, addExport, addDependency);
     } else if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
-      addExport('default', statement);
+      addExport('default', statement, undefined, undefined, 'local', localTypeName(sourceFile, statement.expression));
     } else if (hasModifier(statement, ts.SyntaxKind.ExportKeyword)) {
       collectDeclaredExports(statement, addExport);
     }
@@ -422,12 +428,43 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
   return facts;
 }
 
-function sharesNameWithValue(declaration: ts.InterfaceDeclaration): boolean {
+function importsName(clause: ts.ImportClause | undefined, name: string): boolean {
+  const named = clause?.namedBindings;
+  if (clause?.name?.text === name) return true;
+  if (named === undefined) return false;
+  return ts.isNamespaceImport(named) ? named.name.text === name : named.elements.some((element) => element.name.text === name);
+}
+
+function hoistsVar(node: ts.Node, name: string): boolean {
+  if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return false;
+  if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0
+    && node.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))) return true;
+  return ts.forEachChild(node, (child) => hoistsVar(child, name) || undefined) ?? false;
+}
+
+function sharesNameWithValue(declaration: ts.InterfaceDeclaration | ts.TypeAliasDeclaration): boolean {
   const name = declaration.name.text;
-  return declaration.getSourceFile().statements.some((statement) => ts.isVariableStatement(statement)
+  return hoistsVar(declaration.getSourceFile(), name) || declaration.getSourceFile().statements.some((statement) => ts.isVariableStatement(statement)
     ? statement.declarationList.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))
-    : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
-      || ts.isModuleDeclaration(statement)) && statement.name?.text === name);
+    : ts.isImportDeclaration(statement)
+      ? importsName(statement.importClause, name)
+      : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
+        || ts.isModuleDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) && statement.name?.text === name);
+}
+
+function isDefaultExport(statement: ts.Statement): boolean {
+  if (ts.isExportAssignment(statement)) return true;
+  if (!ts.isExportDeclaration(statement)) return hasModifier(statement, ts.SyntaxKind.DefaultKeyword);
+  const clause = statement.exportClause;
+  if (clause === undefined) return false;
+  return ts.isNamespaceExport(clause) ? clause.name.text === 'default' : clause.elements.some((element) => element.name.text === 'default');
+}
+
+function localTypeName(sourceFile: ts.SourceFile, expression: ts.Expression): string | undefined {
+  if (!ts.isIdentifier(expression) || sourceFile.statements.filter(isDefaultExport).length > 1) return undefined;
+  const [declaration, ...others] = sourceFile.statements.filter((statement): statement is ts.InterfaceDeclaration | ts.TypeAliasDeclaration =>
+    (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) && statement.name.text === expression.text);
+  return declaration === undefined || others.length > 0 || sharesNameWithValue(declaration) ? undefined : expression.text;
 }
 
 function collectDeclaredExports(
@@ -556,6 +593,7 @@ function exportOrigins(
   facts: ReadonlyMap<string, FileFacts>,
   file: string,
   name: string,
+  typeOnly: boolean,
   seen = new Set<string>(),
 ): ReadonlySet<string> {
   const key = `${file}\0${name}`;
@@ -566,11 +604,11 @@ function exportOrigins(
   if (entry !== undefined) {
     const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
     return source === undefined
-      ? new Set([`${file}\0${entry.kind}\0${entry.local ?? name}`])
-      : exportOrigins(facts, source.target, source.imported, seen);
+      ? new Set([`${file}\0${entry.kind}\0${entry.local ?? (typeOnly ? entry.typeOnlyName : undefined) ?? name}`])
+      : exportOrigins(facts, source.target, source.imported, typeOnly, seen);
   }
   if (name === 'default') return new Set();
-  return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, seen)]));
+  return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, typeOnly, seen)]));
 }
 
 function replacementText(old: ImportBinding, replacement: string): string {
@@ -609,7 +647,7 @@ function detectViolations(
         }).find((match) => match !== undefined);
         if (entry === undefined) continue;
         const supplied = identifierPattern.test(entry.replacement)
-          && exportOrigins(facts, dependency.target, entry.replacement).size === 1;
+          && exportOrigins(facts, dependency.target, entry.replacement, bound.typeOnly).size === 1;
         findings.push({
           ruleId: 'architecture/retired-import',
           file,

@@ -482,13 +482,16 @@ test('a named default interface and its local name are one type binding', () => 
     modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
     retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
   });
-  const offered = (shared: string) => {
+  const offered = (
+    shared: string,
+    consumer = "import type { before as local } from '../lib/index.js';\nexport type Use = local;\n",
+  ) => {
     const report = analyzeArchitectureSnapshot(new Map([
       ['lib/shared.ts', shared],
       ['lib/left.ts', "export type { default as after } from './shared.js';\n"],
       ['lib/right.ts', "export type { Factory as after } from './shared.js';\n"],
       ['lib/index.ts', "export interface before { id: number }\nexport type * from './left.js';\nexport type * from './right.js';\n"],
-      ['app/use.ts', "import type { before as local } from '../lib/index.js';\nexport type Use = local;\n"],
+      ['app/use.ts', consumer],
     ]), policy);
     assert.deepEqual(report.findings.map((finding) => finding.ruleId), ['architecture/retired-import']);
     return report.migrationPreview.map((edit) => edit.newText);
@@ -497,4 +500,43 @@ test('a named default interface and its local name are one type binding', () => 
   assert.deepEqual(offered('export default interface Factory { id: number }\nexport type { Factory };\n'), ['after as local']);
   assert.deepEqual(offered('export default interface Other { id: number }\nexport interface Factory { id: number }\n'), []);
   assert.deepEqual(offered('export default interface Factory { id: number }\nconst Factory = 1;\nexport { Factory };\n'), []);
+  for (const declaration of ['interface Factory { id: number }', 'type Factory = { id: number };']) {
+    assert.deepEqual(offered(`${declaration}\nexport default Factory;\nexport type { Factory };\n`), ['after as local']);
+    assert.deepEqual(offered(`export default Factory;\n${declaration}\nexport type { Factory };\n`), ['after as local']);
+    assert.deepEqual(offered(`${declaration}\nexport default (Factory);\nexport type { Factory };\n`), []);
+    assert.deepEqual(offered(`${declaration}\nconst Factory = 1;\nexport default Factory;\nexport { Factory };\n`), []);
+    assert.deepEqual(offered(`import { Factory } from 'external';\n${declaration}\nexport default Factory;\nexport { Factory };\n`), []);
+    assert.deepEqual(offered(`import Factory = Other.Factory;\n${declaration}\nexport default Factory;\nexport { Factory };\n`), []);
+  }
+  assert.deepEqual(offered('interface Other { id: number }\nexport default Other;\nexport interface Factory { id: number }\n'), []);
+  assert.deepEqual(offered('const Factory = 1;\nexport default Factory;\nexport { Factory };\n'), []);
+  const assigned = (statement: string) =>
+    offered(`interface Factory { id: number }\n${statement}\nexport default Factory;\nexport type { Factory };\n`);
+  for (const hoisted of [
+    'if (true) { var Factory = 1; }',
+    'for (var Factory = 0; Factory < 1; Factory++) {}',
+    'for (const item of []) { try {} finally { var { Factory } = item; } }',
+  ]) assert.deepEqual(assigned(hoisted), []);
+  for (const scoped of [
+    '{ let Factory = 1; }',
+    '{ const Factory = 1; }',
+    'function make() { var Factory = 1; }',
+    'const make = () => { var Factory = 1; };',
+    'class Maker { static { var Factory = 1; } }',
+    'namespace Maker { export var Factory = 1; }',
+  ]) assert.deepEqual(assigned(scoped), ['after as local']);
+  for (const conflict of ['type Factory = string;', 'interface Factory { name: string }']) {
+    assert.deepEqual(assigned(conflict), []);
+  }
+  const bare = 'interface Factory { id: number }\nexport default Factory;\nexport type { Factory };\n';
+  assert.deepEqual(offered(bare, "import { type before as local } from '../lib/index.js';\nexport type Use = local;\n"), ['type after as local']);
+  assert.deepEqual(offered(bare, "import { before as local } from '../lib/index.js';\nexport const use = local;\n"), []);
+  for (const competing of [
+    'export default interface Other { other: string }',
+    'interface Other { other: string }\nexport default Other;',
+    'interface Other { other: string }\nexport { Other as default };',
+  ]) {
+    assert.deepEqual(offered(`${competing}\n${bare}`), []);
+    assert.deepEqual(offered(`${bare}${competing}\n`), []);
+  }
 });
