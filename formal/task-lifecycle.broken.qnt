@@ -7,8 +7,10 @@ module TaskLifecycle {
   var reviewer: int
   var failedVerdicts: int
   var protectedMergeAllowed: bool
+  var isBug: bool
 
-  action init = all {
+  action initTask(bug: bool): bool = all {
+    isBug' = bug,
     stage' = "created",
     headSha' = 0,
     gateHeadSha' = -1,
@@ -17,6 +19,15 @@ module TaskLifecycle {
     reviewer' = 0,
     failedVerdicts' = 0,
     protectedMergeAllowed' = false,
+  }
+
+  action initBug = initTask(true)
+
+  action initChange = initTask(false)
+
+  action init = any {
+    initBug,
+    initChange,
   }
 
   action recordRepro = all {
@@ -29,10 +40,12 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action commitChange = all {
-    stage == "base-result-recorded"
+    (stage == "created" and not(isBug))
+      or stage == "base-result-recorded"
       or stage == "in-progress"
       or stage == "checks-passed"
       or stage == "review-passed",
@@ -45,6 +58,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action passChecks = all {
@@ -58,6 +72,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action failChecks = all {
@@ -71,6 +86,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action recordReviewPass(actor: int): bool = all {
@@ -85,6 +101,7 @@ module TaskLifecycle {
     reviewer' = actor,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = true,
+    isBug' = isBug,
   }
 
   action recordReviewFail(actor: int): bool = all {
@@ -100,6 +117,7 @@ module TaskLifecycle {
     owner' = owner,
     reviewer' = reviewer,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action mergeProtected = all {
@@ -116,6 +134,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    isBug' = isBug,
   }
 
   action stopTask = all {
@@ -129,6 +148,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action stutter = all {
@@ -140,6 +160,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    isBug' = isBug,
   }
 
   action step = any {
