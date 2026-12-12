@@ -422,12 +422,22 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
   return facts;
 }
 
+function sharesNameWithValue(declaration: ts.InterfaceDeclaration): boolean {
+  const name = declaration.name.text;
+  return declaration.getSourceFile().statements.some((statement) => ts.isVariableStatement(statement)
+    ? statement.declarationList.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))
+    : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
+      || ts.isModuleDeclaration(statement)) && statement.name?.text === name);
+}
+
 function collectDeclaredExports(
   statement: ts.Statement,
   addExport: (name: string, node: ts.Node, from?: ImportSource, local?: string) => void,
 ): void {
   if (hasModifier(statement, ts.SyntaxKind.DefaultKeyword)) {
-    const local = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) ? statement.name?.text : undefined;
+    const local = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)
+      || (ts.isInterfaceDeclaration(statement) && !sharesNameWithValue(statement))
+      ? statement.name?.text : undefined;
     addExport('default', statement, undefined, local);
   } else if (ts.isVariableStatement(statement)) {
     for (const declaration of statement.declarationList.declarations) {
