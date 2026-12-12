@@ -10,7 +10,7 @@ import { resolveRepoStateDir } from './core/cache.js';
 import { applyGate, applyVerdict, createWork, defaultWorkStorePath } from './core/work.js';
 import { assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest } from './cli-features.js';
 import { recordAutomationHold } from './core/automation-hold.js';
-import type { WorkItem } from './types.js';
+import type { VerdictRecord, WorkItem } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -532,6 +532,228 @@ test('G8b verify-features follows a task verdict recorded before the task had a 
   const result = await task.report(verify);
   assert.deepEqual(result.reasons, []);
   assert.deepEqual([result.valid, result.prRef, result.bug], [true, 'work:task-1', false]);
+});
+
+async function trackTaskReviews(task: Task, ids: readonly string[]) {
+  writeFiles(task.repo, { 'src/additional.test.js': "import test from 'node:test';\ntest('also starts', () => {});\n" });
+  git(task.repo, 'add', '.');
+  git(task.repo, 'commit', '-q', '-m', 'add another test');
+  const headSha = git(task.repo, 'rev-parse', 'HEAD');
+  const baseSha = git(task.repo, 'rev-parse', 'main');
+  const env = { ...deployment, SVEGA_PR_HEAD_SHA: headSha };
+  const record = async (prRef: string, decision: 'pass' | 'fail') => {
+    const result = await task.run(['pr', 'record-review', '--pr', prRef, '--owner', 'builder', '--verifier', 'reviewer',
+      '--decision', decision, '--summary', 'reviewed', '--evidence', 'observed', '--json'], env);
+    assert.equal(result.code, 0, result.stderr);
+    return JSON.parse(result.stdout) as VerdictRecord;
+  };
+  const items: WorkItem[] = [];
+  for (const id of ids) {
+    const { patchId, policyHash = '', recordedAt: at } = await record(`work:${id}`, 'pass');
+    const created = createWork({
+      title: 'Change app', kind: 'change', ownerId: 'builder',
+      binding: { ownership: 'external', worktreeRoot: task.repo, branch: 'feature', baseRef: 'main', baseSha },
+    }, id, at);
+    const gated = applyGate({ ...created, stage: 'in-progress' } as WorkItem, {
+      passed: true,
+      proof: { headSha, baseSha, treeSha: git(task.repo, 'rev-parse', 'HEAD^{tree}'), policyHash, summary: 'ok', ranAt: at, checks: [{ tool: 'fixture', status: 'pass' }] },
+    }, at);
+    items.push({ ...applyVerdict(gated, {
+      decision: 'pass', prRef: `work:${id}`, verifierId: 'reviewer', headSha, patchId, recordedAt: at,
+    }, at), pr: 7 });
+  }
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const storePath = defaultWorkStorePath(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }));
+  writeFiles(dirname(storePath), {
+    [basename(storePath)]: JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), nextSeq: ids.length + 1, items }),
+  });
+  return { env, record, storePath };
+}
+
+test('G8b a review of an earlier head does not mask the current task review, and a current refusal prevails', async (t) => {
+  for (const alias of ['7', '#7']) {
+    const task = await fixture(t);
+    const { env, record } = await trackTaskReviews(task, ['task-1']);
+
+    const issued = await task.report(verify, env);
+    assert.deepEqual([issued.code, issued.valid, issued.prRef, issued.reasons], [0, true, 'work:task-1', []]);
+    const checked = await task.report(enforce, env);
+    assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, 'work:task-1']);
+
+    await record(alias, 'fail');
+    const spawned = task.spawns().length;
+    for (const args of [verify, enforce]) {
+      const refused = await task.report(args, env);
+      assert.equal(refused.code, 1, alias);
+      assert.match(refused.reasons.join(), /The review is not current/, alias);
+    }
+    assert.equal(task.spawns().length, spawned, alias);
+    assert.deepEqual(task.ghCalls(), []);
+  }
+});
+
+test('G8b two approvals of the current head under 7 and #7 refuse as ambiguous, and a refusal among them prevails', async (t) => {
+  for (const [first, second, decision, reason] of [
+    ['7', '#7', 'pass', /No independent verdict was recorded for PR 7/],
+    ['#7', '7', 'pass', /No independent verdict was recorded for PR 7/],
+    ['7', '#7', 'fail', /The review is not current/],
+    ['#7', '7', 'fail', /The review is not current/],
+  ] as const) {
+    const label = `${first} pass, ${second} ${decision}`;
+    const task = await fixture(t, { review: false });
+    const { env, record, storePath } = await trackTaskReviews(task, ['task-1']);
+    await record(first, 'pass');
+
+    const issued = await task.report(verify, env);
+    assert.deepEqual([issued.code, issued.valid, issued.prRef], [0, true, first], label);
+    const checked = await task.report(enforce, env);
+    assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, first], label);
+
+    const ledger = join(dirname(storePath), 'verdicts.json');
+    const load = () => JSON.parse(readFileSync(ledger, 'utf8')) as VerdictRecord[];
+    const earlier = load();
+    writeFileSync(ledger, JSON.stringify(earlier.filter(({ prRef }) => prRef !== first)));
+    const added = await record(second, decision);
+    writeFileSync(ledger, JSON.stringify([...earlier, added]));
+    assert.deepEqual(
+      load().filter(({ prRef, headSha }) => prRef !== 'work:task-1' && headSha === env.SVEGA_PR_HEAD_SHA)
+        .map(({ prRef, signature }) => [prRef, typeof signature]).sort(),
+      [['#7', 'string'], ['7', 'string']],
+      label,
+    );
+    const spawned = task.spawns().length;
+    for (const args of [verify, enforce]) {
+      const refused = await task.report(args, env);
+      assert.equal(refused.code, 1, label);
+      assert.match(refused.reasons.join(), reason, label);
+    }
+    assert.equal(task.spawns().length, spawned, label);
+    assert.deepEqual(task.ghCalls(), [], label);
+  }
+});
+
+test('G8b verify-features chooses none of two task reviews of the current head', async (t) => {
+  const task = await fixture(t);
+  const { env } = await trackTaskReviews(task, ['task-1', 'task-2']);
+
+  const result = await task.report(verify, env);
+  assert.equal(result.code, 1);
+  assert.match(result.reasons.join(), /No independent verdict was recorded for PR 7/);
+  assert.deepEqual(task.spawns(), []);
+});
+
+test('G8b a task review that does not match its ledger head never issues a receipt', async (t) => {
+  const task = await fixture(t, { review: false });
+  const { env } = await trackTaskReviews(task, ['task-1']);
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const storePath = defaultWorkStorePath(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }));
+  const store = readFileSync(storePath, 'utf8');
+  const { headSha } = (JSON.parse(store) as { items: [{ verdict: { headSha: string } }] }).items[0].verdict;
+  writeFileSync(storePath, store.replace(`"headSha":"${headSha}","patchId"`, `"headSha":"${git(task.repo, 'rev-parse', 'HEAD~1')}","patchId"`));
+  assert.notEqual(readFileSync(storePath, 'utf8'), store);
+
+  const result = await task.report(verify, env);
+  assert.equal(result.code, 1);
+  assert.match(result.reasons.join(), /No independent verdict was recorded for PR 7/);
+  assert.deepEqual(task.spawns(), []);
+});
+
+test('G8b a task review counts only when its ledger and task heads both match the checked head', async (t) => {
+  const task = await fixture(t);
+  const { env, record, storePath } = await trackTaskReviews(task, ['task-1', 'task-2']);
+  const store = JSON.parse(readFileSync(storePath, 'utf8')) as { items: { verdict: { headSha: string } }[] };
+  const second = store.items[1];
+  assert.ok(second);
+  second.verdict.headSha = git(task.repo, 'rev-parse', 'HEAD~1');
+  writeFileSync(storePath, JSON.stringify(store));
+  await record('work:task-2', 'fail');
+
+  const issued = await task.report(verify, env);
+  assert.deepEqual([issued.code, issued.prRef, issued.reasons], [0, 'work:task-1', []]);
+  const checked = await task.report(enforce, env);
+  assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, 'work:task-1']);
+
+  await record('work:task-1', 'fail');
+  for (const args of [verify, enforce]) {
+    const refused = await task.report(args, env);
+    assert.equal(refused.code, 1);
+    assert.match(refused.reasons.join(), /Independent verification failed/);
+  }
+});
+
+test('G8b the stale diagnostic never comes from a task review that does not match its ledger head', async (t) => {
+  const task = await fixture(t, { review: false });
+  const { env, storePath } = await trackTaskReviews(task, ['task-1']);
+  const ledger = join(dirname(storePath), 'verdicts.json');
+  const parent = git(task.repo, 'rev-parse', 'HEAD~1');
+  const records = JSON.parse(readFileSync(ledger, 'utf8')) as VerdictRecord[];
+  writeFileSync(ledger, JSON.stringify(records.map((record) => ({ ...record, headSha: parent }))));
+
+  const result = await task.report(verify, env);
+  assert.equal(result.code, 1);
+  assert.match(result.reasons.join(), /No independent verdict was recorded for PR 7/);
+  assert.deepEqual(task.spawns(), []);
+});
+
+test('G8b a numeric review of trunk with an empty delta still refuses whenever it was recorded', async (t) => {
+  const task = await fixture(t, { review: false });
+  git(task.repo, 'checkout', '-q', 'main');
+  await task.review();
+  git(task.repo, 'checkout', '-q', 'feature');
+  const { env } = await trackTaskReviews(task, ['task-1']);
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const ledger = join(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }), 'verdicts.json');
+  const records = JSON.parse(readFileSync(ledger, 'utf8')) as VerdictRecord[];
+  assert.equal(records.find(({ prRef }) => prRef === '7')?.patchId, 'empty');
+  const taskTime = records.find(({ prRef }) => prRef === 'work:task-1')?.recordedAt ?? '';
+  const refused = async (label: string) => {
+    for (const args of [verify, enforce]) {
+      const result = await task.report(args, env);
+      assert.equal(result.code, 1, label);
+      assert.match(result.reasons.join(), /does not match the reviewed head/, label);
+    }
+    assert.deepEqual(task.spawns(), [], label);
+  };
+
+  await refused('earlier time');
+  for (const [label, recordedAt] of [['equal time', taskTime], ['unreadable time', 'unknown']] as const) {
+    writeFileSync(ledger, JSON.stringify(records.map((record) => record.prRef === '7' ? { ...record, recordedAt } : record)));
+    await refused(label);
+  }
+  writeFileSync(ledger, JSON.stringify(records));
+
+  git(task.repo, 'checkout', '-q', 'main');
+  await task.review();
+  git(task.repo, 'checkout', '-q', 'feature');
+  await refused('newer review of trunk');
+});
+
+test('G8b a numeric review of another nonempty revision recorded after the task review does not mask it', async (t) => {
+  const task = await fixture(t);
+  const { env } = await trackTaskReviews(task, ['task-1']);
+  git(task.repo, 'checkout', '-q', 'HEAD~1');
+  await task.review();
+  git(task.repo, 'checkout', '-q', 'feature');
+
+  const issued = await task.report(verify, env);
+  assert.deepEqual([issued.code, issued.prRef, issued.reasons], [0, 'work:task-1', []]);
+  const checked = await task.report(enforce, env);
+  assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, 'work:task-1']);
+});
+
+test('G8b a numeric review from before a rebase does not mask the task review of the rebased head', async (t) => {
+  const task = await fixture(t);
+  git(task.repo, 'checkout', '-q', 'main');
+  writeFiles(task.repo, { 'README.md': 'trunk advanced\n' });
+  git(task.repo, 'commit', '-q', '-am', 'advance trunk');
+  git(task.repo, 'checkout', '-q', 'feature');
+  git(task.repo, 'rebase', '-q', 'main');
+  const { env } = await trackTaskReviews(task, ['task-1']);
+
+  const issued = await task.report(verify, env);
+  assert.deepEqual([issued.code, issued.prRef, issued.reasons], [0, 'work:task-1', []]);
+  const checked = await task.report(enforce, env);
+  assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, 'work:task-1']);
 });
 
 test('G8c check-features exits nonzero for a bad explicit revision even in shadow mode', async (t) => {
