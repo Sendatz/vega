@@ -1,13 +1,17 @@
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
-import type { FeatureArtifactBytes, FeatureRecord, FeatureRequirement } from '../core/feature-receipt.js';
+import {
+  createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt,
+  type FeatureArtifactBytes, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
+} from '../core/feature-receipt.js';
 import type { PackOrigin, ResolvedVerifyPackConfig } from '../types.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import {
   changedPathsWithPreviousNames, runFeatureDrivers, type FeatureDriverEvidence, type FeatureDriverOptions,
 } from './feature-driver.js';
+import { canonicalPath } from './verify.js';
 
 export interface VerifiedCandidateOptions extends CandidateInput {
   readonly ownerId: string;
@@ -59,6 +63,10 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function sha256(value: Uint8Array): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
 function canonicalValue(value: unknown): string {
   return JSON.stringify(value, (_key, entry: unknown) => (isRecord(entry)
     ? Object.fromEntries(Object.keys(entry).sort().map((key) => [key, entry[key]]))
@@ -91,6 +99,17 @@ function planFeature(entry: Entry, options: VerifiedCandidateOptions): PlannedFe
   return { entry, driver, requirement };
 }
 
+function inputReasons(options: VerifiedCandidateOptions): readonly string[] {
+  const { ownerId, verifierId, signingKey, policyDigest } = options;
+  const reasons: string[] = [];
+  if (!isText(signingKey)) reasons.push('A signing key is required.');
+  if (!isText(ownerId) || !isText(verifierId) || ownerId.trim().toLowerCase() === verifierId.trim().toLowerCase()) {
+    reasons.push('Owner and verifier must be two named identities.');
+  }
+  if (!/^[0-9a-f]{64}$/.test(policyDigest)) reasons.push('A SHA-256 policy digest is required.');
+  return reasons;
+}
+
 async function planSelection(candidate: Candidate, options: VerifiedCandidateOptions): Promise<Plan> {
   const { repoRoot, baseSha, headSha, trunkSha, candidateSha } = candidate;
   const [checkout, reviewed] = await Promise.all([
@@ -103,7 +122,7 @@ async function planSelection(candidate: Candidate, options: VerifiedCandidateOpt
   const selected = required.filter((entry) => touches(entry, paths));
   const uncoveredPaths = paths.filter((path) => !required.some((entry) => touches(entry, [path])));
   const requiredFeatures = selected.map((entry) => entry.id);
-  const reasons: string[] = [];
+  const reasons = [...inputReasons(options)];
   if (options.featureMap.length === 0) reasons.push('No feature map is defined.');
   if (paths.length === 0) reasons.push('The candidate changes no paths.');
   if (uncoveredPaths.length > 0) reasons.push(`No required feature covers: ${uncoveredPaths.join(', ')}`);
@@ -134,9 +153,9 @@ function driverOptions(candidate: Candidate, plan: Plan, options: VerifiedCandid
 async function readArtifacts(evidence: FeatureDriverEvidence): Promise<readonly FeatureArtifactBytes[]> {
   const { workdir } = evidence;
   if (workdir === undefined) throw new Error(`Feature ${evidence.featureId} has no evidence directory.`);
-  return Promise.all(evidence.artifacts.map(async ({ path, sha256 }) => {
+  return Promise.all(evidence.artifacts.map(async ({ path, sha256: digest }) => {
     const bytes = await readFile(join(workdir, 'evidence', path));
-    if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
+    if (sha256(bytes) !== digest) {
       throw new Error(`Feature ${evidence.featureId} artifact changed after the run: ${path}`);
     }
     return { path, bytes };
@@ -176,6 +195,71 @@ async function observe(
   return { records };
 }
 
+function expectationOf(
+  candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions, records: readonly FeatureRecord[],
+): FeatureReceiptExpectation {
+  const { headSha, baseSha, trunkSha, candidateTreeSha } = candidate;
+  const { policyDigest, ownerId, verifierId, signingKey } = options;
+  return {
+    headSha, baseSha, trunkSha, candidateTreeSha, policyDigest, ownerId, verifierId,
+    required: plan.features.map(({ requirement }) => requirement),
+    records,
+    unattended: true,
+    ...(signingKey === undefined ? {} : { signingKey }),
+  };
+}
+
+async function receiptDirectory(options: VerifiedCandidateOptions): Promise<string> {
+  return join(await canonicalPath(resolve(options.cacheRoot)), 'verified-candidates', options.headSha);
+}
+
+async function writeAtomically(path: string, data: string | Uint8Array): Promise<void> {
+  const staged = `${path}.${randomUUID()}`;
+  await writeFile(staged, data, { flag: 'wx', mode: 0o600 });
+  await rename(staged, path);
+}
+
+async function writeBlob(directory: string, data: string | Uint8Array): Promise<string> {
+  const bytes = Buffer.from(data);
+  const ref = `blobs/${sha256(bytes)}`;
+  await writeAtomically(join(directory, ref), bytes);
+  return ref;
+}
+
+async function storeObservation(directory: string, record: FeatureRecord): Promise<object> {
+  const { featureId, driverId, scenario, exitCode, stdoutSha256, stderrSha256, observed, artifacts } = record;
+  return {
+    featureId, driverId, ...(scenario === undefined ? {} : { scenario }), exitCode, stdoutSha256, stderrSha256,
+    observed: await writeBlob(directory, observed),
+    artifacts: await Promise.all(artifacts.map(async ({ path, bytes }) => ({ path, ref: await writeBlob(directory, bytes) }))),
+  };
+}
+
+async function openReceiptDirectory(options: VerifiedCandidateOptions): Promise<string> {
+  const directory = await receiptDirectory(options);
+  const blobs = join(directory, 'blobs');
+  await mkdir(blobs, { recursive: true, mode: 0o700 });
+  if (await realpath(blobs) !== blobs) throw new Error('Receipt storage resolves outside the cache.');
+  await rm(join(directory, 'receipt.json'), { force: true });
+  return directory;
+}
+
+async function issue(candidate: Candidate, plan: Plan, options: VerifiedCandidateOptions): Promise<Outcome> {
+  const directory = await openReceiptDirectory(options);
+  const observation = await observe(candidate, plan, options);
+  if (!('records' in observation)) return observation;
+  const expectation = expectationOf(candidate, plan, options, observation.records);
+  const receipt = createFeatureReceipt({
+    ...expectation, features: observation.records.map((record) => hashFeatureArtifacts(record)),
+  });
+  const verification = verifyFeatureReceipt(receipt, expectation);
+  if (!verification.valid) return { reasons: [verification.reason] };
+  const observations = await Promise.all(observation.records.map((record) => storeObservation(directory, record)));
+  const receiptPath = join(directory, 'receipt.json');
+  await writeAtomically(receiptPath, JSON.stringify({ receipt, observations }));
+  return { reasons: [], receiptPath };
+}
+
 async function evaluate(
   options: VerifiedCandidateOptions, use: (candidate: Candidate, plan: Plan) => Promise<Outcome>,
 ): Promise<VerifiedCandidateResult> {
@@ -201,8 +285,5 @@ async function evaluate(
 }
 
 export async function issueVerifiedCandidate(options: VerifiedCandidateOptions): Promise<VerifiedCandidateResult> {
-  return evaluate(options, async (candidate, plan) => {
-    const observation = await observe(candidate, plan, options);
-    return 'records' in observation ? { reasons: ['No receipt was stored.'] } : observation;
-  });
+  return evaluate(options, (candidate, plan) => issue(candidate, plan, options));
 }
