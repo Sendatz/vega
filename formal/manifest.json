@@ -36,7 +36,7 @@
         "src/runners/mission.ts",
         "src/core/task-wave-planner.ts"
       ],
-      "syncedCommitSha": "242b94890d58ec3fcaac96577101158b402659d7"
+      "syncedCommitSha": "e24d7f5f0b03dd8f047fa65ef6b0bf469be839e6"
     },
     {
       "id": "automation-hold",
