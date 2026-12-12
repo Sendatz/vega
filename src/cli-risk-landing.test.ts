@@ -441,3 +441,47 @@ test('unattended task checks refuse a changed policy, a new head and unmapped pa
   git(task.worktree, 'commit', '-am', 'new head');
   await staleReview(task);
 });
+
+const unattendedMerges: readonly (readonly string[])[] = [
+  ['task', 'merge', 'task-1', '--risk-auto'],
+  ['task', 'merge', 'task-1', '--auto-merge'],
+  ['task', 'land', 'task-1', '--merge', '--auto-merge'],
+  ['task', 'land', 'task-1', '--merge', '--merge-queue'],
+];
+
+test('unattended task merges never reach gh pr merge until the candidate is verified', async (t) => {
+  const task = await smallTask(t);
+  await task.succeed('task', 'check-merge', 'task-1');
+  const refused = async (args: readonly string[], reason: RegExp, env: NodeJS.ProcessEnv = {}) => {
+    const result = await task.runWith(env, ...args, '--json');
+    assert.equal(result.code, 1, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.result.status, 'blocked');
+    assert.match(report.result.reason, reason);
+    assert.match(report.automation.reasons.join('\n'), reason);
+    assert.equal(report.risk.decision, 'auto-merge');
+    assert.ok(!task.ghCalls().includes('pr merge'), args.join(' '));
+  };
+  for (const args of unattendedMerges) await refused(args, /Stored evidence is missing/);
+  await task.verifyCandidate();
+  await refused(unattendedMerges[1] ?? [], /evidence-unverified/, { SVEGA_AUDIT_PERCENT: '1' });
+
+  const merged = await task.run(...(unattendedMerges[2] ?? []), '--json');
+  assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
+  assert.equal(JSON.parse(merged.stdout).result.status, 'merged');
+  assert.ok(task.ghCalls().includes('pr merge'));
+});
+
+test('a high-risk change refuses every unattended task merge before any gh call', async (t) => {
+  const rule = { id: 'secrets', pattern: 'secrets/', reason: 'Secrets need review.', enforce: 'default', suggestedCommand: 'ask a maintainer' };
+  const overlay = JSON.stringify({ guard: { protectedPaths: [rule] } });
+  const task = await reviewedTask(t, { '.svega.json': overlay, 'search.js': source }, (worktree) => {
+    writeFiles(worktree, { 'secrets/key.txt': 'placeholder\n', 'search.test.js': testSource });
+  });
+  for (const args of unattendedMerges) {
+    const result = await task.run(...args, '--json');
+    assert.equal(result.code, 1, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+    assert.match(JSON.parse(result.stdout).result.reason, /Risk policy \(high\/human-review\)/);
+    assert.deepEqual(task.ghCalls(), [], args.join(' '));
+  }
+});
