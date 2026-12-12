@@ -252,35 +252,46 @@ function foldSplitFileLoads(lines: readonly string[], namesFile: NamesFile): Fol
   const fileLoads = new Set<number>();
   const surplus = surplusPointLines(lines);
   let crossingProbes = MAX_SPLIT_CROSSING_PROBES;
-  const endOfLabel = (start: number, text: string): number | undefined => {
-    let label = text;
+  // The last line past `after` and before `before` that completes a file name for the label at `start`.
+  const labelEnd = (start: number, after: number, before: number, longest: boolean): number | undefined => {
+    let label = (lines[start] ?? '').slice('✔ '.length);
     let crossed = 0;
-    for (let next = start + 1; next < lines.length && label.length <= MAX_SPLIT_NAME_LENGTH; next += 1) {
+    let found: number | undefined;
+    for (let next = start + 1; next < before && label.length <= MAX_SPLIT_NAME_LENGTH; next += 1) {
       const line = lines[next] ?? '';
       if (SPEC_POINT_LINE.test(line)) {
         crossed += 1;
-        if (crossed > surplus) return undefined;
-      }
-      const end = /^(.*) \(\d+(?:\.\d+)?ms\)$/.exec(line);
+        if (crossed > surplus) break;
+      } else if (after > start && summarizedPoints(lines, next) !== undefined) break;
+      const end = next > after ? /^(.*) \(\d+(?:\.\d+)?ms\)$/.exec(line) : null;
       if (end !== null) {
         if (crossed > 0) {
-          if (crossingProbes === 0) return undefined;
+          if (crossingProbes === 0) break;
           crossingProbes -= 1;
         }
-        if (namesReportedFile(namesFile, `${label}\n${end[1] ?? ''}`, false)) return next;
+        if (namesReportedFile(namesFile, `${label}\n${end[1] ?? ''}`, false)) {
+          found = next;
+          if (!longest) break;
+        }
       }
       label = `${label}\n${line}`;
     }
-    return undefined;
+    return found;
   };
+  const labels: { readonly start: number; readonly end: number }[] = [];
   for (let index = 0; index < lines.length; index += 1) {
-    const text = /^✔ (.+)$/.exec(lines[index] ?? '')?.[1];
-    const end = text === undefined ? undefined : endOfLabel(index, text);
+    if (!/^✔ ./.test(lines[index] ?? '')) continue;
+    const end = labelEnd(index, index, lines.length, false);
     if (end === undefined) continue;
-    folded.fill('', index, end + 1);
-    fileLoads.add(index);
+    labels.push({ start: index, end });
     index = end;
   }
+  // Longer names are tried only after every label is found, so they spend what the search left over.
+  labels.forEach(({ start, end }, position) => {
+    const longest = labelEnd(start, end, labels[position + 1]?.start ?? lines.length, true) ?? end;
+    folded.fill('', start, longest + 1);
+    fileLoads.add(start);
+  });
   return { lines: folded, fileLoads };
 }
 

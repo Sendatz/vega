@@ -596,3 +596,29 @@ test('does not take a numeric count inside a split Node 22 spec file load name a
     assert.deepEqual([beside.status, beside.total, beside.passed], ['success', 2, 2], name);
   }
 });
+
+test('keeps the longest Node 22 spec file load name when a shorter file matches its start', (context) => {
+  const names = ['run (2ms)\nsegment (3ms)\nℹ tests archived\nend', 'run (2ms)\nsegment (3ms)\n✔ more'];
+  for (const name of names) {
+    const files = { [name]: '', 'health.cjs': suiteFile('routes', passingChild) };
+    const execute = realSpecExecution(context, files);
+    const shorter = realSpecExecution(context, { ...files, 'run (2ms)\nsegment': '' });
+    for (const run of [execute, shorter]) {
+      const alone = run(name);
+      assert.deepEqual([alone.status, alone.total, alone.passed], ['unknown', 1, 1], name);
+      const beside = run(name, 'health.cjs');
+      assert.deepEqual([beside.status, beside.total, beside.passed], ['success', 2, 2], name);
+    }
+  }
+});
+
+test('keeps a Node 22 spec point that only a longer file name would cover', (context) => {
+  const report = ['✔ a (1ms)', 'b (2ms)', '✔ c (3ms)', ...totals('ℹ', 2, 0, 2, 0)];
+  assert.equal(specStatusWithFiles(context, ['a (1ms)\nb', 'a (1ms)\nb (2ms)\n✔ c'], report), 'success');
+});
+
+test('finds every split Node 22 spec file load before trying longer names', (context) => {
+  const names = Array.from({ length: 20 }, (_, index) => `load (1ms)\n✔ second${index}`);
+  const run = realSpecRun(context, Object.fromEntries(names.map((name) => [name, ''])));
+  assert.equal(run(...names), 'unknown');
+});
