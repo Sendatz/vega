@@ -6,6 +6,7 @@ import { join, posix, sep } from 'node:path';
 import { selectMappedFeatures } from '../core/feature-map.js';
 import { execGit } from '../core/git.js';
 import { INEXACT_NUMBER, parseObservationJson } from '../core/observation-json.js';
+import { matchesProtectedPath } from '../core/policy-pack.js';
 import type { FeatureMapEntry, TrustStatus, VerifyDriverSpec } from '../types.js';
 import { isInside } from './generic.js';
 import { canonicalPath } from './verify.js';
@@ -217,29 +218,6 @@ export async function changedPathsWithPreviousNames(
   return [...paths].sort();
 }
 
-function globRegExp(glob: string): RegExp {
-  let source = '';
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob.charAt(index);
-    if (char === '*' && glob.charAt(index + 1) === '*') {
-      index += 1;
-      if (glob.charAt(index + 1) === '/') {
-        index += 1;
-        source += '(?:.*/)?';
-      } else {
-        source += '.*';
-      }
-    } else if (char === '*') {
-      source += '[^/]*';
-    } else if (char === '?') {
-      source += '[^/]';
-    } else {
-      source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-    }
-  }
-  return new RegExp(`^${source}$`);
-}
-
 async function evidenceFiles(dir: string): Promise<readonly string[]> {
   const entries = await readdir(dir, { recursive: true, withFileTypes: true }).catch((error: unknown) => {
     if (isErrno(error, 'ENOENT')) return [];
@@ -258,8 +236,7 @@ async function requiredArtifacts(
   const matched = new Set<string>();
   const absent: string[] = [];
   for (const glob of globs) {
-    const matcher = globRegExp(glob);
-    const hits = files.filter((file) => matcher.test(file));
+    const hits = files.filter((file) => file === glob || matchesProtectedPath({ pattern: glob, matchMode: 'glob' }, file));
     if (hits.length === 0) absent.push(glob);
     for (const file of hits) matched.add(file);
   }
