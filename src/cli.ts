@@ -31,8 +31,8 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
-import { assertReviewedVerifier, assessPatchRisk, unattendedDeployment, unattendedDigest, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
-import { issueVerifiedCandidate } from './runners/verified-candidate.js';
+import { assertReviewedVerifier, assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
+import { checkVerifiedCandidate, issueVerifiedCandidate } from './runners/verified-candidate.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import type { WaveTaskInput } from './core/task-wave-planner.js';
@@ -142,6 +142,7 @@ const dispatchOptions = { ...jobOptions, 'dry-run': flag, base: option, parallel
 const prOptions = { pr: option, base: option, head: option };
 const prFeatureActions: Readonly<Record<string, ParseArgsOptionsConfig>> = {
   'verify-features': { ...prOptions, trunk: option, by: option },
+  'check-features': { ...prOptions, trunk: option, mode: option },
 };
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
 type CommandGroup = 'setup' | 'repository' | 'checks' | 'tasks' | 'automation' | 'advanced';
@@ -402,6 +403,7 @@ const commands = {
     usage: 'record-review --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>]\n'
       + '       svega pr check-review --pr <ref> [--base <ref>] [--head <ref>]\n'
       + '       svega pr verify-features --pr <n> --by <verifierId> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
+      + '       svega pr check-features --pr <n> --mode enforce [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
@@ -3059,6 +3061,36 @@ async function reviewedCandidate(
     featureMap: resolved.policy.verify?.featureMap ?? [], drivers: resolved.policy.verify?.drivers ?? [],
     isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
     bug: items.some((item) => item.kind === 'bug'),
+    gateLoosening: patch.gateLoosening, protectedPaths: resolved.policy.protectedPaths,
+    holdDir: automationHoldDir(evidenceDir),
+  };
+}
+
+async function unattendedCandidate(args: Invocation, prNumber: number, caller?: string) {
+  const credentials = verifierCredentials(args.env);
+  const deployment = unattendedDeployment(args.env, credentials.roster);
+  const reviewed = await reviewedCandidate(args, prNumber, credentials, caller);
+  const policyDigest = unattendedDigest(deployment, reviewed.policyHash);
+  return { deployment, reviewed, options: { ...reviewed, signingKey: credentials.signingKey, policyDigest } };
+}
+
+function evidenceSummary({ reviewed, options }: Awaited<ReturnType<typeof unattendedCandidate>>) {
+  const { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk } = reviewed;
+  return { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyDigest: options.policyDigest };
+}
+
+async function unattendedEligibility(args: Invocation, prNumber: number) {
+  const candidate = await unattendedCandidate(args, prNumber);
+  const { deployment, reviewed, options } = candidate;
+  const verification = await checkVerifiedCandidate(options);
+  const risk = await assessPatchRisk({
+    worktreeRoot: reviewed.repoRoot, baseSha: reviewed.baseSha, headSha: reviewed.headSha,
+    gateLoosening: reviewed.gateLoosening, protectedPaths: reviewed.protectedPaths,
+  });
+  const decision = await decideReviewedCandidate({ deployment, holdDir: reviewed.holdDir, risk, verification });
+  return {
+    ...verification, ...evidenceSummary(candidate), risk,
+    eligible: decision.eligible, reasons: [...verification.reasons, ...decision.reasons],
   };
 }
 
@@ -3071,18 +3103,28 @@ function featureArguments(args: Invocation): number {
   return integer(required(args.value('pr'), '--pr'), '--pr', 1);
 }
 
+async function checkFeatures(args: Invocation): Promise<number> {
+  const prNumber = featureArguments(args);
+  const mode = choose(required(args.value('mode'), '--mode'), ['enforce'], '--mode');
+  let report: Record<string, unknown> & { readonly eligible: boolean; readonly reasons: readonly string[] };
+  try {
+    report = await unattendedEligibility(args, prNumber);
+  } catch (error) {
+    report = { eligible: false, reasons: [error instanceof Error ? error.message : String(error)] };
+  }
+  args.print({ mode, ...report }, report.eligible
+    ? `PR ${prNumber} is eligible for unattended handling.`
+    : `PR ${prNumber} is not eligible:\n${report.reasons.join('\n')}`);
+  return report.eligible ? 0 : 1;
+}
+
 async function verifyFeatures(args: Invocation): Promise<number> {
   const prNumber = featureArguments(args);
   const caller = required(args.value('by'), '--by').trim();
   let report: Record<string, unknown> & { readonly valid: boolean; readonly reasons: readonly string[] };
   try {
-    const credentials = verifierCredentials(args.env);
-    const deployment = unattendedDeployment(args.env, credentials.roster);
-    const reviewed = await reviewedCandidate(args, prNumber, credentials, caller);
-    const { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyHash } = reviewed;
-    const policyDigest = unattendedDigest(deployment, policyHash);
-    const verification = await issueVerifiedCandidate({ ...reviewed, signingKey: credentials.signingKey, policyDigest });
-    report = { ...verification, prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyDigest };
+    const candidate = await unattendedCandidate(args, prNumber, caller);
+    report = { ...await issueVerifiedCandidate(candidate.options), ...evidenceSummary(candidate) };
   } catch (error) {
     report = { valid: false, reasons: [error instanceof Error ? error.message : String(error)] };
   }
@@ -3099,6 +3141,7 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
   }
   if (action === 'export-ruleset') return exportRuleset(args);
   if (action === 'verify-features') return verifyFeatures(args);
+  if (action === 'check-features') return checkFeatures(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
   return verdict(args);
 }

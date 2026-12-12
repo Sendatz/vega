@@ -12,6 +12,9 @@ import type { GateLooseningFinding, ResolvedPolicySet } from './types.js';
 export type ReviewedCandidate = Omit<VerifiedCandidateOptions, 'signingKey' | 'policyDigest'> & {
   readonly prRef: string;
   readonly policyHash: string;
+  readonly gateLoosening: readonly GateLooseningFinding[];
+  readonly protectedPaths: ResolvedPolicySet['protectedPaths'];
+  readonly holdDir: string;
 };
 
 export interface VerifierCredentials {
