@@ -217,6 +217,26 @@ module TaskLifecycle {
       .then(mergeProtected)
       .expect(stage == "merged" and headSha == 2 and verdictHeadSha == 2 and reviewer == 2)
 
+  run svegaCliTraceTest =
+    initBug
+      .expect(and { stage == "created", headSha == 0, gateHeadSha == -1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(recordRepro)
+      .expect(and { stage == "base-result-recorded", headSha == 0, gateHeadSha == -1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(commitChange)
+      .expect(and { stage == "in-progress", headSha == 1, gateHeadSha == -1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(passChecks)
+      .expect(and { stage == "checks-passed", headSha == 1, gateHeadSha == 1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(recordReviewFail(2))
+      .expect(and { stage == "in-progress", headSha == 1, gateHeadSha == 1, verdictHeadSha == -1, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+      .then(commitChange)
+      .expect(and { stage == "in-progress", headSha == 2, gateHeadSha == 1, verdictHeadSha == -1, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+      .then(passChecks)
+      .expect(and { stage == "checks-passed", headSha == 2, gateHeadSha == 2, verdictHeadSha == -1, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+      .then(recordReviewPass(2))
+      .expect(and { stage == "review-passed", headSha == 2, gateHeadSha == 2, verdictHeadSha == 2, failedVerdicts == 1, protectedMergeAllowed == true, safetyInvariant })
+      .then(commitChange)
+      .expect(and { stage == "in-progress", headSha == 3, gateHeadSha == 2, verdictHeadSha == 2, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+
   run changeTaskCommitsFromCreatedWitnessTest =
     initChange
       .then(commitChange)
