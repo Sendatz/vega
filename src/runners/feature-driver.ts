@@ -176,6 +176,7 @@ function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout
   let drain: NodeJS.Timeout | undefined;
   child.on('exit', () => {
     exited = true;
+    clearTimeout(timer);
     killGroup(child.pid);
     drain = setTimeout(() => {
       child.stdout.destroy();
