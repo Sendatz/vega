@@ -1,0 +1,310 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import ts from 'typescript';
+import { ArchitecturePolicyError, analyzeArchitectureSnapshot, parseArchitecturePolicy } from '../core/architecture-audit.js';
+import { runArchitectureAudit } from './architecture.js';
+
+const policyInput = {
+  modules: [
+    { id: 'core', root: 'src/core', allow: [] },
+    { id: 'ui', root: 'src/ui', allow: ['core'] },
+  ],
+  retired: [{ module: 'core', export: 'oldFetch', replacement: 'fetchData' }],
+};
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' }).trim();
+}
+
+function commit(root: string, files: Record<string, string>, message: string): string {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', message);
+  return git(root, 'rev-parse', 'HEAD');
+}
+
+function repo(t: TestContext): string {
+  const root = mkdtempSync(join(tmpdir(), 'svega-architecture-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  git(root, 'init', '-q', '-b', 'main');
+  return root;
+}
+
+const coreFiles = {
+  'src/core/data.ts': 'export function fetchData(): number { return 1; }\nexport function oldFetch(): number { return 1; }\n',
+  'src/ui/view.ts': "import { fetchData } from '../core/data.js';\nexport const view = fetchData();\n",
+};
+
+test('policy parser accepts the nearest valid manifest and rejects ambiguous input', () => {
+  assert.deepEqual(parseArchitecturePolicy(policyInput), policyInput);
+  const invalid: unknown[] = [
+    null,
+    [],
+    { modules: policyInput.modules },
+    { ...policyInput, extra: true },
+    { ...policyInput, modules: [{ id: 'a', root: 'src', allow: [], extra: 1 }] },
+    { ...policyInput, modules: [...policyInput.modules, { id: 'core', root: 'other', allow: [] }] },
+    { ...policyInput, modules: [...policyInput.modules, { id: 'x', root: 'src/core', allow: [] }] },
+    { ...policyInput, modules: [{ id: 'core', root: 'src/core/', allow: [] }] },
+    { ...policyInput, modules: [{ id: 'core', root: '../core', allow: [] }] },
+    { ...policyInput, modules: [{ id: 'core', root: 'src/core', allow: ['missing'] }] },
+    { ...policyInput, modules: [{ id: 'core', root: 'src/core', allow: ['core'] }] },
+    { ...policyInput, retired: [{ module: 'nope', export: 'a', replacement: 'b' }] },
+    { ...policyInput, retired: [{ module: 'core', export: 'a', replacement: 'a' }] },
+    { ...policyInput, retired: [policyInput.retired[0], policyInput.retired[0]] },
+    JSON.parse('{"modules":[],"retired":[],"__proto__":{"x":1}}'),
+  ];
+  for (const input of invalid) {
+    assert.throws(() => parseArchitecturePolicy(input), ArchitecturePolicyError, JSON.stringify(input));
+  }
+});
+
+test('audit blocks edges and retired imports introduced between real git commits and passes the nearest valid head', async (t) => {
+  const root = repo(t);
+  const policy = parseArchitecturePolicy(policyInput);
+  const baseSha = commit(root, coreFiles, 'base');
+  const before = readdirSync(root).sort();
+
+  const invalidSha = commit(root, {
+    'src/core/leak.ts': "import { view } from '../ui/view.js';\nexport const leak = view;\n",
+    'src/ui/legacy.ts': "import { oldFetch as load } from '../core/data.js';\nexport const legacy = load();\n",
+  }, 'invalid');
+  const invalid = await runArchitectureAudit({ repoRoot: root, baseSha, headSha: invalidSha, policy });
+  assert.equal(invalid.status, 'fail');
+  assert.deepEqual(invalid.blocking.map((finding) => [finding.ruleId, finding.file, finding.line]), [
+    ['architecture/forbidden-edge', 'src/core/leak.ts', 1],
+    ['architecture/retired-import', 'src/ui/legacy.ts', 1],
+  ]);
+  assert.deepEqual(invalid.migrationPreview.map((edit) => [edit.file, edit.oldText, edit.newText]), [
+    ['src/ui/legacy.ts', 'oldFetch as load', 'fetchData as load'],
+  ]);
+  assert.deepEqual(invalid.modules.map((entry) => [entry.id, entry.dependsOn]), [['core', ['ui']], ['ui', ['core']]]);
+
+  const validSha = commit(root, {
+    'src/core/leak.ts': 'export const leak = 1;\n',
+    'src/ui/legacy.ts': "import { fetchData as load } from '../core/data.js';\nexport const legacy = load();\n",
+  }, 'nearest valid');
+  const valid = await runArchitectureAudit({ repoRoot: root, baseSha, headSha: validSha, policy });
+  assert.equal(valid.status, 'pass');
+  assert.deepEqual(valid.blocking, []);
+  assert.deepEqual(readdirSync(root).sort(), before);
+  assert.equal(git(root, 'status', '--porcelain'), '');
+});
+
+test('audit ratchets: violations already present at base do not block', async (t) => {
+  const root = repo(t);
+  const policy = parseArchitecturePolicy(policyInput);
+  const baseSha = commit(root, {
+    ...coreFiles,
+    'src/core/leak.ts': "import { view } from '../ui/view.js';\nexport const leak = view;\n",
+  }, 'base with violation');
+  const headSha = commit(root, { 'src/core/other.ts': 'export const other = 2;\n' }, 'unrelated');
+  const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+  assert.equal(result.status, 'pass');
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0]?.introduced, false);
+});
+
+test('module ownership respects path boundaries', () => {
+  const policy = parseArchitecturePolicy(policyInput);
+  const report = analyzeArchitectureSnapshot(new Map([
+    ['src/core/a.ts', 'export const a = 1;\n'],
+    ['src/core-extra/b.ts', "import { a } from '../core/a.js';\nexport const b = a;\n"],
+    ['src/ui/c.ts', "import { a } from '../core/a.js';\nexport const c = a;\n"],
+  ]), policy);
+  assert.deepEqual(report.findings, []);
+  assert.deepEqual(report.modules.map((entry) => [entry.id, entry.files]), [['core', 1], ['ui', 1]]);
+});
+
+test('retired imports are found through reexports and keep caller names', () => {
+  const policy = parseArchitecturePolicy(policyInput);
+  const report = analyzeArchitectureSnapshot(new Map([
+    ['src/core/data.ts', 'export const fetchData = 1;\nexport const oldFetch = 2;\n'],
+    ['src/core/index.ts', "export * from './data.js';\n"],
+    ['src/ui/barrel.ts', "export { oldFetch } from '../core/index.js';\n"],
+    ['src/ui/a.ts', "import { oldFetch } from '../core/index.js';\nexport const a = oldFetch;\n"],
+    ['src/ui/b.ts', "import { type oldFetch as T } from '../core/data.js';\nexport type B = T;\n"],
+  ]), policy);
+  assert.deepEqual(report.migrationPreview.map((edit) => [edit.file, edit.newText]), [
+    ['src/ui/a.ts', 'fetchData as oldFetch'],
+    ['src/ui/b.ts', 'type fetchData as T'],
+    ['src/ui/barrel.ts', 'fetchData as oldFetch'],
+  ]);
+  const source = "import { oldFetch } from '../core/index.js';\n";
+  const edit = report.migrationPreview.find((candidate) => candidate.file === 'src/ui/a.ts');
+  assert.equal(source.slice(0, edit?.start) + edit?.newText + source.slice(edit?.end), "import { fetchData as oldFetch } from '../core/index.js';\n");
+});
+
+test('proposals cover unreferenced exports, duplicate functions and invalid state candidates', () => {
+  const policy = parseArchitecturePolicy({ modules: [], retired: [] });
+  const body = (name: string): string => `export function ${name}(items: number[], limit: number): number {
+  let total = 0;
+  for (const item of items) {
+    if (item > limit) { total += item * 2; } else { total += item; }
+    if (total > 1000) { total = 1000; }
+  }
+  const adjusted = total > limit ? total - limit : total + limit;
+  return adjusted % 7 === 0 ? adjusted / 7 : adjusted;
+}
+`;
+  const report = analyzeArchitectureSnapshot(new Map([
+    ['src/a.ts', `${body('sumA')}export interface Request { isLoading: boolean; isError: boolean; data?: string }\n`],
+    ['src/b.ts', body('sumB')],
+    ['src/main.ts', "import { sumA } from './a.js';\nexport const main = sumA([1], 2);\n"],
+  ]), policy);
+  const kinds = report.proposals.map((proposal) => [proposal.kind, proposal.file, proposal.message.split(' ').slice(0, 2).join(' ')]);
+  assert.deepEqual(kinds, [
+    ['duplicate-function', 'src/a.ts', 'Function "sumA"'],
+    ['invalid-state-candidate', 'src/a.ts', 'Interface Request'],
+    ['unreferenced-export', 'src/a.ts', 'Export "Request"'],
+    ['unreferenced-export', 'src/b.ts', 'Export "sumB"'],
+    ['unreferenced-export', 'src/main.ts', 'Export "main"'],
+  ]);
+  assert.deepEqual(report.proposals[0]?.relatedLocations, ['src/a.ts:1 sumA', 'src/b.ts:1 sumB']);
+});
+
+test('audit analyzes a tracked source one byte past 1 MiB like one at 1 MiB', async (t) => {
+  const root = repo(t);
+  const policy = parseArchitecturePolicy(policyInput);
+  const baseSha = commit(root, coreFiles, 'base');
+  const forbidden = "export { view } from '../ui/view.js';\n";
+
+  for (const bytes of [1024 * 1024, 1024 * 1024 + 1]) {
+    const headSha = commit(root, { 'src/core/large.ts': forbidden + ' '.repeat(bytes - forbidden.length) }, `${bytes} bytes`);
+    const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+    assert.equal(result.status, 'fail', `${bytes} bytes`);
+    assert.deepEqual(result.blocking.map((finding) => finding.ruleId), ['architecture/forbidden-edge'], `${bytes} bytes`);
+  }
+});
+
+test('inline import types are one dependency edge: forbidden fails and permitted passes', () => {
+  const policy = parseArchitecturePolicy(policyInput);
+  const audit = (file: string, text: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/core/data.ts', 'export type Data = number;\n'],
+    ['src/ui/view.ts', 'export type View = number;\n'],
+    [file, text],
+  ]), policy);
+
+  const forbidden = audit('src/core/uses.ts', "export type T = import('../ui/view.js').View;\n");
+  assert.deepEqual(forbidden.findings.map((finding) => [finding.ruleId, finding.file, finding.line]), [
+    ['architecture/forbidden-edge', 'src/core/uses.ts', 1],
+  ]);
+  const permitted = audit('src/ui/uses.ts', "export type T = import('../core/data.js').Data;\n");
+  assert.deepEqual(permitted.findings, []);
+  assert.deepEqual(permitted.modules.map((entry) => [entry.id, entry.dependsOn]), [['core', []], ['ui', ['core']]]);
+});
+
+test('a retired public reexport imported under an alias is blocked and its replacement passes', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'impl', root: 'src/impl', allow: [] },
+      { id: 'api', root: 'src/api', allow: ['impl'] },
+      { id: 'view', root: 'src/view', allow: ['api'] },
+    ],
+    retired: [{ module: 'api', export: 'legacyApi', replacement: 'modernApi' }],
+  });
+  const audit = (imported: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/impl/types.ts', 'export const shared = 3;\n'],
+    ['src/api/index.ts', "export { shared as legacyApi, shared as modernApi } from '../impl/types.js';\n"],
+    ['src/view/use.ts', `import { ${imported} as value } from '../api/index.js';\nexport const myValue = value;\n`],
+  ]), policy);
+
+  const retired = audit('legacyApi');
+  assert.deepEqual(retired.findings.map((finding) => [finding.ruleId, finding.file]), [['architecture/retired-import', 'src/view/use.ts']]);
+  assert.deepEqual(retired.migrationPreview.map((edit) => edit.newText), ['modernApi as value']);
+  assert.deepEqual(audit('modernApi').findings, []);
+});
+
+test('previewing a multiline type import changes only the imported name', () => {
+  const source = "import { type\n oldFetch as Local } from '../core/data.js';\nexport type B = Local;\n";
+  const report = analyzeArchitectureSnapshot(new Map([
+    ['src/core/data.ts', 'export type oldFetch = number;\nexport type fetchData = number;\n'],
+    ['src/ui/multiline.ts', source],
+  ]), parseArchitecturePolicy(policyInput));
+  const edit = report.migrationPreview[0];
+  const preview = source.slice(0, edit?.start) + edit?.newText + source.slice(edit?.end);
+  const statement = ts.createSourceFile('multiline.ts', preview, ts.ScriptTarget.Latest).statements[0];
+  assert.ok(statement !== undefined && ts.isImportDeclaration(statement));
+  const bindings = statement.importClause?.namedBindings;
+  assert.ok(bindings !== undefined && ts.isNamedImports(bindings));
+  assert.deepEqual(
+    bindings.elements.map((element) => [element.isTypeOnly, element.propertyName?.text, element.name.text]),
+    [[true, 'fetchData', 'Local']],
+  );
+});
+
+test('a retired name is blocked through wildcard public reexports and the adjacent name passes', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'impl', root: 'src/impl', allow: [] },
+      { id: 'api', root: 'src/api', allow: ['impl'] },
+      { id: 'view', root: 'src/view', allow: ['api'] },
+    ],
+    retired: [{ module: 'api', export: 'legacy', replacement: 'modern' }],
+  });
+  const audit = (imported: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/impl/source.ts', 'export const legacy = 1, modern = 2;\n'],
+    ['src/api/index.ts', "export * from './barrel.js';\n"],
+    ['src/api/barrel.ts', "export * from './index.js';\nexport * from '../impl/source.js';\n"],
+    ['src/view/use.ts', `import { ${imported} as read } from '../api/index.js';\nexport const value = read;\n`],
+  ]), policy);
+
+  const retired = audit('legacy');
+  assert.deepEqual(retired.findings.map((finding) => [finding.ruleId, finding.file]), [['architecture/retired-import', 'src/view/use.ts']]);
+  assert.deepEqual(retired.migrationPreview.map((edit) => [edit.oldText, edit.newText]), [['legacy as read', 'modern as read']]);
+  assert.deepEqual(audit('modern').findings, []);
+});
+
+test('a dynamic import with options is the same edge as without them', () => {
+  const policy = parseArchitecturePolicy(policyInput);
+  const edges = (file: string, text: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/core/data.ts', 'export const data = 1;\n'],
+    ['src/ui/view.ts', 'export const view = 1;\n'],
+    [file, text],
+  ]), policy).findings.map((finding) => [finding.ruleId, finding.file, finding.line]);
+
+  assert.deepEqual(edges('src/core/load.ts', "export const load = () => import('../ui/view.js', {});\n"), [
+    ['architecture/forbidden-edge', 'src/core/load.ts', 1],
+  ]);
+  assert.deepEqual(edges('src/core/load.ts', "export const load = () => import('./data.js', {});\n"), []);
+  assert.deepEqual(edges('src/core/load.ts', "export const load = () => require('../ui/view.js', {});\n"), []);
+});
+
+test('a tracked declaration file is a dependency target under TypeScript extension substitution', async (t) => {
+  const root = repo(t);
+  const policy = parseArchitecturePolicy(policyInput);
+  const declaration = 'export type Mode = string;\n';
+  const uses = (specifier: string): string => `import type { Mode } from '${specifier}';\nexport type Local = Mode;\n`;
+  const baseSha = commit(root, {
+    'src/ui/a.d.ts': declaration,
+    'src/ui/b.d.mts': declaration,
+    'src/ui/c.d.cts': declaration,
+    'src/ui/d/index.d.ts': declaration,
+    'src/core/a.d.ts': declaration,
+  }, 'declarations');
+  const headSha = commit(root, {
+    'src/core/js.ts': uses('../ui/a.js'),
+    'src/core/mjs.ts': uses('../ui/b.mjs'),
+    'src/core/cjs.ts': uses('../ui/c.cjs'),
+    'src/core/bare.ts': uses('../ui/a'),
+    'src/core/directory.ts': uses('../ui/d'),
+    'src/ui/permitted.ts': uses('../core/a.js'),
+  }, 'imports');
+
+  const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+  assert.deepEqual(result.blocking.map((finding) => [finding.ruleId, finding.file]), [
+    ['architecture/forbidden-edge', 'src/core/bare.ts'],
+    ['architecture/forbidden-edge', 'src/core/cjs.ts'],
+    ['architecture/forbidden-edge', 'src/core/directory.ts'],
+    ['architecture/forbidden-edge', 'src/core/js.ts'],
+    ['architecture/forbidden-edge', 'src/core/mjs.ts'],
+  ]);
+});
