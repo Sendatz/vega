@@ -4212,8 +4212,11 @@ async function assessWorkLanding(
   worktreeRoot: string,
   sharedLedger: Awaited<ReturnType<typeof loadSharedVerdictLedger>>,
   mode: 'full' | 'stack',
+  prNumber: number | undefined,
 ) {
-  const previous = findVerdict(sharedLedger.records, item.verdict.prRef);
+  const previous = isUnattendedLanding(args) && prNumber !== undefined
+    ? candidateVerdict(sharedLedger.records, [{ ...item, pr: prNumber }], prNumber)
+    : findVerdict(sharedLedger.records, item.verdict.prRef);
   const trunk = await trunkSha(worktreeRoot, args.value('trunk'));
   const wtState = { ...state, root: worktreeRoot };
   const patch = await verdictPatch(
@@ -4271,7 +4274,7 @@ async function workLand(
     if (item.stage === 'review-passed') {
       const worktreeRoot = await realpath(item.binding.worktreeRoot);
       const sharedLedger = await loadSharedVerdictLedger(state.ledger, state.legacy);
-      const { impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+      const { impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode, item.pr);
       if (riskVerdict.decision !== 'auto-merge') {
         // A refused risk verdict returns before the PR number or executor is used.
         const result = await executeSafeLanding({
@@ -4315,7 +4318,7 @@ async function workLand(
     return 1;
   }
 
-  const { patch, trunk, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+  const { patch, trunk, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode, prNumber);
   const automation = unattended
     ? await landingAutomation(args, {
         prRef: String(prNumber), worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
