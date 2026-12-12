@@ -295,7 +295,9 @@ async function requiredArtifacts(
   const matched = new Set<string>();
   const absent: string[] = [];
   for (const glob of globs) {
-    const hits = files.filter((file) => file === glob || matchesProtectedPath({ pattern: glob, matchMode: 'glob' }, file));
+    // The shared matcher reads a backslash as a separator, so hide literal ones behind a byte no filename can hold.
+    const hits = files.filter((file) => file === glob
+      || matchesProtectedPath({ pattern: glob, matchMode: 'glob' }, file.replaceAll('\\', '\0')));
     if (hits.length === 0) absent.push(glob);
     for (const file of hits) matched.add(file);
   }
