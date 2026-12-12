@@ -3197,7 +3197,9 @@ async function recheckMergedFeatures(
 
 async function landedPolicy(args: Invocation, root: string, tree: string): Promise<LandedPolicy> {
   const source = await repository(args, root);
-  const repo = await repository(args, tree, root);
+  const merged = await repository(args, tree, root);
+  const stack = merged.overlay?.stack ?? (source.scope.managed ? source.scope.stack : undefined) ?? detectStack(merged.root);
+  const repo = { ...merged, stack };
   const resolved = await resolvePolicy(args, repo, undefined, { source, forPreparation: false });
   const stable = resolved.entries.map((entry) => entry.packDir !== undefined && isInside(repo.root, entry.packDir)
     ? { ...entry, packDir: join(root, relative(repo.root, entry.packDir)) } : entry);
