@@ -323,6 +323,32 @@ test('a service that exits non-zero fails the feature even when the exercise mat
   assert.deepEqual(evidence?.reasons, ['Service exited with 23.']);
 });
 
+test('service exit codes are judged when teardown ends the service, unlike cleanup signals', async () => {
+  const pid = '"$SVEGA_TMP_DIR/service.pid"';
+  const gone = `! kill -0 "$(cat ${pid})" 2>/dev/null`;
+  const waits = (code: number): VerifyDriverSpec => ({
+    id: 'd', kind: 'api', exercise: mode('cli'),
+    start: `echo $$ > ${pid}; while [ ! -e "$SVEGA_TMP_DIR/closing" ]; do sleep 0.05; done; exit ${code}`,
+    diagnose: `test -s ${pid}`,
+    teardown: `touch "$SVEGA_TMP_DIR/closing"; until ${gone}; do sleep 0.05; done`,
+  });
+  const run = async (driver: VerifyDriverSpec) => (await runOne(driver)).evidence;
+
+  const clean = await run(waits(0));
+  assert.equal(clean?.steps.start?.exitCode, 0);
+  assert.deepEqual(clean?.reasons, []);
+  const failed = await run(waits(23));
+  assert.equal(failed?.status, 'fail');
+  assert.equal(failed?.steps.start?.exitCode, 23);
+  assert.equal(failed?.steps.teardown?.exitCode, 0);
+  assert.deepEqual(failed?.reasons, ['Service exited with 23.']);
+  const stopped = await run({ ...waits(0), teardown: 'true' });
+  assert.equal(stopped?.steps.start?.exitCode, null);
+  assert.deepEqual(stopped?.reasons, []);
+  const crashed = await run({ ...waits(0), start: `echo $$ > ${pid}; kill -TERM $$`, diagnose: `until [ -s ${pid} ] && ${gone}; do sleep 0.05; done`, teardown: 'true' });
+  assert.deepEqual(crashed?.reasons, ['Service exited with a signal.']);
+});
+
 test('only the exercise step can produce the observation', async () => {
   const stale = await runOne({ id: 'd', kind: 'cli', diagnose: mode('cli'), exercise: 'true' });
   assert.equal(stale.evidence?.status, 'fail');
