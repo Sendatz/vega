@@ -152,7 +152,7 @@ function observe(scratch, cli) {
       flags,
       observation: {
         exit: status,
-        status: verdict?.status ?? report?.status ?? null,
+        status: typeof verdict?.status === 'string' ? verdict.status : null,
         revertAdvice: verdict?.revertCommand !== undefined || verdict?.revertBranch !== undefined,
       },
       stdout,
