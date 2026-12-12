@@ -1,0 +1,425 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, realpath } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join, posix, sep } from 'node:path';
+import { selectMappedFeatures } from '../core/feature-map.js';
+import { execGit } from '../core/git.js';
+import type { FeatureMapEntry, TrustStatus, VerifyDriverSpec } from '../types.js';
+import { isInside } from './generic.js';
+import { canonicalPath } from './verify.js';
+
+export interface FeatureDriverAuthorization {
+  readonly trust: TrustStatus;
+  readonly approvedDriverIds: readonly string[];
+}
+
+export interface FeatureDriverStep {
+  readonly command: string;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly stdoutSha256: string;
+  readonly stderrSha256: string;
+}
+
+export interface FeatureDriverSteps {
+  readonly start?: FeatureDriverStep;
+  readonly diagnose?: FeatureDriverStep;
+  readonly exercise?: FeatureDriverStep;
+  readonly teardown?: FeatureDriverStep;
+}
+
+export interface FeatureDriverArtifact {
+  readonly path: string;
+  readonly sha256: string;
+}
+
+export interface FeatureDriverEvidence {
+  readonly featureId: string;
+  readonly required: boolean;
+  readonly scenario?: string;
+  readonly driverId: string;
+  readonly status: 'pass' | 'fail' | 'blocked';
+  readonly reasons: readonly string[];
+  readonly expected?: unknown;
+  readonly observed?: unknown;
+  readonly workdir?: string;
+  readonly port?: number;
+  readonly steps: FeatureDriverSteps;
+  readonly artifacts: readonly FeatureDriverArtifact[];
+}
+
+export interface FeatureDriverReport {
+  readonly status: 'pass' | 'fail' | 'none';
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly runDir?: string;
+  readonly changedPaths: readonly string[];
+  readonly uncoveredPaths: readonly string[];
+  readonly requiredFeatureIds: readonly string[];
+  readonly features: readonly FeatureDriverEvidence[];
+}
+
+export interface FeatureDriverOptions {
+  readonly repoRoot: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly cacheRoot: string;
+  readonly featureMap: readonly FeatureMapEntry[];
+  readonly drivers: readonly VerifyDriverSpec[];
+  readonly authorization: FeatureDriverAuthorization;
+  readonly expected?: Readonly<Record<string, string>>;
+}
+
+type MutableSteps = { -readonly [K in keyof FeatureDriverSteps]: FeatureDriverSteps[K] };
+
+interface StepOutcome {
+  readonly evidence: FeatureDriverStep;
+  readonly tail: string;
+}
+
+interface RunningStep {
+  readonly done: Promise<StepOutcome>;
+  readonly exited: () => boolean;
+  readonly stop: () => Promise<StepOutcome>;
+}
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_TIMEOUT_MS = 300_000;
+const TAIL_BYTES = 2_048;
+const POLL_MS = 100;
+const OBSERVED_FILE = 'observed.json';
+
+function sha256(value: string | Uint8Array): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
+function isErrno(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code;
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function boundedTimeout(driver: VerifyDriverSpec): number {
+  const requested = driver.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  return Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), MAX_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;
+}
+
+function killGroup(pid: number | undefined): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch (error) {
+    if (!isErrno(error, 'ESRCH') && !isErrno(error, 'EPERM')) throw error;
+  }
+}
+
+function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): RunningStep {
+  const stdoutHash = createHash('sha256');
+  const stderrHash = createHash('sha256');
+  let tail = '';
+  let timedOut = false;
+  let exited = false;
+  const child = spawn(command, { shell: true, cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', (chunk: Buffer) => {
+    stdoutHash.update(chunk);
+    tail = (tail + chunk.toString('utf8')).slice(-TAIL_BYTES);
+  });
+  child.stderr.on('data', (chunk: Buffer) => {
+    stderrHash.update(chunk);
+    tail = (tail + chunk.toString('utf8')).slice(-TAIL_BYTES);
+  });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killGroup(child.pid);
+  }, timeoutMs);
+  child.on('exit', () => {
+    exited = true;
+    killGroup(child.pid);
+  });
+  const done = new Promise<StepOutcome>((resolveDone) => {
+    const finish = (exitCode: number | null, extra: string): void => {
+      clearTimeout(timer);
+      exited = true;
+      resolveDone({
+        evidence: {
+          command, exitCode, timedOut,
+          stdoutSha256: stdoutHash.digest('hex'), stderrSha256: stderrHash.digest('hex'),
+        },
+        tail: extra === '' ? tail : `${tail}${extra}`,
+      });
+    };
+    child.on('error', (error) => finish(null, error.message));
+    child.on('close', (code) => finish(code, ''));
+  });
+  return {
+    done,
+    exited: () => exited,
+    stop: () => {
+      killGroup(child.pid);
+      return done;
+    },
+  };
+}
+
+function runStep(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<StepOutcome> {
+  return startStep(command, cwd, env, timeoutMs).done;
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((ready, failed) => {
+    server.once('error', failed);
+    server.listen(0, '127.0.0.1', ready);
+  });
+  const address = server.address();
+  await new Promise<void>((closed) => server.close(() => closed()));
+  if (address === null || typeof address === 'string') throw new Error('Could not reserve a local port.');
+  return address.port;
+}
+
+export async function changedPathsWithPreviousNames(
+  repoRoot: string, baseSha: string, headSha: string,
+): Promise<readonly string[]> {
+  const output = await execGit(repoRoot, [
+    '-c', 'diff.autoRefreshIndex=false', 'diff', '--name-status', '-z', '-M', '--no-ext-diff', '--no-textconv',
+    baseSha, headSha, '--',
+  ]);
+  const fields = output.split('\0');
+  const paths = new Set<string>();
+  let index = 0;
+  while (index < fields.length) {
+    const status = fields[index] ?? '';
+    if (status === '') {
+      index += 1;
+      continue;
+    }
+    const width = status.startsWith('R') || status.startsWith('C') ? 2 : 1;
+    for (const path of fields.slice(index + 1, index + 1 + width)) if (path !== '') paths.add(path);
+    index += 1 + width;
+  }
+  return [...paths].sort();
+}
+
+function globRegExp(glob: string): RegExp {
+  let source = '';
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob.charAt(index);
+    if (char === '*' && glob.charAt(index + 1) === '*') {
+      index += 1;
+      if (glob.charAt(index + 1) === '/') {
+        index += 1;
+        source += '(?:.*/)?';
+      } else {
+        source += '.*';
+      }
+    } else if (char === '*') {
+      source += '[^/]*';
+    } else if (char === '?') {
+      source += '[^/]';
+    } else {
+      source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
+async function evidenceFiles(dir: string): Promise<readonly string[]> {
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => posix.join(...join(entry.parentPath, entry.name).slice(dir.length + 1).split(sep)))
+    .sort();
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function parseJson(raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(raw) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function safeName(id: string): string {
+  return id.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 48) || 'feature';
+}
+
+async function worktreeState(repoRoot: string): Promise<string> {
+  return execGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
+}
+
+interface FeatureContext {
+  readonly options: FeatureDriverOptions;
+  readonly runDir: string;
+}
+
+function evidenceOf(entry: FeatureMapEntry, fields: Omit<FeatureDriverEvidence, 'featureId' | 'required' | 'scenario' | 'driverId'>): FeatureDriverEvidence {
+  return {
+    featureId: entry.id,
+    required: entry.required === true,
+    ...(entry.scenario === undefined ? {} : { scenario: entry.scenario }),
+    driverId: entry.driverId,
+    ...fields,
+  };
+}
+
+function blocked(entry: FeatureMapEntry, reason: string): FeatureDriverEvidence {
+  return evidenceOf(entry, { status: 'blocked', reasons: [reason], steps: {}, artifacts: [] });
+}
+
+async function runFeature(
+  entry: FeatureMapEntry, driver: VerifyDriverSpec, expectedRaw: string, context: FeatureContext,
+): Promise<FeatureDriverEvidence> {
+  const { options, runDir } = context;
+  const parsedExpected = parseJson(expectedRaw);
+  if (!parsedExpected.ok) return blocked(entry, 'Expected value in trusted policy is not valid JSON.');
+  const expected = parsedExpected.value;
+  const timeoutMs = boundedTimeout(driver);
+  const featureDir = await mkdtemp(join(runDir, `${safeName(entry.id)}-`));
+  const [workdir, tmpDir, evidenceDir] = [join(featureDir, 'work'), join(featureDir, 'tmp'), join(featureDir, 'evidence')];
+  await Promise.all([workdir, tmpDir, evidenceDir].map((dir) => mkdir(dir, { recursive: true })));
+  const port = await freePort();
+  const observedPath = join(evidenceDir, OBSERVED_FILE);
+  const { SVEGA_EXPECTED_JSON: _expected, ...template } = driver.envTemplate ?? {};
+  const env: NodeJS.ProcessEnv = {
+    ...(process.env['PATH'] === undefined ? {} : { PATH: process.env['PATH'] }),
+    ...template,
+    HOME: workdir,
+    TMPDIR: tmpDir,
+    SVEGA_REPO_ROOT: options.repoRoot,
+    SVEGA_BASE_SHA: options.baseSha,
+    SVEGA_HEAD_SHA: options.headSha,
+    SVEGA_FEATURE_ID: entry.id,
+    SVEGA_SCENARIO: entry.scenario ?? '',
+    SVEGA_WORKDIR: workdir,
+    SVEGA_TMP_DIR: tmpDir,
+    SVEGA_DB_PATH: join(tmpDir, 'state.db'),
+    SVEGA_PORT: String(port),
+    SVEGA_EVIDENCE_DIR: evidenceDir,
+    SVEGA_OBSERVED_JSON: observedPath,
+  };
+  const reasons: string[] = [];
+  const steps: MutableSteps = {};
+  const artifacts: FeatureDriverArtifact[] = [];
+  let observed: unknown;
+  let service: RunningStep | undefined;
+  const before = await worktreeState(options.repoRoot);
+  try {
+    if (driver.start !== undefined) {
+      service = startStep(driver.start, workdir, env, timeoutMs * 4);
+    }
+    if (driver.diagnose !== undefined) {
+      const deadline = Date.now() + timeoutMs;
+      let ready = false;
+      for (;;) {
+        const probe = await runStep(driver.diagnose, workdir, env, Math.max(1, deadline - Date.now()));
+        steps.diagnose = probe.evidence;
+        if (probe.evidence.exitCode === 0) {
+          ready = true;
+          break;
+        }
+        if (service === undefined || service.exited() || Date.now() >= deadline) {
+          reasons.push(`Diagnose failed: ${probe.tail.trim()}`);
+          break;
+        }
+        await sleep(POLL_MS);
+      }
+      if (!ready) return evidenceOf(entry, { status: 'fail', reasons, expected, workdir: featureDir, port, steps, artifacts });
+    }
+    const exercise = await runStep(driver.exercise, workdir, env, timeoutMs);
+    steps.exercise = exercise.evidence;
+    if (exercise.evidence.timedOut) reasons.push(`Exercise exceeded ${timeoutMs}ms.`);
+    else if (exercise.evidence.exitCode !== 0) reasons.push(`Exercise exited with ${String(exercise.evidence.exitCode)}: ${exercise.tail.trim()}`);
+    else {
+      const raw = await readFile(observedPath, 'utf8').catch((error: unknown) => {
+        if (isErrno(error, 'ENOENT')) return undefined;
+        throw error;
+      });
+      const parsed = raw === undefined ? undefined : parseJson(raw);
+      if (parsed === undefined) reasons.push('Exercise did not write observed JSON.');
+      else if (!parsed.ok) reasons.push('Observed JSON is malformed.');
+      else {
+        observed = parsed.value;
+        if (canonical(observed) !== canonical(expected)) reasons.push('Observed JSON does not match the expected value.');
+      }
+    }
+    const files = await evidenceFiles(evidenceDir);
+    for (const glob of driver.evidenceGlob ?? []) {
+      const matcher = globRegExp(glob);
+      const matched = files.filter((file) => matcher.test(file));
+      if (matched.length === 0) reasons.push(`Required artifact is absent: ${glob}`);
+      for (const file of matched) {
+        if (artifacts.some((artifact) => artifact.path === file)) continue;
+        artifacts.push({ path: file, sha256: sha256(await readFile(join(evidenceDir, file))) });
+      }
+    }
+  } catch (error) {
+    reasons.push(`Driver run failed: ${message(error)}`);
+  } finally {
+    if (driver.teardown !== undefined) {
+      const teardown = await runStep(driver.teardown, workdir, env, timeoutMs);
+      steps.teardown = teardown.evidence;
+      if (teardown.evidence.timedOut) reasons.push(`Teardown exceeded ${timeoutMs}ms.`);
+      else if (teardown.evidence.exitCode !== 0) reasons.push(`Teardown exited with ${String(teardown.evidence.exitCode)}: ${teardown.tail.trim()}`);
+    }
+    if (service !== undefined) steps.start = (await service.stop()).evidence;
+  }
+  if (await worktreeState(options.repoRoot) !== before) reasons.push('Driver modified the target worktree.');
+  return evidenceOf(entry, {
+    status: reasons.length === 0 ? 'pass' : 'fail', reasons, expected,
+    ...(observed === undefined ? {} : { observed }),
+    workdir: featureDir, port, steps, artifacts,
+  });
+}
+
+async function resolveCommit(repoRoot: string, sha: string): Promise<string> {
+  return (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${sha}^{commit}`])).trim();
+}
+
+export async function runFeatureDrivers(options: FeatureDriverOptions): Promise<FeatureDriverReport> {
+  const [root, cache] = await Promise.all([realpath(options.repoRoot), canonicalPath(options.cacheRoot)]);
+  if (isInside(root, cache)) throw new Error('Feature driver cache must be outside the target worktree.');
+  const [baseSha, headSha, checkedOut] = await Promise.all([
+    resolveCommit(root, options.baseSha), resolveCommit(root, options.headSha), resolveCommit(root, 'HEAD'),
+  ]);
+  const changedPaths = await changedPathsWithPreviousNames(root, baseSha, headSha);
+  const selected = selectMappedFeatures(changedPaths, options.featureMap);
+  const uncoveredPaths = changedPaths.filter((path) => selectMappedFeatures([path], options.featureMap).length === 0);
+  const requiredFeatureIds = selected.filter((entry) => entry.required === true).map((entry) => entry.id);
+  const summary = { baseSha, headSha, changedPaths, uncoveredPaths, requiredFeatureIds };
+  if (selected.length === 0) return { status: 'none', ...summary, features: [] };
+
+  await mkdir(cache, { recursive: true });
+  const runDir = await mkdtemp(join(cache, 'feature-driver-'));
+  const context: FeatureContext = { options: { ...options, repoRoot: root, baseSha, headSha }, runDir };
+  const features: FeatureDriverEvidence[] = [];
+  for (const entry of selected) {
+    const driver = options.drivers.find((candidate) => candidate.id === entry.driverId);
+    const expectedRaw = options.expected?.[entry.id] ?? driver?.envTemplate?.['SVEGA_EXPECTED_JSON'];
+    if (checkedOut !== headSha) features.push(blocked(entry, 'Target worktree HEAD is not the evaluated head commit.'));
+    else if (driver === undefined) features.push(blocked(entry, `No driver is defined for ${entry.driverId}.`));
+    else if (options.authorization.trust !== 'trusted' || !options.authorization.approvedDriverIds.includes(driver.id)) {
+      features.push(blocked(entry, `Driver ${driver.id} is not authorized by trust policy.`));
+    } else if (expectedRaw === undefined) features.push(blocked(entry, 'No independent expected value is fixed in trusted policy.'));
+    else features.push(await runFeature(entry, driver, expectedRaw, context));
+  }
+  return {
+    status: features.every((feature) => feature.status === 'pass') ? 'pass' : 'fail',
+    ...summary, runDir, features,
+  };
+}
