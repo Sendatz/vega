@@ -410,6 +410,9 @@ function collectFacts(file: string, text: string, files: ReadonlySet<string>): F
         || (ts.isIdentifier(node.expression) && node.expression.text === 'require');
       if (dynamic && argument !== undefined && ts.isStringLiteralLike(argument)) addDependency(argument.text, node, [], true);
     }
+    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+      addDependency(node.argument.literal.text, node, [], true);
+    }
     collectFunction(file, sourceFile, node, facts);
     collectStateCandidate(file, sourceFile, node, facts);
     ts.forEachChild(node, visit);

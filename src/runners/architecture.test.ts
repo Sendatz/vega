@@ -183,3 +183,20 @@ test('audit analyzes a tracked source one byte past 1 MiB like one at 1 MiB', as
     assert.deepEqual(result.blocking.map((finding) => finding.ruleId), ['architecture/forbidden-edge'], `${bytes} bytes`);
   }
 });
+
+test('inline import types are one dependency edge: forbidden fails and permitted passes', () => {
+  const policy = parseArchitecturePolicy(policyInput);
+  const audit = (file: string, text: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/core/data.ts', 'export type Data = number;\n'],
+    ['src/ui/view.ts', 'export type View = number;\n'],
+    [file, text],
+  ]), policy);
+
+  const forbidden = audit('src/core/uses.ts', "export type T = import('../ui/view.js').View;\n");
+  assert.deepEqual(forbidden.findings.map((finding) => [finding.ruleId, finding.file, finding.line]), [
+    ['architecture/forbidden-edge', 'src/core/uses.ts', 1],
+  ]);
+  const permitted = audit('src/ui/uses.ts', "export type T = import('../core/data.js').Data;\n");
+  assert.deepEqual(permitted.findings, []);
+  assert.deepEqual(permitted.modules.map((entry) => [entry.id, entry.dependsOn]), [['core', []], ['ui', ['core']]]);
+});
