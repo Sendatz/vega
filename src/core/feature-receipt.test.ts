@@ -214,3 +214,23 @@ test('a bug needs a failing before-run with the policy scenario and reason plus 
   const { scenario: _scenario, ...unscoped } = loginRequirement;
   assert.equal(failureOf(receipt, { ...bugExpected, required: [unscoped] }), 'invalid-expectation');
 });
+
+test('an exit code outside the process status range is an unknown outcome', () => {
+  const { before: _before, ...after } = loginRecord;
+  const check = (exitCode: number, run: 'before' | 'after') => {
+    const before = run === 'before' ? { ...beforeRun, exitCode } : beforeRun;
+    const record: FeatureRecord = { ...after, ...(run === 'after' ? { exitCode } : {}), before };
+    const feature = {
+      ...hashFeatureArtifacts<FeatureObservation>({ ...after, exitCode: record.exitCode }),
+      before: hashFeatureArtifacts<FeatureFailureObservation>(before),
+    };
+    const receipt = createFeatureReceipt({ ...input, features: [feature], signingKey });
+    return failureOf(receipt, { ...bugExpected, records: [record] });
+  };
+  for (const exitCode of [-1, 1.5, 256, Number.MAX_SAFE_INTEGER]) {
+    for (const run of ['before', 'after'] as const) {
+      assert.equal(check(exitCode, run), 'unknown-outcome', `${run} exitCode=${exitCode}`);
+    }
+  }
+  for (const exitCode of [1, 255]) assert.equal(check(exitCode, 'before'), undefined, `exitCode=${exitCode}`);
+});

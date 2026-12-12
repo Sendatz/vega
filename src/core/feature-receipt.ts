@@ -236,6 +236,8 @@ function hasDuplicates(values: readonly string[]): boolean {
 
 function isKnownOutcome(observation: WithArtifactBytes<FeatureObservation>): boolean {
   return Number.isInteger(observation.exitCode)
+    && observation.exitCode >= 0
+    && observation.exitCode <= 255
     && isText(observation.observed)
     && SHA256.test(observation.stdoutSha256)
     && SHA256.test(observation.stderrSha256)
