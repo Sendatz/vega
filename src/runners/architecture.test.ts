@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
+import ts from 'typescript';
 import { ArchitecturePolicyError, analyzeArchitectureSnapshot, parseArchitecturePolicy } from '../core/architecture-audit.js';
 import { runArchitectureAudit } from './architecture.js';
 
@@ -220,4 +221,22 @@ test('a retired public reexport imported under an alias is blocked and its repla
   assert.deepEqual(retired.findings.map((finding) => [finding.ruleId, finding.file]), [['architecture/retired-import', 'src/view/use.ts']]);
   assert.deepEqual(retired.migrationPreview.map((edit) => edit.newText), ['modernApi as value']);
   assert.deepEqual(audit('modernApi').findings, []);
+});
+
+test('previewing a multiline type import changes only the imported name', () => {
+  const source = "import { type\n oldFetch as Local } from '../core/data.js';\nexport type B = Local;\n";
+  const report = analyzeArchitectureSnapshot(new Map([
+    ['src/core/data.ts', 'export type oldFetch = number;\nexport type fetchData = number;\n'],
+    ['src/ui/multiline.ts', source],
+  ]), parseArchitecturePolicy(policyInput));
+  const edit = report.migrationPreview[0];
+  const preview = source.slice(0, edit?.start) + edit?.newText + source.slice(edit?.end);
+  const statement = ts.createSourceFile('multiline.ts', preview, ts.ScriptTarget.Latest).statements[0];
+  assert.ok(statement !== undefined && ts.isImportDeclaration(statement));
+  const bindings = statement.importClause?.namedBindings;
+  assert.ok(bindings !== undefined && ts.isNamedImports(bindings));
+  assert.deepEqual(
+    bindings.elements.map((element) => [element.isTypeOnly, element.propertyName?.text, element.name.text]),
+    [[true, 'fetchData', 'Local']],
+  );
 });

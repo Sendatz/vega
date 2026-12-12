@@ -209,6 +209,7 @@ interface ImportBinding {
   readonly start: number;
   readonly end: number;
   readonly oldText: string;
+  readonly importedSpan: readonly [number, number];
   readonly line: number;
   readonly column: number;
   readonly editable: boolean;
@@ -368,7 +369,9 @@ function binding(
 ): ImportBinding {
   const start = node.getStart(sourceFile);
   const { line, character } = sourceFile.getLineAndCharacterOfPosition(start);
-  return { imported, local, typeOnly, start, end: node.end, oldText: node.getText(sourceFile), line: line + 1, column: character + 1, editable };
+  const name = ts.isImportSpecifier(node) || ts.isExportSpecifier(node) ? node.propertyName ?? node.name : node;
+  const importedSpan = [name.getStart(sourceFile) - start, name.end - start] as const;
+  return { imported, local, typeOnly, start, end: node.end, oldText: node.getText(sourceFile), importedSpan, line: line + 1, column: character + 1, editable };
 }
 
 function collectFacts(file: string, text: string, files: ReadonlySet<string>): FileFacts {
@@ -538,8 +541,10 @@ function resolveExportChain(
 }
 
 function replacementText(old: ImportBinding, replacement: string): string {
-  const prefix = old.oldText.startsWith('type ') ? 'type ' : '';
-  return old.local === replacement ? `${prefix}${replacement}` : `${prefix}${replacement} as ${old.local}`;
+  const [from, to] = old.importedSpan;
+  const head = `${old.oldText.slice(0, from)}${replacement}`;
+  if (old.local === replacement) return head;
+  return `${head}${old.oldText.slice(to) || ` as ${old.local}`}`;
 }
 
 function detectViolations(
