@@ -485,3 +485,43 @@ test('a high-risk change refuses every unattended task merge before any gh call'
     assert.deepEqual(task.ghCalls(), [], args.join(' '));
   }
 });
+
+const prChecks: readonly (readonly string[])[] = [
+  ['pr', 'check-merge', '--pr', '42', '--risk-auto'],
+  ['pr', 'check-merge', '--pr', '42', '--auto-merge'],
+  ['land', 'check', '--pr', '42', '--merge-queue'],
+  ['land', 'check-merge', '--pr', '42', '--risk-auto'],
+];
+
+async function prReviewedTask(t: test.TestContext) {
+  const task = await smallTask(t);
+  await task.succeed('--cwd', task.worktree, 'pr', 'record-review', '--pr', '42', '--owner', 'implementer',
+    '--verifier', 'reviewer', '--decision', 'pass', '--summary', 'reviewed', '--evidence', 'observed');
+  return task;
+}
+
+test('PR and CI checks return the same unattended verdict as the task check', async (t) => {
+  const task = await prReviewedTask(t);
+  await task.succeed('task', 'check-merge', 'task-1');
+  const agree = async (eligible: boolean, reason: RegExp) => {
+    const expected = JSON.parse((await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json')).stdout).automation;
+    assert.equal(expected.eligible, eligible);
+    assert.match(expected.reasons.join('\n'), reason);
+    for (const args of prChecks) {
+      const result = await task.run('--cwd', task.worktree, ...args, '--json');
+      assert.equal(result.code, eligible ? 0 : 1, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+      assert.deepEqual(JSON.parse(result.stdout).automation, expected, args.join(' '));
+    }
+  };
+
+  await agree(false, /Stored evidence is missing/);
+  const manual = await task.run('--cwd', task.worktree, 'pr', 'check-merge', '--pr', '42', '--json');
+  assert.equal(manual.code, 0, `${manual.stdout}\n${manual.stderr}`);
+  assert.equal(JSON.parse(manual.stdout).automation, undefined);
+  await task.verifyCandidate();
+  await agree(true, /^$/);
+  writeFiles(task.repo, { 'docs/note.md': 'trunk moved\n' });
+  git(task.repo, 'add', 'docs/note.md');
+  git(task.repo, 'commit', '-m', 'trunk moves');
+  await agree(false, /evidence-unverified/);
+});

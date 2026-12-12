@@ -406,7 +406,7 @@ const commands = {
       + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
-      + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
+      + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--risk-auto] [--auto-merge]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
@@ -415,7 +415,7 @@ const commands = {
       'from-mission': option, 'job-id': option, 'fleet-id': option,
       evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option,
       by: option, reason: option, proof: option,
-      trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
+      trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
       'expected-check': repeated, 'release-check': repeated,
     },
@@ -2937,12 +2937,18 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
     authPolicy: verdictAuthPolicy(args.env), stackMode: mode === 'stack',
   });
+  const automation = isUnattendedLanding(args)
+    ? await landingAutomation(args, {
+        prRef, worktreeRoot: root, baseSha: patch.baseSha, headSha: patch.headSha, trunk,
+      })
+    : undefined;
   if (action === 'check') {
-    const text = mode === 'stack' && impact.action === 'merge'
+    const report = mode === 'stack' && impact.action === 'merge'
       ? `Review valid for dependent PR.\n${formatLandingReportText(impact)}`
       : formatLandingReportText(impact);
-    args.print(impact, text);
-    return impact.action === 'merge' ? 0 : 1;
+    const text = automation === undefined ? report : `${report}\n${automationLine(automation)}`;
+    args.print(automation === undefined ? impact : { ...impact, automation }, text);
+    return impact.action === 'merge' && automation?.eligible !== false ? 0 : 1;
   }
   const result = await executeSafeLanding({
     repoRoot: root, prNumber: integer(prRef, '--pr', 1), impact, mode,
