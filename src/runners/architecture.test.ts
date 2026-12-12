@@ -240,3 +240,25 @@ test('previewing a multiline type import changes only the imported name', () => 
     [[true, 'fetchData', 'Local']],
   );
 });
+
+test('a retired name is blocked through wildcard public reexports and the adjacent name passes', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'impl', root: 'src/impl', allow: [] },
+      { id: 'api', root: 'src/api', allow: ['impl'] },
+      { id: 'view', root: 'src/view', allow: ['api'] },
+    ],
+    retired: [{ module: 'api', export: 'legacy', replacement: 'modern' }],
+  });
+  const audit = (imported: string) => analyzeArchitectureSnapshot(new Map([
+    ['src/impl/source.ts', 'export const legacy = 1, modern = 2;\n'],
+    ['src/api/index.ts', "export * from './barrel.js';\n"],
+    ['src/api/barrel.ts', "export * from './index.js';\nexport * from '../impl/source.js';\n"],
+    ['src/view/use.ts', `import { ${imported} as read } from '../api/index.js';\nexport const value = read;\n`],
+  ]), policy);
+
+  const retired = audit('legacy');
+  assert.deepEqual(retired.findings.map((finding) => [finding.ruleId, finding.file]), [['architecture/retired-import', 'src/view/use.ts']]);
+  assert.deepEqual(retired.migrationPreview.map((edit) => [edit.oldText, edit.newText]), [['legacy as read', 'modern as read']]);
+  assert.deepEqual(audit('modern').findings, []);
+});

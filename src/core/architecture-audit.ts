@@ -535,7 +535,7 @@ function resolveExportChain(
   if (name === 'default') return undefined;
   for (const star of fileFacts?.stars ?? []) {
     const found = resolveExportChain(facts, star, name, seen);
-    if (found !== undefined) return found;
+    if (found !== undefined) return [{ file, name }, ...found];
   }
   return undefined;
 }
