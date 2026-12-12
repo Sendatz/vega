@@ -31,8 +31,12 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
-import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
-import type { LandingDiffFile } from './core/landing.js';
+import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import {
+  assertExpectedSource, assertReviewedVerifier, assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest,
+  verifierCredentials, type ReviewedCandidate, type VerifierCredentials,
+} from './cli-features.js';
+import { checkVerifiedCandidate, issueVerifiedCandidate } from './runners/verified-candidate.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
@@ -56,7 +60,7 @@ import {
   recommendTargetForTask, summarizeActualModels, summarizeModelEconomics,
   type ActualModelSummary, type ModelEconomicsSummary, type ModelRunSample,
 } from './core/routing-economics.js';
-import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
+import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
@@ -139,6 +143,10 @@ const scoutOptions = { source: repeated, lens: repeated, base: option, backlog: 
 const scoutUsage = '[--source <bugs|tickets|maintenance|impact>] [--base <ref>] [--backlog <path>] [--business-context <text>] [--dry-run]';
 const dispatchOptions = { ...jobOptions, 'dry-run': flag, base: option, parallel: flag, concurrency: option, 'keep-branches': option };
 const prOptions = { pr: option, base: option, head: option };
+const prFeatureActions: Readonly<Record<string, ParseArgsOptionsConfig>> = {
+  'verify-features': { ...prOptions, trunk: option, by: option },
+  'check-features': { ...prOptions, trunk: option, mode: option },
+};
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
 type CommandGroup = 'setup' | 'repository' | 'checks' | 'tasks' | 'automation' | 'advanced';
 
@@ -397,6 +405,8 @@ const commands = {
   pr: {
     usage: 'record-review --pr <ref> --owner <id> --verifier <id> --decision <pass|pass-notes|fail> --summary <text> --evidence <text> [--evidence <text> ...] [--base <ref>] [--head <ref>] [--gate-summary <text>] [--run-id <id>] [--signature <hex>] [--model <m>] [--cost <usd>] [--attempts <n>] [--duration-ms <ms>]\n'
       + '       svega pr check-review --pr <ref> [--base <ref>] [--head <ref>]\n'
+      + '       svega pr verify-features --pr <n> --by <verifierId> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
+      + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
@@ -2681,10 +2691,16 @@ async function assertCheckoutMatchesPolicyHead(root: string, headSha: string): P
   }
 }
 
+async function repositoryPolicy(args: Invocation, root: string) {
+  const repo = await repository(args, root);
+  return { repo, resolved: await resolvePolicy(args, repo) };
+}
+
 async function verdictPatch(
   args: Invocation,
   { root, repoCommonDir, legacy }: Awaited<ReturnType<typeof autopilotState>>,
-  { trunk, mission, recordedPolicyHash, legacyRoots = [] }: {
+  { trunk, mission, recordedPolicyHash, legacyRoots = [], snapshot }: {
+    snapshot?: Awaited<ReturnType<typeof repositoryPolicy>>;
     trunk?: string;
     mission?: { headSha: string; baseSha: string; treeSha: string } | undefined;
     recordedPolicyHash?: string | undefined;
@@ -2703,9 +2719,9 @@ async function verdictPatch(
     const treeSha = (await execGit(root, ['rev-parse', `${headSha}^{tree}`])).trim();
     if (treeSha !== mission.treeSha) throw new Error('The finalized mission commit does not match the gated mission tree');
   }
-  const [patchId, gateLoosening, deltaFingerprint, { policy, entries }] = await Promise.all([
+  const [patchId, gateLoosening, deltaFingerprint, { resolved: { policy, entries } }] = await Promise.all([
     computeGitPatchId(root, baseSha, headSha), detectGateLoosening(root, baseSha, headSha),
-    computeDeltaFingerprint(root, baseSha, headSha), repository(args, root).then((repo) => resolvePolicy(args, repo)),
+    computeDeltaFingerprint(root, baseSha, headSha), snapshot ?? repositoryPolicy(args, root),
   ]);
   const checkoutPolicy = entries.some(({ packDir }) => packDir === root);
   const hashAt = (packDir: string) => computeConfigHash(packDir === root ? policy
@@ -3010,6 +3026,137 @@ function exportRuleset(args: Invocation): number {
   return 0;
 }
 
+async function reviewedCandidate(
+  args: Invocation, prNumber: number, credentials: VerifierCredentials, caller?: string,
+): Promise<ReviewedCandidate> {
+  const state = await autopilotState(args);
+  const { root, ledger, legacy, evidenceDir } = state;
+  const [{ records, legacyRoots }, work] = await Promise.all([
+    loadSharedVerdictLedgerReadOnly(ledger, legacy),
+    loadWorkStore(defaultWorkStorePath(evidenceDir)),
+  ]);
+  const tracked = work.items.find((item) => item.pr === prNumber && 'verdict' in item);
+  const record = findVerdict(records, String(prNumber))
+    ?? (tracked !== undefined && 'verdict' in tracked ? findVerdict(records, tracked.verdict.prRef) : undefined);
+  if (record === undefined) throw new Error(`No independent verdict was recorded for PR ${prNumber}.`);
+  assertReviewedVerifier(credentials, record, caller);
+
+  const trunk = await trunkSha(root, args.value('trunk'));
+  await assertCheckoutMatchesPolicyHead(root, await resolveCommit(root, args.value('head') ?? 'HEAD'));
+  const snapshot = await repositoryPolicy(args, root);
+  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, snapshot });
+  const checkedOutSha = await resolveCommit(root, 'HEAD');
+  if (checkedOutSha !== patch.headSha) throw new Error(`Check out ${patch.headSha} before verifying features.`);
+  assertExpectedSource(args.env, prNumber, checkedOutSha, record.headSha);
+  if (patch.baseSha !== (await execGit(root, ['merge-base', trunk, patch.headSha])).trim()) {
+    throw new Error('--base must match the merge base of the PR head and trunk');
+  }
+  const items = work.items.filter((item) => item.pr === prNumber
+    || ('verdict' in item && (item.verdict.prRef === record.prRef || item.verdict.headSha === patch.headSha))
+    || ('gate' in item && item.gate.headSha === patch.headSha));
+  const impact = await evaluateTrunkImpact({
+    worktreeRoot: root, baseRef: patch.baseSha, headRef: patch.headSha, trunkRef: trunk,
+    rebasedCount: Math.max(0, ...items.map((item) => item.rebases)),
+    verdictRecord: record, gateLoosening: patch.gateLoosening,
+    currentHeadSha: patch.headSha, currentPatchId: patch.patchId, currentBaseSha: patch.baseSha,
+    currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
+    authPolicy: verdictAuthPolicy(args.env), stackMode: false,
+  });
+  if (impact.action !== 'merge') throw new Error(`The review is not current (${impact.action}): ${impact.reasons.join(' ')}`);
+
+  const { repo, resolved } = snapshot;
+  const cacheRoot = join(dirname(evidenceDir), 'features');
+  await assertOutsideWorktree(root, cacheRoot);
+  return {
+    prRef: record.prRef, repoRoot: root, cacheRoot, baseSha: patch.baseSha, headSha: patch.headSha, trunkSha: trunk,
+    ownerId: record.ownerId, verifierId: record.verifierId, policyHash: patch.policyHash,
+    featureMap: resolved.policy.verify?.featureMap ?? [], drivers: resolved.policy.verify?.drivers ?? [],
+    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
+    bug: items.some((item) => item.kind === 'bug'),
+    gateLoosening: patch.gateLoosening, protectedPaths: resolved.policy.protectedPaths,
+    holdDir: automationHoldDir(evidenceDir),
+  };
+}
+
+async function unattendedCandidate(args: Invocation, prNumber: number, caller?: string) {
+  const credentials = verifierCredentials(args.env);
+  const deployment = unattendedDeployment(args.env, credentials.roster);
+  const reviewed = await reviewedCandidate(args, prNumber, credentials, caller);
+  const policyDigest = unattendedDigest(deployment, reviewed.policyHash);
+  return { deployment, reviewed, options: { ...reviewed, signingKey: credentials.signingKey, policyDigest } };
+}
+
+function evidenceSummary({ reviewed, options }: Awaited<ReturnType<typeof unattendedCandidate>>) {
+  const { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk } = reviewed;
+  return { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyDigest: options.policyDigest };
+}
+
+async function unattendedEligibility(args: Invocation, prNumber: number) {
+  const candidate = await unattendedCandidate(args, prNumber);
+  const { deployment, reviewed, options } = candidate;
+  const verification = await checkVerifiedCandidate(options);
+  const risk = await assessPatchRisk({
+    worktreeRoot: reviewed.repoRoot, baseSha: reviewed.baseSha, headSha: reviewed.headSha,
+    gateLoosening: reviewed.gateLoosening, protectedPaths: reviewed.protectedPaths,
+  });
+  const decision = await decideReviewedCandidate({ deployment, holdDir: reviewed.holdDir, risk, verification });
+  return {
+    ...verification, ...evidenceSummary(candidate), risk,
+    eligible: decision.eligible, reasons: [...verification.reasons, ...decision.reasons],
+  };
+}
+
+function featureArguments(args: Invocation): number {
+  if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
+  for (const name of ['base', 'head', 'trunk', 'by']) {
+    const value = args.value(name);
+    if (value !== undefined) required(value, `--${name}`);
+  }
+  return integer(required(args.value('pr'), '--pr'), '--pr', 1);
+}
+
+async function assertExplicitRevisions(args: Invocation): Promise<void> {
+  if (['base', 'head', 'trunk'].every((name) => args.value(name) === undefined)) return;
+  const root = await repoRoot(args.cwd);
+  const [base, head, trunk] = await Promise.all(['base', 'head', 'trunk'].map(async (name) => {
+    const ref = args.value(name);
+    return ref === undefined ? undefined : resolveCommit(root, ref);
+  }));
+  if (base === undefined) return;
+  const mergeBase = await execGit(root, ['merge-base', trunk ?? await trunkSha(root, undefined), head ?? await resolveCommit(root, 'HEAD')]);
+  if (base !== mergeBase.trim()) throw new Error('--base must match the merge base of the PR head and trunk');
+}
+
+async function checkFeatures(args: Invocation): Promise<number> {
+  const prNumber = featureArguments(args);
+  const mode = choose(required(args.value('mode'), '--mode'), ['shadow', 'enforce'], '--mode');
+  await assertExplicitRevisions(args);
+  let report: Record<string, unknown> & { readonly eligible: boolean; readonly reasons: readonly string[] };
+  try {
+    report = await unattendedEligibility(args, prNumber);
+  } catch (error) {
+    report = { eligible: false, reasons: [error instanceof Error ? error.message : String(error)] };
+  }
+  args.print({ mode, ...report }, report.eligible
+    ? `PR ${prNumber} is eligible for unattended handling.`
+    : `PR ${prNumber} is not eligible:\n${report.reasons.join('\n')}`);
+  return mode === 'shadow' || report.eligible ? 0 : 1;
+}
+
+async function verifyFeatures(args: Invocation): Promise<number> {
+  const prNumber = featureArguments(args);
+  const caller = required(args.value('by'), '--by').trim();
+  let report: Record<string, unknown> & { readonly valid: boolean; readonly reasons: readonly string[] };
+  try {
+    const candidate = await unattendedCandidate(args, prNumber, caller);
+    report = { ...await issueVerifiedCandidate(candidate.options), ...evidenceSummary(candidate) };
+  } catch (error) {
+    report = { valid: false, reasons: [error instanceof Error ? error.message : String(error)] };
+  }
+  args.print(report, report.valid ? `Feature evidence issued for PR ${prNumber}.` : `No feature evidence:\n${report.reasons.join('\n')}`);
+  return report.valid ? 0 : 1;
+}
+
 async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
   if (invokedAs === 'verdict') return verdict(args);
   if (invokedAs === 'land') return land(args, true);
@@ -3018,6 +3165,8 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
     return land(args, false);
   }
   if (action === 'export-ruleset') return exportRuleset(args);
+  if (action === 'verify-features') return verifyFeatures(args);
+  if (action === 'check-features') return checkFeatures(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
   return verdict(args);
 }
@@ -3703,43 +3852,6 @@ async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) 
   return { changedFiles, changedLineCount };
 }
 
-async function collectLandingDiffStats(worktreeRoot: string, baseSha: string, headSha: string) {
-  const [nameStatus, numstat] = await Promise.all([
-    execGit(worktreeRoot, ['diff', '--name-status', '-z', '-M', `${baseSha}..${headSha}`]),
-    execGit(worktreeRoot, ['diff', '--numstat', '-z', '-M', `${baseSha}..${headSha}`]),
-  ]);
-  const files: LandingDiffFile[] = [];
-  const fields = nameStatus.split('\0').values();
-  const nextPath = (label: string): string => {
-    const path = fields.next().value;
-    if (path === undefined || path.length === 0) throw new Error(`${label} is required`);
-    return path;
-  };
-  for (const code of fields) {
-    if (code === '') continue;
-    const path = nextPath('Changed path');
-    if (code.startsWith('R')) {
-      files.push({ path: nextPath('Renamed path'), previousPath: path, status: 'renamed' });
-    } else {
-      files.push({ path, status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified' });
-    }
-  }
-  let addedLines = 0;
-  let deletedLines = 0;
-  const rows = numstat.split('\0').values();
-  for (const row of rows) {
-    if (row === '') continue;
-    const [added, deleted, ...path] = row.split('\t');
-    addedLines += added === '-' ? 0 : Number(added);
-    deletedLines += deleted === '-' ? 0 : Number(deleted);
-    if (path.join('\t') === '') {
-      rows.next();
-      rows.next();
-    }
-  }
-  return { files, addedLines, deletedLines };
-}
-
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
@@ -4101,19 +4213,10 @@ async function assessWorkLanding(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
-  const [diffStats, { policy }] = await Promise.all([
-    collectLandingDiffStats(worktreeRoot, patch.baseSha, patch.headSha),
-    repository(args, worktreeRoot).then((repo) => resolvePolicy(args, repo)),
-  ]);
-  const protectedPathHits = diffStats.files
-    .flatMap(({ path, previousPath }) => previousPath === undefined ? [path] : [path, previousPath])
-    .filter((path) => policy.protectedPaths.some((rule) => matchesProtectedPath(rule, join(worktreeRoot, path), worktreeRoot)));
-  const riskVerdict = assessLandingRiskFromDiff({
-    changedFiles: diffStats.files,
-    addedLines: diffStats.addedLines,
-    deletedLines: diffStats.deletedLines,
-    protectedPathHits,
-    gateLoosening: patch.gateLoosening,
+  const { policy } = await resolvePolicy(args, await repository(args, worktreeRoot));
+  const riskVerdict = await assessPatchRisk({
+    worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha,
+    gateLoosening: patch.gateLoosening, protectedPaths: policy.protectedPaths,
   });
   return { patch, impact, riskVerdict };
 }
@@ -6358,8 +6461,13 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (resolved === undefined) throw new Error(`Unknown command: ${command}. Run: svega help --all`);
     const { canonical, invokedAs } = resolved;
     const definition = commands[canonical];
-    const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
+    let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
+    if (invokedAs === 'pr') {
+      const [action = ''] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
+      const own = Object.hasOwn(prFeatureActions, action) ? prFeatureActions[action] : undefined;
+      if (own !== undefined) options = { ...globalOptions, ...own };
+    }
     if (canonical === 'agents') {
       const [action] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
       if (action !== 'compare') delete options.input;
