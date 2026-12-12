@@ -134,7 +134,7 @@ The example driver exits 0 after observing, so it serves changes only. A bug nee
 | Signing key | Only in the review, verification and gate jobs. |
 | Code under test | The driver runs it. Vega omits the signing keys from the driver's environment, but it is not a sandbox. Run verification on a disposable runner without production credentials, and do not leave the key in a file that runner code can read. |
 
-A driver's `start` command must stay in the foreground, inside the process group Vega assigns to it. Direct detachment is not supported; Vega blocks `setsid`, `nohup`, `--detach` and `--daemon` in `start`. A trusted wrapper that daemonizes by itself escapes this check and needs isolation from your deployment. Drivers must not prompt for input or write to production.
+A driver's `start` command must stay in the foreground, inside the process group Vega assigns to it. Direct detachment is not supported; Vega blocks `setsid`, `nohup`, `--detach` and `--daemonize` in `start`. It matches those spellings and is not a shell parser. A trusted wrapper that daemonizes by itself escapes this check and needs isolation from your deployment. Drivers must not prompt for input or write to production.
 
 ## Gate a pull request in CI
 
