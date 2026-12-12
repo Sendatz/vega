@@ -93,11 +93,6 @@ function isFileFallbackName(name: string): boolean {
   return /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(name.trim());
 }
 
-function testPointName(raw: string): string | undefined {
-  if (/\s+#\s*(?:SKIP|TODO)\b/i.test(raw)) return undefined;
-  return raw.replace(/\s+#\s*(?:SKIP|TODO)\b.*$/i, '').trim();
-}
-
 function isInside(root: string, path: string): boolean {
   const fromRoot = relative(root, path);
   return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`);
@@ -147,12 +142,18 @@ function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile {
   };
 }
 
+const CONTROL_CHARACTERS: Readonly<Record<string, string>> = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+
+// Node prints control characters in a name as backslash sequences, which a file name can also hold.
+function namesReportedFile(namesFile: NamesFile, name: string): boolean {
+  return namesFile(name)
+    || namesFile(name.replace(/\\([bfnrtv])/g, (sequence, letter: string) => CONTROL_CHARACTERS[letter] ?? sequence));
+}
+
 type PassingPoint = 'test' | 'file-load';
 
-function passingPoint(raw: string | undefined, namesFile: NamesFile): PassingPoint | undefined {
-  if (raw === undefined) return undefined;
-  const name = testPointName(raw);
-  if (name === undefined) return undefined;
+function passingPoint(name: string | undefined, namesFile: NamesFile): PassingPoint | undefined {
+  if (name === undefined || /\s+#\s*(?:SKIP|TODO)\b/i.test(name)) return undefined;
   return isFileFallbackName(name) || namesFile(name) ? 'file-load' : 'test';
 }
 
@@ -165,16 +166,18 @@ function isTapSuitePoint(lines: readonly string[], index: number, indent: string
 }
 
 function tapPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
-  const match = /^(\s*)ok\s+\d+\s+-\s+(.+?)\s*$/.exec(lines[index] ?? '');
+  const match = /^(\s*)ok\s+\d+\s+- (.+)$/.exec(lines[index] ?? '');
   if (match === null || isTapSuitePoint(lines, index, match[1] ?? '')) return undefined;
-  return passingPoint(match[2], match[1] === '' ? (name) => namesFile(name.replace(/\\([\\#])/g, '$1')) : () => false);
+  return passingPoint(match[2], match[1] === ''
+    ? (name) => namesReportedFile(namesFile, name.replace(/\\([\\#])/g, '$1'))
+    : () => false);
 }
 
 function specPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
-  const match = /^(\s*)✔\s+(.+?)\s*$/.exec(lines[index] ?? '');
+  const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
   return passingPoint(
-    match?.[2]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''),
-    match?.[1] === '' ? namesFile : () => false,
+    match?.[2]?.replace(/ \([^()]*ms\)(?= #|$)/, ''),
+    match?.[1] === '' ? (name) => namesReportedFile(namesFile, name) : () => false,
   );
 }
 
@@ -182,7 +185,7 @@ function specPassingPoint(lines: readonly string[], index: number, namesFile: Na
 function withoutSpecSuiteClosers(lines: readonly string[]): readonly string[] {
   const open: { readonly indent: number; readonly name: string; hasChild: boolean }[] = [];
   return lines.map((line) => {
-    const match = /^(\s*)([▶✔✖﹣])\s+(.+?)\s*$/.exec(line);
+    const match = /^(\s*)([▶✔✖﹣]) (.+)$/.exec(line);
     if (match === null) return line;
     const [, spaces = '', symbol = '', text = ''] = match;
     const indent = spaces.length;
@@ -192,7 +195,7 @@ function withoutSpecSuiteClosers(lines: readonly string[]): readonly string[] {
       open.push({ indent, name: text, hasChild: false });
       return line;
     }
-    const name = text.replace(/\s+\([^()]*ms\)(?:\s+#.*)?$/, '');
+    const name = text.replace(/ \([^()]*ms\)(?: #.*)?$/, '');
     if (top?.hasChild !== true || top.indent !== indent || top.name !== name) return line;
     open.pop();
     return '';

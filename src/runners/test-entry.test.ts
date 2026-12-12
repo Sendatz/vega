@@ -74,3 +74,33 @@ test('the TypeScript runner never counts an empty extensionless Node entry as ex
   assert.equal(await run('checks/load'), 'unknown');
   assert.equal(await run('checks/real.cjs'), 'success');
 });
+
+test('keeps the whitespace in a Node entry name before resolving it', async (context) => {
+  const { worktreeRoot, cacheRoot } = await fixture(context);
+  const entries = ['smoke ', ' lead', ' both ', 'two  spaces', 'tab\there', 'end\t', '\tstart', 'a#b '];
+  await Promise.all([
+    ...entries.map((entry) => writeFile(join(worktreeRoot, entry), '')),
+    writeFile(join(worktreeRoot, 'skip.cjs'), "require('node:test').skip(' later ')"),
+    writeFile(join(worktreeRoot, 'spaced.cjs'), "require('node:test')(' smoke ', () => {})"),
+    writeFile(join(worktreeRoot, 'suite.cjs'), "const { describe, it } = require('node:test'); describe(' suite ', () => it(' two  spaces ', () => {}))"),
+  ]);
+  for (const reporter of ['tap', 'spec']) {
+    const run = async (...args: readonly string[]) => {
+      const quoted = args.map((arg) => `'${arg}'`).join(' ');
+      const result = await runGenericTest({
+        worktreeRoot, cacheRoot, mode: 'unit', trustStatus: 'trusted',
+        spec: { command: `node --test --test-reporter=${reporter} ${quoted}` },
+      });
+      assert.equal(result.exitCode, 0, result.stderr);
+      return result.execution.status;
+    };
+    for (const entry of entries) {
+      const label = `${reporter} ${JSON.stringify(entry)}`;
+      assert.equal(await run(entry), 'unknown', label);
+      assert.equal(await run(entry, 'skip.cjs'), 'unknown', label);
+    }
+    assert.equal(await run('smoke ', 'spaced.cjs'), 'success', reporter);
+    assert.equal(await run('suite.cjs'), 'success', reporter);
+    assert.equal(await run(' lead', 'suite.cjs'), 'success', reporter);
+  }
+});
