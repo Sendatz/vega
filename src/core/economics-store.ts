@@ -92,6 +92,7 @@ export interface MeasuredCost {
 
 export async function recordMeasuredCost(filePath: string, measured: MeasuredCost): Promise<'recorded' | 'unchanged'> {
   const { runId, jobId, attempt, costUsd } = measured;
+  if (!Number.isFinite(costUsd) || costUsd < 0) throw new Error('Cost must be a finite nonnegative number');
   const matches = (await readModelRunSamples(filePath))
     .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
   const facts = ({ targetId, model, passed, escalatedFromTargetId }: ModelRunSample) =>
