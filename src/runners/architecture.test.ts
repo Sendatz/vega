@@ -308,3 +308,62 @@ test('a tracked declaration file is a dependency target under TypeScript extensi
     ['architecture/forbidden-edge', 'src/core/mjs.ts'],
   ]);
 });
+
+test('dot and directory specifiers resolve to the tracked index, including the repository root', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'entry', root: 'index.js', allow: [] },
+      { id: 'lib', root: 'lib/index.js', allow: [] },
+      { id: 'app', root: 'app', allow: [] },
+      { id: 'root-use', root: 'a.cjs', allow: [] },
+      { id: 'lib-use', root: 'lib/a.cjs', allow: [] },
+      { id: 'lib-deep', root: 'lib/deep', allow: [] },
+    ],
+    retired: [],
+  });
+  const edges = (file: string, specifier: string) => analyzeArchitectureSnapshot(new Map([
+    ['index.js', 'module.exports = 1;\n'],
+    ['lib/index.js', 'module.exports = 2;\n'],
+    [file, `module.exports = require('${specifier}');\n`],
+  ]), policy).findings.map((finding) => [finding.ruleId, finding.file]);
+
+  for (const [file, specifier] of [
+    ['app/a.cjs', '..'],
+    ['app/a.cjs', '../'],
+    ['app/a.cjs', '../index.js'],
+    ['app/deep/a.cjs', '../..'],
+    ['app/a.cjs', '../lib'],
+    ['lib/deep/a.cjs', '..'],
+    ['lib/a.cjs', '.'],
+    ['lib/a.cjs', './'],
+    ['a.cjs', '.'],
+    ['a.cjs', './'],
+    ['a.cjs', './index.js'],
+  ] as const) {
+    assert.deepEqual(edges(file, specifier), [['architecture/forbidden-edge', file]], `${file} ${specifier}`);
+  }
+  assert.deepEqual(edges('app/a.cjs', '.'), []);
+  assert.deepEqual(edges('app/a.cjs', '../..'), []);
+});
+
+test('relative specifiers substitute extensions the way TypeScript does', () => {
+  const targets = ['m.ts', 'm.mts', 'c.ts', 'c.cts', 'r.ts', 'r.tsx', 'd.js', 'd.d.ts'];
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'use', root: 'use', allow: [] },
+      ...targets.map((file) => ({ id: file, root: `lib/${file}`, allow: [] })),
+    ],
+    retired: [],
+  });
+  const target = (specifier: string) => analyzeArchitectureSnapshot(new Map([
+    ...targets.map((file): [string, string] => [`lib/${file}`, 'export {};\n']),
+    ['use/a.ts', `import '${specifier}';\n`],
+  ]), policy).modules.find((entry) => entry.id === 'use')?.dependsOn;
+
+  assert.deepEqual(target('../lib/m.mjs'), ['m.mts']);
+  assert.deepEqual(target('../lib/c.cjs'), ['c.cts']);
+  assert.deepEqual(target('../lib/r.js'), ['r.ts']);
+  assert.deepEqual(target('../lib/r.jsx'), ['r.tsx']);
+  assert.deepEqual(target('../lib/d.js'), ['d.d.ts']);
+  assert.deepEqual(target('../lib/m'), ['m.ts']);
+});
