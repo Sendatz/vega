@@ -69,6 +69,7 @@ interface FixtureOptions {
   readonly change?: Readonly<Record<string, string>>;
   readonly features?: readonly Feature[];
   readonly trusted?: boolean;
+  readonly base?: Readonly<Record<string, string>>;
 }
 
 async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
@@ -84,7 +85,7 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
   git(repo, 'init', '-q', '-b', 'main');
   git(repo, 'config', 'user.name', 'Test User');
   git(repo, 'config', 'user.email', 'test@example.com');
-  commit(repo, { 'app/state.txt': 'ready\n', 'search/state.txt': 'ready\n', 'README.md': 'readme\n' }, 'init');
+  commit(repo, { 'app/state.txt': 'ready\n', 'search/state.txt': 'ready\n', 'README.md': 'readme\n', ...options.base }, 'init');
   git(repo, 'checkout', '-q', '-b', 'feature');
   const change = options.change ?? { 'app/state.txt': 'fixed\n' };
   commit(repo, change, 'change');
@@ -541,4 +542,41 @@ test('selects the merged pack stack from the managed project override, not from 
   assert.deepEqual([...result.features.selected].sort(), ['ship-date', 'smoke']);
   assert.deepEqual(result.features.regressed, ['ship-date']);
   assert.deepEqual(await held(task), ['ship-date:feature']);
+});
+
+test('does not authorize a registered pack inside the repository by its source registration alone', async (t) => {
+  const spawns = join(mkdtempSync(join(tmpdir(), 'svega-local-pack-')), 'local.log');
+  t.after(() => rmSync(dirname(spawns), { recursive: true, force: true }));
+  const task = await fixture(t, { base: {
+    'tools/pack/svega-pack.json': JSON.stringify({
+      version: 1, id: 'local-features', name: 'local-features', scope: 'project',
+      verify: {
+        drivers: [{
+          id: 'local', kind: 'cli',
+          exercise: `${JSON.stringify(process.execPath)} "\${packDir}/drive.mjs" ${JSON.stringify(spawns)} app/state.txt`,
+          envTemplate: { SVEGA_EXPECTED_JSON: '{"state":"fixed"}' },
+        }],
+        featureMap: [{ id: 'local', coveredFiles: ['app'], driverId: 'local', required: true }],
+      },
+    }),
+    'tools/pack/drive.mjs': driver,
+  } });
+  const local = join(task.repo, 'tools', 'pack');
+  for (const args of [['pack', 'register', local], ['trust', 'add-source', local]]) {
+    assert.equal((await task.run(args)).code, 0, args.join(' '));
+  }
+
+  const result = await task.watch(...recheck);
+
+  assert.equal(result.code, 1, JSON.stringify(result));
+  assert.equal(result.features?.status, 'not-proven');
+  assert.deepEqual(result.features.unproven, ['local']);
+  assert.match(result.features.reasons.join('\n'), /not trusted/);
+  assert.equal(existsSync(spawns), false);
+  assert.deepEqual(task.spawns(), [`app ${task.mergeSha}`]);
+
+  assert.equal((await task.run(['trust', 'approve'])).code, 0);
+  const approved = await task.watch(...recheck);
+  assert.deepEqual([approved.code, approved.features?.status], [0, 'passed'], JSON.stringify(approved));
+  assert.equal(readFileSync(spawns, 'utf8').trim(), `local ${task.mergeSha}`);
 });

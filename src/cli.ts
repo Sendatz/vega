@@ -3180,7 +3180,7 @@ async function landedPolicy(args: Invocation, root: string, tree: string): Promi
     ? { ...entry, packDir: join(root, relative(repo.root, entry.packDir)) } : entry);
   return {
     featureMap: resolved.policy.verify?.featureMap ?? [], drivers: resolved.policy.verify?.drivers ?? [],
-    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
+    isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved, source.root),
     policyDigest: computeConfigHash(mergeResolvedPolicy(stable, resolved.policy.policyPreset)),
   };
 }
