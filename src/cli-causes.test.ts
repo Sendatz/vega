@@ -45,7 +45,7 @@ function setup(t: test.TestContext) {
     return JSON.parse(result.stdout) as {
       causes: { id: string; basis: string; confidence: string; count: number; features: string[]; repros: string[]; sourceRefs: string[];
         occurrences: { files: string[] }[];
-        replay: { verdict: string; basis: string } }[];
+        recommendedLevel: string; replay: { verdict: string; basis: string; results: { text: string; verdict: string }[] } }[];
       mistakeClasses: { id: string; confidence: string }[];
     };
   };
@@ -139,4 +139,19 @@ test('only the terminal trailer block declares an invariant, not examples in pro
   commit('fix: first\n\nExplanation.\n\nInvariant: real.case\nSigned-off-by: Fixture <fixture@example.test>', 'a/one.ts');
   commit('fix: second\n\nInvariant: real.case', 'b/two.ts');
   assert.deepEqual(run().causes.map(({ id, count }) => [id, count]), [['real.case', 2]]);
+});
+
+test('each mechanical cause replays only its own rule over multi-file fixes', (t) => {
+  const { commit, run } = setup(t);
+  commit('fix: remove explicit any from first update', '.env.test', 'db/migrations/001.sql');
+  commit('fix: remove explicit any from second update', '.env.test', 'db/migrations/002.sql');
+  const causes = new Map(run().causes.map((cause) => [cause.id, cause]));
+  const paths = (id: string) => causes.get(id)?.replay.results.map(({ text, verdict }) => [text, verdict]);
+  assert.deepEqual(paths('evolve/protect/.env.test'),
+    [['.env.test', 'caught'], ['db/migrations/001.sql', 'missed'], ['db/migrations/002.sql', 'missed']]);
+  assert.deepEqual(paths('evolve/protect/db/migrations'),
+    [['.env.test', 'missed'], ['db/migrations/001.sql', 'caught'], ['db/migrations/002.sql', 'caught']]);
+  assert.equal(causes.get('evolve/protect/.env.test')?.recommendedLevel, 'guard');
+  assert.equal(causes.get('evolve/strict-type-policy')?.replay.verdict, 'inconclusive');
+  assert.equal(causes.get('evolve/strict-type-policy')?.recommendedLevel, 'lint-or-check');
 });

@@ -276,22 +276,16 @@ async function scanMistakes({
   };
 }
 
-function detectorsFor(evidence: readonly CorrectionEvidence[]): { detectors: ReplayDetector[]; level?: MistakeClass['recommendedLevel'] } {
-  const detectors: ReplayDetector[] = [];
-  let level: MistakeClass['recommendedLevel'] | undefined;
-  for (const entry of evidence) {
-    for (const { recommendedLevel, suggestedRule } of mechanicalRules(entry)) {
-      level ??= recommendedLevel;
-      const guard = (suggestedRule.snippet as Partial<PolicyPackManifest>).guard;
-      for (const { pattern, matchMode } of guard?.protectedPaths ?? []) {
-        detectors.push({ kind: 'path', pattern, matchMode: matchMode ?? 'auto' });
-      }
-      for (const { match, isRegex } of guard?.blockedCommands ?? []) {
-        if (isRegex === true) detectors.push({ kind: 'command', match });
-      }
-    }
-  }
-  return level === undefined ? { detectors } : { detectors, level };
+function detectorsFor(rules: readonly MistakeRule[]): ReplayDetector[] {
+  return rules.flatMap(({ suggestedRule }) => {
+    const { guard } = suggestedRule.snippet as Partial<PolicyPackManifest>;
+    return [
+      ...(guard?.protectedPaths ?? []).map(({ pattern, matchMode }): ReplayDetector =>
+        ({ kind: 'path', pattern, matchMode: matchMode ?? 'auto' })),
+      ...(guard?.blockedCommands ?? []).flatMap(({ match, isRegex }): ReplayDetector[] =>
+        isRegex === true ? [{ kind: 'command', match }] : []),
+    ];
+  });
 }
 
 async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
@@ -309,7 +303,8 @@ async function buildCauses(
   const tracked = await trackedFiles(worktreeRoot);
   const structured = groupByInvariant(evidence, minOccurrences).map((cause) => {
     const entries = evidence.filter(({ invariant }) => invariant === cause.invariant);
-    return { ...cause, entries };
+    const rules = entries.flatMap(mechanicalRules);
+    return { cause: { ...cause, recommendedLevel: rules[0]?.recommendedLevel ?? cause.recommendedLevel }, entries, rules };
   });
   const fallback = groupMistakes(evidence.filter(({ invariant }) => invariant === undefined), minOccurrences)
     .map((mistake) => ({
@@ -322,18 +317,16 @@ async function buildCauses(
         replay: { verdict: 'inconclusive' as const, basis: replayBasis, results: [] },
       },
       entries: mistake.evidence,
+      rules: [mistake],
     }));
-  return [...structured.map(({ entries, ...cause }) => ({ cause, entries })), ...fallback].map(({ cause, entries }) => {
-    const { detectors, level } = detectorsFor(entries);
+  return [...structured, ...fallback].map(({ cause, entries, rules }) => {
     const violating = [...new Set(entries.flatMap(({ files }) => files))].sort();
     const examples: ReplayExample[] = [
       ...violating.map((text) => ({ kind: 'path' as const, text, violating: true })),
       ...nearestCorrectPaths(violating, tracked).map((text) => ({ kind: 'path' as const, text, violating: false })),
       ...entries.map(({ summary }) => ({ kind: 'command' as const, text: summary, violating: true })),
     ];
-    return {
-      ...cause, recommendedLevel: level ?? cause.recommendedLevel, replay: replayDetectors(detectors, examples),
-    };
+    return { ...cause, replay: replayDetectors(detectorsFor(rules), examples) };
   });
 }
 
