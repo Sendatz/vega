@@ -106,6 +106,8 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
   const [current] = latestPerRun(matches);
   if (!current) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
   if (current.costUsd === costUsd) return 'unchanged';
+  const content = await readFile(filePath, 'utf8');
+  if (!content.endsWith('\n')) await appendFile(filePath, '\n', 'utf8');
   await appendModelRunSample(filePath, { ...current, costUsd });
   return 'recorded';
 }
