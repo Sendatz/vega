@@ -99,7 +99,7 @@ async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string
     const { root, path: cwd } = await resolveWorktreePath(worktreeRoot, check.cwd ?? '.');
     const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, { timeoutMs });
     const provenPass = TOOL_EVIDENCE[tool] !== 'exercise'
-      || classifyTestExecution({ exitCode, stdout, stderr }).status === 'success';
+      || classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd, root } }).status === 'success';
     const execution: CheckExecutionStatus = failure !== undefined ? 'not-run'
       : exitCode !== 0 ? 'failure'
       : provenPass ? 'success' : 'not-run';
@@ -219,7 +219,8 @@ export async function runGenericTest(options: TestRunOptions & {
         ...base, exitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
         status: failure !== undefined ? 'error' : exitCode === 0 ? 'pass' : 'fail',
         execution: classifyTestExecution({
-          exitCode, stdout, stderr, ...(failure === undefined ? {} : { startupFailure: failure }),
+          exitCode, stdout, stderr, workspace: { cwd: worktreeRoot, root: worktreeRoot },
+          ...(failure === undefined ? {} : { startupFailure: failure }),
         }),
         stderr: failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n'),
         durationMs: performance.now() - start,

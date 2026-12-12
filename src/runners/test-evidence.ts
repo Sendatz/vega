@@ -122,6 +122,9 @@ function isFileWithin(root: string, path: string): boolean {
   return lstatSync(current).isFile();
 }
 
+// Node reports a file without assertions as a passing point named after its path, so a test or
+// spec suite named like a real file cannot be told apart and is not counted. A shell `cd` inside
+// the command is not followed.
 function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile {
   if (workspace === undefined) return () => false;
   const known = new Map<string, boolean>();
