@@ -2,6 +2,12 @@
 
 This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog format](https://keepachangelog.com/en/1.1.0/)
 
+## [0.4.1] - 2026-12-12
+
+### Fixed
+
+- Release workflow changelog extraction (`.github/workflows/release.yml`): replaced the multiline regex that matched empty bodies with a heading-slice extractor handling LF/CRLF and EOF sections cleanly.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added
