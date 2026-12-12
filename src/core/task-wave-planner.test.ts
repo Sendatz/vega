@@ -209,3 +209,30 @@ test('case folding leaves distinct siblings and differently cased features or re
     { id: 'extra', paths: ['SRC/core-extra/a.ts'], features: ['auth'], resources: ['db:main'] },
   ]), [['core', 'extra']]);
 });
+
+test('case-equivalent Unicode spellings never share a wave', () => {
+  const aliases: readonly (readonly [string, string])[] = [
+    ['gro\u1E9E.txt', 'gro\u00DF.txt'],
+    ['gro\u1E9E.txt', 'GROSS.txt'],
+    ['\u03BF\u03C2.md', '\u03BF\u03C3.md'],
+    ['\u039F\u03A3', '\u03BF\u03C3/a.md'],
+    ['a\u03A3\u200C', 'a\u03C3\u200C'],
+    ['\u03AC.md', '\u0391\u0301.md'],
+    ['caf\u00E9.md', 'CAFE\u0301.md'],
+    ['abc\u1FB2', 'ABC\u1FBA\u0399'],
+    ['a\uFB00', 'AFF'],
+    ['a\u0131', 'AI'],
+    ['a\u212A', 'ak'],
+    ['Stra\u00DFe', 'STRASSE/a.ts'],
+  ];
+  for (const [left, right] of aliases) {
+    const tasks = [{ id: 'left', paths: [left] }, { id: 'right', paths: [right] }];
+    assert.deepEqual(waveIds(tasks), [['left'], ['right']], `${left} and ${right}`);
+    assert.deepEqual(partitionTaskWaves(tasks).flatMap((wave) => wave.tasks), tasks);
+  }
+});
+
+test('distinct non-ASCII files and siblings still share one wave', () => {
+  const paths = ['gro\u00DF.txt', 'gros.txt', '\u03BF\u03C3.md', '\u03BF\u03C0.md', 'caf\u00E9/a.md', 'cafe/a.md', 'Stra\u00DFe-extra/a.ts', 'Stra\u00DFe/a.ts'];
+  assert.deepEqual(waveIds(paths.map((path) => ({ id: path, paths: [path] }))), [paths]);
+});

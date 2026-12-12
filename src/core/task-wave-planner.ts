@@ -26,8 +26,18 @@ function normalizePath(path: string): string {
   return unplaceable ? '' : segments.join('/');
 }
 
+function foldCase(text: string): string {
+  return Array.from(text.normalize('NFD'), (point) => point.toLowerCase().toUpperCase()).join('').normalize('NFD');
+}
+
 function comparisonKey(path: string): string {
-  return path.normalize('NFC').toUpperCase().toLowerCase().normalize('NFC');
+  let key = path;
+  let next = foldCase(path);
+  while (next !== key) {
+    key = next;
+    next = foldCase(key);
+  }
+  return key;
 }
 
 function covers(directory: string, path: string): boolean {
