@@ -476,3 +476,25 @@ test('a named default declaration and its local name are one binding', () => {
   assert.deepEqual(offered('export default class {}\nexport const Factory = 1;\n'), []);
   assert.deepEqual(offered('function Factory() {}\nexport default Factory;\nexport { Factory };\n'), []);
 });
+
+test('a named default interface and its local name are one type binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (shared: string) => {
+    const report = analyzeArchitectureSnapshot(new Map([
+      ['lib/shared.ts', shared],
+      ['lib/left.ts', "export type { default as after } from './shared.js';\n"],
+      ['lib/right.ts', "export type { Factory as after } from './shared.js';\n"],
+      ['lib/index.ts', "export interface before { id: number }\nexport type * from './left.js';\nexport type * from './right.js';\n"],
+      ['app/use.ts', "import type { before as local } from '../lib/index.js';\nexport type Use = local;\n"],
+    ]), policy);
+    assert.deepEqual(report.findings.map((finding) => finding.ruleId), ['architecture/retired-import']);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+
+  assert.deepEqual(offered('export default interface Factory { id: number }\nexport type { Factory };\n'), ['after as local']);
+  assert.deepEqual(offered('export default interface Other { id: number }\nexport interface Factory { id: number }\n'), []);
+  assert.deepEqual(offered('export default interface Factory { id: number }\nconst Factory = 1;\nexport { Factory };\n'), []);
+});
