@@ -62,3 +62,26 @@ test('denies a literal wildcard selection even when it is listed', () => {
   const input = { ...good, requiredFeatures: ['*'], coveredFeatures: ['*'], allowedFeatures: ['*'] };
   assert.deepEqual(decideUnattended(input), { eligible: false, reasons: ['feature-not-allowed'] });
 });
+
+const reversed: Partial<UnattendedInput> = { requiredFeatures: ['search', 'checkout'] };
+const sampling: readonly (readonly [string, Partial<UnattendedInput>, boolean])[] = [
+  ['0 percent', { samplePercent: 0 }, true],
+  ['100 percent', { samplePercent: 100 }, false],
+  ['a percent equal to bucket 40', { samplePercent: 40 }, true],
+  ['a percent just above bucket 40', { samplePercent: 41 }, false],
+  ['reordered features at bucket 40', { ...reversed, samplePercent: 40 }, true],
+  ['reordered features above bucket 40', { ...reversed, samplePercent: 41 }, false],
+  ['another tree with bucket 6', { candidateTreeSha: 'b'.repeat(40), samplePercent: 7 }, false],
+];
+
+for (const [name, change, eligible] of sampling) {
+  test(`samples at ${name}`, () => {
+    const reasons: readonly UnattendedReason[] = eligible ? [] : ['sampled-for-review'];
+    assert.deepEqual(decideUnattended({ ...good, ...change }), { eligible, reasons });
+  });
+}
+
+test('does not sample a change that is already denied', () => {
+  const input = { ...good, verified: false, samplePercent: 100 };
+  assert.deepEqual(decideUnattended(input), { eligible: false, reasons: ['evidence-unverified'] });
+});

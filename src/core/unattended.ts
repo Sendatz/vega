@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { LandingRiskVerdict } from './risk-policy.js';
 
 export type UnattendedReason =
@@ -12,7 +13,8 @@ export type UnattendedReason =
   | 'feature-uncovered'
   | 'path-uncovered'
   | 'invalid-tree-sha'
-  | 'invalid-sample-percent';
+  | 'invalid-sample-percent'
+  | 'sampled-for-review';
 
 export interface UnattendedInput {
   readonly risk: LandingRiskVerdict;
@@ -51,5 +53,10 @@ export function decideUnattended(input: UnattendedInput): UnattendedDecision {
     [!Number.isInteger(samplePercent) || samplePercent < 0 || samplePercent > 100, 'invalid-sample-percent'],
   ];
   const reasons = checks.filter(([denied]) => denied).map(([, reason]) => reason);
-  return { eligible: reasons.length === 0, reasons };
+  if (reasons.length > 0) return { eligible: false, reasons };
+
+  const seed = JSON.stringify([input.candidateTreeSha, [...requiredFeatures].sort()]);
+  const bucket = createHash('sha256').update(seed).digest().readUInt32BE(0) % 100;
+  if (bucket < samplePercent) return { eligible: false, reasons: ['sampled-for-review'] };
+  return { eligible: true, reasons: [] };
 }
