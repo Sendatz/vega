@@ -397,7 +397,7 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
     } else if (ts.isExportDeclaration(statement)) {
       collectExportDeclaration(sourceFile, statement, facts, addExport, addDependency);
     } else if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
-      addExport('default', statement);
+      addExport('default', statement, undefined, localTypeName(sourceFile, statement.expression));
     } else if (hasModifier(statement, ts.SyntaxKind.ExportKeyword)) {
       collectDeclaredExports(statement, addExport);
     }
@@ -422,12 +422,28 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
   return facts;
 }
 
-function sharesNameWithValue(declaration: ts.InterfaceDeclaration): boolean {
+function importsName(clause: ts.ImportClause | undefined, name: string): boolean {
+  const named = clause?.namedBindings;
+  if (clause?.name?.text === name) return true;
+  if (named === undefined) return false;
+  return ts.isNamespaceImport(named) ? named.name.text === name : named.elements.some((element) => element.name.text === name);
+}
+
+function sharesNameWithValue(declaration: ts.InterfaceDeclaration | ts.TypeAliasDeclaration): boolean {
   const name = declaration.name.text;
   return declaration.getSourceFile().statements.some((statement) => ts.isVariableStatement(statement)
     ? statement.declarationList.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))
-    : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
-      || ts.isModuleDeclaration(statement)) && statement.name?.text === name);
+    : ts.isImportDeclaration(statement)
+      ? importsName(statement.importClause, name)
+      : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
+        || ts.isModuleDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) && statement.name?.text === name);
+}
+
+function localTypeName(sourceFile: ts.SourceFile, expression: ts.Expression): string | undefined {
+  if (!ts.isIdentifier(expression)) return undefined;
+  const declaration = sourceFile.statements.find((statement): statement is ts.InterfaceDeclaration | ts.TypeAliasDeclaration =>
+    (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) && statement.name.text === expression.text);
+  return declaration === undefined || sharesNameWithValue(declaration) ? undefined : expression.text;
 }
 
 function collectDeclaredExports(
