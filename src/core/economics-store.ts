@@ -82,3 +82,18 @@ export async function readModelRunSamples(filePath: string): Promise<readonly Mo
     .map(parseLine)
     .filter((sample) => sample !== undefined);
 }
+
+export interface MeasuredCost {
+  readonly runId: string;
+  readonly jobId: string;
+  readonly attempt: number;
+  readonly costUsd: number;
+}
+
+export async function recordMeasuredCost(filePath: string, measured: MeasuredCost): Promise<'recorded' | 'unchanged'> {
+  const { runId, jobId, attempt, costUsd } = measured;
+  const known = (await readModelRunSamples(filePath))
+    .find((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
+  if (known) await appendModelRunSample(filePath, { ...known, costUsd });
+  return 'recorded';
+}
