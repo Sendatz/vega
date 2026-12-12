@@ -65,6 +65,7 @@ function writeExercisePack(root: string): string {
     "for (const file of files) {",
     "  const exported = await import(pathToFileURL(join(process.cwd(), file)).href);",
     "  assert.ok(Object.keys(exported).length > 0, `${file} exports nothing`);",
+    "  if (file === 'search.js') assert.ok(exported.empty === null || (Array.isArray(exported.empty) && exported.empty.length === 0), 'search.js empty export');",
     "}",
     "",
   ].join('\n'));

@@ -28,6 +28,7 @@ function writeExercisePack(root: string): string {
     "for (const file of files) {",
     "  const exported = await import(pathToFileURL(join(process.cwd(), file)).href);",
     "  assert.ok(Object.keys(exported).length > 0, `${file} exports nothing`);",
+    "  if (file === 'notes.js') assert.ok(Number.isInteger(exported.v) && exported.v >= 1, 'notes.js v export');",
     "}",
     "",
   ].join('\n'));
