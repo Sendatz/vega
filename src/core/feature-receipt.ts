@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { createReviewProof, verifyReviewProof, type ReviewProof, type ReviewProofFailure } from './review-proof.js';
 
 const SCHEMA = 'svega-feature-receipt-v1';
+const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const REVISION_FIELDS = ['headSha', 'baseSha', 'trunkSha', 'candidateTreeSha', 'policyDigest'] as const;
 
 export interface FeatureRevision {
   readonly headSha: string;
@@ -39,9 +42,9 @@ export interface FeatureReceiptInput extends FeatureRevision {
   readonly signingKey?: string;
 }
 
-export interface FeatureReceiptExpectation {
-  readonly headSha: string;
+export interface FeatureReceiptExpectation extends FeatureRevision {
   readonly ownerId: string;
+  readonly verifierId: string;
   readonly unattended: boolean;
   readonly signingKey?: string;
 }
@@ -70,7 +73,10 @@ export interface FeatureReceipt {
 
 export type FeatureReceiptFailure =
   | ReviewProofFailure
-  | 'key-missing';
+  | 'key-missing'
+  | 'invalid-expectation'
+  | 'reviewer-mismatch'
+  | 'revision-mismatch';
 
 interface Rejection {
   readonly valid: false;
@@ -159,6 +165,14 @@ function isText(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function checkExpectation(expected: FeatureReceiptExpectation): Rejection | undefined {
+  if (!REVISION_FIELDS.every((field) => (field === 'policyDigest' ? SHA256 : GIT_OBJECT_ID).test(expected[field]))
+    || !isText(expected.ownerId) || !isText(expected.verifierId)) {
+    return reject('invalid-expectation', 'Expected revision or identities are incomplete.');
+  }
+  return undefined;
+}
+
 function parseCandidate(candidate: unknown): { body: Readonly<Record<string, unknown>>; proof: unknown; canonical: string } | undefined {
   if (!isRecord(candidate) || !isRecord(candidate['body'])) return undefined;
   try {
@@ -175,6 +189,8 @@ export function verifyFeatureReceipt(candidate: unknown, expected: FeatureReceip
   if (signingKey === undefined && (unattended || expected.signingKey !== undefined)) {
     return reject('key-missing', 'Signed evidence is required and no signing key was supplied.');
   }
+  const expectationRejection = checkExpectation(expected);
+  if (expectationRejection !== undefined) return expectationRejection;
   const parsed = parseCandidate(candidate);
   if (parsed === undefined) return reject('malformed', 'Feature receipt is missing or has invalid fields.');
   const verification = verifyReviewProof(parsed.proof, {
@@ -189,5 +205,13 @@ export function verifyFeatureReceipt(candidate: unknown, expected: FeatureReceip
   if (proof.stdoutDigest !== sha256(parsed.canonical)) {
     return reject('tampered', 'Receipt body does not match its review proof.');
   }
+  if (proof.verifierId !== expected.verifierId || parsed.body['verifierId'] !== expected.verifierId) {
+    return reject('reviewer-mismatch', 'Receipt was not produced by the assigned reviewer.');
+  }
+  if (proof.ownerId !== expected.ownerId || parsed.body['ownerId'] !== expected.ownerId) {
+    return reject('owner-mismatch', 'Receipt does not name the expected owner.');
+  }
+  const drifted = REVISION_FIELDS.find((field) => parsed.body[field] !== expected[field]);
+  if (drifted !== undefined) return reject('revision-mismatch', `Receipt ${drifted} differs from the reviewed revision.`);
   return { valid: true, proof };
 }

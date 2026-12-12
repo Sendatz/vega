@@ -24,7 +24,7 @@ const revision = {
   verifierId: 'reviewer-1',
 };
 const input = { ...revision, features: [observation] };
-const expected = { headSha: revision.headSha, ownerId: revision.ownerId, unattended: true, signingKey };
+const expected = { ...revision, unattended: true, signingKey };
 
 function failureOf(candidate: unknown, expectation: Parameters<typeof verifyFeatureReceipt>[1] = expected): string | undefined {
   const result = verifyFeatureReceipt(candidate, expectation);
@@ -55,4 +55,26 @@ test('unattended verification rejects absent keys, bad signatures, edits, and ma
   assert.equal(failureOf(receipt, { ...expected, signingKey: 'other' }), 'signature-invalid');
   assert.equal(failureOf({ ...receipt, body: { ...receipt.body, candidateTreeSha: 'f'.repeat(40) } }), 'tampered');
   for (const candidate of [null, {}, { proof: receipt.proof }]) assert.equal(failureOf(candidate), 'malformed');
+});
+
+test('any single mismatched revision, policy, owner, or verifier binding is rejected', () => {
+  const receipt = createFeatureReceipt({ ...input, signingKey });
+  const table = [
+    ['headSha', 'f'.repeat(40), 'commit-mismatch'],
+    ['baseSha', 'f'.repeat(40), 'revision-mismatch'],
+    ['trunkSha', 'f'.repeat(40), 'revision-mismatch'],
+    ['candidateTreeSha', 'f'.repeat(40), 'revision-mismatch'],
+    ['policyDigest', 'f'.repeat(64), 'revision-mismatch'],
+    ['ownerId', 'builder-2', 'owner-mismatch'],
+    ['verifierId', 'reviewer-2', 'reviewer-mismatch'],
+    ['headSha', 'aaaaaaa', 'invalid-expectation'],
+    ['policyDigest', '', 'invalid-expectation'],
+    ['verifierId', ' ', 'invalid-expectation'],
+  ] as const;
+  for (const [field, value, failure] of table) {
+    assert.equal(failureOf(receipt, { ...expected, [field]: value }), failure, `${field}=${value}`);
+  }
+  const verifierId = ' Builder-1 ';
+  const selfReviewed = createFeatureReceipt({ ...input, verifierId, signingKey });
+  assert.equal(failureOf(selfReviewed, { ...expected, verifierId }), 'self-review');
 });
