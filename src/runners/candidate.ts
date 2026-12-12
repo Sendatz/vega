@@ -128,13 +128,15 @@ async function createSharedRepository(directory: string, source: Source): Promis
 async function merge(directory: string, trunkSha: string, headSha: string): Promise<string> {
   const env = isolatedEnvironment();
   if (await isAncestor(directory, env, trunkSha, headSha)) return headSha;
-  if (await isAncestor(directory, env, headSha, trunkSha)) return trunkSha;
   const args = [`--attr-source=${trunkSha}`, 'merge-tree', '--write-tree', trunkSha, headSha];
   const output = await git(directory, env, args).catch((error: unknown) => {
     if (exitedWithOne(error)) throw new Error(`Merge conflict between trunk ${trunkSha} and head ${headSha}`);
     throw error;
   });
-  const commit = ['commit-tree', output.trim(), '-p', trunkSha, '-p', headSha, '-m', 'svega candidate'];
+  const tree = output.trim();
+  if (tree === (await git(directory, env, ['rev-parse', `${headSha}^{tree}`])).trim()) return headSha;
+  if (await isAncestor(directory, env, headSha, trunkSha)) return trunkSha;
+  const commit = ['commit-tree', tree, '-p', trunkSha, '-p', headSha, '-m', 'svega candidate'];
   return (await git(directory, { ...env, ...identityVariables }, commit)).trim();
 }
 
