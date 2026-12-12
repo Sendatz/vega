@@ -4326,13 +4326,14 @@ async function workLand(
     const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
     const riskBlocked = riskAutoOnly && riskVerdict.decision !== 'auto-merge';
     const automationRefused = automation?.eligible === false;
-    const nextLine = riskBlocked || (automationRefused && impact.action === 'merge')
+    const advised = mode === 'stack' && impact.action === 'merge'
+      ? `merge the parent PR, then run svega task check-merge ${displayId}`
+      : impact.action === 'merge'
+        ? `svega task merge ${displayId}`
+        : (next.command ?? next.action);
+    const nextLine = riskBlocked || (automationRefused && (impact.action === 'merge' || advised === `svega task merge ${displayId}`))
       ? `request human review of PR #${prNumber} before merging ${displayId}`
-      : mode === 'stack' && impact.action === 'merge'
-        ? `merge the parent PR, then run svega task check-merge ${displayId}`
-        : impact.action === 'merge'
-          ? `svega task merge ${displayId}`
-          : (next.command ?? next.action);
+      : advised;
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
     const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
     const automationText = automation === undefined ? '' : `\n${automationLine(automation)}`;

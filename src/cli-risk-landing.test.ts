@@ -605,3 +605,24 @@ test('a task review recorded before the PR number satisfies every unattended PR 
   await refused('stale direct review');
   assert.ok(!task.ghCalls().includes('pr merge'));
 });
+
+test('a refused unattended task check never advises an executable merge', async (t) => {
+  const task = await smallTask(t);
+  await task.verifyCandidate();
+  const refusals: readonly (readonly string[])[] = [
+    ['task', 'check-merge', 'task-1', '--auto-merge', '--trunk', 'HEAD'],
+    ['task', 'check-merge', 'task-1', '--risk-auto', '--trunk', 'HEAD'],
+    ['task', 'land', 'task-1', '--merge-queue', '--trunk', 'HEAD'],
+  ];
+  const cwd = task.worktree;
+  for (const args of refusals) {
+    const json = await task.run('--cwd', cwd, ...args, '--json');
+    assert.equal(json.code, 1, `${args.join(' ')}\n${json.stdout}\n${json.stderr}`);
+    const report = JSON.parse(json.stdout);
+    assert.equal(report.automation.eligible, false, args.join(' '));
+    assert.doesNotMatch(report.next, /svega (task|pr|land) (merge|land)\b|gh pr merge/, args.join(' '));
+    const text = await task.run('--cwd', cwd, ...args);
+    assert.equal(text.code, 1, text.stdout);
+    assert.doesNotMatch(text.stdout, /svega (task|pr|land) (merge|land)\b|gh pr merge/, args.join(' '));
+  }
+});
