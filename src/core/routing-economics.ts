@@ -99,7 +99,15 @@ export function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample
     .sort((a, b) => compareText(a.identity, b.identity) || comparePrecedence(a.sample, b.sample));
   return ordered
     .filter(({ identity }, index) => identity !== ordered[index - 1]?.identity)
-    .map(({ sample }) => sample);
+    .map(({ identity, sample }) => actualModel(sample) === null
+      ? namedTwin(sample, ordered.filter((other) => other.identity === identity).map((other) => other.sample))
+      : sample);
+}
+
+function namedTwin(winner: ModelRunSample, rows: readonly ModelRunSample[]): ModelRunSample {
+  const twins = rows.filter((row) => actualModel(row) !== null && comparePrecedence(winner, row) === 0);
+  const [twin] = twins;
+  return twin && new Set(twins.map(actualModel)).size === 1 ? twin : winner;
 }
 
 export function summarizeModelEconomics(samples: readonly ModelRunSample[]): readonly ModelEconomicsSummary[] {
