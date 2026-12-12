@@ -288,12 +288,12 @@ async function worktreeState(repoRoot: string): Promise<string> {
   return execGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']);
 }
 
-async function testedTreeChanged(tree: string, headSha: string): Promise<boolean> {
+async function testedTreeChanged(tree: string, revision: string): Promise<boolean> {
   try {
     const [top, head, status] = await Promise.all([
       execGit(tree, ['rev-parse', '--show-toplevel']), execGit(tree, ['rev-parse', 'HEAD']), worktreeState(tree),
     ]);
-    return top.trim() !== tree || head.trim() !== headSha || status !== '';
+    return top.trim() !== tree || head.trim() !== revision || status !== '';
   } catch {
     return true;
   }
@@ -315,6 +315,7 @@ async function removeTestedTree(repoRoot: string, tree: string): Promise<string 
 interface FeatureContext {
   readonly options: FeatureDriverOptions;
   readonly runDir: string;
+  readonly revision: string;
 }
 
 function evidenceOf(entry: FeatureMapEntry, fields: Omit<FeatureDriverEvidence, 'featureId' | 'required' | 'scenario' | 'driverId'>): FeatureDriverEvidence {
@@ -334,17 +335,17 @@ function blocked(entry: FeatureMapEntry, reason: string): FeatureDriverEvidence 
 async function runFeature(
   entry: FeatureMapEntry, driver: VerifyDriverSpec, expectedRaw: string, context: FeatureContext,
 ): Promise<FeatureDriverEvidence> {
-  const { options, runDir } = context;
+  const { options, runDir, revision } = context;
   const parsedExpected = parseJson(expectedRaw);
   if (!parsedExpected.ok) return blocked(entry, 'Expected value in trusted policy is not valid JSON.');
   const featureDir = await mkdtemp(join(runDir, `${safeName(entry.id)}-`));
   const tree = join(featureDir, 'tree');
   await execGit(options.repoRoot, [
     '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
-    'worktree', 'add', '--detach', '--', tree, options.headSha,
+    'worktree', 'add', '--detach', '--', tree, revision,
   ]);
   let cleanupFailure: string | undefined;
-  const evidence = await driveFeature(entry, driver, parsedExpected.value, options, featureDir, tree)
+  const evidence = await driveFeature(entry, driver, parsedExpected.value, context, featureDir, tree)
     .finally(async () => {
       cleanupFailure = await removeTestedTree(options.repoRoot, tree);
     });
@@ -353,9 +354,10 @@ async function runFeature(
 }
 
 async function driveFeature(
-  entry: FeatureMapEntry, driver: VerifyDriverSpec, expected: unknown, options: FeatureDriverOptions,
+  entry: FeatureMapEntry, driver: VerifyDriverSpec, expected: unknown, context: FeatureContext,
   featureDir: string, tree: string,
 ): Promise<FeatureDriverEvidence> {
+  const { options, revision } = context;
   const timeoutMs = boundedTimeout(driver);
   const [workdir, tmpDir, evidenceDir] = [join(featureDir, 'work'), join(featureDir, 'tmp'), join(featureDir, 'evidence')];
   const serviceEvidenceDir = join(featureDir, 'service-evidence');
@@ -461,7 +463,7 @@ async function driveFeature(
     }
   }
   if (await worktreeState(options.repoRoot) !== before) reasons.push('Driver modified the target worktree.');
-  if (await testedTreeChanged(tree, options.headSha)) reasons.push('Driver modified the target worktree checkout under test.');
+  if (await testedTreeChanged(tree, revision)) reasons.push('Driver modified the target worktree checkout under test.');
   return evidenceOf(entry, {
     status: reasons.length === 0 ? 'pass' : 'fail', reasons, expected,
     ...(observed === undefined ? {} : { observed }),
@@ -473,7 +475,7 @@ async function resolveCommit(repoRoot: string, sha: string): Promise<string> {
   return (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${sha}^{commit}`])).trim();
 }
 
-export async function runFeatureDrivers(options: FeatureDriverOptions): Promise<FeatureDriverReport> {
+async function evaluate(options: FeatureDriverOptions, operation: 'change' | 'baseline'): Promise<FeatureDriverReport> {
   const [root, cache] = await Promise.all([realpath(options.repoRoot), canonicalPath(options.cacheRoot)]);
   if (isInside(root, cache)) throw new Error('Feature driver cache must be outside the target worktree.');
   const [baseSha, headSha, checkedOut] = await Promise.all([
@@ -488,7 +490,9 @@ export async function runFeatureDrivers(options: FeatureDriverOptions): Promise<
 
   await mkdir(cache, { recursive: true });
   const runDir = await mkdtemp(join(cache, 'feature-driver-'));
-  const context: FeatureContext = { options: { ...options, repoRoot: root, baseSha, headSha }, runDir };
+  const context: FeatureContext = {
+    options: { ...options, repoRoot: root, baseSha, headSha }, runDir, revision: operation === 'baseline' ? baseSha : headSha,
+  };
   const features: FeatureDriverEvidence[] = [];
   for (const entry of selected) {
     const driver = options.drivers.find((candidate) => candidate.id === entry.driverId);
@@ -504,4 +508,12 @@ export async function runFeatureDrivers(options: FeatureDriverOptions): Promise<
     status: features.every((feature) => feature.status === 'pass') ? 'pass' : 'fail',
     ...summary, runDir, features,
   };
+}
+
+export async function runFeatureDrivers(options: FeatureDriverOptions): Promise<FeatureDriverReport> {
+  return evaluate(options, 'change');
+}
+
+export async function runFeatureBaseline(options: FeatureDriverOptions): Promise<FeatureDriverReport> {
+  return evaluate(options, 'baseline');
 }
