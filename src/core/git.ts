@@ -24,7 +24,7 @@ function readsUnfinishedCommondir(stderr: string): boolean {
   const last = stderr.split(gitMessageStart).at(-1) ?? '';
   if (!last.startsWith(failedRead)) return false;
   const message = last.slice(failedRead.length).replace(/\n$/, '');
-  const colon = message.lastIndexOf('/commondir:');
+  const colon = message.lastIndexOf('/commondir: ');
   const end = colon > message.lastIndexOf('\n') ? colon + '/commondir'.length : message.length;
   return unfinishedCommondirPath.test(message.slice(0, end));
 }

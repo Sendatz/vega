@@ -120,6 +120,12 @@ for (const [name, failure] of [
   ['a nested path', commondirFailure('.git/worktrees/peer/nested')],
   ['a suffixed file name', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir.lock: Success\n' }],
   ['a path below commondir', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir/extra: Success\n' }],
+  ['a distinct file named after commondir', {
+    stderr: 'fatal: failed to read .git/worktrees/peer/commondir:backup: No such file or directory\n',
+  }],
+  ['a distinct file name without a reason', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir:backup\n' }],
+  ['a distinct file name ending in a colon', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir:backup: message\n' }],
+  ['a line after the reason', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir: Success\nmore\n' }],
   ['an empty worktree identifier', commondirFailure('.git/worktrees/')],
   ['a commondir path in a later warning', {
     stderr: 'fatal: failed to read .git/HEAD: Success\nwarning: /srv/worktrees/peer/commondir: Success\n',
