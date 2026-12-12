@@ -55,6 +55,18 @@ export interface ExperimentComparison {
   readonly arms: readonly ArmSummary[];
 }
 
+interface ArmTrials {
+  readonly priceTier: PriceTier;
+  readonly gate: Gate;
+  readonly trials: readonly ExperimentTrial[];
+}
+
+interface MatchedExperiment {
+  readonly observationDays: number;
+  readonly pairedTrials: number;
+  readonly arms: readonly ArmTrials[];
+}
+
 const armOrder: readonly (readonly [PriceTier, Gate])[] = [
   ['low', 'legacy'],
   ['low', 'hardened'],
@@ -140,7 +152,7 @@ function pairKey(trial: ExperimentTrial): string {
   return JSON.stringify([trial.taskId, trial.baseSha, trial.repeat]);
 }
 
-export function parseExperiment(input: unknown): Experiment {
+function decodeRows(input: unknown): Experiment {
   if (!isRecord(input)) return fail('input', 'an object');
   const trials = denseArray(input['trials'], 'trials');
   return { trials: trials.map((trial, index) => parseTrial(trial, `trials[${index}]`)) };
@@ -214,8 +226,7 @@ function summarizeArm(priceTier: PriceTier, gate: Gate, trials: readonly Experim
   };
 }
 
-export function summarizeExperiment(input: unknown): ExperimentComparison {
-  const { trials } = parseExperiment(input);
+function matchArms(trials: readonly ExperimentTrial[]): MatchedExperiment {
   const horizon = trials[0]?.observationDays ?? 0;
   if (trials.some((trial) => trial.observationDays !== horizon)) {
     throw new Error('mismatched experiment: observationDays differ between trials');
@@ -244,19 +255,33 @@ export function summarizeExperiment(input: unknown): ExperimentComparison {
     }
     cohort ??= sorted;
   }
-  return {
-    observationDays: horizon,
-    pairedTrials: cohort?.length ?? 0,
-    arms: arms.map((arm) => summarizeArm(arm.priceTier, arm.gate, arm.trials)),
-  };
+  return { observationDays: horizon, pairedTrials: cohort?.length ?? 0, arms };
 }
 
-export function compareExperiment(input: unknown): ExperimentComparison {
-  const comparison = summarizeExperiment(input);
+function summarize(matched: MatchedExperiment): ExperimentComparison {
+  return { ...matched, arms: matched.arms.map((arm) => summarizeArm(arm.priceTier, arm.gate, arm.trials)) };
+}
+
+function matchFourArms(trials: readonly ExperimentTrial[]): MatchedExperiment {
+  const matched = matchArms(trials);
   for (const [priceTier, gate] of armOrder) {
-    if (!comparison.arms.some((arm) => arm.priceTier === priceTier && arm.gate === gate)) {
+    if (!matched.arms.some((arm) => arm.priceTier === priceTier && arm.gate === gate)) {
       throw new Error(`mismatched experiment: missing arm ${priceTier}/${gate}`);
     }
   }
-  return comparison;
+  return matched;
+}
+
+export function parseExperiment(input: unknown): Experiment {
+  const experiment = decodeRows(input);
+  matchFourArms(experiment.trials);
+  return experiment;
+}
+
+export function summarizeExperiment(input: unknown): ExperimentComparison {
+  return summarize(matchArms(decodeRows(input).trials));
+}
+
+export function compareExperiment(input: unknown): ExperimentComparison {
+  return summarize(matchFourArms(decodeRows(input).trials));
 }

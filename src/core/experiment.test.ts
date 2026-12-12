@@ -190,3 +190,21 @@ test('first feedback mean does not overflow and totals beyond range are refused'
     big.map((a, repeat) => ({ ...base, repeat, attempts: [a] })));
   assert.throws(() => compareExperiment({ trials: overflow }), /unrepresentable/);
 });
+
+test('parseExperiment and compareExperiment require the same matched four cohorts', () => {
+  const valid = { trials: fourArms() };
+  assert.deepStrictEqual(parseExperiment(valid), valid);
+  assert.equal(compareExperiment(valid).pairedTrials, 1);
+  const changeFirst = (overrides: Json): Json[] => [trial('low', 'legacy', overrides), ...fourArms().slice(1)];
+  const rejected: readonly (readonly [string, Json[], RegExp])[] = [
+    ['absent arm', fourArms().slice(1), /missing arm low\/legacy/],
+    ['duplicate', [...fourArms(), trial('low', 'legacy')], /duplicate task\/base\/repeat/],
+    ['shifted horizon', changeFirst({ observationDays: 7 }), /observationDays differ/],
+    ['changed base', changeFirst({ baseSha: 'other' }), /same task\/base\/repeat set/],
+    ['changed model', changeFirst({ model: 'other' }), /one model per price tier/],
+  ];
+  for (const [label, trials, error] of rejected) {
+    assert.throws(() => parseExperiment({ trials }), error, `parseExperiment: ${label}`);
+    assert.throws(() => compareExperiment({ trials }), error, `compareExperiment: ${label}`);
+  }
+});
