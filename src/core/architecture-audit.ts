@@ -422,9 +422,13 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
   return facts;
 }
 
-function collectDeclaredExports(statement: ts.Statement, addExport: (name: string, node: ts.Node) => void): void {
+function collectDeclaredExports(
+  statement: ts.Statement,
+  addExport: (name: string, node: ts.Node, from?: ImportSource, local?: string) => void,
+): void {
   if (hasModifier(statement, ts.SyntaxKind.DefaultKeyword)) {
-    addExport('default', statement);
+    const local = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) ? statement.name?.text : undefined;
+    addExport('default', statement, undefined, local);
   } else if (ts.isVariableStatement(statement)) {
     for (const declaration of statement.declarationList.declarations) {
       for (const identifier of bindingNames(declaration.name)) addExport(identifier.text, identifier);
