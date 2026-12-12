@@ -5527,6 +5527,7 @@ function single(args: Invocation, name: string): string {
 }
 
 async function recordAgentCost(args: Invocation): Promise<number> {
+  if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
   const measured = {
     runId: single(args, 'run-id'),
     jobId: single(args, 'job-id'),
