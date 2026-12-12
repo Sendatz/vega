@@ -125,3 +125,101 @@ The example driver exits 0 after observing, so it serves changes only. A bug nee
 | Code under test | The driver runs it. Vega omits the signing keys from the driver's environment, but it is not a sandbox. Run verification on a disposable runner without production credentials, and do not leave the key in a file that runner code can read. |
 
 A driver's `start` command must stay in the foreground, inside the process group Vega assigns to it. Direct detachment is not supported; Vega blocks `setsid`, `nohup`, `--detach` and `--daemon` in `start`. A trusted wrapper that daemonizes by itself escapes this check and needs isolation from your deployment. Drivers must not prompt for input or write to production.
+
+## Gate a pull request in CI
+
+### Before the script runs
+
+| Need | Detail |
+| --- | --- |
+| Checkout | A clean checkout of the pull request repository with full history. The PR head commit is already present. |
+| State | `SVEGA_CACHE_DIR` and `XDG_CONFIG_HOME` on storage that persists between jobs and lies outside every checkout. |
+| Path | The same checkout path in the review, verification and gate jobs. The state directory is keyed by the repository's Git directory path. |
+| Policy | The rule set is registered and trusted in that `XDG_CONFIG_HOME` by an operator, as a separate step. The script never approves anything. |
+| Review | The independent reviewer has already run `pr record-review` against the same state. |
+| Secrets | `SVEGA_VERIFIER_SIGNING_KEY` comes from your CI secret store. Do not write it into the script. |
+
+| Role | Runs | Needs |
+| --- | --- | --- |
+| Author | Writes the change | No key, no write access to policy or state |
+| Reviewer | `pr record-review` | Verifier name and key |
+| Verification job | `pr verify-features` | Key, trusted policy and driver; it executes the candidate |
+| Gate job | `pr check-features`, `pr check-merge` | The same key, names, opt-in list and audit percent |
+| Operator | Registers policy, `pr resolve-hold` | A name in `SVEGA_AUTHORIZED_ROOTS` |
+
+### Script
+
+`PR_NUMBER`, `PR_HEAD_SHA`, `TRUNK_REF` (for example `origin/main`), `VERIFIER_ID` and `VEGA_ENFORCE` are names this script chooses; set them from your CI event. The `SVEGA_*` and `XDG_CONFIG_HOME` variables are read by `svega`. `git fetch` updates local refs. Nothing in the script writes to a remote.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+: "${PR_NUMBER:?}" "${PR_HEAD_SHA:?}" "${TRUNK_REF:?}" "${VERIFIER_ID:?}"
+: "${SVEGA_CACHE_DIR:?}" "${XDG_CONFIG_HOME:?}"
+: "${SVEGA_AUTHORIZED_VERIFIERS:?}" "${SVEGA_VERIFIER_SIGNING_KEY:?}"
+: "${SVEGA_UNATTENDED_FEATURES:?}" "${SVEGA_AUDIT_PERCENT:?}"
+export PATH="$(dirname "$(node -p process.execPath)"):$PATH"
+
+git fetch --quiet --no-tags origin
+trunk="$(git rev-parse --verify "${TRUNK_REF}^{commit}")"
+test -z "$(git status --porcelain --untracked-files=all)"
+git checkout --quiet --detach "$PR_HEAD_SHA"
+
+svega pr check-review --pr "$PR_NUMBER" --head "$PR_HEAD_SHA"
+svega pr verify-features --pr "$PR_NUMBER" --by "$VERIFIER_ID" --trunk "$trunk" --json
+svega pr check-features --pr "$PR_NUMBER" --mode shadow --trunk "$trunk" --json
+if [ "${VEGA_ENFORCE:-0}" = 1 ]; then
+  svega pr check-features --pr "$PR_NUMBER" --mode enforce --trunk "$trunk"
+  svega pr check-merge --pr "$PR_NUMBER" --risk-auto --trunk "$trunk"
+fi
+```
+
+Start with `VEGA_ENFORCE=0`. `shadow` prints the decision and exits 0 even when the candidate is not eligible, so read `eligible` and `reasons` in its JSON. `enforce` exits 1 when the candidate is not eligible. Once enforcing, require the job that runs this same `enforce` command, and run it again whenever the PR head or trunk changes.
+
+### What `eligible` requires
+
+| Condition | Refusal reason |
+| --- | --- |
+| Signed, current evidence for the reviewed head | `evidence-unverified` |
+| Every changed path is covered by a required feature | `path-uncovered`, `feature-uncovered`, `no-required-features` |
+| Every required feature is on the opt-in list | `feature-not-allowed` |
+| Low risk: at most 10 files and 300 changed lines; tests changed unless documentation only; no protected path or lockfile change; no weakened check | `risk-not-low`, `risk-not-auto-merge` |
+| No active hold on a required feature, on `*` or on `@release` | `feature-held`, `release-held` |
+| Not drawn for audit | `sampled-for-review` |
+
+The audit draw depends only on the candidate tree and the required feature ids, so running the job again gives the same draw. Send a sampled PR to a person.
+
+### Head and trunk drift
+
+Evidence names the head, base, trunk commit, merged candidate tree and a digest of the policy, opt-in list, audit percent and verifier list. A change to any of them needs new evidence: run `verify-features` again. A new head also needs a new review.
+
+| Failure | Action |
+| --- | --- |
+| `The review is not current` | Get a new independent review of the head. |
+| `Observed JSON does not match` | Fix the change, or change the policy through its own review if the expectation is wrong. |
+| `Stored evidence is missing`, `Receipt trunkSha differs` | Run `verify-features` for the current head and trunk. |
+| `Merge conflict between trunk` | Update the branch, then review and verify again. |
+| Any other reason | Treat the PR as manual. Do not edit stored evidence. |
+
+`check-merge` reads local commits. It does not ask GitHub for the current head or trunk, and trunk can move after it passes. Use your host's merge restrictions for that; Vega does not configure branch protection, make a server-side merge queue atomic or isolate jobs.
+
+Where a merge queue builds a merge-group commit, verify and enforce against the group's base commit, then require the candidate tree to equal the group's tree:
+
+```bash
+tree="$(svega pr check-features --pr "$PR_NUMBER" --mode enforce --trunk "$MERGE_GROUP_BASE_SHA" --json |
+  node -pe 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).candidateTreeSha')"
+test "$tree" = "$(git rev-parse "${MERGE_GROUP_SHA}^{tree}")"
+```
+
+`MERGE_GROUP_BASE_SHA` and `MERGE_GROUP_SHA` come from your CI event. A group that combines several pull requests does not match this comparison; handle it manually.
+
+### Other command names and the manual path
+
+| Command | Behavior |
+| --- | --- |
+| `svega pr check-merge --pr <n> --risk-auto` | Review, trunk impact, evidence, risk and holds. `--auto-merge` and `--merge-queue` apply the same conditions. |
+| `svega pr check-merge --pr <n>` | Review and trunk impact only. It reads no feature evidence and no holds. Use it when a person decides the merge. |
+| `svega task check-merge <id> --risk-auto` | The same conditions for a tracked task; it looks the PR up with `gh`. |
+| `svega land check`, `svega verdict` | Older names. `svega land merge` defaults to `--mode stack`; `svega pr merge` does not. |
+
+`pr merge` and `task merge` write to GitHub. The script above does not call them.
