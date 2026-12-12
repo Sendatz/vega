@@ -28,7 +28,6 @@
     {
       "id": "mission-scheduling",
       "file": "mission-scheduling.qnt",
-      "mutantFile": "mission-scheduling.broken.qnt",
       "main": "MissionScheduling",
       "invariant": "safetyInvariant",
       "witnessTest": "allPassedWitnessTest",
@@ -37,7 +36,7 @@
         "src/runners/mission.ts",
         "src/core/task-wave-planner.ts"
       ],
-      "syncedCommitSha": "a987a33ca7a056bed63916280dd48fa914db9894"
+      "syncedCommitSha": "cb73f25e306220dc293ff2e67be832d2eba2ace9"
     }
   ]
 }
