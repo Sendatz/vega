@@ -318,9 +318,13 @@ async function buildCauses(
   const structured = groupByInvariant(evidence, minOccurrences).map((cause) => {
     const entries = evidence.filter(({ invariant }) => invariant === cause.invariant);
     const rules = entries.flatMap(mechanicalRules);
-    return { cause: { ...cause, recommendedLevel: rules[0]?.recommendedLevel ?? cause.recommendedLevel }, entries, rules };
+    return {
+      cause: { ...cause, recommendedLevel: rules[0]?.recommendedLevel ?? cause.recommendedLevel },
+      entries, records: entries, rules,
+    };
   });
-  const fallback = groupMistakes(evidence.filter(({ invariant }) => invariant === undefined), minOccurrences)
+  const unstructured = evidence.filter(({ invariant }) => invariant === undefined);
+  const fallback = groupMistakes(unstructured, minOccurrences)
     .map((mistake) => ({
       cause: {
         id: mistake.suggestedRule.id, basis: mistake.confidence === 'low' ? 'directory-fallback' as const : 'mechanical' as const,
@@ -331,10 +335,12 @@ async function buildCauses(
         replay: { verdict: 'inconclusive' as const, basis: replayBasis, results: [] },
       },
       entries: mistake.evidence,
+      records: unstructured.filter((entry) =>
+        classifyMistake(entry).some(({ suggestedRule }) => suggestedRule.id === mistake.suggestedRule.id)),
       rules: [mistake],
     }));
-  return [...structured, ...fallback].map(({ cause, entries, rules }) => {
-    const touched = new Set(entries.flatMap(({ files }) => files));
+  return [...structured, ...fallback].map(({ cause, entries, records, rules }) => {
+    const touched = new Set(records.flatMap(({ files }) => files));
     const ruleIds = new Set(rules.map(({ suggestedRule }) => suggestedRule.id));
     const isViolation = (file: string) =>
       protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id));
