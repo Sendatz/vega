@@ -19,6 +19,7 @@ interface ModelState {
   readonly gateHeadSha: number;
   readonly verdictHeadSha: number;
   readonly failedVerdicts: number;
+  readonly protectedMergeAllowed: boolean;
 }
 
 interface SavedState {
@@ -27,6 +28,7 @@ interface SavedState {
   readonly checkedHead: number | null;
   readonly reviewedHead: number | null;
   readonly failedVerdicts: number;
+  readonly mergeAllowed: boolean;
 }
 
 interface Step<State> {
@@ -35,15 +37,15 @@ interface Step<State> {
 }
 
 const predicted: readonly Step<ModelState>[] = [
-  { action: 'init', state: { stage: 'created', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'recordRepro', state: { stage: 'base-result-recorded', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 0 } },
-  { action: 'recordReviewFail(2)', state: { stage: 'in-progress', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1 } },
-  { action: 'commitChange', state: { stage: 'in-progress', headSha: 2, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1 } },
-  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: -1, failedVerdicts: 1 } },
-  { action: 'recordReviewPass(2)', state: { stage: 'review-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1 } },
-  { action: 'commitChange', state: { stage: 'in-progress', headSha: 3, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1 } },
+  { action: 'init', state: { stage: 'created', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'recordRepro', state: { stage: 'base-result-recorded', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'recordReviewFail(2)', state: { stage: 'in-progress', headSha: 1, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1, protectedMergeAllowed: false } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 2, gateHeadSha: 1, verdictHeadSha: -1, failedVerdicts: 1, protectedMergeAllowed: false } },
+  { action: 'passChecks', state: { stage: 'checks-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: -1, failedVerdicts: 1, protectedMergeAllowed: false } },
+  { action: 'recordReviewPass(2)', state: { stage: 'review-passed', headSha: 2, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1, protectedMergeAllowed: true } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 3, gateHeadSha: 2, verdictHeadSha: 2, failedVerdicts: 1, protectedMergeAllowed: false } },
 ];
 
 const stagesHoldingProof: ReadonlySet<WorkStage> = new Set<WorkStage>(['checks-passed', 'review-passed', 'merged']);
@@ -56,6 +58,7 @@ function project(model: ModelState): SavedState {
     checkedHead: proof(model.gateHeadSha),
     reviewedHead: proof(model.verdictHeadSha),
     failedVerdicts: model.failedVerdicts,
+    mergeAllowed: model.protectedMergeAllowed,
   };
 }
 
@@ -76,20 +79,35 @@ function firstDivergence(expected: readonly Step<SavedState>[], actual: readonly
   return undefined;
 }
 
-function breakFrom(index: number, change: Partial<ModelState>): readonly Step<SavedState>[] {
-  return predicted.map(({ action, state }, position) => ({
-    action,
-    state: project(position < index ? state : { ...state, ...change }),
-  }));
+function projectAll(steps: readonly Step<ModelState>[]): readonly Step<SavedState>[] {
+  return steps.map(({ action, state }) => ({ action, state: project(state) }));
 }
 
-function makeBugFixture(t: test.TestContext) {
+function breakFrom(index: number, change: Partial<ModelState>): readonly Step<SavedState>[] {
+  return projectAll(predicted.map(({ action, state }, position) => ({
+    action,
+    state: position < index ? state : { ...state, ...change },
+  })));
+}
+
+function quintTraceRun(steps: readonly Step<ModelState>[]): string {
+  const expects = steps.map(({ action, state }, index) => [
+    index === 0 ? '    initBug' : `      .then(${action})`,
+    `      .expect(and { stage == "${state.stage}", headSha == ${state.headSha}, gateHeadSha == ${state.gateHeadSha}, `
+      + `verdictHeadSha == ${state.verdictHeadSha}, failedVerdicts == ${state.failedVerdicts}, `
+      + `protectedMergeAllowed == ${state.protectedMergeAllowed}, safetyInvariant })`,
+  ].join('\n'));
+  return ['  run svegaCliTraceTest =', ...expects].join('\n');
+}
+
+function makeTaskFixture(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-model-trace-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const bin = join(root, 'bin');
-  for (const dir of [repo, home, bin]) mkdirSync(dir, { recursive: true });
+  const ghBin = join(root, 'gh-bin');
+  for (const dir of [repo, home, bin, ghBin]) mkdirSync(dir, { recursive: true });
 
   const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
   const gitShim = join(bin, 'git');
@@ -120,8 +138,31 @@ function makeBugFixture(t: test.TestContext) {
   git(repo, 'add', '.');
   git(repo, 'commit', '-m', 'init');
 
+  const run = (args: readonly string[], runEnv: NodeJS.ProcessEnv) =>
+    execFileAsync(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env: runEnv, timeout: 60_000 });
+
   const svega = async (...args: string[]) => {
-    await execFileAsync(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 });
+    await run(args, env);
+  };
+
+  const probeEnv: NodeJS.ProcessEnv = { ...env, PATH: `${ghBin}:${env.PATH}` };
+  const checkMergeAction = (stdout: string) => (JSON.parse(stdout) as { readonly impact?: { readonly action: string } }).impact?.action;
+
+  const mergeAllowed = async (headSha: string) => {
+    const pullRequest = JSON.stringify({ number: 42, state: 'OPEN', baseRefName: 'main', headRefOid: headSha });
+    writeFileSync(join(ghBin, 'gh'), `#!/bin/sh\n[ "$1 $2" = "pr view" ] || exit 1\necho '${pullRequest}'\n`);
+    chmodSync(join(ghBin, 'gh'), 0o755);
+    try {
+      const { stdout } = await run(['task', 'check-merge', 'task-1', '--json'], probeEnv);
+      assert.equal(checkMergeAction(stdout), 'merge');
+      return true;
+    } catch (error) {
+      const { stdout, stderr } = error as { readonly stdout?: string; readonly stderr?: string };
+      if (/Cannot check merge for \S+ in stage /.test(stderr ?? '')) return false;
+      const action = stdout ? checkMergeAction(stdout) : undefined;
+      if (action !== undefined && action !== 'merge') return false;
+      throw error;
+    }
   };
 
   const storePath = () => {
@@ -144,17 +185,19 @@ function makeBugFixture(t: test.TestContext) {
   };
 
   const trace: Step<SavedState>[] = [];
-  const observe = (action: string) => {
+  const observe = async (action: string) => {
     const item = savedItem();
     if (heads.length === 0) heads.push(item.binding.baseSha);
+    const headSha = git(item.binding.worktreeRoot, 'rev-parse', 'HEAD');
     trace.push({
       action,
       state: {
         stage: item.stage,
-        head: ordinal(git(item.binding.worktreeRoot, 'rev-parse', 'HEAD')),
+        head: ordinal(headSha),
         checkedHead: 'gate' in item ? ordinal(item.gate.headSha) : null,
         reviewedHead: 'verdict' in item ? ordinal(item.verdict.headSha) : null,
         failedVerdicts: item.failedVerdicts,
+        mergeAllowed: await mergeAllowed(headSha),
       },
     });
   };
@@ -169,20 +212,27 @@ function makeBugFixture(t: test.TestContext) {
   return { svega, observe, commit, trace };
 }
 
+test('the Quint trace run states the same predictions as the saved task trace', () => {
+  const spec = readFileSync(new URL('../formal/task-lifecycle.qnt', import.meta.url), 'utf8');
+  const run = spec.split('\n\n').find((block) => block.startsWith('  run svegaCliTraceTest ='));
+
+  assert.equal(run, quintTraceRun(predicted));
+});
+
 test('saved task states follow the lifecycle model through failed review, retry, pass and a stale head', async (t) => {
-  const fx = makeBugFixture(t);
+  const fx = makeTaskFixture(t);
 
   await fx.svega('task', 'add', 'Total counts items', '--bug', '--owner', 'implementer');
-  fx.observe('init');
+  await fx.observe('init');
   await fx.svega('task', 'reproduce', 'task-1', '--', process.execPath, '--test', 'total.test.js');
-  fx.observe('recordRepro');
+  await fx.observe('recordRepro');
   fx.commit('total.js', 'exports.total = (items) => items.reduce((sum, price) => sum + price, 0);\n');
   await fx.svega('task', 'status');
-  fx.observe('commitChange');
+  await fx.observe('commitChange');
   await fx.svega('task', 'run-checks', 'task-1');
-  fx.observe('passChecks');
+  await fx.observe('passChecks');
   await fx.svega('task', 'record-review', 'task-1', '--fail', '--by', 'reviewer', '--evidence', 'empty list untested');
-  fx.observe('recordReviewFail(2)');
+  await fx.observe('recordReviewFail(2)');
 
   fx.commit('total.test.js', [
     "const assert = require('node:assert/strict');",
@@ -192,14 +242,14 @@ test('saved task states follow the lifecycle model through failed review, retry,
     '',
   ].join('\n'));
   await fx.svega('task', 'status');
-  fx.observe('commitChange');
+  await fx.observe('commitChange');
   await fx.svega('task', 'run-checks', 'task-1');
-  fx.observe('passChecks');
+  await fx.observe('passChecks');
   await fx.svega('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'empty list returns 0');
-  fx.observe('recordReviewPass(2)');
+  await fx.observe('recordReviewPass(2)');
   fx.commit('total.js', 'exports.total = (items) => items.reduce((sum, { price }) => sum + price, 0);\n');
   await fx.svega('task', 'status');
-  fx.observe('commitChange');
+  await fx.observe('commitChange');
 
   assert.deepEqual(firstDivergence(breakFrom(0, {}), fx.trace), undefined);
 
@@ -207,11 +257,51 @@ test('saved task states follow the lifecycle model through failed review, retry,
   assert.deepEqual(reviewSurvivesCommit, {
     index: 8,
     action: 'commitChange',
-    expected: { stage: 'review-passed', head: 3, checkedHead: 2, reviewedHead: 2, failedVerdicts: 1 },
-    actual: { stage: 'in-progress', head: 3, checkedHead: null, reviewedHead: null, failedVerdicts: 1 },
+    expected: { stage: 'review-passed', head: 3, checkedHead: 2, reviewedHead: 2, failedVerdicts: 1, mergeAllowed: false },
+    actual: { stage: 'in-progress', head: 3, checkedHead: null, reviewedHead: null, failedVerdicts: 1, mergeAllowed: false },
   });
+
+  const permissionNotGranted = firstDivergence(breakFrom(7, { protectedMergeAllowed: false }), fx.trace);
+  assert.equal(permissionNotGranted?.index, 7);
+  assert.equal(permissionNotGranted?.action, 'recordReviewPass(2)');
+
+  const permissionSurvivesCommit = firstDivergence(breakFrom(8, { protectedMergeAllowed: true }), fx.trace);
+  assert.equal(permissionSurvivesCommit?.index, 8);
+  assert.equal(permissionSurvivesCommit?.action, 'commitChange');
 
   const failureNotCounted = firstDivergence(breakFrom(4, { failedVerdicts: 0 }), fx.trace);
   assert.equal(failureNotCounted?.index, 4);
   assert.equal(failureNotCounted?.action, 'recordReviewFail(2)');
+});
+
+const changePredicted: readonly Step<ModelState>[] = [
+  { action: 'init', state: { stage: 'created', headSha: 0, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+  { action: 'commitChange', state: { stage: 'in-progress', headSha: 1, gateHeadSha: -1, verdictHeadSha: -1, failedVerdicts: 0, protectedMergeAllowed: false } },
+];
+
+async function traceFirstCommit(t: test.TestContext, kind: '--change' | '--bug') {
+  const fx = makeTaskFixture(t);
+  await fx.svega('task', 'add', 'Total counts items', kind, '--owner', 'implementer');
+  await fx.observe('init');
+  fx.commit('total.js', 'exports.total = (items) => items.reduce((sum, price) => sum + price, 0);\n');
+  await fx.svega('task', 'status');
+  await fx.observe('commitChange');
+  return fx.trace;
+}
+
+test('a planned change follows the lifecycle model from creation to its first commit', async (t) => {
+  const trace = await traceFirstCommit(t, '--change');
+
+  assert.deepEqual(firstDivergence(projectAll(changePredicted), trace), undefined);
+});
+
+test('a bug fix cannot take the planned change shortcut to its first commit', async (t) => {
+  const trace = await traceFirstCommit(t, '--bug');
+
+  assert.deepEqual(firstDivergence(projectAll(changePredicted), trace), {
+    index: 1,
+    action: 'commitChange',
+    expected: { stage: 'in-progress', head: 1, checkedHead: null, reviewedHead: null, failedVerdicts: 0, mergeAllowed: false },
+    actual: { stage: 'created', head: 1, checkedHead: null, reviewedHead: null, failedVerdicts: 0, mergeAllowed: false },
+  });
 });
