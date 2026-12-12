@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+
+const driverScript = `
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const state = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'src', 'app.txt'), 'utf8').trim();
+appendFileSync(process.argv[2], state + '\\n');
+writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), 'screen: ' + state);
+writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state }));
+process.exit(state === 'broken' ? 1 : 0);
+`;
+
+const deployment = {
+  SVEGA_VERIFIER_SIGNING_KEY: 'verifier-key-marker',
+  SVEGA_AUTHORIZED_VERIFIERS: 'reviewer',
+};
+
+const appFiles = { 'src/app.txt': 'fixed\n', 'src/app.test.js': "import test from 'node:test';\ntest('app', () => {});\n" };
+
+interface FixtureOptions {
+  readonly files?: Readonly<Record<string, string>>;
+  readonly envTemplate?: Readonly<Record<string, string>>;
+  readonly review?: boolean;
+}
+
+interface Run {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+function writeFeaturePack(dir: string, spawnLog: string, envTemplate: Readonly<Record<string, string>>): void {
+  writeFiles(dir, {
+    'svega-pack.json': JSON.stringify({
+      version: 1, id: 'fixture-features', name: 'fixture-features', scope: 'project',
+      verify: {
+        drivers: [{
+          id: 'cli', kind: 'cli', evidenceGlob: ['screen.txt'],
+          exercise: `${JSON.stringify(process.execPath)} "\${packDir}/drive.mjs" ${JSON.stringify(spawnLog)}`,
+          envTemplate: { SVEGA_EXPECTED_JSON: '{"state":"fixed"}', ...envTemplate },
+        }],
+        featureMap: [{ id: 'app', coveredFiles: ['src'], driverId: 'cli', scenario: 'app starts', required: true }],
+      },
+    }),
+    'drive.mjs': driverScript,
+  });
+}
+
+async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'svega-verify-features-')));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const repo = join(parent, 'repo');
+  const home = join(parent, 'home');
+  const bin = join(parent, 'bin');
+  const pack = join(parent, 'pack');
+  const cache = join(parent, 'cache');
+  const spawnLog = join(parent, 'spawns.log');
+  const ghLog = join(parent, 'gh.log');
+  for (const dir of [repo, home, bin]) mkdirSync(dir);
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 'Test User');
+  git(repo, 'config', 'user.email', 'test@example.com');
+  writeFiles(repo, { 'src/app.txt': 'broken\n', 'README.md': 'readme\n' });
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-q', '-m', 'init');
+  git(repo, 'checkout', '-q', '-b', 'feature');
+  writeFiles(repo, options.files ?? appFiles);
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-q', '-m', 'change');
+  writeFeaturePack(pack, spawnLog, options.envTemplate ?? {});
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho "$@" >> '${ghLog}'\nexit 1\n`, { mode: 0o755 });
+
+  const base: NodeJS.ProcessEnv = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SVEGA_'))),
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: cache,
+    PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+  };
+  const run = async (args: readonly string[], env: Readonly<Record<string, string>> = deployment): Promise<Run> => {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env: { ...base, ...env }, timeout: 120_000 },
+      );
+      return { code: 0, stdout, stderr };
+    } catch (error) {
+      const failed = error as { code?: number; stdout?: string; stderr?: string };
+      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
+    }
+  };
+  const succeed = async (args: readonly string[]): Promise<Run> => {
+    const result = await run(args);
+    assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+    return result;
+  };
+  const report = async (args: readonly string[], env?: Readonly<Record<string, string>>) => {
+    const result = await run([...args, '--json'], env);
+    assert.notEqual(result.stdout, '', result.stderr);
+    return { code: result.code, ...(JSON.parse(result.stdout) as Report) };
+  };
+
+  await succeed(['pack', 'register', pack, '--trust']);
+  const review = () => succeed(['pr', 'record-review', '--pr', '7', '--owner', 'builder', '--verifier', 'reviewer',
+    '--decision', 'pass', '--summary', 'reviewed', '--evidence', 'observed']);
+  if (options.review !== false) await review();
+
+  const spawns = () => existsSync(spawnLog) ? readFileSync(spawnLog, 'utf8').trim().split('\n') : [];
+  const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
+  return { parent, repo, home, cache, run, succeed, report, review, spawns, ghCalls };
+}
+
+interface Report {
+  readonly valid?: boolean;
+  readonly reasons: readonly string[];
+  readonly ownerId?: string;
+  readonly verifierId?: string;
+  readonly bug?: boolean;
+  readonly headSha?: string;
+  readonly trunkSha?: string;
+}
+
+const verify = ['pr', 'verify-features', '--pr', '7', '--by', 'reviewer'] as const;
+
+test('G5a1 verify-features resolves the reviewed identity and declines anyone else before a driver runs', async (t) => {
+  const task = await fixture(t, { review: false });
+  const declined = async (name: string, args: readonly string[], reason: RegExp, env?: Readonly<Record<string, string>>) => {
+    const result = await task.report(args, env);
+    assert.equal(result.code, 1, name);
+    assert.equal(result.valid, false, name);
+    assert.match(result.reasons.join('\n'), reason, name);
+    assert.deepEqual(task.spawns(), [], name);
+  };
+
+  await declined('no verdict', verify, /No independent verdict/);
+  await task.review();
+  await declined('no signing key', verify, /SVEGA_VERIFIER_SIGNING_KEY/, { SVEGA_AUTHORIZED_VERIFIERS: 'reviewer' });
+  await declined('no verifier roster', verify, /SVEGA_AUTHORIZED_VERIFIERS/, { SVEGA_VERIFIER_SIGNING_KEY: 'verifier-key-marker' });
+  await declined('duplicate roster', verify, /duplicate/i, { ...deployment, SVEGA_AUTHORIZED_VERIFIERS: 'reviewer,reviewer' });
+  await declined('unlisted caller', ['pr', 'verify-features', '--pr', '7', '--by', 'someone'], /not an authorized verifier/);
+  await declined('listed but not the reviewer', ['pr', 'verify-features', '--pr', '7', '--by', 'other'], /recorded verifier/,
+    { ...deployment, SVEGA_AUTHORIZED_VERIFIERS: 'reviewer,other' });
+  await declined('owner', ['pr', 'verify-features', '--pr', '7', '--by', 'builder'], /independent/,
+    { ...deployment, SVEGA_AUTHORIZED_VERIFIERS: 'reviewer,builder' });
+  writeFiles(task.repo, { 'src/app.txt': 'dirty\n' });
+  await declined('dirty checkout', verify, /Uncommitted/);
+  git(task.repo, 'checkout', '-q', '--', 'src/app.txt');
+  await declined('another head', [...verify, '--head', 'main'], /Check(ed)?.?out/i);
+
+  const resolved = await task.report(verify);
+  assert.deepEqual(
+    [resolved.ownerId, resolved.verifierId, resolved.bug, resolved.headSha, resolved.trunkSha],
+    ['builder', 'reviewer', false, git(task.repo, 'rev-parse', 'HEAD'), git(task.repo, 'rev-parse', 'main')],
+  );
+
+  for (const extra of [['--evidence', 'x'], ['--mode', 'shadow'], ['stray']]) {
+    const rejected = await task.run([...verify, ...extra]);
+    assert.notEqual(rejected.code, 0, extra.join(' '));
+    assert.equal(rejected.stdout, '', extra.join(' '));
+  }
+});
