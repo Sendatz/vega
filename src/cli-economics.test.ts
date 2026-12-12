@@ -52,6 +52,15 @@ function giveTargetsModels(repo: string, escalation?: { afterFailures: number; t
   }));
 }
 
+function finishedJob(repo: ReturnType<typeof setupRepo>) {
+  giveTargetsModels(repo.repo);
+  const run = JSON.parse(repo.succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+  const { jobId } = run.jobs[0];
+  repo.succeed('job-run', 'finish', run.runId, jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
+  const identity = ['--run-id', String(run.runId), '--job-id', String(jobId), '--attempt', '1'];
+  return { runId: String(run.runId), jobId: String(jobId), identity };
+}
+
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
@@ -433,4 +442,17 @@ test('headless job-run keeps each attempt and its own target model across a retr
   assert.equal(result.status, 1, result.stderr);
   assert.deepEqual(stored().map(({ attempt, passed, targetId, model }) => [attempt, passed, targetId, model]),
     [[1, false, 'cheap', 'vendor-small'], [2, false, 'strong', 'vendor-large']]);
+});
+
+test('agents record-cost prices a recorded attempt and a rerun keeps the run count', (t) => {
+  const fixture = setupRepo(t);
+  const { identity } = finishedJob(fixture);
+  const { succeed, stored } = fixture;
+
+  succeed('agents', 'record-cost', ...identity, '--cost-usd', '0.25');
+  succeed('agents', 'record-cost', ...identity, '--cost-usd', '0.25');
+
+  assert.equal(stored().length, 2);
+  const [summary] = JSON.parse(succeed('agents', 'economics', '--json')).economics;
+  assert.deepEqual([summary.totalRuns, summary.costSampleCount, summary.totalCostUsd], [1, 1, 0.25]);
 });

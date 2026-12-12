@@ -51,7 +51,7 @@ import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merg
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
-import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
+import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './core/economics-store.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
@@ -332,8 +332,11 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path>',
-    options: { samples: option, recommend: flag, input: option },
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | record-cost --run-id <id> --job-id <id> --attempt <n> --cost-usd <n> | compare --input <path>',
+    options: {
+      samples: option, recommend: flag, input: option,
+      'run-id': option, 'job-id': option, attempt: option, 'cost-usd': option,
+    },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
   },
@@ -5028,18 +5031,23 @@ async function appendUnrecordedSamples(
   }
 }
 
+async function writableEconomicsStore(args: Invocation, root: string) {
+  const repoId = economicsRepoId(await gitCommonDir(root), args.env);
+  const path = resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
+  const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
+  const lockName = `economics-${repoId}`;
+  await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
+  const pathStat = await lstat(path).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (pathStat !== undefined && !pathStat.isFile()) throw new Error(`Economics store path ${path} must be a regular file.`);
+  return { path, lockDir, lockName };
+}
+
 async function recordEconomicsSamples(args: Invocation, root: string, samples: readonly ModelRunSample[]): Promise<void> {
   try {
-    const repoId = economicsRepoId(await gitCommonDir(root), args.env);
-    const path = resolve(economicsSamplesPath(resolveCacheRoot(args.env), repoId));
-    const lockDir = resolve(resolveCacheRoot(args.env), 'locks');
-    const lockName = `economics-${repoId}`;
-    await assertOutsideWorktree(root, path, lockDir, join(lockDir, `${lockName}.lock`));
-    const pathStat = await lstat(path).catch((error: unknown) => {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
-      throw error;
-    });
-    if (pathStat !== undefined && !pathStat.isFile()) throw new Error(`Economics store path ${path} must be a regular file.`);
+    const { path, lockDir, lockName } = await writableEconomicsStore(args, root);
     let lock;
     try {
       lock = await acquireWorkLockWithRetry(lockDir, lockName, 30_000);
@@ -5065,6 +5073,21 @@ async function economicsSamples(args: Invocation): Promise<readonly ModelRunSamp
   return readModelRunSamples(await economicsStorePath(args, root));
 }
 
+async function recordAgentCost(args: Invocation): Promise<number> {
+  const measured = {
+    runId: required(args.value('run-id'), '--run-id'),
+    jobId: required(args.value('job-id'), '--job-id'),
+    attempt: integer(required(args.value('attempt'), '--attempt'), '--attempt', 1),
+    costUsd: amount(required(args.value('cost-usd'), '--cost-usd'), '--cost-usd'),
+  };
+  const { root } = await repository(args);
+  const { path } = await writableEconomicsStore(args, root);
+  const status = await recordMeasuredCost(path, measured);
+  args.print({ status, ...measured },
+    `${status === 'recorded' ? 'Recorded' : 'Already recorded'} ${measured.costUsd} USD for run ${measured.runId} job ${measured.jobId} attempt ${measured.attempt}`);
+  return 0;
+}
+
 async function compareAgents(args: Invocation): Promise<number> {
   const path = resolve(args.cwd, required(args.value('input'), '--input'));
   const input: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -5083,6 +5106,7 @@ async function compareAgents(args: Invocation): Promise<number> {
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
   if (action === 'compare') return compareAgents(args);
+  if (action === 'record-cost') return recordAgentCost(args);
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
@@ -6083,7 +6107,8 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare'
+      && action !== 'record-cost';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
