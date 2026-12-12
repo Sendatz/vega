@@ -161,6 +161,7 @@ async function reviewedTask(
   await change(worktree, succeed);
   git(worktree, 'add', '-A');
   git(worktree, 'commit', '-m', 'change search');
+  Object.assign(env, { SVEGA_PR_NUMBER: '42', SVEGA_PR_HEAD_SHA: git(worktree, 'rev-parse', 'HEAD') });
   await succeed('task', 'run-checks', 'task-1');
   await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified');
   writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
@@ -470,6 +471,21 @@ test('unattended task merges never reach gh pr merge until the candidate is veri
   assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
   assert.equal(JSON.parse(merged.stdout).result.status, 'merged');
   assert.ok(task.ghCalls().includes('pr merge'));
+});
+
+test('a trusted PR head mismatch blocks a verified low-risk unattended merge', async (t) => {
+  const task = await smallTask(t);
+  await task.verifyCandidate();
+  await task.succeed('task', 'check-merge', 'task-1', '--risk-auto');
+
+  const mismatch = { SVEGA_PR_HEAD_SHA: git(task.repo, 'rev-parse', 'main') };
+  const blocked = await task.runWith(mismatch, 'task', 'merge', 'task-1', '--risk-auto', '--json');
+  assert.equal(blocked.code, 1, `${blocked.stdout}\n${blocked.stderr}`);
+  const report = JSON.parse(blocked.stdout);
+  assert.equal(report.result.status, 'blocked');
+  assert.match(report.result.reason, /SVEGA_PR_HEAD_SHA does not match the checked out commit/);
+  assert.equal(report.risk.tier, 'low');
+  assert.ok(!task.ghCalls().includes('pr merge'));
 });
 
 test('a high-risk change refuses every unattended task merge before any gh call', async (t) => {
