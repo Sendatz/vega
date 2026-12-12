@@ -31,7 +31,7 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
-import { assertReviewedVerifier, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
+import { assertReviewedVerifier, unattendedDeployment, unattendedDigest, verifierCredentials, type ReviewedCandidate, type VerifierCredentials } from './cli-features.js';
 import { issueVerifiedCandidate } from './runners/verified-candidate.js';
 import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import type { LandingDiffFile } from './core/landing.js';
@@ -3078,10 +3078,12 @@ async function verifyFeatures(args: Invocation): Promise<number> {
   let report: Record<string, unknown> & { readonly valid: boolean; readonly reasons: readonly string[] };
   try {
     const credentials = verifierCredentials(args.env);
+    const deployment = unattendedDeployment(args.env, credentials.roster);
     const reviewed = await reviewedCandidate(args, prNumber, credentials, caller);
     const { prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyHash } = reviewed;
-    const verification = await issueVerifiedCandidate({ ...reviewed, signingKey: credentials.signingKey, policyDigest: policyHash });
-    report = { ...verification, prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyDigest: policyHash };
+    const policyDigest = unattendedDigest(deployment, policyHash);
+    const verification = await issueVerifiedCandidate({ ...reviewed, signingKey: credentials.signingKey, policyDigest });
+    report = { ...verification, prRef, ownerId, verifierId, bug, headSha, trunkSha: trunk, policyDigest };
   } catch (error) {
     report = { valid: false, reasons: [error instanceof Error ? error.message : String(error)] };
   }
