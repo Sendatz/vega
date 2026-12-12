@@ -47,6 +47,30 @@ if (args[0] === 'repo') {
 `;
 }
 
+
+function writeExercisePack(root: string): string {
+  const dir = join(root, 'exercise-pack');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'fixture-exercise', name: 'fixture-exercise', scope: 'project',
+    checks: [{ id: 'fixture-exercise-check', command: 'node "${packDir}/exercise.mjs"', parser: 'exit-code', evidence: 'exercise' }],
+  }));
+  writeFileSync(join(dir, 'exercise.mjs'), [
+    "import assert from 'node:assert/strict';",
+    "import { execFileSync } from 'node:child_process';",
+    "import { join } from 'node:path';",
+    "import { pathToFileURL } from 'node:url';",
+    "const files = execFileSync('git', ['ls-files', '*.js'], { encoding: 'utf8' }).split('\\n').filter((file) => file !== '' && !/\\.test\\.js$|__tests__/.test(file));",
+    "assert.ok(files.length > 0, 'fixture has no source modules to exercise');",
+    "for (const file of files) {",
+    "  const exported = await import(pathToFileURL(join(process.cwd(), file)).href);",
+    "  assert.ok(Object.keys(exported).length > 0, `${file} exports nothing`);",
+    "}",
+    "",
+  ].join('\n'));
+  return dir;
+}
+
 async function reviewedTask(
   t: test.TestContext,
   baseFiles: Readonly<Record<string, string>>,
@@ -92,6 +116,7 @@ async function reviewedTask(
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
   };
 
+  await succeed('pack', 'register', writeExercisePack(root), '--trust');
   await succeed('task', 'add', 'Change search', '--change', '--owner', 'implementer');
   const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
@@ -172,7 +197,7 @@ test('renames keep the previous path for protected-path and lockfile risk, and b
   const overlay = JSON.stringify({
     guard: { protectedPaths: [{ id: 'secrets', pattern: 'secrets/**', reason: 'Secrets need review.', enforce: 'default', suggestedCommand: 'ask a maintainer' }] },
   });
-  const baseFiles = { '.svega.json': overlay, 'secrets/a b.txt': 'one\ntwo\nthree\n', 'package-lock.json': '{\n  "a": 1\n}\n' };
+  const baseFiles = { '.svega.json': overlay, 'search.js': source, 'secrets/a b.txt': 'one\ntwo\nthree\n', 'package-lock.json': '{\n  "a": 1\n}\n' };
   const task = await reviewedTask(t, baseFiles, (worktree) => {
     git(worktree, 'mv', 'secrets/a b.txt', 'moved.txt');
     git(worktree, 'mv', 'package-lock.json', 'old-lock.txt');
@@ -191,7 +216,7 @@ test('protected paths match like the write guard and block --risk-auto', async (
   const overlay = JSON.stringify({
     guard: { protectedPaths: [{ ...rule, id: 'env', pattern: '.env' }, { ...rule, id: 'secrets', pattern: 'secrets/' }] },
   });
-  const task = await reviewedTask(t, { '.svega.json': overlay }, (worktree) => {
+  const task = await reviewedTask(t, { '.svega.json': overlay, 'search.js': source }, (worktree) => {
     writeFiles(worktree, { 'config/.env': 'MODE=test\n', 'secrets/key.txt': 'placeholder\n', 'search.test.js': testSource });
   });
   const expected = { tier: 'high', decision: 'human-review', reasons: ['protected paths changed: config/.env, secrets/key.txt'] };
@@ -211,7 +236,7 @@ test('protected paths match like the write guard and block --risk-auto', async (
 test('an absolute exact protected path rates high and blocks --risk-auto', async (t) => {
   const packDir = mkdtempSync(join(tmpdir(), 'svega-risk-pack-'));
   t.after(() => rmSync(packDir, { recursive: true, force: true }));
-  const task = await reviewedTask(t, { 'src/secret.ts': source }, async (worktreeRoot, succeed) => {
+  const task = await reviewedTask(t, { 'src/secret.ts': source, 'search.js': source }, async (worktreeRoot, succeed) => {
     const rule = { id: 'secret', pattern: join(worktreeRoot, 'src/secret.ts'), matchMode: 'exact', reason: 'Secrets need review.', enforce: 'default', suggestedCommand: 'ask a maintainer' };
     writeFiles(packDir, {
       'svega-pack.json': JSON.stringify({ version: 1, id: 'secret-pack', name: 'Secret pack', scope: 'personal', guard: { protectedPaths: [rule] } }),

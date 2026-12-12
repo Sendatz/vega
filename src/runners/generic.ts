@@ -5,8 +5,10 @@ import { parseEnv } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { parseFindings } from '../core/finding-parsers.js';
 import type {
-  CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus,
+  CheckExecutionStatus, CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult,
+  TrustStatus,
 } from '../types.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 function trustRequiredMessage(trustFix = 'svega trust approve'): string {
   return `Repository-defined commands require approval. Run: ${trustFix}`;
@@ -88,16 +90,25 @@ async function resolveWorktreePath(worktreeRoot: string, path: string) {
 async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string): Promise<RawCheckOutput> {
   const { command, timeoutMs, tool = 'custom', ratchetMode = 'baseline-fingerprint' } = check;
   const start = performance.now();
-  const result = { tool, mode: ratchetMode, command };
+  const result = {
+    tool,
+    customCheckId: check.id,
+    mode: ratchetMode,
+    command,
+    ...(check.evidence === undefined ? {} : { evidence: check.evidence }),
+  };
   try {
     const { root, path: cwd } = await resolveWorktreePath(worktreeRoot, check.cwd ?? '.');
     const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, { timeoutMs });
+    const execution: CheckExecutionStatus = failure === undefined
+      ? exitCode === 0 ? 'success' : 'failure'
+      : 'not-run';
     const parsed = failure === undefined
       ? parseFindings(check.parser ?? 'exit-code', { stdout, stderr, exitCode, command, tool, worktreeRoot: root })
       : { findings: [], error: failure };
-    return { ...result, durationMs: performance.now() - start, ...parsed };
+    return { ...result, execution, durationMs: performance.now() - start, ...parsed };
   } catch (error) {
-    return { ...result, durationMs: performance.now() - start, findings: [], error: messageOf(error) };
+    return { ...result, execution: 'not-run', durationMs: performance.now() - start, findings: [], error: messageOf(error) };
   }
 }
 
@@ -112,7 +123,7 @@ export async function runGenericCustomChecks(
   if (checks.length === 0) return [];
   if (options.trustStatus !== 'trusted') {
     return [{
-      tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, findings: [],
+      tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, findings: [], execution: 'not-run',
       command: 'svega custom checks', error: trustRequiredMessage(options.trustFix),
     }];
   }
@@ -188,7 +199,7 @@ export async function runGenericTest(options: TestRunOptions & {
     }
     if (options.trustStatus !== 'trusted') throw new Error(trustRequiredMessage(options.trustFix));
     if (options.dryRun) {
-      return { ...base, status: 'pass', exitCode: 0, durationMs: 0, stdout: '', stderr: '', scrubbedEnvKeys };
+      return { ...base, status: 'pass', execution: { status: 'not-run' }, exitCode: 0, durationMs: 0, stdout: '', stderr: '', scrubbedEnvKeys };
     }
     if (requireEnvFile !== undefined) await assertEnvFile(worktreeRoot, requireEnvFile);
     const sandbox = readOnlyWorktree && process.platform === 'darwin' && !isDirectDockerCommand(command) ? {
@@ -207,6 +218,9 @@ export async function runGenericTest(options: TestRunOptions & {
       return {
         ...base, exitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
         status: failure !== undefined ? 'error' : exitCode === 0 ? 'pass' : 'fail',
+        execution: classifyTestExecution({
+          exitCode, stdout, stderr, ...(failure === undefined ? {} : { startupFailure: failure }),
+        }),
         stderr: failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n'),
         durationMs: performance.now() - start,
       };
@@ -215,7 +229,7 @@ export async function runGenericTest(options: TestRunOptions & {
     }
   } catch (error) {
     return {
-      ...base, status: 'error', exitCode: 1,
+      ...base, status: 'error', execution: { status: 'not-run' }, exitCode: 1,
       durationMs: performance.now() - start, stdout: '', stderr: messageOf(error), scrubbedEnvKeys: [],
     };
   }

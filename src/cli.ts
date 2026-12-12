@@ -2454,7 +2454,7 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
     } else {
       blocked.push({
         tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, command: check.command,
-        findings: [],
+        findings: [], execution: 'not-run',
         error: `Custom check ${check.id} requires trust approval for ${check.origin.scope === 'repo' ? '.svega.json' : check.origin.packId}. Run: ${trust.fix}`,
       });
     }
@@ -4781,7 +4781,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
   }
   if (dryRun) {
     const command = await previewTsJsTestCommand(options);
-    return { mode, command, status: 'pass' as const, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
+    return { mode, command, status: 'pass' as const, execution: { status: 'not-run' as const }, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
   }
   await assertOutsideWorktree(repo.root, cacheRoot);
   return runTsJsTest(options);

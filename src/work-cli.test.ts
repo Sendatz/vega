@@ -458,6 +458,11 @@ test('checks 12, 16, 17: vacuous gate rejected, gate loosening requires counters
   assert.match(vacuousGate.stdout, /Nothing exercised this change\./);
 
   await fx.run(['work', 'add', 'Weaken CI', '--change', '--owner', 'ana']);
+  const probe2 = await fx.run([
+    'work', 'repro', 'task-2', '--accept-passing-base', '--', process.execPath, '-e',
+    "const fs = require('node:fs'); process.exit(fs.readFileSync('app.js', 'utf8').includes('export const value') ? 0 : 1);",
+  ], { env: offlineEnv });
+  assert.equal(probe2.code, 0, probe2.stderr);
   const s2 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
   const wt2 = s2.items.find((i: { id: string }) => i.id === 'task-2').binding.worktreeRoot;
   writeFileSync(join(wt2, 'app.js'), 'export const value = 2;\n');
@@ -473,6 +478,11 @@ test('checks 12, 16, 17: vacuous gate rejected, gate loosening requires counters
   assert.match(looseVerdict.stderr, /svega pr approve-rule-change/);
 
   await fx.run(['work', 'add', 'Three strikes', '--change', '--owner', 'ana']);
+  const probe3 = await fx.run([
+    'work', 'repro', 'task-3', '--accept-passing-base', '--', process.execPath, '-e',
+    "const fs = require('node:fs'); process.exit(fs.readFileSync('app.js', 'utf8').includes('export const value') ? 0 : 1);",
+  ], { env: offlineEnv });
+  assert.equal(probe3.code, 0, probe3.stderr);
   const s3 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
   const wt3 = s3.items.find((i: { id: string }) => i.id === 'task-3').binding.worktreeRoot;
   writeFileSync(join(wt3, 'app.js'), 'export const value = 3;\n');
@@ -492,6 +502,312 @@ test('checks 12, 16, 17: vacuous gate rejected, gate loosening requires counters
   const t3 = sAfter3.items.find((i: { id: string }) => i.id === 'task-3');
   assert.equal(t3.stage, 'stopped');
   assert.equal(t3.stop.reason, 'retry-limit-reached');
+});
+
+test('task run-checks rejects unclassified custom checks and accepts a declared exercise', async (t) => {
+  const fx = makeFixture(t, {
+    'package.json': JSON.stringify({ name: 'exercise-fixture', type: 'module' }),
+    'app.js': 'export const score = (count) => count + 1;\n',
+  });
+  const offlineEnv = envWithoutGh(fx.env, fx.root);
+  const exerciseSource = `import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const { score } = await import(pathToFileURL(join(process.cwd(), 'app.js')).href);
+assert.equal(score(3), 5);
+`;
+  const writePack = (id: string, check: Record<string, unknown>) => {
+    const dir = join(fx.root, `${id}-pack`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'svega-pack.json'), JSON.stringify({
+      version: 1,
+      id,
+      name: id,
+      scope: 'project',
+      checks: [check],
+    }));
+    if (id !== 'syntax-only') writeFileSync(join(dir, 'exercise.mjs'), exerciseSource);
+    return dir;
+  };
+  const register = async (dir: string) => {
+    const result = await fx.run(['pack', 'register', dir, '--trust'], { env: offlineEnv });
+    assert.equal(result.code, 0, result.stderr);
+  };
+
+  await register(writePack('syntax-only', {
+    id: 'custom-syntax',
+    command: 'node --check app.js',
+    parser: 'exit-code',
+    tool: 'js-syntax',
+  }));
+
+  const addedResult = await fx.run([
+    'task', 'add', 'Static syntax only', '--change', '--owner', 'ana', '--json',
+  ], { env: offlineEnv });
+  assert.equal(addedResult.code, 0, addedResult.stderr);
+  const added = JSON.parse(addedResult.stdout) as {
+    item: { id: string; binding: { worktreeRoot: string } };
+  };
+  const worktree = added.item.binding.worktreeRoot;
+  writeFileSync(join(worktree, 'app.js'), 'export const score = (count) => count + 2;\n');
+  fx.git(worktree, 'add', 'app.js');
+  fx.git(worktree, 'commit', '-m', 'adjust score');
+
+  const staticOnly = await fx.run(['task', 'run-checks', added.item.id, '--json'], { env: offlineEnv });
+  assert.equal(staticOnly.code, 1, staticOnly.stdout);
+  const staticOutcome = JSON.parse(staticOnly.stdout) as {
+    outcome: { passed: boolean; reason?: string };
+  };
+  assert.equal(staticOutcome.outcome.passed, false);
+  assert.match(staticOutcome.outcome.reason ?? '', /Nothing exercised this change/);
+  const storeAfterStatic = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8')) as {
+    items: { id: string; history: { to: string }[] }[];
+  };
+  const staticItem = storeAfterStatic.items.find((item) => item.id === added.item.id);
+  assert.equal(staticItem?.history.some((entry) => entry.to === 'checks-passed'), false);
+
+  await register(writePack('unclassified-exercise', {
+    id: 'unclassified-score-exercise',
+    command: 'node "${packDir}/exercise.mjs"',
+    parser: 'exit-code',
+  }));
+  const unclassified = await fx.run(['task', 'run-checks', added.item.id, '--json'], { env: offlineEnv });
+  assert.equal(unclassified.code, 1, unclassified.stdout);
+  const unclassifiedOutcome = JSON.parse(unclassified.stdout) as {
+    outcome: { passed: boolean; reason?: string };
+  };
+  assert.equal(unclassifiedOutcome.outcome.passed, false);
+  assert.match(unclassifiedOutcome.outcome.reason ?? '', /Nothing exercised this change/);
+
+  await register(writePack('declared-exercise', {
+    id: 'declared-score-exercise',
+    command: 'node "${packDir}/exercise.mjs"',
+    parser: 'exit-code',
+    evidence: 'exercise',
+  }));
+  const declared = await fx.run(['task', 'run-checks', added.item.id, '--json'], { env: offlineEnv });
+  assert.equal(declared.code, 0, `${declared.stdout}\n${declared.stderr}`);
+  const declaredOutcome = JSON.parse(declared.stdout) as {
+    outcome: {
+      passed: boolean;
+      proof: { checks: { status: string; customCheckId?: string; evidence?: string; execution?: string }[] };
+    };
+    item: { stage: string };
+  };
+  assert.equal(declaredOutcome.outcome.passed, true);
+  assert.equal(declaredOutcome.item.stage, 'checks-passed');
+  assert.equal(declaredOutcome.outcome.proof.checks.some((check) =>
+    check.customCheckId === 'declared-score-exercise' && check.status === 'pass' && check.evidence === 'exercise'
+    && check.execution === 'success'), true);
+});
+
+test('task run-checks requires observed passing evidence from configured test modes', async (t) => {
+  const fx = makeFixture(t, {
+    'package.json': JSON.stringify({ name: 'configured-test-evidence-fixture', type: 'module' }),
+    'calc.js': 'export const double = (value) => value * 2;\n',
+    'behavior.test.mjs': `import assert from 'node:assert/strict';
+import test from 'node:test';
+import { double } from './calc.js';
+test('double behavior', () => {
+  assert.equal(double(3), 6);
+});
+test('unrelated skipped case', { skip: true }, () => {
+  throw new Error('must not execute');
+});
+`,
+    'report-text.mjs': `process.stdout.write(Buffer.from(process.argv[2], 'base64').toString('utf8'));
+`,
+    'skipped.test.mjs': `import test from 'node:test';
+test('deliberately skipped behavioral assertion', { skip: true }, () => {
+  throw new Error('must not execute');
+});
+`,
+    'no-assertion.mjs': `import './calc.js';
+`,
+  });
+  const offlineEnv = envWithoutGh(fx.env, fx.root);
+  const packDir = join(fx.root, 'configured-tests-pack');
+  mkdirSync(packDir, { recursive: true });
+  const reported = (output: string) => ({
+    command: `node report-text.mjs ${Buffer.from(output, 'utf8').toString('base64')}`,
+  });
+  const malformedReporterCases: Readonly<Record<string, string>> = {
+    tapPartial: 'TAP version 13\n# tests 1\n# pass 1\n',
+    tapBare: '# pass 1\n',
+    tapConflict: 'TAP version 13\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n',
+    tapCountsOnly: 'TAP version 13\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n',
+    tapUnframedCounts: '# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n',
+    tapMalformedTail: 'TAP version 13\n# Subtest: behavioral case\nok 1 - behavioral case\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# fail -1\n',
+    jestPartial: 'Tests:       1 passed\n',
+    jestConflict: 'Tests:       2 passed, 1 total\n',
+    jestFailureThenSuccess: 'Tests:       1 passed, 1 total\nTests:       1 failed, 1 total\n',
+    vitestPartial: '      Tests  1 passed\n',
+    vitestConflict: '      Tests  1 passed | 1 skipped (1)\n',
+  };
+  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
+    version: 1,
+    id: 'configured-test-evidence',
+    name: 'configured-test-evidence',
+    scope: 'project',
+    tests: {
+      onlySkipped: { command: 'node --test skipped.test.mjs' },
+      syntax: { command: 'node --check calc.js' },
+      noAssertion: { command: 'node --test no-assertion.mjs' },
+      behavioral: { command: 'node --test behavior.test.mjs' },
+      spec: { command: 'node --test --test-reporter=spec behavior.test.mjs' },
+      ...Object.fromEntries(Object.entries(malformedReporterCases).map(([mode, output]) => [mode, reported(output)])),
+    },
+  }));
+  const registered = await fx.run(['pack', 'register', packDir, '--trust'], { env: offlineEnv });
+  assert.equal(registered.code, 0, registered.stderr);
+
+  const addedResult = await fx.run([
+    'task', 'add', 'Configured test evidence', '--change', '--owner', 'ana', '--json',
+  ], { env: offlineEnv });
+  assert.equal(addedResult.code, 0, addedResult.stderr);
+  const added = JSON.parse(addedResult.stdout) as {
+    item: { id: string; binding: { worktreeRoot: string } };
+  };
+  const worktree = added.item.binding.worktreeRoot;
+  writeFileSync(join(worktree, 'calc.js'), 'export const double = (value) => value + value;\n');
+  fx.git(worktree, 'add', 'calc.js');
+  fx.git(worktree, 'commit', '-m', 'adjust doubling implementation');
+
+  const persistedStage = () => {
+    const store = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8')) as {
+      items: { id: string; stage: string }[];
+    };
+    return store.items.find((item) => item.id === added.item.id)?.stage;
+  };
+  const runMode = async (mode: string) => {
+    const result = await fx.run(['task', 'run-checks', added.item.id, '--test-mode', mode, '--json'], { env: offlineEnv });
+    const outcome = JSON.parse(result.stdout) as {
+      item: { stage: string };
+      outcome: {
+        passed: boolean;
+        reason?: string;
+        proof?: { testExecution?: unknown };
+      };
+    };
+    return { ...result, outcome, stage: persistedStage() };
+  };
+
+  for (const mode of ['onlySkipped', 'syntax', 'noAssertion', ...Object.keys(malformedReporterCases)]) {
+    const result = await runMode(mode);
+    assert.equal(result.code, 1, `${mode}: ${result.stdout}\n${result.stderr}`);
+    assert.equal(result.outcome.item.stage, 'in-progress', mode);
+    assert.equal(result.stage, 'in-progress', mode);
+  }
+
+  const behavioral = await runMode('behavioral');
+  assert.equal(behavioral.code, 0, `${behavioral.stdout}\n${behavioral.stderr}`);
+  assert.equal(behavioral.outcome.item.stage, 'checks-passed');
+  assert.equal(behavioral.stage, 'checks-passed');
+  assert.deepEqual(behavioral.outcome.outcome.proof?.testExecution, {
+    status: 'success', format: 'tap', total: 2, passed: 1, failed: 0, skipped: 1, cancelled: 0,
+  });
+
+  const spec = await runMode('spec');
+  assert.equal(spec.code, 0, `${spec.stdout}\n${spec.stderr}`);
+  assert.equal(spec.outcome.item.stage, 'checks-passed');
+  assert.equal(spec.stage, 'checks-passed');
+  assert.deepEqual(spec.outcome.outcome.proof?.testExecution, {
+    status: 'success', format: 'node-spec', total: 2, passed: 1, failed: 0, skipped: 1, cancelled: 0,
+  });
+
+  const standaloneSkipped = await fx.run(['test', '--mode', 'onlySkipped', '--json'], { env: offlineEnv });
+  assert.equal(standaloneSkipped.code, 0, standaloneSkipped.stderr);
+  const skippedReport = JSON.parse(standaloneSkipped.stdout) as { exitCode: number; execution?: { status?: string } };
+  assert.equal(skippedReport.exitCode, 0);
+  assert.equal(skippedReport.execution?.status, 'skipped');
+
+  const standaloneSyntax = await fx.run(['test', '--mode', 'syntax', '--json'], { env: offlineEnv });
+  assert.equal(standaloneSyntax.code, 0, standaloneSyntax.stderr);
+  const syntaxReport = JSON.parse(standaloneSyntax.stdout) as { exitCode: number; execution?: { status?: string } };
+  assert.equal(syntaxReport.exitCode, 0);
+  assert.equal(syntaxReport.execution?.status, 'unknown');
+
+  const standaloneSpec = await fx.run(['test', '--mode', 'spec', '--json'], { env: offlineEnv });
+  assert.equal(standaloneSpec.code, 0, standaloneSpec.stderr);
+  const specReport = JSON.parse(standaloneSpec.stdout) as { exitCode: number; execution?: { status?: string; format?: string } };
+  assert.equal(specReport.exitCode, 0);
+  assert.equal(specReport.execution?.status, 'success');
+  assert.equal(specReport.execution?.format, 'node-spec');
+});
+
+test('task run-checks refuses a failing exercise hidden by diff-files ratcheting', async (t) => {
+  const fx = makeFixture(t, {
+    'package.json': JSON.stringify({ name: 'ratcheted-exercise-fixture', type: 'module' }),
+    'app.js': 'export const score = (count) => count + 1;\n',
+  });
+  const offlineEnv = envWithoutGh(fx.env, fx.root);
+  const packDir = join(fx.root, 'failing-exercise-pack');
+  mkdirSync(packDir, { recursive: true });
+  writeFileSync(join(packDir, 'behavior.mjs'), `import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const { score } = await import(pathToFileURL(join(process.cwd(), 'app.js')).href);
+assert.equal(score(3), 99);
+`);
+  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
+    version: 1,
+    id: 'failing-exercise',
+    name: 'failing-exercise',
+    scope: 'project',
+    checks: [{
+      id: 'failing-score-exercise',
+      command: 'node "${packDir}/behavior.mjs"',
+      parser: 'exit-code',
+      evidence: 'exercise',
+      ratchetMode: 'diff-files',
+    }],
+  }));
+  const registered = await fx.run(['pack', 'register', packDir, '--trust'], { env: offlineEnv });
+  assert.equal(registered.code, 0, registered.stderr);
+
+  const base = fx.git(fx.repo, 'rev-parse', 'HEAD');
+  const addedResult = await fx.run([
+    'task', 'add', 'Ratcheted failing exercise', '--change', '--owner', 'ana', '--json',
+  ], { env: offlineEnv });
+  assert.equal(addedResult.code, 0, addedResult.stderr);
+  const added = JSON.parse(addedResult.stdout) as {
+    item: { id: string; binding: { worktreeRoot: string } };
+  };
+  const worktree = added.item.binding.worktreeRoot;
+  writeFileSync(join(worktree, 'app.js'), 'export const score = (count) => count + 2;\n');
+  fx.git(worktree, 'add', 'app.js');
+  fx.git(worktree, 'commit', '-m', 'adjust score');
+
+  const check = await fx.run(['check', '--base', base, '--json'], { cwd: worktree, env: offlineEnv });
+  assert.equal(check.code, 0, `${check.stdout}\n${check.stderr}`);
+  const report = JSON.parse(check.stdout) as {
+    checks: {
+      customCheckId?: string;
+      status: string;
+      execution?: string;
+      suppressedBaselineCount: number;
+    }[];
+  };
+  const failingCheck = report.checks.find((entry) => entry.customCheckId === 'failing-score-exercise');
+  assert.equal(failingCheck?.status, 'pass');
+  assert.equal(failingCheck?.execution, 'failure');
+  assert.equal(failingCheck?.suppressedBaselineCount, 1);
+
+  const run = await fx.run(['task', 'run-checks', added.item.id, '--json'], { env: offlineEnv });
+  assert.equal(run.code, 1, `${run.stdout}\n${run.stderr}`);
+  const outcome = JSON.parse(run.stdout) as {
+    outcome: { passed: boolean; reason?: string };
+    item: { stage: string };
+  };
+  assert.equal(outcome.outcome.passed, false);
+  assert.match(outcome.outcome.reason ?? '', /Nothing exercised this change/);
+  assert.equal(outcome.item.stage, 'in-progress');
+  const store = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8')) as {
+    items: { id: string; stage: string; history: { to: string }[] }[];
+  };
+  const item = store.items.find((entry) => entry.id === added.item.id);
+  assert.equal(item?.stage, 'in-progress');
+  assert.equal(item?.history.some((entry) => entry.to === 'checks-passed'), false);
 });
 
 test('checks 23 & 24: shared across worktrees with clean git status, and 20 parallel work adds', async (t) => {
@@ -697,6 +1013,11 @@ test('canonical task lifecycle: add, reproduce, run-checks, record-review, check
 
   const add2 = await fx.run(['task', 'add', 'Offline change', '--change', '--owner', 'implementer'], { env: offlineEnv });
   assert.equal(add2.code, 0, add2.stderr);
+  const probe2 = await fx.run([
+    'task', 'reproduce', 'task-2', '--accept-passing-base', '--', process.execPath, '-e',
+    "const fs = require('node:fs'); process.exit(fs.readFileSync('search.js', 'utf8').includes('export const empty') ? 0 : 1);",
+  ], { env: offlineEnv });
+  assert.equal(probe2.code, 0, probe2.stderr);
   const store2 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
   const wt2 = store2.items.find((i: { id: string }) => i.id === 'task-2').binding.worktreeRoot as string;
   writeFileSync(join(wt2, 'search.js'), 'export const empty = [];\nexport const ok = true;\n');

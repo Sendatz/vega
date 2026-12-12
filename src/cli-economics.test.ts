@@ -44,6 +44,30 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
+
+function writeExercisePack(root: string): string {
+  const dir = join(root, 'exercise-pack');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'fixture-exercise', name: 'fixture-exercise', scope: 'project',
+    checks: [{ id: 'fixture-exercise-check', command: 'node "${packDir}/exercise.mjs"', parser: 'exit-code', evidence: 'exercise' }],
+  }));
+  writeFileSync(join(dir, 'exercise.mjs'), [
+    "import assert from 'node:assert/strict';",
+    "import { execFileSync } from 'node:child_process';",
+    "import { join } from 'node:path';",
+    "import { pathToFileURL } from 'node:url';",
+    "const files = execFileSync('git', ['ls-files', '*.js'], { encoding: 'utf8' }).split('\\n').filter((file) => file !== '' && !/\\.test\\.js$|__tests__/.test(file));",
+    "assert.ok(files.length > 0, 'fixture has no source modules to exercise');",
+    "for (const file of files) {",
+    "  const exported = await import(pathToFileURL(join(process.cwd(), file)).href);",
+    "  assert.ok(Object.keys(exported).length > 0, `${file} exports nothing`);",
+    "}",
+    "",
+  ].join('\n'));
+  return dir;
+}
+
 function setupRepo(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-economics-repo-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -96,6 +120,7 @@ function setupRepo(t: test.TestContext) {
     return readdirSync(directory).flatMap((file) => readFileSync(join(directory, file), 'utf8').trim().split('\n'))
       .map((line) => JSON.parse(line));
   };
+  succeed('pack', 'register', writeExercisePack(root), '--trust');
   return { repo, bin, env, run, start, succeed, stored };
 }
 

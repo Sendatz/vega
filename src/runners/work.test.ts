@@ -169,6 +169,9 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
     totalDurationMs: 10,
     checks: [
       { tool: 'js-syntax', mode: 'diff-files', status: 'skip', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --check' },
+      { tool: 'tsc', mode: 'diff-files', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'tsc --noEmit' },
+      { tool: 'depcruise', mode: 'diff-files', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'depcruise' },
+      { tool: 'pattern', mode: 'diff-lines', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'pattern' },
       { tool: 'suppression', mode: 'diff-lines', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'suppression' },
       { tool: 'policy', mode: 'diff-lines', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'policy' },
     ],
@@ -184,6 +187,183 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
   });
   assert.equal(vacuous.passed, false);
   assert.match(vacuous.reason ?? '', /Nothing exercised this change\. Run svega pack generate\./);
+
+  const withTest = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => vacuousReport,
+    test: async () => ({ mode: 'unit', status: 'pass', execution: { status: 'success' }, exitCode: 0, stderr: '' }),
+  });
+  assert.equal(withTest.passed, true);
+  assert.equal(withTest.proof.testMode, 'unit');
+
+  const unclassifiedCustomReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'custom', customCheckId: 'smoke', mode: 'baseline-fingerprint', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node smoke.mjs' },
+    ],
+  };
+  const withUnclassifiedCustom = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => unclassifiedCustomReport,
+  });
+  assert.equal(withUnclassifiedCustom.passed, false);
+  assert.match(withUnclassifiedCustom.reason ?? '', /Nothing exercised this change/);
+
+  const staticCustomReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'js-syntax', customCheckId: 'custom-syntax', mode: 'baseline-fingerprint', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --check app.js' },
+    ],
+  };
+  const withStaticCustom = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => staticCustomReport,
+  });
+  assert.equal(withStaticCustom.passed, false);
+  assert.match(withStaticCustom.reason ?? '', /Nothing exercised this change/);
+
+  const declaredStaticEvidenceReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'js-syntax', customCheckId: 'custom-syntax', evidence: 'exercise', mode: 'baseline-fingerprint', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --check app.js' },
+    ],
+  };
+  const withDeclaredStaticEvidence = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => declaredStaticEvidenceReport,
+  });
+  assert.equal(withDeclaredStaticEvidence.passed, false);
+  assert.match(withDeclaredStaticEvidence.reason ?? '', /Nothing exercised this change/);
+
+  const customEvidenceReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'custom', customCheckId: 'smoke', evidence: 'exercise', execution: 'success', mode: 'baseline-fingerprint', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node smoke.mjs' },
+    ],
+  };
+  const withCustomEvidence = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => customEvidenceReport,
+  });
+  assert.equal(withCustomEvidence.passed, true);
+  assert.equal(withCustomEvidence.proof.checks.find((check) => check.customCheckId === 'smoke')?.status, 'pass');
+  assert.equal(withCustomEvidence.proof.checks.find((check) => check.customCheckId === 'smoke')?.evidence, 'exercise');
+  assert.equal(withCustomEvidence.proof.checks.find((check) => check.customCheckId === 'smoke')?.execution, 'success');
+
+  const runnerToolEvidenceReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'node-test', execution: 'success', mode: 'baseline-fingerprint', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --test' },
+    ],
+  };
+  const withRunnerToolEvidence = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => runnerToolEvidenceReport,
+  });
+  assert.equal(withRunnerToolEvidence.passed, true);
+
+  const unsuccessfulEvidenceReport = (execution: 'failure' | 'not-run'): GateReport => ({
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'custom', customCheckId: 'smoke', evidence: 'exercise', execution, mode: 'diff-files', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 1, command: 'node smoke.mjs' },
+    ],
+  });
+  for (const execution of ['failure', 'not-run'] as const) {
+    const outcome = await runWorkGate({
+      item,
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      policyHash: '1'.repeat(64),
+      snapshot: async () => TREE_SHA,
+      check: async () => unsuccessfulEvidenceReport(execution),
+    });
+    assert.equal(outcome.passed, false, execution);
+    assert.match(outcome.reason ?? '', /Nothing exercised this change/);
+  }
+
+  const missingExecutionReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'node-test', mode: 'baseline-fingerprint', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --test' },
+    ],
+  };
+  const withMissingExecution = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => missingExecutionReport,
+  });
+  assert.equal(withMissingExecution.passed, false);
+  assert.match(withMissingExecution.reason ?? '', /Nothing exercised this change/);
+
+  const explicitStaticRunnerReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'node-test', evidence: 'static', mode: 'baseline-fingerprint', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --test static-only.test.js' },
+    ],
+  };
+  const withExplicitStaticRunner = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => explicitStaticRunnerReport,
+  });
+  assert.equal(withExplicitStaticRunner.passed, false);
+  assert.match(withExplicitStaticRunner.reason ?? '', /Nothing exercised this change/);
+
+  const skippedCustomEvidenceReport: GateReport = {
+    ...vacuousReport,
+    checks: [
+      ...vacuousReport.checks,
+      { tool: 'custom', customCheckId: 'smoke', mode: 'baseline-fingerprint', status: 'skip', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node smoke.mjs' },
+    ],
+  };
+  const withSkippedCustomEvidence = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => skippedCustomEvidenceReport,
+  });
+  assert.equal(withSkippedCustomEvidence.passed, false);
+  assert.match(withSkippedCustomEvidence.reason ?? '', /Nothing exercised this change/);
 
   let snapCount = 0;
   const mutated = await runWorkGate({
@@ -281,7 +461,7 @@ test('observeWork handles offline gh, no PR, PR states with CI rollup, invalid J
   assert.deepEqual(expiredBudget.remote, { available: false, reason: 'remote budget exceeded' });
 });
 
-test('runWorkGate blocks on failing model outcomes, persists model evidence, and never lets a model alone satisfy exercising checks', async () => {
+test('runWorkGate blocks failing models, persists model evidence, and never lets a model alone satisfy exercising checks', async () => {
   const item = sampleItem('/tmp/wt');
   const policyHash = 'a'.repeat(64);
   const baseCheck = {
@@ -350,35 +530,54 @@ test('runWorkGate blocks on failing model outcomes, persists model evidence, and
       modelWarnings: ['Model retry-once (advisory): Quint did not run. Run `svega doctor`.'],
       totalDurationMs: 15,
     }),
+    test: async () => ({ mode: 'unit', status: 'pass', execution: { status: 'success' }, exitCode: 0, stderr: '' }),
   });
   assert.equal(passedWithWarning.passed, true);
   assert.equal(passedWithWarning.proof.models?.length, 1);
   assert.equal(passedWithWarning.proof.modelWarnings?.length, 1);
 
-  const vacuousWithModel = await runWorkGate({
+  const suppressionOnlyReport = {
+    stack: 'generic' as const,
+    worktreeRoot: item.binding.worktreeRoot,
+    baseSha: BASE_SHA,
+    status: 'pass' as const,
+    checks: [{
+      tool: 'suppression' as const,
+      mode: 'diff-lines' as const,
+      status: 'pass' as const,
+      durationMs: 1,
+      blocking: [],
+      suppressedBaselineCount: 0,
+      command: 'suppression',
+    }],
+    totalDurationMs: 5,
+  };
+  const modelAlone = await runWorkGate({
     item,
     headSha: HEAD_SHA,
     baseSha: BASE_SHA,
     policyHash,
     snapshot: async () => 'tree-1',
     check: async () => ({
-      stack: 'generic',
-      worktreeRoot: item.binding.worktreeRoot,
-      baseSha: BASE_SHA,
-      status: 'pass',
-      checks: [{
-        tool: 'suppression',
-        mode: 'diff-lines',
-        status: 'pass',
-        durationMs: 1,
-        blocking: [],
-        suppressedBaselineCount: 0,
-        command: 'suppression',
-      }],
+      ...suppressionOnlyReport,
       models: [{ ...advisoryModel, solverStatus: 'pass' }],
-      totalDurationMs: 5,
     }),
   });
-  assert.equal(vacuousWithModel.passed, false);
-  assert.match(vacuousWithModel.reason ?? '', /Nothing exercised this change/);
+  assert.equal(modelAlone.passed, false);
+  assert.match(modelAlone.reason ?? '', /Nothing exercised this change/);
+  assert.equal(modelAlone.failure.models?.[0]?.solverStatus, 'pass');
+
+  const unexecutedModel = await runWorkGate({
+    item,
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash,
+    snapshot: async () => 'tree-1',
+    check: async () => ({
+      ...suppressionOnlyReport,
+      models: [advisoryModel],
+    }),
+  });
+  assert.equal(unexecutedModel.passed, false);
+  assert.match(unexecutedModel.reason ?? '', /Nothing exercised this change/);
 });

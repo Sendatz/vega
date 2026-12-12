@@ -1,0 +1,373 @@
+import type { TestExecutionEvidence, TestExecutionFormat } from '../types.js';
+
+export interface TestExecutionInput {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly startupFailure?: string;
+}
+
+interface CompleteCounts {
+  readonly total: number;
+  readonly passed: number;
+  readonly failed: number;
+  readonly skipped: number;
+  readonly cancelled: number;
+}
+
+interface ExecutionReport {
+  readonly format: TestExecutionFormat;
+  readonly counts: CompleteCounts;
+  readonly positiveProof: boolean;
+}
+
+interface ParsedReports {
+  readonly reports: readonly ExecutionReport[];
+  readonly malformed: boolean;
+}
+
+type TapCountKey = 'tests' | 'pass' | 'fail' | 'cancelled' | 'skipped' | 'todo';
+
+interface TapDraft {
+  readonly tests?: number;
+  readonly pass?: number;
+  readonly fail?: number;
+  readonly cancelled?: number;
+  readonly skipped?: number;
+  readonly todo?: number;
+}
+
+function stripAnsi(value: string): string {
+  return value.replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+function integer(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function isTapCountKey(value: string): value is TapCountKey {
+  return value === 'tests' || value === 'pass' || value === 'fail'
+    || value === 'cancelled' || value === 'skipped' || value === 'todo';
+}
+
+function nextTapKey(draft: TapDraft): TapCountKey | undefined {
+  if (draft.tests === undefined) return 'tests';
+  if (draft.pass === undefined) return 'pass';
+  if (draft.fail === undefined) return 'fail';
+  if (draft.cancelled === undefined) return 'cancelled';
+  if (draft.skipped === undefined) return 'skipped';
+  if (draft.todo === undefined) return 'todo';
+  return undefined;
+}
+
+function completeTapCounts(draft: TapDraft): CompleteCounts | undefined {
+  const { tests, pass, fail, cancelled, skipped, todo } = draft;
+  if (tests === undefined || pass === undefined || fail === undefined
+    || cancelled === undefined || skipped === undefined || todo === undefined) return undefined;
+  if (tests !== pass + fail + cancelled + skipped + todo) return undefined;
+  return { total: tests, passed: pass, failed: fail, skipped: skipped + todo, cancelled };
+}
+
+function hasTapFrame(output: string): boolean {
+  const [firstLine] = output.split('\n');
+  return firstLine !== undefined && firstLine.trim() === 'TAP version 13'
+    && /^\s*\d+\.\.\d+\s*$/m.test(output);
+}
+
+function isFileFallbackName(name: string): boolean {
+  const normalized = name.trim().replaceAll('\\', '/');
+  const base = normalized.split('/').at(-1) ?? normalized;
+  return normalized.includes('/') || /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(base);
+}
+
+function testPointName(raw: string): string | undefined {
+  if (/\s+#\s*(?:SKIP|TODO)\b/i.test(raw)) return undefined;
+  return raw.replace(/\s+#\s*(?:SKIP|TODO)\b.*$/i, '').trim();
+}
+
+function hasTapPassingTestEvidence(output: string): boolean {
+  for (const line of output.split('\n')) {
+    const match = /^\s*ok\s+\d+\s+-\s+(.+?)\s*$/.exec(line);
+    const raw = match?.[1];
+    if (raw === undefined) continue;
+    const name = testPointName(raw);
+    if (name !== undefined && !isFileFallbackName(name)) return true;
+  }
+  return false;
+}
+
+function hasSpecPassingTestEvidence(output: string): boolean {
+  for (const line of output.split('\n')) {
+    const match = /^\s*✔\s+(.+?)\s*$/.exec(line);
+    const raw = match?.[1];
+    if (raw === undefined) continue;
+    const name = raw.replace(/\s+\([^()]*ms\)$/, '').trim();
+    if (!isFileFallbackName(name)) return true;
+  }
+  return false;
+}
+
+function parseNodeCountReports(
+  output: string,
+  format: 'tap' | 'node-spec',
+  positiveProof: boolean,
+  framed: boolean,
+): ParsedReports {
+  if (!framed) return { reports: [], malformed: false };
+  const marker = format === 'tap' ? '#' : 'ℹ';
+  const countLine = new RegExp(`^${marker}\\s+(tests|pass|fail|cancelled|skipped|todo)\\s+(\\d+)\\s*$`);
+  const invalidCountLine = new RegExp(`^${marker}\\s+(tests|suites|pass|fail|cancelled|skipped|todo)(?:\\s+.*)?\\s*$`);
+  const suiteLine = new RegExp(`^${marker}\\s+suites\\s+\\d+\\s*$`);
+  const reports: ExecutionReport[] = [];
+  let malformed = false;
+  let draft: TapDraft | undefined;
+  const finishDraft = () => {
+    if (draft === undefined) return;
+    const complete = completeTapCounts(draft);
+    if (complete === undefined) malformed = true;
+    else reports.push({ format, counts: complete, positiveProof });
+    draft = undefined;
+  };
+  for (const line of output.split('\n')) {
+    const match = countLine.exec(line);
+    if (match === null) {
+      if (suiteLine.test(line)) {
+        continue;
+      }
+      if (invalidCountLine.test(line)) {
+        malformed = true;
+        draft = undefined;
+      } else if (draft !== undefined) finishDraft();
+      continue;
+    }
+    const rawKey = match[1];
+    const count = integer(match[2]);
+    if (rawKey === undefined || !isTapCountKey(rawKey) || count === undefined) {
+      malformed = true;
+      draft = undefined;
+      continue;
+    }
+    if (rawKey === 'tests') {
+      if (draft !== undefined) malformed = true;
+      draft = { tests: count };
+      continue;
+    }
+    if (draft === undefined || nextTapKey(draft) !== rawKey) {
+      malformed = true;
+      draft = undefined;
+      continue;
+    }
+    if (rawKey === 'pass') draft = { ...draft, pass: count };
+    else if (rawKey === 'fail') draft = { ...draft, fail: count };
+    else if (rawKey === 'cancelled') draft = { ...draft, cancelled: count };
+    else if (rawKey === 'skipped') draft = { ...draft, skipped: count };
+    else if (rawKey === 'todo') draft = { ...draft, todo: count };
+    if (rawKey === 'todo') finishDraft();
+  }
+  finishDraft();
+  return { reports, malformed };
+}
+
+function parseNodeReports(output: string): ParsedReports {
+  const tap = parseNodeCountReports(output, 'tap', hasTapPassingTestEvidence(output), hasTapFrame(output));
+  const spec = parseNodeCountReports(output, 'node-spec', hasSpecPassingTestEvidence(output), true);
+  return { reports: [...tap.reports, ...spec.reports], malformed: tap.malformed || spec.malformed };
+}
+
+function countValues(body: string, label: string): readonly number[] | undefined {
+  const values: number[] = [];
+  const expression = new RegExp(`(?:^|[\\s,|])(\\d+)\\s+${label}\\b`, 'g');
+  for (const match of body.matchAll(expression)) {
+    const value = integer(match[1]);
+    if (value === undefined) return undefined;
+    values.push(value);
+  }
+  return values;
+}
+
+function optionalSingle(values: readonly number[]): number | undefined {
+  const [first] = values;
+  if (values.length === 0) return 0;
+  return values.length === 1 ? first : undefined;
+}
+
+function requiredSingle(values: readonly number[]): number | undefined {
+  const [first] = values;
+  return values.length === 1 ? first : undefined;
+}
+
+type FrameworkLineParse =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'malformed' }
+  | { readonly kind: 'report'; readonly report: ExecutionReport };
+
+function hasOnlySupportedSegments(format: TestExecutionFormat, body: string): boolean {
+  const withoutVitestTotal = format === 'vitest' ? body.replace(/\s*\(\d+\)\s*$/, '') : body;
+  const labels = format === 'jest' ? 'passed|failed|skipped|todo|cancelled|total' : 'passed|failed|skipped|todo|cancelled';
+  const segment = new RegExp(`^\\s*\\d+\\s+(?:${labels})\\s*$`);
+  return withoutVitestTotal.trim().length > 0
+    && withoutVitestTotal.split(/[,|]/).every((entry) => segment.test(entry));
+}
+
+function malformedOrReport(format: TestExecutionFormat, body: string): FrameworkLineParse {
+  if (!hasOnlySupportedSegments(format, body)) {
+    return /\d/.test(body) ? { kind: 'malformed' } : { kind: 'none' };
+  }
+  const passedValues = countValues(body, 'passed');
+  const failedValues = countValues(body, 'failed');
+  const skippedValues = countValues(body, 'skipped');
+  const todoValues = countValues(body, 'todo');
+  const cancelledValues = countValues(body, 'cancelled');
+  if (passedValues === undefined || failedValues === undefined || skippedValues === undefined
+    || todoValues === undefined || cancelledValues === undefined) return { kind: 'malformed' };
+
+  const totalValues = format === 'jest' ? countValues(body, 'total') : (() => {
+    const match = /\((\d+)\)\s*$/.exec(body);
+    const value = integer(match?.[1]);
+    return value === undefined ? [] : [value];
+  })();
+  if (totalValues === undefined) return { kind: 'malformed' };
+  const categoryCount = [passedValues, failedValues, skippedValues, todoValues, cancelledValues]
+    .filter((values) => values.length > 0).length;
+  if (totalValues.length === 0 && categoryCount === 0) return { kind: 'none' };
+
+  const total = requiredSingle(totalValues);
+  const passed = optionalSingle(passedValues);
+  const failed = optionalSingle(failedValues);
+  const skipped = optionalSingle(skippedValues);
+  const todo = optionalSingle(todoValues);
+  const cancelled = optionalSingle(cancelledValues);
+  if (total === undefined || passed === undefined || failed === undefined || skipped === undefined
+    || todo === undefined || cancelled === undefined) return { kind: 'malformed' };
+  if (total !== passed + failed + skipped + todo + cancelled) return { kind: 'malformed' };
+  return {
+    kind: 'report',
+    report: {
+      format,
+      counts: { total, passed, failed, skipped: skipped + todo, cancelled },
+      positiveProof: true,
+    },
+  };
+}
+
+function parseFrameworkLine(line: string): FrameworkLineParse {
+  const jest = /^\s*Tests:\s*(.*?)\s*$/.exec(line);
+  if (jest !== null && jest[1] !== undefined) return malformedOrReport('jest', jest[1]);
+  const vitest = /^\s*Tests\s+(.*?)\s*$/.exec(line);
+  if (vitest !== null && vitest[1] !== undefined) return malformedOrReport('vitest', vitest[1]);
+  return { kind: 'none' };
+}
+
+function parseFrameworkReports(output: string): ParsedReports {
+  const reports: ExecutionReport[] = [];
+  let malformed = false;
+  for (const line of output.split('\n')) {
+    const parsed = parseFrameworkLine(line);
+    if (parsed.kind === 'report') reports.push(parsed.report);
+    else if (parsed.kind === 'malformed') malformed = true;
+  }
+  return { reports, malformed };
+}
+
+function sameCounts(left: CompleteCounts, right: CompleteCounts): boolean {
+  return left.total === right.total && left.passed === right.passed && left.failed === right.failed
+    && left.skipped === right.skipped && left.cancelled === right.cancelled;
+}
+
+function sameReport(left: ExecutionReport, right: ExecutionReport): boolean {
+  return left.format === right.format && sameCounts(left.counts, right.counts);
+}
+
+function dedupeReports(reports: readonly ExecutionReport[]): readonly ExecutionReport[] {
+  const unique: ExecutionReport[] = [];
+  for (const report of reports) {
+    const index = unique.findIndex((entry) => sameReport(entry, report));
+    if (index === -1) {
+      unique.push(report);
+      continue;
+    }
+    const existing = unique[index];
+    if (existing !== undefined && report.positiveProof && !existing.positiveProof) {
+      unique[index] = { ...existing, positiveProof: true };
+    }
+  }
+  return unique;
+}
+
+function statusOf(counts: CompleteCounts): TestExecutionEvidence['status'] {
+  if (counts.failed > 0 || counts.cancelled > 0) return 'failure';
+  if (counts.passed > 0) return 'success';
+  if (counts.skipped > 0) return 'skipped';
+  return 'not-run';
+}
+
+function evidenceWithCounts(
+  counts: CompleteCounts,
+  status: TestExecutionEvidence['status'],
+  format: TestExecutionFormat | undefined,
+): TestExecutionEvidence {
+  return {
+    status,
+    ...(format === undefined ? {} : { format }),
+    total: counts.total,
+    passed: counts.passed,
+    failed: counts.failed,
+    skipped: counts.skipped,
+    cancelled: counts.cancelled,
+  };
+}
+
+function fallbackEvidence(exitCode: number): TestExecutionEvidence {
+  return { status: exitCode === 0 ? 'unknown' : 'failure' };
+}
+
+function consensus(reports: readonly ExecutionReport[]): {
+  readonly counts: CompleteCounts;
+  readonly format?: TestExecutionFormat;
+  readonly positiveProof: boolean;
+} | undefined {
+  const [first, ...rest] = reports;
+  if (first === undefined || !rest.every((report) => sameCounts(report.counts, first.counts))) return undefined;
+  const format = rest.every((report) => report.format === first.format) ? first.format : undefined;
+  return {
+    counts: first.counts,
+    ...(format === undefined ? {} : { format }),
+    positiveProof: reports.some((report) => report.positiveProof),
+  };
+}
+
+function parseOutput(output: string): ParsedReports {
+  const node = parseNodeReports(output);
+  const framework = parseFrameworkReports(output);
+  return { reports: [...node.reports, ...framework.reports], malformed: node.malformed || framework.malformed };
+}
+
+function parseStream(output: string): ParsedReports {
+  return parseOutput(stripAnsi(output).replace(/\r\n?/g, '\n'));
+}
+
+export function classifyTestExecution(input: TestExecutionInput): TestExecutionEvidence {
+  if (input.startupFailure !== undefined) return { status: 'not-run' };
+  const stdout = parseStream(input.stdout);
+  const stderr = parseStream(input.stderr);
+  const reports = dedupeReports([...stdout.reports, ...stderr.reports]);
+  const malformed = stdout.malformed || stderr.malformed;
+  const hasFailure = reports.some((report) => report.counts.failed > 0 || report.counts.cancelled > 0);
+  if (hasFailure) {
+    if (reports.length === 1) {
+      const [report] = reports;
+      if (report !== undefined) return evidenceWithCounts(report.counts, 'failure', report.format);
+    }
+    return { status: 'failure' };
+  }
+  if (malformed || reports.length === 0) return fallbackEvidence(input.exitCode);
+  const agreed = consensus(reports);
+  if (agreed === undefined) return fallbackEvidence(input.exitCode);
+  const base = statusOf(agreed.counts);
+  const status = input.exitCode !== 0 && base === 'success'
+    ? 'failure'
+    : base === 'success' && !agreed.positiveProof ? 'unknown' : base;
+  return evidenceWithCounts(agreed.counts, status, agreed.format);
+}

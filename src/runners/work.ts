@@ -16,6 +16,7 @@ import type {
   WorkRemotePr,
 } from '../types.js';
 import { ensureDir } from '../core/cache.js';
+import { isExercisingCheckEvidence } from '../core/check-evidence.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import {
   checkVerdictValidity,
@@ -75,12 +76,11 @@ export interface RunWorkGateOptions {
   readonly baseSha: string;
   readonly policyHash: string;
   readonly check: () => Promise<GateReport>;
-  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr'>>;
+  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'execution' | 'exitCode' | 'stderr'>>;
   readonly testModeName?: string;
   readonly rerunRepro?: () => Promise<ReproRun>;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
-  readonly hasNonSkipPatternCheck?: boolean;
 }
 
 export interface ObserveWorkOptions {
@@ -290,8 +290,6 @@ export async function writeReproArtifacts(
   return { stdoutPath, stderrPath };
 }
 
-const NON_EXERCISING_TOOLS = new Set<string>(['suppression', 'policy']);
-
 export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutcome> {
   const ranAt = options.now ?? new Date().toISOString();
   const beforeTree = await options.snapshot();
@@ -322,6 +320,8 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   if (testResult !== undefined && testResult.status !== 'pass') {
     const firstLine = testResult.stderr.trim().split('\n')[0];
     failing.push(`test:${testResult.mode}${firstLine ? ` (${firstLine})` : ` (exit ${testResult.exitCode})`}`);
+  } else if (testResult !== undefined && testResult.execution.status !== 'success') {
+    failing.push(`test:${testResult.mode} (no passing execution evidence: ${testResult.execution.status})`);
   }
   if (reproResult !== undefined) {
     if (reproResult.timedOut) {
@@ -347,10 +347,10 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   }
 
   const hasExercisingCheck =
-    testResult !== undefined
+    (testResult !== undefined && testResult.execution.status === 'success')
     || reproResult !== undefined
-    || options.hasNonSkipPatternCheck === true
-    || report.checks.some((check) => check.status === 'pass' && !NON_EXERCISING_TOOLS.has(check.tool));
+    || report.checks.some((check) =>
+      check.status === 'pass' && check.execution === 'success' && isExercisingCheckEvidence(check.tool, check.evidence));
 
   if (!hasExercisingCheck) {
     const message = 'Nothing exercised this change. Run svega pack generate.';
@@ -366,9 +366,12 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     };
   }
 
-  const checks: readonly { readonly tool: string; readonly status: 'pass' | 'skip' }[] = report.checks.map((check) => ({
+  const checks: GateProof['checks'] = report.checks.map((check) => ({
     tool: check.tool,
     status: check.status === 'skip' ? 'skip' : 'pass',
+    ...(check.customCheckId === undefined ? {} : { customCheckId: check.customCheckId }),
+    ...(check.evidence === undefined ? {} : { evidence: check.evidence }),
+    ...(check.execution === undefined ? {} : { execution: check.execution }),
   }));
   const modelSummaryParts = (report.models ?? []).map((model) => {
     if (model.solverStatus === 'pass' && model.driftStatus === 'current') {
@@ -391,7 +394,10 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     checks,
     ...(report.models !== undefined && report.models.length > 0 ? { models: report.models } : {}),
     ...(report.modelWarnings !== undefined && report.modelWarnings.length > 0 ? { modelWarnings: report.modelWarnings } : {}),
-    ...(testResult === undefined ? {} : { testMode: options.testModeName ?? testResult.mode }),
+    ...(testResult === undefined ? {} : {
+      testMode: options.testModeName ?? testResult.mode,
+      testExecution: testResult.execution,
+    }),
     ...(reproResult === undefined
       ? {}
       : {

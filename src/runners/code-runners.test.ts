@@ -502,18 +502,33 @@ test('trusted custom checks report nonzero exit status through the selected ratc
   const options = await fixture(context);
   const command = 'printf "report"; printf "details" >&2; exit 7';
   const policy = mergePolicyPacks([], {
-    overlay: { checks: [{ id: 'success', command: 'printf "ready"' }, { id: 'failure', command, ratchetMode: 'diff-files' }] },
+    overlay: { checks: [
+      { id: 'success', command: 'printf "ready"', evidence: 'exercise' },
+      { id: 'failure', command, ratchetMode: 'diff-files' },
+    ] },
   });
   const [success, failure] = await runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted' });
   assert.ok(success);
+  assert.equal(success.customCheckId, 'success');
+  assert.equal(success.evidence, 'exercise');
+  assert.equal(success.execution, 'success');
+  const successRatchet = applyRatchet(success, options.profile.scope);
+  assert.equal(successRatchet.customCheckId, 'success');
+  assert.equal(successRatchet.evidence, 'exercise');
+  assert.equal(successRatchet.execution, 'success');
   assert.deepEqual(success.findings, []);
   assert.equal(success.error, undefined);
   assert.ok(failure);
   assert.equal(failure.tool, 'custom');
   assert.equal(failure.command, command);
   assert.equal(failure.mode, 'diff-files');
+  assert.equal(failure.execution, 'failure');
   assert.equal(failure.error, undefined);
   assert.deepEqual(failure.findings.map(({ ruleId, message }) => [ruleId, message]), [['exit-code', 'details']]);
+  const failureRatchet = applyRatchet(failure, options.profile.scope);
+  assert.equal(failureRatchet.status, 'pass');
+  assert.equal(failureRatchet.execution, 'failure');
+  assert.equal(failureRatchet.suppressedBaselineCount, 1);
   assert.ok(failure.durationMs > 0);
 });
 
