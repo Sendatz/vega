@@ -152,6 +152,7 @@ interface Report {
   readonly policyDigest?: string;
   readonly eligible?: boolean;
   readonly mode?: string;
+  readonly risk?: { readonly reasons: readonly string[] };
 }
 
 const verify = ['pr', 'verify-features', '--pr', '7', '--by', 'reviewer'] as const;
@@ -449,4 +450,37 @@ test('G8a check-features rejects invalid arguments without a report', async (t) 
     assert.notEqual(result.code, 0, args.join(' '));
     assert.equal(result.stdout, '', args.join(' '));
   }
+});
+
+test('G8b check-features shadow reports the same decision and exits zero', async (t) => {
+  const task = await fixture(t);
+  const shadow = ['pr', 'check-features', '--pr', '7', '--mode', 'shadow'] as const;
+  const observe = async (name: string, eligible: boolean, reason: RegExp, env?: Readonly<Record<string, string>>) => {
+    const result = await task.report(shadow, env);
+    assert.deepEqual([result.code, result.mode, result.eligible], [0, 'shadow', eligible], name);
+    assert.match(result.reasons.join('\n'), reason, name);
+  };
+
+  await observe('never verified', false, /Stored evidence is missing: receipt\.json/);
+  await observe('no deployment', false, /SVEGA_VERIFIER_SIGNING_KEY is required/, {});
+  await task.succeed(verify);
+  await observe('eligible', true, /^$/);
+  await observe('sampled', false, /evidence-unverified/, { ...deployment, SVEGA_AUDIT_PERCENT: '100' });
+  writeFiles(holdDirectory(task), { 'holds/junk.json': '{}' });
+  await observe('corrupt holds', false, /Corrupt automation hold store/);
+  assert.equal((await task.run(enforce)).code, 1);
+
+  const text = await task.run(shadow);
+  assert.equal(text.code, 0);
+  assert.match(text.stdout, /^PR 7 is not eligible:\nCorrupt automation hold store/);
+  assert.deepEqual(task.spawns(), ['fixed']);
+  assert.deepEqual(task.ghCalls(), []);
+});
+
+test('G8b check-features names the risk that blocks an otherwise verified candidate', async (t) => {
+  const task = await fixture(t, { files: { 'src/app.txt': 'fixed\n' } });
+  await task.succeed(verify);
+  const result = await task.report(['pr', 'check-features', '--pr', '7', '--mode', 'shadow']);
+  assert.deepEqual([result.code, result.eligible, result.reasons], [0, false, ['risk-not-low', 'risk-not-auto-merge']]);
+  assert.deepEqual(result.risk?.reasons, ['non-doc change without test changes']);
 });
