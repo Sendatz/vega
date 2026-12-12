@@ -82,8 +82,8 @@ test('init writes routing, preferences, baseline and Zero-MCP harness settings',
   assert.match(agents, /"review": "codex"/);
   const bin = fileURLToPath(new URL('../bin/svega', import.meta.url));
   const word = /^[\w./-]+$/.test(bin) ? bin : `'${bin.replaceAll("'", `'"'"'`)}'`;
-  const settings: { hooks: { PreToolUse: { hooks: unknown[] }[] } } = JSON.parse(readFileSync(join(home, '.claude/settings.json'), 'utf8'));
-  assert.deepEqual(settings.hooks.PreToolUse.flatMap((group) => group.hooks), [{ type: 'command', command: `${word} hook claude` }]);
+  const settings: { hooks: { PreToolUse: unknown } } = JSON.parse(readFileSync(join(home, '.claude/settings.json'), 'utf8'));
+  assert.deepEqual(settings.hooks.PreToolUse, [{ matcher: 'Bash|Shell|Edit|Write|MultiEdit|NotebookEdit|apply_patch', hooks: [{ type: 'command', command: `${word} hook claude` }] }]);
   assert.ok(readdirSync(join(home, '.claude/skills')).includes('svega'));
   assert.match(result.stdout, /"message": "0 baseline fingerprints"/);
   assert.equal(git('status', '--porcelain').toString(), '');
