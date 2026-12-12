@@ -1,6 +1,10 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, posix, relative, sep } from 'node:path';
-import type { CachePaths, MistakeClass, MistakeEvidence, PolicyPackManifest, ProseAuditFinding, ResolvedPolicySet } from '../types.js';
+import type { CachePaths, MistakeClass, PolicyPackManifest, ProseAuditFinding, ResolvedPolicySet } from '../types.js';
+import {
+  groupByInvariant, nearestCorrectPaths, replayBasis, parseCorrectionTrailers, replayDetectors, sanitizeCorrectionFields, interventionLadder,
+  type CauseConfidence, type CorrectionEvidence, type RecurringCause, type ReplayDetector, type ReplayExample,
+} from './correction-evidence.js';
 import { discoverRepoConventions } from './extensions.js';
 import { execGit } from './git.js';
 import { evaluateBashCommand, evaluateWritePath } from './guard-engine.js';
@@ -18,12 +22,17 @@ export interface EvolveReport {
   readonly repoRoot: string;
   readonly scannedCommits: number;
   readonly scannedTrailEntries: number;
-  readonly mistakeClasses: readonly MistakeClass[];
+  readonly mistakeClasses: readonly ConfidentMistakeClass[];
+  readonly causes: readonly RecurringCause[];
   readonly proseAudit: readonly ProseAuditFinding[];
   readonly generatedAt: string;
 }
 
 type MistakeRule = Pick<MistakeClass, 'title' | 'recommendedLevel' | 'suggestedRule'>;
+
+export interface ConfidentMistakeClass extends MistakeClass {
+  readonly confidence: CauseConfidence;
+}
 
 async function readGitHistory(worktreeRoot: string, lookbackCommits: number) {
   if (!Number.isSafeInteger(lookbackCommits) || lookbackCommits < 0) {
@@ -31,13 +40,16 @@ async function readGitHistory(worktreeRoot: string, lookbackCommits: number) {
   }
   try {
     const head = (await execGit(worktreeRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim();
-    const log = await execGit(worktreeRoot, ['log', '-z', '--format=%H%x00%s%x00%b',
+    const log = await execGit(worktreeRoot, ['log', '-z',
+      '--format=%H%x00%s%x00%b%x00%(trailers:only=true,unfold=true)',
       `--max-count=${lookbackCommits}`, head, '--']);
     const fields = log.split('\0');
-    const commits: { ref: string; subject: string; body: string }[] = [];
-    for (let index = 0; index + 2 < fields.length; index += 3) {
-      const [ref, subject, body] = fields.slice(index, index + 3);
-      if (ref !== undefined && subject !== undefined && body !== undefined) commits.push({ ref, subject, body });
+    const commits: { ref: string; subject: string; body: string; trailers: string }[] = [];
+    for (let index = 0; index + 3 < fields.length; index += 4) {
+      const [ref, subject, body, trailers] = fields.slice(index, index + 4);
+      if (ref !== undefined && subject !== undefined && body !== undefined && trailers !== undefined) {
+        commits.push({ ref, subject, body, trailers });
+      }
     }
     return commits;
   } catch (error) {
@@ -48,15 +60,16 @@ async function readGitHistory(worktreeRoot: string, lookbackCommits: number) {
 
 async function readGitMistakes(worktreeRoot: string, lookbackCommits: number) {
   const commits = await readGitHistory(worktreeRoot, lookbackCommits);
-  const evidence: MistakeEvidence[] = [];
-  for (const { ref, subject, body } of commits) {
+  const evidence: CorrectionEvidence[] = [];
+  for (const { ref, subject, body, trailers } of commits) {
+    const fields = parseCorrectionTrailers(trailers);
     const source = /^Revert ".+"/i.test(subject) ? 'git-revert'
-      : /^(?:fix|bugfix|hotfix)\b/i.test(subject) ? 'git-fix' : undefined;
+      : /^(?:fix|bugfix|hotfix)\b/i.test(subject) || fields.invariant !== undefined ? 'git-fix' : undefined;
     if (source === undefined) continue;
     const paths = await execGit(worktreeRoot,
       ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', '-m', '-z', '--no-renames', ref, '--']);
     const files = [...new Set(paths.split('\0').filter(Boolean))].sort();
-    evidence.push({ source, ref, summary: body.trim() ? `${subject}\n${body.trim()}` : subject, files });
+    evidence.push({ source, ref, summary: body.trim() ? `${subject}\n${body.trim()}` : subject, files, ...fields });
   }
   return { evidence, scannedCommits: commits.length };
 }
@@ -82,9 +95,17 @@ function parseTrailLine(line: string): unknown {
 
 const trailStatuses = new Set(['planned', 'started', 'succeeded', 'failed', 'skipped', 'rejected', 'gate-fail', 'discarded']);
 
-async function readTrailMistakes(cachePaths: MineOptions['cachePaths']) {
+function repoRelativePath(worktreeRoot: string, file: string): string | undefined {
+  const local = isAbsolute(file) ? relative(worktreeRoot, file) : file;
+  const path = posix.normalize(local.replaceAll('\\', '/')).replace(/\/$/, '');
+  const invalid = !file.trim() || /\p{Cc}/u.test(file) || posix.isAbsolute(path) || /^[A-Za-z]:/.test(path)
+    || path === '.' || path === '..' || path.startsWith('../');
+  return invalid ? undefined : path;
+}
+
+async function readTrailMistakes(worktreeRoot: string, cachePaths: MineOptions['cachePaths']) {
   const text = await readOptionalText(join(resolveOutcomeDir(cachePaths), 'trail.jsonl'));
-  const evidence: MistakeEvidence[] = [];
+  const evidence: CorrectionEvidence[] = [];
   let scannedTrailEntries = 0;
   for (const [lineIndex, line] of text.split('\n').entries()) {
     const entry = parseTrailLine(line);
@@ -96,11 +117,17 @@ async function readTrailMistakes(cachePaths: MineOptions['cachePaths']) {
     const summary = 'summary' in entry && typeof entry.summary === 'string' ? entry.summary : '';
     const changedFiles = 'files' in entry && Array.isArray(entry.files) ? entry.files
       : 'changedFiles' in entry && Array.isArray(entry.changedFiles) ? entry.changedFiles : [];
-    const files = changedFiles.filter((file): file is string => typeof file === 'string' && Boolean(file.trim()));
+    const files = [...new Set(changedFiles.flatMap((file) =>
+      (typeof file === 'string' ? repoRelativePath(worktreeRoot, file) : undefined) ?? []))];
     const timestamp = 'timestamp' in entry && typeof entry.timestamp === 'string' ? entry.timestamp : undefined;
     const ref = 'runId' in entry && typeof entry.runId === 'string' && entry.runId.trim()
       ? `${entry.runId}:${jobId}` : `${jobId}:${timestamp ?? lineIndex}`;
-    evidence.push({ source: status === 'gate-fail' ? 'gate-fail' : 'trail-reject', ref, summary, files });
+    const fields = sanitizeCorrectionFields({
+      invariant: 'invariant' in entry ? entry.invariant : undefined,
+      feature: 'feature' in entry ? entry.feature : undefined,
+      repro: 'repro' in entry ? entry.repro : undefined,
+    });
+    evidence.push({ source: status === 'gate-fail' ? 'gate-fail' : 'trail-reject', ref, summary, files, ...fields });
   }
   return { evidence, scannedTrailEntries };
 }
@@ -200,16 +227,27 @@ function moduleRegressionRules(files: readonly string[]): MistakeRule[] {
   });
 }
 
-function classifyMistake({ summary, files }: MistakeEvidence): MistakeRule[] {
-  const mechanical = [...typeEscapeRules(summary), ...protectedPathRules(files), ...blockedCommandRules(summary)];
-  return mechanical.length > 0 ? mechanical : moduleRegressionRules(files);
+function mechanicalRules({ summary, files }: CorrectionEvidence): MistakeRule[] {
+  return [...typeEscapeRules(summary), ...protectedPathRules(files), ...blockedCommandRules(summary)];
 }
 
-function groupMistakes(evidence: readonly MistakeEvidence[], minOccurrences: number): readonly MistakeClass[] {
+function classifyMistake(entry: CorrectionEvidence): MistakeRule[] {
+  const mechanical = mechanicalRules(entry);
+  if (mechanical.length > 0 || entry.invariant !== undefined) return mechanical;
+  return moduleRegressionRules(entry.files);
+}
+
+const directoryFallbackPrefix = 'evolve/regression/';
+
+function confidenceOf(id: string): CauseConfidence {
+  return id.startsWith(directoryFallbackPrefix) ? 'low' : 'medium';
+}
+
+function groupMistakes(evidence: readonly CorrectionEvidence[], minOccurrences: number): readonly ConfidentMistakeClass[] {
   if (!Number.isSafeInteger(minOccurrences) || minOccurrences < 1) {
     throw new Error('Minimum occurrences must be a positive integer');
   }
-  const groups = new Map<string, { rule: MistakeRule; occurrences: Map<string, MistakeEvidence> }>();
+  const groups = new Map<string, { rule: MistakeRule; occurrences: Map<string, CorrectionEvidence> }>();
   for (const entry of evidence) {
     for (const rule of classifyMistake(entry)) {
       const { id } = rule.suggestedRule;
@@ -220,19 +258,80 @@ function groupMistakes(evidence: readonly MistakeEvidence[], minOccurrences: num
     }
   }
   return [...groups].flatMap(([id, { rule, occurrences }]) => occurrences.size < minOccurrences ? [] : [{
-    ...rule, id, count: occurrences.size, evidence: [...occurrences.values()],
+    ...rule, id, count: occurrences.size, evidence: [...occurrences.values()], confidence: confidenceOf(rule.suggestedRule.id),
   }]);
 }
 
 async function scanMistakes({
   worktreeRoot, cachePaths, lookbackCommits = 100, minOccurrences = 2,
 }: MineOptions) {
-  const [git, trail] = await Promise.all([readGitMistakes(worktreeRoot, lookbackCommits), readTrailMistakes(cachePaths)]);
+  const [git, trail] = await Promise.all([readGitMistakes(worktreeRoot, lookbackCommits), readTrailMistakes(worktreeRoot, cachePaths)]);
+  const evidence = [...git.evidence, ...trail.evidence];
   return {
     scannedCommits: git.scannedCommits,
     scannedTrailEntries: trail.scannedTrailEntries,
-    mistakeClasses: groupMistakes([...git.evidence, ...trail.evidence], minOccurrences),
+    mistakeClasses: groupMistakes(evidence, minOccurrences),
+    evidence,
+    minOccurrences,
   };
+}
+
+function detectorsFor(rules: readonly MistakeRule[]): ReplayDetector[] {
+  return rules.flatMap(({ suggestedRule }) => {
+    const { guard } = suggestedRule.snippet as Partial<PolicyPackManifest>;
+    return [
+      ...(guard?.protectedPaths ?? []).map(({ pattern, matchMode }): ReplayDetector =>
+        ({ kind: 'path', pattern, matchMode: matchMode ?? 'auto' })),
+      ...(guard?.blockedCommands ?? []).flatMap(({ match, isRegex }): ReplayDetector[] =>
+        isRegex === true ? [{ kind: 'command', match }] : []),
+    ];
+  });
+}
+
+async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
+  try {
+    return (await execGit(worktreeRoot, ['ls-files', '-z'])).split('\0').filter(Boolean);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && typeof error.code === 'number') return [];
+    throw error;
+  }
+}
+
+async function buildCauses(
+  worktreeRoot: string, evidence: readonly CorrectionEvidence[], minOccurrences: number,
+): Promise<readonly RecurringCause[]> {
+  const tracked = await trackedFiles(worktreeRoot);
+  const structured = groupByInvariant(evidence, minOccurrences).map((cause) => {
+    const entries = evidence.filter(({ invariant }) => invariant === cause.invariant);
+    const rules = entries.flatMap(mechanicalRules);
+    return { cause: { ...cause, recommendedLevel: rules[0]?.recommendedLevel ?? cause.recommendedLevel }, entries, rules };
+  });
+  const fallback = groupMistakes(evidence.filter(({ invariant }) => invariant === undefined), minOccurrences)
+    .map((mistake) => ({
+      cause: {
+        id: mistake.suggestedRule.id, basis: mistake.confidence === 'low' ? 'directory-fallback' as const : 'mechanical' as const,
+        confidence: mistake.confidence, count: mistake.count, features: [], repros: [],
+        recommendedLevel: mistake.recommendedLevel, interventions: interventionLadder,
+        occurrences: mistake.evidence.map(({ source, ref, summary, files }) => ({ source, ref, summary, files, features: [] })),
+        sourceRefs: mistake.evidence.map(({ source, ref }) => `${source}:${ref}`).sort(),
+        replay: { verdict: 'inconclusive' as const, basis: replayBasis, results: [] },
+      },
+      entries: mistake.evidence,
+      rules: [mistake],
+    }));
+  return [...structured, ...fallback].map(({ cause, entries, rules }) => {
+    const touched = new Set(entries.flatMap(({ files }) => files));
+    const ruleIds = new Set(rules.map(({ suggestedRule }) => suggestedRule.id));
+    const violating = [...touched]
+      .filter((file) => protectedPathRules([file]).some(({ suggestedRule }) => ruleIds.has(suggestedRule.id))).sort();
+    const heldOut = tracked.filter((path) => !touched.has(path));
+    const examples: ReplayExample[] = [
+      ...violating.map((text) => ({ kind: 'path' as const, text, violating: true })),
+      ...nearestCorrectPaths(violating, heldOut).map((text) => ({ kind: 'path' as const, text, violating: false })),
+      ...entries.map(({ summary }) => ({ kind: 'command' as const, text: summary, violating: true })),
+    ];
+    return { ...cause, replay: replayDetectors(detectorsFor(rules), examples) };
+  });
 }
 
 export async function mineMistakeClasses(options: MineOptions): Promise<readonly MistakeClass[]> {
@@ -382,8 +481,11 @@ export async function buildEvolveReport({
 }: MineOptions & { readonly policy: ResolvedPolicySet; readonly now?: Date }): Promise<EvolveReport> {
   const repoRoot = options.worktreeRoot;
   const generatedAt = now.toISOString();
-  const [scan, proseAudit] = await Promise.all([scanMistakes(options), auditRedundantProse({ worktreeRoot: repoRoot, policy })]);
-  return { repoRoot, ...scan, proseAudit, generatedAt };
+  const [{ evidence, minOccurrences, ...scan }, proseAudit] = await Promise.all([
+    scanMistakes(options), auditRedundantProse({ worktreeRoot: repoRoot, policy }),
+  ]);
+  const causes = await buildCauses(repoRoot, evidence, minOccurrences);
+  return { repoRoot, ...scan, causes, proseAudit, generatedAt };
 }
 
 function formatEvolveReport(report: EvolveReport, markdown: boolean): string {
@@ -392,7 +494,7 @@ function formatEvolveReport(report: EvolveReport, markdown: boolean): string {
     return markdown ? plain.replace(/[\\`*_\[\]{}()#+.!|<>&]/g, '\\$&') : plain;
   };
   const section = markdown ? '## ' : '';
-  const { repoRoot, scannedCommits, scannedTrailEntries, generatedAt, mistakeClasses, proseAudit } = report;
+  const { repoRoot, scannedCommits, scannedTrailEntries, generatedAt, mistakeClasses, causes, proseAudit } = report;
   const lines = [
     `${markdown ? '# ' : ''}Evolve report`,
     '',
@@ -411,6 +513,16 @@ function formatEvolveReport(report: EvolveReport, markdown: boolean): string {
     }
     const snippet = JSON.stringify(suggestedRule.snippet, null, 2);
     lines.push('', ...(markdown ? ['```json', snippet, '```'] : [snippet]), '');
+  }
+  lines.push(`${section}Recurring causes`, '');
+  if (causes.length === 0) lines.push('No recurring causes found.', '');
+  for (const { id, basis, confidence, count, recommendedLevel, features, repros, sourceRefs, replay } of causes) {
+    lines.push(`${markdown ? '### ' : ''}${clean(id)}`, '',
+      `${basis} (${count}) — ${confidence} confidence — ${recommendedLevel}`,
+      `Replay: ${replay.verdict} [${replay.basis}]${replay.reason === undefined ? '' : ` (${clean(replay.reason)})`}`);
+    if (features.length) lines.push(`Features: ${features.map(clean).join(', ')}`);
+    if (repros.length) lines.push(`Repro: ${repros.map(clean).join(', ')}`);
+    lines.push(`Sources: ${sourceRefs.map(clean).join(', ')}`, '');
   }
   lines.push(`${section}Redundant prose`, '');
   if (proseAudit.length === 0) lines.push('No redundant instruction lines found.');
