@@ -92,8 +92,10 @@ export interface MeasuredCost {
 
 export async function recordMeasuredCost(filePath: string, measured: MeasuredCost): Promise<'recorded' | 'unchanged'> {
   const { runId, jobId, attempt, costUsd } = measured;
-  const known = (await readModelRunSamples(filePath))
-    .find((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
+  const matches = (await readModelRunSamples(filePath))
+    .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
+  if (matches.some((sample) => sample.costUsd === costUsd)) return 'unchanged';
+  const [known] = matches;
   if (known) await appendModelRunSample(filePath, { ...known, costUsd });
   return 'recorded';
 }
