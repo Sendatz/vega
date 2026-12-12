@@ -218,12 +218,14 @@ base="$(git merge-base "$trunk" "$SVEGA_PR_HEAD_SHA")"
 pinned=(--pr "$SVEGA_PR_NUMBER" --base "$base" --head "$SVEGA_PR_HEAD_SHA")
 
 svega pr check-review "${pinned[@]}"
+assert_live_head
 svega pr verify-features "${pinned[@]}" --by "$VERIFIER_ID" --trunk "$trunk" --json
 assert_live_head
 svega pr check-features "${pinned[@]}" --mode shadow --trunk "$trunk" --json
 if [ "${VEGA_ENFORCE:-0}" = 1 ]; then
   assert_live_head
   svega pr check-features "${pinned[@]}" --mode enforce --trunk "$trunk"
+  assert_live_head
   svega pr check-merge "${pinned[@]}" --risk-auto --trunk "$trunk"
 fi
 ```
