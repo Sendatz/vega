@@ -486,6 +486,7 @@ test('requires a numeric duration to complete a Node 22 spec point', () => {
 const suiteFile = (name: string, child: string) =>
   `const { describe, it } = require('node:test'); describe(${JSON.stringify(name)}, () => { ${child} });`;
 const passingChild = "it('/health', () => {});";
+const skippedChild = "it.skip('pending', () => {});";
 
 const realSpecRun = (context: TestContext, files: Readonly<Record<string, string>>) => {
   const root = mkdtempSync(join(tmpdir(), 'svega-test-evidence-'));
@@ -504,4 +505,25 @@ test('does not count the first line of a Node 22 spec file load name split by a 
   const run = realSpecRun(context, { 'x\n': '', 'health.cjs': suiteFile('routes', passingChild) });
   assert.equal(run('x\n'), 'unknown');
   assert.equal(run('x\n', 'health.cjs'), 'success');
+});
+
+test('closes a Node 22 spec suite by its complete name', () => {
+  const name = ' plain (1ms) # sample ';
+  const report = (child: string, directive = '') => [`▶ ${name}`, `  ${child}`, `✔ ${name} (0.5ms)${directive}`];
+  const passing = '✔ /health (0.2ms)';
+  assert.equal(node22(...report(passing), ...totals('ℹ', 1, 1, 1, 0)), 'success');
+  assert.equal(node22(...report(passing, ' # TODO'), ...totals('ℹ', 1, 1, 1, 0)), 'success');
+  assert.equal(node22(...report('﹣ pending (0.1ms) # SKIP'), ...totals('ℹ', 1, 1, 0, 1)), 'skipped');
+});
+
+test('tells a decorated Node 22 spec suite from the file load sharing its name', (context) => {
+  const names = [' plain (1ms) # sample ', ' empty '];
+  for (const name of names) {
+    const run = realSpecRun(context, {
+      [name]: '', 'passing.cjs': suiteFile(name, passingChild), 'skipped.cjs': suiteFile(name, skippedChild),
+    });
+    assert.equal(run(name), 'unknown', name);
+    assert.equal(run(name, 'passing.cjs'), 'success', name);
+    assert.equal(run(name, 'skipped.cjs'), 'unknown', name);
+  }
 });

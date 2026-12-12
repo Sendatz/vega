@@ -204,8 +204,8 @@ function specCloserIndexes(lines: readonly string[]): ReadonlySet<number> {
       open.push({ indent, name: text, hasChild: false });
       return;
     }
-    const name = text.replace(/ \([^()]*ms\)(?: #.*)?$/, '');
-    if (top?.hasChild !== true || top.indent !== indent || top.name !== name) return;
+    if (top?.hasChild !== true || top.indent !== indent || !text.startsWith(top.name)
+      || !/^ \(\d+(?:\.\d+)?ms\)(?: #.*)?$/.test(text.slice(top.name.length))) return;
     open.pop();
     closers.add(index);
   });
