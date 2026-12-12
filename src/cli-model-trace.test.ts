@@ -89,21 +89,23 @@ function makeBugFixture(t: test.TestContext) {
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const bin = join(root, 'bin');
-  for (const dir of [repo, home, bin]) mkdirSync(dir, { recursive: true });
+  const temp = join(root, 'tmp');
+  for (const dir of [repo, home, bin, temp]) mkdirSync(dir, { recursive: true });
 
-  const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const gitPath = execFileSync('which', ['git'], { env: { PATH: process.env.PATH }, encoding: 'utf8' }).trim();
   const gitShim = join(bin, 'git');
   writeFileSync(gitShim, `#!/bin/sh\nexec ${JSON.stringify(gitPath)} "$@"\n`);
   chmodSync(gitShim, 0o755);
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
+    TMPDIR: temp,
     PATH: `${bin}:${dirname(process.execPath)}`,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
   };
-  delete env.NODE_TEST_CONTEXT;
 
   const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
   git(repo, 'init', '-b', 'main');
