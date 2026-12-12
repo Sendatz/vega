@@ -3345,9 +3345,22 @@ function featureArguments(args: Invocation): number {
   return integer(required(args.value('pr'), '--pr'), '--pr', 1);
 }
 
+async function assertExplicitRevisions(args: Invocation): Promise<void> {
+  if (['base', 'head', 'trunk'].every((name) => args.value(name) === undefined)) return;
+  const root = await repoRoot(args.cwd);
+  const [base, head, trunk] = await Promise.all(['base', 'head', 'trunk'].map(async (name) => {
+    const ref = args.value(name);
+    return ref === undefined ? undefined : resolveCommit(root, ref);
+  }));
+  if (base === undefined) return;
+  const mergeBase = await execGit(root, ['merge-base', trunk ?? await trunkSha(root, undefined), head ?? await resolveCommit(root, 'HEAD')]);
+  if (base !== mergeBase.trim()) throw new Error('--base must match the merge base of the PR head and trunk');
+}
+
 async function checkFeatures(args: Invocation): Promise<number> {
   const prNumber = featureArguments(args);
   const mode = choose(required(args.value('mode'), '--mode'), ['shadow', 'enforce'], '--mode');
+  await assertExplicitRevisions(args);
   let report: Record<string, unknown> & { readonly eligible: boolean; readonly reasons: readonly string[] };
   try {
     report = await unattendedEligibility(args, prNumber);
