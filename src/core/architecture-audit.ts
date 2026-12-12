@@ -195,11 +195,17 @@ export function parseArchitecturePolicy(input: unknown): ArchitecturePolicy {
   return { modules, retired };
 }
 
+interface ImportSource {
+  readonly target: string;
+  readonly imported: string;
+}
+
 interface ExportEntry {
   readonly name: string;
   readonly line: number;
   readonly column: number;
-  readonly from?: { readonly target: string; readonly imported: string };
+  readonly from?: ImportSource;
+  readonly local?: string;
 }
 
 interface ImportBinding {
@@ -236,6 +242,7 @@ interface FunctionShape {
 interface FileFacts {
   readonly exports: Map<string, ExportEntry>;
   readonly stars: string[];
+  readonly imports: Map<string, ImportSource>;
   readonly dependencies: Dependency[];
   readonly functions: FunctionShape[];
   readonly stateCandidates: ArchitectureProposal[];
@@ -362,13 +369,13 @@ function binding(
 
 function collectFacts(file: string, text: string, resolve: ReturnType<typeof createSnapshotResolver>): FileFacts {
   const sourceFile = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
-  const facts: FileFacts = { exports: new Map(), stars: [], dependencies: [], functions: [], stateCandidates: [] };
+  const facts: FileFacts = { exports: new Map(), stars: [], imports: new Map(), dependencies: [], functions: [], stateCandidates: [] };
   const position = (node: ts.Node): { line: number; column: number } => {
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
     return { line: line + 1, column: character + 1 };
   };
-  const addExport = (name: string, node: ts.Node, from?: ExportEntry['from']): void => {
-    facts.exports.set(name, { name, ...position(node), ...(from === undefined ? {} : { from }) });
+  const addExport = (name: string, node: ts.Node, from?: ImportSource, local?: string): void => {
+    facts.exports.set(name, { name, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }) });
   };
   const addDependency = (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean): string | undefined => {
     const target = resolve(file, specifier);
@@ -379,7 +386,10 @@ function collectFacts(file: string, text: string, resolve: ReturnType<typeof cre
   for (const statement of sourceFile.statements) {
     if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
       const { bindings, wholeFile } = importBindings(sourceFile, statement.importClause, statement.importClause?.isTypeOnly === true);
-      addDependency(statement.moduleSpecifier.text, statement, bindings, wholeFile);
+      const target = addDependency(statement.moduleSpecifier.text, statement, bindings, wholeFile);
+      if (target !== undefined) {
+        for (const bound of bindings) facts.imports.set(bound.local, { target, imported: bound.imported });
+      }
     } else if (ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
       && ts.isStringLiteral(statement.moduleReference.expression)) {
       addDependency(statement.moduleReference.expression.text, statement, [], true);
@@ -431,7 +441,7 @@ function collectExportDeclaration(
   sourceFile: ts.SourceFile,
   statement: ts.ExportDeclaration,
   facts: FileFacts,
-  addExport: (name: string, node: ts.Node, from?: ExportEntry['from']) => void,
+  addExport: (name: string, node: ts.Node, from?: ImportSource, local?: string) => void,
   addDependency: (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean) => string | undefined,
 ): void {
   const specifier = statement.moduleSpecifier !== undefined && ts.isStringLiteral(statement.moduleSpecifier)
@@ -439,7 +449,7 @@ function collectExportDeclaration(
   const clause = statement.exportClause;
   if (specifier === undefined) {
     if (clause !== undefined && ts.isNamedExports(clause)) {
-      for (const element of clause.elements) addExport(element.name.text, element);
+      for (const element of clause.elements) addExport(element.name.text, element, undefined, (element.propertyName ?? element.name).text);
     }
     return;
   }
@@ -527,6 +537,27 @@ function resolveExportChain(
   return undefined;
 }
 
+function exportOrigins(
+  facts: ReadonlyMap<string, FileFacts>,
+  file: string,
+  name: string,
+  seen = new Set<string>(),
+): ReadonlySet<string> {
+  const key = `${file}\0${name}`;
+  if (seen.has(key)) return new Set();
+  seen.add(key);
+  const fileFacts = facts.get(file);
+  const entry = fileFacts?.exports.get(name);
+  if (entry !== undefined) {
+    const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
+    return source === undefined
+      ? new Set([`${file}\0${entry.local ?? name}`])
+      : exportOrigins(facts, source.target, source.imported, seen);
+  }
+  if (name === 'default') return new Set();
+  return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, seen)]));
+}
+
 function replacementText(old: ImportBinding, replacement: string): string {
   const [from, to] = old.importedSpan;
   const head = `${old.oldText.slice(0, from)}${replacement}`;
@@ -563,7 +594,7 @@ function detectViolations(
         }).find((match) => match !== undefined);
         if (entry === undefined) continue;
         const supplied = identifierPattern.test(entry.replacement)
-          && resolveExportChain(facts, dependency.target, entry.replacement) !== undefined;
+          && exportOrigins(facts, dependency.target, entry.replacement).size === 1;
         findings.push({
           ruleId: 'architecture/retired-import',
           file,
@@ -572,7 +603,7 @@ function detectViolations(
           message: `"${bound.imported}" from module "${entry.module}" is retired; use "${entry.replacement}".`,
           fixHint: supplied && bound.editable
             ? `Import "${entry.replacement}" and keep the local name "${bound.local}" (see migration preview).`
-            : `Switch to "${entry.replacement}"; it is not exported by "${dependency.specifier}" so no automatic edit is offered.`,
+            : `Switch to "${entry.replacement}"; it does not name exactly one export of "${dependency.specifier}" so no automatic edit is offered.`,
         });
         if (supplied && bound.editable) {
           edits.push({

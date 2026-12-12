@@ -367,3 +367,48 @@ test('relative specifiers substitute extensions the way TypeScript does', () => 
   assert.deepEqual(target('../lib/d.js'), ['d.d.ts']);
   assert.deepEqual(target('../lib/m'), ['m.ts']);
 });
+
+test('a migration edit is offered only when the replacement names exactly one binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const audit = (barrel: string, extra: Record<string, string> = {}) => analyzeArchitectureSnapshot(new Map(Object.entries({
+    'lib/first.js': 'export const before = 1, after = 2;\n',
+    'lib/second.js': 'export const after = 3;\n',
+    'lib/index.js': barrel,
+    ...extra,
+    'app/use.js': "import { before } from '../lib/index.js';\nexport const value = before;\n",
+  })), policy);
+  const offered = (barrel: string, extra: Record<string, string> = {}): string[] => {
+    const report = audit(barrel, extra);
+    assert.deepEqual(report.findings.map((finding) => [finding.ruleId, finding.file]), [['architecture/retired-import', 'app/use.js']], barrel);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const edit = ['after as before'];
+  const first = "export * from './first.js';\n";
+  const both = `${first}export * from './second.js';\n`;
+  const sides = "export * from './left.js';\nexport * from './right.js';\n";
+
+  assert.deepEqual(offered(both), []);
+  assert.deepEqual(offered(`${first}export * from './nested.js';\n`, { 'lib/nested.js': "export * from './second.js';\n" }), []);
+  assert.deepEqual(offered(`${both}export { after } from './first.js';\n`), edit);
+  assert.deepEqual(offered(`${both}export const after = 4;\n`), edit);
+  assert.deepEqual(offered(sides, { 'lib/left.js': first, 'lib/right.js': first }), edit);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': "export { before, after } from './first.js';\n",
+    'lib/right.js': "import { after } from './first.js';\nexport { after };\n",
+  }), edit);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': first,
+    'lib/right.js': "import { after } from './second.js';\nexport { after };\n",
+  }), []);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': `export * from './index.js';\n${first}`,
+    'lib/right.js': "export * from './left.js';\n",
+  }), edit);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': `export * from './index.js';\n${first}`,
+    'lib/right.js': "export * from './second.js';\n",
+  }), []);
+});
