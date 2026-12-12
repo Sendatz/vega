@@ -495,7 +495,7 @@ export async function runTsJsTest(options: TestRunOptions): Promise<TestRunResul
         tool, mode, command, durationMs: performance.now() - start, exitCode: output.exitCode,
         status: output.error !== undefined ? 'error' : output.exitCode === 0 ? 'pass' : 'fail',
         execution: classifyTestExecution({
-          exitCode: output.exitCode, stdout: output.stdout, stderr: output.stderr,
+          exitCode: output.exitCode, stdout: output.stdout, stderr: output.stderr, workspace: { cwd: root, root },
           ...(output.error === undefined ? {} : { startupFailure: output.error }),
         }),
         stdout: output.stdout, stderr: output.error === undefined ? output.stderr : output.error,
