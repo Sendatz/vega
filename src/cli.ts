@@ -6316,8 +6316,13 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       for (const name of unused) delete options[name];
     }
     if (canonical === 'job-run') {
-      const [action = 'run'] = parseArgs({ args: parsed.options, options, strict: false }).positionals;
-      if (action !== 'run') for (const name of ['parallel', 'max-diff-lines']) delete options[name];
+      const { positionals: [action = 'run'], tokens } = parseArgs({ args: parsed.options, options, strict: false, tokens: true });
+      for (const name of ['parallel', 'max-diff-lines']) {
+        if (action !== 'run') delete options[name];
+        else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
+          throw new Error(`--${name} may be given only once`);
+        }
+      }
     }
     const { values, positionals } = parseArgs({
       args: canonical === 'check' ? expandFileOptions(parsed.options) : parsed.options,
