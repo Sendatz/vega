@@ -34,6 +34,8 @@ const deployment = {
 
 const appFiles = { 'src/app.txt': 'fixed\n', 'src/app.test.js': "import test from 'node:test';\ntest('app', () => {});\n" };
 
+type Environment = Readonly<Record<string, string | undefined>>;
+
 interface FixtureOptions {
   readonly files?: Readonly<Record<string, string>>;
   readonly envTemplate?: Readonly<Record<string, string>>;
@@ -95,6 +97,7 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
   writeFiles(repo, options.files ?? appFiles);
   git(repo, 'add', '.');
   git(repo, 'commit', '-q', '-m', 'change');
+  const prEvent = { SVEGA_PR_NUMBER: '7', SVEGA_PR_HEAD_SHA: git(repo, 'rev-parse', 'HEAD') };
   writeFeaturePack(pack, spawnLog, options.envTemplate ?? {});
   writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho "$@" >> '${ghLog}'\nexit 1\n`, { mode: 0o755 });
 
@@ -105,8 +108,9 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: cache,
     PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+    ...prEvent,
   };
-  const run = async (args: readonly string[], env: Readonly<Record<string, string>> = deployment): Promise<Run> => {
+  const run = async (args: readonly string[], env: Environment = deployment): Promise<Run> => {
     try {
       const { stdout, stderr } = await execFileAsync(
         process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env: { ...base, ...env }, timeout: 120_000 },
@@ -122,7 +126,7 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
     return result;
   };
-  const report = async (args: readonly string[], env?: Readonly<Record<string, string>>) => {
+  const report = async (args: readonly string[], env?: Environment) => {
     const result = await run([...args, '--json'], env);
     assert.notEqual(result.stdout, '', result.stderr);
     return { code: result.code, ...(JSON.parse(result.stdout) as Report) };
@@ -135,7 +139,7 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
 
   const spawns = () => existsSync(spawnLog) ? readFileSync(spawnLog, 'utf8').trim().split('\n') : [];
   const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
-  return { parent, repo, home, cache, run, succeed, report, review, spawns, ghCalls };
+  return { parent, repo, home, cache, prEvent, run, succeed, report, review, spawns, ghCalls };
 }
 
 interface Report {
@@ -542,4 +546,48 @@ test('G8c check-features exits nonzero for a bad explicit revision even in shado
   assert.match(accepted.reasons.join('\n'), /Stored evidence is missing/);
   assert.deepEqual(task.spawns(), []);
   assert.deepEqual(task.ghCalls(), []);
+});
+
+test('G5c the trusted PR event must name this PR and the reviewed head before evidence is issued or accepted', async (t) => {
+  const task = await fixture(t);
+  const shadow = ['pr', 'check-features', '--pr', '7', '--mode', 'shadow'] as const;
+  const { SVEGA_PR_HEAD_SHA: head } = task.prEvent;
+  const refused: readonly [string, Environment, RegExp][] = [
+    ['missing number', { SVEGA_PR_NUMBER: undefined }, /SVEGA_PR_NUMBER/],
+    ['wrong PR', { SVEGA_PR_NUMBER: '8' }, /SVEGA_PR_NUMBER/],
+    ['padded number', { SVEGA_PR_NUMBER: '07' }, /SVEGA_PR_NUMBER/],
+    ['missing head', { SVEGA_PR_HEAD_SHA: undefined }, /SVEGA_PR_HEAD_SHA is required/],
+    ['short head', { SVEGA_PR_HEAD_SHA: head.slice(0, 12) }, /SVEGA_PR_HEAD_SHA must be a full/],
+    ['symbolic head', { SVEGA_PR_HEAD_SHA: 'HEAD' }, /SVEGA_PR_HEAD_SHA must be a full/],
+    ['zero head', { SVEGA_PR_HEAD_SHA: '0'.repeat(40) }, /SVEGA_PR_HEAD_SHA must be a full/],
+    ['stale head', { SVEGA_PR_HEAD_SHA: git(task.repo, 'rev-parse', 'main') }, /SVEGA_PR_HEAD_SHA does not match the checked out commit/],
+  ];
+  const refuseAll = async () => {
+    for (const [name, change, reason] of refused) {
+      const env = { ...deployment, ...change };
+      for (const [args, field, code] of [[verify, 'valid', 1], [enforce, 'eligible', 1], [shadow, 'eligible', 0]] as const) {
+        const spawned = task.spawns().length;
+        const result = await task.report(args, env);
+        assert.deepEqual([result.code, result[field]], [code, false], `${name}: ${args.join(' ')}`);
+        assert.match(result.reasons.join('\n'), reason, `${name}: ${args.join(' ')}`);
+        assert.equal(task.spawns().length, spawned, name);
+      }
+    }
+  };
+
+  await refuseAll();
+  await task.succeed(verify);
+  await refuseAll();
+  assert.equal((await task.report(enforce)).eligible, true);
+  assert.deepEqual(task.ghCalls(), []);
+});
+
+test('G5c a verdict carried to an unreviewed commit is not accepted for unattended handling', async (t) => {
+  const task = await fixture(t);
+  git(task.repo, 'commit', '-q', '--amend', '-m', 'reworded');
+  const env = { ...deployment, SVEGA_PR_HEAD_SHA: git(task.repo, 'rev-parse', 'HEAD') };
+  const result = await task.report(verify, env);
+  assert.equal(result.code, 1);
+  assert.match(result.reasons.join('\n'), /SVEGA_PR_HEAD_SHA does not match the reviewed head/);
+  assert.deepEqual(task.spawns(), []);
 });
