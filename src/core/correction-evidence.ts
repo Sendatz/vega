@@ -48,7 +48,7 @@ export interface CauseOccurrence {
   readonly ref: string;
   readonly summary: string;
   readonly files: readonly string[];
-  readonly feature?: string;
+  readonly features: readonly string[];
   readonly repro?: string;
 }
 
@@ -98,15 +98,17 @@ export function parseCorrectionTrailers(trailerBlock: string): CorrectionFields 
 }
 
 export function groupByInvariant(evidence: readonly CorrectionEvidence[], minOccurrences: number): readonly RecurringCause[] {
-  const groups = new Map<string, Map<string, { entry: CorrectionEvidence; files: Set<string>; refs: Set<string> }>>();
+  const groups = new Map<string, Map<string,
+    { entry: CorrectionEvidence; files: Set<string>; refs: Set<string>; features: Set<string> }>>();
   for (const entry of evidence) {
     if (entry.invariant === undefined) continue;
     const origin = entry.source === 'git-revert' || entry.source === 'git-fix' ? 'git' : 'trail';
     const key = entry.repro === undefined ? `${origin}:${entry.ref}` : `repro:${entry.repro}`;
     const occurrences = groups.get(entry.invariant) ?? new Map();
-    const existing = occurrences.get(key) ?? { entry, files: new Set<string>(), refs: new Set<string>() };
+    const existing = occurrences.get(key) ?? { entry, files: new Set<string>(), refs: new Set<string>(), features: new Set<string>() };
     entry.files.forEach((file) => existing.files.add(file));
     existing.refs.add(`${entry.source}:${entry.ref}`);
+    if (entry.feature !== undefined) existing.features.add(entry.feature);
     occurrences.set(key, existing);
     groups.set(entry.invariant, occurrences);
   }
@@ -117,13 +119,12 @@ export function groupByInvariant(evidence: readonly CorrectionEvidence[], minOcc
       [...new Set(values.filter((value): value is string => value !== undefined))].sort();
     return [{
       id: invariant, invariant, basis: 'invariant' as const, confidence: 'high' as const, count: merged.length,
-      features: unique(merged.map(({ entry }) => entry.feature)),
+      features: unique(merged.flatMap(({ features }) => [...features])),
       repros: unique(merged.map(({ entry }) => entry.repro)),
       recommendedLevel: interventionLadder[0] ?? 'architecture',
       interventions: interventionLadder,
-      occurrences: merged.map(({ entry, files }) => ({
-        source: entry.source, ref: entry.ref, summary: entry.summary, files: [...files].sort(),
-        ...(entry.feature === undefined ? {} : { feature: entry.feature }),
+      occurrences: merged.map(({ entry, files, features }) => ({
+        source: entry.source, ref: entry.ref, summary: entry.summary, files: [...files].sort(), features: [...features].sort(),
         ...(entry.repro === undefined ? {} : { repro: entry.repro }),
       })),
       sourceRefs: unique(merged.flatMap(({ refs }) => [...refs])),
