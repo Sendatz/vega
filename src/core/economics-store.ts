@@ -1,7 +1,7 @@
 import { appendFile, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ensureDir } from './cache.js';
-import type { ModelRunSample } from './routing-economics.js';
+import { latestPerRun, type ModelRunSample } from './routing-economics.js';
 
 const repoIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
@@ -102,9 +102,9 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
   if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
     throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} already has a different cost`);
   }
-  if (matches.some((sample) => sample.costUsd === costUsd)) return 'unchanged';
-  const [known] = matches;
-  if (!known) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
-  await appendModelRunSample(filePath, { ...known, costUsd });
+  const [current] = latestPerRun(matches);
+  if (!current) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
+  if (current.costUsd === costUsd) return 'unchanged';
+  await appendModelRunSample(filePath, { ...current, costUsd });
   return 'recorded';
 }
