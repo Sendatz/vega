@@ -4678,10 +4678,11 @@ ${report.checks.map(({ id, status, summary }) =>
       ...(verifier === undefined ? {} : { verifierId: required(verifier, '--verifier') }),
       openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
     });
-    const builderTargetId = run.jobs.find((job) => job.jobId === jobId)?.builderTarget.id;
-    if (builderTargetId !== undefined) {
+    const builder = run.jobs.find((job) => job.jobId === jobId)?.builderTarget;
+    if (builder !== undefined) {
       await recordEconomicsSamples(args, repo.root, [{
-        runId, jobId, attempt: 1, targetId: builderTargetId, passed: outcome.verdict === 'approve',
+        runId, jobId, attempt: 1, targetId: builder.id, passed: outcome.verdict === 'approve',
+        ...(builder.model === undefined ? {} : { model: builder.model }),
         timestamp: new Date().toISOString(),
       }]);
     }
