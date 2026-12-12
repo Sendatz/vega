@@ -607,3 +607,28 @@ test('agents record-cost accepts decimals that round-trip, including tiny ones a
     assert.equal(stored().at(-1)?.costUsd, expected, cost);
   }
 });
+
+test('a recommendation with incomplete price coverage says no cost advantage is proven', (t) => {
+  const { repo, succeed } = setupRepo(t);
+  const history = (costs: readonly (number | undefined)[], targetId: string) => costs.map((costUsd, index) => ({
+    runId: `${targetId}-${index}`, targetId, passed: true, timestamp: '2026-01-01T00:00:00Z',
+    ...(costUsd === undefined ? {} : { costUsd }),
+  }));
+  const write = (cheap: readonly (number | undefined)[]) => writeFileSync(join(repo, 'samples.json'),
+    JSON.stringify([...history(cheap, 'cheap'), ...history([0.02, 0.02, 0.02], 'strong')]));
+  const report = () => succeed('agents', 'economics', '--recommend', '--samples', 'samples.json');
+  const selection = () => succeed('select-agent', '--economics', '--samples', 'samples.json');
+
+  for (const [cheap, coverage] of [[[undefined, undefined, undefined], '0/3'], [[0.01, undefined, undefined], '1/3']] as const) {
+    write(cheap);
+    const note = `(lowest-cost-qualified); no proven cost advantage (priced runs: cheap ${coverage}, strong 3/3)`;
+    assert.ok(report().includes(`Recommended: cheap ${note}`), report());
+    assert.ok(selection().includes(`Economics: cheap ${note}`), selection());
+    const { recommendation } = JSON.parse(succeed('agents', 'economics', '--recommend', '--samples', 'samples.json', '--json'));
+    assert.equal(recommendation.reason, 'lowest-cost-qualified');
+  }
+
+  write([0.01, 0.01, 0.01]);
+  assert.match(report(), /^Recommended: cheap \(lowest-cost-qualified\)$/m);
+  assert.doesNotMatch(selection(), /no proven cost advantage/);
+});

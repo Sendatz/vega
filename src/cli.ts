@@ -5327,6 +5327,16 @@ function modelCostText({ totalCostUsd, pricedCostUsd }: ActualModelSummary): str
   return pricedCostUsd === null ? 'unknown' : `unknown (partial: ${pricedCostUsd.toFixed(4)} from priced runs)`;
 }
 
+function costAdvantageNote(targets: readonly AgentTarget[], economics: readonly ModelEconomicsSummary[]): string {
+  const coverage = targets.map(({ id }) => {
+    const summary = economics.find(({ targetId }) => targetId === id);
+    return { id, priced: summary?.costSampleCount ?? 0, total: summary?.totalRuns ?? 0 };
+  });
+  if (coverage.every(({ priced, total }) => total > 0 && priced === total)) return '';
+  const counts = coverage.map(({ id, priced, total }) => `${id} ${priced}/${total}`).join(', ');
+  return `; no proven cost advantage (priced runs: ${counts})`;
+}
+
 function actualModelLines(models: readonly ActualModelSummary[]): readonly string[] {
   return models.length === 0 ? [] : [
     'model\truns\tpassed\tpriced\tcost (USD)',
@@ -5370,7 +5380,7 @@ async function agents(args: Invocation): Promise<number> {
       ...economics.map((summary) => [summary.targetId, summary.totalRuns, summary.passedRuns,
         `${(summary.passRate * 100).toFixed(1)}%`, averageCostText(summary), summary.escalationCount].join('\t')),
       ...actualModelLines(models),
-      ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})`]),
+      ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})${costAdvantageNote(routing.targets, economics)}`]),
     ].join('\n'));
     return 0;
   }
@@ -5428,7 +5438,8 @@ async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Prom
     const economicsRecommendation = recommendTargetForTask({ targets: routing.targets, economics });
     const recommended = plan.map(({ job }) => ({ job, target: economicsRecommendation.target, economicsRecommendation }));
     args.print(recommended,
-      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`);
+      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`
+      + costAdvantageNote(routing.targets, economics));
     return 0;
   }
   const cacheRoot = resolve(resolveCacheRoot(args.env));
