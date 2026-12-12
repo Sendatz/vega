@@ -118,10 +118,18 @@ async function isResolved(dir: string, id: string): Promise<boolean> {
   return true;
 }
 
+async function rejectOrphanedResolution(dir: string, id: string): Promise<void> {
+  // The resolution is read first: it is written after its hold, so a concurrent writer cannot look orphaned.
+  if (await isResolved(dir, id) && await readHold(dir, id) === undefined) {
+    throw new Error(`Corrupt automation hold store: no hold for resolution ${id}`);
+  }
+}
+
 export async function recordAutomationHold(dir: string, incident: AutomationIncident): Promise<AutomationHold> {
   const parsed = parseIncident(incident);
   if (parsed === undefined) throw new Error('Invalid automation incident');
   const hold = toHold(parsed);
+  await rejectOrphanedResolution(dir, hold.id);
   if (!await publish(holdPath(dir, hold.id), hold)) await requireHold(dir, hold.id);
   if (await isResolved(dir, hold.id)) throw new Error(`Automation hold already resolved: ${hold.id}`);
   return hold;
