@@ -7,9 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveRepoStateDir } from './core/cache.js';
-import { createWork, defaultWorkStorePath } from './core/work.js';
+import { applyGate, applyVerdict, createWork, defaultWorkStorePath } from './core/work.js';
 import { assessPatchRisk, automationHoldDir, decideReviewedCandidate, unattendedDeployment, unattendedDigest } from './cli-features.js';
 import { recordAutomationHold } from './core/automation-hold.js';
+import type { WorkItem } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -152,6 +153,7 @@ interface Report {
   readonly policyDigest?: string;
   readonly eligible?: boolean;
   readonly mode?: string;
+  readonly prRef?: string;
   readonly risk?: { readonly reasons: readonly string[] };
 }
 
@@ -483,4 +485,35 @@ test('G8b check-features names the risk that blocks an otherwise verified candid
   const result = await task.report(['pr', 'check-features', '--pr', '7', '--mode', 'shadow']);
   assert.deepEqual([result.code, result.eligible, result.reasons], [0, false, ['risk-not-low', 'risk-not-auto-merge']]);
   assert.deepEqual(result.risk?.reasons, ['non-doc change without test changes']);
+});
+
+test('G8b verify-features follows a task verdict recorded before the task had a PR number', async (t) => {
+  const task = await fixture(t, { review: false });
+  await task.succeed(['pr', 'record-review', '--pr', 'work:task-1', '--owner', 'builder', '--verifier', 'reviewer',
+    '--decision', 'pass', '--summary', 'reviewed', '--evidence', 'observed']);
+  assert.match((await task.report(verify)).reasons.join(), /No independent verdict was recorded for PR 7/);
+
+  const at = new Date().toISOString();
+  const headSha = git(task.repo, 'rev-parse', 'HEAD');
+  const baseSha = git(task.repo, 'rev-parse', 'main');
+  const created = createWork({
+    title: 'Change app', kind: 'change', ownerId: 'builder',
+    binding: { ownership: 'external', worktreeRoot: task.repo, branch: 'feature', baseRef: 'main', baseSha },
+  }, 'task-1', at);
+  const gated = applyGate({ ...created, stage: 'in-progress' } as WorkItem, {
+    passed: true,
+    proof: { headSha, baseSha, treeSha: git(task.repo, 'rev-parse', 'HEAD^{tree}'), policyHash: 'd'.repeat(64), summary: 'ok', ranAt: at, checks: [{ tool: 'fixture', status: 'pass' }] },
+  }, at);
+  const reviewed = applyVerdict(gated, {
+    decision: 'pass', prRef: 'work:task-1', verifierId: 'reviewer', headSha, patchId: 'e'.repeat(40), recordedAt: at,
+  }, at);
+  const commonDir = realpathSync(git(task.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const storePath = defaultWorkStorePath(resolveRepoStateDir(commonDir, { SVEGA_CACHE_DIR: task.cache }));
+  writeFiles(dirname(storePath), {
+    [basename(storePath)]: JSON.stringify({ version: 1, updatedAt: at, nextSeq: 2, items: [{ ...reviewed, pr: 7 }] }),
+  });
+
+  const result = await task.report(verify);
+  assert.deepEqual(result.reasons, []);
+  assert.deepEqual([result.valid, result.prRef, result.bug], [true, 'work:task-1', false]);
 });
