@@ -251,3 +251,34 @@ test('a stored resolution with a real leap-day instant stays valid', async (t) =
   const dir = await storeWithResolution(t, '2024-02-29T23:59:59.999Z');
   assert.deepEqual(await listAutomationHolds(dir), []);
 });
+
+test('replaying an incident whose resolved hold was removed stays corrupt and writes no hold', async (t) => {
+  const dir = await store(t);
+  const { id } = await recordAutomationHold(dir, incident);
+  const other = await recordAutomationHold(dir, { ...incident, featureId: 'search' });
+  await resolveAutomationHold(dir, id, 'aki', 'fixed');
+  await rm(join(dir, 'holds', `${id}.json`));
+  const orphan = /no hold for resolution/;
+  await assert.rejects(listAutomationHolds(dir), orphan);
+  await assert.rejects(recordAutomationHold(dir, incident), orphan);
+  const replays = await Promise.allSettled(Array.from({ length: 16 }, () => recordAutomationHold(dir, incident)));
+  for (const replay of replays) assert.match(String(replay.status === 'rejected' && replay.reason), orphan);
+  assert.deepEqual(await readdir(join(dir, 'holds')), [`${other.id}.json`]);
+  await assert.rejects(listAutomationHolds(dir), orphan);
+});
+
+test('records racing a resolution never mistake it for an orphan', async (t) => {
+  for (let round = 0; round < 25; round += 1) {
+    const dir = await store(t);
+    const { id } = await recordAutomationHold(dir, incident);
+    const [resolution, ...replays] = await Promise.allSettled([
+      resolveAutomationHold(dir, id, 'aki', 'fixed'),
+      ...Array.from({ length: 8 }, () => recordAutomationHold(dir, incident)),
+    ]);
+    assert.equal(resolution.status, 'fulfilled');
+    for (const replay of replays) {
+      if (replay.status === 'rejected') assert.match(String(replay.reason), /already resolved/);
+    }
+    assert.deepEqual(await listAutomationHolds(dir), []);
+  }
+});
