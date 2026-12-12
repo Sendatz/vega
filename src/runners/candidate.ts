@@ -82,6 +82,12 @@ async function isAncestor(cwd: string, env: NodeJS.ProcessEnv, ancestor: string,
   });
 }
 
+export async function localCommit(repoRoot: string, sha: string, parent: '' | '^1' = ''): Promise<string | undefined> {
+  if (!fullOid.test(sha)) return undefined;
+  const args = ['rev-parse', '--verify', '--end-of-options', `${sha}${parent}^{commit}`];
+  return git(repoRoot, sourceEnvironment(), args).then((output) => output.trim(), () => undefined);
+}
+
 async function inspectSource(input: CandidateInput): Promise<Source> {
   const env = sourceEnvironment();
   const read = async (...args: string[]): Promise<string> => (await git(input.repoRoot, env, args)).replace(/\r?\n$/, '');
