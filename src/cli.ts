@@ -4974,10 +4974,11 @@ ${content.trimEnd()}`).join('\n\n'));
 
 function isModelRunSample(value: unknown): value is ModelRunSample {
   if (!isRecord(value)) return false;
-  const { runId, targetId, passed, timestamp, costUsd, escalatedFromTargetId } = value;
+  const { runId, targetId, model, passed, timestamp, costUsd, escalatedFromTargetId } = value;
   return typeof runId === 'string' && typeof targetId === 'string' && typeof passed === 'boolean' && typeof timestamp === 'string'
     && (costUsd === undefined || (typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0))
-    && (escalatedFromTargetId === undefined || typeof escalatedFromTargetId === 'string');
+    && (escalatedFromTargetId === undefined || typeof escalatedFromTargetId === 'string')
+    && (model === undefined || typeof model === 'string');
 }
 
 async function loadModelRunSamples(path: string): Promise<readonly ModelRunSample[]> {
@@ -4992,7 +4993,7 @@ async function loadModelRunSamples(path: string): Promise<readonly ModelRunSampl
   return parsed.map((sample: unknown, index) => {
     if (isModelRunSample(sample)) return sample;
     throw new Error(`--samples entry ${index} is malformed: expected string runId, targetId and timestamp, boolean passed, `
-      + 'optional nonnegative number costUsd and optional string escalatedFromTargetId');
+      + 'optional nonnegative number costUsd and optional strings model and escalatedFromTargetId');
   });
 }
 

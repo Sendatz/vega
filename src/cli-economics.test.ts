@@ -152,7 +152,7 @@ test('agents economics exits 1 with a clear error on bad input', (t) => {
   fails(/--samples is not valid JSON/, '--samples', 'samples.json');
   write('{}');
   fails(/--samples must contain a JSON array/, '--samples', 'samples.json');
-  for (const invalid of [null, { ...samples[0], passed: 'yes' }, { ...samples[0], costUsd: -1 }, { ...samples[0], escalatedFromTargetId: 1 }]) {
+  for (const invalid of [null, { ...samples[0], passed: 'yes' }, { ...samples[0], costUsd: -1 }, { ...samples[0], escalatedFromTargetId: 1 }, { ...samples[0], model: 1 }]) {
     write(JSON.stringify([samples[0], invalid]));
     fails(/--samples entry 1 is malformed/, '--samples', 'samples.json');
   }
