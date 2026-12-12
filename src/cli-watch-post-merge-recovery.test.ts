@@ -24,7 +24,9 @@ const state = readFileSync(process.env.SVEGA_REPO_ROOT + '/' + path, 'utf8').tri
 writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state }));
 `;
 
-interface Feature { readonly id: string; readonly status?: string; readonly path?: string }
+interface Feature {
+  readonly id: string; readonly status?: string; readonly path?: string; readonly covers?: readonly string[];
+}
 
 interface Checks { readonly status: string; readonly failedChecks: readonly string[]; readonly unprovenChecks: readonly string[] }
 
@@ -103,7 +105,7 @@ async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
           exercise: `${JSON.stringify(process.execPath)} "\${packDir}/drive.mjs" ${JSON.stringify(spawnLog)} ${path}/state.txt`,
           envTemplate: { SVEGA_EXPECTED_JSON: '{"state":"fixed"}' },
         })),
-        featureMap: features.map(({ id, path = id }) => ({ id, coveredFiles: [path], driverId: id, required: true })),
+        featureMap: features.map(({ id, path = id, covers = [path] }) => ({ id, coveredFiles: covers, driverId: id, required: true })),
       },
     }),
     'drive.mjs': driver,
@@ -546,6 +548,39 @@ test('selects the merged pack stack from the managed project override, not from 
   assert.deepEqual([...result.features.selected].sort(), ['ship-date', 'smoke']);
   assert.deepEqual(result.features.regressed, ['ship-date']);
   assert.deepEqual(await held(task), ['ship-date:feature']);
+});
+
+test('refuses the merged commit when its repository config changed after approval', async (t) => {
+  const approved = '{"stack":"infra"}';
+  const task = await fixture(t, {
+    features: [{ id: 'smoke', path: 'app', covers: ['app', '.svega.json'] }], base: { '.svega.json': approved },
+  });
+  await registerInfraPack(task);
+  assert.equal((await task.run(['trust', 'approve'])).code, 0);
+  const matching = await task.watch(...recheck);
+  assert.deepEqual(
+    [matching.code, matching.features?.status, matching.features?.regressed], [1, 'regressed', ['ship-date']],
+    JSON.stringify(matching),
+  );
+  git(task.repo, 'checkout', '-q', '-b', 'restack');
+  commit(task.repo, { '.svega.json': '{"stack":"generic"}' }, 'change the stack');
+  git(task.repo, 'checkout', '-q', 'main');
+  git(task.repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'restack');
+  const mergeSha = git(task.repo, 'rev-parse', 'HEAD');
+  task.setGh({ pr: { mergeCommit: { oid: mergeSha }, changedFiles: 1 } });
+  commit(task.repo, { '.svega.json': approved }, 'restore the approved config');
+  const spawned = () => [task.spawns(), readFileSync(join(task.parent, 'infra.log'), 'utf8')];
+  const before = spawned();
+
+  const result = await task.watch(...record);
+
+  assert.deepEqual(
+    [result.code, result.healthy, result.features?.status, result.features?.unscoped, result.features?.selected],
+    [1, false, 'not-proven', true, []], JSON.stringify(result),
+  );
+  assert.match(result.features?.reasons.join('\n') ?? '', /not trusted.*changed after approval/);
+  assert.deepEqual(spawned(), before);
+  assert.deepEqual(await held(task), ['*:missing-proof']);
 });
 
 function localPackFiles(spawns: string): Readonly<Record<string, string>> {
