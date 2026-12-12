@@ -87,32 +87,37 @@ function testPointName(raw: string): string | undefined {
   return raw.replace(/\s+#\s*(?:SKIP|TODO)\b.*$/i, '').trim();
 }
 
-function hasTapPassingTestEvidence(output: string): boolean {
-  for (const line of output.split('\n')) {
-    const match = /^\s*ok\s+\d+\s+-\s+(.+?)\s*$/.exec(line);
-    const raw = match?.[1];
-    if (raw === undefined) continue;
-    const name = testPointName(raw);
-    if (name !== undefined && !isFileFallbackName(name)) return true;
+type PassingPoint = 'test' | 'file-load';
+
+function passingPoint(raw: string | undefined): PassingPoint | undefined {
+  if (raw === undefined) return undefined;
+  const name = testPointName(raw);
+  if (name === undefined) return undefined;
+  return isFileFallbackName(name) ? 'file-load' : 'test';
+}
+
+function isTapSuitePoint(lines: readonly string[], index: number, indent: string): boolean {
+  for (const line of lines.slice(index + 1)) {
+    if (line === `${indent}  type: 'suite'`) return true;
+    if (!line.startsWith(`${indent}  `) || line === `${indent}  ...`) return false;
   }
   return false;
 }
 
-function hasSpecPassingTestEvidence(output: string): boolean {
-  for (const line of output.split('\n')) {
-    const match = /^\s*✔\s+(.+?)\s*$/.exec(line);
-    const raw = match?.[1];
-    if (raw === undefined) continue;
-    const name = raw.replace(/\s+\([^()]*ms\)$/, '').trim();
-    if (!isFileFallbackName(name)) return true;
-  }
-  return false;
+function tapPassingPoint(lines: readonly string[], index: number): PassingPoint | undefined {
+  const match = /^(\s*)ok\s+\d+\s+-\s+(.+?)\s*$/.exec(lines[index] ?? '');
+  if (match === null || isTapSuitePoint(lines, index, match[1] ?? '')) return undefined;
+  return passingPoint(match[2]);
+}
+
+function specPassingPoint(lines: readonly string[], index: number): PassingPoint | undefined {
+  const match = /^\s*✔\s+(.+?)\s*$/.exec(lines[index] ?? '');
+  return passingPoint(match?.[1]?.replace(/\s+\([^()]*ms\)(?=\s+#|$)/, ''));
 }
 
 function parseNodeCountReports(
   output: string,
   format: 'tap' | 'node-spec',
-  positiveProof: boolean,
   framed: boolean,
 ): ParsedReports {
   if (!framed) return { reports: [], malformed: false };
@@ -123,14 +128,20 @@ function parseNodeCountReports(
   const reports: ExecutionReport[] = [];
   let malformed = false;
   let draft: TapDraft | undefined;
+  let namedPass = false;
+  let fileLoads = 0;
   const finishDraft = () => {
     if (draft === undefined) return;
     const complete = completeTapCounts(draft);
     if (complete === undefined) malformed = true;
-    else reports.push({ format, counts: complete, positiveProof });
+    else reports.push({ format, counts: complete, positiveProof: namedPass && complete.passed > fileLoads });
     draft = undefined;
+    namedPass = false;
+    fileLoads = 0;
   };
-  for (const line of output.split('\n')) {
+  const pointAt = format === 'tap' ? tapPassingPoint : specPassingPoint;
+  const lines = output.split('\n');
+  for (const [index, line] of lines.entries()) {
     const match = countLine.exec(line);
     if (match === null) {
       if (suiteLine.test(line)) {
@@ -140,6 +151,9 @@ function parseNodeCountReports(
         malformed = true;
         draft = undefined;
       } else if (draft !== undefined) finishDraft();
+      const point = pointAt(lines, index);
+      if (point === 'test') namedPass = true;
+      else if (point === 'file-load') fileLoads += 1;
       continue;
     }
     const rawKey = match[1];
@@ -171,8 +185,8 @@ function parseNodeCountReports(
 }
 
 function parseNodeReports(output: string): ParsedReports {
-  const tap = parseNodeCountReports(output, 'tap', hasTapPassingTestEvidence(output), hasTapFrame(output));
-  const spec = parseNodeCountReports(output, 'node-spec', hasSpecPassingTestEvidence(output), true);
+  const tap = parseNodeCountReports(output, 'tap', hasTapFrame(output));
+  const spec = parseNodeCountReports(output, 'node-spec', true);
   return { reports: [...tap.reports, ...spec.reports], malformed: tap.malformed || spec.malformed };
 }
 
