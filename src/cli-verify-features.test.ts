@@ -592,6 +592,46 @@ test('G8b a review of an earlier head does not mask the current task review, and
   }
 });
 
+test('G8b two approvals of the current head under 7 and #7 refuse as ambiguous, and a refusal among them prevails', async (t) => {
+  for (const [first, second, decision, reason] of [
+    ['7', '#7', 'pass', /No independent verdict was recorded for PR 7/],
+    ['#7', '7', 'pass', /No independent verdict was recorded for PR 7/],
+    ['7', '#7', 'fail', /The review is not current/],
+    ['#7', '7', 'fail', /The review is not current/],
+  ] as const) {
+    const label = `${first} pass, ${second} ${decision}`;
+    const task = await fixture(t, { review: false });
+    const { env, record, storePath } = await trackTaskReviews(task, ['task-1']);
+    await record(first, 'pass');
+
+    const issued = await task.report(verify, env);
+    assert.deepEqual([issued.code, issued.valid, issued.prRef], [0, true, first], label);
+    const checked = await task.report(enforce, env);
+    assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, first], label);
+
+    const ledger = join(dirname(storePath), 'verdicts.json');
+    const load = () => JSON.parse(readFileSync(ledger, 'utf8')) as VerdictRecord[];
+    const earlier = load();
+    writeFileSync(ledger, JSON.stringify(earlier.filter(({ prRef }) => prRef !== first)));
+    const added = await record(second, decision);
+    writeFileSync(ledger, JSON.stringify([...earlier, added]));
+    assert.deepEqual(
+      load().filter(({ prRef, headSha }) => prRef !== 'work:task-1' && headSha === env.SVEGA_PR_HEAD_SHA)
+        .map(({ prRef, signature }) => [prRef, typeof signature]).sort(),
+      [['#7', 'string'], ['7', 'string']],
+      label,
+    );
+    const spawned = task.spawns().length;
+    for (const args of [verify, enforce]) {
+      const refused = await task.report(args, env);
+      assert.equal(refused.code, 1, label);
+      assert.match(refused.reasons.join(), reason, label);
+    }
+    assert.equal(task.spawns().length, spawned, label);
+    assert.deepEqual(task.ghCalls(), [], label);
+  }
+});
+
 test('G8b verify-features chooses none of two task reviews of the current head', async (t) => {
   const task = await fixture(t);
   const { env } = await trackTaskReviews(task, ['task-1', 'task-2']);

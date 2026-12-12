@@ -2774,7 +2774,7 @@ function candidateVerdict(
   const direct = records.filter((record) => verdictPrKey(record.prRef) === pr);
   const directAtHead = direct.filter((record) => record.headSha === headSha);
   if (directAtHead.length > 0) {
-    return directAtHead.find((record) => record.decision === 'fail') ?? findVerdict(directAtHead, pr);
+    return directAtHead.find((record) => record.decision === 'fail') ?? (directAtHead.length === 1 ? directAtHead[0] : undefined);
   }
   const taskReviews = items.filter((item) => item.pr === prNumber).flatMap((item) => records.filter((record) =>
     'verdict' in item && record.prRef === `work:${item.id}`
