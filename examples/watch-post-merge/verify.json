@@ -1,0 +1,28 @@
+{
+  "drivers": [
+    {
+      "id": "watch-post-merge-offline",
+      "kind": "cli",
+      "exercise": "node \"__WATCH_POST_MERGE_DRIVER_DIR__/observe.mjs\"",
+      "evidenceGlob": [
+        "watch-post-merge-*.json"
+      ],
+      "timeoutMs": 240000,
+      "envTemplate": {
+        "SVEGA_EXPECTED_JSON": "{\"scenarios\":{\"healthy\":{\"exit\":0,\"status\":\"healthy\",\"revertAdvice\":false},\"completed-null-conclusion-63\":{\"exit\":0,\"status\":\"pending\",\"revertAdvice\":false},\"completed-unknown-conclusion-63\":{\"exit\":0,\"status\":\"pending\",\"revertAdvice\":false},\"required-failure\":{\"exit\":1,\"status\":\"revert-recommended\",\"revertAdvice\":true},\"missing-expected\":{\"exit\":0,\"status\":\"pending\",\"revertAdvice\":false},\"publish-only-90\":{\"exit\":1,\"status\":\"investigate-release\",\"revertAdvice\":false}}}"
+      }
+    }
+  ],
+  "featureMap": [
+    {
+      "id": "watch-post-merge",
+      "coveredFiles": [
+        "src/cli.ts",
+        "src/core/post-merge-watch.ts"
+      ],
+      "driverId": "watch-post-merge-offline",
+      "scenario": "watch-post-merge-verdicts",
+      "required": true
+    }
+  ]
+}
