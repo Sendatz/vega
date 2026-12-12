@@ -528,6 +528,21 @@ test('an auxiliary failure voids an otherwise matching reproduction', async () =
   }
 });
 
+test('a service failure during a successful teardown voids the reproduction', async () => {
+  const pid = '"$SVEGA_TMP_DIR/service.pid"';
+  const { evidence } = await baselineOf({
+    start: `echo $$ > ${pid}; while [ ! -e "$SVEGA_TMP_DIR/closing" ]; do sleep 0.05; done; exit 23`,
+    diagnose: `test -s ${pid}`,
+    teardown: `touch "$SVEGA_TMP_DIR/closing"; while kill -0 "$(cat ${pid})" 2>/dev/null; do sleep 0.05; done`,
+  });
+  assert.deepEqual(evidence?.observed, { retry: 3 });
+  assert.equal(evidence?.steps.exercise?.exitCode, 1);
+  assert.equal(evidence?.steps.start?.exitCode, 23);
+  assert.equal(evidence?.steps.teardown?.exitCode, 0);
+  assert.equal(evidence?.reasons.at(-1), 'Service exited with 23.');
+  assert.equal('reproduced' in (evidence ?? {}), false);
+});
+
 test('the baseline does not run without a scenario, a distinct before oracle, or trust', async () => {
   const cases: readonly [Partial<VerifyDriverSpec>, Partial<FeatureDriverOptions>][] = [
     [{ envTemplate: {} }, {}],
