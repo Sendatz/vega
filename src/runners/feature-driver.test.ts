@@ -352,3 +352,39 @@ test('required artifacts must survive teardown unchanged', async () => {
     'Required artifact was removed after the exercise: env.json',
   ]);
 });
+
+test('drivers see only the evaluated commit, in a disposable tree outside the caller worktree', async () => {
+  const repo = await makeRepo(renameChange);
+  repos.push(repo);
+  const source = join(repo.root, 'src', 'new', 'pay.ts');
+  const dirty = 'export const retry = 9;\n';
+  await writeFile(source, dirty);
+  const run = async (exercise: string) => {
+    const report = await runFeatureDrivers(options(repo, {
+      featureMap: singleFeature, drivers: [{ id: 'd', kind: 'custom', exercise }],
+      authorization: { trust: 'trusted', approvedDriverIds: ['d'] }, expected: { f: '[3,3]' },
+    }));
+    const evidence = report.features[0];
+    assert.equal(existsSync(join(evidence?.workdir ?? '', 'tree')), false, exercise);
+    assert.equal(git(repo.root, 'worktree', 'list').split('\n').length, 1, exercise);
+    assert.equal(git(repo.root, 'status', '--porcelain'), 'M src/new/pay.ts', exercise);
+    assert.equal(git(repo.root, 'rev-parse', 'HEAD'), repo.headSha, exercise);
+    assert.equal(await readFile(source, 'utf8'), dirty, exercise);
+    return evidence;
+  };
+  const read = `printf '[%s,%s]' "$(tr -cd 0-9 < "$SVEGA_REPO_ROOT/src/new/pay.ts")" "$(tr -cd 0-9 < src/new/pay.ts)" > "$SVEGA_OBSERVED_JSON"`;
+  const clean = await run(read);
+  assert.equal(clean?.status, 'pass', JSON.stringify(clean?.reasons));
+  const writes = [
+    'touch built.js',
+    'echo changed > "$SVEGA_REPO_ROOT/README.md"',
+    'git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved',
+    'rm .git',
+    'git worktree lock . && touch built.js',
+  ];
+  for (const write of writes) {
+    const written = await run(`${read} && ${write}`);
+    assert.deepEqual(written?.reasons, ['Driver modified the target worktree checkout under test.'], write);
+  }
+  assert.equal((await run('rm -rf "$SVEGA_REPO_ROOT"; exit 3'))?.status, 'fail');
+});
