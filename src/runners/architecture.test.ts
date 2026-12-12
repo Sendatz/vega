@@ -531,4 +531,12 @@ test('a named default interface and its local name are one type binding', () => 
   const bare = 'interface Factory { id: number }\nexport default Factory;\nexport type { Factory };\n';
   assert.deepEqual(offered(bare, "import { type before as local } from '../lib/index.js';\nexport type Use = local;\n"), ['type after as local']);
   assert.deepEqual(offered(bare, "import { before as local } from '../lib/index.js';\nexport const use = local;\n"), []);
+  for (const competing of [
+    'export default interface Other { other: string }',
+    'interface Other { other: string }\nexport default Other;',
+    'interface Other { other: string }\nexport { Other as default };',
+  ]) {
+    assert.deepEqual(offered(`${competing}\n${bare}`), []);
+    assert.deepEqual(offered(`${bare}${competing}\n`), []);
+  }
 });
