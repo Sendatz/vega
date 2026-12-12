@@ -456,3 +456,18 @@ test('keeps timing-like text inside a Node 22 spec file load name', (context) =>
   const file = ' load (10ms) #1 ';
   assert.equal(specStatusWithFiles(context, [file], [`✔ ${file} (27.980791ms)`, ...totals('ℹ', 1, 0, 1, 0)]), 'unknown');
 });
+
+test('reads a top-level Node 22 spec file load name before its directive-like text', (context) => {
+  const emptySuite = '✔ queue (0.297542ms)';
+  for (const file of ['load # TODO item', 'load # SKIP item', ' load (1ms) # TODO ', 'load # SKIP (2ms)']) {
+    const report = [emptySuite, `✔ ${file} (25.119584ms)`, ...totals('ℹ', 1, 1, 1, 0)];
+    assert.equal(specStatusWithFiles(context, [file], report), 'unknown', file);
+    assert.equal(specStatusWithFiles(context, [file], ['✔ /health (0.2ms)', ...report.slice(1, 2), ...totals('ℹ', 2, 0, 2, 0)]), 'success', file);
+  }
+  for (const directive of ['TODO', 'SKIP']) {
+    const marked = `✔ later (0.2ms) # ${directive}`;
+    const counts = ['ℹ tests 2', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 1'];
+    assert.equal(specStatusWithFiles(context, [], [marked, ...counts]), 'unknown', directive);
+    assert.equal(specStatusWithFiles(context, [`later # ${directive}`], ['✔ /health (0.2ms)', marked, ...counts]), 'success', directive);
+  }
+});

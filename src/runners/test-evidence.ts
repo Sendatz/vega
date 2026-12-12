@@ -176,12 +176,14 @@ function tapPassingPoint(lines: readonly string[], index: number, namesFile: Nam
 
 function specPassingPoint(lines: readonly string[], index: number, namesFile: NamesFile): PassingPoint | undefined {
   const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
-  const point = passingPoint(
-    match?.[2]?.replace(/^(.*) \([^()]*ms\)(?=$| #)/, '$1'),
-    match?.[1] === '' ? (name) => namesReportedFile(namesFile, name) : () => false,
-  );
+  if (match === null) return undefined;
+  const [, indent, text = ''] = match;
+  const name = text.replace(/^(.*) \([^()]*ms\)(?=$| #)/, '$1');
+  const namesTopLevelFile = indent === '' ? (entry: string) => namesReportedFile(namesFile, entry) : () => false;
+  if (/ \([^()]*ms\)$/.test(text) && namesTopLevelFile(name)) return 'file-load';
+  const point = passingPoint(name, namesTopLevelFile);
   // Node reports a file without tests only as a top-level point.
-  return point === 'file-load' && match?.[1] !== '' ? undefined : point;
+  return point === 'file-load' && indent !== '' ? undefined : point;
 }
 
 // The spec reporter repeats a suite's name on its closing line, which reads like a passing point.
