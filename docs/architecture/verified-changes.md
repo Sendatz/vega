@@ -266,12 +266,23 @@ When the head moves, stop the old job and start a new one from the new event, af
 
 `check-merge` reads local commits. It does not ask GitHub for the current head or trunk, and either can move after it passes. Use your host's merge restrictions for that; Vega does not configure branch protection, make a server-side merge queue atomic or isolate jobs.
 
-Where a merge queue builds a merge-group commit, verify and enforce against the group's base commit, then require the candidate tree to equal the group's tree:
+Where a merge queue builds a merge-group commit, verify and enforce against the group's base commit, then require the candidate tree to equal the group's tree. Save this block outside the checkout and run it with `bash`. It exits nonzero when `enforce` refuses, including `sampled-for-review`, when the output has no eligible tree, or when the trees differ:
 
 ```bash
-tree="$(svega pr check-features --pr "$PR_NUMBER" --mode enforce --trunk "$MERGE_GROUP_BASE_SHA" --json |
-  node -pe 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).candidateTreeSha')"
-test "$tree" = "$(git rev-parse "${MERGE_GROUP_SHA}^{tree}")"
+#!/usr/bin/env bash
+set -euo pipefail
+: "${PR_NUMBER:?}" "${MERGE_GROUP_BASE_SHA:?}" "${MERGE_GROUP_SHA:?}"
+if ! decision="$(svega pr check-features --pr "$PR_NUMBER" --mode enforce --trunk "$MERGE_GROUP_BASE_SHA" --json)"; then
+  printf '%s\n' "$decision" >&2
+  exit 1
+fi
+tree="$(printf '%s' "$decision" | node -e '
+const { eligible, candidateTreeSha } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+if (eligible !== true || !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(candidateTreeSha)) process.exit(1);
+process.stdout.write(candidateTreeSha);
+')"
+group_tree="$(git rev-parse --verify "${MERGE_GROUP_SHA}^{tree}")"
+test "$tree" = "$group_tree"
 ```
 
 `MERGE_GROUP_BASE_SHA` and `MERGE_GROUP_SHA` come from your CI event. `SVEGA_PR_NUMBER`, `SVEGA_PR_HEAD_SHA` and the checkout stay those of the pull request, not of the merge group. A group that combines several pull requests does not match this comparison; handle it manually.
