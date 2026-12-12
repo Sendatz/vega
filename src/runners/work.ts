@@ -82,7 +82,11 @@ export interface RunWorkGateOptions {
   readonly check: () => Promise<GateReport>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'execution' | 'exitCode' | 'stderr'>>;
   readonly testModeName?: string;
-  readonly rerunRepro?: () => Promise<ReproRun & { readonly stdout?: Buffer; readonly stderr?: Buffer }>;
+  readonly rerunRepro?: () => Promise<ReproRun & {
+    readonly stdout?: Buffer;
+    readonly stderr?: Buffer;
+    readonly execution?: TestExecutionEvidence;
+  }>;
   readonly snapshot: () => Promise<string>;
   readonly changedFiles?: () => Promise<readonly string[]>;
   readonly now?: string;
@@ -319,10 +323,16 @@ function commandKind(argv: readonly string[]): CommandKind {
   return runsTests ? 'test' : 'other';
 }
 
-function reproExercises(run: ReproRun, stdout: string, stderr: string, needsReport: boolean): boolean {
+function reproExercises(
+  run: ReproRun,
+  stdout: string,
+  stderr: string,
+  needsReport: boolean,
+  observed: TestExecutionEvidence | undefined,
+): boolean {
   const kind = commandKind(run.command);
   if (kind === 'syntax') return false;
-  const evidence = classifyTestExecution({ exitCode: 0, stdout, stderr });
+  const evidence = observed ?? classifyTestExecution({ exitCode: 0, stdout, stderr });
   if (evidence.status === 'success') return true;
   return !needsReport && kind === 'other' && evidence.status === 'unknown' && evidence.total === undefined;
 }
@@ -392,7 +402,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     (testResult !== undefined && testResult.execution.status === 'success')
     || validatedDocumentation
     || (reproResult !== undefined
-      && reproExercises(reproResult, reproResult.stdout?.toString('utf8') ?? '', reproResult.stderr?.toString('utf8') ?? '', needsReport))
+      && reproExercises(reproResult, reproResult.stdout?.toString('utf8') ?? '', reproResult.stderr?.toString('utf8') ?? '', needsReport, reproResult.execution))
     || report.checks.some((check) =>
       check.status === 'pass' && check.execution === 'success' && isExercisingCheckEvidence(check.tool, check.evidence));
 
