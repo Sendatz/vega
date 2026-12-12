@@ -19,6 +19,11 @@ export interface FeatureArtifact {
   readonly sha256: string;
 }
 
+export interface FeatureArtifactBytes {
+  readonly path: string;
+  readonly bytes: Uint8Array;
+}
+
 export interface FeatureIdentity {
   readonly featureId: string;
   readonly driverId: string;
@@ -35,6 +40,17 @@ export interface FeatureObservation extends FeatureIdentity {
   readonly artifacts: readonly FeatureArtifact[];
 }
 
+type WithArtifactBytes<T extends FeatureObservation> = Omit<T, 'artifacts'> & {
+  readonly artifacts: readonly FeatureArtifactBytes[];
+};
+
+export type FeatureRecord = WithArtifactBytes<FeatureObservation>;
+
+export interface FeatureRequirement extends FeatureIdentity {
+  readonly expected: string;
+  readonly command: string;
+}
+
 export interface FeatureReceiptInput extends FeatureRevision {
   readonly ownerId: string;
   readonly verifierId: string;
@@ -45,6 +61,8 @@ export interface FeatureReceiptInput extends FeatureRevision {
 export interface FeatureReceiptExpectation extends FeatureRevision {
   readonly ownerId: string;
   readonly verifierId: string;
+  readonly required: readonly FeatureRequirement[];
+  readonly records: readonly FeatureRecord[];
   readonly unattended: boolean;
   readonly signingKey?: string;
 }
@@ -75,8 +93,17 @@ export type FeatureReceiptFailure =
   | ReviewProofFailure
   | 'key-missing'
   | 'invalid-expectation'
+  | 'duplicate-feature'
+  | 'missing-feature'
+  | 'unexpected-feature'
+  | 'expectation-mismatch'
+  | 'unknown-outcome'
+  | 'feature-failed'
   | 'reviewer-mismatch'
-  | 'revision-mismatch';
+  | 'revision-mismatch'
+  | 'feature-mismatch'
+  | 'artifact-mismatch'
+  | 'observation-mismatch';
 
 interface Rejection {
   readonly valid: false;
@@ -84,7 +111,7 @@ interface Rejection {
   readonly reason: string;
 }
 
-export type FeatureReceiptVerification = { readonly valid: true; readonly proof: ReviewProof } | Rejection;
+export type FeatureReceiptVerification = { readonly valid: true; readonly receipt: FeatureReceipt } | Rejection;
 
 function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -157,6 +184,13 @@ export function createFeatureReceipt(input: FeatureReceiptInput): FeatureReceipt
   return { body, proof };
 }
 
+export function hashFeatureArtifacts<T extends FeatureObservation>(observation: WithArtifactBytes<T>) {
+  return {
+    ...observation,
+    artifacts: observation.artifacts.map(({ path, bytes }) => ({ path, sha256: sha256(bytes) })),
+  };
+}
+
 function reject(failure: FeatureReceiptFailure, reason: string): Rejection {
   return { valid: false, failure, reason };
 }
@@ -165,10 +199,67 @@ function isText(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function isRelativePath(path: string): boolean {
+  return isText(path) && !/^(?:[/\\]|[A-Za-z]:)/.test(path)
+    && path.split(/[/\\]/).every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+function hasDuplicates(values: readonly string[]): boolean {
+  return new Set(values).size !== values.length;
+}
+
+function isKnownOutcome(observation: WithArtifactBytes<FeatureObservation>): boolean {
+  return Number.isInteger(observation.exitCode)
+    && isText(observation.observed)
+    && SHA256.test(observation.stdoutSha256)
+    && SHA256.test(observation.stderrSha256)
+    && observation.artifacts.every(({ path, bytes }) => isRelativePath(path) && bytes instanceof Uint8Array)
+    && !hasDuplicates(observation.artifacts.map(({ path }) => path));
+}
+
+function matchesRequirement(observation: FeatureIdentity & { expected: string; command: string }, requirement: FeatureRequirement) {
+  return identityKey(observation) === identityKey(requirement)
+    && observation.expected === requirement.expected
+    && observation.command === requirement.command;
+}
+
+function checkRecord(requirement: FeatureRequirement, record: FeatureRecord): Rejection | undefined {
+  const feature = `Feature ${requirement.featureId}`;
+  if (!matchesRequirement(record, requirement)) {
+    return reject('expectation-mismatch', `${feature} ran a different command or expectation than policy fixes.`);
+  }
+  if (!isKnownOutcome(record)) return reject('unknown-outcome', `${feature} has no usable outcome.`);
+  if (record.exitCode !== 0 || record.observed !== record.expected) {
+    return reject('feature-failed', `${feature} did not produce the expected result.`);
+  }
+  return undefined;
+}
+
+function isUsableRequirement(requirement: FeatureRequirement): boolean {
+  const { featureId, driverId, scenario, expected, command } = requirement;
+  return [featureId, driverId, expected, command].every(isText) && (scenario === undefined || isText(scenario));
+}
+
 function checkExpectation(expected: FeatureReceiptExpectation): Rejection | undefined {
+  const { required, records } = expected;
   if (!REVISION_FIELDS.every((field) => (field === 'policyDigest' ? SHA256 : GIT_OBJECT_ID).test(expected[field]))
-    || !isText(expected.ownerId) || !isText(expected.verifierId)) {
-    return reject('invalid-expectation', 'Expected revision or identities are incomplete.');
+    || !isText(expected.ownerId) || !isText(expected.verifierId)
+    || required.length === 0 || !required.every(isUsableRequirement)) {
+    return reject('invalid-expectation', 'Expected revision, identities, or required features are incomplete.');
+  }
+  const requiredKeys = required.map(identityKey);
+  const recordsByKey = new Map(records.map((record) => [identityKey(record), record]));
+  if (hasDuplicates(requiredKeys) || recordsByKey.size !== records.length) {
+    return reject('duplicate-feature', 'A feature is listed more than once.');
+  }
+  for (const requirement of required) {
+    const record = recordsByKey.get(identityKey(requirement));
+    if (record === undefined) return reject('missing-feature', `Feature ${requirement.featureId} has no observation.`);
+    const rejection = checkRecord(requirement, record);
+    if (rejection !== undefined) return rejection;
+  }
+  if (records.length !== required.length) {
+    return reject('unexpected-feature', 'An observation does not belong to any required feature.');
   }
   return undefined;
 }
@@ -183,6 +274,22 @@ function parseCandidate(candidate: unknown): { body: Readonly<Record<string, unk
   }
 }
 
+function describeDifference(actual: unknown, wanted: FeatureReceiptBody['features']): Rejection {
+  const features: readonly unknown[] = Array.isArray(actual) ? actual : [];
+  const identities = (list: readonly unknown[]): string | undefined => canonicalJson(list.map((entry) => (isRecord(entry)
+    ? [entry['featureId'], entry['driverId'], entry['scenario']]
+    : entry)));
+  if (identities(features) !== identities(wanted)) {
+    return reject('feature-mismatch', 'Receipt features differ from the required features.');
+  }
+  const artifacts = (list: readonly unknown[]): string | undefined => canonicalJson(list.map((entry) => (isRecord(entry)
+    ? entry['artifacts']
+    : entry)));
+  return artifacts(features) === artifacts(wanted)
+    ? reject('observation-mismatch', 'Receipt observations differ from the independent records.')
+    : reject('artifact-mismatch', 'Receipt artifact hashes differ from the independent artifact bytes.');
+}
+
 export function verifyFeatureReceipt(candidate: unknown, expected: FeatureReceiptExpectation): FeatureReceiptVerification {
   const unattended = expected.unattended !== false;
   const signingKey = isText(expected.signingKey) ? expected.signingKey : undefined;
@@ -191,6 +298,7 @@ export function verifyFeatureReceipt(candidate: unknown, expected: FeatureReceip
   }
   const expectationRejection = checkExpectation(expected);
   if (expectationRejection !== undefined) return expectationRejection;
+
   const parsed = parseCandidate(candidate);
   if (parsed === undefined) return reject('malformed', 'Feature receipt is missing or has invalid fields.');
   const verification = verifyReviewProof(parsed.proof, {
@@ -213,5 +321,8 @@ export function verifyFeatureReceipt(candidate: unknown, expected: FeatureReceip
   }
   const drifted = REVISION_FIELDS.find((field) => parsed.body[field] !== expected[field]);
   if (drifted !== undefined) return reject('revision-mismatch', `Receipt ${drifted} differs from the reviewed revision.`);
-  return { valid: true, proof };
+
+  const body = buildBody({ ...expected, features: expected.records.map((record) => hashFeatureArtifacts<FeatureObservation>(record)) });
+  if (parsed.canonical !== canonicalJson(body)) return describeDifference(parsed.body['features'], body.features);
+  return { valid: true, receipt: { body, proof } };
 }

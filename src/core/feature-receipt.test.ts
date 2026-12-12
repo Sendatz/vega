@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createFeatureReceipt, verifyFeatureReceipt, type FeatureObservation } from './feature-receipt.js';
+import {
+  createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt,
+  type FeatureObservation, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
+} from './feature-receipt.js';
 
 const signingKey = 'receipt-key';
-const observation: FeatureObservation = {
+const bytes = (value: string): Uint8Array => Buffer.from(value);
+const exportRequirement: FeatureRequirement = {
+  featureId: 'export', driverId: 'cli', expected: 'file written', command: 'app export --token s3cret',
+};
+const exportRecord: FeatureRecord = {
   featureId: 'export',
   driverId: 'cli',
   expected: 'file written',
@@ -12,8 +19,9 @@ const observation: FeatureObservation = {
   exitCode: 0,
   stdoutSha256: '1'.repeat(64),
   stderrSha256: '2'.repeat(64),
-  artifacts: [{ path: 'out/a.csv', sha256: '3'.repeat(64) }],
+  artifacts: [{ path: 'out/b.csv', bytes: bytes('b') }, { path: 'out/a.csv', bytes: bytes('a') }],
 };
+const observation = hashFeatureArtifacts<FeatureObservation>(exportRecord);
 const revision = {
   headSha: 'a'.repeat(40),
   baseSha: 'b'.repeat(40),
@@ -24,9 +32,15 @@ const revision = {
   verifierId: 'reviewer-1',
 };
 const input = { ...revision, features: [observation] };
-const expected = { ...revision, unattended: true, signingKey };
+const expected: FeatureReceiptExpectation = {
+  ...revision, required: [exportRequirement], records: [exportRecord], unattended: true, signingKey,
+};
 
-function failureOf(candidate: unknown, expectation: Parameters<typeof verifyFeatureReceipt>[1] = expected): string | undefined {
+function withRecords(...records: FeatureRecord[]): FeatureReceiptExpectation {
+  return { ...expected, records };
+}
+
+function failureOf(candidate: unknown, expectation = expected): string | undefined {
   const result = verifyFeatureReceipt(candidate, expectation);
   return result.valid ? undefined : result.failure;
 }
@@ -36,7 +50,7 @@ test('a signed receipt verifies after a JSON round trip with reordered keys', ()
   const stored: unknown = JSON.parse(JSON.stringify({
     proof: receipt.proof, body: Object.fromEntries(Object.entries(receipt.body).reverse()),
   }));
-  assert.deepEqual(verifyFeatureReceipt(stored, expected), { valid: true, proof: receipt.proof });
+  assert.deepEqual(verifyFeatureReceipt(stored, expected), { valid: true, receipt });
 });
 
 test('the receipt holds digests instead of command or result text', () => {
@@ -77,4 +91,70 @@ test('any single mismatched revision, policy, owner, or verifier binding is reje
   const verifierId = ' Builder-1 ';
   const selfReviewed = createFeatureReceipt({ ...input, verifierId, signingKey });
   assert.equal(failureOf(selfReviewed, { ...expected, verifierId }), 'self-review');
+});
+
+const searchRequirement: FeatureRequirement = {
+  featureId: 'search', driverId: 'api', scenario: 'empty index', expected: 'no results', command: 'drive search',
+};
+const searchRecord: FeatureRecord = { ...exportRecord, ...searchRequirement, observed: 'no results', artifacts: [] };
+const searchObservation = hashFeatureArtifacts<FeatureObservation>(searchRecord);
+const both: FeatureReceiptExpectation = {
+  ...expected, required: [searchRequirement, exportRequirement], records: [searchRecord, exportRecord],
+};
+
+test('a missing or duplicate feature is rejected and the required set is exact and sorted', () => {
+  const receipt = createFeatureReceipt({ ...input, features: [searchObservation, observation], signingKey });
+  assert.deepEqual(receipt, createFeatureReceipt({ ...input, features: [observation, searchObservation], signingKey }));
+  assert.deepEqual(receipt.body.features.map((feature) => feature.featureId), ['export', 'search']);
+  assert.deepEqual(receipt.body.features[0]?.artifacts.map((artifact) => artifact.path), ['out/a.csv', 'out/b.csv']);
+  assert.equal(failureOf(receipt, both), undefined);
+  assert.equal(failureOf(receipt, { ...both, records: [exportRecord] }), 'missing-feature');
+  assert.equal(failureOf(receipt, { ...both, records: [...both.records, exportRecord] }), 'duplicate-feature');
+  assert.equal(failureOf(receipt, { ...both, required: [exportRequirement] }), 'unexpected-feature');
+  assert.equal(failureOf(receipt, { ...both, required: [] }), 'invalid-expectation');
+  assert.equal(failureOf(createFeatureReceipt({ ...input, signingKey }), both), 'feature-mismatch');
+  const duplicated = [observation, observation, searchObservation];
+  assert.equal(failureOf(createFeatureReceipt({ ...input, features: duplicated, signingKey }), both), 'feature-mismatch');
+});
+
+test('independent records must match policy and show a known success', () => {
+  const receipt = createFeatureReceipt({ ...input, signingKey });
+  const cases: readonly [Partial<FeatureRecord>, string][] = [
+    [{ driverId: 'api' }, 'missing-feature'],
+    [{ command: 'true' }, 'expectation-mismatch'],
+    [{ expected: 'anything' }, 'expectation-mismatch'],
+    [{ observed: 'nothing written' }, 'feature-failed'],
+    [{ exitCode: 1 }, 'feature-failed'],
+    [{ exitCode: Number.NaN }, 'unknown-outcome'],
+    [{ observed: '' }, 'unknown-outcome'],
+    [{ stdoutSha256: 'unknown' }, 'unknown-outcome'],
+    [{ artifacts: [{ path: '../a.csv', bytes: bytes('a') }] }, 'unknown-outcome'],
+    [{ artifacts: [{ path: '/tmp/a.csv', bytes: bytes('a') }] }, 'unknown-outcome'],
+  ];
+  for (const [change, failure] of cases) {
+    assert.equal(failureOf(receipt, withRecords({ ...exportRecord, ...change })), failure);
+  }
+});
+
+test('changed, absent, or added artifacts and changed output are rejected', () => {
+  const receipt = createFeatureReceipt({ ...input, signingKey });
+  const [first, second] = exportRecord.artifacts;
+  assert.ok(first !== undefined && second !== undefined);
+  for (const artifacts of [
+    [{ ...first, bytes: bytes('changed') }, second],
+    [first],
+    [first, second, { path: 'out/c.csv', bytes: bytes('c') }],
+  ]) {
+    assert.equal(failureOf(receipt, withRecords({ ...exportRecord, artifacts })), 'artifact-mismatch');
+  }
+  assert.equal(failureOf(receipt, withRecords({ ...exportRecord, stderrSha256: '4'.repeat(64) })), 'observation-mismatch');
+});
+
+test('rejection reports omit commands, results, and keys', () => {
+  const receipt = createFeatureReceipt({ ...input, signingKey });
+  const rejected = verifyFeatureReceipt(receipt, withRecords({ ...exportRecord, observed: 's3cret' }));
+  assert.equal(rejected.valid, false);
+  for (const value of ['s3cret', 'file written', signingKey]) {
+    assert.equal(JSON.stringify(rejected).includes(value), false, value);
+  }
 });
