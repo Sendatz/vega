@@ -523,6 +523,35 @@ test('counts a multiline Node 22 spec file load once when its first line looks l
   assert.equal(run('several.cjs'), 'success');
 });
 
+test('reads no count or point from inside a split Node 22 spec file load name', (context) => {
+  const names = [
+    'measure (14ms)\nℹ tests archived\nend',
+    'measure (14ms)\nℹ tests archived\nend',
+    'notes\nℹ tests archived',
+    'load (1ms)\n✔ second',
+    'load (1ms)\n▶ second',
+    'load (1ms)\n✖ second (2ms)\n﹣ third',
+    'plain\n✔ second',
+  ];
+  const run = realSpecRun(context, {
+    ...Object.fromEntries(names.map((name) => [name, ''])),
+    'health.cjs': suiteFile('routes', passingChild),
+    'several.cjs': "const test = require('node:test'); test('parent', async (t) => { await t.test('child', () => {}); }); test('other', () => {});",
+  });
+  for (const name of names) {
+    assert.equal(run(name), 'unknown', name);
+    assert.equal(run(name, 'health.cjs'), 'success', name);
+    assert.equal(run(name, 'several.cjs'), 'success', name);
+  }
+});
+
+test('does not join adjacent Node 22 spec tests that together spell a file name', (context) => {
+  const report = ['✔ a (1ms)', '✔ b (2ms)', ...totals('ℹ', 2, 0, 2, 0)];
+  assert.equal(specStatusWithFiles(context, ['a (1ms)\n✔ b'], report), 'success');
+  const many = Array.from({ length: 300 }, (_, index) => `✔ case ${index} (1ms)`);
+  assert.equal(specStatusWithFiles(context, [], [...many, ...totals('ℹ', 300, 0, 300, 0)]), 'success');
+});
+
 test('keeps a Node 22 spec point followed by unrelated output', (context) => {
   const report = ['✔ /health (0.2ms)', 'request finished (3ms)', ...totals('ℹ', 1, 0, 1, 0)];
   assert.equal(specStatusWithFiles(context, [], report), 'success');
