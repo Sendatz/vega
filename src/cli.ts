@@ -2781,18 +2781,17 @@ function candidateVerdict(
   if (directAtHead.length > 0) {
     return directAtHead.find((record) => record.decision === 'fail') ?? findVerdict(directAtHead, pr);
   }
-  const taskReviews = items.filter((item) => item.pr === prNumber).flatMap((item) => records
-    .filter((record) => record.prRef === `work:${item.id}`)
-    .map((record) => ({ record, verdict: 'verdict' in item && item.verdict.prRef === record.prRef ? item.verdict : undefined })));
-  const atHead = taskReviews.filter(({ record, verdict }) => record.headSha === headSha
-    && (record.decision === 'fail' || verdict?.headSha === headSha));
+  const taskReviews = items.filter((item) => item.pr === prNumber).flatMap((item) => records.filter((record) =>
+    'verdict' in item && record.prRef === `work:${item.id}`
+    && item.verdict.prRef === record.prRef && item.verdict.headSha === record.headSha));
+  const atHead = taskReviews.filter((record) => record.headSha === headSha);
   if (atHead.length > 1) return undefined;
-  const current = atHead[0]?.record;
+  const current = atHead[0];
   if (current !== undefined && (current.decision === 'fail' || direct.every((record) => isEarlierRevision(record, current)))) {
     return current;
   }
-  const earlier = taskReviews.filter(({ record, verdict }) => verdict !== undefined && record.headSha !== headSha);
-  return findVerdict(direct, pr) ?? (earlier.length === 1 ? earlier[0]?.record : undefined);
+  const earlier = taskReviews.filter((record) => record.headSha !== headSha);
+  return findVerdict(direct, pr) ?? (earlier.length === 1 ? earlier[0] : undefined);
 }
 
 function verdictAuthPolicy(env: NodeJS.ProcessEnv): VerdictAuthPolicy {

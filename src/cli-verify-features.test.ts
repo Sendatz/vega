@@ -567,7 +567,7 @@ async function trackTaskReviews(task: Task, ids: readonly string[]) {
   writeFiles(dirname(storePath), {
     [basename(storePath)]: JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), nextSeq: ids.length + 1, items }),
   });
-  return { env, record };
+  return { env, record, storePath };
 }
 
 test('G8b a review of an earlier head does not mask the current task review, and a current refusal prevails', async (t) => {
@@ -611,6 +611,43 @@ test('G8b a task review that does not match its ledger head never issues a recei
   const { headSha } = (JSON.parse(store) as { items: [{ verdict: { headSha: string } }] }).items[0].verdict;
   writeFileSync(storePath, store.replace(`"headSha":"${headSha}","patchId"`, `"headSha":"${git(task.repo, 'rev-parse', 'HEAD~1')}","patchId"`));
   assert.notEqual(readFileSync(storePath, 'utf8'), store);
+
+  const result = await task.report(verify, env);
+  assert.equal(result.code, 1);
+  assert.match(result.reasons.join(), /No independent verdict was recorded for PR 7/);
+  assert.deepEqual(task.spawns(), []);
+});
+
+test('G8b a task review counts only when its ledger and task heads both match the checked head', async (t) => {
+  const task = await fixture(t);
+  const { env, record, storePath } = await trackTaskReviews(task, ['task-1', 'task-2']);
+  const store = JSON.parse(readFileSync(storePath, 'utf8')) as { items: { verdict: { headSha: string } }[] };
+  const second = store.items[1];
+  assert.ok(second);
+  second.verdict.headSha = git(task.repo, 'rev-parse', 'HEAD~1');
+  writeFileSync(storePath, JSON.stringify(store));
+  await record('work:task-2', 'fail');
+
+  const issued = await task.report(verify, env);
+  assert.deepEqual([issued.code, issued.prRef, issued.reasons], [0, 'work:task-1', []]);
+  const checked = await task.report(enforce, env);
+  assert.deepEqual([checked.code, checked.eligible, checked.prRef], [0, true, 'work:task-1']);
+
+  await record('work:task-1', 'fail');
+  for (const args of [verify, enforce]) {
+    const refused = await task.report(args, env);
+    assert.equal(refused.code, 1);
+    assert.match(refused.reasons.join(), /Independent verification failed/);
+  }
+});
+
+test('G8b the stale diagnostic never comes from a task review that does not match its ledger head', async (t) => {
+  const task = await fixture(t, { review: false });
+  const { env, storePath } = await trackTaskReviews(task, ['task-1']);
+  const ledger = join(dirname(storePath), 'verdicts.json');
+  const parent = git(task.repo, 'rev-parse', 'HEAD~1');
+  const records = JSON.parse(readFileSync(ledger, 'utf8')) as VerdictRecord[];
+  writeFileSync(ledger, JSON.stringify(records.map((record) => ({ ...record, headSha: parent }))));
 
   const result = await task.report(verify, env);
   assert.equal(result.code, 1);
