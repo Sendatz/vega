@@ -497,4 +497,14 @@ test('a named default interface and its local name are one type binding', () => 
   assert.deepEqual(offered('export default interface Factory { id: number }\nexport type { Factory };\n'), ['after as local']);
   assert.deepEqual(offered('export default interface Other { id: number }\nexport interface Factory { id: number }\n'), []);
   assert.deepEqual(offered('export default interface Factory { id: number }\nconst Factory = 1;\nexport { Factory };\n'), []);
+  for (const declaration of ['interface Factory { id: number }', 'type Factory = { id: number };']) {
+    assert.deepEqual(offered(`${declaration}\nexport default Factory;\nexport type { Factory };\n`), ['after as local']);
+    assert.deepEqual(offered(`export default Factory;\n${declaration}\nexport type { Factory };\n`), ['after as local']);
+    assert.deepEqual(offered(`${declaration}\nexport default (Factory);\nexport type { Factory };\n`), []);
+    assert.deepEqual(offered(`${declaration}\nconst Factory = 1;\nexport default Factory;\nexport { Factory };\n`), []);
+    assert.deepEqual(offered(`import { Factory } from 'external';\n${declaration}\nexport default Factory;\nexport { Factory };\n`), []);
+    assert.deepEqual(offered(`import Factory = Other.Factory;\n${declaration}\nexport default Factory;\nexport { Factory };\n`), []);
+  }
+  assert.deepEqual(offered('interface Other { id: number }\nexport default Other;\nexport interface Factory { id: number }\n'), []);
+  assert.deepEqual(offered('const Factory = 1;\nexport default Factory;\nexport { Factory };\n'), []);
 });
