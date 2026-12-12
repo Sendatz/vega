@@ -203,18 +203,20 @@ export function createFeatureReceipt(input: FeatureReceiptInput): FeatureReceipt
   return { body, proof };
 }
 
-export function hashFeatureArtifacts<T extends FeatureObservation>(observation: WithArtifactBytes<T>) {
+function hashArtifacts<T extends FeatureObservation>(observation: WithArtifactBytes<T>) {
   return {
     ...observation,
     artifacts: observation.artifacts.map(({ path, bytes }) => ({ path, sha256: sha256(bytes) })),
   };
 }
 
-function toResult({ before, ...after }: FeatureRecord): FeatureResult {
-  const result = hashFeatureArtifacts<FeatureObservation>(after);
+export function hashFeatureArtifacts(record: FeatureRecord): FeatureResult;
+export function hashFeatureArtifacts<T extends FeatureObservation>(observation: WithArtifactBytes<T> & FeatureRecord): T;
+export function hashFeatureArtifacts({ before, ...after }: FeatureRecord): FeatureResult {
+  const result = hashArtifacts<FeatureObservation>(after);
   return before === undefined
     ? result
-    : { ...result, before: hashFeatureArtifacts<FeatureFailureObservation>(before) };
+    : { ...result, before: hashArtifacts<FeatureFailureObservation>(before) };
 }
 
 function reject(failure: FeatureReceiptFailure, reason: string): Rejection {
@@ -370,7 +372,7 @@ export function verifyFeatureReceipt(candidate: unknown, expected: FeatureReceip
   const drifted = REVISION_FIELDS.find((field) => parsed.body[field] !== expected[field]);
   if (drifted !== undefined) return reject('revision-mismatch', `Receipt ${drifted} differs from the reviewed revision.`);
 
-  const body = buildBody({ ...expected, features: expected.records.map(toResult) });
+  const body = buildBody({ ...expected, features: expected.records.map((record) => hashFeatureArtifacts(record)) });
   if (parsed.canonical !== canonicalJson(body)) return describeDifference(parsed.body['features'], body.features);
   return { valid: true, receipt: { body, proof } };
 }
