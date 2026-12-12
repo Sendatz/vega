@@ -83,3 +83,22 @@ test('replay only matches text and never executes it', () => {
   assert.equal(evidence.verdict, 'caught');
   assert.deepEqual(evidence.results.map(({ verdict }) => verdict), ['caught', 'clean']);
 });
+
+test('coalesces entries sharing an origin or a repro, transitively, in either input order', () => {
+  const run: CorrectionEvidence = { source: 'trail-reject', ref: 'run:job', summary: '', files: ['a.ts'], invariant: 'inv.a' };
+  const entries: CorrectionEvidence[] = [
+    run,
+    { ...run, repro: 'r1', feature: 'f1' },
+    { ...run, source: 'gate-fail', repro: 'r2' },
+    fix('1', 'inv.a', ['b.ts'], { repro: 'r2', feature: 'f2' }),
+    fix('2', 'inv.a', ['c.ts']),
+  ];
+  for (const ordered of [entries, [...entries].reverse()]) {
+    const [cause] = groupByInvariant(ordered, 1);
+    assert.equal(cause?.count, 2);
+    assert.deepEqual(cause?.repros, ['r1', 'r2']);
+    assert.deepEqual(cause?.features, ['f1', 'f2']);
+    assert.deepEqual(cause?.sourceRefs, ['gate-fail:run:job', 'git-fix:1', 'git-fix:2', 'trail-reject:run:job']);
+    assert.deepEqual(cause?.occurrences.map(({ repros }) => repros ?? []).sort(), [[], ['r1', 'r2']]);
+  }
+});
