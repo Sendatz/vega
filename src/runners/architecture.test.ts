@@ -308,3 +308,193 @@ test('a tracked declaration file is a dependency target under TypeScript extensi
     ['architecture/forbidden-edge', 'src/core/mjs.ts'],
   ]);
 });
+
+test('dot and directory specifiers resolve to the tracked index, including the repository root', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'entry', root: 'index.js', allow: [] },
+      { id: 'lib', root: 'lib/index.js', allow: [] },
+      { id: 'app', root: 'app', allow: [] },
+      { id: 'root-use', root: 'a.cjs', allow: [] },
+      { id: 'lib-use', root: 'lib/a.cjs', allow: [] },
+      { id: 'lib-deep', root: 'lib/deep', allow: [] },
+    ],
+    retired: [],
+  });
+  const edges = (file: string, specifier: string) => analyzeArchitectureSnapshot(new Map([
+    ['index.js', 'module.exports = 1;\n'],
+    ['lib/index.js', 'module.exports = 2;\n'],
+    [file, `module.exports = require('${specifier}');\n`],
+  ]), policy).findings.map((finding) => [finding.ruleId, finding.file]);
+
+  for (const [file, specifier] of [
+    ['app/a.cjs', '..'],
+    ['app/a.cjs', '../'],
+    ['app/a.cjs', '../index.js'],
+    ['app/deep/a.cjs', '../..'],
+    ['app/a.cjs', '../lib'],
+    ['lib/deep/a.cjs', '..'],
+    ['lib/a.cjs', '.'],
+    ['lib/a.cjs', './'],
+    ['a.cjs', '.'],
+    ['a.cjs', './'],
+    ['a.cjs', './index.js'],
+  ] as const) {
+    assert.deepEqual(edges(file, specifier), [['architecture/forbidden-edge', file]], `${file} ${specifier}`);
+  }
+  assert.deepEqual(edges('app/a.cjs', '.'), []);
+  assert.deepEqual(edges('app/a.cjs', '../..'), []);
+});
+
+test('relative specifiers substitute extensions the way TypeScript does', () => {
+  const targets = ['m.ts', 'm.mts', 'c.ts', 'c.cts', 'r.ts', 'r.tsx', 'd.js', 'd.d.ts'];
+  const policy = parseArchitecturePolicy({
+    modules: [
+      { id: 'use', root: 'use', allow: [] },
+      ...targets.map((file) => ({ id: file, root: `lib/${file}`, allow: [] })),
+    ],
+    retired: [],
+  });
+  const target = (specifier: string) => analyzeArchitectureSnapshot(new Map([
+    ...targets.map((file): [string, string] => [`lib/${file}`, 'export {};\n']),
+    ['use/a.ts', `import '${specifier}';\n`],
+  ]), policy).modules.find((entry) => entry.id === 'use')?.dependsOn;
+
+  assert.deepEqual(target('../lib/m.mjs'), ['m.mts']);
+  assert.deepEqual(target('../lib/c.cjs'), ['c.cts']);
+  assert.deepEqual(target('../lib/r.js'), ['r.ts']);
+  assert.deepEqual(target('../lib/r.jsx'), ['r.tsx']);
+  assert.deepEqual(target('../lib/d.js'), ['d.d.ts']);
+  assert.deepEqual(target('../lib/m'), ['m.ts']);
+});
+
+test('a migration edit is offered only when the replacement names exactly one binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const audit = (barrel: string, extra: Record<string, string> = {}) => analyzeArchitectureSnapshot(new Map(Object.entries({
+    'lib/first.js': 'export const before = 1, after = 2;\n',
+    'lib/second.js': 'export const after = 3;\n',
+    'lib/index.js': barrel,
+    ...extra,
+    'app/use.js': "import { before } from '../lib/index.js';\nexport const value = before;\n",
+  })), policy);
+  const offered = (barrel: string, extra: Record<string, string> = {}): string[] => {
+    const report = audit(barrel, extra);
+    assert.deepEqual(report.findings.map((finding) => [finding.ruleId, finding.file]), [['architecture/retired-import', 'app/use.js']], barrel);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const edit = ['after as before'];
+  const first = "export * from './first.js';\n";
+  const both = `${first}export * from './second.js';\n`;
+  const sides = "export * from './left.js';\nexport * from './right.js';\n";
+
+  assert.deepEqual(offered(both), []);
+  assert.deepEqual(offered(`${first}export * from './nested.js';\n`, { 'lib/nested.js': "export * from './second.js';\n" }), []);
+  assert.deepEqual(offered(`${both}export { after } from './first.js';\n`), edit);
+  assert.deepEqual(offered(`${both}export const after = 4;\n`), edit);
+  assert.deepEqual(offered(sides, { 'lib/left.js': first, 'lib/right.js': first }), edit);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': "export { before, after } from './first.js';\n",
+    'lib/right.js': "import { after } from './first.js';\nexport { after };\n",
+  }), edit);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': first,
+    'lib/right.js': "import { after } from './second.js';\nexport { after };\n",
+  }), []);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': `export * from './index.js';\n${first}`,
+    'lib/right.js': "export * from './left.js';\n",
+  }), edit);
+  assert.deepEqual(offered(sides, {
+    'lib/left.js': `export * from './index.js';\n${first}`,
+    'lib/right.js': "export * from './second.js';\n",
+  }), []);
+});
+
+test('a path segment that begins with two dots is inside the repository', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'app', root: 'app', allow: [] }, { id: 'internal', root: '..internal', allow: [] }],
+    retired: [],
+  });
+  const edges = (specifier: string) => analyzeArchitectureSnapshot(new Map([
+    ['..internal/index.mjs', 'export const value = 1;\n'],
+    ['app/a.mjs', `import '${specifier}';\n`],
+  ]), policy).findings.map((finding) => [finding.ruleId, finding.file]);
+
+  assert.deepEqual(edges('../..internal/index.mjs'), [['architecture/forbidden-edge', 'app/a.mjs']]);
+  assert.deepEqual(edges('../../..internal/index.mjs'), []);
+});
+
+test('a namespace reexport is a different binding from a local of the same name', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (left: string, right: string) => {
+    const report = analyzeArchitectureSnapshot(new Map([
+      ['lib/shared.mjs', "export * as api from './data.mjs';\nconst api = 0;\nexport { api as local };\n"],
+      ['lib/data.mjs', 'export const version = 1;\n'],
+      ['lib/left.mjs', left],
+      ['lib/right.mjs', right],
+      ['lib/index.mjs', "export const before = 1;\nexport * from './left.mjs';\nexport * from './right.mjs';\n"],
+      ['app/use.mjs', "import { before } from '../lib/index.mjs';\n"],
+    ]), policy);
+    assert.deepEqual(report.findings.map((finding) => finding.ruleId), ['architecture/retired-import']);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+  const namespace = "export { api as after } from './shared.mjs';\n";
+  const local = "export { local as after } from './shared.mjs';\n";
+  const direct = "export * as after from './data.mjs';\n";
+
+  assert.deepEqual(offered(namespace, local), []);
+  assert.deepEqual(offered(direct, direct), []);
+  assert.deepEqual(offered(namespace, namespace), ['after as before']);
+});
+
+test('a named default declaration and its local name are one binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (shared: string) => {
+    const report = analyzeArchitectureSnapshot(new Map([
+      ['lib/shared.mjs', shared],
+      ['lib/left.mjs', "export { default as after } from './shared.mjs';\n"],
+      ['lib/right.mjs', "export { Factory as after } from './shared.mjs';\n"],
+      ['lib/index.mjs', "export const before = 1;\nexport * from './left.mjs';\nexport * from './right.mjs';\n"],
+      ['app/use.mjs', "import { before } from '../lib/index.mjs';\n"],
+    ]), policy);
+    assert.deepEqual(report.findings.map((finding) => finding.ruleId), ['architecture/retired-import']);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+
+  assert.deepEqual(offered('export default function Factory() {}\nexport { Factory };\n'), ['after as before']);
+  assert.deepEqual(offered('export default class Factory {}\nexport { Factory };\n'), ['after as before']);
+  assert.deepEqual(offered('export default function () {}\nexport const Factory = 1;\n'), []);
+  assert.deepEqual(offered('export default class {}\nexport const Factory = 1;\n'), []);
+  assert.deepEqual(offered('function Factory() {}\nexport default Factory;\nexport { Factory };\n'), []);
+});
+
+test('a named default interface and its local name are one type binding', () => {
+  const policy = parseArchitecturePolicy({
+    modules: [{ id: 'lib', root: 'lib', allow: [] }, { id: 'app', root: 'app', allow: ['lib'] }],
+    retired: [{ module: 'lib', export: 'before', replacement: 'after' }],
+  });
+  const offered = (shared: string) => {
+    const report = analyzeArchitectureSnapshot(new Map([
+      ['lib/shared.ts', shared],
+      ['lib/left.ts', "export type { default as after } from './shared.js';\n"],
+      ['lib/right.ts', "export type { Factory as after } from './shared.js';\n"],
+      ['lib/index.ts', "export interface before { id: number }\nexport type * from './left.js';\nexport type * from './right.js';\n"],
+      ['app/use.ts', "import type { before as local } from '../lib/index.js';\nexport type Use = local;\n"],
+    ]), policy);
+    assert.deepEqual(report.findings.map((finding) => finding.ruleId), ['architecture/retired-import']);
+    return report.migrationPreview.map((edit) => edit.newText);
+  };
+
+  assert.deepEqual(offered('export default interface Factory { id: number }\nexport type { Factory };\n'), ['after as local']);
+  assert.deepEqual(offered('export default interface Other { id: number }\nexport interface Factory { id: number }\n'), []);
+  assert.deepEqual(offered('export default interface Factory { id: number }\nconst Factory = 1;\nexport { Factory };\n'), []);
+});
