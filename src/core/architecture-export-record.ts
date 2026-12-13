@@ -17,6 +17,13 @@ function isTypeDeclarationName(node: ts.Node): boolean {
   return parent !== undefined && (ts.isInterfaceDeclaration(parent) || ts.isTypeAliasDeclaration(parent)) && parent.name === node;
 }
 
+function isTypeOnlySpecifier(node: ts.Node): boolean {
+  if (!ts.isExportSpecifier(node)) return false;
+  const clause: ts.Node | undefined = node.parent;
+  const declaration: ts.Node | undefined = clause?.parent;
+  return node.isTypeOnly || (declaration !== undefined && ts.isExportDeclaration(declaration) && declaration.isTypeOnly);
+}
+
 export function createExportRecorder(
   sourceFile: ts.SourceFile,
   facts: Parameters<typeof bindExport>[0] & { readonly exports: Map<string, ExportEntry> },
@@ -34,7 +41,7 @@ export function createExportRecorder(
     const reference = ts.isExportSpecifier(node) && local !== undefined ? { reference: local } : undefined;
     bindExport(facts, name, from ?? reference ?? local ?? declared ?? site ?? name);
     const previous = facts.exports.get(name);
-    const typeOnly = isTypeDeclarationName(node) && (previous === undefined || previous.typeOnly === true);
+    const typeOnly = (isTypeDeclarationName(node) || isTypeOnlySpecifier(node)) && (previous === undefined || previous.typeOnly === true);
     facts.exports.set(name, {
       name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
       ...(typeOnlyName === undefined ? {} : { typeOnlyName }), ...(typeOnly ? { typeOnly } : {}),
