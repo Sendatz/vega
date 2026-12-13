@@ -1,6 +1,7 @@
 export interface ImportSource {
   readonly target: string;
   readonly imported: string;
+  readonly typeOnly?: true;
 }
 
 interface UnresolvedSource {
