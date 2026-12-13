@@ -49,3 +49,12 @@ export function binding(
   const importedSpan = [name.getStart(sourceFile) - start, name.end - start] as const;
   return { imported, local, typeOnly, start, end: node.end, oldText: node.getText(sourceFile), importedSpan, line: line + 1, column: character + 1, editable };
 }
+
+export function replacementText(old: ImportBinding, replacement: string): string {
+  const [from, to] = old.importedSpan;
+  const head = `${old.oldText.slice(0, from)}${replacement}`;
+  const suffix = old.oldText.slice(to);
+  // A redundant `x as x` collapses to `x`, unless that would delete a comment.
+  if (old.local === replacement && !/\/[/*]/.test(suffix)) return head;
+  return `${head}${suffix || ` as ${old.local}`}`;
+}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import ts from 'typescript';
-import { binding, importBindings } from './architecture-bindings.js';
+import { binding, importBindings, replacementText, type ImportBinding } from './architecture-bindings.js';
 
 function parse(text: string): ts.SourceFile {
   return ts.createSourceFile('sample.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -102,3 +102,52 @@ test('positions are 1-based UTF-16 coordinates that slice the source after CRLF 
     ],
   );
 });
+
+function specifier(text: string): ImportBinding {
+  const sourceFile = parse(text);
+  const [statement] = sourceFile.statements;
+  assert.ok(statement !== undefined);
+  if (ts.isImportDeclaration(statement)) {
+    const [entry] = importBindings(sourceFile, statement.importClause, false).bindings;
+    assert.ok(entry !== undefined);
+    return entry;
+  }
+  assert.ok(ts.isExportDeclaration(statement) && statement.exportClause !== undefined && ts.isNamedExports(statement.exportClause));
+  const [element] = statement.exportClause.elements;
+  assert.ok(element !== undefined);
+  return binding(
+    sourceFile, element, (element.propertyName ?? element.name).text, element.name.text,
+    statement.isTypeOnly || element.isTypeOnly, true,
+  );
+}
+
+const previews = [
+  { title: 'plain', before: 'alpha', replacement: 'beta', after: 'beta as alpha' },
+  { title: 'plain, same name', before: 'alpha', replacement: 'alpha', after: 'alpha' },
+  { title: 'already aliased', before: 'alpha as kept', replacement: 'beta', after: 'beta as kept' },
+  { title: 'redundant alias in source', before: 'alpha as alpha', replacement: 'beta', after: 'beta as alpha' },
+  { title: 'alias made redundant', before: 'alpha as beta', replacement: 'beta', after: 'beta' },
+  { title: 'multiline type-only', before: 'type\n  alpha', replacement: 'beta', after: 'type\n  beta as alpha' },
+  { title: 'multiline type-only alias', before: 'type alpha\n  as kept', replacement: 'beta', after: 'type beta\n  as kept' },
+  { title: 'multiline type-only redundant alias', before: 'type alpha\n  as beta', replacement: 'beta', after: 'type beta' },
+  { title: 'block comment in redundant alias', before: 'alpha /* keep */ as beta', replacement: 'beta', after: 'beta /* keep */ as beta' },
+  { title: 'line comment in redundant alias', before: 'alpha as // keep\n  beta', replacement: 'beta', after: 'beta as // keep\n  beta' },
+];
+
+for (const keyword of ['import', 'export', 'import type', 'export type']) {
+  for (const { title, before, replacement, after } of previews) {
+    // A statement-level `type` cannot be combined with an element-level one.
+    if (keyword.endsWith('type') && before.startsWith('type')) continue;
+    test(`replacement preview for ${keyword}: ${title}`, () => {
+      const source = `${keyword} {\n  ${before},\n} from './m.js';`;
+      const old = specifier(source);
+      const preview = replacementText(old, replacement);
+      assert.equal(preview, after);
+      const renamed = specifier(`${source.slice(0, old.start)}${preview}${source.slice(old.end)}`);
+      assert.deepEqual(
+        { imported: renamed.imported, local: renamed.local, typeOnly: renamed.typeOnly, oldText: renamed.oldText },
+        { imported: replacement, local: old.local, typeOnly: old.typeOnly, oldText: after },
+      );
+    });
+  }
+}
