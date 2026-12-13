@@ -12,10 +12,12 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-async function repository(t: TestContext): Promise<string> {
+const objectFormats = [['sha1', 40], ['sha256', 64]] as const;
+
+async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1'): Promise<string> {
   const repo = await mkdtemp(join(tmpdir(), 'svega-architecture-sources-test-'));
   t.after(() => rm(repo, { recursive: true, force: true }));
-  git(repo, 'init', '-q');
+  git(repo, 'init', '-q', `--object-format=${format}`);
   return repo;
 }
 
@@ -104,21 +106,45 @@ test('rejects anything but a full commit id of an existing object', async (t) =>
   await assert.rejects(readArchitectureSources(repo, '0'.repeat(40)), Error);
 });
 
-test('rejects full ids of trees, blobs and annotated tags', async (t) => {
+for (const [format, length] of objectFormats) {
+  test(`accepts only the whole commit id in a ${format} repository`, async (t) => {
+    const repo = await repository(t, format);
+    await write(repo, 'a.ts', 'a\n');
+    const commit = commitAll(repo);
+
+    assert.match(commit, new RegExp(`^[0-9a-f]{${length}}$`));
+    assert.deepEqual(await sourcesOf(repo, commit), { 'a.ts': 'a\n' });
+    if (length > 40) await assert.rejects(readArchitectureSources(repo, commit.slice(0, 40)), /Invalid commit id/);
+  });
+}
+
+for (const [format] of objectFormats) {
+  test(`rejects full ids of trees, blobs and annotated tags in a ${format} repository`, async (t) => {
+    const repo = await repository(t, format);
+    await write(repo, 'a.ts', 'a\n');
+    const commit = commitAll(repo);
+    git(repo, 'tag', '-a', '-m', 'release', 'v1', commit);
+    const ids = {
+      tree: git(repo, 'rev-parse', `${commit}^{tree}`),
+      blob: git(repo, 'rev-parse', `${commit}:a.ts`),
+      tag: git(repo, 'rev-parse', 'refs/tags/v1'),
+    };
+
+    for (const [type, id] of Object.entries(ids)) {
+      assert.match(id, /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+      assert.equal(git(repo, 'cat-file', '-t', id), type);
+      await assert.rejects(readArchitectureSources(repo, id), /Invalid commit id/, type);
+    }
+    assert.deepEqual(await sourcesOf(repo, commit), { 'a.ts': 'a\n' });
+  });
+}
+
+test('keeps a read failure after the commit is verified', async (t) => {
   const repo = await repository(t);
   await write(repo, 'a.ts', 'a\n');
   const commit = commitAll(repo);
-  git(repo, 'tag', '-a', '-m', 'release', 'v1', commit);
-  const ids = {
-    tree: git(repo, 'rev-parse', `${commit}^{tree}`),
-    blob: git(repo, 'rev-parse', `${commit}:a.ts`),
-    tag: git(repo, 'rev-parse', 'refs/tags/v1'),
-  };
+  const tree = git(repo, 'rev-parse', `${commit}^{tree}`);
+  await rm(join(repo, '.git', 'objects', tree.slice(0, 2), tree.slice(2)));
 
-  for (const [type, id] of Object.entries(ids)) {
-    assert.match(id, /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
-    assert.equal(git(repo, 'cat-file', '-t', id), type);
-    await assert.rejects(readArchitectureSources(repo, id), /Invalid commit id/, type);
-  }
-  assert.deepEqual(await sourcesOf(repo, commit), { 'a.ts': 'a\n' });
+  await assert.rejects(readArchitectureSources(repo, commit), (error: Error) => !/Invalid commit id/.test(error.message));
 });
