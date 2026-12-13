@@ -42,7 +42,7 @@ test('export statements record exports, bindings and dependencies in source orde
     { name: 'default', kind: 'local', line: 4, column: 1, typeOnlyName: 'Alias' },
     { name: 'b', kind: 'local', line: 5, column: 10, from: { target: '/repo/named.ts', imported: 'a' } },
     { name: 'ns', kind: 'namespace', line: 7, column: 8 },
-    { name: 'Renamed', kind: 'local', line: 9, column: 10, local: 'Alias' },
+    { name: 'Renamed', kind: 'local', line: 9, column: 10, local: 'Alias', typeOnly: true },
     { name: 'x', kind: 'local', line: 10, column: 14 },
     { name: 'y', kind: 'local', line: 10, column: 23 },
     { name: 'w', kind: 'local', line: 10, column: 30 },
