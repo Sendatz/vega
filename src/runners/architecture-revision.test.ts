@@ -89,3 +89,29 @@ test('leaves a dirty working tree, index and refs unchanged', async (t) => {
 
   assert.deepEqual(await snapshot(repo), before);
 });
+
+test('rejects a tree path even when a file name ends in the commit peel suffix', async (t) => {
+  const { repo } = await fixture(t);
+  await writeFile(join(repo, 'file^{commit}'), 'literal\n');
+  git(repo, 'add', 'file^{commit}');
+  git(repo, 'commit', '-q', '-m', 'literal');
+
+  await assert.rejects(resolveArchitectureCommit(repo, 'HEAD:file'), /rev-parse/);
+
+  await writeFile(join(repo, 'file'), 'plain\n');
+  git(repo, 'add', 'file');
+  git(repo, 'commit', '-q', '-m', 'plain');
+
+  await assert.rejects(resolveArchitectureCommit(repo, 'HEAD:file'), /rev-parse/);
+});
+
+test('resolves symbolic refs and annotated tags of tags to commits', async (t) => {
+  const { repo, base, head } = await fixture(t);
+  git(repo, 'tag', '-a', 'inner', '-m', 'inner', head);
+  git(repo, 'tag', '-a', 'outer', '-m', 'outer', 'inner');
+  git(repo, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/topic');
+
+  assert.equal(await resolveArchitectureCommit(repo, 'HEAD'), base);
+  assert.equal(await resolveArchitectureCommit(repo, 'alias'), head);
+  assert.equal(await resolveArchitectureCommit(repo, 'outer'), head);
+});
