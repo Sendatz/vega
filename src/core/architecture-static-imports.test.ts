@@ -116,3 +116,24 @@ test('calls the dependency callback in statement order and ignores other stateme
   assert.deepEqual(calls.map((call) => statements.indexOf(call.node as ts.Statement)), [1, 5, 8]);
   assert.deepEqual([...imports.keys()], ['first', 'third']);
 });
+
+test('marks only type-only bindings in the resolved import map', () => {
+  const { imports, calls } = collect([
+    "import type Main from 'a';",
+    "import type { original as clauseAlias } from 'b';",
+    "import { type Inline as inlineAlias, value } from 'c';",
+    "import { plain as normalAlias } from 'd';",
+    "import type { Lost } from 'missing';",
+  ].join('\n'), (specifier) => specifier === 'missing' ? undefined : `src/${specifier}.ts`);
+
+  assert.deepEqual([...imports], [
+    ['Main', { target: 'src/a.ts', imported: 'default', typeOnly: true }],
+    ['clauseAlias', { target: 'src/b.ts', imported: 'original', typeOnly: true }],
+    ['inlineAlias', { target: 'src/c.ts', imported: 'Inline', typeOnly: true }],
+    ['value', { target: 'src/c.ts', imported: 'value' }],
+    ['normalAlias', { target: 'src/d.ts', imported: 'plain' }],
+  ]);
+  assert.deepEqual(calls.map(({ specifier, wholeFile }) => [specifier, wholeFile]), [
+    ['a', false], ['b', false], ['c', false], ['d', false], ['missing', false],
+  ]);
+});

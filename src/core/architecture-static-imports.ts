@@ -12,7 +12,7 @@ export function collectStaticImport(
     const { bindings, wholeFile } = importBindings(sourceFile, statement.importClause, statement.importClause?.isTypeOnly === true);
     const target = addDependency(statement.moduleSpecifier.text, statement, bindings, wholeFile);
     if (target !== undefined) {
-      for (const bound of bindings) imports.set(bound.local, { target, imported: bound.imported });
+      for (const bound of bindings) imports.set(bound.local, { target, imported: bound.imported, ...(bound.typeOnly ? { typeOnly: true } : {}) });
     }
   } else if (ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
     && ts.isStringLiteral(statement.moduleReference.expression)) {
