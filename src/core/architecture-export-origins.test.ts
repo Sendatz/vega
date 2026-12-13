@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { bindExport, type ExplicitBinding, type ImportSource } from './architecture-export-identity.js';
+import { competingOrigin, exportOrigins } from './architecture-export-origins.js';
+
+interface Entry {
+  readonly kind: 'local' | 'namespace';
+  readonly from?: ImportSource;
+  readonly local?: string;
+  readonly typeOnlyName?: string;
+}
+
+interface Module {
+  readonly exports?: Array<[string, Entry]>;
+  readonly imports?: Array<[string, ImportSource]>;
+  readonly stars?: string[];
+  readonly bindings?: Array<[string, ExplicitBinding]>;
+}
+
+function graph(modules: Record<string, Module>) {
+  return new Map(Object.entries(modules).map(([file, module]) => {
+    const facts = {
+      exports: new Map(module.exports),
+      imports: new Map(module.imports),
+      bindings: new Map<string, ExplicitBinding[]>(),
+      stars: module.stars ?? [],
+    };
+    for (const [name, bound] of module.bindings ?? []) bindExport(facts, name, bound);
+    return [file, facts] as const;
+  }));
+}
+
+const declared: Module = { exports: [['value', { kind: 'local' }]] };
+
+test('a local export and a namespace export originate where they are declared', () => {
+  const facts = graph({
+    a: { exports: [['value', { kind: 'local', local: 'inner' }], ['space', { kind: 'namespace' }]] },
+  });
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set(['a\0local\0inner']));
+  assert.deepEqual(exportOrigins(facts, 'a', 'space', false), new Set(['a\0namespace\0space']));
+});
+
+test('an imported local follows its import and an explicit source wins over it', () => {
+  const facts = graph({
+    a: {
+      exports: [
+        ['imported', { kind: 'local', local: 'alias' }],
+        ['explicit', { kind: 'local', local: 'alias', from: { target: 'c', imported: 'value' } }],
+      ],
+      imports: [['alias', { target: 'b', imported: 'value' }]],
+    },
+    b: declared,
+    c: declared,
+  });
+  assert.deepEqual(exportOrigins(facts, 'a', 'imported', false), new Set(['b\0local\0value']));
+  assert.deepEqual(exportOrigins(facts, 'a', 'explicit', false), new Set(['c\0local\0value']));
+});
+
+test('the type-only name identifies an export in type-only mode alone', () => {
+  const facts = graph({
+    a: {
+      exports: [
+        ['default', { kind: 'local', typeOnlyName: 'Shape' }],
+        ['value', { kind: 'local', local: 'inner', typeOnlyName: 'Shape' }],
+      ],
+    },
+  });
+  assert.deepEqual(exportOrigins(facts, 'a', 'default', true), new Set(['a\0local\0Shape']));
+  assert.deepEqual(exportOrigins(facts, 'a', 'default', false), new Set(['a\0local\0default']));
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', true), new Set(['a\0local\0inner']));
+});
+
+test('competing bindings replace the export origin', () => {
+  const facts = graph({
+    a: { ...declared, bindings: [['value', 'first'], ['value', 'second']] },
+    barrel: { stars: ['a'] },
+  });
+  assert.equal(competingOrigin, 'competing');
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set([competingOrigin]));
+  assert.deepEqual(exportOrigins(facts, 'barrel', 'value', false), new Set([competingOrigin]));
+});
+
+test('two stars reaching one declaration give one origin', () => {
+  const reexport: Module = { exports: [['value', { kind: 'local', from: { target: 'd', imported: 'value' } }]] };
+  const facts = graph({ a: { stars: ['b', 'c'] }, b: reexport, c: reexport, d: declared });
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set(['d\0local\0value']));
+});
+
+test('two stars reaching different declarations give both origins', () => {
+  const facts = graph({ a: { stars: ['b', 'c'] }, b: declared, c: declared });
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set(['b\0local\0value', 'c\0local\0value']));
+});
+
+test('a star does not supply a default export', () => {
+  const facts = graph({ a: { stars: ['b'] }, b: { exports: [['default', { kind: 'local' }]] } });
+  assert.deepEqual(exportOrigins(facts, 'a', 'default', false), new Set());
+});
+
+test('a missing target supplies no origin', () => {
+  const facts = graph({
+    a: { exports: [['value', { kind: 'local', from: { target: 'gone', imported: 'value' } }]], stars: ['b'] },
+    b: { stars: ['gone'] },
+  });
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set());
+  assert.deepEqual(exportOrigins(facts, 'a', 'other', false), new Set());
+});
+
+test('a star cycle still reaches the declaration outside it', () => {
+  const facts = graph({ a: { stars: ['b'] }, b: { stars: ['a', 'c'] }, c: declared });
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set(['c\0local\0value']));
+  assert.deepEqual(exportOrigins(facts, 'a', 'absent', false), new Set());
+});
