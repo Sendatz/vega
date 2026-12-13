@@ -11,7 +11,7 @@ A snapshot is a map from a repository-relative path with `/` separators to the t
 1. [`collectSnapshotFacts`](../../src/core/architecture-facts.ts) keeps paths ending in `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` or `.cjs`, then sorts them.
 2. It parses each file and records exports, imports, dependencies, function shapes and state candidates.
 3. The [snapshot resolver](../../src/core/snapshot-resolver.ts) resolves relative specifiers against the paths in the map. Package names and path aliases create no dependency.
-4. The caller passes these facts to the analyses it needs. No single function in the repository runs all of them.
+4. The caller passes these facts to the analyses it needs.
 
 | Module | What it produces |
 | --- | --- |
@@ -23,8 +23,6 @@ A snapshot is a map from a repository-relative path with `/` separators to the t
 | [`architecture-state.ts`](../../src/core/architecture-state.ts) | Proposals for lifecycle booleans that can contradict each other |
 | [`architecture-module-summary.ts`](../../src/core/architecture-module-summary.ts) | File, export and dependency totals for each module |
 | [`architecture-report.ts`](../../src/core/architecture-report.ts) | One report assembled from results the caller supplies |
-
-The report has a `migrationPreview` field and findings have an `architecture/retired-import` rule ID. No production function builds either a migration edit or a retired import finding.
 
 ## Deterministic ordering
 
@@ -46,22 +44,29 @@ Findings carry an `introduced` flag that a caller could use to decide what block
 
 [`suppliesReplacement`](../../src/core/architecture-export-origins.ts) checks whether a module supplies a replacement name from exactly one origin. A caller can ask for a runtime value or for a type.
 
-A request for a runtime value rejects these forms.
+A request for a runtime value rejects these two cases.
 
-- A name declared with `export interface` or `export type Name = ...`, unless the file also exports a value with that name
-- A name that a file imports with `import type` or an inline `type` modifier and then exports
+- A name the module declares directly with `export interface` or `export type Name = ...`, when the module does not also export a value under that name
+- A named or default type-only import that resolves to a file in the snapshot and that the module exports by name, as in `export { Name }`
 
-It still accepts these forms, although none of them supplies a runtime value through that export.
+The second case does not cover namespace imports.
 
-- `export type { name } from './module'` and `export { type name } from './module'`
-- `export type * from './module'` and `export type * as ns from './module'`
-- A local `export type { name }`, unless `name` comes from a type-only import
-- A local `export { Shape }` where `Shape` is only an interface or type alias
-- `export default interface Shape {}` and `export default Shape` where `Shape` is a type
+Re-export syntax alone does not prove that a runtime value is available. The analysis follows a resolved name towards its origin, so what the origin declares matters. These two names share one ordinary re-export.
 
-Do not treat an accepted runtime replacement as proof that the value exists. Compile the result before relying on it.
+```ts
+// shapes.ts
+export interface Shape {}
+export class Circle {}
 
-Other analyses do not separate types from values. A type-only import creates a dependency, so it can produce a forbidden edge finding, and it counts as a reference to an export.
+// index.ts
+export { Shape, Circle } from './shapes';
+```
+
+A request for a runtime value from `index.ts` rejects `Shape` and accepts `Circle`.
+
+The analysis is not a type checker, and default exports and namespaces show its limits. For example, `export default Shape` can be accepted when `Shape` is only a type, and so can a namespace over a module that holds only types. Other default or namespace forms can give a different result. Compile the changed code before relying on an accepted name.
+
+A type-only import still creates a dependency, so it can produce a forbidden edge finding and it counts as a reference to an export.
 
 ## In-memory example
 
