@@ -24,6 +24,18 @@
         "src/core/upgrade-apply.ts"
       ],
       "syncedCommitSha": "6c4e2a305cb036c1f4c3c296abd333db5df35226"
+    },
+    {
+      "id": "automation-hold",
+      "file": "automation-hold.qnt",
+      "main": "AutomationHold",
+      "invariant": "safetyInvariant",
+      "witnessTest": "delayedResolutionWitnessTest",
+      "bounds": "8",
+      "coveredFiles": [
+        "src/core/automation-hold.ts"
+      ],
+      "syncedCommitSha": "eb596c05f438cefda90af7da2ac9bd49658e60e6"
     }
   ]
 }
