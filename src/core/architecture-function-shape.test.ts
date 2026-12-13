@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import ts from 'typescript';
+import { functionShape, type FunctionShape } from './architecture-function-shape.js';
+
+function parse(source: string): ts.SourceFile {
+  return ts.createSourceFile('subject.ts', source, ts.ScriptTarget.Latest, true);
+}
+
+function shapes(source: string): FunctionShape[] {
+  const sourceFile = parse(source);
+  const found: FunctionShape[] = [];
+  const visit = (node: ts.Node): void => {
+    const shape = functionShape('src/subject.ts', sourceFile, node);
+    if (shape !== undefined) found.push(shape);
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+function only(source: string): FunctionShape {
+  const [shape, ...rest] = shapes(source);
+  assert.ok(shape !== undefined, source);
+  assert.equal(rest.length, 0, source);
+  return shape;
+}
+
+function size(node: ts.Node): number {
+  let count = 1;
+  ts.forEachChild(node, (child) => { count += size(child); });
+  return count;
+}
+
+const body = `{
+  const total = items.reduce((sum, item) => sum + item.price * item.count, 0);
+  const tax = total * rate;
+  return { total, tax, due: total + tax + 5 };
+}`;
+
+test('a body one node below the threshold has no shape and a body at it does', () => {
+  for (const [elements, nodes] of [['a, '.repeat(36), 39], ['a, '.repeat(37), 40]] as const) {
+    const source = `function f() { [${elements}]; }`;
+    const statement = parse(source).statements[0];
+    assert.ok(statement !== undefined && ts.isFunctionDeclaration(statement) && statement.body !== undefined);
+    assert.equal(size(statement.body), nodes);
+    assert.equal(shapes(source).length, nodes >= 40 ? 1 : 0);
+  }
+});
+
+test('named functions, methods, arrows and function expressions are shaped with their coordinates', () => {
+  const cases = [
+    { source: `\nexport function invoice(items, rate) ${body}`, name: 'invoice', line: 2, column: 1 },
+    { source: `class Cart {\n  invoice(items, rate) ${body}\n}`, name: 'invoice', line: 2, column: 3 },
+    { source: `class Cart {\n  'invoice'(items, rate) ${body}\n}`, name: 'invoice', line: 2, column: 3 },
+    { source: `const invoice = (items, rate) => ${body};`, name: 'invoice', line: 1, column: 7 },
+    { source: `const invoice = function (items, rate) ${body};`, name: 'invoice', line: 1, column: 7 },
+  ];
+  const expected = only(`function invoice(items, rate) ${body}`).hash;
+  assert.match(expected, /^[0-9a-f]{16}$/);
+  for (const { source, ...location } of cases) {
+    assert.deepEqual(only(source), { file: 'src/subject.ts', ...location, hash: expected }, source);
+  }
+});
+
+test('positional parameter renames and formatting keep the hash', () => {
+  const original = only(`function invoice(items, rate) ${body}`).hash;
+  const renamed = body.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
+  assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original);
+  assert.equal(only(`function invoice(items, rate) ${body.replace(/\s+/g, ' ')}`).hash, original);
+  assert.equal(only(`function invoice(items, rate) ${body.replace(/;\n/g, '; // note\n\n')}`).hash, original);
+});
+
+test('a changed numeric literal or swapped parameter order changes the hash', () => {
+  const original = only(`function invoice(items, rate) ${body}`).hash;
+  assert.notEqual(only(`function invoice(items, rate) ${body.replace('tax + 5', 'tax + 6')}`).hash, original);
+  assert.notEqual(only(`function invoice(rate, items) ${body}`).hash, original);
+});
+
+test('the hash is syntactic, so renamed locals differ although behavior does not', () => {
+  const original = only(`function invoice(items, rate) ${body}`).hash;
+  const renamedLocal = body.replace(/\btax\b/g, 'duty').replace('{ total, duty,', '{ total, tax: duty,');
+  assert.notEqual(only(`function invoice(items, rate) ${renamedLocal}`).hash, original);
+});
+
+test('bodyless and unsupported nodes have no shape', () => {
+  const long = `items: { price: number; count: number }[], rate: number`;
+  for (const source of [
+    `declare function invoice(${long}): { total: number; tax: number; due: number };`,
+    `abstract class Cart { abstract invoice(${long}): { total: number; tax: number; due: number }; }`,
+    `interface Cart { invoice(${long}): { total: number; tax: number; due: number } }`,
+    `export default function (items, rate) ${body}`,
+    `class Cart { constructor(items, rate) ${body} }`,
+    `class Cart { get invoice() ${body} }`,
+    `class Cart { invoice = (items, rate) => ${body}; }`,
+    `class Cart { [invoice](items, rate) ${body} }`,
+    `register((items, rate) => ${body});`,
+    `const { invoice } = (items, rate) => ${body};`,
+  ]) assert.deepEqual(shapes(source), [], source);
+});
