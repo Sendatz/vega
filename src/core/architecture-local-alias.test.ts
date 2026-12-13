@@ -32,6 +32,16 @@ test('a local interface or type alias exported by name supplies only a type', ()
   }
 });
 
+test('a local interface or type alias exported as default supplies only a type', () => {
+  for (const form of declarationForms) {
+    assertBothOrders(form, 'export { Local as default };', typeSupplyOnly, 'default');
+  }
+});
+
+test('a local class exported as default supplies a value and a type', () => {
+  assertBothOrders('class Local {}', 'export { Local as default };', bothSupplies, 'default');
+});
+
 test('repeated local type declarations still supply only a type', () => {
   for (const declarations of [
     'interface Local { a: string }\ninterface Local { b: string }',
