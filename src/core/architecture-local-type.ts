@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { sharesNameWithValue } from './architecture-value-names.js';
+import { namesCompetingWithTypes, sharesNameWithValue } from './architecture-value-names.js';
 
 export function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
   return ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((modifier) => modifier.kind === kind) ?? false);
@@ -21,9 +21,10 @@ export function localTypeName(sourceFile: ts.SourceFile, expression: ts.Expressi
 }
 
 export function localTypeOnlyNames(sourceFile: ts.SourceFile): ReadonlySet<string> {
+  const valueNames = namesCompetingWithTypes(sourceFile);
   return new Set(sourceFile.statements
     .filter((statement): statement is ts.InterfaceDeclaration | ts.TypeAliasDeclaration =>
       ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement))
-    .filter((declaration) => !sharesNameWithValue(declaration))
-    .map((declaration) => declaration.name.text));
+    .map((declaration) => declaration.name.text)
+    .filter((name) => !valueNames.has(name)));
 }

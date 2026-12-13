@@ -145,3 +145,21 @@ test('names from one source file do not leak into another', () => {
   assert.deepEqual(localTypeOnlyNames(second), new Set(['B']));
   assert.deepEqual(localTypeOnlyNames(first), new Set(['A', 'Shared']));
 });
+
+function statementReads(size: number): number {
+  const sourceFile = parse(Array.from({ length: size }, (_, index) => `interface I${index} {}`).join('\n'));
+  let reads = 0;
+  const statements = new Proxy(sourceFile.statements, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) reads += 1;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  Object.defineProperty(sourceFile, 'statements', { value: statements });
+  assert.equal(localTypeOnlyNames(sourceFile).size, size);
+  return reads;
+}
+
+test('each statement is read a constant number of times however many types there are', () => {
+  assert.equal(statementReads(800) / 800, statementReads(100) / 100);
+});
