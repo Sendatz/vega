@@ -276,9 +276,13 @@ export async function runTsJsDepcruise(options: TsJsCheckOptions): Promise<RawCh
     if (options.trustStatus !== 'trusted') {
       throw new Error(`${config} requires repository trust. Review the repository and run svega trust approve.`);
     }
-    const entrypoint = 'dependency-cruiser/bin/dependency-cruise.mjs';
-    const depcruise = resolveEntrypoint(createRequire(join(root, 'package.json')), entrypoint)
-      ?? resolveEntrypoint(requireSvega, entrypoint);
+    const requireTarget = createRequire(join(root, 'package.json'));
+    const legacyEntrypoint = 'dependency-cruiser/bin/dependency-cruise.mjs';
+    const renamedEntrypoint = 'dependency-cruiser/bin/dependency-cruiser.mjs';
+    const depcruise = resolveEntrypoint(requireTarget, legacyEntrypoint)
+      ?? resolveEntrypoint(requireTarget, renamedEntrypoint)
+      ?? resolveEntrypoint(requireSvega, legacyEntrypoint)
+      ?? resolveEntrypoint(requireSvega, renamedEntrypoint);
     if (depcruise === undefined) throw new Error('dependency-cruiser was not found.');
     const targets = workspaceDirectories(root, [...options.profile.workspaceRoots, 'src']);
     const args = [depcruise, '--config', config, '--output-type', 'json', '--no-cache', '--',

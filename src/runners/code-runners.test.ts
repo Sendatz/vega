@@ -276,20 +276,22 @@ test('dependency-cruiser keeps its cache out of the worktree when the config req
   assert.deepEqual((await readdir(root)).sort(), ['.dependency-cruiser.js', 'src']);
 });
 
-test('dependency-cruiser accepts structured module reports from a local JavaScript entrypoint', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, '.dependency-cruiser.cjs', 'module.exports = {};');
-  await put(root, 'node_modules/dependency-cruiser/package.json', '{"exports": {}}');
-  await put(root, 'node_modules/dependency-cruiser/bin/dependency-cruise.mjs', `
+for (const bin of ['dependency-cruise.mjs', 'dependency-cruiser.mjs']) {
+  test(`dependency-cruiser accepts structured module reports from a local ${bin} entrypoint`, async (context) => {
+    const options = await fixture(context);
+    const root = options.profile.worktreeRoot;
+    await put(root, '.dependency-cruiser.cjs', 'module.exports = {};');
+    await put(root, 'node_modules/dependency-cruiser/package.json', '{"exports": {}}');
+    await put(root, `node_modules/dependency-cruiser/bin/${bin}`, `
 process.stdout.write('{"modules":[{"source":"app.js","dependencies":[{"resolved":"shared.js","rules":[{"name":"layers","severity":"error"}]}]}]}');
 process.exitCode = 1;
-`);
-  const result = await runTsJsDepcruise({ ...options, trustStatus: 'trusted' });
-  assert.ok(result);
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['app.js', 'layers']]);
-});
+  `);
+    const result = await runTsJsDepcruise({ ...options, trustStatus: 'trusted' });
+    assert.ok(result);
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['app.js', 'layers']]);
+  });
+}
 
 test('strict policy scans configured workspace directories for both rules', async (context) => {
   const options = await fixture(context);
