@@ -1,6 +1,7 @@
 import type { Dependency } from './architecture-dependency.js';
 import { resolveExportChain } from './architecture-export-chain.js';
 import type { ExportEntry } from './architecture-export-record.js';
+import { isArchitectureTestPath } from './architecture-paths.js';
 import type { ArchitectureProposal } from './architecture-state.js';
 
 interface FileFacts {
@@ -8,8 +9,6 @@ interface FileFacts {
   readonly stars: readonly string[];
   readonly dependencies: readonly Dependency[];
 }
-
-const testFilePattern = /(?:\.(?:test|spec)\.[^/]+$|(?:^|\/)__tests__\/)/;
 
 export function referencedExports(facts: ReadonlyMap<string, FileFacts>): { names: Set<string>; files: Set<string> } {
   const names = new Set<string>();
@@ -31,7 +30,7 @@ export function unreferencedExportProposals(facts: ReadonlyMap<string, FileFacts
   const referenced = referencedExports(facts);
   const proposals: ArchitectureProposal[] = [];
   for (const [file, fileFacts] of facts) {
-    if (testFilePattern.test(file) || referenced.files.has(file)) continue;
+    if (isArchitectureTestPath(file) || referenced.files.has(file)) continue;
     for (const entry of fileFacts.exports.values()) {
       if (entry.from !== undefined || referenced.names.has(`${file}\0${entry.name}`)) continue;
       proposals.push({

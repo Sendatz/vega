@@ -1,7 +1,6 @@
 import type { FunctionShape } from './architecture-function-shape.js';
+import { isArchitectureTestPath } from './architecture-paths.js';
 import type { ArchitectureProposal } from './architecture-state.js';
-
-const testFilePattern = /(?:\.(?:test|spec)\.[^/]+$|(?:^|\/)__tests__\/)/;
 
 interface FileFacts {
   readonly functions: readonly FunctionShape[];
@@ -10,7 +9,7 @@ interface FileFacts {
 export function duplicateFunctionProposals(facts: ReadonlyMap<string, FileFacts>): ArchitectureProposal[] {
   const groups = new Map<string, FunctionShape[]>();
   for (const [file, fileFacts] of facts) {
-    if (testFilePattern.test(file)) continue;
+    if (isArchitectureTestPath(file)) continue;
     for (const shape of fileFacts.functions) {
       const group = groups.get(shape.hash);
       if (group === undefined) groups.set(shape.hash, [shape]);
