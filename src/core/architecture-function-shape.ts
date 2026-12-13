@@ -19,7 +19,8 @@ function serializeShape(node: ts.Node, parameters: ReadonlyMap<string, number>):
   if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return `L:${node.text}`;
   const children: string[] = [];
   ts.forEachChild(node, (child) => { children.push(serializeShape(child, parameters)); });
-  return `${node.kind}(${children.join(',')})`;
+  const operator = ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node) ? `:${node.operator}` : '';
+  return `${node.kind}${operator}(${children.join(',')})`;
 }
 
 function countNodes(node: ts.Node): number {

@@ -98,3 +98,32 @@ test('bodyless and unsupported nodes have no shape', () => {
     `const { invoice } = (items, rate) => ${body};`,
   ]) assert.deepEqual(shapes(source), [], source);
 });
+
+function updateBody(statement: string): string {
+  return `{
+  let x = items.length;
+  const total = items.reduce((sum, item) => sum + item.price * item.count, 0);
+  ${statement};
+  return { total, x, due: total + x * rate + 5 };
+}`;
+}
+
+function updateHash(statement: string): string {
+  return only(`function invoice(items, rate) ${updateBody(statement)}`).hash;
+}
+
+for (const [left, right] of [['-x', '!x'], ['++x', '--x'], ['x++', 'x--'], ['++x', 'x++'], ['--x', 'x--']] as const) {
+  test(`${left} and ${right} have different hashes`, () => {
+    assert.notEqual(updateHash(left), updateHash(right));
+  });
+}
+
+test('positional parameter renames and formatting keep the hash of unary operations', () => {
+  for (const statement of ['-rate', '!rate', '++rate', 'rate--']) {
+    const original = updateHash(statement);
+    const renamed = updateBody(statement).replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
+    assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original, statement);
+    const reformatted = updateBody(statement).replace(/\s+/g, ' ').replace(/; /g, '; /* note */ ');
+    assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original, statement);
+  }
+});
