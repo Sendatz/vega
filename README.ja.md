@@ -239,6 +239,7 @@ svega task status
 ## 関連ドキュメント
 
 - [アーキテクチャ概要（英語）](docs/architecture/inverted-pyramid-redesign.md)
+- [アーキテクチャ解析の開発者向けガイド（英語）](docs/architecture/analysis.md)
 - [セキュリティポリシーと脆弱性の非公開報告（英語）](SECURITY.md)
 - [コントリビューションガイド（英語）](CONTRIBUTING.md)
 - [変更履歴（英語）](CHANGELOG.md)
