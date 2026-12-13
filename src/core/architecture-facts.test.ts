@@ -128,7 +128,10 @@ test('each call returns its own seven collections', () => {
     for (const key of Object.keys(empty) as (keyof FileFacts)[]) assert.notEqual(facts[key], first[key], key);
   }
   assert.deepEqual(
-    Object.values(first).map((value: FileFacts[keyof FileFacts]) => Array.isArray(value) ? value.length : value.size),
+    Object.values(first).map((value: FileFacts[keyof FileFacts]) => {
+      assert.ok(value !== undefined);
+      return Array.isArray(value) ? value.length : value.size;
+    }),
     [2, 2, 1, 1, 2, 1, 1],
   );
 });

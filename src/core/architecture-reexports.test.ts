@@ -116,3 +116,57 @@ test('unresolved named re-exports retain explicit bindings without exporting', (
   ]);
   assert.deepEqual(facts.stars, []);
 });
+
+function collectModule(text: string): Facts {
+  const sourceFile = ts.createSourceFile('sample.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const facts: Facts = { bindings: new Map(), imports: new Map(), stars: [] };
+  for (const statement of sourceFile.statements) {
+    assert.ok(ts.isExportDeclaration(statement));
+    collectExportDeclaration(sourceFile, statement, facts, () => {}, (specifier) =>
+      specifier === 'missing' ? undefined : `/${specifier}.ts`);
+  }
+  return facts;
+}
+
+for (const [order, text, typeOnlyIndex] of [
+  ['type-only first', "export type * from 'm'; export * from 'm';", 0],
+  ['type-only second', "export * from 'm'; export type * from 'm';", 1],
+] as const) {
+  test(`same-target stars with the ${order} mark only the type-only position`, () => {
+    const facts = collectModule(text);
+    assert.deepEqual(facts.stars, ['/m.ts', '/m.ts']);
+    assert.deepEqual(facts.typeOnlyStarIndices, new Set([typeOnlyIndex]));
+  });
+}
+
+test('type-only star indices follow the order of resolved stars', () => {
+  const facts = collectModule(`
+    export type * from 'missing';
+    export type * from 'a';
+    export * from 'b';
+    export * from 'missing';
+    export type * from 'c';
+  `);
+  assert.deepEqual(facts.stars, ['/a.ts', '/b.ts', '/c.ts']);
+  assert.deepEqual(facts.typeOnlyStarIndices, new Set([0, 2]));
+});
+
+for (const [kind, text, stars] of [
+  ['an unresolved type-only star', "export type * from 'missing';", []],
+  ['a type-only namespace re-export', "export type * as all from 'm';", []],
+  ['type-only named re-exports', "export type { A } from 'm'; export { type B } from 'm';", []],
+  ['normal stars', "export * from 'a'; export * from 'b'; export * from 'a';", ['/a.ts', '/b.ts', '/a.ts']],
+] as const) {
+  test(`${kind} adds no type-only star property`, () => {
+    const facts = collectModule(text);
+    assert.deepEqual(facts.stars, stars);
+    assert.equal(Object.hasOwn(facts, 'typeOnlyStarIndices'), false);
+  });
+}
+
+test('type-only star indices are not shared between modules', () => {
+  const first = collectModule("export type * from 'a';");
+  const second = collectModule("export * from 'a'; export type * from 'b';");
+  assert.deepEqual(first.typeOnlyStarIndices, new Set([0]));
+  assert.deepEqual(second.typeOnlyStarIndices, new Set([1]));
+});
