@@ -147,3 +147,29 @@ test('positional parameter renames keep the hash of numeric and string literals'
     );
   }
 });
+
+function literalHash(literal: string): string {
+  return only(`function invoice(items, rate) ${body.replace('tax + 5', `tax + ${literal}`)}`).hash;
+}
+
+test('different bigint literals have different hashes', () => {
+  assert.notEqual(literalHash('1n'), literalHash('2n'));
+});
+
+test('a bigint literal differs from a numeric and a string literal', () => {
+  assert.notEqual(literalHash('1n'), literalHash('1'));
+  assert.notEqual(literalHash('1n'), literalHash(`'1n'`));
+});
+
+test('bigint literals beyond safe integer precision that differ by one have different hashes', () => {
+  assert.notEqual(literalHash('9007199254740992n'), literalHash('9007199254740993n'));
+});
+
+test('positional parameter renames and formatting keep the hash of bigint literals', () => {
+  const changed = body.replace('tax + 5', 'tax + 1n');
+  const original = only(`function invoice(items, rate) ${changed}`).hash;
+  const renamed = changed.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
+  assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original);
+  const reformatted = changed.replace(/\s+/g, ' ').replace(/; /g, '; /* note */ ');
+  assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original);
+});

@@ -18,6 +18,7 @@ function serializeShape(node: ts.Node, parameters: ReadonlyMap<string, number>):
   }
   if (ts.isStringLiteralLike(node)) return `L:${node.text}`;
   if (ts.isNumericLiteral(node)) return `N:${node.text}`;
+  if (ts.isBigIntLiteral(node)) return `B:${node.text}`;
   const children: string[] = [];
   ts.forEachChild(node, (child) => { children.push(serializeShape(child, parameters)); });
   const operator = ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node) ? `:${node.operator}` : '';
