@@ -209,3 +209,47 @@ test('positional parameter renames and formatting keep the hash of regular expre
     .replace(/;\n/g, '; // note\n\n');
   assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original);
 });
+
+for (const [position, left, right] of [
+  ['head', '`a${rate}m${total}z`', '`b${rate}m${total}z`'],
+  ['middle', '`a${rate}m${total}z`', '`a${rate}n${total}z`'],
+  ['tail', '`a${rate}m${total}z`', '`a${rate}m${total}y`'],
+] as const) {
+  test(`templates that differ only in ${position} text have different hashes`, () => {
+    assertDistinct(left, right);
+  });
+}
+
+test('internal whitespace in interpolated template text changes the hash', () => {
+  assertDistinct('`a b${rate}`', '`a  b${rate}`');
+  assertDistinct('`${rate} b ${total}`', '`${rate}  b ${total}`');
+  assertDistinct('`${rate}a b`', '`${rate}a  b`');
+});
+
+test('tagged templates that differ only in escape spelling have different hashes', () => {
+  assertDistinct('tag`\\u0041${rate}`', 'tag`A${rate}`');
+  assertDistinct('tag`${rate}\\u0041${total}`', 'tag`${rate}A${total}`');
+  assertDistinct('tag`${rate}\\u0041`', 'tag`${rate}A`');
+});
+
+test('a changed template substitution changes the hash', () => {
+  assertDistinct('`a${rate}z`', '`a${total}z`');
+  assertDistinct('`a${rate + 1}z`', '`a${rate + 2}z`');
+});
+
+test('positional parameter renames and formatting keep the hash of interpolated templates', () => {
+  const changed = body.replace('tax + 5', 'tax + `a ${rate}  b ${items.length} c`');
+  const original = only(`function invoice(items, rate) ${changed}`).hash;
+  assert.match(original, /^[0-9a-f]{16}$/);
+  const renamed = changed.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
+  assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original);
+  const reformatted = changed
+    .replace('tax + `', 'tax +\n    /* note */\n    `')
+    .replace('${rate}', '${\n      rate /* note */\n    }')
+    .replace(/;\n/g, '; // note\n\n');
+  assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original);
+});
+
+test('a template without substitutions keeps the hash of the same string', () => {
+  assert.equal(literalHash('`ab`'), literalHash(`'ab'`));
+});

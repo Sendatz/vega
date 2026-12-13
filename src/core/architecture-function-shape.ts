@@ -17,6 +17,9 @@ function serializeShape(node: ts.Node, parameters: ReadonlyMap<string, number>):
     return position === undefined ? `I:${node.text}` : `P${position}`;
   }
   if (ts.isStringLiteralLike(node)) return `L:${node.text}`;
+  if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+    return `${node.kind}:${JSON.stringify(node.rawText ?? node.text)}`;
+  }
   if (ts.isNumericLiteral(node)) return `N:${node.text}`;
   if (ts.isBigIntLiteral(node)) return `B:${node.text}`;
   if (ts.isRegularExpressionLiteral(node)) return `R:${node.text}`;
