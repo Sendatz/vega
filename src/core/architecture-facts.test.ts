@@ -35,7 +35,7 @@ test('a tsx file with JSX fills imports, dependencies, exports, functions and st
     { specifier: './lazy', target: 'src/lazy.ts', line: 3, column: 47, wholeFile: true },
   ]);
   assert.deepEqual([...facts.exports.values()], [
-    { name: 'Request', kind: 'local', line: 2, column: 18 },
+    { name: 'Request', kind: 'local', line: 2, column: 18, typeOnly: true },
     { name: 'View', kind: 'local', line: 3, column: 14 },
     { name: 'large', kind: 'local', line: 4, column: 17 },
   ]);
