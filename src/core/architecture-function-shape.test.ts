@@ -127,3 +127,23 @@ test('positional parameter renames and formatting keep the hash of unary operati
     assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original, statement);
   }
 });
+
+test('a numeric literal and a string literal with the same text have different hashes', () => {
+  const hash = (literal: string): string =>
+    only(`function invoice(items, rate) ${body.replace('tax + 5', `tax + ${literal}`)}`).hash;
+  assert.notEqual(hash('1'), hash(`'1'`));
+  assert.equal(hash(`'1'`), hash(`"1"`));
+  assert.equal(hash('1'), hash('1.0'));
+});
+
+test('positional parameter renames keep the hash of numeric and string literals', () => {
+  for (const literal of ['1', `'1'`]) {
+    const changed = body.replace('tax + 5', `tax + ${literal}`);
+    const renamed = changed.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
+    assert.equal(
+      only(`function other(lines, percent) ${renamed}`).hash,
+      only(`function invoice(items, rate) ${changed}`).hash,
+      literal,
+    );
+  }
+});
