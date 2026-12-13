@@ -5,7 +5,7 @@ import { bindExport, type ImportSource } from './architecture-export-identity.js
 export function collectExportDeclaration(
   sourceFile: ts.SourceFile,
   statement: ts.ExportDeclaration,
-  facts: Parameters<typeof bindExport>[0] & { readonly stars: string[] },
+  facts: Parameters<typeof bindExport>[0] & { readonly stars: string[]; typeOnlyStarIndices?: Set<number> },
   addExport: (name: string, node: ts.Node, from?: ImportSource, local?: string, kind?: 'local' | 'namespace') => void,
   addDependency: (specifier: string, node: ts.Node, bindings: ImportBinding[], wholeFile: boolean) => string | undefined,
 ): void {
@@ -20,7 +20,10 @@ export function collectExportDeclaration(
   }
   if (clause === undefined) {
     const target = addDependency(specifier, statement, [], true);
-    if (target !== undefined) facts.stars.push(target);
+    if (target !== undefined) {
+      if (statement.isTypeOnly) (facts.typeOnlyStarIndices ??= new Set()).add(facts.stars.length);
+      facts.stars.push(target);
+    }
   } else if (ts.isNamespaceExport(clause)) {
     addDependency(specifier, statement, [], true);
     addExport(clause.name.text, clause, undefined, undefined, 'namespace');
