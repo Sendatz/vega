@@ -173,3 +173,39 @@ test('positional parameter renames and formatting keep the hash of bigint litera
   const reformatted = changed.replace(/\s+/g, ' ').replace(/; /g, '; /* note */ ');
   assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original);
 });
+
+function assertDistinct(left: string, right: string): void {
+  const hashes = [literalHash(left), literalHash(right)] as const;
+  for (const hash of hashes) assert.match(hash, /^[0-9a-f]{16}$/);
+  assert.notEqual(hashes[0], hashes[1], `${left} ${right}`);
+}
+
+test('regular expression literals that differ only in pattern have different hashes', () => {
+  assertDistinct('/ab/g', '/cd/g');
+});
+
+test('regular expression literals that differ only in flags have different hashes', () => {
+  assertDistinct('/ab/', '/ab/g');
+  assertDistinct('/ab/g', '/ab/i');
+});
+
+test('regular expression literals with escaped slashes have different hashes', () => {
+  assertDistinct(String.raw`/a\/b/`, String.raw`/a\/c/`);
+  assertDistinct(String.raw`/a\/b/`, String.raw`/a\/b/g`);
+});
+
+test('a regular expression literal differs from a string literal with the same text', () => {
+  assertDistinct('/ab/g', `'/ab/g'`);
+});
+
+test('positional parameter renames and formatting keep the hash of regular expression literals', () => {
+  const changed = body.replace('tax + 5', String.raw`tax + /a\/b  c/gi`);
+  const original = only(`function invoice(items, rate) ${changed}`).hash;
+  assert.match(original, /^[0-9a-f]{16}$/);
+  const renamed = changed.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
+  assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original);
+  const reformatted = changed
+    .replace('tax + /', 'tax +\n    /* note */\n    /')
+    .replace(/;\n/g, '; // note\n\n');
+  assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original);
+});
