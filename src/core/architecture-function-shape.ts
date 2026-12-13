@@ -24,7 +24,11 @@ function serializeShape(node: ts.Node, parameters: ReadonlyMap<string, number>):
   if (ts.isBigIntLiteral(node)) return `B:${node.text}`;
   if (ts.isRegularExpressionLiteral(node)) return `R:${node.text}`;
   const children: string[] = [];
-  ts.forEachChild(node, (child) => { children.push(serializeShape(child, parameters)); });
+  ts.forEachChild(node, (child) => {
+    children.push(ts.isTaggedTemplateExpression(node) && child === node.template && ts.isNoSubstitutionTemplateLiteral(child)
+      ? `${child.kind}:${JSON.stringify(child.rawText ?? child.text)}`
+      : serializeShape(child, parameters));
+  });
   const operator = ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node) ? `:${node.operator}` : '';
   return `${node.kind}${operator}(${children.join(',')})`;
 }

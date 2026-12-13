@@ -253,3 +253,30 @@ test('positional parameter renames and formatting keep the hash of interpolated 
 test('a template without substitutions keeps the hash of the same string', () => {
   assert.equal(literalHash('`ab`'), literalHash(`'ab'`));
 });
+
+test('tagged templates without substitutions that differ only in escape spelling have different hashes', () => {
+  assertDistinct('tag`\\x41`', 'tag`A`');
+  assertDistinct('tag`\\u0041`', 'tag`A`');
+});
+
+test('tagged templates without substitutions keep tag and type arguments in the hash', () => {
+  assertDistinct('tag`A`', 'other`A`');
+  assertDistinct('tag<number>`A`', 'tag<string>`A`');
+});
+
+test('positional parameter renames and formatting keep the hash of tagged templates without substitutions', () => {
+  const changed = body.replace('tax + 5', 'tax + rate.tag<number>`a  \\x41`');
+  const original = only(`function invoice(items, rate) ${changed}`).hash;
+  assert.equal(only(`function invoice(items, rate) ${changed}`).hash, original);
+  const renamed = changed.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
+  assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original);
+  const reformatted = changed
+    .replace('rate.tag<number>', 'rate /* note */\n    .tag< number >\n    ')
+    .replace(/;\n/g, '; // note\n\n');
+  assert.equal(only(`function invoice(items, rate) ${reformatted}`).hash, original);
+});
+
+test('an untagged template with an escape keeps the hash of the cooked string', () => {
+  assert.equal(literalHash('`\\x41`'), literalHash(`'A'`));
+  assert.equal(literalHash('tag(`\\x41`)'), literalHash(`tag('A')`));
+});
