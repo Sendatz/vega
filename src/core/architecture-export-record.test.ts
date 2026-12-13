@@ -3,7 +3,9 @@ import test from 'node:test';
 import ts from 'typescript';
 import { collectDeclaredExports } from './architecture-declared-exports.js';
 import type { ExplicitBinding, ImportSource } from './architecture-export-identity.js';
+import { suppliesReplacement } from './architecture-export-origins.js';
 import { createExportRecorder, type ExportEntry } from './architecture-export-record.js';
+import { collectSnapshotFacts } from './architecture-facts.js';
 import { collectExportDeclaration } from './architecture-reexports.js';
 
 function setup(text: string) {
@@ -178,4 +180,96 @@ test('an unrelated exported value does not affect the type-only marker', () => {
   assert.deepEqual([...exports.values()].map((entry) => [entry.name, entry.typeOnly]), [
     ['a', undefined], ['Shape', true], ['b', undefined],
   ]);
+});
+
+function supplies(barrel: string, name = 'modern'): { runtime: boolean; type: boolean } {
+  const facts = collectSnapshotFacts(new Map([
+    ['src/modern.ts', 'export class modern {}\nexport class other {}'],
+    ['src/barrel.ts', barrel],
+  ]));
+  return {
+    runtime: suppliesReplacement(facts, 'src/barrel.ts', name, false),
+    type: suppliesReplacement(facts, 'src/barrel.ts', name, true),
+  };
+}
+
+const typeSupplyOnly = { runtime: false, type: true };
+const bothSupplies = { runtime: true, type: true };
+
+test('a type-only module re-export supplies a class only as a type', () => {
+  for (const text of [
+    "export type { modern } from './modern.js';",
+    "export { type modern } from './modern.js';",
+  ]) assert.deepEqual(supplies(text), typeSupplyOnly, text);
+  for (const text of [
+    "export type { other as modern } from './modern.js';",
+    "export { type other as modern } from './modern.js';",
+  ]) assert.deepEqual(supplies(text), typeSupplyOnly, text);
+});
+
+test('a type-only local export of an imported class supplies it only as a type', () => {
+  for (const text of [
+    "import { modern } from './modern.js';\nexport type { modern };",
+    "import { modern } from './modern.js';\nexport { type modern };",
+  ]) assert.deepEqual(supplies(text), typeSupplyOnly, text);
+  for (const text of [
+    "import { modern } from './modern.js';\nexport type { modern as renamed };",
+    "import { modern } from './modern.js';\nexport { type modern as renamed };",
+  ]) assert.deepEqual(supplies(text, 'renamed'), typeSupplyOnly, text);
+});
+
+test('a type-only export of a local type alias supplies it only as a type', () => {
+  for (const text of [
+    'type Shape = number;\nexport type { Shape as modern };',
+    'type Shape = number;\nexport { type Shape as modern };',
+  ]) assert.deepEqual(supplies(text), typeSupplyOnly, text);
+});
+
+test('ordinary named exports still supply a value and a type', () => {
+  for (const text of [
+    "export { modern } from './modern.js';",
+    "export { other as modern } from './modern.js';",
+    "import { modern } from './modern.js';\nexport { modern };",
+  ]) assert.deepEqual(supplies(text), bothSupplies, text);
+});
+
+test('a type specifier does not mark its value siblings', () => {
+  for (const text of [
+    "export { type other, modern } from './modern.js';",
+    "import { modern, other } from './modern.js';\nexport { type other, modern };",
+  ]) {
+    assert.deepEqual(supplies(text), bothSupplies, text);
+    assert.deepEqual(supplies(text, 'other'), typeSupplyOnly, text);
+  }
+});
+
+test('a same-named exported value keeps a type-only specifier available as a value in either order', () => {
+  for (const text of [
+    'export const Shape = 1;\ntype Local = number;\nexport type { Local as Shape };',
+    'type Local = number;\nexport type { Local as Shape };\nexport const Shape = 1;',
+  ]) {
+    const entry = collectSnapshotFacts(new Map([['src/barrel.ts', text]])).get('src/barrel.ts')?.exports.get('Shape');
+    assert.ok(entry !== undefined, text);
+    assert.equal('typeOnly' in entry, false, text);
+  }
+});
+
+test('a type-only specifier is marked without moving its identity or position', () => {
+  const { sourceFile, facts, addExport } = setup('export type { a as b };');
+  const statement = statementAt(sourceFile, 0);
+  assert.ok(ts.isExportDeclaration(statement));
+  collectExportDeclaration(sourceFile, statement, facts, addExport, () => undefined);
+  assert.deepEqual(facts.bindings.get('b'), [{ reference: 'a' }]);
+  assert.deepStrictEqual(facts.exports.get('b'), { name: 'b', kind: 'local', line: 1, column: 15, local: 'a', typeOnly: true });
+});
+
+test('a specifier without parent pointers is read by its own modifier only', () => {
+  for (const [text, expected] of [['export { type a };', true], ['export type { a };', undefined]] as const) {
+    const sourceFile = ts.createSourceFile('subject.ts', text, ts.ScriptTarget.Latest, false);
+    const { facts } = setup(text);
+    const statement = statementAt(sourceFile, 0);
+    assert.ok(ts.isExportDeclaration(statement));
+    collectExportDeclaration(sourceFile, statement, facts, createExportRecorder(sourceFile, facts), () => undefined);
+    assert.equal(facts.exports.get('a')?.typeOnly, expected, text);
+  }
 });
