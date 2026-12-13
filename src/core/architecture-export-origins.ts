@@ -11,6 +11,7 @@ interface Entry {
 type FileFacts = Parameters<typeof hasCompetingBindings>[0] & {
   readonly exports: ReadonlyMap<string, Entry>;
   readonly stars: readonly string[];
+  readonly typeOnlyStarIndices?: ReadonlySet<number>;
 };
 
 export const competingOrigin = 'competing';
@@ -39,7 +40,8 @@ export function exportOrigins(
       : exportOrigins(facts, source.target, source.imported, typeOnly, seen);
   }
   if (name === 'default') return new Set();
-  return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, typeOnly, seen)]));
+  return new Set((fileFacts?.stars ?? []).flatMap((star, index) =>
+    !typeOnly && fileFacts?.typeOnlyStarIndices?.has(index) ? [] : [...exportOrigins(facts, star, name, typeOnly, seen)]));
 }
 
 export function suppliesReplacement(
