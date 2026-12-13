@@ -567,6 +567,19 @@ export interface GateReport {
 
 export type TestRunMode = string;
 
+export type TestExecutionStatus = 'success' | 'failure' | 'skipped' | 'unknown' | 'not-run';
+export type TestExecutionFormat = 'tap' | 'node-spec' | 'jest' | 'vitest';
+
+export interface TestExecutionEvidence {
+  readonly status: TestExecutionStatus;
+  readonly format?: TestExecutionFormat;
+  readonly total?: number;
+  readonly passed?: number;
+  readonly failed?: number;
+  readonly skipped?: number;
+  readonly cancelled?: number;
+}
+
 export interface TestRunOptions {
   readonly worktreeRoot: string;
   readonly mode: TestRunMode;
