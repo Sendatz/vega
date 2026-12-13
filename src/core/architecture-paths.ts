@@ -1,6 +1,7 @@
 import type { ArchitectureModule, ArchitecturePolicy } from './architecture-policy.js';
 
 const scriptExtensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'] as const;
+const testFilePattern = /(?:\.(?:test|spec)\.[^/]+$|(?:^|\/)__tests__\/)/;
 
 export function moduleOf(policy: ArchitecturePolicy, file: string): ArchitectureModule | undefined {
   let best: ArchitectureModule | undefined;
@@ -13,4 +14,8 @@ export function moduleOf(policy: ArchitecturePolicy, file: string): Architecture
 
 export function isArchitectureSourcePath(path: string): boolean {
   return scriptExtensions.some((extension) => path.endsWith(extension));
+}
+
+export function isArchitectureTestPath(path: string): boolean {
+  return testFilePattern.test(path);
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isArchitectureSourcePath, moduleOf } from './architecture-paths.js';
+import { isArchitectureSourcePath, isArchitectureTestPath, moduleOf } from './architecture-paths.js';
 import { parseArchitecturePolicy, type ArchitecturePolicy } from './architecture-policy.js';
 
 function policyOf(...roots: readonly string[]): ArchitecturePolicy {
@@ -61,5 +61,26 @@ test('isArchitectureSourcePath accepts every script extension', () => {
 test('isArchitectureSourcePath rejects other suffixes and uppercase extensions', () => {
   for (const path of ['src/file.ts.map', 'package.json', 'src/file.TS', 'src/ts', '']) {
     assert.equal(isArchitectureSourcePath(path), false, path);
+  }
+});
+
+test('isArchitectureTestPath accepts test and spec suffixes and __tests__ directories', () => {
+  for (const path of ['x.test.ts', 'src/ui/x.spec.tsx', 'x.test.d.ts', '__tests__/x.js', 'src/core/__tests__/x.js']) {
+    assert.equal(isArchitectureTestPath(path), true, path);
+  }
+});
+
+test('isArchitectureTestPath rejects lookalike paths, case differences and missing extensions', () => {
+  for (const path of [
+    'src/test/x.ts',
+    'x.test.ts/y.ts',
+    '__tests__x/y.ts',
+    'x.TEST.ts',
+    'x.Spec.ts',
+    '__Tests__/x.js',
+    'x.test',
+    'src/x.spec',
+  ]) {
+    assert.equal(isArchitectureTestPath(path), false, path);
   }
 });
