@@ -5,26 +5,37 @@ export function bindingNames(name: ts.BindingName): ts.Identifier[] {
   return name.elements.flatMap((element) => (ts.isOmittedExpression(element) ? [] : bindingNames(element.name)));
 }
 
-function importsName(clause: ts.ImportClause | undefined, name: string): boolean {
+function importedNames(clause: ts.ImportClause | undefined): ts.Identifier[] {
   const named = clause?.namedBindings;
-  if (clause?.name?.text === name) return true;
-  if (named === undefined) return false;
-  return ts.isNamespaceImport(named) ? named.name.text === name : named.elements.some((element) => element.name.text === name);
+  const defaultName = clause?.name === undefined ? [] : [clause.name];
+  if (named === undefined) return defaultName;
+  return [...defaultName, ...(ts.isNamespaceImport(named) ? [named.name] : named.elements.map((element) => element.name))];
 }
 
-function hoistsVar(node: ts.Node, name: string): boolean {
-  if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return false;
-  if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0
-    && node.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))) return true;
-  return ts.forEachChild(node, (child) => hoistsVar(child, name) || undefined) ?? false;
+function topLevelNames(statement: ts.Statement): (ts.Identifier | ts.StringLiteral)[] {
+  if (ts.isVariableStatement(statement)) return statement.declarationList.declarations.flatMap((variable) => bindingNames(variable.name));
+  if (ts.isImportDeclaration(statement)) return importedNames(statement.importClause);
+  const declares = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
+    || ts.isModuleDeclaration(statement) || ts.isImportEqualsDeclaration(statement);
+  return declares && statement.name !== undefined ? [statement.name] : [];
+}
+
+function addHoistedVarNames(node: ts.Node, names: Set<string>): void {
+  if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return;
+  if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+    for (const variable of node.declarations) {
+      for (const bound of bindingNames(variable.name)) names.add(bound.text);
+    }
+  }
+  ts.forEachChild(node, (child) => addHoistedVarNames(child, names));
+}
+
+export function namesCompetingWithTypes(sourceFile: ts.SourceFile): ReadonlySet<string> {
+  const names = new Set(sourceFile.statements.flatMap(topLevelNames).map((name) => name.text));
+  addHoistedVarNames(sourceFile, names);
+  return names;
 }
 
 export function sharesNameWithValue(declaration: ts.InterfaceDeclaration | ts.TypeAliasDeclaration): boolean {
-  const name = declaration.name.text;
-  return hoistsVar(declaration.getSourceFile(), name) || declaration.getSourceFile().statements.some((statement) => ts.isVariableStatement(statement)
-    ? statement.declarationList.declarations.some((variable) => bindingNames(variable.name).some((bound) => bound.text === name))
-    : ts.isImportDeclaration(statement)
-      ? importsName(statement.importClause, name)
-      : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
-        || ts.isModuleDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) && statement.name?.text === name);
+  return namesCompetingWithTypes(declaration.getSourceFile()).has(declaration.name.text);
 }

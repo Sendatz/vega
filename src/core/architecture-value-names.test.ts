@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
-import { bindingNames, sharesNameWithValue } from './architecture-value-names.js';
+import { bindingNames, namesCompetingWithTypes, sharesNameWithValue } from './architecture-value-names.js';
 
 const declarationForms = ['type T = string;', 'interface T { value: string }'] as const;
 
@@ -97,4 +97,41 @@ test('property names and different local aliases do not compete', () => {
     "import './x.js';",
     'function run(T: number) {}',
   ], false);
+});
+
+const mixedScopes = `
+import def, { other as renamed } from './a.js';
+import type * as typed from './b.js';
+import equals = require('./c.js');
+import './side.js';
+export const { key: bound, list: [, ...rest] } = source;
+declare let ambient: number;
+export default function fn(param: number) { var inFunction; }
+class Cls { static { var inStatic; } }
+enum Choice { member }
+namespace Space { export function inNamespace() {} var alsoInNamespace; }
+declare module 'quoted' { var inModule; }
+{ var hoisted; let blockLet; const blockConst = 1; class BlockClass {} function blockFunction() {} }
+for (var index = 0; ; ) { var looped; }
+for (const item of items) {}
+switch (kind) { case 1: var switched; }
+label: try { var tried; } catch (caught) { var { c: recovered } = caught; }
+const arrow = () => { var inArrow; };
+type TypeOnly = string;
+interface Shape { member: string }
+`;
+
+test('one source file yields every name that competes with a type, and no others', () => {
+  assert.deepEqual(namesCompetingWithTypes(parse(mixedScopes)), new Set([
+    'def', 'renamed', 'typed', 'equals', 'bound', 'rest', 'ambient', 'fn', 'Cls', 'Choice', 'Space', 'quoted',
+    'hoisted', 'index', 'looped', 'switched', 'tried', 'recovered', 'arrow',
+  ]));
+});
+
+test('each call returns a fresh set', () => {
+  const sourceFile = parse('const value = 1;');
+  const first = namesCompetingWithTypes(sourceFile);
+  const second = namesCompetingWithTypes(sourceFile);
+  assert.notEqual(first, second);
+  assert.deepEqual(first, second);
 });
