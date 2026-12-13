@@ -122,3 +122,60 @@ test('a repeated name keeps every binding and only the last entry', () => {
   assert.deepEqual(facts.bindings.get('a'), ['a', { reference: 'b' }]);
   assert.deepStrictEqual([...facts.exports.values()], [{ name: 'a', kind: 'local', line: 2, column: 10, local: 'b' }]);
 });
+
+function declared(text: string) {
+  const { sourceFile, facts, addExport } = setup(text);
+  for (const statement of sourceFile.statements) {
+    if (ts.canHaveModifiers(statement)
+      && ts.getModifiers(statement)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) {
+      collectDeclaredExports(statement, addExport);
+    }
+  }
+  return facts.exports;
+}
+
+test('a directly exported interface or type alias is marked type-only', () => {
+  assert.deepStrictEqual([...declared('export interface Shape {}\nexport type Name = string;').values()], [
+    { name: 'Shape', kind: 'local', line: 1, column: 18, typeOnly: true },
+    { name: 'Name', kind: 'local', line: 2, column: 13, typeOnly: true },
+  ]);
+});
+
+test('runtime declarations carry no type-only marker', () => {
+  const exports = declared(
+    'export const a = 1;\nexport function b() {}\nexport class C {}\nexport enum D {}\nexport namespace E {}',
+  );
+  assert.deepEqual([...exports.keys()], ['a', 'b', 'C', 'D', 'E']);
+  for (const entry of exports.values()) assert.equal('typeOnly' in entry, false, entry.name);
+});
+
+test('an exported value keeps a same-named type available as a value in either order', () => {
+  for (const text of [
+    'export const Shape = 1;\nexport interface Shape {}',
+    'export interface Shape {}\nexport const Shape = 1;',
+    'export const Shape = 1;\nexport type Shape = number;',
+    'export type Shape = number;\nexport const Shape = 1;',
+    'export const Shape = 1;\nexport interface Shape {}\nexport interface Shape {}',
+  ]) {
+    const entry = declared(text).get('Shape');
+    assert.ok(entry !== undefined, text);
+    assert.equal('typeOnly' in entry, false, text);
+  }
+});
+
+test('repeated interfaces stay type-only', () => {
+  assert.deepStrictEqual([...declared('export interface Shape {}\nexport interface Shape {}').values()], [
+    { name: 'Shape', kind: 'local', line: 2, column: 18, typeOnly: true },
+  ]);
+});
+
+test('an unexported local value does not remove the type-only marker', () => {
+  assert.equal(declared('const Shape = 1;\nexport interface Shape {}').get('Shape')?.typeOnly, true);
+});
+
+test('an unrelated exported value does not affect the type-only marker', () => {
+  const exports = declared('export const a = 1;\nexport interface Shape {}\nexport const b = 2;');
+  assert.deepEqual([...exports.values()].map((entry) => [entry.name, entry.typeOnly]), [
+    ['a', undefined], ['Shape', true], ['b', undefined],
+  ]);
+});
