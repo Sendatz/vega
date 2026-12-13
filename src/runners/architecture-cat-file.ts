@@ -1,0 +1,34 @@
+import { spawn } from 'node:child_process';
+
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+export function readArchitectureBatch(repoRoot: string, objects: readonly string[]): Promise<Buffer> {
+  const ids: string[] = [];
+  for (const object of objects) {
+    if (typeof object !== 'string' || !OBJECT_ID.test(object)) {
+      return Promise.reject(new Error(`Invalid git object ID: ${JSON.stringify(object)}`));
+    }
+    ids.push(object);
+  }
+  if (ids.length === 0) return Promise.resolve(Buffer.alloc(0));
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', ['cat-file', '--batch'], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks: Buffer[] = [];
+    const errors: Buffer[] = [];
+    let streamError: Error | undefined;
+    for (const stream of [child.stdin, child.stdout, child.stderr]) {
+      stream.on('error', (error) => {
+        streamError ??= error;
+      });
+    }
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => errors.push(chunk));
+    child.on('error', reject);
+    child.on('close', (code, signal) => {
+      if (code !== 0) reject(new Error(`git cat-file failed: ${Buffer.concat(errors).toString('utf8') || signal || `exit ${code}`}`));
+      else if (streamError !== undefined) reject(streamError);
+      else resolve(Buffer.concat(chunks));
+    });
+    child.stdin.end(`${ids.join('\n')}\n`);
+  });
+}
