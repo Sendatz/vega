@@ -496,6 +496,18 @@ test('nextAction asks for a fresh review instead of a merge when no verdict appl
   assert.equal(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, ctx).command, 'svega task merge task-1');
 });
 
+test('nextAction points a pinned-trunk fresh review at the latest PR base, not the recorded commit', () => {
+  const { verifiedBug } = makeItemsByStage();
+  for (const trunkRef of ['0123456789abcdef0123456789abcdef01234567', 'a'.repeat(64)]) {
+    const next = nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, {
+      svegaRoot: '/opt/svega', trunkRef, landingAction: 'blocked-no-verdict',
+    });
+    assert.equal(next.command, undefined);
+    assert.match(next.action, /fresh independent review of task-1 against the latest PR base \(/);
+    assert.ok(!next.action.includes(trunkRef));
+  }
+});
+
 test('work store validates schema, decodes legacy wire stages/reasons, resolves dual IDs, and retries locks', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'svega-work-store-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
