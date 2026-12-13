@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { ensureDir, readJsonIfExists } from './cache.js';
 
 const REASONS = ['ci', 'feature', 'release', 'missing-proof'] as const;
@@ -62,13 +62,33 @@ function corruptStore(detail: string): Error {
   return new Error(`Corrupt automation hold store: ${detail}`);
 }
 
-async function listIds(path: string): Promise<string[]> {
-  const stats = await lstat(path).catch((error: unknown) => {
+async function lstatIfExists(path: string) {
+  return lstat(path).catch((error: unknown) => {
     if (hasCode(error, 'ENOENT')) return undefined;
     throw error;
   });
-  if (stats === undefined) return [];
+}
+
+async function isStoreDirectory(path: string): Promise<boolean> {
+  // lstat follows a symlink named with a trailing separator, which resolve drops.
+  const stats = await lstatIfExists(resolve(path));
+  if (stats === undefined) return false;
   if (!stats.isDirectory()) throw corruptStore(path);
+  return true;
+}
+
+async function requireStoreDirectories(dir: string): Promise<void> {
+  for (const path of [dir, join(dir, 'holds'), join(dir, 'resolutions')]) await isStoreDirectory(path);
+}
+
+async function readStored(path: string): Promise<unknown> {
+  const stats = await lstatIfExists(path);
+  if (stats !== undefined && !stats.isFile()) throw corruptStore(path);
+  return readJsonIfExists(path);
+}
+
+async function listIds(path: string): Promise<string[]> {
+  if (!await isStoreDirectory(path)) return [];
   return (await readdir(path, { withFileTypes: true })).map((entry) => {
     const id = entry.name.replace(/\.json$/, '');
     if (entry.name !== `${id}.json` || !SHA256.test(id) || !entry.isFile()) throw corruptStore(join(path, entry.name));
@@ -82,7 +102,7 @@ function holdPath(dir: string, id: string): string {
 
 async function readHold(dir: string, id: string): Promise<AutomationHold | undefined> {
   const path = holdPath(dir, id);
-  const stored = await readJsonIfExists(path);
+  const stored = await readStored(path);
   if (stored === undefined) return undefined;
   const incident = parseIncident(stored);
   const hold = incident && toHold(incident);
@@ -114,7 +134,7 @@ function isIsoInstant(value: unknown): boolean {
 
 async function isResolved(dir: string, id: string): Promise<boolean> {
   const path = resolutionPath(dir, id);
-  const stored = await readJsonIfExists(path);
+  const stored = await readStored(path);
   if (stored === undefined) return false;
   const audit = typeof stored === 'object' && stored !== null ? stored as Record<string, unknown> : {};
   if (audit.id !== id || !isFilled(audit.operator) || !isFilled(audit.note) || !isIsoInstant(audit.resolvedAt)) {
@@ -144,6 +164,7 @@ export async function recordAutomationHold(dir: string, incident: AutomationInci
   const parsed = parseIncident(incident);
   if (parsed === undefined) throw new Error('Invalid automation incident');
   const hold = toHold(parsed);
+  await requireStoreDirectories(dir);
   await rejectOrphanedResolution(dir, hold.id);
   if (!await publish(holdPath(dir, hold.id), hold)) await requireHold(dir, hold.id);
   if (await isResolved(dir, hold.id)) throw new Error(`Automation hold already resolved: ${hold.id}`);
@@ -151,6 +172,7 @@ export async function recordAutomationHold(dir: string, incident: AutomationInci
 }
 
 export async function listAutomationHolds(dir: string): Promise<readonly AutomationHold[]> {
+  await isStoreDirectory(dir);
   // One snapshot, resolutions first: a later resolution must not hide a hold whose successor was not enumerated.
   // Each resolution is written after its hold, so this order also cannot make a concurrent writer look orphaned.
   const resolved = new Set(await listIds(join(dir, 'resolutions')));
@@ -165,6 +187,7 @@ export async function listAutomationHolds(dir: string): Promise<readonly Automat
 export async function resolveAutomationHold(dir: string, id: string, operator: string, note: string): Promise<void> {
   if (!isFilled(operator) || !isFilled(note)) throw new Error('Resolving a hold needs an operator and a note');
   if (!SHA256.test(id)) throw new Error(`No automation hold: ${id}`);
+  await requireStoreDirectories(dir);
   await requireHold(dir, id);
   const audit = { id, operator, note, resolvedAt: new Date().toISOString() };
   if (!await publish(resolutionPath(dir, id), audit)) throw new Error(`Automation hold already resolved: ${id}`);
