@@ -115,3 +115,49 @@ test('ignores blank expected check names', () => {
   }));
   assert.equal(verdict.status, 'healthy');
 });
+
+test('classifies a release-only failure as investigate-release without a revert', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    expectedChecks: ['build'],
+    releaseChecks: ['publish'],
+    checks: [completed('build', 'success'), completed('publish', 'failure')],
+  }));
+  assert.equal(verdict.status, 'investigate-release');
+  assert.deepEqual(verdict.failedChecks, ['publish']);
+  assert.equal(verdict.revertBranch, undefined);
+  assert.equal(verdict.revertCommand, undefined);
+});
+
+test('keeps revert-recommended when a non-release check also failed', () => {
+  for (const checks of [
+    [completed('build', 'failure'), completed('publish', 'failure')],
+    [completed('build', 'failure'), completed('publish', 'success')],
+    [completed('other', 'timed_out')],
+  ]) {
+    const verdict = evaluatePostMergeWatch(inputWith({ expectedChecks: ['build'], releaseChecks: ['publish'], checks }));
+    assert.equal(verdict.status, 'revert-recommended');
+  }
+});
+
+test('does not require the release check and rejects overlap with expected checks', () => {
+  const absent = evaluatePostMergeWatch(inputWith({
+    expectedChecks: ['build'], releaseChecks: ['publish'], checks: [completed('build', 'success')],
+  }));
+  assert.equal(absent.status, 'healthy');
+  assert.throws(
+    () => evaluatePostMergeWatch(inputWith({ expectedChecks: ['build'], releaseChecks: ['build'] })),
+    /release checks must not also be expected checks: build/,
+  );
+});
+
+test('release check still pending or healthy outside failure', () => {
+  const running = evaluatePostMergeWatch(inputWith({
+    releaseChecks: ['publish'],
+    checks: [completed('build', 'success'), { name: 'publish', status: 'in_progress', conclusion: null }],
+  }));
+  assert.equal(running.status, 'pending');
+  const done = evaluatePostMergeWatch(inputWith({
+    releaseChecks: ['publish'], checks: [completed('build', 'success'), completed('publish', 'success')],
+  }));
+  assert.equal(done.status, 'healthy');
+});
