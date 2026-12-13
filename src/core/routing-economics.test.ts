@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AgentTarget } from './agent-router.js';
-import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './routing-economics.js';
+import { recommendTargetForTask, summarizeActualModels, summarizeModelEconomics, type ModelRunSample } from './routing-economics.js';
 
 function sample(runId: string, targetId: string, overrides: Partial<ModelRunSample> = {}): ModelRunSample {
   return { runId, targetId, passed: true, timestamp: '2026-01-01T00:00:00Z', ...overrides };
@@ -264,5 +264,83 @@ test('recommendTargetForTask prefers a measured target over an unmeasured one in
   for (const candidates of [[unmeasured, measured], [measured, unmeasured]]) {
     assert.deepEqual(recommend(history(1), candidates), ['b-measured', 'fallback-insufficient-samples']);
     assert.deepEqual(recommend(history(3), candidates), ['b-measured', 'fallback-none-qualified']);
+  }
+});
+
+test('summarizeActualModels reports priced and unpriced runs per actual model, not per target', () => {
+  const models = summarizeActualModels([
+    sample('1', 'a', { model: 'large', costUsd: 2 }),
+    sample('2', 'b', { model: 'large', passed: false }),
+    sample('3', 'a', { model: 'small', costUsd: 0 }),
+    sample('4', 'a'),
+    sample('5', 'a', { model: ' ' }),
+  ]);
+
+  assert.deepEqual(models, [
+    { model: 'large', totalRuns: 2, passedRuns: 1, failedRuns: 1, pricedRuns: 1, unpricedRuns: 1, pricedCostUsd: 2, totalCostUsd: null },
+    { model: 'small', totalRuns: 1, passedRuns: 1, failedRuns: 0, pricedRuns: 1, unpricedRuns: 0, pricedCostUsd: 0, totalCostUsd: 0 },
+    { model: null, totalRuns: 2, passedRuns: 2, failedRuns: 0, pricedRuns: 0, unpricedRuns: 2, pricedCostUsd: null, totalCostUsd: null },
+  ]);
+});
+
+test('recommendTargetForTask does not rank a partially priced target as a measured saving', () => {
+  const partial: AgentTarget = { id: 'a-partial', harness: 'claude' };
+  const complete: AgentTarget = { id: 'b-complete', harness: 'codex' };
+  const samples = [
+    sample('partial-1', partial.id, { costUsd: 0.01 }),
+    sample('partial-2', partial.id),
+    sample('partial-3', partial.id),
+    ...runs(complete.id, 3, 0, 5),
+  ];
+
+  for (const candidates of [[partial, complete], [complete, partial]]) {
+    assert.deepEqual(recommend(samples, candidates), ['b-complete', 'lowest-cost-qualified']);
+  }
+});
+
+test('summarizeActualModels credits a duplicate without a model to its one named twin in either order', () => {
+  const legacy = sample('1', 'a', { costUsd: 2 });
+  const named = { ...legacy, model: 'large' };
+
+  for (const samples of [[legacy, named], [named, legacy]]) {
+    assert.deepEqual(summarizeActualModels(samples).map(({ model, totalRuns, totalCostUsd }) => [model, totalRuns, totalCostUsd]),
+      [['large', 1, 2]]);
+  }
+});
+
+test('summarizeActualModels does not pick between conflicting models for a duplicate without one', () => {
+  const legacy = sample('1', 'a', { costUsd: 2 });
+
+  const models = summarizeActualModels([legacy, { ...legacy, model: 'large' }, { ...legacy, model: 'small' }]);
+
+  assert.deepEqual(models.map(({ model, totalRuns }) => [model, totalRuns]), [[null, 1]]);
+});
+
+test('summarizeActualModels does not move a measured cost onto a twin that differs in more than its model', () => {
+  const legacy = sample('1', 'a', { costUsd: 2 });
+  const unpriced = sample('1', 'a', { model: 'large' });
+
+  for (const samples of [[legacy, unpriced], [unpriced, legacy]]) {
+    assert.deepEqual(summarizeActualModels(samples).map(({ model, totalCostUsd }) => [model, totalCostUsd]), [[null, 2]]);
+  }
+});
+
+test('summarizeActualModels resolves the model from every top precedence duplicate, whatever the order', () => {
+  const anonymous = sample('1', 'a', { costUsd: 2 });
+  const a = { ...anonymous, model: 'm-a' };
+  const b = { ...anonymous, model: 'm-b' };
+  const older = { ...anonymous, timestamp: '2025-12-31T00:00:00Z', model: 'stale' };
+  const cases: [ModelRunSample[], string | null][] = [
+    [[anonymous, a, b], null], [[anonymous, b, a], null], [[a, anonymous, b], null],
+    [[a, b, anonymous], null], [[b, anonymous, a], null], [[b, a, anonymous], null],
+    [[a, b], null], [[b, a], null],
+    [[anonymous, a, a], 'm-a'], [[a, anonymous], 'm-a'],
+    [[older, a], 'm-a'], [[a, older, anonymous], 'm-a'],
+    [[anonymous, { ...anonymous, model: ' ' }], null],
+  ];
+
+  for (const [samples, expected] of cases) {
+    assert.deepEqual(summarizeActualModels(samples).map(({ model, totalRuns, totalCostUsd }) => [model, totalRuns, totalCostUsd]),
+      [[expected, 1, 2]], JSON.stringify(samples.map((row) => row.model ?? null)));
   }
 });

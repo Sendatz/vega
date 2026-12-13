@@ -3,6 +3,7 @@ import type { AgentTarget, CostTier } from './agent-router.js';
 export interface ModelRunSample {
   readonly runId: string;
   readonly targetId: string;
+  readonly model?: string;
   readonly passed: boolean;
   readonly timestamp: string;
   readonly costUsd?: number;
@@ -21,6 +22,17 @@ export interface ModelEconomicsSummary {
   readonly costSampleCount: number;
   readonly totalCostUsd: number;
   readonly averageCostUsd: number;
+}
+
+export interface ActualModelSummary {
+  readonly model: string | null;
+  readonly totalRuns: number;
+  readonly passedRuns: number;
+  readonly failedRuns: number;
+  readonly pricedRuns: number;
+  readonly unpricedRuns: number;
+  readonly pricedCostUsd: number | null;
+  readonly totalCostUsd: number | null;
 }
 
 export interface TargetRecommendation {
@@ -81,13 +93,25 @@ function runIdentity({ runId, jobId, attempt }: ModelRunSample): string {
   return JSON.stringify([runId, jobId ?? '', attempt ?? 0]);
 }
 
-function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample[] {
+export function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample[] {
   const ordered = samples
     .map((sample) => ({ identity: runIdentity(sample), sample }))
     .sort((a, b) => compareText(a.identity, b.identity) || comparePrecedence(a.sample, b.sample));
-  return ordered
-    .filter(({ identity }, index) => identity !== ordered[index - 1]?.identity)
-    .map(({ sample }) => sample);
+  const rowsByIdentity = new Map<string, ModelRunSample[]>();
+  for (const { identity, sample } of ordered) {
+    const rows = rowsByIdentity.get(identity);
+    if (rows) rows.push(sample);
+    else rowsByIdentity.set(identity, [sample]);
+  }
+  return [...rowsByIdentity.values()].flatMap(([winner, ...rest]) => winner ? [withAgreedModel(winner, rest)] : []);
+}
+
+function withAgreedModel(winner: ModelRunSample, rest: readonly ModelRunSample[]): ModelRunSample {
+  const tied = [winner, ...rest.filter((row) => comparePrecedence(winner, row) === 0)];
+  const [model, ...others] = new Set(tied.map(actualModel).filter((name) => name !== null));
+  if (others.length === 0) return model === undefined ? winner : { ...winner, model };
+  const { model: _winnerModel, ...unnamed } = winner;
+  return unnamed;
 }
 
 export function summarizeModelEconomics(samples: readonly ModelRunSample[]): readonly ModelEconomicsSummary[] {
@@ -115,21 +139,57 @@ export function summarizeModelEconomics(samples: readonly ModelRunSample[]): rea
   });
 }
 
+function actualModel({ model }: ModelRunSample): string | null {
+  return model?.trim() ? model : null;
+}
+
+function compareModel(a: string | null, b: string | null): number {
+  if (a === null || b === null) return Number(a === null) - Number(b === null);
+  return compareText(a, b);
+}
+
+export function summarizeActualModels(samples: readonly ModelRunSample[]): readonly ActualModelSummary[] {
+  const runs = latestPerRun(samples);
+  return [...new Set(runs.map(actualModel))].sort(compareModel).map((model) => {
+    const own = runs.filter((run) => actualModel(run) === model);
+    const passedRuns = own.filter((run) => run.passed).length;
+    const costs = own.map(measuredCost).filter((cost) => cost !== undefined);
+    const pricedCostUsd = costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0);
+    return {
+      model,
+      totalRuns: own.length,
+      passedRuns,
+      failedRuns: own.length - passedRuns,
+      pricedRuns: costs.length,
+      unpricedRuns: own.length - costs.length,
+      pricedCostUsd,
+      totalCostUsd: costs.length === own.length ? pricedCostUsd : null,
+    };
+  });
+}
+
 function compareTier(a: Candidate, b: Candidate): number {
   return tierRank[a.target.costTier ?? 'medium'] - tierRank[b.target.costTier ?? 'medium'];
 }
 
+function completeAverageCost(economics: ModelEconomicsSummary | undefined): number | undefined {
+  return economics && economics.costSampleCount > 0 && economics.costSampleCount === economics.totalRuns
+    ? economics.averageCostUsd : undefined;
+}
+
 function compareCost(a: MeasuredCandidate, b: MeasuredCandidate): number {
-  const aPriced = a.economics.costSampleCount > 0;
-  const bPriced = b.economics.costSampleCount > 0;
-  if (aPriced && bPriced) return a.economics.averageCostUsd - b.economics.averageCostUsd;
+  const aCost = completeAverageCost(a.economics);
+  const bCost = completeAverageCost(b.economics);
+  const aPriced = aCost !== undefined;
+  const bPriced = bCost !== undefined;
+  if (aPriced && bPriced) return aCost - bCost;
   if (aPriced !== bPriced) return aPriced ? -1 : 1;
   return b.economics.passRate - a.economics.passRate || compareText(a.target.id, b.target.id);
 }
 
 function compareMeasuredCost(a: Candidate, b: Candidate): number {
-  const aCost = a.economics && a.economics.costSampleCount > 0 ? a.economics.averageCostUsd : undefined;
-  const bCost = b.economics && b.economics.costSampleCount > 0 ? b.economics.averageCostUsd : undefined;
+  const aCost = completeAverageCost(a.economics);
+  const bCost = completeAverageCost(b.economics);
   if (aCost !== undefined && bCost !== undefined && aCost !== bCost) return aCost - bCost;
   if ((aCost === undefined) !== (bCost === undefined)) return aCost === undefined ? 1 : -1;
   return compareText(a.target.id, b.target.id);
