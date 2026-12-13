@@ -8,6 +8,7 @@ interface Entry {
   readonly from?: ImportSource;
   readonly local?: string;
   readonly typeOnlyName?: string;
+  readonly typeOnly?: true;
 }
 
 interface Module {
@@ -156,4 +157,50 @@ test('a type-only alias counts as one declaration in type-only mode alone', () =
   });
   assert.equal(suppliesReplacement(facts, 'a', 'Shape', true), true);
   assert.equal(suppliesReplacement(facts, 'a', 'Shape', false), false);
+});
+
+const typeDeclared: Module = { exports: [['value', { kind: 'local', typeOnly: true }]] };
+const fromD: Entry = { kind: 'local', from: { target: 'd', imported: 'value' } };
+
+function assertTypeRequestAlone(facts: ReturnType<typeof graph>) {
+  assert.equal(suppliesReplacement(facts, 'a', 'value', false), false);
+  assert.equal(suppliesReplacement(facts, 'a', 'value', true), true);
+}
+
+test('a type-only declaration supplies no runtime replacement', () => {
+  assertTypeRequestAlone(graph({ a: typeDeclared }));
+});
+
+test('a forwarded type-only declaration supplies no runtime replacement', () => {
+  assertTypeRequestAlone(graph({ a: { exports: [['value', fromD]] }, d: typeDeclared }));
+});
+
+test('a star-reached type-only declaration supplies no runtime replacement', () => {
+  assertTypeRequestAlone(graph({ a: { stars: ['d'] }, d: typeDeclared }));
+});
+
+test('a type-only forwarding entry hides its runtime source from a runtime request', () => {
+  assertTypeRequestAlone(graph({ a: { exports: [['value', { ...fromD, typeOnly: true }]] }, d: declared }));
+  assertTypeRequestAlone(graph({
+    a: {
+      exports: [['value', { kind: 'local', local: 'alias', typeOnly: true }]],
+      imports: [['alias', { target: 'd', imported: 'value' }]],
+    },
+    d: declared,
+  }));
+});
+
+test('an explicit type-only export shadows a star value', () => {
+  assertTypeRequestAlone(graph({ a: { ...typeDeclared, stars: ['d'] }, d: declared }));
+});
+
+test('competing bindings still win over a type-only mark', () => {
+  const facts = graph({ a: { ...typeDeclared, bindings: [['value', 'first'], ['value', 'second']] } });
+  assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set([competingOrigin]));
+});
+
+test('an unmarked forwarded export supplies both kinds of replacement', () => {
+  const facts = graph({ a: { exports: [['value', fromD]] }, d: declared });
+  assert.equal(suppliesReplacement(facts, 'a', 'value', false), true);
+  assert.equal(suppliesReplacement(facts, 'a', 'value', true), true);
 });
