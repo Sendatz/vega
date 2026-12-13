@@ -5,6 +5,7 @@ interface Entry {
   readonly from?: ImportSource;
   readonly local?: string;
   readonly typeOnlyName?: string;
+  readonly typeOnly?: true;
 }
 
 type FileFacts = Parameters<typeof hasCompetingBindings>[0] & {
@@ -30,6 +31,7 @@ export function exportOrigins(
   if (fileFacts !== undefined && hasCompetingBindings(fileFacts, name)) return new Set([competingOrigin]);
   const entry = fileFacts?.exports.get(name);
   if (entry !== undefined) {
+    if (entry.typeOnly && !typeOnly) return new Set();
     const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
     return source === undefined
       ? new Set([`${file}\0${entry.kind}\0${entry.local ?? (typeOnly ? entry.typeOnlyName : undefined) ?? name}`])
