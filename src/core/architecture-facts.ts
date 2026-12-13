@@ -14,6 +14,7 @@ export interface FileFacts {
   readonly exports: Map<string, ExportEntry>;
   readonly bindings: Map<string, ExplicitBinding[]>;
   readonly stars: string[];
+  typeOnlyStarIndices?: Set<number>;
   readonly imports: Map<string, ImportSource>;
   readonly dependencies: Dependency[];
   readonly functions: FunctionShape[];
