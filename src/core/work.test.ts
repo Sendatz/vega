@@ -483,6 +483,19 @@ test('stuckFindings, nextAction, computeWorkMetrics, and text formatters cover e
   assert.match(nextText.trimEnd().split('\n').at(-1) ?? '', /^next: /);
 });
 
+test('nextAction asks for a fresh review instead of a merge when no verdict applies', () => {
+  const { verifiedBug } = makeItemsByStage();
+  const ctx = { svegaRoot: '/opt/svega', trunkRef: 'main' };
+  const next = nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, { ...ctx, landingAction: 'blocked-no-verdict' });
+  assert.notEqual(next.actor, 'lander');
+  assert.equal(next.command, undefined);
+  assert.match(next.action, /fresh independent review of task-1 against the latest main/);
+  assert.doesNotMatch(next.action, /merge/);
+  assert.match(formatWorkNextText([next]), /fresh independent review/);
+  assert.match(nextAction(verifiedBug, OFFLINE_EMPTY, { ...ctx, landingAction: 'blocked-no-verdict' }).command ?? '', /^gh pr create/);
+  assert.equal(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, ctx).command, 'svega task merge task-1');
+});
+
 test('work store validates schema, decodes legacy wire stages/reasons, resolves dual IDs, and retries locks', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'svega-work-store-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
