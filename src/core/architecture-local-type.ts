@@ -19,3 +19,11 @@ export function localTypeName(sourceFile: ts.SourceFile, expression: ts.Expressi
     (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) && statement.name.text === expression.text);
   return declaration === undefined || others.length > 0 || sharesNameWithValue(declaration) ? undefined : expression.text;
 }
+
+export function localTypeOnlyNames(sourceFile: ts.SourceFile): ReadonlySet<string> {
+  return new Set(sourceFile.statements
+    .filter((statement): statement is ts.InterfaceDeclaration | ts.TypeAliasDeclaration =>
+      ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement))
+    .filter((declaration) => !sharesNameWithValue(declaration))
+    .map((declaration) => declaration.name.text));
+}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
-import { hasModifier, localTypeName } from './architecture-local-type.js';
+import { hasModifier, localTypeName, localTypeOnlyNames } from './architecture-local-type.js';
 
 const declarationForms = ['type T = string;', 'interface T { value: string }'] as const;
 
@@ -90,4 +90,58 @@ test('a nested local variable and a renamed-away import do not block', () => {
     '{ const T = 1; }',
     "import { T as other } from './x.js';",
   ], 'T');
+});
+
+function typeOnly(source: string): ReadonlySet<string> {
+  return localTypeOnlyNames(parse(source));
+}
+
+test('local interfaces and type aliases are type-only names', () => {
+  assert.deepEqual(typeOnly('interface A {}\ntype B = string;\nexport interface C {}\nexport type D = number;'), new Set(['A', 'B', 'C', 'D']));
+  assert.deepEqual(typeOnly("const value = 1;\nfunction run() {}\nimport type { E } from './x.js';"), new Set());
+});
+
+test('repeated declarations are listed once', () => {
+  assert.deepEqual(typeOnly('interface A { a: string }\ninterface A { b: string }\ntype B = string;\ntype B = number;'), new Set(['A', 'B']));
+});
+
+test('a same-name value excludes the name in either declaration order', () => {
+  const values = [
+    'const T = 1;',
+    'function T() {}',
+    'class T {}',
+    "import T from './x.js';",
+    'if (true) { var T = 1; }',
+    'const { T } = source;',
+    'const { inner: T } = source;',
+    'const [, ...T] = source;',
+  ];
+  for (const form of declarationForms) {
+    for (const value of values) {
+      for (const source of [`${form}\n${value}`, `${value}\n${form}`]) {
+        assert.deepEqual(typeOnly(`${source}\ntype Other = string;`), new Set(['Other']), source);
+      }
+    }
+  }
+});
+
+test('nested declarations are not listed', () => {
+  assert.deepEqual(
+    typeOnly('function run() { interface A {} type B = string; }\n{ type C = string; }\nnamespace N { export type D = string; }'),
+    new Set(),
+  );
+});
+
+test('a nested value does not exclude a top-level type', () => {
+  for (const nested of ['function run() { var T = 1; }', 'const run = () => { var T = 1; };', 'class C { run() { var T = 1; } }', '{ const T = 1; }']) {
+    assert.deepEqual(typeOnly(`type T = string;\n${nested}`), new Set(['T']), nested);
+  }
+});
+
+test('names from one source file do not leak into another', () => {
+  const first = parse('type A = string;\ntype Shared = string;');
+  const second = parse('type B = string;\nconst Shared = 1;\ntype Shared = string;');
+  assert.deepEqual(localTypeOnlyNames(first), new Set(['A', 'Shared']));
+  assert.deepEqual(localTypeOnlyNames(second), new Set(['B']));
+  assert.deepEqual(localTypeOnlyNames(first), new Set(['A', 'Shared']));
 });
