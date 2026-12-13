@@ -1,5 +1,6 @@
 import ts from 'typescript';
 import { bindExport, type ImportSource } from './architecture-export-identity.js';
+import { localTypeOnlyNames } from './architecture-local-type.js';
 
 export interface ExportEntry {
   readonly name: string;
@@ -32,6 +33,9 @@ export function createExportRecorder(
     const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
     return { line: line + 1, column: character + 1 };
   };
+  let typeNames: ReadonlySet<string> | undefined;
+  const isLocalTypeSpecifier = (node: ts.Node, local: string | undefined): boolean =>
+    local !== undefined && ts.isExportSpecifier(node) && (typeNames ??= localTypeOnlyNames(sourceFile)).has(local);
   const addExport = (
     name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local', typeOnlyName?: string,
   ): void => {
@@ -41,7 +45,8 @@ export function createExportRecorder(
     const reference = ts.isExportSpecifier(node) && local !== undefined ? { reference: local } : undefined;
     bindExport(facts, name, from ?? reference ?? local ?? declared ?? site ?? name);
     const previous = facts.exports.get(name);
-    const typeOnly = (isTypeDeclarationName(node) || isTypeOnlySpecifier(node)) && (previous === undefined || previous.typeOnly === true);
+    const typeOnly = (isTypeDeclarationName(node) || isTypeOnlySpecifier(node) || (from === undefined && isLocalTypeSpecifier(node, local)))
+      && (previous === undefined || previous.typeOnly === true);
     facts.exports.set(name, {
       name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
       ...(typeOnlyName === undefined ? {} : { typeOnlyName }), ...(typeOnly ? { typeOnly } : {}),
