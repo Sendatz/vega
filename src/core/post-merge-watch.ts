@@ -10,10 +10,11 @@ export interface PostMergeWatchInput {
   readonly branch: string;
   readonly checks: readonly PostMergeCheckRun[];
   readonly expectedChecks?: readonly string[];
+  readonly releaseChecks?: readonly string[];
 }
 
 export interface PostMergeWatchVerdict {
-  readonly status: 'pending' | 'healthy' | 'revert-recommended';
+  readonly status: 'pending' | 'healthy' | 'revert-recommended' | 'investigate-release';
   readonly failedChecks: readonly string[];
   readonly revertBranch?: string;
   readonly revertCommand?: readonly string[];
@@ -32,7 +33,7 @@ const FAILING_CONCLUSIONS: ReadonlySet<string> = new Set([
   'cancelled',
 ]);
 
-function assertValidInput({ mergeCommitSha, prNumber, branch }: PostMergeWatchInput): void {
+function assertValidInput({ mergeCommitSha, prNumber, branch, expectedChecks = [], releaseChecks = [] }: PostMergeWatchInput): void {
   if (!COMMIT_SHA.test(mergeCommitSha)) {
     throw new Error(`mergeCommitSha must be a 40 or 64 character hex string, got ${mergeCommitSha}`);
   }
@@ -41,6 +42,10 @@ function assertValidInput({ mergeCommitSha, prNumber, branch }: PostMergeWatchIn
   }
   if (branch.trim() === '') {
     throw new Error('branch must not be empty');
+  }
+  const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
+  if (overlap.length > 0) {
+    throw new Error(`release checks must not also be expected checks: ${[...new Set(overlap)].join(', ')}`);
   }
 }
 
@@ -64,7 +69,15 @@ export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWat
   const { mergeCommitSha, prNumber, branch, checks } = input;
   const subject = `PR #${prNumber} on ${branch}`;
   const failedChecks = [...new Set(checks.filter(isFailed).map(({ name }) => name))].sort();
+  const releaseChecks = input.releaseChecks ?? [];
 
+  if (failedChecks.length > 0 && failedChecks.every((name) => releaseChecks.includes(name))) {
+    return {
+      status: 'investigate-release',
+      failedChecks,
+      summary: `${subject}: release check failed, investigate the release instead of reverting: ${failedChecks.join(', ')}`,
+    };
+  }
   if (failedChecks.length > 0) {
     return {
       status: 'revert-recommended',

@@ -124,3 +124,40 @@ test('large check-run bodies are projected away across pages', async (t) => {
   assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
   assert.equal(JSON.parse(result.stdout).verdict.status, 'healthy');
 });
+
+test('release-only failure is investigate-release without a revert command', async (t) => {
+  const watch = setup(t, merged, [[passed, { name: 'publish', status: 'completed', conclusion: 'failure' }]]);
+
+  const result = await watch.run('42', '--expected-check', 'build', '--release-check', 'publish', '--json');
+  assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
+  const { verdict } = JSON.parse(result.stdout);
+  assert.equal(verdict.status, 'investigate-release');
+  assert.deepEqual(verdict.failedChecks, ['publish']);
+  assert.equal(verdict.revertBranch, undefined);
+  assert.equal(verdict.revertCommand, undefined);
+  const text = await watch.run('42', '--release-check', 'publish');
+  assert.equal(text.code, 1);
+  assert.doesNotMatch(text.stdout, /Revert:/);
+});
+
+test('mixed failures keep the revert recommendation and absent release check is not required', async (t) => {
+  const mixed = setup(t, merged, [[{ ...passed, conclusion: 'failure' }, { name: 'publish', status: 'completed', conclusion: 'failure' }]]);
+  const failed = await mixed.run('42', '--expected-check', 'build', '--release-check', 'publish', '--json');
+  assert.equal(failed.code, 1);
+  assert.equal(JSON.parse(failed.stdout).verdict.status, 'revert-recommended');
+
+  const absent = setup(t, merged, [[passed]]);
+  const ok = await absent.run('42', '--expected-check', 'build', '--release-check', 'publish', '--json');
+  assert.equal(ok.code, 0, `${ok.stdout}\n${ok.stderr}`);
+  assert.equal(JSON.parse(ok.stdout).verdict.status, 'healthy');
+});
+
+test('repeated release-check flags are accepted and overlap with expected checks is rejected', async (t) => {
+  const watch = setup(t, merged, [[passed, { name: 'publish', status: 'completed', conclusion: 'failure' }, { name: 'npm', status: 'completed', conclusion: 'failure' }]]);
+  const repeated = await watch.run('42', '--release-check', 'publish', '--release-check', 'npm', '--json');
+  assert.equal(JSON.parse(repeated.stdout).verdict.status, 'investigate-release');
+
+  const overlap = await watch.run('42', '--expected-check', 'build', '--release-check', 'build', '--json');
+  assert.notEqual(overlap.code, 0);
+  assert.match(overlap.stderr, /--release-check must not repeat --expected-check: build/);
+});
