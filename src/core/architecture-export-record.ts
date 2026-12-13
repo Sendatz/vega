@@ -1,0 +1,36 @@
+import ts from 'typescript';
+import { bindExport, type ImportSource } from './architecture-export-identity.js';
+
+export interface ExportEntry {
+  readonly name: string;
+  readonly line: number;
+  readonly column: number;
+  readonly kind: 'local' | 'namespace';
+  readonly from?: ImportSource;
+  readonly local?: string;
+  readonly typeOnlyName?: string;
+}
+
+export function createExportRecorder(
+  sourceFile: ts.SourceFile,
+  facts: Parameters<typeof bindExport>[0] & { readonly exports: Map<string, ExportEntry> },
+) {
+  const position = (node: ts.Node): { line: number; column: number } => {
+    const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+    return { line: line + 1, column: character + 1 };
+  };
+  const addExport = (
+    name: string, node: ts.Node, from?: ImportSource, local?: string, kind: ExportEntry['kind'] = 'local', typeOnlyName?: string,
+  ): void => {
+    const declared = name === 'default' && (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)
+      || ts.isInterfaceDeclaration(node)) ? node.name?.text : undefined;
+    const site = kind === 'namespace' || ts.isExportAssignment(node) ? `${node.pos}` : undefined;
+    const reference = ts.isExportSpecifier(node) && local !== undefined ? { reference: local } : undefined;
+    bindExport(facts, name, from ?? reference ?? local ?? declared ?? site ?? name);
+    facts.exports.set(name, {
+      name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
+      ...(typeOnlyName === undefined ? {} : { typeOnlyName }),
+    });
+  };
+  return addExport;
+}
