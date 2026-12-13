@@ -61,7 +61,9 @@ test('a named default declaration binds its name without a local', () => {
     const { sourceFile, facts, addExport } = setup(text);
     addExport('default', statementAt(sourceFile, 0));
     assert.deepEqual(facts.bindings.get('default'), ['run'], text);
-    assert.deepStrictEqual(facts.exports.get('default'), { name: 'default', kind: 'local', line: 1, column: 1 }, text);
+    assert.deepStrictEqual(facts.exports.get('default'), {
+      name: 'default', kind: 'local', line: 1, column: 1, ...(text.includes('interface') ? { typeOnly: true } : {}),
+    }, text);
   }
 });
 
@@ -102,7 +104,7 @@ test('typeOnlyName is recorded for a default export only when given', () => {
   const { sourceFile, facts, addExport } = setup('interface Shape {}\nexport default Shape;');
   const node = statementAt(sourceFile, 1);
   addExport('default', node, undefined, undefined, 'local', 'Shape');
-  assert.deepStrictEqual(facts.exports.get('default'), { name: 'default', kind: 'local', line: 2, column: 1, typeOnlyName: 'Shape' });
+  assert.deepStrictEqual(facts.exports.get('default'), { name: 'default', kind: 'local', line: 2, column: 1, typeOnlyName: 'Shape', typeOnly: true });
   addExport('default', node);
   assert.deepStrictEqual(facts.exports.get('default'), { name: 'default', kind: 'local', line: 2, column: 1 });
 });
@@ -271,5 +273,38 @@ test('a specifier without parent pointers is read by its own modifier only', () 
     assert.ok(ts.isExportDeclaration(statement));
     collectExportDeclaration(sourceFile, statement, facts, createExportRecorder(sourceFile, facts), () => undefined);
     assert.equal(facts.exports.get('a')?.typeOnly, expected, text);
+  }
+});
+
+function defaultSupplies(source: string) {
+  const facts = collectSnapshotFacts(new Map([
+    ['src/source.ts', source],
+    ['src/barrel.ts', "export { default as modern } from './source.js';"],
+  ]));
+  return {
+    entry: facts.get('src/source.ts')?.exports.get('default'),
+    runtime: suppliesReplacement(facts, 'src/barrel.ts', 'modern', false),
+    type: suppliesReplacement(facts, 'src/barrel.ts', 'modern', true),
+  };
+}
+
+test('a type-only default export supplies a replacement only as a type', () => {
+  for (const source of [
+    'export default interface T {}',
+    'interface T {}\nexport default T;',
+    'type T = number;\nexport default T;',
+  ]) {
+    const { entry, runtime, type } = defaultSupplies(source);
+    assert.equal(entry?.typeOnly, true, source);
+    assert.deepEqual({ runtime, type }, typeSupplyOnly, source);
+  }
+});
+
+test('a class or function default export supplies a value and a type', () => {
+  for (const source of ['export default class T {}', 'export default function T() {}']) {
+    const { entry, runtime, type } = defaultSupplies(source);
+    assert.ok(entry !== undefined, source);
+    assert.equal('typeOnly' in entry, false, source);
+    assert.deepEqual({ runtime, type }, bothSupplies, source);
   }
 });

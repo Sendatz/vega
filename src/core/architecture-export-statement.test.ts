@@ -39,7 +39,7 @@ test('export statements record exports, bindings and dependencies in source orde
   ]);
 
   assert.deepEqual([...facts.exports.values()], [
-    { name: 'default', kind: 'local', line: 4, column: 1, typeOnlyName: 'Alias' },
+    { name: 'default', kind: 'local', line: 4, column: 1, typeOnlyName: 'Alias', typeOnly: true },
     { name: 'b', kind: 'local', line: 5, column: 10, from: { target: '/repo/named.ts', imported: 'a' } },
     { name: 'ns', kind: 'namespace', line: 7, column: 8 },
     { name: 'Renamed', kind: 'local', line: 9, column: 10, local: 'Alias', typeOnly: true },
