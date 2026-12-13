@@ -1119,6 +1119,8 @@ export function builderKickoff(
   return lines.join('\n');
 }
 
+const PINNED_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
 export function nextAction(item: WorkItem, seen: WorkObservation, context: NextContext): WorkNext {
   const displayId = formatTaskDisplayId(item.id);
   const stageLabel = formatTaskStageLabel(item);
@@ -1268,6 +1270,18 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
           actor: 'none',
           action: 'approve weakened checks before merging',
           command: `svega pr approve-rule-change --pr ${item.verdict.prRef}`,
+        };
+      }
+      if (context.landingAction === 'blocked-no-verdict') {
+        const trunk = context.trunkRef ?? item.binding.baseRef;
+        const latestBase = PINNED_COMMIT.test(trunk) ? 'PR base' : trunk;
+        return {
+          id: item.id,
+          title: item.title,
+          stage: item.stage,
+          stageLabel,
+          actor: 'verifier',
+          action: `request a fresh independent review of ${displayId} against the latest ${latestBase} (not ${item.ownerId}); no recorded review applies to the current change`,
         };
       }
       if (context.landingAction === 'check-merge-result') {
