@@ -4,7 +4,7 @@ import type { ImportBinding } from './architecture-bindings.js';
 import type { Dependency } from './architecture-dependency.js';
 import type { ExportEntry } from './architecture-export-record.js';
 import type { ImportSource } from './architecture-export-identity.js';
-import { referencedExports } from './architecture-references.js';
+import { referencedExports, unreferencedExportProposals } from './architecture-references.js';
 
 function file(exports: Array<[string, ImportSource?]> = [], stars: string[] = [], dependencies: Dependency[] = []) {
   const entries = exports.map(([name, from]): [string, ExportEntry] =>
@@ -91,4 +91,84 @@ test('a re-export cycle adds no definition', () => {
     ['a', file([['x', from('b', 'x')]])],
     ['b', file([['x', from('a', 'x')]])],
   ]), { names: new Set(), files: new Set() });
+});
+
+function proposal(path: string, name: string, line = 1, column = 1) {
+  return {
+    kind: 'unreferenced-export',
+    file: path,
+    line,
+    column,
+    message: `Export "${name}" is not imported anywhere in this snapshot.`,
+    suggestion: 'Drop the export keyword, or delete the declaration if it has no other use. Keep it if it is public package API.',
+  };
+}
+
+function proposals(facts: Array<[string, ReturnType<typeof file>]>) {
+  return unreferencedExportProposals(new Map(facts));
+}
+
+test('proposals skip a definition imported through an alias but keep unreferenced locals', () => {
+  assert.deepEqual(proposals([
+    ['user', file([], [], [dependency('barrel', ['public'])])],
+    ['barrel', file([['public', from('a', 'used')]])],
+    ['a', file([['used'], ['unused']])],
+  ]), [proposal('a', 'unused')]);
+});
+
+test('proposals never report a re-export, even when nothing imports it', () => {
+  assert.deepEqual(proposals([
+    ['barrel', file([['again', from('a', 'x')]])],
+    ['a', file([['x']])],
+  ]), [proposal('a', 'x')]);
+});
+
+test('proposals skip whole-file and star targets but not their neighbours', () => {
+  assert.deepEqual(proposals([
+    ['user', file([], [], [dependency('whole', [], true)])],
+    ['barrel', file([], ['starred'])],
+    ['whole', file([['a']])],
+    ['starred', file([['b']])],
+    ['whole.other', file([['c']])],
+  ]), [proposal('whole.other', 'c')]);
+});
+
+test('proposals skip test, spec and __tests__ files', () => {
+  assert.deepEqual(proposals([
+    ['src/a.test.ts', file([['x']])],
+    ['src/a.spec.tsx', file([['x']])],
+    ['src/__tests__/a.ts', file([['x']])],
+    ['__tests__/b.js', file([['x']])],
+  ]), []);
+});
+
+test('proposals keep files whose names only resemble tests', () => {
+  const paths = [
+    'src/test.ts', 'src/atest.ts', 'src/a.tests.ts', 'src/a.test', 'src/a.test.d/b.ts',
+    'src/__tests__.ts', 'src/my__tests__/a.ts',
+  ];
+  assert.deepEqual(
+    proposals(paths.map((path) => [path, file([['x']])])),
+    paths.map((path) => proposal(path, 'x')),
+  );
+});
+
+test('a same-named export is matched by its file and name together', () => {
+  assert.deepEqual(proposals([
+    ['user', file([], [], [dependency('a', ['x'])])],
+    ['a', file([['x']])],
+    ['b', file([['x']])],
+  ]), [proposal('b', 'x')]);
+});
+
+test('proposals keep file then export insertion order and entry positions, stably', () => {
+  const entry = (name: string, line: number, column: number): [string, ExportEntry] =>
+    [name, { name, line, column, kind: 'local' }];
+  const facts = new Map([
+    ['z', { exports: new Map([entry('b', 9, 3), entry('a', 2, 7)]), stars: [], dependencies: [] }],
+    ['m', { exports: new Map([entry('c', 4, 5)]), stars: [], dependencies: [] }],
+  ]);
+  const expected = [proposal('z', 'b', 9, 3), proposal('z', 'a', 2, 7), proposal('m', 'c', 4, 5)];
+  assert.deepEqual(unreferencedExportProposals(facts), expected);
+  assert.deepEqual(unreferencedExportProposals(facts), expected);
 });
