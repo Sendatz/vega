@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectFacts, type FileFacts } from './architecture-facts.js';
+import { collectFacts, collectSnapshotFacts, type FileFacts } from './architecture-facts.js';
 import { createSnapshotResolver } from './snapshot-resolver.js';
 
 const resolve = createSnapshotResolver(new Set([
@@ -131,4 +131,57 @@ test('each call returns its own seven collections', () => {
     Object.values(first).map((value: FileFacts[keyof FileFacts]) => Array.isArray(value) ? value.length : value.size),
     [2, 2, 1, 1, 2, 1, 1],
   );
+});
+
+const extensionSources: readonly (readonly [string, string])[] = [
+  ['src/h.cjs', 'exports.h = 1;'],
+  ['src/g.mjs', 'export const g = 1;'],
+  ['src/f.jsx', 'export const f = () => <div />;'],
+  ['src/e.js', 'export const e = 1;'],
+  ['src/d.cts', 'export const d = 1;'],
+  ['src/c.mts', 'export const c = 1;'],
+  ['src/b.tsx', 'export const b = () => <div />;'],
+  ['src/a.ts', "import { z } from './z.js';\nexport const a = z;"],
+  ['src/z.ts', 'export const z = 1;'],
+  ['src/Z.ts', ''],
+  ['src/data.json', '{}'],
+  ['src/readme.md', "import './a';"],
+  ['src/style.css', ''],
+  ['src/ts', ''],
+];
+
+test('a snapshot yields the same ordered facts for every insertion order', () => {
+  const forward = collectSnapshotFacts(new Map(extensionSources));
+  const backward = collectSnapshotFacts(new Map([...extensionSources].reverse()));
+
+  assert.deepEqual([...forward.keys()], [
+    'src/Z.ts', 'src/a.ts', 'src/b.tsx', 'src/c.mts', 'src/d.cts', 'src/e.js', 'src/f.jsx', 'src/g.mjs', 'src/h.cjs', 'src/z.ts',
+  ]);
+  assert.deepEqual([...backward], [...forward]);
+  assert.deepEqual([...forward.get('src/a.ts')?.imports ?? []], [['z', { target: 'src/z.ts', imported: 'z' }]]);
+  assert.deepEqual([...forward.get('src/b.tsx')?.exports.keys() ?? []], ['b']);
+  assert.deepEqual(forward.get('src/Z.ts'), empty);
+});
+
+test('a snapshot records no dependency for a specifier outside it', () => {
+  const facts = collectSnapshotFacts(new Map([
+    ['src/a.ts', "import { x } from '../../outside';\nimport { y } from './data.json';\nimport { z } from './gone';"],
+    ['src/data.json', '{}'],
+  ]));
+
+  assert.deepEqual([...facts.keys()], ['src/a.ts']);
+  assert.deepEqual(facts.get('src/a.ts')?.dependencies, []);
+});
+
+test('an empty snapshot yields no facts', () => {
+  assert.deepEqual([...collectSnapshotFacts(new Map())], []);
+});
+
+test('a snapshot does not resolve against files from an earlier call', () => {
+  const importer = ['src/a.ts', "import { z } from './z.js';"] as const;
+  const targets = (sources: ReadonlyMap<string, string>) =>
+    collectSnapshotFacts(sources).get('src/a.ts')?.dependencies.map(({ target }) => target);
+
+  assert.deepEqual(targets(new Map([importer, ['src/z.ts', '']])), ['src/z.ts']);
+  assert.deepEqual(targets(new Map([importer])), []);
 });

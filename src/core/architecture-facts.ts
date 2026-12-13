@@ -4,10 +4,11 @@ import type { ExplicitBinding, ImportSource } from './architecture-export-identi
 import { createExportRecorder, type ExportEntry } from './architecture-export-record.js';
 import { collectExportStatement } from './architecture-export-statement.js';
 import type { FunctionShape } from './architecture-function-shape.js';
+import { isArchitectureSourcePath } from './architecture-paths.js';
 import type { ArchitectureProposal } from './architecture-state.js';
 import { collectStaticImport } from './architecture-static-imports.js';
 import { visitArchitecture } from './architecture-visit.js';
-import type { createSnapshotResolver } from './snapshot-resolver.js';
+import { createSnapshotResolver } from './snapshot-resolver.js';
 
 export interface FileFacts {
   readonly exports: Map<string, ExportEntry>;
@@ -34,5 +35,13 @@ export function collectFacts(file: string, text: string, resolve: ReturnType<typ
     }
   }
   visitArchitecture(sourceFile, facts, addDependency);
+  return facts;
+}
+
+export function collectSnapshotFacts(sources: ReadonlyMap<string, string>): ReadonlyMap<string, FileFacts> {
+  const paths = [...sources.keys()].filter(isArchitectureSourcePath).sort();
+  const resolve = createSnapshotResolver(new Set(paths));
+  const facts = new Map<string, FileFacts>();
+  for (const path of paths) facts.set(path, collectFacts(path, sources.get(path) ?? '', resolve));
   return facts;
 }
