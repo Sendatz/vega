@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindExport, type ExplicitBinding, type ImportSource } from './architecture-export-identity.js';
-import { competingOrigin, exportOrigins } from './architecture-export-origins.js';
+import { competingOrigin, exportOrigins, suppliesReplacement } from './architecture-export-origins.js';
 
 interface Entry {
   readonly kind: 'local' | 'namespace';
@@ -109,4 +109,51 @@ test('a star cycle still reaches the declaration outside it', () => {
   const facts = graph({ a: { stars: ['b'] }, b: { stars: ['a', 'c'] }, c: declared });
   assert.deepEqual(exportOrigins(facts, 'a', 'value', false), new Set(['c\0local\0value']));
   assert.deepEqual(exportOrigins(facts, 'a', 'absent', false), new Set());
+});
+
+test('a legal identifier with exactly one origin supplies a replacement', () => {
+  for (const name of ['value', 'Value9', '$', '_', '$_1', '_value$']) {
+    const facts = graph({ a: { exports: [[name, { kind: 'local' }]] } });
+    assert.equal(suppliesReplacement(facts, 'a', name, false), true, name);
+  }
+});
+
+test('an illegal identifier supplies no replacement even when the export exists', () => {
+  for (const name of ['', '1value', 'a-b', 'a.b', 'a b', 'value;', 'value\n', 'caf\u00e9']) {
+    const facts = graph({ a: { exports: [[name, { kind: 'local' }]] } });
+    assert.equal(exportOrigins(facts, 'a', name, false).size, 1, name);
+    assert.equal(suppliesReplacement(facts, 'a', name, false), false, name);
+  }
+});
+
+test('an absent or competing name supplies no replacement', () => {
+  const facts = graph({
+    a: declared,
+    b: { ...declared, bindings: [['value', 'first'], ['value', 'second']] },
+    barrel: { stars: ['b'] },
+  });
+  assert.equal(suppliesReplacement(facts, 'a', 'absent', false), false);
+  assert.equal(suppliesReplacement(facts, 'gone', 'value', false), false);
+  assert.equal(suppliesReplacement(facts, 'b', 'value', false), false);
+  assert.equal(suppliesReplacement(facts, 'barrel', 'value', false), false);
+});
+
+test('converging star paths supply a replacement and divergent ones do not', () => {
+  const reexport: Module = { exports: [['value', { kind: 'local', from: { target: 'd', imported: 'value' } }]] };
+  const converging = graph({ a: { stars: ['b', 'c'] }, b: reexport, c: reexport, d: declared });
+  const divergent = graph({ a: { stars: ['b', 'c'] }, b: declared, c: declared });
+  assert.equal(suppliesReplacement(converging, 'a', 'value', false), true);
+  assert.equal(suppliesReplacement(divergent, 'a', 'value', false), false);
+});
+
+test('a type-only alias counts as one declaration in type-only mode alone', () => {
+  const from = (imported: string): Module => ({ exports: [['Shape', { kind: 'local', from: { target: 'd', imported } }]] });
+  const facts = graph({
+    a: { stars: ['b', 'c'] },
+    b: from('default'),
+    c: from('Shape'),
+    d: { exports: [['default', { kind: 'local', typeOnlyName: 'Shape' }], ['Shape', { kind: 'local' }]] },
+  });
+  assert.equal(suppliesReplacement(facts, 'a', 'Shape', true), true);
+  assert.equal(suppliesReplacement(facts, 'a', 'Shape', false), false);
 });

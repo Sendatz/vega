@@ -14,6 +14,8 @@ type FileFacts = Parameters<typeof hasCompetingBindings>[0] & {
 
 export const competingOrigin = 'competing';
 
+const identifierPattern = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
 export function exportOrigins(
   facts: ReadonlyMap<string, FileFacts>,
   file: string,
@@ -35,4 +37,14 @@ export function exportOrigins(
   }
   if (name === 'default') return new Set();
   return new Set((fileFacts?.stars ?? []).flatMap((star) => [...exportOrigins(facts, star, name, typeOnly, seen)]));
+}
+
+export function suppliesReplacement(
+  facts: ReadonlyMap<string, FileFacts>,
+  target: string,
+  replacement: string,
+  typeOnly: boolean,
+): boolean {
+  const origins = exportOrigins(facts, target, replacement, typeOnly);
+  return identifierPattern.test(replacement) && origins.size === 1 && !origins.has(competingOrigin);
 }
