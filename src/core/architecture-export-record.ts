@@ -45,7 +45,8 @@ export function createExportRecorder(
     const reference = ts.isExportSpecifier(node) && local !== undefined ? { reference: local } : undefined;
     bindExport(facts, name, from ?? reference ?? local ?? declared ?? site ?? name);
     const previous = facts.exports.get(name);
-    const typeOnly = (isTypeDeclarationName(node) || isTypeOnlySpecifier(node) || (from === undefined && isLocalTypeSpecifier(node, local)))
+    const typeOnly = (isTypeDeclarationName(node) || ts.isInterfaceDeclaration(node) || typeOnlyName !== undefined
+      || isTypeOnlySpecifier(node) || (from === undefined && isLocalTypeSpecifier(node, local)))
       && (previous === undefined || previous.typeOnly === true);
     facts.exports.set(name, {
       name, kind, ...position(node), ...(from === undefined ? {} : { from }), ...(local === undefined ? {} : { local }),
