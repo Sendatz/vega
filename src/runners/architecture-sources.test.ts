@@ -103,3 +103,22 @@ test('rejects anything but a full commit id of an existing object', async (t) =>
   }
   await assert.rejects(readArchitectureSources(repo, '0'.repeat(40)), Error);
 });
+
+test('rejects full ids of trees, blobs and annotated tags', async (t) => {
+  const repo = await repository(t);
+  await write(repo, 'a.ts', 'a\n');
+  const commit = commitAll(repo);
+  git(repo, 'tag', '-a', '-m', 'release', 'v1', commit);
+  const ids = {
+    tree: git(repo, 'rev-parse', `${commit}^{tree}`),
+    blob: git(repo, 'rev-parse', `${commit}:a.ts`),
+    tag: git(repo, 'rev-parse', 'refs/tags/v1'),
+  };
+
+  for (const [type, id] of Object.entries(ids)) {
+    assert.match(id, /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+    assert.equal(git(repo, 'cat-file', '-t', id), type);
+    await assert.rejects(readArchitectureSources(repo, id), /Invalid commit id/, type);
+  }
+  assert.deepEqual(await sourcesOf(repo, commit), { 'a.ts': 'a\n' });
+});
