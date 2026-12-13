@@ -90,8 +90,20 @@ function parseDepcruiseViolations(stdout) {
     }));
 }
 
+const allowedDepcruiseBins = ['bin/dependency-cruise.mjs', 'bin/dependency-cruiser.mjs'];
+
+async function resolveDepcruiseBin() {
+  const packageRoot = join(repoRoot, 'node_modules', 'dependency-cruiser');
+  const manifest = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'));
+  const declared = manifest?.bin?.depcruise;
+  if (!allowedDepcruiseBins.includes(declared)) {
+    throw new Error(`dependency-cruiser declares an unexpected bin.depcruise: ${JSON.stringify(declared)}`);
+  }
+  return join(packageRoot, declared);
+}
+
 async function runDepcruise() {
-  const depcruiseBin = fileURLToPath(new URL('../../bin/dependency-cruise.mjs', import.meta.resolve('dependency-cruiser')));
+  const depcruiseBin = await resolveDepcruiseBin();
   try {
     const { stdout } = await execFileAsync(process.execPath, [depcruiseBin, 'src', '--config', '.dependency-cruiser.cjs', '--output-type', 'json'], {
       cwd: repoRoot,
