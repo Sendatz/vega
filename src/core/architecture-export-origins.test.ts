@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindExport, type ExplicitBinding, type ImportSource } from './architecture-export-identity.js';
 import { competingOrigin, exportOrigins, suppliesReplacement } from './architecture-export-origins.js';
+import { collectSnapshotFacts } from './architecture-facts.js';
 
 interface Entry {
   readonly kind: 'local' | 'namespace';
@@ -203,4 +204,54 @@ test('an unmarked forwarded export supplies both kinds of replacement', () => {
   const facts = graph({ a: { exports: [['value', fromD]] }, d: declared });
   assert.equal(suppliesReplacement(facts, 'a', 'value', false), true);
   assert.equal(suppliesReplacement(facts, 'a', 'value', true), true);
+});
+
+function assertImportRoute(importStatement: string, exportStatement: string, name: string, runtime: boolean) {
+  const facts = collectSnapshotFacts(new Map([
+    ['a.ts', 'export default class Legacy {}\nexport class modern {}'],
+    ['b.ts', `${importStatement}\n${exportStatement}`],
+    ['c.ts', "export * from './b';"],
+  ]));
+  for (const file of ['b.ts', 'c.ts']) {
+    assert.equal(suppliesReplacement(facts, file, name, false), runtime, file);
+    assert.equal(suppliesReplacement(facts, file, name, true), true, file);
+  }
+}
+
+test('a type-only import clause re-exported under a local alias supplies no runtime replacement', () => {
+  assertImportRoute("import type { modern as local } from './a';", 'export { local as renamed };', 'renamed', false);
+});
+
+test('an inline type import alias supplies no runtime replacement', () => {
+  assertImportRoute("import { type modern as local } from './a';", 'export { local as renamed };', 'renamed', false);
+});
+
+test('a default type import aliased on export supplies no runtime replacement', () => {
+  assertImportRoute("import type Local from './a';", 'export { Local as renamed };', 'renamed', false);
+});
+
+test('a default type import exported by name supplies no runtime replacement', () => {
+  assertImportRoute("import type Local from './a';", 'export { Local };', 'Local', false);
+});
+
+test('a regular class import supplies both kinds of replacement', () => {
+  assertImportRoute("import { modern as local } from './a';", 'export { local as renamed };', 'renamed', true);
+});
+
+test('a type-only explicit source supplies no runtime replacement', () => {
+  assertTypeRequestAlone(graph({
+    a: { exports: [['value', { kind: 'local', from: { target: 'd', imported: 'value', typeOnly: true } }]] },
+    d: declared,
+  }));
+});
+
+test('a type-only import route leaves a runtime star route to the same origin', () => {
+  const facts = collectSnapshotFacts(new Map([
+    ['a.ts', 'export class modern {}'],
+    ['b.ts', "import type { modern as local } from './a';\nexport { local as modern };"],
+    ['c.ts', "export * from './b';\nexport * from './a';"],
+  ]));
+  assert.deepEqual(exportOrigins(facts, 'c.ts', 'modern', false), new Set(['a.ts\0local\0modern']));
+  assert.equal(suppliesReplacement(facts, 'c.ts', 'modern', false), true);
+  assert.equal(suppliesReplacement(facts, 'c.ts', 'modern', true), true);
 });

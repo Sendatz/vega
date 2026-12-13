@@ -33,6 +33,7 @@ export function exportOrigins(
   if (entry !== undefined) {
     if (entry.typeOnly && !typeOnly) return new Set();
     const source = entry.from ?? (entry.local === undefined ? undefined : fileFacts?.imports.get(entry.local));
+    if (source?.typeOnly && !typeOnly) return new Set();
     return source === undefined
       ? new Set([`${file}\0${entry.kind}\0${entry.local ?? (typeOnly ? entry.typeOnlyName : undefined) ?? name}`])
       : exportOrigins(facts, source.target, source.imported, typeOnly, seen);
