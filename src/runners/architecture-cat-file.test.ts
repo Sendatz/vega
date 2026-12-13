@@ -81,6 +81,27 @@ test('rejects anything but full lowercase object IDs before launching Git', asyn
   }
 });
 
+test('rejects holes in the object list before launching Git', async (t) => {
+  const missing = join(await tempDir(t), 'missing');
+  const leading = new Array<string>(2);
+  leading[1] = 'HEAD';
+  const trailing = ['a'.repeat(40)];
+  trailing.length = 2;
+  for (const objects of [leading, trailing]) {
+    await assert.rejects(readArchitectureBatch(missing, objects), /Invalid git object ID/);
+  }
+});
+
+test('sends Git the object IDs it validated, reading each entry once', async (t) => {
+  const repo = await repository(t);
+  const content = Buffer.from('validated\n');
+  const object = writeBlob(repo, content);
+  const objects = [object];
+  let reads = 0;
+  Object.defineProperty(objects, 0, { get: () => (reads++ === 0 ? object : 'HEAD') });
+  await assertBytes(repo, objects, record(object, content));
+});
+
 test('rejects when Git cannot be launched', async (t) => {
   const missing = join(await tempDir(t), 'missing');
   await assert.rejects(readArchitectureBatch(missing, ['a'.repeat(40)]), { code: 'ENOENT' });

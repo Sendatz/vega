@@ -3,9 +3,14 @@ import { spawn } from 'node:child_process';
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 export function readArchitectureBatch(repoRoot: string, objects: readonly string[]): Promise<Buffer> {
-  const invalid = objects.find((object) => !OBJECT_ID.test(object));
-  if (invalid !== undefined) return Promise.reject(new Error(`Invalid git object ID: ${JSON.stringify(invalid)}`));
-  if (objects.length === 0) return Promise.resolve(Buffer.alloc(0));
+  const ids: string[] = [];
+  for (const object of objects) {
+    if (typeof object !== 'string' || !OBJECT_ID.test(object)) {
+      return Promise.reject(new Error(`Invalid git object ID: ${JSON.stringify(object)}`));
+    }
+    ids.push(object);
+  }
+  if (ids.length === 0) return Promise.resolve(Buffer.alloc(0));
   return new Promise((resolve, reject) => {
     const child = spawn('git', ['cat-file', '--batch'], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
@@ -24,6 +29,6 @@ export function readArchitectureBatch(repoRoot: string, objects: readonly string
       else if (streamError !== undefined) reject(streamError);
       else resolve(Buffer.concat(chunks));
     });
-    child.stdin.end(`${objects.join('\n')}\n`);
+    child.stdin.end(`${ids.join('\n')}\n`);
   });
 }
