@@ -178,6 +178,27 @@ JSON
 
 Use a separate worktree for each implementation. Run tasks that edit the same file in sequence. Have someone else review each change before merging.
 
+`plan-waves` only previews and starts nothing. `svega job-run run` starts a builder and a verifier agent for each job. Save the jobs as a manifest outside the repository, for example `~/svega-jobs/csv.json`. Each job needs `id`, `role` and `prompt`; `ownedPaths` are repository-relative.
+
+```json
+[
+  {"id":"parse","role":"implement","prompt":"Parse CSV rows in src/parse.ts.","ownedPaths":["src/parse.ts"]},
+  {"id":"docs","role":"implement","prompt":"Document CSV support in README.md.","ownedPaths":["README.md"]},
+  {"id":"format","role":"implement","prompt":"Format parsed rows in src/format.ts.","ownedPaths":["src/format.ts"],"dependsOn":["parse"]}
+]
+```
+
+`svega task plan-waves --tasks ~/svega-jobs/csv.json` accepts the same file and prints the plan above. To run it, name two different targets from `svega agents list`:
+
+```sh
+svega job-run run --jobs ~/svega-jobs/csv.json --parallel 2 --max-diff-lines 40 \
+  --builder claude --verifier codex
+```
+
+- `--parallel 2` runs at most two jobs at once. Jobs in one wave must not share an owned path, a `features` entry or a `resources` entry, and a job without `ownedPaths` runs alone.
+- Each job may change only its `ownedPaths` and at most 40 lines (additions plus deletions). Otherwise the job is sent back to the builder and fails if it stays outside the limits.
+- If `parse` does not pass, `format` is skipped and counted as failed. Every job worktree starts from the same base commit, so `format` does not see the `parse` changes.
+
 Follow the [parallel tasks playbook](skills/svega/playbooks/parallel-tasks.md) to batch notifications and keep every distinct result, even when messages match.
 
 ---
