@@ -32,9 +32,11 @@ if (task.includes('WAIT')) sleep(400);
 for (const step of task.split(' ')) {
   const [action, value] = step.split('=');
   if (action === 'write') {
-    mkdirSync(dirname(value), { recursive: true });
-    writeFileSync(value, 'changed\n');
+    const [file, lines = '1'] = value.split(':');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'changed\n'.repeat(Number(lines)));
   }
+  if (action === 'binary') writeFileSync(value, Buffer.from([0, 10, 0, 10]));
   if (action === 'move') execFileSync('git', ['mv', ...value.split(':')]);
   if (action === 'remove') execFileSync('git', ['rm', '-q', value]);
 }
@@ -193,7 +195,7 @@ test('job-run rejects unusable or repeated run options before dispatch and keeps
     assert.equal(result.status, 1, args.join(' '));
     assert.match(result.stderr, message, args.join(' '));
   };
-  for (const flag of ['--parallel']) {
+  for (const flag of ['--parallel', '--max-diff-lines']) {
     const once = new RegExp(`${flag} may be given only once`);
     for (const [first, second] of [['2x', '2'], ['2', '2x'], ['2', '2'], ['2x', '2x']]) {
       rejects(once, `${flag}=${first}`, `${flag}=${second}`);
@@ -212,6 +214,32 @@ test('job-run rejects unusable or repeated run options before dispatch and keeps
   }
   assert.deepEqual(events(), []);
   assert.equal(existsSync(join(cache, 'runs')), false);
+});
+
+test('job-run enforces --max-diff-lines on the actual diff and preserves ownership checks', posixOnly, async (t) => {
+  const { jobRun, reviews } = await setup(t);
+  const report = jobRun([
+    job('over', 'write=over.txt:4'),
+    job('deletion', 'write=new.txt:3 remove=keep.txt'),
+    job('within', 'write=within.txt:3 binary=data.bin'),
+    job('outside', 'write=stray.txt', ['owned.txt']),
+  ], '--max-diff-lines', '3');
+
+  const over = ['escalate', ['Mission scope budget exceeded', 'changed lines 4 exceed budget 3']];
+  assert.equal(report.code, 1);
+  assert.deepEqual(report.jobs, [
+    ['over', ...over], ['deletion', ...over], ['within', 'approve', []], ['outside', ...outside('stray.txt')],
+  ]);
+  assert.deepEqual(reviews(), ['within']);
+});
+
+test('mission accepts both run options when the action is implicit', posixOnly, async (t) => {
+  const { run, manifest, events } = await setup(t);
+  writeFileSync(manifest, JSON.stringify([job('a', 'write=a.txt:5')]));
+  const result = run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
+    '--parallel', '2', '--max-diff-lines=5');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(events(), ['start a', 'end a']);
 });
 
 test('job-run stops changes outside ownedPaths before review, including either side of a rename', posixOnly, async (t) => {
