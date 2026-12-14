@@ -402,12 +402,13 @@ const commands = {
   },
   'job-run': {
     usage: 'prepare | run-checks <run-id> <job-id> | finish <run-id> <job-id> --verdict <approve|reject|escalate> --summary <text> [--owner <id>] [--verifier <id>] | run\n'
-      + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --worktree <path>, --keep-branches <verified-only|all|none>, --test-mode <name>, [--allow-same-verifier], [--open-draft-pr]',
+      + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --worktree <path>, --keep-branches <verified-only|all|none>, --test-mode <name>, [--allow-same-verifier], [--open-draft-pr]\n'
+      + 'Run options: --parallel <n>. Manifest jobs may set ownedPaths, dependsOn, features and resources',
     options: {
       ...pstackOptions, ...jobOptions, base: option, mode: option, 'run-id': option, 'keep-branches': option,
       worktree: option, 'test-mode': option, summary: option, verdict: option, 'blocking-reason': repeated, 'open-draft-pr': flag,
       'max-fix-rounds': option, 'svega-bin': option, builder: option, owner: option, verifier: option,
-      'allow-same-verifier': flag, 'require-distinct-verifier': flag,
+      'allow-same-verifier': flag, 'require-distinct-verifier': flag, parallel: option,
     },
     summary: 'Run an automated implementation, check and review cycle.',
     group: 'advanced',
@@ -4637,16 +4638,20 @@ function missionSamples(report: MissionReport, targets: readonly AgentTarget[]):
 }
 
 function missionSchedule(jobs: readonly AgentJobSpec[]) {
-  const declared = (field: 'ownedPaths' | 'dependsOn') => Object.fromEntries(jobs.flatMap((job) => {
+  const declared = (field: 'ownedPaths' | 'dependsOn' | 'features' | 'resources') => Object.fromEntries(jobs.flatMap((job) => {
     const values = job[field];
     return values === undefined ? [] : [[job.id, values] as const];
   }));
-  return { jobPaths: declared('ownedPaths'), jobDependencies: declared('dependsOn') };
+  return {
+    jobPaths: declared('ownedPaths'), jobDependencies: declared('dependsOn'),
+    jobFeatures: declared('features'), jobResources: declared('resources'),
+  };
 }
 
 async function mission(args: Invocation, useCandidates = false): Promise<number> {
   const [rawAction = 'run', first, second] = args.positionals;
   const action = rawAction === 'run-checks' ? 'gate' : rawAction === 'finish' ? 'finalize' : rawAction;
+  const parallel = integer(args.value('parallel') ?? '1', '--parallel', 1);
   const cacheRoot = resolve(resolveCacheRoot(args.env));
   const executable = args.value('svega-bin');
   const invocation = executable === undefined
@@ -4752,7 +4757,8 @@ ${outcome.summary}`);
   const schedule = missionSchedule(resolvedJobs);
   const report = await runMission({
     ...settings, ...invocation, executionMode: mode, executor, gateVerifier: gateVerifier(args, repo.root),
-    ...schedule, scopeBudget: { jobAllowedPaths: schedule.jobPaths },
+    parallel, ...schedule,
+    scopeBudget: { jobAllowedPaths: schedule.jobPaths },
     runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
@@ -6238,6 +6244,15 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const parsed = splitResolverArgs(canonical, args);
     if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
       delete options.input;
+    }
+    if (canonical === 'job-run') {
+      const { positionals: [action = 'run'], tokens } = parseArgs({ args: parsed.options, options, strict: false, tokens: true });
+      for (const name of ['parallel']) {
+        if (action !== 'run') delete options[name];
+        else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
+          throw new Error(`--${name} may be given only once`);
+        }
+      }
     }
     const { values, positionals } = parseArgs({
       args: canonical === 'check' ? expandFileOptions(parsed.options) : parsed.options,
