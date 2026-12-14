@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt,
-  type FeatureFailureObservation, type FeatureObservation, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
+  type FeatureArtifact, type FeatureArtifactBytes, type FeatureFailureObservation, type FeatureObservation, type FeatureReceiptExpectation, type FeatureRecord, type FeatureRequirement,
   type FeatureResult,
 } from './feature-receipt.js';
 
@@ -243,4 +243,32 @@ test('hashing a typed bug record digests the before-run artifacts without mutati
   assert.ok(beforeRun.artifacts[0]?.bytes instanceof Uint8Array);
   const receipt = createFeatureReceipt({ ...input, features: [result], signingKey });
   assert.equal(failureOf(receipt, bugExpected), undefined);
+});
+
+test('explicit generic hashing promises only the hashes it computes for the current and before runs', () => {
+  type Promised = FeatureArtifact & FeatureArtifactBytes & { readonly sha256: 'deadbeef' };
+  type Narrowed = FeatureObservation & {
+    readonly artifacts: readonly Promised[];
+    readonly before: FeatureFailureObservation & { readonly artifacts: readonly Promised[] };
+  };
+  type Returned = ReturnType<typeof hashFeatureArtifacts<Narrowed>>;
+  type Current = Returned['artifacts'][number];
+  type Prior = NonNullable<Returned['before']>['artifacts'][number];
+  type NoBytes<T> = 'bytes' extends keyof T ? false : true;
+  type AnyHash<T extends FeatureArtifact> = string extends T['sha256'] ? true : false;
+  const promises: [NoBytes<Current>, AnyHash<Current>, NoBytes<Prior>, AnyHash<Prior>] = [true, true, true, true];
+  assert.equal(promises.length, 4);
+
+  const failed = hashFeatureArtifacts<FeatureFailureObservation>(beforeRun);
+  const reason: string = failed.failureReason;
+  assert.equal(reason, 'blank page');
+
+  const hashed = hashFeatureArtifacts<FeatureObservation>({ ...exportRecord, before: beforeRun });
+  assert.deepEqual(hashed.artifacts, [
+    { path: 'out/b.csv', sha256: '3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d' },
+    { path: 'out/a.csv', sha256: 'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb' },
+  ]);
+  assert.deepEqual(hashed.before?.artifacts, [
+    { path: 'shot.png', sha256: 'ff71cf74abb3ccb005b8b64371725db15edc42c1ad33413bbe561b2da3c85ef9' },
+  ]);
 });
