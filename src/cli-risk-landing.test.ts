@@ -1,19 +1,32 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { resolveRepoStateDir } from './core/cache.js';
+import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+const fixtureEnv = {
+  PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
+  TMPDIR: process.env.TMPDIR,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+};
+
+async function fixtureDir(t: test.TestContext, prefix: string): Promise<string> {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = realpathSync(mkdtempSync(join(cacheRoot, prefix)));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  return execFileSync('git', args, { cwd, env: fixtureEnv, encoding: 'utf8' }).trim();
 }
 
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
@@ -47,13 +60,39 @@ if (args[0] === 'repo') {
 `;
 }
 
+function fixtureAssertion(baseFiles: Readonly<Record<string, string>>): string {
+  if ('search.js' in baseFiles) return `
+    const { empty } = await import('./search.js');
+    assert.ok(empty === null || (Array.isArray(empty) && empty.length === 0));`;
+  if ('large.js' in baseFiles) return `
+    const files = ['./large.js', './moved.js'].filter(existsSync);
+    const values = await Promise.all(files.map(async file => {
+      const { value0, value150 } = await import(file);
+      return [value0, value150];
+    }));
+    assert.deepEqual(values, [[0, 150]]);`;
+  if ('.svega.json' in baseFiles) {
+    const patterns = `const paths = JSON.parse(readFileSync('.svega.json', 'utf8')).guard.protectedPaths.map(rule => rule.pattern);`;
+    if ('package-lock.json' in baseFiles) return String.raw`
+      ${patterns}
+      const locks = ['package-lock.json', 'old-lock.txt'].filter(existsSync).map(file => readFileSync(file, 'utf8'));
+      assert.deepEqual([paths, locks], [['secrets/**'], ['{\n  "a": 1\n}\n']]);`;
+    return `
+      ${patterns}
+      assert.deepEqual(paths, ['.env', 'secrets/']);`;
+  }
+  if ('src/secret.ts' in baseFiles) return String.raw`
+    const text = readFileSync('src/secret.ts', 'utf8');
+    assert.ok(text === 'export const empty = null;\n' || text === 'export const empty = [];\n');`;
+  throw new Error('Missing assertion for landing fixture');
+}
+
 async function reviewedTask(
   t: test.TestContext,
   baseFiles: Readonly<Record<string, string>>,
   change: (worktree: string, succeed: (...args: string[]) => Promise<void>) => void | Promise<void>,
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-risk-landing-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = await fixtureDir(t, 'svega-risk-landing-');
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const bin = join(root, 'bin');
@@ -67,12 +106,12 @@ async function reviewedTask(
   git(repo, 'commit', '-m', 'init');
 
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...fixtureEnv,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
-    PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+    PATH: `${bin}${delimiter}${fixtureEnv.PATH}`,
   };
   writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 
@@ -93,6 +132,13 @@ async function reviewedTask(
   };
 
   await succeed('task', 'add', 'Change search', '--change', '--owner', 'implementer');
+  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '-e', `
+    const assert = require('node:assert/strict');
+    const { existsSync, readFileSync } = require('node:fs');
+    require('node:test')('landing fixture', async () => {
+      ${fixtureAssertion(baseFiles)}
+    });
+  `);
   const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
   const worktree = store.items[0].binding.worktreeRoot as string;
@@ -209,8 +255,7 @@ test('protected paths match like the write guard and block --risk-auto', async (
 });
 
 test('an absolute exact protected path rates high and blocks --risk-auto', async (t) => {
-  const packDir = mkdtempSync(join(tmpdir(), 'svega-risk-pack-'));
-  t.after(() => rmSync(packDir, { recursive: true, force: true }));
+  const packDir = await fixtureDir(t, 'svega-risk-pack-');
   const task = await reviewedTask(t, { 'src/secret.ts': source }, async (worktreeRoot, succeed) => {
     const rule = { id: 'secret', pattern: join(worktreeRoot, 'src/secret.ts'), matchMode: 'exact', reason: 'Secrets need review.', enforce: 'default', suggestedCommand: 'ask a maintainer' };
     writeFiles(packDir, {
