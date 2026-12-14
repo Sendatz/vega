@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { foldSplitFileLoads } from './fold-spec-loads.js';
+import type { NamesFile } from './report-files.js';
+import { splitReportLines } from './report-lines.js';
+
+function summary(tests: number, suites = 0): readonly string[] {
+  return [
+    `ℹ tests ${tests}`,
+    `ℹ suites ${suites}`,
+    `ℹ pass ${tests}`,
+    'ℹ fail 0',
+    'ℹ cancelled 0',
+    'ℹ skipped 0',
+    'ℹ todo 0',
+  ];
+}
+
+function knownFiles(...names: readonly string[]): NamesFile {
+  const known = new Set(names);
+  return (name) => known.has(name);
+}
+
+function fold(printed: readonly string[], namesFile: NamesFile) {
+  const output = printed.join('\n');
+  const lines = Object.freeze(output.replace(/\x1b\[[0-9;]*m/g, '').split('\n'));
+  const folded = foldSplitFileLoads(lines, splitReportLines(output), namesFile);
+  const end = folded.lines.length - 1;
+  return { ...folded, input: lines, limitAtEnd: folded.loadLimits[end] };
+}
+
+function blanked(lines: readonly string[], ...spans: readonly (readonly [number, number])[]): readonly string[] {
+  return lines.map((line, index) => (spans.some(([from, to]) => index >= from && index <= to) ? '' : line));
+}
+
+function splitLoads(count: number) {
+  const names = Array.from({ length: count }, (_, index) => `load${index} (1ms)\n✔ end${index}`);
+  return { names, printed: names.flatMap((name) => `✔ ${name} (9ms)`.split('\n')) };
+}
+
+test('blanks names split by line feeds even when they hold count and pass lookalikes', () => {
+  const names = ['measure (14ms)\nℹ tests 1\nℹ pass 1\nend', 'load (1ms)\n✔ second', 'tail\n'];
+  const printed = [...names.flatMap((name) => `✔ ${name} (9ms)`.split('\n')), ...summary(3)];
+  const result = fold(printed, knownFiles(...names));
+  assert.deepEqual(result.lines, blanked(result.input, [0, 3], [4, 5], [6, 7]));
+  assert.deepEqual([...result.fileLoads], [0, 4, 6]);
+  assert.equal(result.limitAtEnd, 0);
+});
+
+test('matches a file name that holds ANSI codes through the raw printed span', () => {
+  const name = 'a\x1b[31mb (1ms)\n✔ tail';
+  for (const label of [`✔ ${name} (9ms)`, `\x1b[32m✔ ${name} \x1b[90m(9ms)\x1b[39m\x1b[39m`]) {
+    const result = fold([...label.split('\n'), ...summary(1)], knownFiles(name));
+    assert.deepEqual(result.lines, blanked(result.input, [0, 1]));
+    assert.deepEqual([...result.fileLoads], [0]);
+  }
+});
+
+test('keeps the longest file name when a shorter one matches its start', () => {
+  const printed = ['✔ run (2ms)', 'segment (3ms)', '✔ more (9ms)', ...summary(1)];
+  const result = fold(printed, knownFiles('run (2ms)\nsegment', 'run (2ms)\nsegment (3ms)\n✔ more'));
+  assert.deepEqual(result.lines, blanked(result.input, [0, 2]));
+  assert.deepEqual([...result.fileLoads], [0]);
+});
+
+test('leaves ordinary points alone, including single line names and tests that together spell a file name', () => {
+  const printed = ['✔ a (1ms)', '✔ b (2ms)', '✔ load.mjs (3ms)', 'request finished (3ms)', ...summary(3)];
+  const before = [...printed];
+  const result = fold(printed, knownFiles('load.mjs', 'a (1ms)\n✔ b'));
+  assert.deepEqual(result.lines, before);
+  assert.deepEqual(result.input, before);
+  assert.deepEqual([...result.fileLoads], []);
+  assert.deepEqual(result.loadLimits, before.map(() => 0));
+});
+
+test('blanks adjacent split names and keeps nested suites with their closing lines', () => {
+  const names = ['load (1ms)\n✔ second', 'other (1ms)\n✔ third'];
+  const loads = names.flatMap((name) => `✔ ${name} (9ms)`.split('\n'));
+  const suite = ['▶ outer', '  ▶ inner', '    ✔ adds (1ms)', '  ✔ inner (2ms)', '✔ outer (3ms)'];
+  const counts = summary(3, 2);
+
+  const before = fold([...loads, ...suite, ...counts], knownFiles(...names));
+  assert.deepEqual(before.lines, blanked(before.input, [0, 3]));
+  assert.deepEqual([...before.fileLoads], [0, 2]);
+  assert.equal(before.limitAtEnd, 0);
+
+  const after = fold([...suite, ...loads, ...counts], knownFiles(...names));
+  assert.deepEqual(after.lines, blanked(after.input, [5, 8]));
+  assert.deepEqual([...after.fileLoads], [5, 7]);
+  assert.equal(after.limitAtEnd, 0);
+});
+
+test('folds 32 crossing names and counts the 33rd as unresolved at the summary end', () => {
+  const within = splitLoads(32);
+  const resolved = fold([...within.printed, ...summary(32)], knownFiles(...within.names));
+  assert.equal(resolved.fileLoads.size, 32);
+  assert.equal(resolved.limitAtEnd, 0);
+
+  const beyond = splitLoads(33);
+  const unresolved = fold([...beyond.printed, ...summary(33)], knownFiles(...beyond.names));
+  assert.equal(unresolved.fileLoads.size, 32);
+  assert.deepEqual(unresolved.lines.slice(64, 66), ['✔ load32 (1ms)', '✔ end32 (9ms)']);
+  assert.equal(unresolved.limitAtEnd, 1);
+  assert.equal(unresolved.fileLoads.size + (unresolved.limitAtEnd ?? 0), 33);
+
+  const beside = fold([...beyond.printed, '✔ genuine (2ms)', ...summary(34)], knownFiles(...beyond.names));
+  assert.equal(beside.loadLimits.length, beside.lines.length);
+  assert.ok(beside.fileLoads.size + (beside.limitAtEnd ?? Number.NaN) < 34);
+});
+
+// The first label spends all 32 crossing probes, so the second point pair stays unprobed.
+const probesSpent = [
+  '✔ printed (1ms)',
+  '✔ /health (2ms)',
+  ...Array.from({ length: 31 }, () => 'request finished (3ms)'),
+  '✔ first (3ms)',
+  '✔ second (4ms)',
+  ...summary(1),
+];
+
+test('rules a printed label out only when its spellings are known to be absent', () => {
+  const absent = fold(probesSpent, () => false);
+  assert.equal(absent.limitAtEnd, 1);
+
+  const unknown = fold(probesSpent, (_, whenExhausted = true) => whenExhausted);
+  assert.deepEqual(unknown.lines, probesSpent);
+  assert.deepEqual([...unknown.fileLoads], []);
+  assert.equal(unknown.limitAtEnd, 2);
+});
+
+test('rules nothing out when the raw lines do not align with the report lines', () => {
+  const source = splitReportLines(`${probesSpent.join('\n')}\r`);
+  const result = foldSplitFileLoads(probesSpent, source, () => false);
+  assert.equal(result.loadLimits[probesSpent.length - 1], 2);
+});
+
+test('keeps a report with many genuine tests proven beside noisy printed lines', () => {
+  const noise = Array.from({ length: 40 }, (_, index) => `✔ printed ${index} (1ms)`);
+  const real = Array.from({ length: 100 }, (_, index) => `✔ real ${index} (1ms)`);
+  const result = fold([...noise, ...real, ...summary(100)], () => false);
+  assert.deepEqual(result.lines, result.input);
+  assert.deepEqual([...result.fileLoads], []);
+  assert.ok((result.limitAtEnd ?? Number.NaN) <= 40);
+});
+
+test('joins names up to 4096 characters and no further', () => {
+  for (const [length, folded] of [[4096, 1], [4097, 0]] as const) {
+    const name = `${'a'.repeat(length)}\nend`;
+    const result = fold([...`✔ ${name} (9ms)`.split('\n'), ...summary(1)], knownFiles(name));
+    assert.equal(result.fileLoads.size, folded, `${length}`);
+  }
+});
+
+test('asks about the same names in the same order and about at most 32 crossing names', () => {
+  const loads = splitLoads(40);
+  const run = () => {
+    const asked: string[] = [];
+    const known = knownFiles(...loads.names);
+    fold([...loads.printed, ...summary(40)], (name) => {
+      asked.push(name);
+      return known(name);
+    });
+    return asked;
+  };
+  const first = run();
+  assert.deepEqual(run(), first);
+  assert.deepEqual([...new Set(first)], loads.names.slice(0, 32));
+});
