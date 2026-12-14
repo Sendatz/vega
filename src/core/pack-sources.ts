@@ -13,6 +13,7 @@ import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { withoutReceiptSigningKeys } from './signing-env.js';
+import { computeConfigHash } from './trust.js';
 
 const manifestFile = 'svega-pack.json';
 const exec = promisify(execFile);
@@ -581,11 +582,15 @@ function archiveTreePath(cache: string, sha256: string): string {
   return join(cache, 'archive-trees', sha256 + '.json');
 }
 
+function archiveTreeChecksum(sha256: string, treeSha256: string): string {
+  return computeConfigHash(['svega-archive-tree', 1, sha256, treeSha256]);
+}
+
 async function storeArchiveTree(cache: string, sha256: string, treeSha256: string): Promise<void> {
   const path = archiveTreePath(cache, sha256);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await requireRealDirectory(dirname(path));
-  await atomicWrite(path, JSON.stringify({ version: 1, sha256, treeSha256 }) + '\n');
+  await atomicWrite(path, JSON.stringify({ version: 1, sha256, treeSha256, checksum: archiveTreeChecksum(sha256, treeSha256) }) + '\n');
 }
 
 async function archiveSnapshot(cache: string, sha256: string): Promise<string> {
@@ -593,7 +598,8 @@ async function archiveSnapshot(cache: string, sha256: string): Promise<string> {
   await requireRealDirectory(dirname(path));
   const entry: unknown = JSON.parse((await readRegularFile(path)).bytes.toString('utf8'));
   if (!isRecord(entry) || entry.version !== 1 || entry.sha256 !== sha256
-    || typeof entry.treeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.treeSha256)) throw new Error('Invalid archive cache entry');
+    || typeof entry.treeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.treeSha256)
+    || entry.checksum !== archiveTreeChecksum(sha256, entry.treeSha256)) throw new Error('Invalid archive cache entry');
   const parent = join(cache, 'snapshots');
   await requireRealDirectory(parent);
   const snapshot = join(parent, entry.treeSha256);

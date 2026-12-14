@@ -34,6 +34,12 @@ async function fixture(t: test.TestContext) {
   return { root, pack, source, sha256, cachePacksDir, registration, mapping, sync, lookup };
 }
 
+function entry(content: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(content);
+  assert.ok(typeof value === 'object' && value !== null);
+  return { ...value };
+}
+
 async function inventory(dir: string): Promise<string[]> {
   const names = (await readdir(dir, { recursive: true })).sort();
   return Promise.all(names.map(async (name) => {
@@ -92,8 +98,7 @@ test('pin mismatch and changed archive bytes are rejected', async (t) => {
 test('missing or malformed associations are rejected without falling back to a digest-named directory', async (t) => {
   const { sha256, cachePacksDir, mapping, sync, lookup } = await fixture(t);
   const fresh = await sync();
-  const recorded: unknown = JSON.parse(await readFile(mapping, 'utf8'));
-  assert.ok(typeof recorded === 'object' && recorded !== null);
+  const recorded = entry(await readFile(mapping, 'utf8'));
   await cp(fresh.packDir, join(cachePacksDir, 'snapshots', sha256), { recursive: true });
   const malformed = [
     '{', 'null', '[]',
@@ -109,6 +114,40 @@ test('missing or malformed associations are rejected without falling back to a d
   await rm(mapping);
   await assert.rejects(lookup(), unavailable);
   await sync();
+  assert.equal((await lookup()).packDir, fresh.packDir);
+});
+
+test('a pair that mixes two intact trees is rejected', async (t) => {
+  const { root, pack, cachePacksDir, registration, mapping, sync, lookup } = await fixture(t);
+  const fresh = await sync();
+  await writeFile(join(pack, 'svega-pack.json'), JSON.stringify({ ...manifest, name: 'Second Pack' }));
+  const source = join(root, 'second.tgz');
+  const { sha256 } = await bundlePolicyPack(pack, source);
+  const second = await resolvePackSource({ ...registration, source, sha256 }, { cachePacksDir });
+  assert.notEqual(second.packDir, fresh.packDir);
+  const recorded = await readFile(mapping, 'utf8');
+  const other = await readFile(join(cachePacksDir, 'archive-trees', sha256 + '.json'), 'utf8');
+  await writeFile(mapping, JSON.stringify({ ...entry(recorded), treeSha256: entry(other).treeSha256 }));
+  await assert.rejects(lookup(), unavailable);
+  await writeFile(mapping, recorded);
+  assert.equal((await lookup()).packDir, fresh.packDir);
+});
+
+test('a missing, malformed or incoherent pair checksum is rejected and never repaired by a read', async (t) => {
+  const { cachePacksDir, mapping, sync, lookup } = await fixture(t);
+  const fresh = await sync();
+  const recorded = await readFile(mapping, 'utf8');
+  const { checksum, ...unchecked } = entry(recorded);
+  assert.ok(typeof checksum === 'string' && /^[a-f0-9]{64}$/.test(checksum));
+  for (const corrupted of [unchecked, ...[null, 1, '', '0'.repeat(64), checksum.toUpperCase(), [checksum]]
+    .map((value) => ({ ...unchecked, checksum: value }))]) {
+    await writeFile(mapping, JSON.stringify(corrupted));
+    const before = await inventory(cachePacksDir);
+    await assert.rejects(lookup(), unavailable, JSON.stringify(corrupted));
+    assert.deepEqual(await inventory(cachePacksDir), before);
+  }
+  await sync();
+  assert.equal(await readFile(mapping, 'utf8'), recorded);
   assert.equal((await lookup()).packDir, fresh.packDir);
 });
 
