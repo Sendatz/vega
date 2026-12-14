@@ -36,6 +36,18 @@ const rows: readonly (readonly [string, ArchitectureAuditResult, string])[] = [
     'Architecture audit: pass (0 blocking, 0 grandfathered)\nModules:\nFindings:\nProposals (advisory):\n  unreferenced-export src/b.ts:2:14\n    x is unused\n    Suggestion: Remove x'],
   ['A8 migration preview and source count are not printed', { ...empty, sourceFiles: 12, migrationPreview: [{ file: 'src/a.ts', line: 1, column: 1, start: 0, end: 1, oldText: 'a', newText: 'b' }] },
     'Architecture audit: pass (0 blocking, 0 grandfathered)\nModules:\nFindings:\nProposals (advisory):'],
+  ['A10 modules keep input order', { ...empty, modules: [
+    { id: 'z', root: 'src/z', files: 1, exports: 0, dependsOn: [] },
+    { id: 'a', root: 'src/a', files: 1, exports: 0, dependsOn: [] },
+  ] },
+    'Architecture audit: pass (0 blocking, 0 grandfathered)\nModules:\n  z (src/z): 1 files, depends on none\n  a (src/a): 1 files, depends on none\nFindings:\nProposals (advisory):'],
+  ['A11 dependencies keep input order', { ...empty, modules: [{ id: 'm', root: 'src/m', files: 2, exports: 0, dependsOn: ['c', 'a', 'b'] }] },
+    'Architecture audit: pass (0 blocking, 0 grandfathered)\nModules:\n  m (src/m): 2 files, depends on c, a, b\nFindings:\nProposals (advisory):'],
+  ['A12 proposals keep input order', { ...empty, proposals: [
+    { kind: 'unreferenced-export', file: 'y.ts', line: 1, column: 1, message: 'y is unused', suggestion: 'Remove y', relatedLocations: [] },
+    { kind: 'unreferenced-export', file: 'b.ts', line: 2, column: 3, message: 'b is unused', suggestion: 'Remove b', relatedLocations: [] },
+  ] },
+    'Architecture audit: pass (0 blocking, 0 grandfathered)\nModules:\nFindings:\nProposals (advisory):\n  unreferenced-export y.ts:1:1\n    y is unused\n    Suggestion: Remove y\n  unreferenced-export b.ts:2:3\n    b is unused\n    Suggestion: Remove b'],
 ];
 
 for (const [name, report, expected] of rows) {
