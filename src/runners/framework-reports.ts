@@ -37,9 +37,19 @@ function hasOnlySupportedSegments(format: TestExecutionFormat, body: string): bo
     && withoutVitestTotal.split(/[,|]/).every((entry) => segment.test(entry));
 }
 
+// A digit-free body is incomplete only when an outcome opens it and ends at a real boundary, which keeps
+// filenames and paths neutral. Any following word continues a result verb, but not the nouns total and todo.
+const resultVerb = '(?:passed|failed|skipped|cancelled)';
+const resultNoun = '(?:todo|total)';
+const punctuationBoundary = '$|[.!?:]+(?:\\s|$)|\\s*[,|;]';
+const incompleteStatus = new RegExp(
+  `^(?:(?:\\(${resultVerb}\\)|${resultVerb})(?=${punctuationBoundary}|\\s)`
+  + `|(?:\\(${resultNoun}\\)|${resultNoun})(?=${punctuationBoundary}|\\s+(?:[-–—](?:\\s|$)|\\()))`,
+);
+
 function malformedOrReport(format: TestExecutionFormat, body: string): FrameworkLineParse {
   if (!hasOnlySupportedSegments(format, body)) {
-    return /\d/.test(body) ? { kind: 'malformed' } : { kind: 'none' };
+    return /\d/.test(body) || incompleteStatus.test(body) ? { kind: 'malformed' } : { kind: 'none' };
   }
   const passedValues = countValues(body, 'passed');
   const failedValues = countValues(body, 'failed');
