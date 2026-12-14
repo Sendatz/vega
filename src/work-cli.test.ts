@@ -458,6 +458,14 @@ test('checks 12, 16, 17: vacuous gate rejected, gate loosening requires counters
   assert.match(vacuousGate.stdout, /Nothing exercised this change\./);
 
   await fx.run(['work', 'add', 'Weaken CI', '--change', '--owner', 'ana']);
+  const appProbe = `require('node:test')('value is a positive integer', async () => {
+    const { value } = await import('./app.js');
+    require('node:assert/strict').ok(Number.isInteger(value) && value > 0);
+  });`;
+  const probe2 = await fx.run([
+    'work', 'repro', 'task-2', '--accept-passing-base', '--', process.execPath, '-e', appProbe,
+  ], { env: offlineEnv });
+  assert.equal(probe2.code, 0, `${probe2.stdout}\n${probe2.stderr}`);
   const s2 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
   const wt2 = s2.items.find((i: { id: string }) => i.id === 'task-2').binding.worktreeRoot;
   writeFileSync(join(wt2, 'app.js'), 'export const value = 2;\n');
@@ -473,6 +481,10 @@ test('checks 12, 16, 17: vacuous gate rejected, gate loosening requires counters
   assert.match(looseVerdict.stderr, /svega pr approve-rule-change/);
 
   await fx.run(['work', 'add', 'Three strikes', '--change', '--owner', 'ana']);
+  const probe3 = await fx.run([
+    'work', 'repro', 'task-3', '--accept-passing-base', '--', process.execPath, '-e', appProbe,
+  ], { env: offlineEnv });
+  assert.equal(probe3.code, 0, `${probe3.stdout}\n${probe3.stderr}`);
   const s3 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
   const wt3 = s3.items.find((i: { id: string }) => i.id === 'task-3').binding.worktreeRoot;
   writeFileSync(join(wt3, 'app.js'), 'export const value = 3;\n');
@@ -697,6 +709,14 @@ test('canonical task lifecycle: add, reproduce, run-checks, record-review, check
 
   const add2 = await fx.run(['task', 'add', 'Offline change', '--change', '--owner', 'implementer'], { env: offlineEnv });
   assert.equal(add2.code, 0, add2.stderr);
+  const probe2 = await fx.run([
+    'task', 'reproduce', 'task-2', '--accept-passing-base', '--', process.execPath, '-e',
+    `require('node:test')('empty is null or an empty array', async () => {
+      const { empty } = await import('./search.js');
+      require('node:assert/strict').ok(empty === null || (Array.isArray(empty) && empty.length === 0));
+    });`,
+  ], { env: offlineEnv });
+  assert.equal(probe2.code, 0, `${probe2.stdout}\n${probe2.stderr}`);
   const store2 = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
   const wt2 = store2.items.find((i: { id: string }) => i.id === 'task-2').binding.worktreeRoot as string;
   writeFileSync(join(wt2, 'search.js'), 'export const empty = [];\nexport const ok = true;\n');
