@@ -5,6 +5,7 @@ import { splitReportLines } from './report-lines.js';
 import { parseNodeReports } from './node-reports.js';
 import { parseFrameworkReports } from './framework-reports.js';
 import { decideTestExecution, type ParsedReports } from './report-decision.js';
+import { selectedSpecFile } from './direct-node-spec.js';
 type ReportLines = ReturnType<typeof splitReportLines>;
 export interface TestExecutionInput {
   readonly exitCode: number;
@@ -12,6 +13,7 @@ export interface TestExecutionInput {
   readonly stderr: string;
   readonly startupFailure?: string;
   readonly workspace?: TestWorkspace;
+  readonly nodeSpecFiles?: readonly string[];
 }
 function stripAnsi(value: string): string {
   return value.replace(/\x1b\[[0-9;]*m/g, '');
@@ -62,7 +64,10 @@ function hasClearSpecBoundaries(parsed: ParsedReports, raw: string): boolean {
 export function classifyTestExecution(input: TestExecutionInput): TestExecutionEvidence {
   if (input.startupFailure !== undefined) return { status: 'not-run' };
   const namesFile = workspaceFiles(input.workspace);
-  const stdout = parseStream(input.stdout, namesFile);
+  const selected = selectedSpecFile(input, namesFile);
+  const namesStdoutFile: NamesFile = selected === undefined ? namesFile : (name, whenExhausted) =>
+    (!name.includes('\n') || name === selected) && namesFile(name, whenExhausted);
+  const stdout = parseStream(input.stdout, namesStdoutFile);
   const stderr = parseStream(input.stderr, namesFile);
   const result = decideTestExecution(input.exitCode, stdout, stderr);
   if (result.status !== 'unknown' || !result.passed || input.exitCode !== 0) return result;
