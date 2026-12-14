@@ -1,5 +1,5 @@
 import type { GateLooseningFinding } from '../types.js';
-import { matchesPolicyPattern } from './policy-pack.js';
+import { matchesEvidencePath, matchesPolicyPattern } from './policy-pack.js';
 
 export type LandingRiskTier = 'low' | 'medium' | 'high';
 export type LandingRiskDecision = 'auto-merge' | 'human-review' | 'block';
@@ -26,6 +26,14 @@ export interface LandingRiskVerdict {
 const defaultSafeDocPatterns: readonly string[] = ['README.md', 'README.*.md', 'CHANGELOG.md', 'docs/**/*.md'];
 const defaultMaxAutoMergeFiles = 10;
 const defaultMaxAutoMergeLines = 300;
+
+export function isDocumentationOnly(changedFiles: readonly string[]): boolean {
+  return changedFiles.length > 0 && changedFiles.every((file) =>
+    !file.includes('\\')
+    && file.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
+    && defaultSafeDocPatterns.some((pattern) => matchesEvidencePath(pattern, file)),
+  );
+}
 
 interface RiskTrigger {
   readonly applies: boolean;
