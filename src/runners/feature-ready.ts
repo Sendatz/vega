@@ -39,12 +39,16 @@ export async function diagnoseFeature(input: DiagnoseFeatureInput): Promise<Diag
   let budget = timeoutMs;
   for (;;) {
     const { evidence, signal, tail } = await probe(budget);
-    const left = deadline - clock.now();
-    if (evidence.exitCode === 0 && !evidence.timedOut && signal === null && left >= 0) return { ready: true, evidence };
-    if (serviceExited !== undefined && !serviceExited() && !evidence.timedOut && left > 0) {
-      await clock.sleep(Math.min(POLL_MS, left));
-      budget = Math.floor(deadline - clock.now());
-      if (budget >= 1 && !serviceExited()) continue;
+    if (evidence.exitCode === 0 && !evidence.timedOut && signal === null && clock.now() <= deadline) return { ready: true, evidence };
+    if (serviceExited !== undefined && !evidence.timedOut && !serviceExited()) {
+      const left = deadline - clock.now();
+      if (left > 0) {
+        await clock.sleep(Math.min(POLL_MS, left));
+        if (!serviceExited()) {
+          budget = Math.floor(deadline - clock.now());
+          if (budget >= 1) continue;
+        }
+      }
     }
     return { ready: false, evidence, reason: `Diagnose failed: ${tail.trim() || 'the probe produced no output.'}` };
   }

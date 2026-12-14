@@ -29,6 +29,9 @@ function harness(...attempts: readonly Attempt[]) {
     budgets,
     sleeps,
     elapsed: () => time - 5000,
+    advance: (ms: number): void => {
+      time += ms;
+    },
     clock: {
       now: () => time,
       sleep: (ms: number): Promise<void> => {
@@ -181,5 +184,49 @@ describe('diagnoseFeature with a service', () => {
     assert.equal(result.ready, false);
     assert.deepEqual(run.budgets, [101]);
     assert.deepEqual(run.sleeps, [100]);
+  });
+});
+
+describe('diagnoseFeature with a slow service check', () => {
+  const slowCheck = async (timeoutMs: number) => {
+    const run = harness({ takes: 0 }, { exitCode: 0, takes: 0 });
+    const serviceExited = (): boolean => {
+      run.advance(2);
+      return false;
+    };
+    const result = await diagnoseFeature({ timeoutMs, probe: run.probe, serviceExited, clock: run.clock });
+    return { run, result };
+  };
+
+  const expired: readonly (readonly [number, number])[] = [
+    [5, 3],
+    [103, 100],
+    [104, 100],
+  ];
+  for (const [timeoutMs, wait] of expired) {
+    it(`does not retry when the check uses up a ${timeoutMs} ms budget`, async () => {
+      const { run, result } = await slowCheck(timeoutMs);
+      assert.deepEqual(result, { ready: false, evidence: outcome(1, {}).evidence, reason: 'Diagnose failed: attempt 1' });
+      assert.deepEqual(run.budgets, [timeoutMs]);
+      assert.deepEqual(run.sleeps, [wait]);
+    });
+  }
+
+  it('retries with the time left after the check', async () => {
+    const { run, result } = await slowCheck(105);
+    assert.equal(result.ready, true);
+    assert.deepEqual(run.budgets, [105, 1]);
+    assert.deepEqual(run.sleeps, [100]);
+  });
+
+  it('does not wait when the check passes the deadline', async () => {
+    const run = harness({ takes: 0 });
+    const serviceExited = (): boolean => {
+      run.advance(6);
+      return false;
+    };
+    const result = await diagnoseFeature({ timeoutMs: 5, probe: run.probe, serviceExited, clock: run.clock });
+    assert.equal(result.ready, false);
+    assert.deepEqual(run.sleeps, []);
   });
 });
