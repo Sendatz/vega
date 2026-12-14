@@ -3,11 +3,14 @@ import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { TOOL_EVIDENCE } from '../core/check-evidence.js';
 import { parseFindings } from '../core/finding-parsers.js';
 import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type {
-  CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus,
+  CheckExecutionStatus, CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult,
+  TrustStatus,
 } from '../types.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 function trustRequiredMessage(trustFix = 'svega trust approve'): string {
   return `Repository-defined commands require approval. Run: ${trustFix}`;
@@ -84,16 +87,27 @@ async function resolveWorktreePath(worktreeRoot: string, path: string) {
 async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string): Promise<RawCheckOutput> {
   const { command, timeoutMs, tool = 'custom', ratchetMode = 'baseline-fingerprint' } = check;
   const start = performance.now();
-  const result = { tool, mode: ratchetMode, command };
+  const result = {
+    tool,
+    customCheckId: check.id,
+    mode: ratchetMode,
+    command,
+    ...(check.evidence === undefined ? {} : { evidence: check.evidence }),
+  };
   try {
     const { root, path: cwd } = await resolveWorktreePath(worktreeRoot, check.cwd ?? '.');
     const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, { timeoutMs });
+    const provenPass = TOOL_EVIDENCE[tool] !== 'exercise'
+      || classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd, root } }).status === 'success';
+    const execution: CheckExecutionStatus = failure !== undefined ? 'not-run'
+      : exitCode !== 0 ? 'failure'
+      : provenPass ? 'success' : 'not-run';
     const parsed = failure === undefined
       ? parseFindings(check.parser ?? 'exit-code', { stdout, stderr, exitCode, command, tool, worktreeRoot: root })
       : { findings: [], error: failure };
-    return { ...result, durationMs: performance.now() - start, ...parsed };
+    return { ...result, execution, durationMs: performance.now() - start, ...parsed };
   } catch (error) {
-    return { ...result, durationMs: performance.now() - start, findings: [], error: messageOf(error) };
+    return { ...result, execution: 'not-run', durationMs: performance.now() - start, findings: [], error: messageOf(error) };
   }
 }
 
@@ -108,7 +122,7 @@ export async function runGenericCustomChecks(
   if (checks.length === 0) return [];
   if (options.trustStatus !== 'trusted') {
     return [{
-      tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, findings: [],
+      tool: 'custom', mode: 'baseline-fingerprint', durationMs: 0, findings: [], execution: 'not-run',
       command: 'svega custom checks', error: trustRequiredMessage(options.trustFix),
     }];
   }
