@@ -8,6 +8,12 @@ import { specCloserIndexes } from './spec-shape.js';
 
 type ReportLines = ReturnType<typeof splitReportLines>;
 
+const TAP_HEADER = 'TAP version 13';
+
+function isTapFailure(line: string): boolean {
+  return /^not ok \d+ - \s*\S/.test(line) && !/\s#\s*(?:SKIP|TODO)\b/i.test(line);
+}
+
 // Node's TAP reporter prints ANSI codes in a file name as is, so only the raw line still names the file.
 function tapPoint(lines: readonly string[], source: ReportLines, index: number, namesFile: NamesFile) {
   const point = tapPassingPoint(lines, index, namesFile);
@@ -22,13 +28,15 @@ function parseNodeCountReports(
   framed: boolean,
   namesFile: NamesFile,
 ): ParsedReports {
-  if (!framed) return { reports: [], malformed: false };
+  if (!framed && !output.includes(TAP_HEADER)) return { reports: [], malformed: false };
   const marker = format === 'tap' ? '#' : 'ℹ';
   const countLine = new RegExp(`^${marker}\\s+(tests|pass|fail|cancelled|skipped|todo)\\s+(\\d+)\\s*$`);
   const invalidCountLine = new RegExp(`^${marker}\\s+(tests|suites|pass|fail|cancelled|skipped|todo)(?:\\s+.*)?\\s*$`);
   const suiteLine = new RegExp(`^${marker}\\s+suites\\s+(\\d+)\\s*$`);
   const reports: ExecutionReport[] = [];
   let malformed = false;
+  let tapState: 'closed' | 'open' | 'failing' = 'closed';
+  let unfinishedTapFailure = false;
   let draft: TapDraft | undefined;
   let namedPass = false;
   let closerPass = false;
@@ -39,6 +47,10 @@ function parseNodeCountReports(
     const complete = completeTapCounts(draft);
     if (complete === undefined) malformed = true;
     else {
+      unfinishedTapFailure ||= tapState === 'failing' && complete.failed === 0 && complete.cancelled === 0;
+      tapState = 'closed';
+    }
+    if (framed && complete !== undefined) {
       // Without suites, a spec closing line can only belong to a parent test.
       const executed = namedPass || (closerPass && draft.suites === 0);
       const unproven = fileLoads + (loadLimits[end] ?? 0);
@@ -71,6 +83,11 @@ function parseNodeCountReports(
         malformed = true;
         draft = undefined;
       } else if (draft !== undefined) finishDraft(index);
+      if (format === 'tap' && line.trimEnd() === TAP_HEADER) {
+        unfinishedTapFailure ||= tapState === 'failing';
+        tapState = 'open';
+      } else if (tapState === 'open' && isTapFailure(line)) tapState = 'failing';
+      if (!framed) continue;
       const point = splitLoads.has(index) ? 'file-load' : format === 'tap'
         ? tapPoint(lines, source, index, namesFile)
         : specPassingPoint(lines, index, namesFile, source.lines[index] ?? '');
@@ -106,7 +123,7 @@ function parseNodeCountReports(
     if (rawKey === 'todo') finishDraft(index);
   }
   finishDraft(lines.length - 1);
-  return { reports, malformed };
+  return { reports, malformed: (framed && malformed) || unfinishedTapFailure || tapState === 'failing' };
 }
 
 export function parseNodeReports(output: string, source: ReportLines, namesFile: NamesFile): ParsedReports {
