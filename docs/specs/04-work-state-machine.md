@@ -453,7 +453,7 @@ No change to `.dependency-cruiser.cjs`. `core/work.ts` has no upward import; `ru
 | Branch deleted, pull request merged | `merged` from the remote observation |
 | Squash merge, no `gh` | Cannot be observed locally; stays `verified` with finding `verified, not landed`. Documented limitation. |
 | Detached `HEAD` in an external worktree | `work add` refuses: the worktree must be on a branch |
-| Base ref moves | `baseSha` is fixed at add time; repro and gate use it |
+| Base ref moves | `baseSha` is fixed at add time; once the branch merges or rebases onto the newer base ref, the gate and the review use `merge-base(HEAD, baseRef)` |
 | Repro proof larger than cap | Files truncated with a marker; digests cover full output |
 | Store file from a newer version | `Invalid work store` with the version found; no write |
 
