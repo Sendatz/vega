@@ -4,6 +4,8 @@ import type { ExplicitBinding, ImportSource } from './architecture-export-identi
 import { createExportRecorder, type ExportEntry } from './architecture-export-record.js';
 import { collectExportStatement } from './architecture-export-statement.js';
 import type { FunctionShape } from './architecture-function-shape.js';
+import { hasModifier } from './architecture-local-type.js';
+import { namespaceMemberKind } from './architecture-namespace-member.js';
 import { isArchitectureSourcePath } from './architecture-paths.js';
 import type { ArchitectureProposal } from './architecture-state.js';
 import { collectStaticImport } from './architecture-static-imports.js';
@@ -31,6 +33,11 @@ export function collectFacts(file: string, text: string, resolve: ReturnType<typ
   for (const statement of sourceFile.statements) {
     if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) {
       collectStaticImport(sourceFile, statement, facts.imports, addDependency);
+      if (ts.isImportEqualsDeclaration(statement) && !statement.isTypeOnly && ts.isQualifiedName(statement.moduleReference)
+        && hasModifier(statement, ts.SyntaxKind.ExportKeyword)
+        && namespaceMemberKind(sourceFile, statement.moduleReference) === 'value') {
+        addExport(statement.name.text, statement.name);
+      }
     } else {
       collectExportStatement(sourceFile, statement, facts, addExport, addDependency, resolve);
     }
