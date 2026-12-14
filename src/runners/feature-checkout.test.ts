@@ -65,6 +65,43 @@ for (const operation of ['baseline', 'change'] as const) {
   });
 }
 
+for (const [name, status] of [['version', ' M version\0'], ['draft', '?? draft\0']] as const) {
+  test(`reports a second edit to ${name} despite unchanged Git status and keeps the exit code`, async (t) => {
+    const input = await fixture(t);
+    const file = join(input.repoRoot, name);
+    const porcelain = () => execGit(input.repoRoot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z']);
+    await writeFile(file, 'draft A');
+    assert.equal(await porcelain(), status);
+    const result = await withFeatureCheckout(input, async () => {
+      await writeFile(file, 'draft B');
+      return { exitCode: 1 };
+    });
+    assert.equal(await porcelain(), status);
+    assert.equal(await readFile(file, 'utf8'), 'draft B');
+    assert.deepEqual(result, {
+      kind: 'completed', value: { exitCode: 1 }, reasons: ['Driver modified the target worktree.'],
+    });
+    assert.deepEqual(await readdir(input.runDir), []);
+  });
+}
+
+test('a rejected callback reports a branch switch even when the caller stays clean at the same commit', async (t) => {
+  const input = await fixture(t);
+  const { repoRoot } = input;
+  const head = await execGit(repoRoot, ['rev-parse', 'HEAD']);
+  const result = await withFeatureCheckout({ ...input, operation: 'baseline' }, async () => {
+    await execGit(repoRoot, ['switch', '-qc', 'topic']);
+    throw new Error('exercise exited with 1');
+  });
+  assert.equal(await execGit(repoRoot, ['rev-parse', 'HEAD']), head);
+  assert.equal((await execGit(repoRoot, ['branch', '--show-current'])).trim(), 'topic');
+  assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');
+  assert.deepEqual(result, {
+    kind: 'failed', reasons: ['Driver run failed: exercise exited with 1', 'Driver modified the target worktree.'],
+  });
+  assert.deepEqual(await readdir(input.runDir), []);
+});
+
 test('a dirty baseline is blocked before allocating a checkout or invoking the callback', async (t) => {
   const input = await fixture(t);
   await writeFile(join(input.repoRoot, 'draft'), 'untracked');
