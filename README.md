@@ -20,7 +20,7 @@ Check changes → record an independent review → check whether the PR can merg
 
 - **Outside the working tree.** Vega keeps its configuration in `~/.config/svega` (or `$XDG_CONFIG_HOME/svega`) and its caches, worktrees, locks, and evidence in `~/.cache/svega` (or `SVEGA_CACHE_DIR`). Approved project commands write wherever their execution environment permits.
 - **Layered rule sets.** Rules resolve from general to specific: `personal → org → team → product → project → repo`. Rules marked `enforce: "locked"` in shared rule sets cannot be overridden or disabled by repository settings.
-- **Optional integrations.** Core features require only **Node.js 22+ and Git**. Coding-tool integrations support **Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode, Grok Build, Devin CLI, and T3** with skills, native hooks, and an on-demand CLI (an MCP server is optional). Worktree managers (Git worktrees, Orca, T3, Conductor, Superset, Vibe Kanban) and `pstack` are optional.
+- **Optional integrations.** Core features require only **Node.js 22+ and Git**. Coding-tool integrations support **Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode, Grok Build, Devin CLI, and T3** with skills, native hooks, and an on-demand CLI (no MCP server is required). Worktree managers (Git worktrees, Orca, T3, Conductor, Superset, Vibe Kanban) and `pstack` are optional.
 
 ---
 
@@ -81,7 +81,7 @@ svega doctor                         # confirm Vega is up to date
 
 Local upgrade checks are always offline and compare SHA-256 content fingerprints of bundled skills (including nested references) and semantic hook entries. Locally edited skill copies and non-Vega plugins are preserved and reported for manual review instead of being overwritten.
 
-Existing `v0.1` command names (`svega pack`, `svega work`, `svega verify`, `svega verdict`, `svega land`) and existing `w1` tasks remain supported as backwards-compatible aliases.
+Earlier command names (such as `svega rules`, `svega work`, `svega verify`, `svega verdict`, and `svega land`) and existing `w1` tasks remain supported as backwards-compatible aliases.
 
 ---
 
@@ -154,7 +154,7 @@ In `causes[].coverage`, `totalOccurrences` counts occurrences after deduplicatio
 | `false-positive` | A rule matched one of those files. Narrow it before use. |
 | `inconclusive` | The evidence is not enough to judge, for example because no rule can be replayed or an occurrence is uncovered. See `replay.reason`. |
 
-A `missed` verdict means a rule did not match a past violation. A `caught` verdict is a heuristic based on tracked neighbors (`replay.basis` is `tracked-neighbor-heuristic`) and cannot rule out recurrence. The command reports findings and adds no rules.
+A `missed` verdict means a rule did not match a past violation. When there are both misses and false positives, the overall verdict is `false-positive`. A `caught` verdict is a heuristic based on tracked neighbors (`replay.basis` is `tracked-neighbor-heuristic`) and cannot rule out recurrence. The command reports findings and adds no rules.
 
 Without `Invariant`, Vega first groups corrections by mechanical pattern, and each pattern gets its own group. Only corrections that match no pattern are grouped by directory. Every group must still reach the threshold. For example, one fix to `lib/config.json`, which matches a pattern, and one fix to `lib/total.ts` do not reach 2 together even though they share `lib`.
 
@@ -199,7 +199,7 @@ For a planned change, the path is `created → in-progress → checks-passed →
 
 ```sh
 svega task add "Fix empty search results" --bug --owner implementer
-# Created task-1 · Fix empty search results
+# Created task-1  Fix empty search results (bug)
 svega task reproduce task-1 -- node --test test/search.test.js
 ```
 
@@ -270,16 +270,16 @@ For stateful transitions such as retries, permission revocation, concurrent job 
 | `doctor` | `--pstack`, `--no-pstack` | Find problems with the installation or this repository's settings. |
 | `status` | *(default inside a Git repo)* | Show check settings, open tasks, and the next step. |
 | `check` | `--base`, `--files`, `--full` | Run static checks on the current changes, including `filePatternChecks`. |
-| `rules` | `generate [--apply]`, `export-shared`, `add-pattern-check`, `register`, `sync`, `show-active`, `validate`, `test-restriction` | Create and manage sets of rules for checks, tests, and restricted operations. |
+| `pack` | `generate [--apply]`, `export-shared`, `add-pattern-check`, `register`, `sync`, `show-active`, `validate`, `test-restriction` | Create and manage rule packs for checks, tests and restricted operations. |
 | `trust` | `status`, `approve`, `revoke`, `add-source`, `remove-source` | Manage approvals to run commands from this repository or a rule source. |
-| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop` | Track a bug fix or change from creation through review and merge. |
+| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop`, `plan-waves` | Track a bug fix or change from creation through review and merge. |
 
 <details>
 <summary>All commands (<code>svega help --all</code>)</summary>
 
 - **Setup:** `init`, `doctor`, `integrations`, `config`, `upgrade`, `help`
 - **Repository:** `status`, `context`, `repositories`, `extensions`
-- **Checks:** `check`, `rules`, `trust`, `test`, `test-ui`, `check-api`, `check-model`, `baseline`
+- **Checks:** `check`, `pack`, `trust`, `test`, `test-ui`, `check-api`, `check-model`, `baseline`
 - **Tasks:** `task`, `run-summary`, `check-history`
 - **Automation:** `agents`, `select-agent`, `run-agent`, `run-jobs`, `suggest-tasks`, `schedule`, `fix-suggestions`, `worker-tools`
 - **Advanced:** `pr`, `job-run`, `parallel-tasks`, `hook`
