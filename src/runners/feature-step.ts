@@ -24,9 +24,21 @@ function killGroup(pid: number | undefined): void {
   }
 }
 
+function diagnosticField(error: NodeJS.ErrnoException, field: 'message' | 'code'): string {
+  try {
+    const value = error[field];
+    return typeof value === 'string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
 function describeLaunchError(error: Error): string {
-  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
-  return error.message.includes(code) ? error.message : `${error.message} (${code})`;
+  const tail = diagnosticField(error, 'message').slice(-TAIL_BYTES) || 'Step launch failed';
+  const code = diagnosticField(error, 'code');
+  if (!code || tail.includes(code)) return tail;
+  const suffix = ` (${code})`;
+  return suffix.length > TAIL_BYTES ? code.slice(-TAIL_BYTES) : (tail + suffix).slice(-TAIL_BYTES);
 }
 
 function freezeOutcome(outcome: StepOutcome): StepOutcome {
@@ -38,7 +50,7 @@ function rejectedStep(command: string, error: Error): RunningStep {
   const emptySha256 = createHash('sha256').digest('hex');
   const done = Promise.resolve(freezeOutcome({
     evidence: { command, exitCode: null, timedOut: false, stdoutSha256: emptySha256, stderrSha256: emptySha256 },
-    tail: describeLaunchError(error).slice(-TAIL_BYTES),
+    tail: describeLaunchError(error),
     signal: null,
     stoppedByRunner: false,
   }));
