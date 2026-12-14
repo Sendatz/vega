@@ -143,6 +143,8 @@ export type FindingParserId =
   | 'depcruise-json'
   | 'sarif';
 
+export type CustomCheckEvidence = 'static' | 'exercise';
+
 export interface CustomCheckDefinition {
   readonly id: string;
   readonly command: string;
@@ -153,6 +155,7 @@ export interface CustomCheckDefinition {
   readonly description?: string;
   readonly required?: boolean;
   readonly timeoutMs?: number;
+  readonly evidence?: CustomCheckEvidence;
   readonly enforce?: EnforcementLevel;
   readonly disabled?: boolean;
 }
@@ -488,6 +491,8 @@ export interface GateFinding {
 
 export type RatchetMode = 'diff-lines' | 'diff-files' | 'baseline-fingerprint';
 
+export type CheckExecutionStatus = 'success' | 'failure' | 'not-run';
+
 export type ReadinessLevel = 'built-in-only' | 'custom-configured' | 'shared-rules-locked';
 
 export interface CheckSkip {
@@ -538,6 +543,9 @@ export interface RawCheckOutput {
   readonly durationMs: number;
   readonly findings: readonly GateFinding[];
   readonly command: string;
+  readonly customCheckId?: string;
+  readonly evidence?: CustomCheckEvidence;
+  readonly execution?: CheckExecutionStatus;
   readonly error?: string;
   readonly skip?: CheckSkip;
 }
@@ -546,6 +554,9 @@ export interface RatchetedCheckResult {
   readonly tool: GateTool;
   readonly mode: RatchetMode;
   readonly status: 'pass' | 'fail' | 'error' | 'skip';
+  readonly customCheckId?: string;
+  readonly evidence?: CustomCheckEvidence;
+  readonly execution?: CheckExecutionStatus;
   readonly durationMs: number;
   readonly blocking: readonly GateFinding[];
   readonly suppressedBaselineCount: number;
