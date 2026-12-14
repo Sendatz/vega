@@ -372,6 +372,36 @@ test('treats only the exact repository root as literal in absolute prose paths',
     ({ file: 'AGENTS.md', line: index + 1, text, alreadyEnforcedBy })));
 });
 
+test('claims redundancy only for literal or paired backtick paths', async (t) => {
+  const cache = resolveCacheRoot();
+  await ensureDir(cache);
+  const tick = '\x60';
+  const rule = { reason: 'Sensitive', suggestedCommand: 'review' };
+  const policy = mergePolicyPacks([{ source: 'fixture', manifest: { ...pack, guard: { protectedPaths: [
+    { ...rule, id: 'exact', pattern: 'src/file.ts', matchMode: 'exact' },
+    { ...rule, id: 'glob', pattern: 'generated/*.ts', matchMode: 'glob' },
+  ] } } }]);
+  for (const name of ['plain', 'path with spaces', `tick${tick}root ${tick}pair${tick}`]) {
+    const { worktreeRoot } = await fixture(t, join(await realpath(cache), `${name}-`));
+    const file = join(worktreeRoot, 'src/file.ts');
+    const quote = (path: string) => `${tick}${path}${tick}`;
+    const matched: (readonly [string, string])[] = [file, 'src/file.ts']
+      .flatMap((path) => [path, quote(path)]).map((path) => [path, 'exact'] as const);
+    matched.push([join(worktreeRoot, 'generated/*.ts'), 'glob'], [quote('generated/*.ts'), 'glob']);
+    const unmatched = [file, 'src/file.ts', 'generated/*.ts', join(worktreeRoot, 'generated/*.ts')].flatMap((path) =>
+      [`${path}${tick}`, `${tick}${path}`, quote(quote(path)), `${quote(path)}${tick}`, `${path} for documentation`]);
+    unmatched.push(`${worktreeRoot}/${quote('src/file.ts')}`, `${worktreeRoot}/src/${tick}file.ts`,
+      join(worktreeRoot, 'src/sibling.ts'), `${worktreeRoot}-sibling/src/file.ts`);
+    const lines = [...matched.map(([path]) => path), ...unmatched].map((path) => `Never edit ${path}.`);
+    await writeFile(join(worktreeRoot, 'AGENTS.md'), lines.join('\n'));
+
+    assert.equal(evaluateWritePath(file, policy, worktreeRoot).action, 'block');
+    assert.equal(evaluateWritePath(`${file}${tick}`, policy, worktreeRoot).action, 'allow');
+    assert.deepEqual(await auditRedundantProse({ worktreeRoot, policy }), matched.map(([, alreadyEnforcedBy], index) =>
+      ({ file: 'AGENTS.md', line: index + 1, text: lines[index], alreadyEnforcedBy })));
+  }
+});
+
 test('reports scan totals, exact evidence and pack snippets in text and Markdown', async (t) => {
   const options = await fixture(t);
   await writeTrail(options, [
