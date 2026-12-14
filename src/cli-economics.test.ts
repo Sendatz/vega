@@ -188,9 +188,19 @@ test('select-agent --economics uses samples only when opted in without an explic
   assert.equal(explicit.target.id, 'strong');
 });
 
+function registerSearchLimitProbe(succeed: (...args: string[]) => string, id: string) {
+  succeed('task', 'reproduce', id, '--accept-passing-base', '--', process.execPath, '-e', `
+    require('node:test')('search limit is a positive integer', async () => {
+      const { limit } = await import('./search.js');
+      require('node:assert/strict').ok(Number.isInteger(limit) && limit > 0);
+    });
+  `);
+}
+
 test('task record-review records one sample per review into the default store', (t) => {
   const { repo, env, succeed, stored } = setupRepo(t);
   succeed('task', 'add', 'Update notes', '--change', '--owner', 'cheap');
+  registerSearchLimitProbe(succeed, 'task-1');
   const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
   const worktree: string = store.items[0].binding.worktreeRoot;
@@ -374,6 +384,7 @@ test('task record-review stores the task model apart from its owner and the revi
   const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
   for (const [index, { id, binding }] of store.items.entries()) {
+    registerSearchLimitProbe(succeed, id);
     writeFileSync(join(binding.worktreeRoot, 'search.js'), `export const limit = ${index + 2};\n`);
     writeFileSync(join(binding.worktreeRoot, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
     git(binding.worktreeRoot, 'add', '-A');
