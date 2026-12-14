@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { localCommit } from './candidate.js';
+
+type ObjectFormat = 'sha1' | 'sha256';
+
+const fixtureEnvironment = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...fixtureEnvironment },
+  }).trim();
+}
+
+async function commit(cwd: string, value: string): Promise<string> {
+  await writeFile(join(cwd, 'value'), value);
+  git(cwd, 'add', '-A');
+  git(cwd, 'commit', '-q', '-m', value);
+  return git(cwd, 'rev-parse', 'HEAD');
+}
+
+async function fixture(t: TestContext, objectFormat: ObjectFormat = 'sha1') {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await realpath(await mkdtemp(join(cacheRoot, 'local-commit-test-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const remote = join(root, 'remote');
+  await mkdir(remote);
+  git(remote, 'init', '-q', '--template=', `--object-format=${objectFormat}`, '-b', 'main');
+  git(remote, 'config', 'uploadpack.allowFilter', 'true');
+  const initial = await commit(remote, 'initial');
+  const clone = (name: string, ...args: string[]): string => {
+    git(root, 'clone', '-q', '--template=', ...args, pathToFileURL(remote).href, name);
+    return join(root, name);
+  };
+  const merge = async (): Promise<string> => {
+    git(remote, 'switch', '-q', '-c', 'feature');
+    await commit(remote, 'landed');
+    git(remote, 'switch', '-q', 'main');
+    git(remote, 'merge', '-q', '--no-ff', '-m', 'merge', 'feature');
+    return git(remote, 'rev-parse', 'HEAD');
+  };
+  return { root, remote, initial, clone, merge };
+}
+
+async function state(repo: string): Promise<string> {
+  const gitDir = join(repo, '.git');
+  return [
+    (await readFile(join(gitDir, 'index'))).toString('base64'),
+    await readFile(join(gitDir, 'config'), 'utf8'),
+    git(repo, '--no-optional-locks', 'status', '--porcelain=v1', '-uall'),
+    git(repo, 'for-each-ref'),
+    git(repo, 'symbolic-ref', 'HEAD'),
+    git(repo, 'worktree', 'list', '--porcelain'),
+    (await readdir(join(gitDir, 'objects'), { recursive: true })).sort().join('\n'),
+  ].join('\n');
+}
+
+async function partialCloneMissingMerge(t: TestContext) {
+  const { root, clone, merge } = await fixture(t);
+  const partial = clone('partial', '--filter=blob:none');
+  const landed = await merge();
+  const marker = join(root, 'transport-invoked');
+  const uploadPack = join(root, 'upload-pack');
+  await writeFile(uploadPack, `#!/bin/sh\n: > '${marker}'\nexec git-upload-pack "$@"\n`);
+  await chmod(uploadPack, 0o700);
+  git(partial, 'config', 'remote.origin.uploadpack', uploadPack);
+  return { root, partial, landed, transportInvoked: () => existsSync(marker) };
+}
+
+async function withoutGitVariables<T>(root: string, names: readonly string[], use: () => Promise<T>): Promise<T> {
+  const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'git'), `#!/bin/sh\nunset ${names.join(' ')}\nexec '${realGit}' "$@"\n`);
+  await chmod(join(bin, 'git'), 0o700);
+  const path = process.env['PATH'];
+  process.env['PATH'] = `${bin}:${path ?? ''}`;
+  try {
+    return await use();
+  } finally {
+    process.env['PATH'] = path;
+  }
+}
+
+for (const [objectFormat, length] of [['sha1', 40], ['sha256', 64]] as const) {
+  test(`resolves a literal full ${objectFormat} commit ID and its first parent`, async (t) => {
+    const { remote, initial, merge } = await fixture(t, objectFormat);
+    const landed = await merge();
+    const before = await state(remote);
+    assert.equal(landed.length, length);
+    assert.equal(await localCommit(remote, landed), landed);
+    assert.equal(await localCommit(remote, landed, '^1'), initial);
+    assert.equal(await state(remote), before);
+  });
+
+  test(`refuses abbreviations, revision expressions and names in a ${objectFormat} repository`, async (t) => {
+    const { remote, merge } = await fixture(t, objectFormat);
+    const landed = await merge();
+    const hexName = 'a'.repeat(length === 40 ? 64 : 40);
+    git(remote, 'tag', 'v1', landed);
+    git(remote, 'branch', hexName, landed);
+    const revisions = [
+      landed.slice(0, 7), landed.slice(0, length - 1), landed.slice(0, length / 2),
+      landed.toUpperCase(), `${landed}^1`, `${landed}~0`, `${landed}^{commit}`, ` ${landed}`, `${landed}\n`,
+      'HEAD', 'main', 'refs/heads/main', 'v1', hexName, '',
+    ];
+    for (const revision of revisions) {
+      assert.equal(await localCommit(remote, revision), undefined, JSON.stringify(revision));
+      assert.equal(await localCommit(remote, revision, '^1'), undefined, JSON.stringify(revision));
+    }
+  });
+
+  test(`refuses ${objectFormat} object IDs that do not name a commit`, async (t) => {
+    const { remote, merge } = await fixture(t, objectFormat);
+    const landed = await merge();
+    git(remote, 'tag', '-a', '-m', 'annotated', 'v1', landed);
+    for (const revision of ['v1', `${landed}^{tree}`, `${landed}:value`]) {
+      const object = git(remote, 'rev-parse', revision);
+      assert.equal(await localCommit(remote, object), undefined, revision);
+      assert.equal(await localCommit(remote, object, '^1'), undefined, revision);
+    }
+  });
+}
+
+test('refuses an abbreviated SHA-256 ID that has the length of a SHA-1 ID', async (t) => {
+  const { remote, merge } = await fixture(t, 'sha256');
+  const landed = await merge();
+  assert.equal(await localCommit(remote, landed.slice(0, 40)), undefined);
+  assert.equal(await localCommit(remote, landed.slice(0, 40), '^1'), undefined);
+});
+
+test('ignores replacement refs', async (t) => {
+  const { remote, initial, merge } = await fixture(t);
+  const landed = await merge();
+  git(remote, 'replace', landed, initial);
+  assert.equal(await localCommit(remote, landed, '^1'), initial);
+});
+
+test('returns undefined for the parent of a root commit', async (t) => {
+  const { remote, initial } = await fixture(t);
+  assert.equal(await localCommit(remote, initial), initial);
+  assert.equal(await localCommit(remote, initial, '^1'), undefined);
+});
+
+for (const commitGraph of [false, true]) {
+  test(`returns undefined when the first parent object is missing${commitGraph ? ' but listed in a commit-graph' : ''}`, async (t) => {
+    const { remote, initial, merge } = await fixture(t);
+    const landed = await merge();
+    if (commitGraph) git(remote, 'commit-graph', 'write', '--reachable');
+    await rm(join(remote, '.git', 'objects', initial.slice(0, 2), initial.slice(2)), { force: true });
+    assert.equal(await localCommit(remote, landed), landed);
+    assert.equal(await localCommit(remote, landed, '^1'), undefined);
+  });
+}
+
+test('returns undefined for the parent that a shallow checkout lacks', async (t) => {
+  const { clone, merge } = await fixture(t);
+  const landed = await merge();
+  const shallow = clone('shallow', '--depth', '1');
+  const before = await state(shallow);
+  assert.equal(await localCommit(shallow, landed), landed);
+  assert.equal(await localCommit(shallow, landed, '^1'), undefined);
+  assert.equal(await state(shallow), before);
+});
+
+test('returns undefined for a commit missing from a partial clone without invoking a transport', async (t) => {
+  const { partial, landed, transportInvoked } = await partialCloneMissingMerge(t);
+  const before = await state(partial);
+  assert.equal(await localCommit(partial, landed), undefined);
+  assert.equal(await localCommit(partial, landed, '^1'), undefined);
+  assert.equal(transportInvoked(), false);
+  assert.equal(await state(partial), before);
+});
+
+test('invokes no transport when Git ignores GIT_NO_LAZY_FETCH', async (t) => {
+  const { root, partial, landed, transportInvoked } = await partialCloneMissingMerge(t);
+  const before = await state(partial);
+  const resolved = await withoutGitVariables(root, ['GIT_NO_LAZY_FETCH'], () => localCommit(partial, landed));
+  assert.equal(resolved, undefined);
+  assert.equal(transportInvoked(), false);
+  assert.equal(await state(partial), before);
+});
+
+test('detects the lazy fetch that would happen without both suppressions', async (t) => {
+  const { root, partial, landed, transportInvoked } = await partialCloneMissingMerge(t);
+  const resolved = await withoutGitVariables(root, ['GIT_NO_LAZY_FETCH', 'GIT_ALLOW_PROTOCOL'], () => localCommit(partial, landed));
+  assert.equal(resolved, landed);
+  assert.equal(transportInvoked(), true);
+});
