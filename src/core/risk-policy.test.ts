@@ -1,6 +1,33 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluateLandingRisk, type LandingRiskInput } from './risk-policy.js';
+import { evaluateLandingRisk, isDocumentationOnly, type LandingRiskInput } from './risk-policy.js';
+
+test('recognizes root documentation and Markdown directly or deeply under docs', () => {
+  assert.equal(isDocumentationOnly(['README.md']), true);
+  const paths = ['README.ja.md', 'CHANGELOG.md', 'docs/guide.md', 'docs/ja/start here.md'];
+  assert.equal(isDocumentationOnly(paths), true);
+});
+
+test('rejects empty and mixed diffs even when the first file is documentation', () => {
+  assert.equal(isDocumentationOnly([]), false);
+  for (const file of ['src/app.ts', 'docs/script.js', 'AGENTS.md', 'src/README.md', 'guides/page.md']) {
+    assert.equal(isDocumentationOnly(['README.md', file]), false, file);
+  }
+});
+
+test('matches literal documentation paths without trimming or folding case', () => {
+  for (const file of ['readme.md', 'Docs/guide.md', 'docs/guide.MD', ' README.md', 'docs/guide.md ']) {
+    assert.equal(isDocumentationOnly([file]), false, file);
+  }
+});
+
+test('rejects noncanonical or ambiguous documentation paths', () => {
+  const paths = [
+    '', '/README.md', 'C:/docs/guide.md', './README.md', 'docs//guide.md', 'docs/./guide.md',
+    'docs/../AGENTS.md', 'docs/guide\0.md', 'docs\\guide.md', 'docs/nested\\guide.md',
+  ];
+  for (const file of paths) assert.equal(isDocumentationOnly([file]), false, file);
+});
 
 function input(overrides: Partial<LandingRiskInput> = {}): LandingRiskInput {
   return {
