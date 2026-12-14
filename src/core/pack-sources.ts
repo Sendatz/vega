@@ -13,6 +13,7 @@ import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { withoutReceiptSigningKeys } from './signing-env.js';
+import { computeConfigHash } from './trust.js';
 
 const manifestFile = 'svega-pack.json';
 const exec = promisify(execFile);
@@ -391,10 +392,15 @@ export async function readWorktreeDirectoryPack(source: string, worktreeRoot: st
   return (await lstat(packDir)).isDirectory() ? { packDir, manifest: await readPackManifest(packDir) } : undefined;
 }
 
+async function requireRealDirectory(path: string): Promise<void> {
+  if (!(await lstat(path)).isDirectory()) throw new Error(`Pack cache entry must be a real directory: ${path}`);
+}
+
 async function publishSnapshot(cache: string, folder: string, sha256: string): Promise<string> {
   const parent = join(cache, 'snapshots');
   const destination = join(parent, sha256);
   await mkdir(parent, { recursive: true, mode: 0o700 });
+  await requireRealDirectory(parent);
   try {
     await rename(folder, destination);
   } catch (error) {
@@ -457,13 +463,17 @@ async function unpackTar(path: string, stage: string): Promise<string> {
   return root;
 }
 
+function isGzip(prefix: Buffer): boolean {
+  return prefix[0] === 0x1f && prefix[1] === 0x8b;
+}
+
 async function openPackArtifact(path: string, stage: string): Promise<{ directory: string; manifestOnly?: true }> {
   const { handle } = await openRegularFile(path);
   let gzip: boolean;
   try {
     const prefix = Buffer.alloc(2);
     await handle.read(prefix);
-    gzip = prefix[0] === 0x1f && prefix[1] === 0x8b;
+    gzip = isGzip(prefix);
   } finally {
     await handle.close();
   }
@@ -566,6 +576,35 @@ async function storeSource(prepared: PreparedPack, cache: string, index: string,
     await rename(prepared.artifact, join(dir, prepared.sha256));
   }
   await atomicWrite(index, JSON.stringify({ kind, sha256: prepared.sha256, fetchedAt: new Date(nowMs).toISOString() }) + '\n');
+}
+
+function archiveTreePath(cache: string, sha256: string): string {
+  return join(cache, 'archive-trees', sha256 + '.json');
+}
+
+function archiveTreeChecksum(sha256: string, treeSha256: string): string {
+  return computeConfigHash(['svega-archive-tree', 1, sha256, treeSha256]);
+}
+
+async function storeArchiveTree(cache: string, sha256: string, treeSha256: string): Promise<void> {
+  const path = archiveTreePath(cache, sha256);
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await requireRealDirectory(dirname(path));
+  await atomicWrite(path, JSON.stringify({ version: 1, sha256, treeSha256, checksum: archiveTreeChecksum(sha256, treeSha256) }) + '\n');
+}
+
+async function archiveSnapshot(cache: string, sha256: string): Promise<string> {
+  const path = archiveTreePath(cache, sha256);
+  await requireRealDirectory(dirname(path));
+  const entry: unknown = JSON.parse((await readRegularFile(path)).bytes.toString('utf8'));
+  if (!isRecord(entry) || entry.version !== 1 || entry.sha256 !== sha256
+    || typeof entry.treeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.treeSha256)
+    || entry.checksum !== archiveTreeChecksum(sha256, entry.treeSha256)) throw new Error('Invalid archive cache entry');
+  const parent = join(cache, 'snapshots');
+  await requireRealDirectory(parent);
+  const snapshot = join(parent, entry.treeSha256);
+  if (await computeDirectorySha256(snapshot) !== entry.treeSha256) throw new Error('Cached pack snapshot has changed');
+  return snapshot;
 }
 
 async function fetchHttpsPack(
@@ -767,6 +806,9 @@ export async function resolvePackSource(
     if (inspectAssets) inspectPackAssets(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
     else inspectFormalDirAsset(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
     if (index !== undefined && cachedSha256 === undefined) await storeSource(prepared, cache, index, options.nowMs);
+    if ('local' in location && prepared.artifact !== undefined && !prepared.manifestOnly) {
+      await storeArchiveTree(cache, prepared.sha256, prepared.treeSha256);
+    }
     const cached = cachedSha256 !== undefined;
     return { packDir, manifest: prepared.manifest, sha256: prepared.sha256, cached,
       ...(ttlSeconds === undefined && forceRefresh === undefined ? {} : { fromCache: cached }) };
@@ -798,18 +840,19 @@ export async function resolvePackSourceReadOnly(
     }
     if (local.toLowerCase().endsWith('.json')) {
       const { bytes } = await readRegularFile(local);
-      const sha256 = createHash('sha256').update(bytes).digest('hex');
-      verifyPin(registration, sha256);
-      const manifest = validatePolicyPack(JSON.parse(bytes.toString('utf8')));
-      inspectFormalDirAsset(manifest, dirname(local), registration.source, true);
-      return { packDir: dirname(local), manifest, sha256, cached: true };
+      if (!isGzip(bytes)) {
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        verifyPin(registration, sha256);
+        const manifest = validatePolicyPack(JSON.parse(bytes.toString('utf8')));
+        inspectFormalDirAsset(manifest, dirname(local), registration.source, true);
+        return { packDir: dirname(local), manifest, sha256, cached: true };
+      }
     }
     const sha256 = await computeFileSha256(local);
     verifyPin(registration, sha256);
-    const snapshot = join(cache, 'snapshots', sha256);
-    if (!statSync(snapshot, { throwIfNoEntry: false })?.isDirectory()) {
-      throw new Error(`Cached snapshot unavailable for archive pack ${registration.id}`);
-    }
+    const snapshot = await archiveSnapshot(cache, sha256).catch((cause: unknown) => {
+      throw new Error(`Cached snapshot unavailable for archive pack ${registration.id}`, { cause });
+    });
     const manifest = await readPackManifest(snapshot);
     inspectFormalDirAsset(manifest, snapshot, registration.source, false);
     return { packDir: snapshot, manifest, sha256, cached: true };
