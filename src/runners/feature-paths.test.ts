@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { resolveCacheRoot } from '../core/cache.js';
 import { changedPathsWithPreviousNames } from './feature-paths.js';
 
 function git(root: string, ...args: readonly string[]): string {
@@ -13,7 +13,9 @@ function git(root: string, ...args: readonly string[]): string {
 }
 
 function repository(t: TestContext): string {
-  const root = mkdtempSync(join(tmpdir(), 'svega-feature-paths-'));
+  const cache = resolveCacheRoot();
+  mkdirSync(cache, { recursive: true });
+  const root = mkdtempSync(join(cache, 'svega-feature-paths-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   git(root, 'init', '--quiet');
   return root;
