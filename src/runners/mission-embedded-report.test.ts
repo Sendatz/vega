@@ -40,6 +40,8 @@ const rows: readonly (readonly [string, string, readonly VegaReport[]])[] = [
   ['R20 pretty report inside a pretty array', `x\n${JSON.stringify([JSON.parse(pretty())], null, 2)}`, [P]],
   ['R21 compact report split after commas', oneLine().replaceAll(',"', ',\n"'), [P]],
   ['R24 the same report twice is returned twice', `${pretty()}\nlog\n${pretty()}`, [P, P]],
+  ['R25 one-line report inside an open block', `log\n{\n${oneLine(failed)}\n}`, [F]],
+  ['R26 closing brace with no open block', '{"mode":"unit","status":"pass",\n"exitCode":0,"stdout":"ok 1 - a\\n","stderr":""\n}\nlog', []],
 ];
 for (const [name, text, expected] of rows) {
   test(name, () => assert.deepEqual(findVegaReports(text), expected));
