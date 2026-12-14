@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -469,4 +470,155 @@ test('a root alias whose stored target has a parent component maps to the physic
       assert.deepEqual(names.map((name) => namesFile(name)), [false, false, true, true, false], `${id} ${spelling}`);
     }
   }
+});
+
+function directoryProof(cwd: string, root: string = cwd): boolean {
+  return workspaceFiles({ cwd, root }).noMultilineChildren();
+}
+
+test('a complete source directory has no multiline child, and subdirectories are not walked', async (t) => {
+  const { root } = await cacheFixture(t);
+  const cwd = join(root, 'tools');
+  file(join(cwd, 'own.test.MJS'));
+  file(join(cwd, 'notes.txt'));
+  file(join(cwd, 'nested', 'hidden\n.js'));
+  assert.equal(directoryProof(cwd, root), true);
+  assert.equal(directoryProof(`${cwd}/`, root), true);
+});
+
+test('a directory without a regular source file proves nothing', async (t) => {
+  const { root } = await cacheFixture(t);
+  assert.equal(directoryProof(root), false);
+  file(join(root, 'notes.txt'));
+  mkdirSync(join(root, 'folder.js'));
+  assert.equal(directoryProof(root), false);
+  file(join(root, 'source.ts'));
+  assert.equal(directoryProof(root), true);
+});
+
+test('a CR or LF in any child name proves nothing', async (t) => {
+  const { root } = await cacheFixture(t);
+  for (const [index, name] of ['line\nfeed.js', 'carriage\rreturn.txt', 'folder\n'].entries()) {
+    const cwd = join(root, `case-${index}`);
+    file(join(cwd, 'source.js'));
+    if (name.startsWith('folder')) mkdirSync(join(cwd, name));
+    else file(join(cwd, name));
+    assert.equal(directoryProof(cwd, root), false, JSON.stringify(name));
+  }
+});
+
+test('a linked child proves nothing', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  file(join(outside, 'external.js'));
+  file(join(root, 'target', 'inner.js'));
+  const targets = ['../target/inner.js', '../target', join(outside, 'external.js'), 'absent'];
+  for (const [index, target] of targets.entries()) {
+    const cwd = join(root, `case-${index}`);
+    file(join(cwd, 'source.js'));
+    symlinkSync(target, join(cwd, 'link'));
+    assert.equal(directoryProof(cwd, root), false, target);
+  }
+});
+
+test('a special child proves nothing', { skip: process.platform === 'win32' }, async (t) => {
+  const { root } = await cacheFixture(t);
+  file(join(root, 'source.js'));
+  execFileSync('mkfifo', [join(root, 'pipe')]);
+  assert.equal(directoryProof(root), false);
+});
+
+test('only a real directory reached without links or parent steps inside the root is read', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  file(join(root, 'real', 'nested', 'source.js'));
+  file(join(outside, 'source.js'));
+  file(join(root, 'source.js'));
+  symlinkSync('real', join(root, 'via'));
+  symlinkSync(join('real', 'nested'), join(root, 'leaf'));
+  symlinkSync(outside, join(root, 'away'));
+  const alias = join(outside, 'alias');
+  symlinkSync(root, alias);
+  assert.equal(directoryProof(join(root, 'real', 'nested'), root), true);
+  for (const cwd of [
+    join(root, 'via', 'nested'),
+    join(root, 'leaf'),
+    join(root, 'away'),
+    outside,
+    `${root}/real/..`,
+    join(root, 'absent'),
+    join(root, 'source.js'),
+    alias,
+  ]) assert.equal(directoryProof(cwd, root), false, cwd);
+  assert.equal(directoryProof(alias, alias), false);
+  assert.equal(directoryProof(join(alias, 'real', 'nested'), alias), false);
+  assert.equal(directoryProof(root, `${root}/real/..`), false);
+  assert.equal(workspaceFiles(undefined).noMultilineChildren(), false);
+});
+
+test('an unreadable directory proves nothing', { skip: process.getuid === undefined || process.getuid() === 0 }, async (t) => {
+  const { root } = await cacheFixture(t);
+  file(join(root, 'locked', 'source.js'));
+  chmodSync(join(root, 'locked'), 0o000);
+  try {
+    assert.equal(directoryProof(join(root, 'locked'), root), false);
+  } finally {
+    chmodSync(join(root, 'locked'), 0o700);
+  }
+});
+
+test('the directory is read only when asked, and either answer is kept', async (t) => {
+  const { root } = await cacheFixture(t);
+  const late = join(root, 'late\n.js');
+  const files = workspaceFiles({ cwd: root, root });
+  file(join(root, 'source.js'));
+  assert.equal(files.noMultilineChildren(), true);
+  file(late);
+  assert.equal(files.noMultilineChildren(), true);
+  const refused = workspaceFiles({ cwd: root, root });
+  assert.equal(refused.noMultilineChildren(), false);
+  unlinkSync(late);
+  assert.equal(refused.noMultilineChildren(), false);
+});
+
+test('the whole listing and its end must fit in the probes the names left unused', async (t) => {
+  const { root } = await cacheFixture(t);
+  for (let index = 0; index < 5; index += 1) file(join(root, `source-${index}.js`));
+  for (const [spent, proven] of [[249, true], [250, true], [251, false], [256, false]] as const) {
+    const files = workspaceFiles({ cwd: root, root });
+    for (let index = 0; index < spent; index += 1) files(`absent-${index}`);
+    assert.equal(files.noMultilineChildren(), proven, `${spent} probes spent`);
+  }
+});
+
+test('a directory larger than the whole budget proves nothing and spends all of it', async (t) => {
+  const { root } = await cacheFixture(t);
+  for (let index = 0; index < 255; index += 1) file(join(root, `source-${index}.js`));
+  assert.equal(directoryProof(root), true);
+  file(join(root, 'source-255.js'));
+  const files = workspaceFiles({ cwd: root, root });
+  assert.equal(files.noMultilineChildren(), false);
+  assert.equal(files('source-0.js', false), false);
+  assert.equal(files('unknown'), true);
+});
+
+test('directory reads count against later names and keep earlier answers', async (t) => {
+  const { root } = await cacheFixture(t);
+  for (let index = 0; index < 5; index += 1) file(join(root, `source-${index}.js`));
+  const files = workspaceFiles({ cwd: root, root });
+  assert.equal(files('source-0.js'), true);
+  assert.equal(files.noMultilineChildren(), true);
+  for (let index = 0; index < 249; index += 1) assert.equal(files(`absent-${index}`), false);
+  assert.equal(files('source-1.js', false), false);
+  assert.equal(files('unknown'), true);
+  assert.equal(files('source-0.js', false), true);
+  assert.equal(files('absent-0'), false);
+  assert.equal(files.noMultilineChildren(), true);
+});
+
+test('the reads of a refused directory are charged too', async (t) => {
+  const { root } = await cacheFixture(t);
+  file(join(root, 'only\n.js'));
+  const files = workspaceFiles({ cwd: root, root });
+  assert.equal(files.noMultilineChildren(), false);
+  for (let index = 0; index < 255; index += 1) assert.equal(files(`absent-${index}`), false);
+  assert.equal(files('unknown'), true);
 });
