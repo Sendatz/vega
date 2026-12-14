@@ -15,7 +15,7 @@ import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './ad
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
-import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
+import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
@@ -4006,6 +4006,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     jobId: updated.id,
     attempt: updated.history.filter(({ cause }) => cause === 'verdict').length,
     targetId: updated.ownerId,
+    ...(updated.model === undefined ? {} : { model: updated.model }),
     passed: decision !== 'fail',
     timestamp: now,
     ...(updated.stage === 'stopped' ? { escalatedFromTargetId: updated.ownerId } : {}),
@@ -4620,12 +4621,15 @@ function missionWorkflowAuthorization(args: Invocation, source: Repository): Non
   };
 }
 
-function missionSamples(report: MissionReport): readonly ModelRunSample[] {
+function missionSamples(report: MissionReport, targets: readonly AgentTarget[]): readonly ModelRunSample[] {
+  const models = new Map(targets.map(({ id, model }) => [id, model]));
   const timestamp = new Date().toISOString();
   return report.jobs.flatMap(({ jobId, attempts }) =>
     attempts.map(({ round, builderTargetId, approved }, index) => {
       const previous = attempts[index - 1]?.builderTargetId;
+      const model = models.get(builderTargetId);
       return {
+        ...(model === undefined ? {} : { model }),
         runId: report.runId, jobId, attempt: round, targetId: builderTargetId, passed: approved, timestamp,
         ...(previous === undefined || previous === builderTargetId ? {} : { escalatedFromTargetId: previous }),
       };
@@ -4676,10 +4680,11 @@ ${report.checks.map(({ id, status, summary }) =>
       ...(verifier === undefined ? {} : { verifierId: required(verifier, '--verifier') }),
       openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
     });
-    const builderTargetId = run.jobs.find((job) => job.jobId === jobId)?.builderTarget.id;
-    if (builderTargetId !== undefined) {
+    const builder = run.jobs.find((job) => job.jobId === jobId)?.builderTarget;
+    if (builder !== undefined) {
       await recordEconomicsSamples(args, repo.root, [{
-        runId, jobId, attempt: 1, targetId: builderTargetId, passed: outcome.verdict === 'approve',
+        runId, jobId, attempt: 1, targetId: builder.id, passed: outcome.verdict === 'approve',
+        ...(builder.model === undefined ? {} : { model: builder.model }),
         timestamp: new Date().toISOString(),
       }]);
     }
@@ -4742,7 +4747,7 @@ ${outcome.summary}`);
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
   });
-  await recordEconomicsSamples(args, repo.root, missionSamples(report));
+  await recordEconomicsSamples(args, repo.root, missionSamples(report, routing.targets));
   args.print(report, formatMissionReportText(report));
   return report.status === 'pass' ? 0 : 1;
 }
@@ -4974,10 +4979,11 @@ ${content.trimEnd()}`).join('\n\n'));
 
 function isModelRunSample(value: unknown): value is ModelRunSample {
   if (!isRecord(value)) return false;
-  const { runId, targetId, passed, timestamp, costUsd, escalatedFromTargetId } = value;
+  const { runId, targetId, model, passed, timestamp, costUsd, escalatedFromTargetId } = value;
   return typeof runId === 'string' && typeof targetId === 'string' && typeof passed === 'boolean' && typeof timestamp === 'string'
     && (costUsd === undefined || (typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0))
-    && (escalatedFromTargetId === undefined || typeof escalatedFromTargetId === 'string');
+    && (escalatedFromTargetId === undefined || typeof escalatedFromTargetId === 'string')
+    && (model === undefined || typeof model === 'string');
 }
 
 async function loadModelRunSamples(path: string): Promise<readonly ModelRunSample[]> {
@@ -4992,7 +4998,7 @@ async function loadModelRunSamples(path: string): Promise<readonly ModelRunSampl
   return parsed.map((sample: unknown, index) => {
     if (isModelRunSample(sample)) return sample;
     throw new Error(`--samples entry ${index} is malformed: expected string runId, targetId and timestamp, boolean passed, `
-      + 'optional nonnegative number costUsd and optional string escalatedFromTargetId');
+      + 'optional nonnegative number costUsd and optional strings model and escalatedFromTargetId');
   });
 }
 
