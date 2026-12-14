@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -8,6 +8,7 @@ import { finalizeMissionJob, prepareMission, runMissionGate } from '../runners/m
 import {
   applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown, formatEvolveReportText, mineMistakeClasses,
 } from './evolve.js';
+import { ensureDir, resolveCacheRoot } from './cache.js';
 import { execGit } from './git.js';
 import { evaluateBashCommand, evaluateWritePath } from './guard-engine.js';
 import { appendOutcomeTrail, readOutcomeTrail, resolveOutcomeDir, type TrailEntry } from './outcome-trail.js';
@@ -15,8 +16,8 @@ import { mergePolicyPacks, validatePolicyPack } from './policy-pack.js';
 
 const pack: PolicyPackManifest = { version: 1, id: 'project', name: 'Project', scope: 'project' };
 
-async function fixture(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'svega-evolve-'));
+async function fixture(t: TestContext, prefix = join(tmpdir(), 'svega-evolve-')) {
+  const root = await mkdtemp(prefix);
   t.after(() => rm(root, { recursive: true, force: true }));
   const worktreeRoot = join(root, 'repo');
   const worktreeDir = join(root, 'cache');
@@ -334,6 +335,40 @@ test('audits absolute prose paths using the same repository root as write guards
     { file: 'AGENTS.md', line: 2, text: instructions[1], alreadyEnforcedBy: 'migrations' },
     { file: 'AGENTS.md', line: 4, text: instructions[3], alreadyEnforcedBy: 'generated' },
   ]);
+});
+
+test('treats only the exact repository root as literal in absolute prose paths', async (t) => {
+  const cache = resolveCacheRoot();
+  await ensureDir(cache);
+  const options = await fixture(t, join(await realpath(cache), 'svega evolve and [a+b] (c). '));
+  const { worktreeRoot } = options;
+  const matched = [
+    [`Never edit ${worktreeRoot}/app.config.ts.`, 'config'],
+    [`Never modify files under ${worktreeRoot}/db/migrations.`, 'migrations'],
+    [`Never edit ${worktreeRoot}/db/migrations/*.sql.`, 'migrations'],
+    [`Never edit ${worktreeRoot}/generated/*.ts.`, 'generated'],
+    [`Never edit \`${worktreeRoot}/generated/a b.ts\`.`, 'generated'],
+  ] as const;
+  const unmatched = [
+    `Never edit ${worktreeRoot}-sibling/app.config.ts.`,
+    `Never edit ${worktreeRoot}-sibling/db/migrations/*.sql.`,
+    `Never edit ${worktreeRoot}/app.config.ts for documentation.`,
+    `Never edit ${worktreeRoot}/app.config.ts in a comment.`,
+    `Never edit ${worktreeRoot}/app.config.ts unless approved.`,
+    `Never edit ${worktreeRoot}/db/migrations/a b.sql.`,
+    `Never edit ${worktreeRoot}/\`generated/a b.ts\`.`,
+    `Never edit the ${worktreeRoot}/app.config.ts.`,
+    'Never edit my app.config.ts.',
+  ];
+  await writeFile(join(worktreeRoot, 'AGENTS.md'), [...matched.map(([text]) => text), ...unmatched].join('\n'));
+  const rule = { reason: 'Sensitive', suggestedCommand: 'review' };
+  const policy = mergePolicyPacks([{ source: 'fixture', manifest: { ...pack, guard: { protectedPaths: [
+    { ...rule, id: 'config', pattern: 'app.config.ts', matchMode: 'exact' },
+    { ...rule, id: 'migrations', pattern: 'db/migrations', matchMode: 'prefix' },
+    { ...rule, id: 'generated', pattern: 'generated/*.ts', matchMode: 'glob' },
+  ] } } }]);
+  assert.deepEqual(await auditRedundantProse({ worktreeRoot, policy }), matched.map(([text, alreadyEnforcedBy], index) =>
+    ({ file: 'AGENTS.md', line: index + 1, text, alreadyEnforcedBy })));
 });
 
 test('reports scan totals, exact evidence and pack snippets in text and Markdown', async (t) => {
