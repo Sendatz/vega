@@ -803,3 +803,182 @@ test('keeps a noisy Node 22 spec report proven in a directory of 300 entries', a
   });
   assert.equal(run('noisy.cjs'), 'success');
 });
+
+test('counts just one real Node spec test after noisy printed points and rejects logging alone', async (context) => {
+  const logs = "console.log(Array(40).fill('✔ printed (1ms)').join('\\n'));";
+  const execute = await realSpecExecution(context, {
+    'empty.cjs': logs,
+    empty: logs,
+    'sample.cjs': logs + "require('node:test')('real', () => require('node:assert/strict').equal(2 + 2, 4));",
+  });
+  for (const name of ['empty.cjs', 'empty']) assert.equal(execute(name).status, 'unknown', name);
+  assert.deepEqual(execute('sample.cjs'), {
+    status: 'success', format: 'node-spec', total: 1, passed: 1, failed: 0, skipped: 0, cancelled: 0,
+  });
+});
+
+test('keeps a noisy empty Node spec file unproven when its load resembles a closer or spans Unicode lines', async (context) => {
+  const logs = `console.log(${JSON.stringify(printedPoints(40).join('\n'))});`;
+  const run = await realSpecRun(context, {
+    'empty.cjs': logs + "console.log('▶ empty.cjs\\n  ✔ printed child (1ms)');",
+    'line\u2028break.cjs': logs,
+    'paragraph\u2029break.cjs': logs,
+  });
+  for (const name of ['empty.cjs', 'line\u2028break.cjs', 'paragraph\u2029break.cjs']) {
+    assert.equal(run(name), 'unknown', name);
+  }
+});
+
+const noisySpec = [...printedPoints(40), ...oneTestReport].join('\n');
+
+test('requires enough points in the summary color mode for each noisy Node spec block and stream', async (context) => {
+  const root = await cacheDirectory(context);
+  const classify = (stdout: string, stderr = '') =>
+    classifyTestExecution({ exitCode: 0, stdout, stderr, workspace: { cwd: root, root } }).status;
+  for (const color of ['0', '1']) {
+    const printed = color === '1' ? '✔ printed (1ms)' : '\x1b[32m✔ printed \x1b[90m(1ms)\x1b[39m\x1b[39m';
+    const logs = `console.log(${JSON.stringify(Array(40).fill(printed).join('\n'))});`;
+    const run = (name: string, code: string) => {
+      writeFileSync(join(root, name), logs + code);
+      const { status, stdout, stderr } = spawnSync(process.execPath, ['--test', '--test-reporter', 'spec', name], {
+        cwd: root, encoding: 'utf8',
+        env: { ...process.env, NODE_TEST_CONTEXT: undefined, FORCE_COLOR: color, NO_COLOR: undefined, NODE_DISABLE_COLORS: undefined },
+      });
+      assert.equal(status, 0, stdout + stderr);
+      return stdout;
+    };
+    const empty = run('empty.cjs', '');
+    const missing = empty.split('\n').filter((line) => !line.includes('✔ empty.cjs')).join('\n');
+    assert.notEqual(missing, empty);
+    assert.equal(classify(empty), 'unknown', color);
+    assert.equal(classify(missing), 'unknown', color);
+    assert.equal(classify('', missing), 'unknown', color);
+    const passing = run('pass.cjs', assertions(2));
+    assert.equal(classify(passing), 'success', color);
+    const complete = passing.replace(/^.*ℹ tests 2.*$/m, `${printed}\n$&`);
+    const surplus = complete.replace(/^.*✔ real 0.*$/m, '$&\n$&');
+    const short = complete.split('\n').filter((line) => !line.includes('✔ real 1')).join('\n');
+    assert.equal(classify(complete), 'success', color);
+    assert.equal(classify(surplus + complete), 'success', color);
+    assert.equal(classify(surplus, complete), 'success', color);
+    assert.equal(classify(short), 'unknown', color);
+    assert.equal(classify(surplus + short), 'unknown', color);
+    assert.equal(classify(short + surplus), 'unknown', color);
+    assert.equal(classify(surplus, short), 'unknown', color);
+    assert.equal(classify(short, surplus), 'unknown', color);
+  }
+});
+
+test('resolves noisy Node spec output only after both streams agree on complete passing counts', async (context) => {
+  const root = await cacheDirectory(context);
+  writeFileSync(join(root, 'test.cjs'), '');
+  const classify = (stdout: string, stderr: string, exitCode = 0) =>
+    classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd: root, root } });
+  const pass = { status: 'success', format: 'node-spec', total: 1, passed: 1, failed: 0, skipped: 0, cancelled: 0 };
+  assert.deepEqual(classify('', noisySpec), pass);
+  assert.deepEqual(classify(noisySpec, noisySpec), pass);
+  assert.deepEqual(classify(noisySpec + noisySpec, ''), pass);
+  for (const other of [noisySpec.slice(0, noisySpec.indexOf('ℹ todo')), 'ℹ tests bad\n', tap({ tests: 2, pass: 2 })]) {
+    assert.equal(classify(noisySpec, other).status, 'unknown');
+    assert.equal(classify(other, noisySpec).status, 'unknown');
+  }
+  assert.equal(classify(noisySpec, '', 1).status, 'failure');
+  assert.equal(classify(noisySpec, tap({ tests: 1, pass: 0, fail: 1 })).status, 'failure');
+  for (const name of ['dir/real', 'dir\\real']) {
+    assert.equal(classify(noisySpec.replace('real', name), '').status, 'unknown', name);
+  }
+  writeFileSync(join(root, 'line\nbreak'), '');
+  assert.equal(classify(noisySpec, '').status, 'unknown');
+});
+
+test('shares the remaining directory budget across noisy Node spec streams', async (context) => {
+  const root = await cacheDirectory(context);
+  for (let index = 0; index < 110; index += 1) writeFileSync(join(root, `file${index}.cjs`), '');
+  const classify = (stderr: string) =>
+    classifyTestExecution({ exitCode: 0, stdout: noisySpec, stderr, workspace: { cwd: root, root } }).status;
+  const distinct = noisySpec.replaceAll('printed', 'logged');
+  assert.equal(classify(distinct), 'success');
+  writeFileSync(join(root, 'extra.cjs'), '');
+  assert.equal(classify(distinct), 'unknown');
+  assert.equal(classify(noisySpec), 'success');
+});
+
+test('keeps noisy Node spec loads unproven after an unterminated log line', async (context) => {
+  const logs = `console.log(${JSON.stringify(printedPoints(40).join('\n'))});`;
+  const files = Object.fromEntries(['noise', ' ', '▶ ', '✔ partial', '\r', '\x1b[31m '].flatMap((prefix, index) =>
+    [`empty${index}.cjs`, `empty${index}`].map((name) => [name, `${logs}process.stdout.write(${JSON.stringify(prefix)});`])));
+  for (const color of ['0', '1']) {
+    const run = await realSpecRun(context, {
+      ...files,
+      'pass.cjs': logs + assertions(1),
+      'summary.cjs': logs + `console.log(${JSON.stringify(oneTestReport.join('\n'))});`,
+    }, { FORCE_COLOR: color, NO_COLOR: undefined, NODE_DISABLE_COLORS: undefined });
+    assert.equal(run('pass.cjs'), 'success', color);
+    assert.equal(run('summary.cjs'), 'unknown', color);
+    for (const name of Object.keys(files)) assert.equal(run(name), 'unknown', `${color} ${name}`);
+  }
+});
+
+test('does not promote noisy Node spec output with ambiguous points or summaries', async (context) => {
+  const root = await cacheDirectory(context);
+  writeFileSync(join(root, 'empty.cjs'), '');
+  const classify = (stdout: string, stderr = '') =>
+    classifyTestExecution({ exitCode: 0, stdout, stderr, workspace: { cwd: root, root } }).status;
+  const load = oneTestReport.join('\n').replace('real', 'empty.cjs');
+  for (const prefix of [' ', '\t', 'log', '✖ ', '\r', '✔ partial', '\x1b[31m', 'log\x1b[32m']) {
+    const output = noisySpec.replace('✔ real', `${prefix}✔ real`);
+    assert.equal(classify(output), 'unknown', JSON.stringify(prefix));
+    assert.equal(classify('', output), 'unknown', JSON.stringify(prefix));
+  }
+  for (const output of [
+    noisySpec.replace('✔ real', '▶ parent\n  ✔ real'),
+    noisySpec.replace('ℹ suites 0', 'ℹ suites 1'),
+    noisySpec.replace('✔ real (1ms)', '✔ incomplete'),
+    noisySpec + '✔ partial',
+    noisySpec + 'printed✔ partial ℹ tests 1',
+    noisySpec + '  ℹ tests 1',
+    noisySpec + 'ℹ suites 0',
+    noisySpec + load,
+    load + noisySpec,
+  ]) assert.equal(classify(output), 'unknown', output);
+  assert.equal(classify(noisySpec, load), 'unknown');
+  assert.equal(classify(load, noisySpec), 'unknown');
+  assert.equal(classify(noisySpec.replaceAll('\n', '\r\n')), 'success');
+});
+
+test('requires complete adjacent Node spec blocks on both streams to resolve noisy points', async (context) => {
+  const root = await cacheDirectory(context);
+  writeFileSync(join(root, 'sample.cjs'), '');
+  const classify = (stdout: string, stderr = '') =>
+    classifyTestExecution({ exitCode: 0, stdout, stderr, workspace: { cwd: root, root } }).status;
+  for (const partial of [
+    'TAP version 13\n# Subtest: broken\nnot ok 1 - broken\n',
+    'FAIL example.test.js\n',
+    '\n',
+    '✔ partial\n',
+    '✔ partial (1ms)\n',
+    'ℹ duration_ms 1\n',
+  ]) {
+    assert.equal(classify(noisySpec, partial), 'unknown', partial);
+    assert.equal(classify(partial, noisySpec), 'unknown', partial);
+    assert.equal(classify(noisySpec + partial), 'unknown', partial);
+  }
+  for (const output of [
+    noisySpec + 'extra\n' + noisySpec,
+    noisySpec.replace('ℹ suites 0\nℹ pass 1', 'ℹ pass 1\nℹ suites 0'),
+    noisySpec.replace('ℹ tests 1', 'ℹ tests 01'),
+    noisySpec.replace('ℹ fail 0', 'ℹ fail  0'),
+    noisySpec.replace('ℹ suites 0', '\x1b[31mℹ suites 0\x1b[39m'),
+    noisySpec.replace('✔ real', '✔ re\x1b[32mal'),
+    noisySpec.replace('✔ real', '✔ re\x00al'),
+    noisySpec.replace('✔ real', '✔ \t'),
+    noisySpec.replace('✔ real', '✔ real # SKIP'),
+    noisySpec.replace('ℹ duration_ms 40.1', 'ℹ duration_ms 1.'),
+    noisySpec.slice(0, noisySpec.indexOf('ℹ duration_ms')),
+    noisySpec.slice(0, -1),
+    '\n' + noisySpec,
+  ]) {
+    assert.equal(classify(output), 'unknown', JSON.stringify(output));
+    assert.equal(classify('', output), 'unknown', JSON.stringify(output));
+  }
+});

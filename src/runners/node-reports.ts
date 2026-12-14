@@ -33,6 +33,7 @@ function parseNodeCountReports(
   let namedPass = false;
   let closerPass = false;
   let fileLoads = 0;
+  let fileLikeClosers = 0;
   const finishDraft = (end: number) => {
     if (draft === undefined) return;
     const complete = completeTapCounts(draft);
@@ -41,12 +42,16 @@ function parseNodeCountReports(
       // Without suites, a spec closing line can only belong to a parent test.
       const executed = namedPass || (closerPass && draft.suites === 0);
       const unproven = fileLoads + (loadLimits[end] ?? 0);
-      reports.push({ format, counts: complete, positiveProof: executed && complete.passed > unproven });
+      const positiveProof = executed && complete.passed > unproven;
+      const splitOnly = format === 'node-spec' && !positiveProof && namedPass
+        && draft.suites === 0 && complete.passed > fileLoads + fileLikeClosers;
+      reports.push({ format, counts: complete, positiveProof, ...(splitOnly ? { splitOnly: true } : {}) });
     }
     draft = undefined;
     namedPass = false;
     closerPass = false;
     fileLoads = 0;
+    fileLikeClosers = 0;
   };
   const outputLines = output.split('\n');
   const { lines, fileLoads: splitLoads, loadLimits } = format === 'tap'
@@ -69,8 +74,10 @@ function parseNodeCountReports(
       const point = splitLoads.has(index) ? 'file-load' : format === 'tap'
         ? tapPoint(lines, source, index, namesFile)
         : specPassingPoint(lines, index, namesFile, source.lines[index] ?? '');
-      if (closers.has(index)) closerPass ||= point === 'test';
-      else if (point === 'test') namedPass = true;
+      if (closers.has(index)) {
+        closerPass ||= point === 'test';
+        if (point === 'file-load') fileLikeClosers += 1;
+      } else if (point === 'test') namedPass = true;
       else if (point === 'file-load') fileLoads += 1;
       continue;
     }

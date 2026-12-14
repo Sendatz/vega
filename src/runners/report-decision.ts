@@ -5,6 +5,7 @@ export interface ExecutionReport {
   readonly format: TestExecutionFormat;
   readonly counts: CompleteCounts;
   readonly positiveProof: boolean;
+  readonly splitOnly?: true;
 }
 
 export interface ParsedReports {
