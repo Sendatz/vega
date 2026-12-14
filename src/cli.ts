@@ -3765,11 +3765,13 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
   const scratchRoot = join(state.cacheRoot, 'scratch', `gate-${storedId}-${randomUUID().slice(0, 8)}`);
   try {
     await ensureDir(scratchRoot);
-    const baseIsAncestor = await execGit(worktreeRoot, ['merge-base', '--is-ancestor', claimed.binding.baseSha, headSha])
-      .then(() => true, () => false);
-    const gateBaseSha = baseIsAncestor
-      ? claimed.binding.baseSha
-      : (await execGit(worktreeRoot, ['merge-base', headSha, claimed.binding.baseRef]).catch(() => claimed.binding.baseSha)).trim() || claimed.binding.baseSha;
+    const isAncestor = (ancestor: string, descendant: string) =>
+      execGit(worktreeRoot, ['merge-base', '--is-ancestor', ancestor, descendant]).then(() => true, () => false);
+    const refBase = (await execGit(worktreeRoot, ['merge-base', headSha, claimed.binding.baseRef]).catch(() => '')).trim();
+    // Once the head contains newer trunk, gate and review the delta that lands: merge-base(head, baseRef).
+    const gateBaseSha = !await isAncestor(claimed.binding.baseSha, headSha)
+      ? refBase || claimed.binding.baseSha
+      : refBase !== '' && refBase !== headSha && await isAncestor(claimed.binding.baseSha, refBase) ? refBase : claimed.binding.baseSha;
     const wtRepo = await repository(args, worktreeRoot);
     const resolved = await resolvePolicy(args, wtRepo);
     const policyHash = await computeWorktreePolicyHash(args, worktreeRoot, state.repoCommonDir);
