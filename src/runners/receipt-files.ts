@@ -125,7 +125,9 @@ async function writeAtomically(store: ReceiptStore, ref: string, data: string | 
 
 export async function openReceiptDirectory(input: ReceiptLocation): Promise<ReceiptStore> {
   const directory = await receiptDirectory(input);
-  await assertPlainDirectories(dirname(dirname(directory)), ['verified-candidates', input.headSha, 'blobs']);
+  const cacheRoot = dirname(dirname(directory));
+  await assertPlainDirectories(cacheRoot, ['runs']);
+  await assertPlainDirectories(cacheRoot, ['verified-candidates', input.headSha, 'blobs']);
   await mkdir(join(directory, 'blobs'), { recursive: true, mode: 0o700 });
   const store = await pinStore(directory);
   await assertPinned(store);

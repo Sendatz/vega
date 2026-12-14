@@ -88,6 +88,40 @@ test('rejects a cache child that is a link and leaves its target alone', async (
   assert.deepEqual(await readdir(outside), []);
 });
 
+for (const kind of ['file', 'live link', 'dangling link'] as const) {
+  test(`rejects a ${kind} at runs before changing the cache`, async (context) => {
+    const cacheRoot = await freshCache(context);
+    const outside = await freshCache(context);
+    await writeFile(join(outside, 'kept'), 'outside');
+    const directory = await receiptDirectory({ cacheRoot, headSha });
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'receipt.json'), 'prior');
+    const runs = join(cacheRoot, 'runs');
+    if (kind === 'file') await writeFile(runs, 'not a directory');
+    else await symlink(kind === 'live link' ? outside : join(outside, 'absent'), runs);
+
+    await assert.rejects(openReceiptDirectory({ cacheRoot, headSha }), /not a plain directory: .*runs$/);
+
+    assert.equal(await readFile(join(directory, 'receipt.json'), 'utf8'), 'prior');
+    assert.deepEqual(await readdir(directory), ['receipt.json']);
+    assert.deepEqual(await readdir(outside, { recursive: true }), ['kept']);
+    assert.equal(await readFile(join(outside, 'kept'), 'utf8'), 'outside');
+  });
+}
+
+for (const present of [true, false]) {
+  test(`opens when runs is ${present ? 'a plain directory' : 'absent'}`, async (context) => {
+    const cacheRoot = await freshCache(context);
+    if (present) await mkdir(join(cacheRoot, 'runs'));
+
+    const store = await openReceiptDirectory({ cacheRoot, headSha });
+    await writeReceipt(store, 'fresh');
+
+    assert.equal(await readReceipt(store.directory), 'fresh');
+    assert.deepEqual((await readdir(cacheRoot)).sort(), present ? ['runs', 'verified-candidates'] : ['verified-candidates']);
+  });
+}
+
 test('refuses to write after a pinned directory is replaced', async (context) => {
   const store = await freshStore(context);
   const moved = `${store.directory}-moved`;
