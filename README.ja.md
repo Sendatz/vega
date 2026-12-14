@@ -154,9 +154,11 @@ svega pack find-recurring-issues --min-occurrences 2 --json
 | `false-positive` | ルールがそのような正しいとみなしたファイルに一致しました。使う前に対象を絞ってください。 |
 | `inconclusive` | 判定する材料が足りません。過去の事例で試せるルールがない場合や、確認対象外の件がある場合などです。理由は `replay.reason` を確認してください。 |
 
-過去の違反にルールが一致しなかった場合は `missed` になります。`caught` であっても経験則による結果（`replay.basis` は `tracked-neighbor-heuristic`）であり、再発しないことの証明ではありません。このコマンドは結果を報告するだけで、ルールは追加しません。
+過去の違反にルールが一致しなかった場合は `missed` になります。`caught` は近くの追跡ファイルに基づく経験則の判定で（`replay.basis` は `tracked-neighbor-heuristic`）、再発の可能性は残ります。このコマンドは結果を報告するだけで、ルールは追加しません。
 
-`Invariant` のない修正も、機械的なパターンに当てはまるか同じディレクトリに集まれば表示されます。ディレクトリでまとめたものは `basis: "directory-fallback"`、`confidence: "low"` になります。`Repro` と `Feature` は使わず、過去の事例で試せるルールもないため `inconclusive` のままです。原因が同じと確定したものではなく、調査の手がかりとして扱ってください。
+`Invariant` のない修正は、まず機械的なパターンごとに別々のグループにまとめます。どのパターンにも当てはまらない修正だけをディレクトリごとにまとめます。どのグループも単独でしきい値に届く必要があります。たとえば、パターンに当てはまる `lib/config.json` の修正 1 件と `lib/total.ts` の修正 1 件は、同じ `lib` にあっても合わせて 2 件にはなりません。
+
+ディレクトリでまとめたグループは `basis: "directory-fallback"`、`confidence: "low"` になります。`Repro` と `Feature` は使わず、過去の事例で試せるルールもないため `inconclusive` のままです。調査の手がかりとして扱ってください。
 
 ---
 

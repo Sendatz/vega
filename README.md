@@ -128,7 +128,7 @@ Combine locked shared rules with `guard.requirePassingReview`, `svega task`, and
 
 ## Find recurring corrections
 
-Describe a correction in the last paragraph of its commit message with `Invariant`, `Feature`, and `Repro` trailers:
+Describe a correction in the last paragraph of its commit message with `Invariant`, `Feature`, and `Repro` trailers, as in this example.
 
 ```text
 fix(invoices): store refund totals in cents
@@ -154,9 +154,11 @@ In `causes[].coverage`, `totalOccurrences` counts occurrences after deduplicatio
 | `false-positive` | A rule matched one of those files. Narrow it before use. |
 | `inconclusive` | The evidence is not enough to judge, for example because no rule can be replayed or an occurrence is uncovered. See `replay.reason`. |
 
-A `missed` verdict means a rule did not match a past violation. Even `caught` is a heuristic result (`replay.basis` is `tracked-neighbor-heuristic`), not proof that the problem cannot recur. The command reports findings and adds no rules.
+A `missed` verdict means a rule did not match a past violation. A `caught` verdict is a heuristic based on tracked neighbors (`replay.basis` is `tracked-neighbor-heuristic`) and cannot rule out recurrence. The command reports findings and adds no rules.
 
-Corrections without `Invariant` still appear when they match a mechanical pattern or share a directory. A directory group has `basis: "directory-fallback"` and `confidence: "low"`. It ignores `Repro` and `Feature`, has no rule to replay, and stays `inconclusive`. Treat it as a lead to investigate rather than a confirmed shared cause.
+Without `Invariant`, Vega first groups corrections by mechanical pattern, and each pattern gets its own group. Only corrections that match no pattern are grouped by directory. Every group must still reach the threshold. For example, one fix to `lib/config.json`, which matches a pattern, and one fix to `lib/total.ts` do not reach 2 together even though they share `lib`.
+
+A directory group has `basis: "directory-fallback"` and `confidence: "low"`. It ignores `Repro` and `Feature`, has no rule to replay, and stays `inconclusive`. Treat it as a lead to investigate.
 
 ---
 
