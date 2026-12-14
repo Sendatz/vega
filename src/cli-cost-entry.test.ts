@@ -14,6 +14,7 @@ const accepted: readonly (readonly [string, CostEntryValues, object])[] = [
   ['C3 zero price', { ...ok, 'cost-usd': ['0'] }, { runId: 'run-1', jobId: 'job-1', attempt: 1, costUsd: 0 }],
   ['C4 leading zeros in attempt', { ...ok, attempt: ['007'] }, { runId: 'run-1', jobId: 'job-1', attempt: 7, costUsd: 0.25 }],
   ['C5 identifiers are not trimmed', { ...ok, 'run-id': [' r 1 '] }, { runId: ' r 1 ', jobId: 'job-1', attempt: 1, costUsd: 0.25 }],
+  ['C27 job id is returned untrimmed', { ...ok, 'job-id': [' j '] }, { runId: 'run-1', jobId: ' j ', attempt: 1, costUsd: 0.25 }],
 ];
 for (const [name, values, expected] of accepted) {
   test(name, () => assert.deepEqual(parseCostEntry(values, []), expected));
@@ -40,6 +41,7 @@ const rejected: readonly (readonly [string, CostEntryValues, readonly string[], 
   ['C23 bad attempt before a bad price', { ...ok, attempt: ['0'], 'cost-usd': ['1e-7'] }, [], '--attempt must be an integer of at least 1'],
   ['C24 exponent price', { ...ok, 'cost-usd': ['1e-7'] }, [], '--cost-usd must be a plain nonnegative decimal within range'],
   ['C25 negative price', { ...ok, 'cost-usd': ['-1'] }, [], '--cost-usd must be a plain nonnegative decimal within range'],
+  ['C26 repeat is reported before blank for the same name', { ...ok, 'run-id': ['', 'a'] }, [], '--run-id may be given only once'],
 ];
 for (const [name, values, operands, message] of rejected) {
   test(name, () => assert.throws(() => parseCostEntry(values, operands), { message }));
