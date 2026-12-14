@@ -40,6 +40,18 @@ function setup(t: test.TestContext) {
   return { economics, write };
 }
 
+function giveTargetsModels(repo: string, escalation?: { afterFailures: number; target: string }) {
+  writeFileSync(join(dirname(repo), 'home', '.config', 'svega', 'agents.json'), JSON.stringify({
+    version: 1,
+    targets: [
+      { id: 'cheap', harness: 'claude', costTier: 'low', model: 'vendor-small' },
+      { id: 'strong', harness: 'claude', costTier: 'high', model: 'vendor-large' },
+    ],
+    strategy: { kind: 'fixed', target: 'strong' },
+    ...(escalation === undefined ? {} : { escalation }),
+  }));
+}
+
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
@@ -140,7 +152,7 @@ test('agents economics exits 1 with a clear error on bad input', (t) => {
   fails(/--samples is not valid JSON/, '--samples', 'samples.json');
   write('{}');
   fails(/--samples must contain a JSON array/, '--samples', 'samples.json');
-  for (const invalid of [null, { ...samples[0], passed: 'yes' }, { ...samples[0], costUsd: -1 }, { ...samples[0], escalatedFromTargetId: 1 }]) {
+  for (const invalid of [null, { ...samples[0], passed: 'yes' }, { ...samples[0], costUsd: -1 }, { ...samples[0], escalatedFromTargetId: 1 }, { ...samples[0], model: 1 }]) {
     write(JSON.stringify([samples[0], invalid]));
     fails(/--samples entry 1 is malformed/, '--samples', 'samples.json');
   }
@@ -353,4 +365,46 @@ test('headless job-run records attempts when finalization fails', (t) => {
   assert.equal(result.status, 1, result.stderr);
   assert.equal(JSON.parse(result.stdout).jobs[0].finalized, false);
   assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]), [[1, false, 'cheap']]);
+});
+
+test('task record-review stores the task model apart from its owner and the reviewer', (t) => {
+  const { repo, env, succeed, stored } = setupRepo(t);
+  succeed('task', 'add', 'Update notes', '--change', '--owner', 'cheap', '--model', 'vendor-large');
+  succeed('task', 'add', 'Update docs', '--change', '--owner', 'cheap');
+  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
+  for (const [index, { id, binding }] of store.items.entries()) {
+    writeFileSync(join(binding.worktreeRoot, 'search.js'), `export const limit = ${index + 2};\n`);
+    writeFileSync(join(binding.worktreeRoot, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
+    git(binding.worktreeRoot, 'add', '-A');
+    git(binding.worktreeRoot, 'commit', '-m', 'update search');
+    succeed('task', 'run-checks', id);
+    succeed('task', 'record-review', id, '--fail', '--by', 'reviewer', '--evidence', 'verified');
+  }
+
+  assert.deepEqual(stored().map(({ targetId, model }) => [targetId, model]),
+    [['cheap', 'vendor-large'], ['cheap', undefined]]);
+});
+
+test('job-run finish records the builder target model, not the verifier model', (t) => {
+  const { repo, succeed, stored } = setupRepo(t);
+  giveTargetsModels(repo);
+  const run = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+
+  succeed('job-run', 'finish', run.runId, run.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
+
+  assert.deepEqual(stored().map(({ targetId, model }) => [targetId, model]), [['cheap', 'vendor-small']]);
+});
+
+test('headless job-run keeps each attempt and its own target model across a retry escalation', (t) => {
+  const { repo, bin, run, stored } = setupRepo(t);
+  giveTargetsModels(repo, { afterFailures: 1, target: 'strong' });
+  writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+  const result = run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong',
+    '--allow-same-verifier', '--max-fix-rounds', '1');
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.deepEqual(stored().map(({ attempt, passed, targetId, model }) => [attempt, passed, targetId, model]),
+    [[1, false, 'cheap', 'vendor-small'], [2, false, 'strong', 'vendor-large']]);
 });
