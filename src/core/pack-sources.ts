@@ -12,10 +12,11 @@ import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from 
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
+import { withoutReceiptSigningKeys } from './signing-env.js';
 
 const manifestFile = 'svega-pack.json';
 const exec = promisify(execFile);
-const tarOptions = { env: { ...process.env, TAR_OPTIONS: undefined }, maxBuffer: 16 * 1024 * 1024 };
+const tarOptions = { env: { ...withoutReceiptSigningKeys(process.env), TAR_OPTIONS: undefined }, maxBuffer: 16 * 1024 * 1024 };
 
 export type ParsedPackSource =
   | { readonly kind: 'in-repo'; readonly path: string }
