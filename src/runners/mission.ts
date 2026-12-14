@@ -977,11 +977,44 @@ export interface MissionReport {
   readonly jobs: readonly HeadlessMissionJobOutcome[];
 }
 
-function outsideOwnedPaths(changedFiles: readonly string[], owned: readonly string[] | undefined): string[] {
+async function ownsUnicodeAlias(job: PreparedMissionJob, treeSha: string, file: string, owned: string): Promise<boolean> {
+  const directoryOnly = owned.endsWith('/');
+  const spelled = directoryOnly ? owned.slice(0, -1) : owned;
+  const depth = spelled.split('/').length;
+  const segments = file.split('/');
+  const prefix = segments.slice(0, depth).join('/');
+  if (process.platform !== 'darwin' || (directoryOnly && segments.length === depth)
+    || prefix === spelled || prefix.normalize('NFC') !== spelled.normalize('NFC')) return false;
+  const cwd = job.worktreePath;
+  try {
+    if ((await execGit(cwd, ['config', '--type=bool', '--get', 'core.precomposeunicode'])).trim() !== 'true') return false;
+    const [reported, declaredPath] = await Promise.all([realpath(join(cwd, prefix)), realpath(join(cwd, spelled))]);
+    if (reported !== declaredPath || reported.normalize('NFC') !== join(cwd, prefix).normalize('NFC')) return false;
+    const trees = await Promise.all([job.baseSha, treeSha].map((tree) => execGit(cwd, ['ls-tree', '-r', '-z', '--name-only', tree])));
+    return !trees.join('').split('\0').some((name) => {
+      const parts = name.split('/');
+      return segments.slice(0, depth).some((_, index) => {
+        const tracked = parts.slice(0, index + 1).join('/');
+        const expected = segments.slice(0, index + 1).join('/');
+        return tracked !== expected && tracked.normalize('NFC') === expected.normalize('NFC');
+      });
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function outsideOwnedPaths(
+  job: PreparedMissionJob, treeSha: string, changedFiles: readonly string[], owned: readonly string[] | undefined,
+): Promise<string[]> {
   if (owned === undefined) return [];
-  return changedFiles
-    .filter((file) => !owned.some((path) => file === path || file.startsWith(path.endsWith('/') ? path : `${path}/`)))
-    .map((file) => `${file}: not-allowed`);
+  const outside: string[] = [];
+  for (const file of changedFiles) {
+    if (owned.some((path) => file === path || file.startsWith(path.endsWith('/') ? path : `${path}/`))) continue;
+    const aliased = await Promise.all(owned.map((path) => ownsUnicodeAlias(job, treeSha, file, path)));
+    if (!aliased.includes(true)) outside.push(`${file}: not-allowed`);
+  }
+  return outside;
 }
 
 function parseReview(stdout: string): Pick<MissionAttempt, 'approved' | 'summary' | 'blockingReasons'> {
@@ -1034,7 +1067,8 @@ async function runMissionAttempt(
         changedFiles,
         changedLineCount,
       });
-      const blockingReasons = [...outsideOwnedPaths(changedFiles, declared(jobAllowedPaths, job.jobId)), ...scope.reasons];
+      const outside = await outsideOwnedPaths(job, gate.treeSha, changedFiles, declared(jobAllowedPaths, job.jobId));
+      const blockingReasons = [...outside, ...scope.reasons];
       if (blockingReasons.length > 0) {
         return { round, builderTargetId, stage, approved: false, summary: 'Mission scope budget exceeded', blockingReasons, gate };
       }

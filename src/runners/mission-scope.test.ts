@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -22,6 +23,7 @@ const routing: AgentRoutingConfig = {
 interface Mission {
   readonly jobIds?: readonly string[];
   readonly base?: readonly string[];
+  readonly prepare?: (repoRoot: string) => Promise<void>;
   readonly budget: MissionScopeBudget;
   readonly build: (cwd: string, jobId: string) => Promise<void>;
 }
@@ -40,7 +42,7 @@ function owning(jobAllowedPaths: Readonly<Record<string, readonly string[]>>, gl
   return { ...global, jobAllowedPaths };
 }
 
-async function mission(t: TestContext, { jobIds = ['fix'], base = [], budget, build }: Mission) {
+async function mission(t: TestContext, { jobIds = ['fix'], base = [], prepare, budget, build }: Mission) {
   const cache = resolveCacheRoot();
   await ensureDir(cache);
   const directory = await mkdtemp(join(await realpath(cache), 'mission-scope-'));
@@ -53,6 +55,7 @@ async function mission(t: TestContext, { jobIds = ['fix'], base = [], budget, bu
   for (const file of ['tracked.txt', ...base]) await write(repoRoot, file);
   await execGit(repoRoot, ['add', '.']);
   await execGit(repoRoot, ['commit', '-qm', 'Base']);
+  await prepare?.(repoRoot);
   const reviewed: string[] = [];
   const report = await runMission({
     repoRoot, cacheRoot: join(directory, 'cache'), routing, maxFixRounds: 0, scopeBudget: budget,
@@ -162,4 +165,119 @@ test('keeps the global line limit on changes a job owns', async (t) => {
   });
   assert.deepEqual(attempts(report), [blocked('changed lines 3 exceed budget 1')]);
   assert.deepEqual(reviewed, []);
+});
+
+const nfc = 'café';
+const nfd = 'café';
+const reported = (path: string) => process.platform === 'darwin' ? path.normalize('NFC') : path;
+
+async function stage(cwd: string, file: string): Promise<void> {
+  await write(cwd, file, 'tracked.txt\n');
+  const blob = (await execGit(cwd, ['hash-object', '-w', 'tracked.txt'])).trim();
+  await execGit(cwd, ['-c', 'core.precomposeunicode=false', 'update-index', '--add', '--cacheinfo', `100644,${blob},${file}`]);
+}
+
+function tracking(...files: readonly string[]) {
+  return async (repoRoot: string) => {
+    for (const file of files) await stage(repoRoot, file);
+    await execGit(repoRoot, ['commit', '-qm', 'Both spellings']);
+  };
+}
+
+function outside(...files: readonly string[]) {
+  return blocked(...files.map((file) => `${file}: not-allowed`));
+}
+
+test('accepts an owned path Git reports in another Unicode form only for the same file', async (t) => {
+  let aliases = false;
+  const written: Readonly<Record<string, readonly string[]>> = {
+    file: [`${nfd}.txt`],
+    directory: [`${nfd}/a.txt`],
+    case: [`${nfd}.txt`],
+    sibling: [`${nfd}.txt`, `${nfd}-not.txt`],
+    'file-as-directory': [`${nfd}.txt`],
+  };
+  const { report } = await mission(t, {
+    jobIds: Object.keys(written),
+    budget: owning({
+      file: [`${nfd}.txt`],
+      directory: [`${nfd}/`],
+      case: ['Café.txt'],
+      sibling: [`${nfd}.txt`],
+      'file-as-directory': [`${nfd}.txt/`],
+    }),
+    build: async (cwd, jobId) => {
+      for (const file of written[jobId] ?? []) await write(cwd, file);
+      if (jobId === 'file') aliases = existsSync(join(cwd, `${nfc}.txt`));
+    },
+  });
+  const same = (file: string) => aliases || reported(file).startsWith(nfd) ? approved : outside(reported(file));
+  assert.deepEqual(attempts(report), [
+    same(`${nfd}.txt`),
+    same(`${nfd}/a.txt`),
+    outside(reported(`${nfd}.txt`)),
+    outside(reported(`${nfd}-not.txt`)),
+    outside(reported(`${nfd}.txt`)),
+  ]);
+});
+
+test('denies another Unicode form for a removed or redirected owned path', async (t) => {
+  let aliases = false;
+  const { report } = await mission(t, {
+    jobIds: ['redirected', 'removed'],
+    base: [`${nfc}.old`],
+    budget: owning({ redirected: [`${nfd}.txt`], removed: [`${nfd}.old`] }),
+    build: async (cwd, jobId) => {
+      if (jobId === 'removed') return rm(join(cwd, `${nfc}.old`));
+      await symlink('tracked.txt', join(cwd, `${nfd}.txt`));
+      aliases = existsSync(join(cwd, `${nfc}.txt`));
+    },
+  });
+  assert.deepEqual(attempts(report), [
+    aliases || !reported(`${nfd}.txt`).startsWith(nfd) ? outside(reported(`${nfd}.txt`)) : approved,
+    outside(`${nfc}.old`),
+  ]);
+});
+
+test('keeps distinct Unicode spellings apart when precomposition is disabled', async (t) => {
+  const { report } = await mission(t, {
+    jobIds: ['literal', 'other'],
+    prepare: async (repoRoot) => { await execGit(repoRoot, ['config', 'core.precomposeunicode', 'false']); },
+    budget: owning({ literal: [`${nfd}.txt`], other: [`${nfc}.txt`] }),
+    build: (cwd) => write(cwd, `${nfd}.txt`),
+  });
+  assert.deepEqual(attempts(report), [approved, outside(`${nfd}.txt`)]);
+});
+
+test('denies another Unicode form when the base tracks both spellings of the owned file', async (t) => {
+  let aliases = false;
+  const { report } = await mission(t, {
+    prepare: tracking(`${nfc}.txt`, `${nfd}.txt`),
+    budget: owning({ fix: [`${nfd}.txt`] }),
+    build: async (cwd) => {
+      await write(cwd, `${nfd}.txt`, 'changed\n');
+      aliases = existsSync(join(cwd, `${nfc}.txt`)) && process.platform === 'darwin';
+    },
+  });
+  assert.deepEqual(attempts(report), [aliases ? outside(`${nfc}.txt`) : approved]);
+});
+
+test('denies another Unicode form when a tree tracks both spellings of an owned directory', async (t) => {
+  const written: Readonly<Record<string, string>> = { base: `${nfd}/new.txt`, prepared: `${nfd}-late/new.txt` };
+  let aliases = false;
+  const { report } = await mission(t, {
+    jobIds: ['base', 'prepared'],
+    prepare: tracking(`${nfc}/one.txt`, `${nfd}/two.txt`),
+    budget: owning({ base: [`${nfd}/`], prepared: [`${nfd}-late/`] }),
+    build: async (cwd, jobId) => {
+      await write(cwd, written[jobId] ?? '');
+      if (jobId === 'base') aliases = existsSync(join(cwd, `${nfc}/new.txt`));
+      else await stage(cwd, `${nfd}-late/staged.txt`);
+    },
+  });
+  const [base, prepared] = attempts(report);
+  if (aliases && process.platform === 'darwin') {
+    assert.deepEqual(base, outside(`${nfc}/new.txt`, `${nfc}/two.txt`));
+    assert.deepEqual(prepared, outside(`${nfc}-late/new.txt`, `${nfc}-late/staged.txt`, `${nfc}/two.txt`));
+  } else assert.deepEqual([base, prepared], [approved, approved]);
 });
