@@ -403,12 +403,12 @@ const commands = {
   'job-run': {
     usage: 'prepare | run-checks <run-id> <job-id> | finish <run-id> <job-id> --verdict <approve|reject|escalate> --summary <text> [--owner <id>] [--verifier <id>] | run\n'
       + 'Prepare/run options: --jobs <manifest> | --prompt <text>, --base <ref>, --mode <harness-native|orchestrator-native|headless>, --worktree <path>, --keep-branches <verified-only|all|none>, --test-mode <name>, [--allow-same-verifier], [--open-draft-pr]\n'
-      + 'Run options: --parallel <n>. Manifest jobs may set ownedPaths, dependsOn, features and resources',
+      + 'Run options: --parallel <n>, --max-diff-lines <n>. Manifest jobs may set ownedPaths, dependsOn, features and resources',
     options: {
       ...pstackOptions, ...jobOptions, base: option, mode: option, 'run-id': option, 'keep-branches': option,
       worktree: option, 'test-mode': option, summary: option, verdict: option, 'blocking-reason': repeated, 'open-draft-pr': flag,
       'max-fix-rounds': option, 'svega-bin': option, builder: option, owner: option, verifier: option,
-      'allow-same-verifier': flag, 'require-distinct-verifier': flag, parallel: option,
+      'allow-same-verifier': flag, 'require-distinct-verifier': flag, parallel: option, 'max-diff-lines': option,
     },
     summary: 'Run an automated implementation, check and review cycle.',
     group: 'advanced',
@@ -4652,6 +4652,8 @@ async function mission(args: Invocation, useCandidates = false): Promise<number>
   const [rawAction = 'run', first, second] = args.positionals;
   const action = rawAction === 'run-checks' ? 'gate' : rawAction === 'finish' ? 'finalize' : rawAction;
   const parallel = integer(args.value('parallel') ?? '1', '--parallel', 1);
+  const lineBudget = args.value('max-diff-lines');
+  const maxDiffLines = lineBudget === undefined ? undefined : integer(lineBudget, '--max-diff-lines', 1);
   const cacheRoot = resolve(resolveCacheRoot(args.env));
   const executable = args.value('svega-bin');
   const invocation = executable === undefined
@@ -4758,7 +4760,7 @@ ${outcome.summary}`);
   const report = await runMission({
     ...settings, ...invocation, executionMode: mode, executor, gateVerifier: gateVerifier(args, repo.root),
     parallel, ...schedule,
-    scopeBudget: { jobAllowedPaths: schedule.jobPaths },
+    scopeBudget: { jobAllowedPaths: schedule.jobPaths, ...(maxDiffLines === undefined ? {} : { maxDiffLines }) },
     runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
@@ -6247,7 +6249,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     }
     if (canonical === 'job-run') {
       const { positionals: [action = 'run'], tokens } = parseArgs({ args: parsed.options, options, strict: false, tokens: true });
-      for (const name of ['parallel']) {
+      for (const name of ['parallel', 'max-diff-lines']) {
         if (action !== 'run') delete options[name];
         else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
           throw new Error(`--${name} may be given only once`);
