@@ -20,6 +20,15 @@ const task = /^Task: (.*)$/m.exec(prompt)[1];
 const id = /^Implement job (\S+) in /m.exec(prompt)[1];
 const log = process.env.FIXTURE_EVENTS;
 appendFileSync(log, 'start ' + id + '\n');
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+if (task.includes('PAIR')) {
+  const deadline = Date.now() + 30000;
+  while (readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('start ')).length < 2) {
+    if (Date.now() > deadline) process.exit(3);
+    sleep(20);
+  }
+}
+if (task.includes('WAIT')) sleep(400);
 for (const step of task.split(' ')) {
   const [action, value] = step.split('=');
   if (action === 'write') {
@@ -76,25 +85,28 @@ async function setup(t: TestContext) {
   git('add', '.');
   git('commit', '-qm', 'init');
 
-  const runJobs = (jobs: readonly AgentJobSpec[]) => {
-    const manifest = join(root, 'jobs.json');
-    writeFileSync(manifest, JSON.stringify(jobs));
-    const result = spawnSync(process.execPath, [
-      cli, 'job-run', 'run', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
-      '--max-fix-rounds', '0', '--json', '--cwd', repo, '--home', home,
-    ], { env, encoding: 'utf8', timeout: 110_000 });
+  const run = (...args: string[]) => {
+    const result = spawnSync(process.execPath, [cli, ...args, '--cwd', repo, '--home', home],
+      { env, encoding: 'utf8', timeout: 110_000 });
     assert.ifError(result.error);
+    return result;
+  };
+  const manifest = join(root, 'jobs.json');
+  const runJobs = (jobs: readonly AgentJobSpec[], ...args: string[]) => {
+    writeFileSync(manifest, JSON.stringify(jobs));
+    const result = run('job-run', 'run', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
+      '--max-fix-rounds', '0', '--json', ...args);
     assert.ok(result.stdout, result.stderr);
     const report: MissionReport = JSON.parse(result.stdout);
     return { code: result.status, jobs: report.jobs };
   };
-  const jobRun = (jobs: readonly AgentJobSpec[]) => {
-    const { code, jobs: outcomes } = runJobs(jobs);
+  const jobRun = (jobs: readonly AgentJobSpec[], ...args: string[]) => {
+    const { code, jobs: outcomes } = runJobs(jobs, ...args);
     return { code, jobs: outcomes.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]) };
   };
   const reviews = () => readFileSync(log, 'utf8').trim().split('\n');
   const events = () => existsSync(builds) ? readFileSync(builds, 'utf8').trim().split('\n') : [];
-  return { root, repo, git, jobRun, runJobs, reviews, events };
+  return { root, repo, git, jobRun, runJobs, reviews, events, run, manifest, cache: env.SVEGA_CACHE_DIR };
 }
 
 function job(id: string, prompt: string, ownedPaths?: readonly string[]): AgentJobSpec {
@@ -132,6 +144,74 @@ test('job-run skips descendants of a failed dependency without --parallel', posi
     ['Skipped: dependency child did not pass', 'Skipped: dependency parent did not pass']);
   assert.deepEqual(events(), ['start parent', 'end parent', 'start solo', 'end solo']);
   assert.deepEqual(reviews(), ['parent', 'solo']);
+});
+
+test('job-run runs independent jobs together and never dispatches descendants of a failed job', posixOnly, async (t) => {
+  const { runJobs, events, reviews } = await setup(t);
+  const report = runJobs([
+    { ...job('grandchild', 'write=grandchild.txt', ['grandchild.txt']), dependsOn: ['child'] },
+    { ...job('child', 'write=child.txt', ['child.txt']), dependsOn: ['parent'] },
+    job('parent', 'write=parent.txt PAIR REJECT', ['parent.txt']),
+    job('solo', 'write=solo.txt PAIR', ['solo.txt']),
+  ], '--parallel', '2');
+
+  assert.equal(report.code, 1);
+  assert.deepEqual(report.jobs.map(({ jobId, verdict, attempts }) => [jobId, verdict, attempts.length]), [
+    ['grandchild', 'escalate', 0], ['child', 'escalate', 0], ['parent', 'escalate', 1], ['solo', 'approve', 1],
+  ]);
+  assert.deepEqual(report.jobs.slice(0, 2).map(({ summary }) => summary),
+    ['Skipped: dependency child did not pass', 'Skipped: dependency parent did not pass']);
+  assert.deepEqual(events().slice(0, 2).sort(), ['start parent', 'start solo']);
+  assert.deepEqual(events().slice(2).sort(), ['end parent', 'end solo']);
+  assert.deepEqual(reviews().sort(), ['parent', 'solo']);
+});
+
+test('job-run serializes missing, empty or overlapping scopes and shared features or resources', posixOnly, async (t) => {
+  const { jobRun, events } = await setup(t);
+  const a = job('a', 'write=a.txt WAIT', ['a.txt']);
+  const b = job('b', 'write=b.txt WAIT', ['b.txt']);
+  const cases = [
+    [job('a', 'write=a.txt WAIT'), job('b', 'write=b.txt WAIT')],
+    [job('a', 'inspect WAIT', []), b],
+    [job('a', 'write=dir/a.txt WAIT', ['dir/']), job('b', 'write=dir/b.txt WAIT', ['dir/b.txt'])],
+    [{ ...a, features: ['login'] }, { ...b, features: ['login'] }],
+    [{ ...a, resources: ['db'] }, { ...b, resources: ['db'] }],
+  ];
+  for (const jobs of cases) {
+    const before = events().length;
+    const report = jobRun(jobs, '--parallel', '2');
+    assert.equal(report.code, 0, JSON.stringify(report.jobs));
+    assert.deepEqual(events().slice(before), ['start a', 'end a', 'start b', 'end b'], JSON.stringify(jobs));
+  }
+});
+
+test('job-run rejects unusable or repeated run options before dispatch and keeps them off other actions', posixOnly, async (t) => {
+  const { run, cache, manifest, events } = await setup(t);
+  writeFileSync(manifest, JSON.stringify([job('a', 'write=a.txt')]));
+  const rejects = (message: RegExp, ...args: string[]) => {
+    const result = run('job-run', 'run', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong', ...args);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.match(result.stderr, message, args.join(' '));
+  };
+  for (const flag of ['--parallel']) {
+    const once = new RegExp(`${flag} may be given only once`);
+    for (const [first, second] of [['2x', '2'], ['2', '2x'], ['2', '2'], ['2x', '2x']]) {
+      rejects(once, `${flag}=${first}`, `${flag}=${second}`);
+    }
+    rejects(once, flag, '2x', `${flag}=2`);
+    rejects(once, `${flag}=2x`, flag, '2');
+    for (const value of ['0', '-1', '+1', '1.5', '2x', 'junk', '1e1', ' 2', '2 ', '', '9007199254740992']) {
+      rejects(new RegExp(`${flag} must be an integer of at least 1`), `${flag}=${value}`);
+    }
+    rejects(new RegExp(`Option '${flag}(?: <value>)?' argument`), flag);
+    for (const action of ['prepare', 'run-checks', 'gate', 'finish', 'finalize']) {
+      const result = run('mission', action, flag, '2');
+      assert.equal(result.status, 1, action);
+      assert.match(result.stderr, new RegExp(`Unknown option '${flag}'`), action);
+    }
+  }
+  assert.deepEqual(events(), []);
+  assert.equal(existsSync(join(cache, 'runs')), false);
 });
 
 test('job-run stops changes outside ownedPaths before review, including either side of a rename', posixOnly, async (t) => {
