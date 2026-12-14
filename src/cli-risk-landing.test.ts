@@ -5,6 +5,7 @@ import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { assessPatchRisk } from './cli-patch-risk.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
 
@@ -212,6 +213,32 @@ test('deleting a test does not count as a test change', async (t) => {
   assert.equal(preview.code, 1, `${preview.stdout}\n${preview.stderr}`);
   const { risk } = JSON.parse(preview.stdout);
   assert.deepEqual(risk, { tier: 'medium', decision: 'human-review', reasons: ['non-doc change without test changes'] });
+});
+
+test('patch risk keeps both protected rename paths and counts only added and deleted text lines', async (t) => {
+  const worktreeRoot = await fixtureDir(t, 'svega-patch-risk-');
+  const run = (...args: string[]) => git(worktreeRoot, ...args);
+  run('init', '-q');
+  run('config', 'diff.renames', 'false');
+  writeFiles(worktreeRoot, { 'secrets/first key.txt': 'unchanged\n'.repeat(151), 'search.test.js': 'old();\n'.repeat(150) });
+  run('add', '.');
+  const baseSha = run('write-tree');
+  run('mv', 'secrets/first key.txt', 'secrets/second key.txt');
+  writeFiles(worktreeRoot, { 'search.test.js': 'newTest();\n'.repeat(150), 'image.bin': '\0binary' });
+  run('add', '.');
+  const patch = { worktreeRoot, baseSha, headSha: run('write-tree'), gateLoosening: [] };
+  assert.equal((await assessPatchRisk({ ...patch, protectedPaths: [] })).decision, 'auto-merge');
+  assert.deepEqual(await assessPatchRisk({ ...patch, protectedPaths: [{
+    id: 'secrets', pattern: 'secrets/**', reason: 'Secrets need review.', suggestedCommand: 'ask', enforce: 'default',
+    origin: { packId: 'fixture', scope: 'project' },
+  }] }), {
+    tier: 'high', decision: 'human-review', reasons: ['protected paths changed: secrets/second key.txt, secrets/first key.txt'],
+  });
+
+  writeFiles(worktreeRoot, { 'search.test.js': 'newTest();\n'.repeat(151) });
+  run('add', '.');
+  const risk = await assessPatchRisk({ ...patch, headSha: run('write-tree'), protectedPaths: Promise.resolve([]) });
+  assert.deepEqual(risk.reasons, ['301 changed lines exceed the auto-merge limit of 300']);
 });
 
 test('renames keep the previous path for protected-path and lockfile risk, and binary files count no lines', async (t) => {
