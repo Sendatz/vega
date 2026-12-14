@@ -1,3 +1,4 @@
+import { missionTestBinary } from './mission-exercise.test.fixture.js';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -113,7 +114,7 @@ ChildProcess.prototype.spawn = function (options) {
 
 test('Phase 5 onboarding and the four-stage mission keep the source worktree clean', async (t) => {
   for (const stack of ['node-ts', 'generic']) await t.test(stack, async (t) => {
-    const { repo, home, cache, run, json, git } = await fixture(t);
+    const { root, repo, home, cache, run, json, git } = await fixture(t);
     const file = stack === 'node-ts' ? 'index.ts' : 'example.txt';
     const contents = stack === 'node-ts' ? 'export const answer: number = 42;\n' : 'The answer is 42.\n';
     await writeFile(join(repo, file), contents.replace('42', '41'));
@@ -147,7 +148,7 @@ test('Phase 5 onboarding and the four-stage mission keep the source worktree cle
     assert.equal((await json(['pack', 'test-guard', pack.path, '--write', 'example.txt'])).action, 'allow');
 
     const mission = await json(['mission', 'prepare', '--prompt', 'Update the fixture answer', '--base', base,
-      ...(stack === 'node-ts' ? ['--test-mode', 'unit'] : [])]);
+      '--test-mode', 'unit']);
     const { runId, jobs } = mission;
     assert.ok(typeof runId === 'string');
     assert.ok(Array.isArray(jobs));
@@ -156,7 +157,8 @@ test('Phase 5 onboarding and the four-stage mission keep the source worktree cle
     assert.ok(typeof jobId === 'string' && typeof branchName === 'string');
     assert.ok(typeof worktreePath === 'string' && worktreePath.startsWith(join(cache, 'worktrees', 'mission') + sep));
     await writeFile(join(worktreePath, file), contents);
-    const missionGate = await json(['mission', 'gate', runId, jobId]);
+    const missionGate = await json(['mission', 'gate', runId, jobId,
+      ...(stack === 'generic' ? ['--svega-bin', missionTestBinary(root, file, contents)] : [])]);
     assert.equal(missionGate.status, 'pass');
     assert.ok(Array.isArray(missionGate.checks));
     if (stack === 'node-ts') {
