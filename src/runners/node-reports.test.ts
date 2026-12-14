@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { parseNodeReports } from './node-reports.js';
+import type { ParsedReports } from './report-decision.js';
+import { workspaceFiles, type NamesFile } from './report-files.js';
+import { splitReportLines } from './report-lines.js';
+
+type Reporter = 'tap' | 'spec';
+
+const REPORTERS: readonly Reporter[] = ['tap', 'spec'];
+const IMPORTS = "import { describe, test } from 'node:test';\n";
+const ANSI_NAME = 'label\x1b[31mred';
+
+function parse(raw: string, namesFile: NamesFile = () => false): ParsedReports {
+  const output = raw.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r\n?/g, '\n');
+  return parseNodeReports(output, splitReportLines(raw), namesFile);
+}
+
+async function fixture(context: TestContext, files: Readonly<Record<string, string>>): Promise<string> {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const directory = await mkdtemp(join(cacheRoot, 'node-reports-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  for (const [name, content] of Object.entries(files)) {
+    await writeFile(join(directory, name), content, { flag: 'wx' });
+  }
+  return directory;
+}
+
+function run(directory: string, reporter: Reporter, color: '0' | '1', files: readonly string[]): ParsedReports {
+  const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color };
+  for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+  const result = spawnSync(
+    process.execPath,
+    ['--test', '--test-concurrency=1', `--test-reporter=${reporter}`, ...files],
+    { cwd: directory, env, encoding: 'utf8' },
+  );
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return parse(result.stdout, workspaceFiles({ cwd: directory, root: directory }));
+}
+
+function single(format: 'tap' | 'node-spec', total: number, passed: number, skipped: number, positiveProof: boolean): ParsedReports {
+  return {
+    reports: [{ format, counts: { total, passed, failed: 0, skipped, cancelled: 0 }, positiveProof }],
+    malformed: false,
+  };
+}
+
+function formatOf(reporter: Reporter): 'tap' | 'node-spec' {
+  return reporter === 'tap' ? 'tap' : 'node-spec';
+}
+
+function summary(marker: '#' | 'ℹ', counts: Readonly<Record<string, number>> = {}): readonly string[] {
+  const values = { tests: 1, suites: 0, pass: 1, fail: 0, cancelled: 0, skipped: 0, todo: 0, ...counts };
+  return Object.entries(values).map(([key, value]) => `${marker} ${key} ${value}`);
+}
+
+function tapReport(points: readonly string[], counts: Readonly<Record<string, number>> = {}): string {
+  return ['TAP version 13', ...points, '1..1', ...summary('#', counts), ''].join('\n');
+}
+
+test('real Node output proves no execution for empty files, including a name that holds ANSI codes', async (context) => {
+  const directory = await fixture(context, { 'empty.mjs': '', probe: '', [ANSI_NAME]: '' });
+  for (const reporter of REPORTERS) {
+    for (const color of ['0', '1'] as const) {
+      for (const file of ['empty.mjs', 'probe', ANSI_NAME]) {
+        assert.deepEqual(
+          run(directory, reporter, color, [file]),
+          single(formatOf(reporter), 1, 1, 0, false),
+          `${reporter} color=${color} ${JSON.stringify(file)}`,
+        );
+      }
+    }
+  }
+});
+
+test('real Node output proves execution for genuine tests, nested and beside an empty file', async (context) => {
+  const directory = await fixture(context, {
+    'empty.mjs': '',
+    'plain.mjs': `${IMPORTS}test('adds', () => {});\n`,
+    'colored.mjs': `${IMPORTS}test('\\x1b[31mred\\x1b[0m title', () => {});\n`,
+    'nested.mjs': `${IMPORTS}describe('outer', () => { describe('inner', () => { test('adds', () => {}); }); });\n`,
+  });
+  for (const reporter of REPORTERS) {
+    for (const color of ['0', '1'] as const) {
+      for (const file of ['plain.mjs', 'colored.mjs', 'nested.mjs']) {
+        assert.deepEqual(
+          run(directory, reporter, color, [file]),
+          single(formatOf(reporter), 1, 1, 0, true),
+          `${reporter} color=${color} ${file}`,
+        );
+      }
+      assert.deepEqual(run(directory, reporter, color, ['empty.mjs', 'plain.mjs']), single(formatOf(reporter), 2, 2, 0, true));
+    }
+  }
+});
+
+test('real Node output proves no execution for empty suites and for skip and todo tests', async (context) => {
+  const directory = await fixture(context, {
+    'suite.mjs': `${IMPORTS}describe('no children', () => {});\n`,
+    'omitted.mjs': `${IMPORTS}test.skip('omitted', () => {}); test.todo('unbuilt');\n`,
+  });
+  for (const reporter of REPORTERS) {
+    const suite = run(directory, reporter, '0', ['suite.mjs']);
+    assert.deepEqual(suite, single(formatOf(reporter), 0, 0, 0, false));
+    assert.deepEqual(run(directory, reporter, '0', ['omitted.mjs']), single(formatOf(reporter), 2, 0, 2, false));
+  }
+});
+
+test('real Node output proves no execution for a file name split by a line feed', async (context) => {
+  const name = 'split (1ms)\n✔ more';
+  const directory = await fixture(context, { [name]: '', 'plain.mjs': `${IMPORTS}test('adds', () => {});\n` });
+  for (const reporter of REPORTERS) {
+    for (const color of ['0', '1'] as const) {
+      assert.deepEqual(run(directory, reporter, color, [name]), single(formatOf(reporter), 1, 1, 0, false));
+      assert.deepEqual(run(directory, reporter, color, [name, 'plain.mjs']), single(formatOf(reporter), 2, 2, 0, true));
+    }
+  }
+});
+
+test('reads complete synthetic summaries', () => {
+  assert.deepEqual(parse(tapReport(['ok 1 - adds'])), single('tap', 1, 1, 0, true));
+  assert.deepEqual(parse(['✔ adds (1ms)', ...summary('ℹ')].join('\n')), single('node-spec', 1, 1, 0, true));
+  assert.deepEqual(
+    parse(tapReport(['not ok 1 - adds'], { pass: 0, fail: 1 })).reports.map((report) => report.counts.failed),
+    [1],
+  );
+});
+
+test('flags incomplete, contradictory and out of order summaries', () => {
+  for (const marker of ['#', 'ℹ'] as const) {
+    const lines = summary(marker);
+    const replaced = (index: number, ...next: readonly string[]) => [...lines.slice(0, index), ...next, ...lines.slice(index + 1)];
+    const broken: Readonly<Record<string, readonly string[]>> = {
+      truncated: lines.slice(0, -1),
+      contradictory: summary(marker, { pass: 2 }),
+      missing: replaced(3),
+      unreadable: replaced(2, `${marker} pass many`),
+      unsafe: replaced(0, `${marker} tests 99999999999999999999`),
+      restarted: [...lines.slice(0, 3), ...lines],
+      repeatedSuites: replaced(1, `${marker} suites 0`, `${marker} suites 0`),
+    };
+    for (const [label, body] of Object.entries(broken)) {
+      const printed = marker === '#' ? ['TAP version 13', 'ok 1 - adds', '1..1', ...body] : ['✔ adds (1ms)', ...body];
+      assert.equal(parse(printed.join('\n')).malformed, true, `${marker} ${label}`);
+    }
+  }
+});
+
+test('reads TAP counts only inside a TAP frame', () => {
+  const printed = ['ok 1 - adds', '1..1', ...summary('#')];
+  assert.deepEqual(parse(printed.join('\n')), { reports: [], malformed: false });
+  assert.deepEqual(parse(['TAP version 13', 'ok 1 - adds', ...summary('#')].join('\n')), { reports: [], malformed: false });
+  assert.deepEqual(parse(['', '> demo@1.0.0 test', '> node --test', '', 'TAP version 13', ...printed].join('\n')), single('tap', 1, 1, 0, true));
+});
+
+test('keeps repeated summaries in order, TAP first, each with its own proof', () => {
+  const printed = tapReport(['ok 1 - adds']) + ['✔ adds (1ms)', ...summary('ℹ'), ...summary('ℹ', { tests: 2, pass: 2 })].join('\n');
+  assert.deepEqual(parse(printed), {
+    reports: [
+      ...single('tap', 1, 1, 0, true).reports,
+      ...single('node-spec', 1, 1, 0, true).reports,
+      ...single('node-spec', 2, 2, 0, false).reports,
+    ],
+    malformed: false,
+  });
+});
+
+test('treats a raw TAP name that names a file as a load only at the top level', () => {
+  const namesFile: NamesFile = (name) => name === ANSI_NAME;
+  assert.deepEqual(parse(tapReport([`ok 1 - ${ANSI_NAME}`]), namesFile), single('tap', 1, 1, 0, false));
+  assert.deepEqual(parse(tapReport([`ok 1 - ${ANSI_NAME}`])), single('tap', 1, 1, 0, true));
+  assert.deepEqual(parse(tapReport([`    ok 1 - ${ANSI_NAME}`, 'ok 1 - parent']), namesFile), single('tap', 1, 1, 0, true));
+});
