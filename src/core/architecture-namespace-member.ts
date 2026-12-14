@@ -105,31 +105,49 @@ function resolve(
   return found;
 }
 
-function namespaceKind(namespace: ts.ModuleDeclaration, ambient: boolean, alias?: Alias): MemberKind {
+function namespaceKind(namespace: ts.ModuleDeclaration, classify: (statement: ts.Statement) => MemberKind): MemberKind {
   const body = namespace.body;
   if (body === undefined) return 'erased';
-  const classify = (statement: ts.Statement) => statementKind(declare(statement, ambient), alias);
   if (ts.isModuleDeclaration(body)) return classify(body);
   if (!ts.isModuleBlock(body)) return 'unknown';
   return combine(body.statements.map(classify));
 }
 
-function statementKind({ node, ambient }: Declaration, alias?: Alias): MemberKind {
+function statementKind(
+  declaration: Declaration, alias?: Alias, classifyExport?: (declaration: Declaration) => MemberKind,
+): MemberKind {
+  const { node, ambient } = declaration;
   if (alias === 'ambient' || (ambient && alias !== 'assignment')) return 'erased';
   if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return 'erased';
   if (ts.isClassDeclaration(node) || ts.isVariableStatement(node)) return 'value';
   if (ts.isFunctionDeclaration(node)) return ambient || node.body !== undefined ? 'value' : 'erased';
   if (ts.isEnumDeclaration(node)) return hasModifier(node, ts.SyntaxKind.ConstKeyword) ? 'erased' : 'value';
-  if (ts.isModuleDeclaration(node)) return namespaceKind(node, ambient, alias);
+  if (ts.isModuleDeclaration(node)) {
+    return namespaceKind(node, (statement) => statementKind(declare(statement, ambient), alias, classifyExport));
+  }
   if (ts.isImportEqualsDeclaration(node)) {
-    return node.isTypeOnly || !hasModifier(node, ts.SyntaxKind.ExportKeyword) ? 'erased' : 'unknown';
+    if (node.isTypeOnly || !hasModifier(node, ts.SyntaxKind.ExportKeyword)) return 'erased';
+    return classifyExport?.(declaration) ?? 'unknown';
   }
   return 'unknown';
 }
 
-export function namespaceMemberKind(sourceFile: ts.SourceFile, reference: ts.EntityName): MemberKind {
+function assignmentKind(sourceFile: ts.SourceFile, targets: readonly Target[], seen: ReadonlySet<ts.Node>): MemberKind {
+  const classifyExport = (declaration: Declaration) => {
+    const resolved = followAlias(sourceFile, declaration, seen);
+    return assignmentKind(sourceFile, resolved, new Set([...seen, declaration.node]));
+  };
+  return combine(targets.map((target) =>
+    target === 'unknown' ? target : statementKind(target, 'assignment', classifyExport)));
+}
+
+export function namespaceMemberKind(
+  sourceFile: ts.SourceFile, reference: ts.EntityName, mode: 'declaration' | 'assignment' = 'declaration',
+): MemberKind {
   if (!ts.isQualifiedName(reference)) return 'unknown';
-  const found = resolve(sourceFile, reference, new Set());
+  const seen = new Set<ts.Node>();
+  const found = resolve(sourceFile, reference, seen);
   if (found.length === 0) return 'unknown';
+  if (mode === 'assignment' && !sourceFile.isDeclarationFile) return assignmentKind(sourceFile, found, seen);
   return combine(found.map((target) => target === 'unknown' ? target : statementKind(target, target.alias)));
 }
