@@ -6,15 +6,21 @@ function isLocalBinding(namespace: ts.ModuleDeclaration): namespace is ts.Module
   return ts.isIdentifier(namespace.name) && (namespace.flags & ts.NodeFlags.GlobalAugmentation) === 0;
 }
 
-function isAmbient(node: ts.Node): boolean {
-  if (ts.isSourceFile(node)) return node.isDeclarationFile;
+function reachesWithoutDeclare(node: ts.Node, target: ts.Node): boolean {
+  if (hasModifier(node, ts.SyntaxKind.DeclareKeyword)) return false;
+  return node === target || ts.forEachChild(node, (child) => reachesWithoutDeclare(child, target) || undefined) === true;
+}
+
+function isAmbient(node: ts.Node, sourceFile: ts.SourceFile): boolean {
+  if (hasModifier(node, ts.SyntaxKind.DeclareKeyword)) return true;
   const parent: ts.Node | undefined = node.parent;
-  return hasModifier(node, ts.SyntaxKind.DeclareKeyword) || (parent !== undefined && isAmbient(parent));
+  if (parent === undefined) return !reachesWithoutDeclare(sourceFile, node);
+  return parent !== sourceFile && isAmbient(parent, sourceFile);
 }
 
 function isErased(statement: ts.Statement): boolean {
   if (ts.isEmptyStatement(statement) || hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) return true;
-  if (ts.isModuleDeclaration(statement)) return !namespaceHasValue(statement);
+  if (ts.isModuleDeclaration(statement)) return !hasRuntimeBody(statement);
   if (ts.isFunctionDeclaration(statement)) return statement.body === undefined;
   if (ts.isEnumDeclaration(statement)) return hasModifier(statement, ts.SyntaxKind.ConstKeyword);
   if (ts.isImportEqualsDeclaration(statement)) return statement.isTypeOnly;
@@ -27,12 +33,16 @@ function isErasedMember(statement: ts.Statement): boolean {
   return isErased(statement);
 }
 
-export function namespaceHasValue(namespace: ts.ModuleDeclaration): boolean {
-  if (!isLocalBinding(namespace) || isAmbient(namespace)) return false;
+function hasRuntimeBody(namespace: ts.ModuleDeclaration): boolean {
+  if (!isLocalBinding(namespace)) return false;
   const body = namespace.body;
   if (body === undefined) return false;
   if (ts.isModuleDeclaration(body)) return !isErased(body);
   return ts.isModuleBlock(body) && body.statements.some((statement) => !isErasedMember(statement));
+}
+
+export function namespaceHasValue(namespace: ts.ModuleDeclaration, sourceFile: ts.SourceFile): boolean {
+  return !sourceFile.isDeclarationFile && !isAmbient(namespace, sourceFile) && hasRuntimeBody(namespace);
 }
 
 function valueImportNames(statement: ts.Statement): string[] {
@@ -48,7 +58,7 @@ function valueImportNames(statement: ts.Statement): string[] {
 export function erasedNamespaceNames(sourceFile: ts.SourceFile): ReadonlySet<string> {
   const erased = sourceFile.statements.flatMap((statement) =>
     ts.isModuleDeclaration(statement) && isLocalBinding(statement)
-      && (sourceFile.isDeclarationFile || !namespaceHasValue(statement))
+      && (sourceFile.isDeclarationFile || isErased(statement))
       ? [statement.name.text] : []);
   if (erased.length === 0 || sourceFile.isDeclarationFile) return new Set(erased);
   const valueNames = new Set([

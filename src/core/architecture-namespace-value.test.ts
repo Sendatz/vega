@@ -272,7 +272,7 @@ const nestedValue = [
   'namespace A { export namespace B { export const a = 1; } }',
   'namespace A.B { export const a = 1; }',
   'namespace A { export namespace B.C { export const a = 1; } }',
-  'declare namespace Z { const a: number; }\nnamespace A { export namespace B { export const a = 1; } }',
+  'declare class Z {}\nnamespace A { export namespace B { export const a = 1; } }',
   'namespace A { export declare const z: number; export namespace B { export const a = 1; } }',
 ];
 
