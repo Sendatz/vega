@@ -481,9 +481,10 @@ function enforcementForProhibition(line: string, policy: ResolvedPolicySet, work
   if (/\s(?:and|or|if|unless|without|except|when|until|before|after|because|but)\s|[;&|]/i.test(prose)) return undefined;
 
   if (verb !== '') {
-    const grammar = literalRoot !== '' && !quoted ? /^\S*$/ : /^(?:\x60[^\x60]+\x60|\S+)$/;
+    const grammar = literalRoot !== '' && !quoted ? /^[^\s\x60]*$/ : /^(?:\x60[^\x60]+\x60|[^\s\x60]+)$/;
     if (grammar.test(prose.slice(verb.length))) {
-      return guardedPath(body.slice(verb.length).replace(/^\x60|\x60$/g, ''), policy, worktreeRoot);
+      const target = body.slice(verb.length);
+      return guardedPath(quoted ? target.slice(1, -1) : target, policy, worktreeRoot);
     }
   }
 
