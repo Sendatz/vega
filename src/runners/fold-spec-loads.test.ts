@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { foldSplitFileLoads } from './fold-spec-loads.js';
 import type { NamesFile } from './report-files.js';
 import { splitReportLines } from './report-lines.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 function summary(tests: number, suites = 0): readonly string[] {
   return [
@@ -61,6 +65,27 @@ test('keeps the longest file name when a shorter one matches its start', () => {
   const result = fold(printed, knownFiles('run (2ms)\nsegment', 'run (2ms)\nsegment (3ms)\n✔ more'));
   assert.deepEqual(result.lines, blanked(result.input, [0, 2]));
   assert.deepEqual([...result.fileLoads], [0]);
+});
+
+test('a longer split name cannot hide a second file load beside a printed checkmark', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const first = 'a (3ms)\nend';
+  await writeFile(join(root, first), '');
+  for (const last of ['c.cjs', 'c\x1b[31mheck']) {
+    await writeFile(join(root, last), '');
+    await writeFile(join(root, `${first} (9ms)\n✔ ${last}`), '');
+    const lines = ['✔ arithmetic (1ms)', `✔ ${first} (9ms)`, `✔ ${last} (9ms)`];
+    const classify = (...tail: readonly string[]) => classifyTestExecution({
+      exitCode: 0, stdout: [...lines, ...tail].join('\n'), stderr: '', workspace: { root, cwd: root },
+    });
+    const empty = classify(...summary(2));
+    assert.deepEqual([empty.status, empty.passed], ['unknown', 2], last);
+    const beside = classify('✔ genuine (2ms)', ...summary(3));
+    assert.deepEqual([beside.status, beside.passed], ['success', 3], last);
+  }
 });
 
 test('leaves ordinary points alone, including single line names and tests that together spell a file name', () => {

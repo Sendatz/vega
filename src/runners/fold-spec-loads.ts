@@ -1,5 +1,6 @@
 import { namesReportedFile, type NamesFile } from './report-files.js';
 import type { splitReportLines } from './report-lines.js';
+import { specPassingPoint } from './report-points.js';
 import { possibleSplitLoads, unresolvedLoadLimits } from './possible-split-loads.js';
 import { SPEC_POINT_LINE, printedSpecName, specCloserIndexes, summarizedPoints, surplusPointLines } from './spec-shape.js';
 
@@ -76,11 +77,15 @@ export function foldSplitFileLoads(
   // Longer names are tried only after every label is found, so they spend what the search left over.
   labels.forEach(({ start, end }, position) => {
     const longest = labelEnd(start, end, labels[position + 1]?.start ?? lines.length, true) ?? end;
+    fileLoads.add(start);
     for (let next = start + 1; next <= longest; next += 1) {
-      if (SPEC_POINT_LINE.test(lines[next] ?? '') && !closers.has(next)) foldedPoints.add(next);
+      if (!SPEC_POINT_LINE.test(lines[next] ?? '') || closers.has(next)) continue;
+      foldedPoints.add(next);
+      if (next > end && specPassingPoint(lines, next, namesFile, source.lines[next] ?? '') === 'file-load') {
+        fileLoads.add(next);
+      }
     }
     folded.fill('', start, longest + 1);
-    fileLoads.add(start);
   });
   const possible = possibleSplitLoads(folded, fileLoads, ruledOut);
   return { lines: folded, fileLoads, loadLimits: unresolvedLoadLimits(surpluses, possible, foldedPoints, skippedFrom) };
