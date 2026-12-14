@@ -43,10 +43,18 @@ function assertValidInput({ mergeCommitSha, prNumber, branch, expectedChecks = [
   if (branch.trim() === '') {
     throw new Error('branch must not be empty');
   }
+  assertDisjointChecks(expectedChecks, releaseChecks);
+}
+
+function assertDisjointChecks(expectedChecks: readonly string[], releaseChecks: readonly string[]): void {
   const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
   if (overlap.length > 0) {
     throw new Error(`release checks must not also be expected checks: ${[...new Set(overlap)].join(', ')}`);
   }
+}
+
+function nonBlank(names: readonly string[]): readonly string[] {
+  return names.filter((name) => name.trim() !== '');
 }
 
 function isFailed({ status, conclusion }: PostMergeCheckRun): boolean {
@@ -91,4 +99,41 @@ export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWat
     return { status: 'pending', failedChecks, summary: `${subject}: waiting for checks to complete` };
   }
   return { status: 'healthy', failedChecks, summary: `${subject}: all checks passed` };
+}
+
+export interface LandedChecks {
+  readonly status: 'passed' | 'failed' | 'not-proven' | 'not-required';
+  readonly failedChecks: readonly string[];
+  readonly unprovenChecks: readonly string[];
+}
+
+const PROVEN_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'neutral']);
+
+function assessChecks(
+  checks: readonly PostMergeCheckRun[], required: readonly string[], observed: readonly PostMergeCheckRun[],
+): LandedChecks {
+  const failedChecks = [...new Set(observed.filter(isFailed).map(({ name }) => name))].sort();
+  const unprovenChecks = [...new Set(required)].filter((name) => {
+    const runs = checks.filter((check) => check.name === name);
+    return !failedChecks.includes(name) && (runs.length === 0
+      || !runs.every(({ status, conclusion }) => status === 'completed' && PROVEN_CONCLUSIONS.has(conclusion ?? '')));
+  }).sort();
+  const status = failedChecks.length > 0 ? 'failed' : unprovenChecks.length > 0 ? 'not-proven' : 'passed';
+  return { status, failedChecks, unprovenChecks };
+}
+
+export function assessLandedChecks(
+  { checks, expectedChecks = [], releaseChecks = [] }: Pick<PostMergeWatchInput, 'checks' | 'expectedChecks' | 'releaseChecks'>,
+): { readonly ci: LandedChecks; readonly release: LandedChecks } {
+  const expected = nonBlank(expectedChecks);
+  const releaseNames = nonBlank(releaseChecks);
+  assertDisjointChecks(expected, releaseNames);
+  const ciRuns = checks.filter(({ name }) => !releaseNames.includes(name));
+  const required = expected.length > 0 ? expected : ciRuns.map(({ name }) => name);
+  const ci = assessChecks(checks, required, ciRuns);
+  const release = assessChecks(checks, releaseNames, checks.filter(({ name }) => releaseNames.includes(name)));
+  return {
+    ci: required.length === 0 && ci.status === 'passed' ? { ...ci, status: 'not-proven' } : ci,
+    release: releaseNames.length === 0 ? { ...release, status: 'not-required' } : release,
+  };
 }
