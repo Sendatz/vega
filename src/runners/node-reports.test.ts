@@ -196,6 +196,31 @@ test('real TAP failures override a passing spec report in either order or stream
   }
 });
 
+test('a TAP failure needs exactly one plan matching its top-level points', async (context) => {
+  const directory = await fixture(context, {
+    'ready.mjs': IMPORTS + "test('ready', () => {});",
+    'nested.mjs': IMPORTS + "describe('outer', () => { test('ready', () => {}); test('broken', () => { throw Error(); }); });",
+    'omitted.mjs': IMPORTS + "test.skip('omitted', () => {}); test('later', { todo: true }, () => { throw Error(); });",
+  });
+  const workspace = { cwd: directory, root: directory };
+  const classify = (stdout: string, stderr = '') => classifyTestExecution({ exitCode: 0, stdout, stderr, workspace }).status;
+  const spec = runOutput(directory, 'spec', '0', ['ready.mjs']);
+  const nested = runOutput(directory, 'tap', '0', ['nested.mjs'], 1);
+  const mixed = runOutput(directory, 'tap', '0', ['nested.mjs', 'omitted.mjs'], 1);
+  assert.equal(classify(spec + nested), 'failure');
+  assert.equal(classify(spec + mixed), 'failure');
+  for (const plan of ['', '1..0', '1..2', '1..1\n1..1', '1..1\n1..2', '1..2\n1..1', '2..2\n1..1']) {
+    const invalid = nested.replace(/^1\.\.1$/m, plan);
+    assert.equal(classify(spec + invalid), 'unknown', plan);
+    assert.equal(classify('', spec + invalid), 'unknown', plan);
+    assert.equal(classify(invalid + spec), 'unknown', plan);
+    assert.equal(classify(spec, invalid), 'unknown', plan);
+  }
+  assert.equal(classify(spec + mixed.replace(/^1\.\.3$/m, '1..1')), 'unknown');
+  const invalidPass = tapReport(['ok 1 - ready']).replace('1..1', '1..1\n# pass ?');
+  assert.deepEqual(parse(invalidPass), { reports: [], malformed: true });
+});
+
 test('each TAP failure or cancellation needs its own header and top-level plan', () => {
   const status = (stdout: string) => classifyTestExecution({ exitCode: 0, stdout, stderr: '' }).status;
   const spec = ['✔ adds (1ms)', ...summary('ℹ'), ''].join('\n');

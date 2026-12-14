@@ -10,10 +10,6 @@ type ReportLines = ReturnType<typeof splitReportLines>;
 
 const TAP_HEADER = 'TAP version 13';
 
-function isTapFailure(line: string): boolean {
-  return /^not ok \d+ - \s*\S/.test(line) && !/\s#\s*(?:SKIP|TODO)\b/i.test(line);
-}
-
 // Node's TAP reporter prints ANSI codes in a file name as is, so only the raw line still names the file.
 function tapPoint(lines: readonly string[], source: ReportLines, index: number, namesFile: NamesFile) {
   const point = tapPassingPoint(lines, index, namesFile);
@@ -35,7 +31,7 @@ function parseNodeCountReports(
   const suiteLine = new RegExp(`^${marker}\\s+suites\\s+(\\d+)\\s*$`);
   const reports: ExecutionReport[] = [];
   let malformed = false;
-  let tap: { planned: boolean; failing: boolean } | undefined;
+  let tap: { planned: boolean; expected?: number; points: number; failing: boolean } | undefined;
   let unfinishedTapFailure = false;
   let draft: TapDraft | undefined;
   let namedPass = false;
@@ -61,8 +57,12 @@ function parseNodeCountReports(
       resetReport();
       return;
     }
-    const plannedTap = tap?.planned === true;
-    const tapFailure = plannedTap && (complete.failed > 0 || complete.cancelled > 0);
+    const negative = complete.failed > 0 || complete.cancelled > 0;
+    const countsOnly = tap?.points === 0 && (framed || complete.cancelled === complete.total);
+    const matchesPlan = tap?.expected !== undefined && tap.expected > 0
+      && tap.expected === (countsOnly ? complete.total : tap.points);
+    const plannedTap = tap?.planned === true && (!negative || matchesPlan);
+    const tapFailure = plannedTap && negative;
     unfinishedTapFailure ||= tap?.failing === true && !tapFailure;
     tap = undefined;
     if (tapFailure) reports.push({ format, counts: complete, positiveProof: false });
@@ -98,10 +98,16 @@ function parseNodeCountReports(
       if (format === 'tap' && line.trimEnd() === TAP_HEADER) {
         unfinishedTapFailure ||= tap?.failing === true;
         resetReport();
-        tap = { planned: false, failing: false };
+        tap = { planned: false, points: 0, failing: false };
       } else if (tap !== undefined) {
-        if (/^1\.\.\d+\s*$/.test(line)) tap.planned = true;
-        else if (isTapFailure(line)) tap.failing = true;
+        const plan = /^(\d+)\.\.(\d+)\s*$/.exec(line);
+        if (plan !== null) {
+          tap.planned ||= plan[1] === '1';
+          tap.expected = tap.expected === undefined && plan[1] === '1' ? integer(plan[2]) ?? 0 : 0;
+        } else if (/^(?:not )?ok \d+ - \s*\S/.test(line)) {
+          tap.points += 1;
+          if (line.startsWith('not ') && !/\s#\s*(?:SKIP|TODO)\b/i.test(line)) tap.failing = true;
+        }
       }
       if (!framed) continue;
       const point = splitLoads.has(index) ? 'file-load' : format === 'tap'
