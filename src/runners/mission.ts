@@ -948,6 +948,9 @@ export interface RunMissionOptions extends Omit<PrepareMissionOptions, 'executio
   readonly maxFixRounds?: number;
   readonly parallel?: number;
   readonly jobPaths?: Readonly<Record<string, readonly string[]>>;
+  readonly jobDependencies?: Readonly<Record<string, readonly string[]>>;
+  readonly jobFeatures?: Readonly<Record<string, readonly string[]>>;
+  readonly jobResources?: Readonly<Record<string, readonly string[]>>;
   readonly scopeBudget?: MissionScopeBudget;
 }
 
@@ -1071,6 +1074,14 @@ async function runHeadlessJob(
     blockingReasons = [attempt.summary, ...attempt.blockingReasons];
     feedback = blockingReasons.join('\n');
   }
+  return finalizeHeadlessJob(options, job, key, { verdict, summary, blockingReasons, attempts });
+}
+
+async function finalizeHeadlessJob(
+  options: RunMissionOptions, job: PreparedMissionJob, key: MissionJobKey,
+  result: { readonly verdict: MissionVerdict; readonly summary: string; readonly blockingReasons: readonly string[]; readonly attempts: readonly MissionAttempt[] },
+): Promise<HeadlessMissionJobOutcome> {
+  const { verdict, summary, blockingReasons, attempts } = result;
   try {
     const outcome = await finalizeMissionJob({ ...options, ...key, verdict, summary, blockingReasons });
     return { ...outcome, attempts, finalized: true };
@@ -1090,6 +1101,31 @@ async function branchExists(repoRoot: string, branchName: string): Promise<boole
   return (await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', ref])).split('\n').includes(ref);
 }
 
+const GRAPH_FIELDS = ['jobDependencies', 'jobFeatures', 'jobResources'] as const;
+const SCHEDULE_FIELDS = ['jobPaths', ...GRAPH_FIELDS] as const;
+
+function declared(record: Readonly<Record<string, readonly string[]>> | undefined, jobId: string): readonly string[] | undefined {
+  return record !== undefined && Object.hasOwn(record, jobId) ? record[jobId] : undefined;
+}
+
+function validateMissionSchedule(options: RunMissionOptions): void {
+  const ids = new Set(options.jobs.map(({ id }) => id));
+  for (const field of SCHEDULE_FIELDS) {
+    const record = options[field];
+    if (record === undefined) continue;
+    for (const [jobId, values] of Object.entries(record)) {
+      if (!ids.has(jobId)) throw new Error(`${field} names unknown job: ${jobId}`);
+      if (!isStringArray(values)) throw new Error(`${field} for ${jobId} must be an array of strings`);
+    }
+  }
+  partitionTaskWaves(options.jobs.map(({ id }) => ({
+    id,
+    dependsOn: declared(options.jobDependencies, id) ?? [],
+    features: declared(options.jobFeatures, id) ?? [],
+    resources: declared(options.jobResources, id) ?? [],
+  })));
+}
+
 export async function runMission(options: RunMissionOptions): Promise<MissionReport> {
   const { maxFixRounds = 1, parallel = 1, cacheRoot = resolveCacheRoot() } = options;
   if (!Number.isSafeInteger(maxFixRounds) || maxFixRounds < 0) throw new Error('Mission fix rounds must be a non-negative integer');
@@ -1097,23 +1133,39 @@ export async function runMission(options: RunMissionOptions): Promise<MissionRep
   const { escalation, targets } = options.routing;
   if (escalation && (!Number.isSafeInteger(escalation.afterFailures) || escalation.afterFailures < 1
     || !targets.some(({ id }) => id === escalation.target))) throw new Error('Invalid mission escalation policy');
+  const scheduled = SCHEDULE_FIELDS.some((field) => options[field] !== undefined);
+  if (GRAPH_FIELDS.some((field) => options[field] !== undefined)) validateMissionSchedule(options);
   const run = await prepareMission({ ...options, cacheRoot, executionMode: 'headless' });
   const jobs: HeadlessMissionJobOutcome[] = [];
+  const outcomes = new Map<string, HeadlessMissionJobOutcome>();
+  const runJob = async (index: number, job: PreparedMissionJob) => {
+    const key = { cacheRoot, runId: run.runId, jobId: job.jobId };
+    const blocker = (declared(options.jobDependencies, job.jobId) ?? []).find((dependency) => outcomes.get(dependency)?.verdict !== 'approve');
+    const outcome = blocker === undefined ? await runHeadlessJob(options, job, key, maxFixRounds)
+      : await finalizeHeadlessJob(options, job, key, {
+        verdict: 'escalate', summary: `Skipped: dependency ${blocker} did not pass`, blockingReasons: [`Dependency ${blocker} did not pass`], attempts: [],
+      });
+    jobs[index] = outcome;
+    outcomes.set(job.jobId, outcome);
+  };
   const runPool = async (entries: readonly (readonly [number, PreparedMissionJob])[]) => {
     const pending = entries.values();
     await Promise.all(Array.from({ length: Math.min(parallel, entries.length) }, async () => {
-      for (const [index, job] of pending) {
-        jobs[index] = await runHeadlessJob(options, job, { cacheRoot, runId: run.runId, jobId: job.jobId }, maxFixRounds);
-      }
+      for (const [index, job] of pending) await runJob(index, job);
     }));
   };
-  if (options.jobPaths === undefined) {
+  if (!scheduled) {
     await runPool([...run.jobs.entries()]);
   } else {
-    const { jobPaths } = options;
     const waves = partitionTaskWaves(run.jobs.map((job, index) => {
-      const paths = Object.hasOwn(jobPaths, job.jobId) ? jobPaths[job.jobId] : undefined;
-      return { id: job.jobId, index, job, ...(paths === undefined ? {} : { paths }) };
+      const paths = declared(options.jobPaths, job.jobId);
+      return {
+        id: job.jobId, index, job,
+        ...(paths === undefined ? {} : { paths }),
+        dependsOn: declared(options.jobDependencies, job.jobId) ?? [],
+        features: declared(options.jobFeatures, job.jobId) ?? [],
+        resources: declared(options.jobResources, job.jobId) ?? [],
+      };
     }));
     for (const wave of waves) await runPool(wave.tasks.map(({ index, job }) => [index, job] as const));
   }
