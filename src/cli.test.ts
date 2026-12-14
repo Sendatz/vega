@@ -11,6 +11,7 @@ import { cliVersion, runCli } from './cli.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { computeDirectorySha256 } from './core/pack-sources.js';
 import type { GithubRulesetConfig } from './core/review-proof.js';
+import { configuredUnitTest, missionTestBinary } from './mission-exercise.test.fixture.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 
 async function invoke(...args: string[]) {
@@ -467,7 +468,7 @@ test('mission prepare, gate, and finalize share persistent worktree state', asyn
   mkdirSync(join(home, '.codex'));
   const options = ['--cwd', cwd, '--home', home, '--json'];
   const policy = {
-    tests: { unit: { command: 'printf "configured unit test"' } },
+    tests: { unit: { command: configuredUnitTest } },
     workflows: [{ id: 'post-check', stage: 'post-build', command: 'cat "${packDir}/workflow.txt"', required: true }],
   };
   writeFileSync(join(cwd, '.svega.json'), JSON.stringify(policy));
@@ -488,7 +489,7 @@ test('mission prepare, gate, and finalize share persistent worktree state', asyn
   const checked = await invoke('mission', 'gate', runId, 'job-one', ...options);
   assert.equal(checked.code, 0, checked.stderr || checked.stdout);
   assert.match(checked.stdout, /"status": "pass"/);
-  assert.match(checked.stdout, /"stdout": "configured unit test"/);
+  assert.match(checked.stdout, /\\nok 1 - configured unit test\\n/);
   assert.match(checked.stdout, /"stdout": "approved workflow ran"/);
   const finalized = await invoke('mission', 'finalize', runId, 'job-one', '--verdict', 'reject', '--summary', 'Fixture complete', ...options);
   assert.equal(finalized.code, 0, finalized.stderr);
@@ -500,7 +501,7 @@ test('mission gate fails a missing planned policy test without invoking the gene
   const { cwd, home, root, git } = fixture(t);
   mkdirSync(join(home, '.claude'));
   mkdirSync(join(home, '.codex'));
-  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ tests: { unit: { command: 'printf "configured unit test"' } } }));
+  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ tests: { unit: { command: configuredUnitTest } } }));
   git('add', '.svega.json');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Configure unit test');
@@ -517,7 +518,7 @@ test('mission gate fails a missing planned policy test without invoking the gene
   const gate = () => invoke('mission', 'gate', runId, job.jobId, '--svega-bin', fallback, ...args);
   const configured = await gate();
   assert.equal(configured.code, 0, configured.stderr || configured.stdout);
-  assert.match(configured.stdout, /"stdout": "configured unit test"/);
+  assert.match(configured.stdout, /\\nok 1 - configured unit test\\n/);
 
   rmSync(join(job.worktreePath, '.svega.json'));
   const missing = await gate();
@@ -549,11 +550,10 @@ test('mission gate keeps a planned built-in test when the source later configure
   assert.ok(job);
 
   writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ tests: { unit: { command: 'printf "source unit test"' } } }));
-  const fallback = join(root, 'fallback');
-  writeFileSync(fallback, '#!/bin/sh\nprintf "Built-in test ran\\n"\n', { mode: 0o700 });
+  const fallback = missionTestBinary(root);
   const gate = await invoke('mission', 'gate', runId, job.jobId, '--svega-bin', fallback, ...args);
   assert.equal(gate.code, 0, gate.stderr || gate.stdout);
-  assert.match(gate.stdout, /Built-in test ran/);
+  assert.match(gate.stdout, /\\nok 1 - Built-in test ran\\n/);
   assert.deepEqual(job.gateCommands.find(({ kind }) => kind === 'test'), { kind: 'test', mode: 'unit', requireConfigured: false });
 });
 
@@ -1094,9 +1094,11 @@ public class Fixture {
   }
   const result = spawnSync(process.execPath, [
     'bin/svega', 'mission', 'run', '--cwd', cwd, '--home', home, '--prompt', 'Write a result', '--max-fix-rounds', '0',
+    '--test-mode', 'unit', '--svega-bin', missionTestBinary(root, 'result.txt', 'verified\n'),
     '--keep-branches', 'none', '--json',
   ], { encoding: 'utf8', env });
   assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /\\nok 1 - Built-in test ran\\n/);
   assert.match(result.stdout, /"verdict": "approve"/);
   assert.match(result.stdout, /"finalized": true/);
   assert.equal(git('status', '--porcelain').toString(), '');
