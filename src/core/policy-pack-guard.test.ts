@@ -11,9 +11,10 @@ import {
   loadPackRegistry, parsePackSource, resolvePackSource, savePackRegistry,
 } from './pack-sources.js';
 import {
-  createCoreDefaultRules, formatPolicyExplainText, matchesPack, mergePolicyPacks, scaffoldPolicyPack,
-  validatePolicyPack, type PolicyPackEntry,
+  assertPolicyPackCapabilities, createCoreDefaultRules, formatPolicyExplainText, matchesPack, mergePolicyPacks,
+  normalizePolicyPackCapabilities, scaffoldPolicyPack, validatePolicyPack, type PolicyPackEntry,
 } from './policy-pack.js';
+import { parseRepoOverlayConfig } from './project-config.js';
 
 const manifest = { version: 1, id: 'release', name: 'Release', scope: 'org' } as const;
 
@@ -79,6 +80,55 @@ test('validates capability fields before accepting a policy pack', () => {
   ] as const) {
     assert.throws(() => validatePolicyPack({ ...pack, ...fields }), invalidField);
   }
+});
+
+test('rejects malformed check evidence in manifests and repository overlays', () => {
+  for (const evidence of ['other', 'exercise ', '', null, true, 1, [], {}]) {
+    const checks = [{ id: 'smoke', command: 'smoke', evidence }];
+    assert.throws(() => validatePolicyPack({ ...manifest, checks }), /pack\.checks\[0\]\.evidence.*static, exercise/);
+    assert.throws(() => parseRepoOverlayConfig(JSON.stringify({ checks }), '.svega.json'),
+      /\.svega\.json\.checks\[0\]\.evidence.*static, exercise/);
+  }
+});
+
+test('rejects exercise evidence for every static tool even on disabled checks', () => {
+  const tools = ['tsc', 'vue-tsc', 'js-syntax', 'eslint', 'policy', 'suppression', 'pattern', 'depcruise', 'flutter', 'terraform'];
+  for (const tool of tools) {
+    const check = { id: 'lint', command: 'lint', tool };
+    for (const disabled of [false, true]) {
+      const checks = [{ id: 'first', command: 'first' }, { ...check, evidence: 'exercise', disabled }];
+      const error = `checks[1].evidence cannot be "exercise" for static tool "${tool}"`;
+      assert.throws(() => validatePolicyPack({ ...manifest, checks }), { message: `pack.${error}` });
+      assert.throws(() => assertPolicyPackCapabilities({ checks }, 'rule', []), { message: `rule.${error}` });
+      assert.throws(() => normalizePolicyPackCapabilities({ checks }, '.svega.json', []), { message: `.svega.json.${error}` });
+    }
+    const checks = [check, { ...check, id: 'explicit', evidence: 'static' }];
+    assert.deepEqual(validatePolicyPack({ ...manifest, checks }).checks, checks);
+  }
+});
+
+test('preserves omitted check evidence and explains explicit declarations in order', () => {
+  const checks = [
+    { id: 'legacy', command: 'legacy' },
+    { id: 'custom', command: 'custom', tool: 'custom' },
+    { id: 'unit', command: 'unit', tool: 'jest' },
+    { id: 'smoke', command: 'smoke', evidence: 'exercise' },
+    { id: 'browser', command: 'browser', tool: 'custom', evidence: 'exercise' },
+    { id: 'list', command: 'list', tool: 'node-test', parser: 'exit-code', ratchetMode: 'diff-files', evidence: 'static' },
+  ];
+  const pack = validatePolicyPack({ ...manifest, checks });
+  assert.deepEqual(pack.checks, checks);
+  const overlay = parseRepoOverlayConfig(JSON.stringify({ checks, guard: { patternChecks: [] } }), '.svega.json');
+  assert.deepEqual(overlay, { checks, filePatternChecks: [] });
+  const resolved = mergePolicyPacks([], { overlay });
+  assert.deepEqual(formatPolicyExplainText(resolved).split('Checks:\n')[1]?.split('\n'), [
+    '  legacy legacy (repo/repo)',
+    '  custom custom (repo/repo)',
+    '  unit unit (repo/repo)',
+    '  smoke smoke evidence=exercise (repo/repo)',
+    '  browser browser evidence=exercise (repo/repo)',
+    '  list list parser=exit-code ratchetMode=diff-files evidence=static (repo/repo)',
+  ]);
 });
 
 test('validates and resolves verify drivers and feature maps across layered packs', () => {
