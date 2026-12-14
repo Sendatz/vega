@@ -20,6 +20,6 @@ require('node:test')('Built-in test ran', () => {
   ${assertion}
 });
 `);
-  writeFileSync(binary, '#!/bin/sh\nexec node --test --test-reporter=tap "${0%/*}/assertion.cjs"\n', { mode: 0o700 });
+  writeFileSync(binary, '#!/bin/sh\nexec node --test-reporter=tap "${0%/*}/assertion.cjs"\n', { mode: 0o700 });
   return binary;
 }

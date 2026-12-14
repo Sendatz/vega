@@ -539,6 +539,22 @@ test('mission gate fails a missing planned policy test without invoking the gene
   });
 });
 
+test('mission fixture runs its own failing assertion even when a glob matches a passing sibling', (t) => {
+  const { cwd, root } = fixture(t);
+  const target = join(root, 'fixture[1]');
+  const decoy = join(root, 'fixture1');
+  mkdirSync(target);
+  mkdirSync(decoy);
+  writeFileSync(join(cwd, 'result.txt'), 'actual');
+  const binary = missionTestBinary(target, 'result.txt', 'expected');
+  missionTestBinary(decoy, 'result.txt', 'actual');
+
+  const result = spawnSync(binary, [], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: 5_000 });
+  assert.equal(result.status, 1, result.stderr || result.stdout);
+  assert.match(result.stdout, /^not ok 1 - Built-in test ran$/m);
+  assert.match(result.stdout, /ERR_ASSERTION/);
+});
+
 test('mission gate keeps a planned built-in test when the source later configures the same mode', async (t) => {
   const { cwd, home, root } = fixture(t);
   mkdirSync(join(home, '.claude'));
