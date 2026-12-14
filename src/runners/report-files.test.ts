@@ -136,6 +136,56 @@ test('a reported name matches literal backslashes or the control characters they
   assert.equal(namesReportedFile(namesFile, 'absent-\\n.js'), false);
 });
 
+test('a printed name mixing literal backslashes and control characters names the file in either order', async (t) => {
+  const { root } = await cacheFixture(t);
+  file(join(root, 'literal-first-\\t-\t.js'));
+  file(join(root, 'control-first-\n-\\n.js'));
+  file(join(root, 'eight-\\b\f\\n\r\\t\v\\b\f.js'));
+  const namesFile = workspaceFiles({ cwd: root, root });
+  assert.equal(namesReportedFile(namesFile, 'literal-first-\\t-\\t.js'), true);
+  assert.equal(namesReportedFile(namesFile, 'control-first-\\n-\\n.js'), true);
+  assert.equal(namesReportedFile(namesFile, 'eight-\\b\\f\\n\\r\\t\\v\\b\\f.js'), true);
+  assert.equal(namesReportedFile(namesFile, 'literal-first-\\t-\\n.js'), false);
+  assert.equal(namesReportedFile(namesFile, 'control-first-\\n-\\t.js'), false);
+  assert.equal(namesReportedFile(namesFile, 'absent-\\t-\\t.js'), false);
+});
+
+test('a printed name with more than eight ambiguous sequences is only proved literally or fully decoded', async (t) => {
+  const { root } = await cacheFixture(t);
+  const printed = (prefix: string): string => `${prefix}-${'\\t'.repeat(9)}.js`;
+  file(join(root, printed('literal')));
+  file(join(root, `decoded-${'\t'.repeat(9)}.js`));
+  file(join(root, `mixed-\\t${'\t'.repeat(8)}.js`));
+  const namesFile = workspaceFiles({ cwd: root, root });
+  for (const fallback of [true, false]) {
+    assert.equal(namesReportedFile(namesFile, printed('literal'), fallback), true);
+    assert.equal(namesReportedFile(namesFile, printed('decoded'), fallback), true);
+    assert.equal(namesReportedFile(namesFile, printed('mixed'), fallback), fallback);
+    assert.equal(namesReportedFile(namesFile, printed('absent'), fallback), fallback);
+  }
+  assert.equal(namesReportedFile(namesFile, printed('absent')), true);
+});
+
+test('every spelling of a printed name draws on the shared probe budget and the caller fallback', async (t) => {
+  const { root } = await cacheFixture(t);
+  file(join(root, 'literal-\\n.js'));
+  file(join(root, 'late-\\t-\t.js'));
+  for (const fallback of [true, false]) {
+    const namesFile = workspaceFiles({ cwd: root, root });
+    for (let index = 0; index < 254; index += 1) namesFile(`absent-${index}`);
+    assert.equal(namesReportedFile(namesFile, 'late-\\t-\\t.js', fallback), fallback);
+    assert.equal(namesReportedFile(namesFile, 'literal-\\n.js', false), false);
+  }
+
+  const lastProbe = workspaceFiles({ cwd: root, root });
+  for (let index = 0; index < 255; index += 1) lastProbe(`absent-${index}`);
+  assert.equal(namesReportedFile(lastProbe, 'literal-\\n.js', false), true);
+
+  const shared = workspaceFiles({ cwd: root, root });
+  assert.equal(namesReportedFile(shared, '\\n'.repeat(8), false), false);
+  assert.equal(shared('literal-\\n.js', false), false);
+});
+
 test('an exhausted probe budget answers unknown names with the fallback and keeps cached answers', (t) => {
   const { root } = fixture(t);
   file(join(root, 'late.test.js'));
