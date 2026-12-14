@@ -940,6 +940,7 @@ export interface MissionScopeBudget {
   readonly allowedPaths?: readonly string[];
   readonly forbiddenPaths?: readonly string[];
   readonly maxDiffLines?: number;
+  readonly jobAllowedPaths?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface RunMissionOptions extends Omit<PrepareMissionOptions, 'executionMode'>,
@@ -974,6 +975,13 @@ export interface MissionReport {
   readonly repoRoot: string;
   readonly status: 'pass' | 'fail';
   readonly jobs: readonly HeadlessMissionJobOutcome[];
+}
+
+function outsideOwnedPaths(changedFiles: readonly string[], owned: readonly string[] | undefined): string[] {
+  if (owned === undefined) return [];
+  return changedFiles
+    .filter((file) => !owned.some((path) => file === path || file.startsWith(path.endsWith('/') ? path : `${path}/`)))
+    .map((file) => `${file}: not-allowed`);
 }
 
 function parseReview(stdout: string): Pick<MissionAttempt, 'approved' | 'summary' | 'blockingReasons'> {
@@ -1018,7 +1026,7 @@ async function runMissionAttempt(
     if (options.scopeBudget !== undefined) {
       const { changedFiles } = gate.diff;
       const changedLineCount = await missionChangedLineCount(job, gate.treeSha);
-      const { allowedPaths, forbiddenPaths, maxDiffLines } = options.scopeBudget;
+      const { allowedPaths, forbiddenPaths, maxDiffLines, jobAllowedPaths } = options.scopeBudget;
       const scope = evaluateTaskScope({
         ...(allowedPaths === undefined ? {} : { allowedPaths }),
         ...(forbiddenPaths === undefined ? {} : { forbiddenPaths }),
@@ -1026,8 +1034,9 @@ async function runMissionAttempt(
         changedFiles,
         changedLineCount,
       });
-      if (scope.verdict === 'block') {
-        return { round, builderTargetId, stage, approved: false, summary: 'Mission scope budget exceeded', blockingReasons: scope.reasons, gate };
+      const blockingReasons = [...outsideOwnedPaths(changedFiles, declared(jobAllowedPaths, job.jobId)), ...scope.reasons];
+      if (blockingReasons.length > 0) {
+        return { round, builderTargetId, stage, approved: false, summary: 'Mission scope budget exceeded', blockingReasons, gate };
       }
     }
     stage = 'verifier';
