@@ -391,10 +391,15 @@ export async function readWorktreeDirectoryPack(source: string, worktreeRoot: st
   return (await lstat(packDir)).isDirectory() ? { packDir, manifest: await readPackManifest(packDir) } : undefined;
 }
 
+async function requireRealDirectory(path: string): Promise<void> {
+  if (!(await lstat(path)).isDirectory()) throw new Error(`Pack cache entry must be a real directory: ${path}`);
+}
+
 async function publishSnapshot(cache: string, folder: string, sha256: string): Promise<string> {
   const parent = join(cache, 'snapshots');
   const destination = join(parent, sha256);
   await mkdir(parent, { recursive: true, mode: 0o700 });
+  await requireRealDirectory(parent);
   try {
     await rename(folder, destination);
   } catch (error) {
@@ -574,10 +579,6 @@ async function storeSource(prepared: PreparedPack, cache: string, index: string,
 
 function archiveTreePath(cache: string, sha256: string): string {
   return join(cache, 'archive-trees', sha256 + '.json');
-}
-
-async function requireRealDirectory(path: string): Promise<void> {
-  if (!(await lstat(path)).isDirectory()) throw new Error(`Pack cache entry must be a real directory: ${path}`);
 }
 
 async function storeArchiveTree(cache: string, sha256: string, treeSha256: string): Promise<void> {

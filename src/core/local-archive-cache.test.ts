@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { appendFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -148,4 +149,23 @@ test('redirected cache entries are rejected until a writable resolution restores
   await symlink(join(root, 'foreign'), join(cachePacksDir, 'archive-trees'));
   await assert.rejects(sync(), /real directory/);
   assert.deepEqual(await readdir(join(root, 'foreign')), []);
+});
+
+test('writable resolution refuses a redirected snapshots parent before publishing anything', async (t) => {
+  const { pack, cachePacksDir, registration, sync, lookup } = await fixture(t);
+  const worktreeRoot = join(cachePacksDir, '..', '..', 'repo');
+  await writeFile(join(worktreeRoot, 'tracked.txt'), 'keep\n');
+  execFileSync('git', ['init', '--quiet'], { cwd: worktreeRoot });
+  execFileSync('git', ['add', 'tracked.txt'], { cwd: worktreeRoot });
+  await mkdir(cachePacksDir, { recursive: true });
+  await symlink(worktreeRoot, join(cachePacksDir, 'snapshots'));
+  const before = await inventory(worktreeRoot);
+
+  await assert.rejects(sync(), /real directory/);
+  const directory = { id: 'directory', source: pack, addedAt: registration.addedAt };
+  await assert.rejects(resolvePackSource(directory, { worktreeRoot, cachePacksDir }), /real directory/);
+
+  assert.deepEqual(await inventory(worktreeRoot), before);
+  assert.deepEqual(await readdir(cachePacksDir), ['snapshots']);
+  await assert.rejects(lookup(), unavailable);
 });
