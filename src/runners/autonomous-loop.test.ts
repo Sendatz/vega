@@ -24,6 +24,24 @@ test('parses a jobs manifest and rejects malformed or duplicate jobs', () => {
   assert.throws(() => parseJobsManifest(JSON.stringify([job, job])), /Duplicate job ID/);
 });
 
+test('parses job scheduling fields and rejects unsafe paths, unknown dependencies and cycles', () => {
+  const base = { id: 'base', role: 'implement', ownedPaths: ['src/a.ts', 'docs/', 'app/[id]/page.tsx'], features: ['auth'], resources: ['db'] };
+  const next = { id: 'next', role: 'implement', dependsOn: ['base'], ownedPaths: [] };
+  assert.deepEqual(parseJobsManifest(JSON.stringify([base, next])), [base, next]);
+  const rejects = (message: RegExp, fields: object) =>
+    assert.throws(() => parseJobsManifest(JSON.stringify([{ ...base, ...fields }])), message, JSON.stringify(fields));
+  for (const field of ['ownedPaths', 'dependsOn', 'features', 'resources']) {
+    for (const value of ['src', null, [''], [' '], [1], {}]) rejects(new RegExp(`${field} for job base`), { [field]: value });
+  }
+  for (const path of ['/etc/passwd', 'C:/x', 'c:x', '\\\\host\\share', '..', '../x', 'src/../x', './x', '.', 'a/./b', 'a//b', 'a\\b',
+    ' src', 'src ', 'src/*', 'src/?.ts', 'a\nb']) {
+    rejects(/ownedPaths for job base/, { ownedPaths: [path] });
+  }
+  rejects(/unknown task: missing/, { dependsOn: ['missing'] });
+  rejects(/depends on itself/, { dependsOn: ['base'] });
+  assert.throws(() => parseJobsManifest(JSON.stringify([{ ...base, dependsOn: ['next'] }, next])), /dependency cycle/);
+});
+
 const routing: AgentRoutingConfig = {
   version: 1,
   targets: [{ id: 'builder', harness: 'codex' }, { id: 'reviewer', harness: 'claude' }],
