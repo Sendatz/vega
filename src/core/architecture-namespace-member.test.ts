@@ -111,6 +111,25 @@ test('assignment follows ambient aliases and selects only the named member acros
   assertKind(['unknown', 'unknown'], alias);
 });
 
+test('assigning a namespace follows its exported aliases to values and types', () => {
+  const source = 'declare namespace Source { class C {} interface Shape {} }';
+  const ambient = `${source}
+    declare namespace Root {
+      namespace X { export import Alias = Source.C; }
+      namespace Y { export import Alias = Source.Shape; }
+    }`;
+  assertKind(['erased', 'value'], ambient, 'Root.X');
+  assertKind(['erased', 'erased'], ambient, 'Root.Y');
+  assertKind(['erased', 'erased'], ambient, 'Root.X', 'subject.d.ts');
+  assertKind(['unknown', 'value'], `${source} namespace Root.Info { export import Alias = Source.C; }`);
+});
+
+test('assigning a namespace keeps cyclic and unresolved exported aliases unknown', () => {
+  for (const target of ['Root.Info', 'Missing.C']) {
+    assertKind(['erased', 'unknown'], `declare namespace Root.Info { export import Alias = ${target}; }`);
+  }
+});
+
 test('missing, hidden, external and unqualified paths are unknown', () => {
   assertMembers('unknown', ['', 'export class Other {}', 'class Info {}', 'interface Info {}', 'namespace Info { export const a = 1; }']);
   assertKind('unknown', 'namespace Root { namespace Deep { export class Info {} } }', 'Root.Deep.Info');
