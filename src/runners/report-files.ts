@@ -1,5 +1,5 @@
-import { lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
-import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
+import { lstatSync, opendirSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { matchesPrintedLabel } from './printed-label.js';
 
 export interface TestWorkspace {
@@ -99,8 +99,54 @@ function isFileWithin(roots: Roots, path: string): boolean {
   return stats?.isFile() ?? false;
 }
 
-export function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile {
-  if (workspace === undefined) return () => false;
+export function isFileFallbackName(name: string): boolean {
+  return /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(name.trim());
+}
+
+function isDirectoryWithoutLinks(root: string, directory: string): boolean {
+  if (!isInside(root, directory)) return false;
+  let current = root;
+  return ['', ...relative(root, directory).split(sep)].every((part) => {
+    current = join(current, part);
+    return lstatSync(current).isDirectory();
+  });
+}
+
+interface DirectoryScan {
+  readonly reads: number;
+  readonly proven: boolean;
+}
+
+function scanDirectory({ root, cwd }: TestWorkspace, limit: number): DirectoryScan {
+  let reads = 0;
+  try {
+    // Resolving '..' as text can name another directory than the one the process ran in.
+    if ([root, cwd].some((path) => path.split(SEPARATOR).includes('..'))
+      || !isDirectoryWithoutLinks(resolve(root), resolve(cwd))) return { reads, proven: false };
+    const directory = opendirSync(resolve(cwd));
+    try {
+      let holdsSource = false;
+      while (reads < limit) {
+        reads += 1;
+        const entry = directory.readSync();
+        if (entry === null) return { reads, proven: holdsSource };
+        if (/[\r\n]/.test(entry.name) || !(entry.isFile() || entry.isDirectory())) break;
+        holdsSource ||= entry.isFile() && isFileFallbackName(entry.name);
+      }
+    } finally {
+      directory.closeSync();
+    }
+  } catch {
+    return { reads, proven: false };
+  }
+  return { reads, proven: false };
+}
+
+type WorkspaceFiles = NamesFile & { readonly noMultilineChildren: () => boolean };
+
+export function workspaceFiles(workspace: TestWorkspace | undefined): WorkspaceFiles {
+  if (workspace === undefined) return Object.assign(() => false, { noMultilineChildren: () => false });
+  let scan: DirectoryScan | undefined;
   const known = new Map<string, boolean>();
   const probe = (name: string): boolean => {
     try {
@@ -113,14 +159,20 @@ export function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile 
       return false;
     }
   };
-  return (name, whenExhausted = true) => {
+  const namesFile: NamesFile = (name, whenExhausted = true) => {
     const cached = known.get(name);
     if (cached !== undefined) return cached;
-    if (known.size >= MAX_FILE_PROBES) return whenExhausted;
+    if (known.size + (scan?.reads ?? 0) >= MAX_FILE_PROBES) return whenExhausted;
     const result = probe(name);
     known.set(name, result);
     return result;
   };
+  return Object.assign(namesFile, {
+    noMultilineChildren: (): boolean => {
+      scan ??= scanDirectory(workspace, MAX_FILE_PROBES - known.size);
+      return scan.proven;
+    },
+  });
 }
 
 // Node prints control characters in a name as backslash sequences, which a file name can also hold.

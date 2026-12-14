@@ -1,11 +1,7 @@
-import { namesReportedFile, type NamesFile } from './report-files.js';
+import { isFileFallbackName, namesReportedFile, type NamesFile } from './report-files.js';
 import { printedSpecName } from './spec-shape.js';
 
 type PassingPoint = 'test' | 'file-load';
-
-function isFileFallbackName(name: string): boolean {
-  return /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(name.trim());
-}
 
 function passingPoint(name: string | undefined, namesFile: NamesFile): PassingPoint | undefined {
   if (name === undefined || /\s+#\s*(?:SKIP|TODO)\b/i.test(name)) return undefined;
