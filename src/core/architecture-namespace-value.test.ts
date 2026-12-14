@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import ts from 'typescript';
+import { erasedNamespaceNames, namespaceHasValue } from './architecture-namespace-value.js';
+
+function parse(text: string, fileName = 'subject.ts'): ts.SourceFile {
+  return ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+}
+
+function erased(text: string, fileName?: string): string[] {
+  return [...erasedNamespaceNames(parse(text, fileName))].sort();
+}
+
+function innermostNamespace(node: ts.Node): ts.ModuleDeclaration | undefined {
+  const nested = ts.forEachChild(node, innermostNamespace);
+  return nested ?? (ts.isModuleDeclaration(node) ? node : undefined);
+}
+
+function hasValue(text: string, fileName?: string): boolean {
+  const namespace = innermostNamespace(parse(text, fileName));
+  assert.ok(namespace !== undefined);
+  return namespaceHasValue(namespace);
+}
+
+const valueless = [
+  'namespace X {}',
+  'namespace X { export interface T {} }',
+  'namespace X { export type T = string; }',
+  'declare namespace X { const a: number; }',
+  'export declare namespace X { function f(): void; }',
+  'namespace X { export declare const a: number; }',
+  'namespace X { export declare class C {} }',
+  'namespace X { export const enum E { A } }',
+  'namespace X { export import type a = A.b; }',
+  'namespace X { import a = A.b; }',
+  'namespace X { export namespace Y { export type T = string; } }',
+  'namespace X.Y {}',
+  'namespace X.Y { export type T = string; }',
+  'declare namespace X.Y { const a: number; }',
+];
+
+test('a namespace without runtime members is erased', () => {
+  for (const text of valueless) assert.deepEqual(erased(text), ['X'], text);
+});
+
+const concrete = [
+  'namespace X { export const a = 1; }',
+  'namespace X { export function f() {} }',
+  'namespace X { export class C {} }',
+  'namespace X { export enum E { A } }',
+  'namespace X { export import a = A.b; }',
+  'namespace X { export namespace Y { export const a = 1; } }',
+  'namespace X.Y { export const a = 1; }',
+  'namespace X { export type T = string; export const a = 1; }',
+];
+
+test('a namespace with a runtime member keeps its name', () => {
+  for (const text of concrete) assert.deepEqual(erased(text), [], text);
+});
+
+const valueDeclarations = [
+  'const X = 1;',
+  'let X = 1;',
+  'var X = 1;',
+  '{ var X = 1; }',
+  'function X() {}',
+  'function X(a: string): void; function X() {}',
+  'class X {}',
+  'enum X { A }',
+  'namespace X { export const a = 1; }',
+  "import X from './x.js';",
+  "import { X } from './x.js';",
+  "import { a as X } from './x.js';",
+  "import * as X from './x.js';",
+  "import X = require('./x.js');",
+  'import X = A.b;',
+];
+
+test('a merged value declaration keeps the name in either order', () => {
+  for (const declaration of valueDeclarations) {
+    for (const text of [`namespace X {}\n${declaration}`, `${declaration}\nnamespace X {}`]) {
+      assert.deepEqual(erased(text), [], text);
+    }
+  }
+});
+
+const erasedDeclarations = [
+  'interface X {}',
+  'type X = string;',
+  'declare const X: number;',
+  '{ let X = 1; }',
+  'function f() { var X = 1; }',
+  'declare function X(): void;',
+  'function X(): void;',
+  'declare class X {}',
+  'declare enum X { A }',
+  'const enum X { A }',
+  'declare namespace X { const a: number; }',
+  "import type X from './x.js';",
+  "import type { X } from './x.js';",
+  "import { type X } from './x.js';",
+  "import type * as X from './x.js';",
+  "import type X = require('./x.js');",
+  'declare global { const X: number; }',
+];
+
+test('a merged erased declaration supplies no value in either order', () => {
+  for (const declaration of erasedDeclarations) {
+    for (const text of [`namespace X {}\n${declaration}`, `${declaration}\nnamespace X {}`]) {
+      assert.deepEqual(erased(text), ['X'], text);
+    }
+  }
+});
+
+test('a global augmentation is not a local binding', () => {
+  assert.deepEqual(erased('declare global { var appVersion: string | undefined; }\nexport default global;'), []);
+  assert.deepEqual(erased('export {};\ndeclare global {}'), []);
+  assert.deepEqual(erased('declare global { interface Window {} }\nexport default global;', 'subject.d.ts'), []);
+});
+
+test('an ambient namespace stays erased next to a global augmentation', () => {
+  const text = 'declare global { var v: string; }\ndeclare namespace Current { const a: number; }\nexport default Current;';
+  assert.deepEqual(erased(text), ['Current']);
+});
+
+test('a namespace named global is a local binding', () => {
+  assert.deepEqual(erased('namespace global {}'), ['global']);
+  assert.deepEqual(erased('declare namespace global { const a: number; }'), ['global']);
+  assert.deepEqual(erased('namespace global { export const a = 1; }'), []);
+  assert.deepEqual(erased('declare global {}\nnamespace global {}'), ['global']);
+});
+
+test('a quoted module name is not a local binding', () => {
+  assert.deepEqual(erased("declare module 'x' {}"), []);
+  assert.deepEqual(erased("declare module 'x' { const a: number; }"), []);
+  assert.deepEqual(erased("declare module 'x' { global { const a: number; } }"), []);
+});
+
+test('only top-level namespaces are reported', () => {
+  assert.deepEqual(erased('namespace A { export namespace B {} export const a = 1; }'), []);
+  assert.deepEqual(erased('namespace A {}\nnamespace B { export const b = 1; }\ndeclare namespace C {}'), ['A', 'C']);
+});
+
+test('a declaration file supplies no value', () => {
+  for (const fileName of ['subject.d.ts', 'subject.d.mts', 'subject.d.cts']) {
+    assert.deepEqual(erased('export namespace X { export const a: number; }', fileName), ['X'], fileName);
+    assert.deepEqual(erased('namespace X {}\nconst X: number;', fileName), ['X'], fileName);
+    assert.equal(hasValue('export namespace X { export const a: number; }', fileName), false, fileName);
+  }
+});
+
+test('a blank source has no erased names', () => {
+  assert.deepEqual(erased(''), []);
+  assert.deepEqual(erased('', 'subject.d.ts'), []);
+});
+
+test('namespaceHasValue judges one declaration in its ambient context', () => {
+  assert.equal(hasValue('namespace A { export namespace B { export const a = 1; } }'), true);
+  assert.equal(hasValue('namespace A.B { export const a = 1; }'), true);
+  assert.equal(hasValue('declare namespace A { namespace B { const a: number; } }'), false);
+  assert.equal(hasValue('declare namespace A.B { const a: number; }'), false);
+  assert.equal(hasValue('declare global { namespace B { const a: number; } }'), false);
+  assert.equal(hasValue("declare module 'x' { namespace B { const a: number; } }"), false);
+  assert.equal(hasValue('declare global { var a: string; }'), false);
+  assert.equal(hasValue("module 'x' { export const a = 1; }"), false);
+  assert.equal(hasValue('global { var a: string; }'), false);
+});
