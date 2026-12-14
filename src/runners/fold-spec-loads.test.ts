@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -86,6 +87,39 @@ test('a longer split name cannot hide a second file load beside a printed checkm
     const beside = classify('✔ genuine (2ms)', ...summary(3));
     assert.deepEqual([beside.status, beside.passed], ['success', 3], last);
   }
+});
+
+test('a script suffix inside a real Node spec file name does not hide a genuine test', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const shorter = 'a (3ms)\nend';
+  const longer = `${shorter} (9ms)\n✔ c.cjs`;
+  await writeFile(join(root, shorter), '');
+  await writeFile(join(root, longer), '');
+  await writeFile(join(root, 'genuine.cjs'), "require('node:test')('genuine', () => require('node:assert/strict').equal(2 + 2, 4));");
+  for (const color of ['0', '1']) {
+    const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', longer, 'genuine.cjs'],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    const result = classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { root, cwd: root } });
+    assert.deepEqual([result.status, result.passed], ['success', 2], stdout);
+  }
+});
+
+test('keeps a covered file load possible when the shared lookup budget runs out', () => {
+  const shorter = 'a (3ms)\nend';
+  const longer = `${shorter} (9ms)\n✔ last`;
+  const printed = [...`✔ ${longer} (1.5ms)`.split('\n'), ...summary(1)];
+  const known = knownFiles(shorter, longer);
+  const exhausted = fold(printed, (name, whenExhausted = true) => known(name) || whenExhausted);
+  assert.deepEqual([...exhausted.fileLoads], [0, 2]);
+  assert.deepEqual([...fold(printed, known).fileLoads], [0]);
 });
 
 test('leaves ordinary points alone, including single line names and tests that together spell a file name', () => {

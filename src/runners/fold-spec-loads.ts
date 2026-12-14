@@ -1,6 +1,5 @@
 import { namesReportedFile, type NamesFile } from './report-files.js';
 import type { splitReportLines } from './report-lines.js';
-import { specPassingPoint } from './report-points.js';
 import { possibleSplitLoads, unresolvedLoadLimits } from './possible-split-loads.js';
 import { SPEC_POINT_LINE, printedSpecName, specCloserIndexes, summarizedPoints, surplusPointLines } from './spec-shape.js';
 
@@ -8,6 +7,7 @@ type ReportLines = ReturnType<typeof splitReportLines>;
 
 const MAX_SPLIT_NAME_LENGTH = 4096;
 const MAX_SPLIT_CROSSING_PROBES = 32;
+const SPEC_LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
 
 interface FoldedLines {
   readonly lines: readonly string[];
@@ -42,7 +42,7 @@ export function foldSplitFileLoads(
         crossed += 1;
         if (crossed > surplus) break;
       } else if (after > start && summarizedPoints(lines, next) !== undefined) break;
-      const end = next > after ? /^(.*) \(\d+(?:\.\d+)?ms\)$/.exec(line) : null;
+      const end = next > after ? SPEC_LABEL_END.exec(line) : null;
       if (end !== null) {
         if (crossed > 0) {
           if (crossingProbes === 0) {
@@ -79,9 +79,13 @@ export function foldSplitFileLoads(
     const longest = labelEnd(start, end, labels[position + 1]?.start ?? lines.length, true) ?? end;
     fileLoads.add(start);
     for (let next = start + 1; next <= longest; next += 1) {
-      if (!SPEC_POINT_LINE.test(lines[next] ?? '') || closers.has(next)) continue;
+      const line = lines[next] ?? '';
+      if (!SPEC_POINT_LINE.test(line) || closers.has(next)) continue;
       foldedPoints.add(next);
-      if (next > end && specPassingPoint(lines, next, namesFile, source.lines[next] ?? '') === 'file-load') {
+      if (next <= end || !line.startsWith('✔ ')) continue;
+      const name = SPEC_LABEL_END.exec(line.slice('✔ '.length))?.[1];
+      if (name === undefined) continue;
+      if (namesReportedFile(namesFile, name) || namesReportedFile(namesFile, printedSpecName(source.lines[next] ?? ''))) {
         fileLoads.add(next);
       }
     }
