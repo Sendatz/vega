@@ -7,6 +7,7 @@ import type {
   GateReport,
   GuardVerdict,
   ResolvedPolicySet,
+  TestExecutionEvidence,
   TestRunResult,
   VerdictAuthPolicy,
   VerdictRecord,
@@ -25,6 +26,7 @@ import {
 } from '../core/verdict-ledger.js';
 import type { GateOutcome, ReproRun } from '../core/work.js';
 import { withoutReceiptSigningKeys } from './generic.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 export const MAX_CAPTURE_BYTES = 1024 * 1024;
 const TRUNCATION_MARKER = '\n... [truncated]\n';
@@ -56,6 +58,7 @@ export interface ReproCommandOutput {
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
   readonly missingDependencyWarning: boolean;
+  readonly execution: TestExecutionEvidence;
 }
 
 export interface RunReproOptions {
@@ -254,6 +257,12 @@ export async function runReproCommand(options: RunReproOptions): Promise<ReproCo
   const cappedOut = result.stdoutTruncated === undefined ? capBuffer(result.stdout) : { buffer: result.stdout, truncated: result.stdoutTruncated };
   const cappedErr = result.stderrTruncated === undefined ? capBuffer(result.stderr) : { buffer: result.stderr, truncated: result.stderrTruncated };
   const stderrText = cappedErr.buffer.toString('utf8');
+  const execution = classifyTestExecution({
+    exitCode: result.timedOut || result.exitCode === null ? 1 : result.exitCode,
+    stdout: cappedOut.buffer.toString('utf8'),
+    stderr: stderrText,
+    workspace: { cwd: options.cwd, root: options.cwd },
+  });
 
   return {
     run: {
@@ -272,6 +281,7 @@ export async function runReproCommand(options: RunReproOptions): Promise<ReproCo
     stdoutTruncated: cappedOut.truncated,
     stderrTruncated: cappedErr.truncated,
     missingDependencyWarning: MISSING_DEP_PATTERN.test(stderrText),
+    execution,
   };
 }
 
