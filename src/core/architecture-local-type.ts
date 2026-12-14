@@ -5,7 +5,7 @@ export function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
   return ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((modifier) => modifier.kind === kind) ?? false);
 }
 
-function isDefaultExport(statement: ts.Statement): boolean {
+export function isDefaultExport(statement: ts.Statement): boolean {
   if (ts.isExportAssignment(statement)) return true;
   if (!ts.isExportDeclaration(statement)) return hasModifier(statement, ts.SyntaxKind.DefaultKeyword);
   const clause = statement.exportClause;

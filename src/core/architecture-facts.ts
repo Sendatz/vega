@@ -32,7 +32,7 @@ export function collectFacts(file: string, text: string, resolve: ReturnType<typ
     if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) {
       collectStaticImport(sourceFile, statement, facts.imports, addDependency);
     } else {
-      collectExportStatement(sourceFile, statement, facts, addExport, addDependency);
+      collectExportStatement(sourceFile, statement, facts, addExport, addDependency, resolve);
     }
   }
   visitArchitecture(sourceFile, facts, addDependency);
