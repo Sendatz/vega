@@ -427,16 +427,17 @@ async function main() {
   const deadline = Date.now() + timeoutMs;
   let lastReason = `no approval artifact for pull request ${prNumber} head ${headSha}`;
   for (;;) {
+    let result;
     try {
-      const result = await scanOnce(context, intended, deadline);
-      if (result !== undefined) {
-        writeOutput(args.output, result);
-        process.stdout.write(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
-        return;
-      }
+      result = await scanOnce(context, intended, deadline);
     } catch (error) {
       if (error instanceof RejectedEvidence) throw error;
-      lastReason = error instanceof PendingEvidence ? error.message : String(error instanceof Error ? error.message : error);
+      lastReason = error instanceof Error ? error.message : String(error);
+    }
+    if (result !== undefined) {
+      writeOutput(args.output, result);
+      process.stdout.write(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
+      return;
     }
     if (args.once || Date.now() + intervalMs >= deadline) break;
     await sleep(intervalMs);
