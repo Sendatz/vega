@@ -165,3 +165,77 @@ test('namespaceHasValue judges one declaration in its ambient context', () => {
   assert.equal(hasValue("module 'x' { export const a = 1; }"), false);
   assert.equal(hasValue('global { var a: string; }'), false);
 });
+
+function parseWithoutParents(text: string, fileName = 'subject.ts'): ts.SourceFile {
+  return ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest);
+}
+
+function erasedWithoutParents(text: string, fileName?: string): string[] {
+  return [...erasedNamespaceNames(parseWithoutParents(text, fileName))].sort();
+}
+
+function topLevelHasValueWithoutParents(text: string): boolean {
+  const namespace = parseWithoutParents(text).statements.find(ts.isModuleDeclaration);
+  assert.ok(namespace !== undefined);
+  return namespaceHasValue(namespace);
+}
+
+test('a source without parent links classifies erased and runtime namespaces', () => {
+  for (const text of valueless) {
+    assert.deepEqual(erasedWithoutParents(text), ['X'], text);
+    assert.equal(topLevelHasValueWithoutParents(text), false, text);
+  }
+  for (const text of concrete) {
+    assert.deepEqual(erasedWithoutParents(text), [], text);
+    assert.equal(topLevelHasValueWithoutParents(text), true, text);
+  }
+});
+
+test('a source without parent links merges declarations in either order', () => {
+  const merges: [string[], string[]][] = [[valueDeclarations, []], [erasedDeclarations, ['X']]];
+  for (const [declarations, expected] of merges) {
+    for (const declaration of declarations) {
+      for (const text of [`namespace X {}\n${declaration}`, `${declaration}\nnamespace X {}`]) {
+        assert.deepEqual(erasedWithoutParents(text), expected, text);
+      }
+    }
+  }
+});
+
+test('a declaration file without parent links supplies no value', () => {
+  const text = 'export namespace X { export const a: number; }\nnamespace Y.Z { const b: number; }\ndeclare global {}';
+  for (const fileName of ['subject.d.ts', 'subject.d.mts', 'subject.d.cts']) {
+    assert.deepEqual(erasedWithoutParents(text, fileName), ['X', 'Y'], fileName);
+  }
+});
+
+test('an empty statement is not a runtime member', () => {
+  const texts = [
+    'namespace X { ; }',
+    'namespace X { export declare class C {}; }',
+    'namespace X { export interface T {};; }',
+    'namespace X { export const enum E { A }; }',
+    'namespace X.Y { ; }',
+    'namespace X.Y { export declare class C {}; }',
+    'namespace X { export namespace Y.Z { ; }; }',
+  ];
+  for (const text of texts) {
+    assert.deepEqual(erased(text), ['X'], text);
+    assert.deepEqual(erasedWithoutParents(text), ['X'], text);
+  }
+});
+
+test('an empty statement does not hide a value or an executable statement', () => {
+  const texts = [
+    'namespace X { ; export const a = 1;; }',
+    'namespace X { export declare class C {}; export const a = 1; }',
+    'namespace X.Y { export const a = 1;; }',
+    'namespace X { ; {} }',
+    'namespace X { ; if (true); }',
+    'namespace X { ; debugger; }',
+  ];
+  for (const text of texts) {
+    assert.deepEqual(erased(text), [], text);
+    assert.deepEqual(erasedWithoutParents(text), [], text);
+  }
+});
