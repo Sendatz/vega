@@ -8,6 +8,7 @@ import { parseNodeReports } from './node-reports.js';
 import type { ParsedReports } from './report-decision.js';
 import { workspaceFiles, type NamesFile } from './report-files.js';
 import { splitReportLines } from './report-lines.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 type Reporter = 'tap' | 'spec';
 
@@ -156,6 +157,69 @@ test('reads TAP counts only inside a TAP frame', () => {
   assert.deepEqual(parse(printed.join('\n')), { reports: [], malformed: false });
   assert.deepEqual(parse(['TAP version 13', 'ok 1 - adds', ...summary('#')].join('\n')), { reports: [], malformed: false });
   assert.deepEqual(parse(['', '> demo@1.0.0 test', '> node --test', '', 'TAP version 13', ...printed].join('\n')), single('tap', 1, 1, 0, true));
+});
+
+test('an unfinished TAP failure blocks passing reports in either stream or order', () => {
+  const point = 'TAP version 13\n# Subtest: broken\nnot ok 1 - broken\n';
+  const banner = '\n> demo@1.0.0 test\n> node --test\n\n';
+  const diagnostics = "  ---\n  type: 'test'\n  error: 'broken'\n  ...\n";
+  const classify = (stdout: string, stderr = '') => classifyTestExecution({ exitCode: 0, stdout, stderr });
+  const spec = ['✔ adds (1ms)', ...summary('ℹ'), ''].join('\n');
+  for (const partial of [
+    point,
+    banner + point,
+    (banner + point.replace('not ok', '\x1b[31mnot ok\x1b[39m') + diagnostics).replaceAll('\n', '\r\n'),
+    point + diagnostics + '1..1\n',
+    point + '1..1\n# tests',
+    point + '1..1\n# tests 1\n# pass 0\n# fail 1\n',
+    'TAP version 13\nnot ok 12 - literal \\# TODO',
+  ]) {
+    assert.deepEqual(parse(partial), { reports: [], malformed: true }, partial);
+    assert.deepEqual(classify(partial), { status: 'unknown' }, partial);
+    for (const pass of [spec, tapReport(['ok 1 - adds'])]) {
+      assert.deepEqual(classify(pass, partial), { status: 'unknown' }, partial);
+      assert.deepEqual(classify(partial, pass), { status: 'unknown' }, partial);
+      assert.deepEqual(classify(pass + partial), { status: 'unknown' }, partial);
+      assert.deepEqual(classify(partial + pass), { status: 'unknown' }, partial);
+    }
+  }
+});
+
+test('only a named top-level TAP failure without a directive blocks a passing report', () => {
+  const pass = tapReport(['ok 1 - adds']);
+  for (const other of [
+    'not ok 1 - log',
+    '# Subtest: log\nnot ok 1 - log',
+    'TAP version 14\nnot ok 1 - log',
+    'TAP version 13\n    not ok 1 - nested',
+    'TAP version 13\n# not ok 1 - log',
+    'TAP version 13\nnot ok 1',
+    'TAP version 13\nnot ok 1 - ',
+    'TAP version 13\nnot ok x - broken',
+    'TAP version 13\nnot ok 1 - later # TODO reason',
+    'TAP version 13\nnot ok 1 - omitted #skip',
+  ]) {
+    assert.deepEqual(parse(other), { reports: [], malformed: false }, other);
+    assert.deepEqual(parse(pass + other), single('tap', 1, 1, 0, true), other);
+  }
+});
+
+test('completed TAP failures remain decisive and genuine passes beside TODO still count', () => {
+  const failure = tapReport(['not ok 1 - broken'], { pass: 0, fail: 1 });
+  const partial = 'TAP version 13\nnot ok 1 - interrupted\n';
+  const mixed = ['TAP version 13', 'ok 1 - adds', 'not ok 2 - later # TODO', '1..2',
+    ...summary('#', { tests: 2, todo: 1 }), ''].join('\n');
+  assert.deepEqual(parse(mixed), single('tap', 2, 1, 1, true));
+  assert.deepEqual(parse(failure + mixed), {
+    reports: [
+      { format: 'tap', counts: { total: 1, passed: 0, failed: 1, skipped: 0, cancelled: 0 }, positiveProof: false },
+      ...single('tap', 2, 1, 1, true).reports,
+    ],
+    malformed: false,
+  });
+  for (const stdout of [failure + partial, partial + failure, mixed + failure]) {
+    assert.equal(classifyTestExecution({ exitCode: 0, stdout, stderr: '' }).status, 'failure');
+  }
 });
 
 test('keeps repeated summaries in order, TAP first, each with its own proof', () => {
