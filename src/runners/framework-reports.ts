@@ -37,9 +37,11 @@ function hasOnlySupportedSegments(format: TestExecutionFormat, body: string): bo
     && withoutVitestTotal.split(/[,|]/).every((entry) => segment.test(entry));
 }
 
+const namedOutcome = /(?<![\w-])(?:passed|failed|skipped|todo|cancelled|total)(?![\w-])/;
+
 function malformedOrReport(format: TestExecutionFormat, body: string): FrameworkLineParse {
   if (!hasOnlySupportedSegments(format, body)) {
-    return /\d/.test(body) ? { kind: 'malformed' } : { kind: 'none' };
+    return /\d/.test(body) || namedOutcome.test(body) ? { kind: 'malformed' } : { kind: 'none' };
   }
   const passedValues = countValues(body, 'passed');
   const failedValues = countValues(body, 'failed');

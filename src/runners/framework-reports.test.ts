@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { TestExecutionFormat } from '../types.js';
 import { parseFrameworkReports } from './framework-reports.js';
-import type { ExecutionReport, ParsedReports } from './report-decision.js';
+import { decideTestExecution, type ExecutionReport, type ParsedReports } from './report-decision.js';
 
 function report(
   format: TestExecutionFormat,
@@ -101,4 +101,60 @@ test('ignores prose and neighbouring summary lines', () => {
     'Tests: see the log',
     'Testsuite 1 passed',
   ], { reports: [], malformed: false });
+});
+
+const passingJest = 'Tests:       1 passed, 1 total';
+const passingVitest = '      Tests  1 passed (1)';
+const incompleteLines = [
+  'Tests: failed',
+  'Tests: passed',
+  'Tests: skipped',
+  'Tests: todo',
+  'Tests: cancelled',
+  'Tests: total',
+  'Tests: failed, passed, total',
+  '      Tests  failed',
+  '      Tests  failed | passed',
+  '      Tests  failed, see the log.',
+];
+
+function decide(stdout: string, stderr: string) {
+  return decideTestExecution(0, parseFrameworkReports(stdout), parseFrameworkReports(stderr)).status;
+}
+
+test('flags digit-free summaries that name an outcome as malformed', () => {
+  assertAll(incompleteLines, { reports: [], malformed: true });
+});
+
+test('never proves success when a digit-free outcome sits next to a pass', () => {
+  for (const line of incompleteLines) {
+    for (const passing of [passingJest, passingVitest]) {
+      assert.equal(decide(passing, line), 'unknown', line);
+      assert.equal(decide(line, passing), 'unknown', line);
+      assert.equal(decide(`${passing}\n${line}\n`, ''), 'unknown', line);
+      assert.equal(decide(`${line}\n${passing}\n`, ''), 'unknown', line);
+    }
+  }
+});
+
+test('keeps a counted failure ahead of a digit-free outcome', () => {
+  for (const failing of ['Tests:       1 failed, 1 total', '      Tests  1 failed (1)']) {
+    assert.equal(decide(failing, 'Tests: failed'), 'failure', failing);
+    assert.equal(decide('Tests: passed', failing), 'failure', failing);
+  }
+});
+
+test('leaves prose without a standalone outcome neutral next to a pass', () => {
+  const prose = [
+    'Tests: see the log',
+    'Tests: see failed-tests.log',
+    'Tests: unpassed',
+    '      Tests  no tests',
+    'the Tests: failed',
+    'Test Suites: failed',
+  ];
+  assertAll(prose, { reports: [], malformed: false });
+  for (const line of prose) {
+    assert.equal(decide(passingJest, line), 'success', line);
+  }
 });
