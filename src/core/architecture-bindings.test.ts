@@ -151,3 +151,34 @@ for (const keyword of ['import', 'export', 'import type', 'export type']) {
     });
   }
 }
+
+const quotedPreviews = [
+  { title: 'double quotes', before: '"old-name"', after: 'modern as "old-name"', exported: 'old-name' },
+  { title: 'single quotes', before: "'old-name'", after: "modern as 'old-name'", exported: 'old-name' },
+  { title: 'unicode escape', before: '"old\\u002dname"', after: 'modern as "old\\u002dname"', exported: 'old-name' },
+  { title: 'escaped quote', before: "'it\\'s \\\\ here'", after: "modern as 'it\\'s \\\\ here'", exported: "it's \\ here" },
+  { title: 'multiline type with comment', before: 'type /* keep */\n  "old-name"', after: 'type /* keep */\n  modern as "old-name"', exported: 'old-name' },
+  { title: 'explicit quoted alias', before: 'alpha as "old-name"', after: 'modern as "old-name"', exported: 'old-name' },
+  { title: 'quoted source with alias', before: '"old-name" as kept', after: 'modern as kept', exported: 'kept' },
+  { title: 'escaped identifier', before: '\\u0061lpha', after: 'modern as \\u0061lpha', exported: 'alpha' },
+];
+
+for (const keyword of ['export', 'export type']) {
+  for (const { title, before, after, exported } of quotedPreviews) {
+    if (keyword.endsWith('type') && before.startsWith('type')) continue;
+    test(`replacement preview keeps the public name for ${keyword}: ${title}`, () => {
+      const source = `${keyword} {\n  // leading\n  ${before},\n} from './m.js';`;
+      const old = specifier(source);
+      assert.equal(old.local, exported);
+      const preview = replacementText(old, 'modern');
+      assert.equal(preview, after);
+      const rewritten = `${source.slice(0, old.start)}${preview}${source.slice(old.end)}`;
+      assert.deepEqual(ts.transpileModule(rewritten, { reportDiagnostics: true }).diagnostics, []);
+      const renamed = specifier(rewritten);
+      assert.deepEqual(
+        { imported: renamed.imported, local: renamed.local, typeOnly: renamed.typeOnly },
+        { imported: 'modern', local: exported, typeOnly: old.typeOnly },
+      );
+    });
+  }
+}
