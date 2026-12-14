@@ -313,6 +313,20 @@ function validateEvidenceRecord(recordValue, intended, artifact, run, actualInpu
     throw new RejectedEvidence('approval artifact executable-config inputs are malformed');
   }
   if (authorization.variable !== approvalVariable) throw new RejectedEvidence('approval artifact authorization variable does not match the executable-config approval variable');
+  if (pullRequest.mergeSha === undefined) {
+    const base = nested(pullRequest, 'base', 'pull request base');
+    const mergeRefMissing = record.decision === 'denied'
+      && record.reason === 'merge-ref-missing'
+      && base.testedSha === undefined
+      && executable.configHash === null
+      && executable.hasExecutableConfig === false
+      && executable.inputs.length === 0
+      && executable.unsupported.length === 0;
+    if (!mergeRefMissing) {
+      throw new RejectedEvidence('approval artifact has no evaluated merge revision and is not the producer merge-ref-missing outcome');
+    }
+    throw new InapplicableEvidence('approval artifact evaluated no merge revision and does not speak for the tested merge');
+  }
   if (!isCommitSha(pullRequest.mergeSha)) throw new RejectedEvidence('approval artifact merge revision is missing or malformed');
   if (!isSha256(executable.configHash)) throw new RejectedEvidence('approval artifact executable-config digest is missing or malformed');
   if (pullRequest.mergeSha !== intended.mergeSha) {
@@ -413,17 +427,16 @@ async function main() {
   const deadline = Date.now() + timeoutMs;
   let lastReason = `no approval artifact for pull request ${prNumber} head ${headSha}`;
   for (;;) {
-    let result;
     try {
-      result = await scanOnce(context, intended, deadline);
+      const result = await scanOnce(context, intended, deadline);
+      if (result !== undefined) {
+        writeOutput(args.output, result);
+        process.stdout.write(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
+        return;
+      }
     } catch (error) {
       if (error instanceof RejectedEvidence) throw error;
-      lastReason = error instanceof Error ? error.message : String(error);
-    }
-    if (result !== undefined) {
-      writeOutput(args.output, result);
-      process.stdout.write(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
-      return;
+      lastReason = error instanceof PendingEvidence ? error.message : String(error instanceof Error ? error.message : error);
     }
     if (args.once || Date.now() + intervalMs >= deadline) break;
     await sleep(intervalMs);
