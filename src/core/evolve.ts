@@ -447,13 +447,14 @@ function* unfencedLines(text: string): Iterable<readonly [number, string]> {
 }
 
 function guardedPath(path: string, policy: ResolvedPolicySet, worktreeRoot: string): string | undefined {
-  const wildcard = /[*?\[]/.exec(path);
+  const rootLength = path.startsWith(`${worktreeRoot}${sep}`) ? worktreeRoot.length + sep.length : 0;
+  const wildcard = /[*?\[]/.exec(path.slice(rootLength));
   if (wildcard === null) {
     const verdict = evaluateWritePath(path, policy, worktreeRoot);
     return verdict.action === 'block' ? verdict.ruleId : undefined;
   }
   const normalized = path.replaceAll('\\', '/');
-  const directory = normalized.slice(0, wildcard.index).replace(/[^/]*$/, '');
+  const directory = normalized.slice(0, rootLength + wildcard.index).replace(/[^/]*$/, '');
   return policy.protectedPaths.find((rule) => {
     if (rule.disabled) return false;
     const mode = rule.matchMode ?? 'auto';
@@ -471,10 +472,20 @@ function enforcementForProhibition(line: string, policy: ResolvedPolicySet, work
   if (body === undefined) return undefined;
   const directives = body.replace(/^(?:add|use|insert)\s+/i, '').replaceAll('\x60', '').split(/\s*(?:,|\band\b|\bor\b)\s*/);
   if (directives.every((item) => item !== '' && suppressionDirective.exec(item)?.[0] === item)) return 'svega suppression audit';
-  if (/\s(?:and|or|if|unless|without|except|when|until|before|after|because|but)\s|[;&|]/i.test(body)) return undefined;
+  const verb = /^(?:edit|modify|touch|change|write (?:to|in))\s+(?:files?\s+(?:under|in)\s+)?/i.exec(body)?.[0] ?? '';
+  const rootPrefix = `${worktreeRoot}${sep}`;
+  const quoted = body.startsWith('\x60', verb.length);
+  const rootStart = verb.length + Number(quoted);
+  const literalRoot = verb !== '' && body.startsWith(rootPrefix, rootStart) ? rootPrefix : '';
+  const prose = literalRoot === '' ? body : body.slice(0, rootStart) + body.slice(rootStart + literalRoot.length);
+  if (/\s(?:and|or|if|unless|without|except|when|until|before|after|because|but)\s|[;&|]/i.test(prose)) return undefined;
 
-  const path = /^(?:edit|modify|touch|change|write (?:to|in))\s+(?:files?\s+(?:under|in)\s+)?(\x60[^\x60]+\x60|\S+)$/i.exec(body)?.[1];
-  if (path !== undefined) return guardedPath(path.replace(/^\x60|\x60$/g, ''), policy, worktreeRoot);
+  if (verb !== '') {
+    const grammar = literalRoot !== '' && !quoted ? /^\S*$/ : /^(?:\x60[^\x60]+\x60|\S+)$/;
+    if (grammar.test(prose.slice(verb.length))) {
+      return guardedPath(body.slice(verb.length).replace(/^\x60|\x60$/g, ''), policy, worktreeRoot);
+    }
+  }
 
   const command = /^(?:run|execute|invoke|use)\s+(\x60[^\x60]+\x60|[^\x60]+)$/i.exec(body)?.[1];
   if (command === undefined) return undefined;
