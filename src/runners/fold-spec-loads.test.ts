@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { foldSplitFileLoads } from './fold-spec-loads.js';
+import { crossingBudget, foldSplitFileLoads, foldSplitLabels, spendCrossing } from './fold-spec-loads.js';
 import type { NamesFile } from './report-files.js';
 import { splitReportLines } from './report-lines.js';
 import { classifyTestExecution } from './test-evidence.js';
@@ -224,4 +224,52 @@ test('asks about the same names in the same order and about at most 32 crossing 
   const first = run();
   assert.deepEqual(run(), first);
   assert.deepEqual([...new Set(first)], loads.names.slice(0, 32));
+});
+
+// Budget rows: noisy output whose labels cross printed points (surplus 4).
+const noisyBudgetOutput = ['✔ start', ...Array.from({ length: 4 }, (_, index) => `✔ p${index} (1ms)`), 'end (2ms)', '✔ real (1ms)', ...summary(2)];
+const noisyLines = () => {
+  const output = noisyBudgetOutput.join('\n');
+  return { lines: Object.freeze(output.split('\n')), source: splitReportLines(output) };
+};
+
+test('S4-1 the exported fold is the label fold with a fresh budget', () => {
+  const { lines, source } = noisyLines();
+  for (const namesFile of [knownFiles(), knownFiles('start\n✔ p0 (1ms)\n✔ p1 (1ms)\n✔ p2 (1ms)\n✔ p3 (1ms)\nend')]) {
+    assert.deepEqual(foldSplitLabels(lines, source, namesFile), foldSplitFileLoads(lines, source, namesFile));
+  }
+});
+
+test('S4-2 a span already paid for is free, and the budget never goes below zero', () => {
+  const budget = crossingBudget(2);
+  assert.equal(spendCrossing(budget, 0, 5), true);
+  assert.equal(spendCrossing(budget, 0, 5), true);
+  assert.equal(budget.left, 1);
+  assert.equal(spendCrossing(budget, 1, 5), true);
+  assert.equal(spendCrossing(budget, 2, 5), false);
+  assert.equal(budget.left, 0);
+});
+
+test('S4-3 a second fold sharing the budget pays nothing for spans the first one probed', () => {
+  const { lines, source } = noisyLines();
+  const budget = crossingBudget();
+  foldSplitLabels(lines, source, knownFiles(), budget);
+  const left = budget.left;
+  assert.ok(left < 32);
+  foldSplitLabels(lines, source, knownFiles(), budget);
+  assert.equal(budget.left, left);
+});
+
+test('S4-4 an empty budget leaves crossing labels unresolved as base does when it runs out', () => {
+  const { lines, source } = noisyLines();
+  const spent = foldSplitLabels(lines, source, knownFiles(), crossingBudget(0));
+  assert.ok((spent.loadLimits.at(-1) ?? 0) > 0);
+  assert.equal(foldSplitLabels(lines, source, knownFiles(), crossingBudget()).loadLimits.at(-1), 0);
+});
+
+test('S4-5 refused lookups leave later points unresolved only when asked', () => {
+  const { lines, source } = noisyLines();
+  const refusing: NamesFile = (_name, whenExhausted = true) => whenExhausted;
+  assert.equal(foldSplitLabels(lines, source, refusing).loadLimits.at(-1), foldSplitFileLoads(lines, source, refusing).loadLimits.at(-1));
+  assert.ok((foldSplitLabels(lines, source, refusing, crossingBudget(), true).loadLimits.at(-1) ?? 0) > 0);
 });
