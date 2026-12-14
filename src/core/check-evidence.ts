@@ -1,4 +1,4 @@
-import type { CustomCheckEvidence, GateTool } from '../types.js';
+import type { CustomCheckEvidence, GateTool, RatchetedCheckResult } from '../types.js';
 
 export type CheckEvidenceClassification = 'static' | 'exercise' | 'unclassified';
 
@@ -29,4 +29,14 @@ export function isExercisingCheckEvidence(tool: GateTool, evidence?: CustomCheck
   if (toolEvidence === 'static') return false;
   if (evidence !== undefined) return evidence === 'exercise';
   return toolEvidence === 'exercise';
+}
+
+export function hasExercisingCheck(
+  checks: readonly Pick<RatchetedCheckResult, 'tool' | 'status' | 'evidence' | 'execution'>[],
+  documentationOnly: boolean,
+): boolean {
+  return checks.some(({ tool, status, evidence, execution }) =>
+    status === 'pass' && execution === 'success'
+    && (isExercisingCheckEvidence(tool, evidence)
+      || (documentationOnly && tool === 'custom' && evidence === 'static')));
 }
