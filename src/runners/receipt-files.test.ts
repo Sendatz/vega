@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import {
   openReceiptDirectory, readBlob, readReceipt, readText, receiptDirectory, writeBlob, writeReceipt,
+  type ReceiptStore,
 } from './receipt-files.js';
 
 const headSha = 'a'.repeat(40);
@@ -108,6 +110,73 @@ test('removes its own temp file when publishing fails', async (context) => {
   assert.deepEqual((await readdir(store.directory)).sort(), ['blobs', 'receipt.json', 'receipt.json.neighbor']);
   assert.equal(await readFile(join(store.directory, 'receipt.json.neighbor'), 'utf8'), 'not ours');
 });
+
+function onNextLstat(context: TestContext, matches: (path: string) => boolean, act: () => Promise<void>): void {
+  const real = fs.lstat;
+  let pending = true;
+  const mocked = context.mock.method(fs, 'lstat', (async (...args: Parameters<typeof real>) => {
+    if (pending && matches(String(args[0]))) {
+      pending = false;
+      await act();
+    }
+    return real(...args);
+  }) as typeof real);
+  context.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  syncBuiltinESMExports();
+}
+
+const writes = [
+  { name: 'writeReceipt', leaf: 'receipt.json', prior: 'old', write: writeReceipt },
+  { name: 'writeBlob', leaf: blobRef(Buffer.from('new')), prior: 'new', write: writeBlob },
+] satisfies readonly {
+  name: string; leaf: string; prior: string; write: (store: ReceiptStore, data: string) => Promise<unknown>;
+}[];
+
+for (const { name, leaf, prior, write } of writes) {
+  for (const check of ['temp file', 'pinned directory'] as const) {
+    test(`${name} removes its temp file when the ${check} check after open fails`, async (context) => {
+      const store = await freshStore(context);
+      await write(store, prior);
+      const destination = join(store.directory, leaf);
+      const before = await readdir(store.directory, { recursive: true });
+      const fault = new Error('temporary I/O error');
+      let opened = false;
+      onNextLstat(context, (path) => {
+        const isTemp = path.startsWith(`${destination}.`);
+        opened ||= isTemp;
+        return check === 'temp file' ? isTemp : opened && path === store.pins[0]?.path;
+      }, async () => { throw fault; });
+
+      await assert.rejects(write(store, 'new'), (error) => error === fault);
+
+      assert.deepEqual(await readdir(store.directory, { recursive: true }), before);
+      assert.equal(await readFile(destination, 'utf8'), prior);
+    });
+  }
+
+  test(`${name} leaves a file that replaced its temp file`, async (context) => {
+    const store = await freshStore(context);
+    await write(store, prior);
+    const destination = join(store.directory, leaf);
+    let replacement = '';
+    onNextLstat(context, (path) => {
+      if (!path.startsWith(`${destination}.`)) return false;
+      replacement = path;
+      return true;
+    }, async () => {
+      await writeFile(`${replacement}.next`, 'not ours');
+      await rename(`${replacement}.next`, replacement);
+    });
+
+    await assert.rejects(write(store, 'new'), /Cache file was replaced/);
+
+    assert.equal(await readFile(replacement, 'utf8'), 'not ours');
+    assert.equal(await readFile(destination, 'utf8'), prior);
+  });
+}
 
 test('rejects missing, altered, and nonregular leaves', async (context) => {
   const store = await freshStore(context);

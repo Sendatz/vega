@@ -83,14 +83,20 @@ async function assertSameFile(path: string, opened: BigIntStats): Promise<void> 
 
 async function withRegularFile<T>(
   store: ReceiptStore, path: string, flags: number, use: (handle: FileHandle, opened: BigIntStats) => Promise<T>,
+  discardOnFailure?: (opened: BigIntStats) => Promise<void>,
 ): Promise<T> {
   await assertPinned(store);
   const handle = await open(path, flags | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
     const opened = await handle.stat({ bigint: true });
-    await assertSameFile(path, opened);
-    await assertPinned(store);
-    return await use(handle, opened);
+    try {
+      await assertSameFile(path, opened);
+      await assertPinned(store);
+      return await use(handle, opened);
+    } catch (error) {
+      await discardOnFailure?.(opened);
+      throw error;
+    }
   } finally {
     await handle.close();
   }
@@ -108,18 +114,13 @@ async function writeAtomically(store: ReceiptStore, ref: string, data: string | 
   const staged = `${path}.${randomUUID()}`;
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
   await withRegularFile(store, staged, flags, async (handle, opened) => {
-    try {
-      await handle.writeFile(data);
-      await assertSameFile(staged, opened);
-      await assertPinned(store);
-      await rename(staged, path);
-      await assertSameFile(path, opened);
-      await assertPinned(store);
-    } catch (error) {
-      await discardStaged(store, staged, opened);
-      throw error;
-    }
-  });
+    await handle.writeFile(data);
+    await assertSameFile(staged, opened);
+    await assertPinned(store);
+    await rename(staged, path);
+    await assertSameFile(path, opened);
+    await assertPinned(store);
+  }, (opened) => discardStaged(store, staged, opened));
 }
 
 export async function openReceiptDirectory(input: ReceiptLocation): Promise<ReceiptStore> {
