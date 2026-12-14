@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { runReproCommand, type WorkExecResult } from './work.js';
+import { MAX_CAPTURE_BYTES, runReproCommand, type WorkExecResult } from './work.js';
 
 const BASE_SHA = 'a'.repeat(40);
 const TAP_PASS = 'TAP version 13\n# Subtest: adds\nok 1 - adds\n  ---\n  duration_ms: 0.5\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 10.5\n';
@@ -40,6 +40,15 @@ const rows: readonly (readonly [string, FakeResult, object])[] = [
   ['X7 exit 127 from a missing command', { exitCode: 127, stderr: 'spawn nope ENOENT' }, { status: 'failure' }],
   ['X8 no exit code after a signal without a timeout', { exitCode: null, signal: 'SIGKILL', stdout: TAP_PASS }, { ...PASS_EVIDENCE, status: 'failure' }],
 ];
+
+const TAP_FAIL = TAP_PASS.replace('ok 1 - adds', 'not ok 1 - adds').replace('# pass 1', '# pass 0').replace('# fail 0', '# fail 1');
+
+test('runReproCommand classifies X10 classification uses the capped output', async (t) => {
+  const padding = '\n'.repeat(MAX_CAPTURE_BYTES - Buffer.byteLength(TAP_PASS));
+  const output = await fake(t, { stdout: TAP_PASS + padding + TAP_FAIL });
+  assert.equal(output.stdoutTruncated, true);
+  assert.deepEqual(output.execution, PASS_EVIDENCE);
+});
 
 for (const [name, result, expected] of rows) {
   test(`runReproCommand classifies ${name}`, async (t) => {
