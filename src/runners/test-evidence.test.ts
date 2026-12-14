@@ -831,6 +831,44 @@ test('keeps a noisy empty Node spec file unproven when its load resembles a clos
 
 const noisySpec = [...printedPoints(40), ...oneTestReport].join('\n');
 
+test('requires enough points in the summary color mode for each noisy Node spec block and stream', async (context) => {
+  const root = await cacheDirectory(context);
+  const classify = (stdout: string, stderr = '') =>
+    classifyTestExecution({ exitCode: 0, stdout, stderr, workspace: { cwd: root, root } }).status;
+  for (const color of ['0', '1']) {
+    const printed = color === '1' ? '✔ printed (1ms)' : '\x1b[32m✔ printed \x1b[90m(1ms)\x1b[39m\x1b[39m';
+    const logs = `console.log(${JSON.stringify(Array(40).fill(printed).join('\n'))});`;
+    const run = (name: string, code: string) => {
+      writeFileSync(join(root, name), logs + code);
+      const { status, stdout, stderr } = spawnSync(process.execPath, ['--test', '--test-reporter', 'spec', name], {
+        cwd: root, encoding: 'utf8',
+        env: { ...process.env, NODE_TEST_CONTEXT: undefined, FORCE_COLOR: color, NO_COLOR: undefined, NODE_DISABLE_COLORS: undefined },
+      });
+      assert.equal(status, 0, stdout + stderr);
+      return stdout;
+    };
+    const empty = run('empty.cjs', '');
+    const missing = empty.split('\n').filter((line) => !line.includes('✔ empty.cjs')).join('\n');
+    assert.notEqual(missing, empty);
+    assert.equal(classify(empty), 'unknown', color);
+    assert.equal(classify(missing), 'unknown', color);
+    assert.equal(classify('', missing), 'unknown', color);
+    const passing = run('pass.cjs', assertions(2));
+    assert.equal(classify(passing), 'success', color);
+    const complete = passing.replace(/^.*ℹ tests 2.*$/m, `${printed}\n$&`);
+    const surplus = complete.replace(/^.*✔ real 0.*$/m, '$&\n$&');
+    const short = complete.split('\n').filter((line) => !line.includes('✔ real 1')).join('\n');
+    assert.equal(classify(complete), 'success', color);
+    assert.equal(classify(surplus + complete), 'success', color);
+    assert.equal(classify(surplus, complete), 'success', color);
+    assert.equal(classify(short), 'unknown', color);
+    assert.equal(classify(surplus + short), 'unknown', color);
+    assert.equal(classify(short + surplus), 'unknown', color);
+    assert.equal(classify(surplus, short), 'unknown', color);
+    assert.equal(classify(short, surplus), 'unknown', color);
+  }
+});
+
 test('resolves noisy Node spec output only after both streams agree on complete passing counts', async (context) => {
   const root = await cacheDirectory(context);
   writeFileSync(join(root, 'test.cjs'), '');

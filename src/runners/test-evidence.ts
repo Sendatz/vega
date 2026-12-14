@@ -39,10 +39,17 @@ function hasClearSpecBoundaries(parsed: ParsedReports, raw: string): boolean {
   let index = 0;
   for (const { splitOnly, counts: { total } } of parsed.reports) {
     if (!splitOnly) return false;
-    const start = index;
-    while (SPEC_POINT.test(lines[index] ?? '') || COLORED_POINT.test(lines[index] ?? '')) index += 1;
-    if (index - start < total) return false;
+    let plainPoints = 0;
+    let coloredPoints = 0;
+    while (index < lines.length) {
+      const line = lines[index] ?? '';
+      if (SPEC_POINT.test(line)) plainPoints += 1;
+      else if (COLORED_POINT.test(line)) coloredPoints += 1;
+      else break;
+      index += 1;
+    }
     const colored = lines[index]?.startsWith('\x1b[34m');
+    if ((colored ? coloredPoints : plainPoints) < total) return false;
     const summary = [`tests ${total}`, 'suites 0', `pass ${total}`, 'fail 0', 'cancelled 0', 'skipped 0', 'todo 0'];
     for (const count of summary) {
       if (lines[index++] !== (colored ? `\x1b[34mℹ ${count}\x1b[39m` : `ℹ ${count}`)) return false;
