@@ -109,3 +109,4 @@ the build, and the Node.js test suite. See the [CLI tests](../../src/cli-compare
 [post-merge watches](../../src/core/post-merge-watch.test.ts),
 [task waves](../../src/core/task-wave-planner.test.ts), and
 [routing costs](../../src/core/routing-economics.test.ts).
+You can also [run six post-merge scenarios offline](../../examples/watch-post-merge/USAGE.md) and compare the recorded verdicts with the expected results.
