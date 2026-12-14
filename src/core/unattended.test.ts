@@ -173,3 +173,22 @@ for (const [samplePercent, eligible] of canonicalThreshold) {
     );
   });
 }
+
+const releaseHolds: readonly (readonly [string, readonly string[], readonly UnattendedReason[]])[] = [
+  ['a release hold that no selection names', ['@release'], ['release-held']],
+  ['a release hold beside an unrelated feature hold', ['billing', '@release'], ['release-held']],
+  ['a release hold beside a selected feature hold', ['@release', 'search'], ['feature-held', 'release-held']],
+  ['a release hold beside holds on every selected feature', ['checkout', '@release', 'search'], ['feature-held', 'release-held']],
+  ['a release hold beside a wildcard hold', ['@release', '*'], ['feature-held', 'release-held']],
+];
+
+for (const [name, heldFeatures, reasons] of releaseHolds) {
+  test(`denies ${name}`, () => {
+    assert.deepEqual(decideUnattended({ ...good, heldFeatures }), { eligible: false, reasons });
+  });
+}
+
+test('accepts a hold whose id only starts like the release hold', () => {
+  const input = { ...good, heldFeatures: ['@release-candidate'] };
+  assert.deepEqual(decideUnattended(input), { eligible: true, reasons: [] });
+});

@@ -10,6 +10,7 @@ export type UnattendedReason =
   | 'duplicate-feature-id'
   | 'feature-not-allowed'
   | 'feature-held'
+  | 'release-held'
   | 'feature-uncovered'
   | 'path-uncovered'
   | 'invalid-tree-sha'
@@ -59,6 +60,7 @@ export function decideUnattended(input: UnattendedInput): UnattendedDecision {
     [featureLists.map((ids) => ids.filter((id) => id !== undefined)).some((ids) => new Set(ids).size !== ids.length), 'duplicate-feature-id'],
     [required.some((id) => id === '*' || !allowed.includes(id)), 'feature-not-allowed'],
     [held.includes('*') || required.some((id) => held.includes(id)), 'feature-held'],
+    [held.includes('@release'), 'release-held'],
     [required.some((id) => !covered.includes(id)), 'feature-uncovered'],
     [!Array.isArray(uncoveredPaths) || uncoveredPaths.length > 0, 'path-uncovered'],
     [!isObjectId(input.candidateTreeSha), 'invalid-tree-sha'],
