@@ -116,6 +116,7 @@ Make the parent rule set in `extends` (`org-safety`) available to consumers. Thi
       "id": "search-migrations",
       "command": "node \"${packDir}/checks/migration-layout.mjs\"",
       "parser": "vega-json",
+      "evidence": "static",
       "ratchetMode": "diff-files"
     }
   ],
@@ -198,6 +199,18 @@ Use `baseline-fingerprint` for locationless `exit-code` checks, because both dif
 ### Custom checks and parsers
 
 `${packDir}` expands to the directory of the rule set that defines the command. Checks run from the target worktree by default. Set `cwd` to a directory inside that worktree when a tool needs a different working directory. Emit absolute or repository-relative file paths so the finding filter can match the Git diff.
+
+The default `tool` is `custom`. Without `evidence`, a `custom` check stays unclassified even if it passes. Use `"evidence": "exercise"` for commands that test behavior and `"evidence": "static"` for checks such as `search-migrations`. Vega classifies `jest`, `vitest`, `node-test`, and `generic-test` as `exercise` unless marked `static`. Vega rejects `exercise` for known static tools such as `tsc` and `eslint`. A label cannot prove that tests ran. Review the command and its declaration before approving the source (see `SECURITY.md`).
+
+To run the search unit test as a custom check, remove `tests.unit` and add this entry to `checks`.
+
+```json
+{
+  "id": "search-unit",
+  "command": "node --test test/search.test.js",
+  "evidence": "exercise"
+}
+```
 
 Resolve bundled dependencies from the rule set directory. For target-repository dependencies, use `createRequire(join(targetPackageDir, 'package.json'))` from `node:module` and `node:path`. Some ESM-only packages require dynamic `import()`.
 
