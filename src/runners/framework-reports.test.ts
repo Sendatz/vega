@@ -224,3 +224,19 @@ test('flags a leading incomplete status before a boundary or status phrase', () 
     }
   }
 });
+
+test('flags a leading result verb whatever the rest of the sentence says', () => {
+  const statuses = bothFormats([
+    'failed while running',
+    'failed to build',
+    'cancelled by user',
+    'passed with warnings',
+    'skipped on this platform',
+  ]);
+  assertAll(statuses, { reports: [], malformed: true });
+  for (const line of statuses) {
+    for (const passing of [passingJest, passingVitest]) {
+      for (const [stdout, stderr] of layouts(passing, line)) assert.equal(decide(stdout, stderr), 'unknown', line);
+    }
+  }
+});

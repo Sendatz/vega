@@ -37,12 +37,14 @@ function hasOnlySupportedSegments(format: TestExecutionFormat, body: string): bo
     && withoutVitestTotal.split(/[,|]/).every((entry) => segment.test(entry));
 }
 
-const outcome = '(?:passed|failed|skipped|todo|cancelled|total)';
-// A digit-free body is incomplete only when it opens with an outcome that then ends, hits a delimiter,
-// or continues as a status phrase. This keeps filenames such as failed.log and ordinary prose neutral.
+// A digit-free body is incomplete only when an outcome opens it and ends at a real boundary, which keeps
+// filenames and paths neutral. Any following word continues a result verb, but not the nouns total and todo.
+const resultVerb = '(?:passed|failed|skipped|cancelled)';
+const resultNoun = '(?:todo|total)';
+const punctuationBoundary = '$|[.!?:]+(?:\\s|$)|\\s*[,|;]';
 const incompleteStatus = new RegExp(
-  `^(?:\\(${outcome}\\)|${outcome})`
-  + '(?=$|[.!?:]+(?:\\s|$)|\\s*[,|;]|\\s+(?:[-–—](?:\\s|$)|\\(|(?:to (?:run|start|load|execute|complete|finish|compile)|due to|because)\\b))',
+  `^(?:(?:\\(${resultVerb}\\)|${resultVerb})(?=${punctuationBoundary}|\\s)`
+  + `|(?:\\(${resultNoun}\\)|${resultNoun})(?=${punctuationBoundary}|\\s+(?:[-–—](?:\\s|$)|\\()))`,
 );
 
 function malformedOrReport(format: TestExecutionFormat, body: string): FrameworkLineParse {
