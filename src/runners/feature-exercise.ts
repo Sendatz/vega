@@ -3,7 +3,6 @@ import type { FeatureOracle } from '../core/feature-oracle.js';
 import type { VerifyDriverSpec } from '../types.js';
 import { assessExercise } from './exercise-observation.js';
 import { requiredArtifacts } from './feature-artifacts.js';
-import type { FeatureDriverArtifact } from './feature-driver-types.js';
 import type { FeatureEnvironment } from './feature-environment.js';
 import { boundedTimeout } from './feature-ready.js';
 import { runStep } from './feature-step.js';
@@ -16,10 +15,9 @@ interface FeatureExerciseInput {
   readonly oracle: FeatureOracle;
 }
 
-type FeatureExerciseResult = Awaited<ReturnType<typeof assessExercise>> & {
-  readonly step?: FeatureDriverStep;
-  readonly artifacts: readonly FeatureDriverArtifact[];
-};
+type FeatureExerciseResult = Awaited<ReturnType<typeof assessExercise>>
+  & Awaited<ReturnType<typeof requiredArtifacts>>
+  & { readonly step?: FeatureDriverStep };
 
 function runFailure(error: unknown): string {
   return `Driver run failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -44,7 +42,7 @@ export async function runFeatureExercise(input: FeatureExerciseInput): Promise<F
     await mkdir(evidenceDir, { mode: 0o700 });
     outcome = await runStep(driver.exercise, tree, exerciseEnv, timeoutMs);
   } catch (error) {
-    return { matchedBefore: false, reasons: [runFailure(error)], artifacts: [] };
+    return { matchedBefore: false, reasons: [runFailure(error)], artifacts: [], absent: [] };
   }
 
   const step = outcome.evidence;
@@ -55,9 +53,12 @@ export async function runFeatureExercise(input: FeatureExerciseInput): Promise<F
     });
 
   try {
-    const { artifacts } = await requiredArtifacts(evidenceDir, driver.evidenceGlob ?? []);
-    return { step, ...assessment, artifacts };
+    const snapshot = await requiredArtifacts(evidenceDir, driver.evidenceGlob ?? []);
+    return { step, ...assessment, ...snapshot };
   } catch (error) {
-    return { step, ...assessment, matchedBefore: false, reasons: [...assessment.reasons, runFailure(error)], artifacts: [] };
+    return {
+      step, ...assessment, matchedBefore: false, reasons: [...assessment.reasons, runFailure(error)],
+      artifacts: [], absent: [],
+    };
   }
 }

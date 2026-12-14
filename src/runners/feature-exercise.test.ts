@@ -5,8 +5,10 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import type { VerifyDriverSpec } from '../types.js';
+import { requiredArtifacts } from './feature-artifacts.js';
 import { featureEnvironment } from './feature-environment.js';
 import { runFeatureExercise } from './feature-exercise.js';
+import { artifactFailures } from './retained-artifacts.js';
 
 const oracle = { expected: false, before: { value: null } };
 const failure = "process.stderr.write('failed'); process.exitCode = 1;";
@@ -69,6 +71,7 @@ test('retains an exact approved null, the exit failure and the digest before lat
   assert.equal(result.observed, null);
   assert.equal(result.matchedBefore, true);
   assert.deepEqual(result.artifacts, [trace]);
+  assert.deepEqual(result.absent, []);
 });
 
 test('keeps a false observation and leaves absent artifact checks to the caller', async (t) => {
@@ -78,6 +81,26 @@ test('keeps a false observation and leaves absent artifact checks to the caller'
   assert.equal(result.observed, false);
   assert.equal(result.matchedBefore, false);
   assert.deepEqual(result.artifacts, []);
+  assert.deepEqual(result.absent, ['*.log']);
+});
+
+test('reports each glob matched only after exercise and a persistently missing file once', async (t) => {
+  const input = await fixture(t, "fs.writeFileSync(observed, 'false');");
+  const evidenceGlob = ['*.log', 'run.*', 'missing.txt'];
+  const driver = { ...input.driver, evidenceGlob };
+  const { evidenceDir } = input.environment;
+
+  const exercised = await runFeatureExercise({ ...input, driver });
+  await writeFile(join(evidenceDir, 'run.log'), 'late');
+  const final = await requiredArtifacts(evidenceDir, evidenceGlob);
+
+  assert.deepEqual(exercised.reasons, []);
+  assert.deepEqual(artifactFailures(exercised, final), [
+    'Required artifact is absent: missing.txt',
+    'Required artifact was absent after the exercise: *.log',
+    'Required artifact was absent after the exercise: run.*',
+  ]);
+  assert.deepEqual(exercised.absent, evidenceGlob);
 });
 
 test('retains exit 1 and rejects malformed JSON, invalid UTF-8 and unrelated observations', async (t) => {
@@ -134,4 +157,5 @@ test('a scan error preserves the step and observation but disqualifies an approv
   assert.match(result.reasons[1] ?? '', /ENOTDIR/);
   assert.equal(result.matchedBefore, false);
   assert.deepEqual(result.artifacts, []);
+  assert.deepEqual(result.absent, []);
 });
