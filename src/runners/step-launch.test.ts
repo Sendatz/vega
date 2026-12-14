@@ -52,6 +52,29 @@ const launched = launchStep(process.argv[2], process.cwd(), {});
 process.on('exit', () => process.stdout.write(JSON.stringify({ ok: launched.ok })));
 `;
 
+const polluted = `
+import { launchStep } from ${JSON.stringify(new URL('./step-launch.js', import.meta.url).href)};
+const [command, cwd] = process.argv.slice(2);
+Object.defineProperty(Object.prototype, 'INHERITED', { value: 'from Object.prototype', enumerable: true });
+const own = { PATH: process.env.PATH, ORDINARY: 'visible' };
+const env = Object.freeze(Object.assign(Object.create(null), own));
+const launched = launchStep(command, cwd, env);
+if (!launched.ok) throw launched.error;
+const { child } = launched;
+let stdout = '';
+child.stdout.on('data', (chunk) => { stdout += chunk; });
+child.stderr.resume();
+const limit = setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 5000);
+child.on('close', (code) => {
+  clearTimeout(limit);
+  process.stdout.write(JSON.stringify({
+    code,
+    stdout,
+    unchanged: Object.getPrototypeOf(env) === null && JSON.stringify(env) === JSON.stringify(own),
+  }));
+});
+`;
+
 interface Observed {
   code: number | null;
   stdout: string;
@@ -79,6 +102,7 @@ describe('launchStep', () => {
     await writeFile(join(scratch, 'parent.mjs'), parent);
     await writeFile(join(scratch, 'wait.cjs'), 'setTimeout(() => {}, 5000);');
     await writeFile(join(scratch, 'exhausted.mjs'), exhausted);
+    await writeFile(join(scratch, 'polluted.mjs'), polluted);
   });
 
   after(async () => {
@@ -132,6 +156,20 @@ describe('launchStep', () => {
     assert.equal(result.inExplicitDirectory, true);
     assert.equal(result.inParentDirectory, false);
     assert.deepEqual(result.observed.keysAfter, result.observed.keys);
+  });
+
+  test('leaves out a label inherited from Object.prototype', () => {
+    const output = execFileSync(process.execPath, [join(scratch, 'polluted.mjs'), `${node} report.cjs`, scratch], {
+      env: { PATH: process.env['PATH'] ?? '' },
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    const observed = JSON.parse(output) as { code: number | null; stdout: string; unchanged: boolean };
+    assert.equal(observed.code, 0);
+    const child = JSON.parse(observed.stdout) as Reported;
+    assert.equal(child.inherited, null);
+    assert.equal(child.ordinary, 'visible');
+    assert.equal(observed.unchanged, true);
   });
 
   test('starts the step as its own process group leader', async () => {

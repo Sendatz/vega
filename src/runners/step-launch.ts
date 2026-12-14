@@ -8,9 +8,11 @@ export type StepLaunch =
 
 export function launchStep(command: string, cwd: string, env: NodeJS.ProcessEnv): StepLaunch {
   try {
+    const childEnv = { NODE_V8_COVERAGE: undefined, ...env };
+    Object.setPrototypeOf(childEnv, null);
     const child = spawn(command, {
       cwd,
-      env: { NODE_V8_COVERAGE: undefined, ...env },
+      env: childEnv,
       shell: true,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
