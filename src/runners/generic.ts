@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { parseEnv } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { parseFindings } from '../core/finding-parsers.js';
+import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type {
   CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus,
 } from '../types.js';
@@ -11,12 +12,7 @@ import type {
 function trustRequiredMessage(trustFix = 'svega trust approve'): string {
   return `Repository-defined commands require approval. Run: ${trustFix}`;
 }
-const receiptSigningKeys = new Set(['SVEGA_SIGNING_KEY', 'SVEGA_VERIFIER_SIGNING_KEY', 'SVEGA_ROOT_SIGNING_KEY']);
-
-export function withoutReceiptSigningKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(env).filter(([key]) =>
-    !receiptSigningKeys.has(process.platform === 'win32' ? key.toUpperCase() : key)));
-}
+export { withoutReceiptSigningKeys };
 
 interface ShellResult {
   readonly exitCode: number;
