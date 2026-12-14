@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
@@ -215,6 +215,37 @@ test('links inside evidence or in place of it are refused even when the bytes ma
   await rename(join(workdir, 'evidence'), join(root, 'moved'));
   await symlink(join(root, 'moved'), join(workdir, 'evidence'));
   await assert.rejects(featureRecord(evidence, planned), /not a regular file/);
+});
+
+test('a second link outside evidence is refused even when the bytes match', posixOnly, async (t) => {
+  const { root, workdir, evidence } = await fixture(t);
+  const artifact = join(workdir, 'evidence/shots/raw.bin');
+  const outside = join(root, 'outside.bin');
+  await put(root, 'outside.bin', rawBytes);
+
+  await rm(artifact);
+  await copyFile(outside, artifact);
+  assert.deepEqual((await featureRecord(evidence, planned)).artifacts, [{ path: 'shots/raw.bin', bytes: rawBytes }]);
+
+  await rm(artifact);
+  await link(outside, artifact);
+  await assert.rejects(featureRecord(evidence, planned), /artifact has more than one link: shots\/raw\.bin/);
+});
+
+test('a link added while an artifact is read is refused', posixOnly, async (t) => {
+  const { root, workdir, evidence } = await fixture(t);
+  const artifact = join(workdir, 'evidence/shots/raw.bin');
+  const handle = await open(artifact);
+  const prototype: Pick<typeof handle, 'readFile'> = Object.getPrototypeOf(handle);
+  await handle.close();
+  const read = prototype.readFile;
+  t.mock.method(prototype, 'readFile', async function (this: typeof handle) {
+    const bytes = await read.call(this);
+    await link(artifact, join(root, 'late.bin'));
+    return bytes;
+  });
+
+  await assert.rejects(featureRecord(evidence, planned), /artifact has more than one link: shots\/raw\.bin/);
 });
 
 test('a working directory reached through a linked prefix is read', posixOnly, async (t) => {

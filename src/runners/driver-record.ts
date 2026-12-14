@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalValue, type PlannedFeature } from '../core/feature-plan.js';
 import type { FeatureArtifactBytes, FeatureRecord } from '../core/feature-receipt.js';
@@ -14,6 +14,21 @@ function isArtifactPath(path: string): boolean {
     && path.split(/[/\\]/).every((segment) => segment !== '' && segment !== '.' && segment !== '..');
 }
 
+async function readSingleLinkFile(file: string, refusal: string): Promise<Buffer> {
+  const handle = await open(file);
+  try {
+    const requireSingleLink = async (): Promise<void> => {
+      if ((await handle.stat()).nlink !== 1) throw new Error(refusal);
+    };
+    await requireSingleLink();
+    const bytes = await handle.readFile();
+    await requireSingleLink();
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function readArtifacts({ featureId, workdir, artifacts }: FeatureDriverEvidence): Promise<readonly FeatureArtifactBytes[]> {
   if (!workdir) throw new Error(`Feature ${featureId} has no evidence directory.`);
   return Promise.all(artifacts.map(async ({ path, sha256: digest }) => {
@@ -22,7 +37,7 @@ async function readArtifacts({ featureId, workdir, artifacts }: FeatureDriverEvi
     if ((await realpath(file)) !== file || !(await lstat(file)).isFile()) {
       throw new Error(`Feature ${featureId} artifact is not a regular file: ${path}`);
     }
-    const bytes = await readFile(file);
+    const bytes = await readSingleLinkFile(file, `Feature ${featureId} artifact has more than one link: ${path}`);
     if (sha256(bytes) !== digest) throw new Error(`Feature ${featureId} artifact changed after the run: ${path}`);
     return { path, bytes };
   }));
