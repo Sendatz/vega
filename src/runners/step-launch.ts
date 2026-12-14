@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
+import { types } from 'node:util';
 
 export type StepLaunch =
   | { ok: true; child: ChildProcessByStdio<null, Readable, Readable> }
@@ -18,6 +19,9 @@ export function launchStep(command: string, cwd: string, env: NodeJS.ProcessEnv)
     child.on('error', () => undefined);
     return { ok: false, error: new Error('Step launch produced no output streams') };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+    return {
+      ok: false,
+      error: types.isNativeError(error) ? error : new Error('Step launch failed with a non-Error value'),
+    };
   }
 }
