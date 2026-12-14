@@ -9,25 +9,50 @@ const MAX_SPLIT_NAME_LENGTH = 4096;
 const MAX_SPLIT_CROSSING_PROBES = 32;
 const SPEC_LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
 
-interface FoldedLines {
+export interface FoldedLines {
   readonly lines: readonly string[];
   readonly fileLoads: ReadonlySet<number>;
   readonly loadLimits: readonly number[];
 }
 
+export interface CrossingBudget {
+  left: number;
+  readonly spent: Set<string>;
+}
+
+export function crossingBudget(limit = MAX_SPLIT_CROSSING_PROBES): CrossingBudget {
+  return { left: limit, spent: new Set() };
+}
+
+// One crossing probe per distinct span; a span already paid for is free.
+export function spendCrossing(budget: CrossingBudget, start: number, end: number): boolean {
+  const key = `${start}:${end}`;
+  if (budget.spent.has(key)) return true;
+  if (budget.left === 0) return false;
+  budget.left -= 1;
+  budget.spent.add(key);
+  return true;
+}
+
 // Node prints a line feed in a file name as is, so the label of its load can span lines that read
 // like counts or points. Blank each label that names a file and keep where it started.
-export function foldSplitFileLoads(
+export function foldSplitFileLoads(lines: readonly string[], source: ReportLines, namesFile: NamesFile): FoldedLines {
+  return foldSplitLabels(lines, source, namesFile);
+}
+
+// With `refusedUnresolved`, a crossing label whose lookup was refused leaves its later points unresolved.
+export function foldSplitLabels(
   lines: readonly string[],
   source: ReportLines,
   namesFile: NamesFile,
+  budget = crossingBudget(),
+  refusedUnresolved = false,
 ): FoldedLines {
   const folded = [...lines];
   const fileLoads = new Set<number>();
   const closers = specCloserIndexes(lines);
   const surpluses = surplusPointLines(lines, closers);
   const surplus = surpluses.at(-1) ?? 0;
-  let crossingProbes = MAX_SPLIT_CROSSING_PROBES;
   let skippedFrom = lines.length;
   const ruledOut = new Set<string>();
   const aligned = source.lines.length === lines.length;
@@ -44,12 +69,9 @@ export function foldSplitFileLoads(
       } else if (after > start && summarizedPoints(lines, next) !== undefined) break;
       const end = next > after ? SPEC_LABEL_END.exec(line) : null;
       if (end !== null) {
-        if (crossed > 0) {
-          if (crossingProbes === 0) {
-            skippedFrom = Math.min(skippedFrom, next);
-            break;
-          }
-          crossingProbes -= 1;
+        if (crossed > 0 && !spendCrossing(budget, start, next)) {
+          skippedFrom = Math.min(skippedFrom, next);
+          break;
         }
         const name = `${label}\n${end[1] ?? ''}`;
         const printed = printedSpecName(source.rawSpan(start, next));
@@ -59,6 +81,8 @@ export function foldSplitFileLoads(
         } else if (aligned && !namesReportedFile(namesFile, name) && !namesReportedFile(namesFile, printed)) {
           // Node may have loaded the printed bytes rather than the normalized name, so both must be absent.
           ruledOut.add(`${start}:${next}`);
+        } else if (refusedUnresolved && crossed > 0) {
+          skippedFrom = Math.min(skippedFrom, next);
         }
       }
       label = `${label}\n${line}`;

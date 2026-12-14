@@ -31,7 +31,7 @@ function parseNodeCountReports(
   const suiteLine = new RegExp(`^${marker}\\s+suites\\s+(\\d+)\\s*$`);
   const reports: ExecutionReport[] = [];
   let malformed = false;
-  let tap: { planned: boolean; expected?: number; points: number; failing: boolean } | undefined;
+  let tap: { planned: boolean; expected?: number; points: number; failure?: 'pending' | 'confirmed' } | undefined;
   let unfinishedTapFailure = false;
   let draft: TapDraft | undefined;
   let namedPass = false;
@@ -62,7 +62,7 @@ function parseNodeCountReports(
       && tap.expected === (tap.points === 0 ? complete.total : tap.points);
     const plannedTap = tap?.planned === true && (!negative || matchesPlan);
     const tapFailure = plannedTap && negative;
-    unfinishedTapFailure ||= tap !== undefined && (tap.failing || negative) && !tapFailure;
+    unfinishedTapFailure ||= tap !== undefined && (tap.failure === 'confirmed' || negative) && !tapFailure;
     tap = undefined;
     if (tapFailure) reports.push({ format, counts: complete, positiveProof: false });
     else if (framed && (format === 'node-spec' || plannedTap)) {
@@ -94,18 +94,24 @@ function parseNodeCountReports(
         markMalformed();
         draft = undefined;
       } else if (draft !== undefined) finishDraft(index);
-      if (format === 'tap' && line.trimEnd() === TAP_HEADER) {
-        unfinishedTapFailure ||= tap?.failing === true;
+      if (format === 'tap' && /^TAP version \d+\s*$/.test(line)) {
+        unfinishedTapFailure ||= tap?.failure === 'confirmed';
         resetReport();
-        tap = { planned: false, points: 0, failing: false };
+        tap = line.trimEnd() === TAP_HEADER ? { planned: false, points: 0 } : undefined;
       } else if (tap !== undefined) {
         const plan = /^(\d+)\.\.(\d+)\s*$/.exec(line);
         if (plan !== null) {
           tap.planned ||= plan[1] === '1';
           tap.expected = tap.expected === undefined && plan[1] === '1' ? integer(plan[2]) ?? 0 : 0;
-        } else if (/^(?:not )?ok \d+(?:\s|$)/.test(line)) {
+          if (tap.planned && tap.failure === 'pending') tap.failure = 'confirmed';
+        } else if (line.startsWith('Bail out!')) {
+          tap.failure = 'confirmed';
+        } else if (/^(?:not )?ok(?:\s|$)/.test(line)) {
           tap.points += 1;
-          tap.failing ||= /^not ok \d+ - \s*\S/.test(line) && !/\s#\s*(?:SKIP|TODO)\b/i.test(line);
+          if (line.startsWith('not ') && !/\s#\s*(?:SKIP|TODO)\b/i.test(line)) {
+            if (tap.planned || /^not ok(?:\s+\d+)?\s+-\s+\S/.test(line)) tap.failure = 'confirmed';
+            else tap.failure ??= 'pending';
+          }
         }
       }
       if (!framed) continue;
@@ -144,7 +150,7 @@ function parseNodeCountReports(
     if (rawKey === 'todo') finishDraft(index);
   }
   finishDraft(lines.length - 1);
-  return { reports, malformed: (framed && malformed) || unfinishedTapFailure || tap?.failing === true };
+  return { reports, malformed: (framed && malformed) || unfinishedTapFailure || tap?.failure === 'confirmed' };
 }
 
 export function parseNodeReports(output: string, source: ReportLines, namesFile: NamesFile): ParsedReports {

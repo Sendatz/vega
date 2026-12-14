@@ -1,3 +1,4 @@
+import { missionTestBinary } from './mission-exercise.test.fixture.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -93,13 +94,23 @@ async function setup(t: TestContext) {
     assert.ifError(result.error);
     return result;
   };
+  const proof = missionTestBinary(root);
   const manifest = join(root, 'jobs.json');
   const runJobs = (jobs: readonly AgentJobSpec[], ...args: string[]) => {
     writeFileSync(manifest, JSON.stringify(jobs));
     const result = run('job-run', 'run', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
-      '--max-fix-rounds', '0', '--json', ...args);
+      '--max-fix-rounds', '0', '--test-mode', 'unit', '--svega-bin', proof, '--json', ...args);
     assert.ok(result.stdout, result.stderr);
     const report: MissionReport = JSON.parse(result.stdout);
+    for (const { attempts } of report.jobs) {
+      for (const { gate } of attempts) {
+        const test = gate?.checks.find(({ id }) => id === 'test');
+        if (gate?.status !== 'pass') continue;
+        assert.equal(test?.status, 'pass', JSON.stringify(gate));
+        assert.equal(test?.command?.command, proof);
+        assert.match(test?.stdout ?? '', /^ok 1 - Built-in test ran$/m);
+      }
+    }
     return { code: result.status, jobs: report.jobs };
   };
   const jobRun = (jobs: readonly AgentJobSpec[], ...args: string[]) => {
@@ -108,7 +119,7 @@ async function setup(t: TestContext) {
   };
   const reviews = () => readFileSync(log, 'utf8').trim().split('\n');
   const events = () => existsSync(builds) ? readFileSync(builds, 'utf8').trim().split('\n') : [];
-  return { root, repo, git, jobRun, runJobs, reviews, events, run, manifest, cache: env.SVEGA_CACHE_DIR };
+  return { root, repo, git, jobRun, runJobs, reviews, events, run, manifest, proof, cache: env.SVEGA_CACHE_DIR };
 }
 
 function job(id: string, prompt: string, ownedPaths?: readonly string[]): AgentJobSpec {
@@ -234,10 +245,10 @@ test('job-run enforces --max-diff-lines on the actual diff and preserves ownersh
 });
 
 test('mission accepts both run options when the action is implicit', posixOnly, async (t) => {
-  const { run, manifest, events } = await setup(t);
+  const { run, manifest, events, proof } = await setup(t);
   writeFileSync(manifest, JSON.stringify([job('a', 'write=a.txt:5')]));
   const result = run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
-    '--parallel', '2', '--max-diff-lines=5');
+    '--parallel', '2', '--max-diff-lines=5', '--test-mode', 'unit', '--svega-bin', proof);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(events(), ['start a', 'end a']);
 });
