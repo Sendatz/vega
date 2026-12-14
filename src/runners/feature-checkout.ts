@@ -1,5 +1,6 @@
+import { callerSnapshot } from './caller-snapshot.js';
 import { withCandidate } from './candidate.js';
-import { testedTreeChanged, worktreeState } from './feature-tree-state.js';
+import { testedTreeChanged } from './feature-tree-state.js';
 
 interface FeatureCheckoutInput {
   readonly repoRoot: string;
@@ -25,12 +26,12 @@ export async function withFeatureCheckout<T>(
 ): Promise<FeatureCheckoutResult<T>> {
   const { repoRoot, runDir, operation } = input;
   const reasons: string[] = [];
-  const inspectCaller = () => worktreeState(repoRoot).catch((error: unknown) => {
+  const inspectCaller = () => callerSnapshot(repoRoot).catch((error: unknown) => {
     reasons.push(`Could not inspect the target worktree: ${message(error)}`);
   });
   const before = await inspectCaller();
   if (before === undefined) return { kind: 'failed', reasons };
-  if (operation === 'baseline' && before !== '') {
+  if (operation === 'baseline' && !before.clean) {
     return { kind: 'blocked', reason: 'A baseline run needs a clean target worktree; commit or move uncommitted changes first.' };
   }
 
@@ -47,7 +48,9 @@ export async function withFeatureCheckout<T>(
         result = { kind: 'failed', reasons };
       }
       const after = await inspectCaller();
-      if (after !== undefined && after !== before) reasons.push('Driver modified the target worktree.');
+      if (after !== undefined && after.fingerprint !== before.fingerprint) {
+        reasons.push('Driver modified the target worktree.');
+      }
       if (await testedTreeChanged(tree, revision)) reasons.push('Driver modified the target worktree checkout under test.');
     });
   } catch (error) {
