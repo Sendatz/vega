@@ -11,7 +11,7 @@
         "src/core/work.ts",
         "src/core/landing-guard.ts"
       ],
-      "syncedCommitSha": "5bf9b1512c2ca869fb5f5819afcd310c5c5cf9f0"
+      "syncedCommitSha": "2324d92d8e724bd0c2e62e9db1bf35958ccd0e67"
     },
     {
       "id": "upgrade-reconciler",
@@ -48,7 +48,19 @@
         "src/runners/mission.ts",
         "src/core/task-wave-planner.ts"
       ],
-      "syncedCommitSha": "1588f1a2014b88f57fd2fec7a0aec2463de76fcb"
+      "syncedCommitSha": "e77628a25534c399d4b26ee962ea49cd7f279374"
+    },
+    {
+      "id": "step-lifetime",
+      "file": "step-lifetime.qnt",
+      "main": "StepLifetime",
+      "invariant": "safetyInvariant",
+      "witnessTest": "stopFirstWitnessTest",
+      "bounds": "8",
+      "coveredFiles": [
+        "src/runners/feature-step.ts"
+      ],
+      "syncedCommitSha": "f29f0b1df460a525f8ad615d75d9cc6c71abd5d3"
     }
   ]
 }
