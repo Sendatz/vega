@@ -5,14 +5,20 @@ import { namespaceMemberKind } from './architecture-namespace-member.js';
 
 type Kind = ReturnType<typeof namespaceMemberKind>;
 
-function assertKind(expected: Kind, text: string, path = 'Root.Info', fileName = 'subject.ts'): void {
+function assertKind(
+  expected: Kind | readonly [declaration: Kind, assignment: Kind], text: string, path = 'Root.Info', fileName = 'subject.ts',
+): void {
+  const [declaration, assignment] = typeof expected === 'string' ? [expected] : expected;
   for (const setParentNodes of [true, false]) {
     const sourceFile = ts.createSourceFile(
       fileName, `${text}\nimport Current = ${path};`, ts.ScriptTarget.Latest, setParentNodes);
     const current = sourceFile.statements.at(-1);
     assert.ok(current !== undefined && ts.isImportEqualsDeclaration(current));
     assert.ok(!ts.isExternalModuleReference(current.moduleReference));
-    assert.equal(namespaceMemberKind(sourceFile, current.moduleReference), expected, `${path} in ${text}`);
+    assert.equal(namespaceMemberKind(sourceFile, current.moduleReference), declaration, `${path} in ${text}`);
+    if (assignment !== undefined) {
+      assert.equal(namespaceMemberKind(sourceFile, current.moduleReference, 'assignment'), assignment, `assign ${path} in ${text}`);
+    }
   }
 }
 
@@ -83,6 +89,26 @@ test('ambient declarations and declaration files are erased', () => {
   assertKind('erased', 'declare namespace Root { namespace Deep { enum Info { A } } }', 'Root.Deep.Info');
   assertKind('erased', 'namespace Root { export class Info {} }', 'Root.Info', 'subject.d.ts');
   assertKind('unknown', 'declare namespace Root { class Info {} export {}; }');
+});
+
+test('an alias can assign an ambient value even when its declaration emits nothing', () => {
+  assertKind(['erased', 'value'], 'declare namespace Intl { class DateTimeFormat {} }', 'Intl.DateTimeFormat');
+  for (const member of ['const Info: number;', 'function Info(): void;', 'enum Info { A }', 'namespace Info { class T {} }']) {
+    assertKind(['erased', 'value'], `declare namespace Root { ${member} }`);
+  }
+  assertKind(['erased', 'erased'], 'declare namespace Root { class Info {} }', 'Root.Info', 'subject.d.ts');
+});
+
+test('assignment follows ambient aliases and selects only the named member across merges', () => {
+  const alias = 'declare namespace Root { export import Info = A.T; }';
+  const shape = 'declare namespace A { interface T {} }';
+  assertKind(['erased', 'value'], `${shape} declare namespace A { const T: number; } ${alias}`);
+  assertKind(['erased', 'erased'], `${shape} declare namespace A { class Other {} } ${alias}`);
+  for (const member of ['type T = number;', 'const enum T { A }', 'namespace T { interface Shape {} }']) {
+    assertKind(['erased', 'erased'], `declare namespace A { ${member} } ${alias}`);
+  }
+  assertKind(['unknown', 'unknown'], `declare namespace A { class T {} } declare namespace Root { namespace A {} } ${alias}`);
+  assertKind(['unknown', 'unknown'], alias);
 });
 
 test('missing, hidden, external and unqualified paths are unknown', () => {

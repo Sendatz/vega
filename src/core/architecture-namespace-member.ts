@@ -127,9 +127,13 @@ function statementKind({ node, ambient }: Declaration, alias?: Alias): MemberKin
   return 'unknown';
 }
 
-export function namespaceMemberKind(sourceFile: ts.SourceFile, reference: ts.EntityName): MemberKind {
+export function namespaceMemberKind(
+  sourceFile: ts.SourceFile, reference: ts.EntityName, mode: 'declaration' | 'assignment' = 'declaration',
+): MemberKind {
   if (!ts.isQualifiedName(reference)) return 'unknown';
   const found = resolve(sourceFile, reference, new Set());
   if (found.length === 0) return 'unknown';
-  return combine(found.map((target) => target === 'unknown' ? target : statementKind(target, target.alias)));
+  const assigning = mode === 'assignment' && !sourceFile.isDeclarationFile;
+  return combine(found.map((target) =>
+    target === 'unknown' ? target : statementKind(target, assigning ? 'assignment' : target.alias)));
 }
