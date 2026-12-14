@@ -1,5 +1,6 @@
 import ts from 'typescript';
 import { hasModifier } from './architecture-local-type.js';
+import { namespaceMemberKind } from './architecture-namespace-member.js';
 import { bindingNames, namesCompetingWithTypes } from './architecture-value-names.js';
 
 function isLocalBinding(namespace: ts.ModuleDeclaration): namespace is ts.ModuleDeclaration & { name: ts.Identifier } {
@@ -66,13 +67,22 @@ function declaredNames(statement: ts.Statement, sourceFile: ts.SourceFile): stri
 }
 
 export function erasedNamespaceNames(sourceFile: ts.SourceFile): ReadonlySet<string> {
-  const erased = sourceFile.statements.flatMap((statement) =>
-    sourceFile.isDeclarationFile || isErased(statement) ? declaredNames(statement, sourceFile) : []);
+  const erased: string[] = [];
+  const values: ts.Statement[] = [];
+  for (const statement of sourceFile.statements) {
+    if (ts.isImportEqualsDeclaration(statement) && ts.isQualifiedName(statement.moduleReference)
+      && namespaceMemberKind(sourceFile, statement.moduleReference, 'assignment') === 'erased') {
+      erased.push(statement.name.text);
+    } else if (sourceFile.isDeclarationFile || isErased(statement)) {
+      erased.push(...declaredNames(statement, sourceFile));
+    } else {
+      values.push(statement);
+    }
+  }
   if (erased.length === 0 || sourceFile.isDeclarationFile) return new Set(erased);
   const valueNames = new Set([
     ...sourceFile.statements.flatMap(valueImportNames),
-    ...namesCompetingWithTypes(ts.factory.updateSourceFile(
-      sourceFile, sourceFile.statements.filter((statement) => !isErased(statement)))),
+    ...namesCompetingWithTypes(ts.factory.updateSourceFile(sourceFile, values)),
   ]);
   return new Set(erased.filter((name) => !valueNames.has(name)));
 }
