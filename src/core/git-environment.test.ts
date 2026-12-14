@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
+
+import { ensureDir, resolveCacheRoot } from './cache.js';
 
 const reserved = [
   'SVEGA_SIGNING_KEY', 'SVEGA_VERIFIER_SIGNING_KEY', 'SVEGA_ROOT_SIGNING_KEY',
@@ -11,8 +12,10 @@ const reserved = [
 ];
 const preserved = ['SVEGA_FIXTURE_MARKER', 'UNRELATED_MARKER', 'GIT_AUTHOR_NAME', 'GIT_OPTIONAL_LOCKS', 'PATH'];
 
-test('Git subprocesses receive no signing key or observation oracle', { skip: process.platform === 'win32' }, (t) => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-git-environment-')));
+test('Git subprocesses receive no signing key or observation oracle', { skip: process.platform === 'win32' }, async (t) => {
+  const parent = join(resolveCacheRoot(), 'test-tmp');
+  await ensureDir(parent);
+  const root = realpathSync(mkdtempSync(join(parent, 'git-environment-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'git'), `#!/bin/sh
 ${reserved.map((name) => `echo "${name}=\${${name}+present}"`).join('\n')}
