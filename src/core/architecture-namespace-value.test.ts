@@ -17,9 +17,10 @@ function innermostNamespace(node: ts.Node): ts.ModuleDeclaration | undefined {
 }
 
 function hasValue(text: string, fileName?: string): boolean {
-  const namespace = innermostNamespace(parse(text, fileName));
+  const sourceFile = parse(text, fileName);
+  const namespace = innermostNamespace(sourceFile);
   assert.ok(namespace !== undefined);
-  return namespaceHasValue(namespace);
+  return namespaceHasValue(namespace, sourceFile);
 }
 
 const valueless = [
@@ -174,10 +175,18 @@ function erasedWithoutParents(text: string, fileName?: string): string[] {
   return [...erasedNamespaceNames(parseWithoutParents(text, fileName))].sort();
 }
 
-function topLevelHasValueWithoutParents(text: string): boolean {
-  const namespace = parseWithoutParents(text).statements.find(ts.isModuleDeclaration);
+function topLevelHasValueWithoutParents(text: string, fileName?: string): boolean {
+  const sourceFile = parseWithoutParents(text, fileName);
+  const namespace = sourceFile.statements.find(ts.isModuleDeclaration);
   assert.ok(namespace !== undefined);
-  return namespaceHasValue(namespace);
+  return namespaceHasValue(namespace, sourceFile);
+}
+
+function hasValueWithoutParents(text: string, fileName?: string): boolean {
+  const sourceFile = parseWithoutParents(text, fileName);
+  const namespace = innermostNamespace(sourceFile);
+  assert.ok(namespace !== undefined);
+  return namespaceHasValue(namespace, sourceFile);
 }
 
 test('a source without parent links classifies erased and runtime namespaces', () => {
@@ -237,5 +246,43 @@ test('an empty statement does not hide a value or an executable statement', () =
   for (const text of texts) {
     assert.deepEqual(erased(text), [], text);
     assert.deepEqual(erasedWithoutParents(text), [], text);
+  }
+});
+
+test('a declaration file without parent links denies a value to one declaration', () => {
+  for (const fileName of ['subject.d.ts', 'subject.d.mts', 'subject.d.cts']) {
+    const text = 'export namespace X { export const a: number; }';
+    assert.equal(topLevelHasValueWithoutParents(text, fileName), false, fileName);
+    assert.equal(hasValueWithoutParents('export declare namespace X { namespace Y { const a: number; } }', fileName), false, fileName);
+  }
+});
+
+const nestedAmbient = [
+  'declare namespace A { namespace B { const a: number; } }',
+  'export declare namespace A { namespace B { export const a = 1; } }',
+  'declare namespace A { export namespace B { export namespace C { const a: number; } } }',
+  'declare namespace A.B { const a: number; }',
+  'declare namespace A { namespace B.C { const a: number; } }',
+  'declare global { namespace B { const a: number; } }',
+  "declare module 'x' { namespace B { const a: number; } }",
+  'namespace A { export declare namespace B { namespace C { const a: number; } } }',
+];
+
+const nestedValue = [
+  'namespace A { export namespace B { export const a = 1; } }',
+  'namespace A.B { export const a = 1; }',
+  'namespace A { export namespace B.C { export const a = 1; } }',
+  'declare namespace Z { const a: number; }\nnamespace A { export namespace B { export const a = 1; } }',
+  'namespace A { export declare const z: number; export namespace B { export const a = 1; } }',
+];
+
+test('one nested declaration inherits an outer declare with or without parent links', () => {
+  for (const text of nestedAmbient) {
+    assert.equal(hasValue(text), false, text);
+    assert.equal(hasValueWithoutParents(text), false, text);
+  }
+  for (const text of nestedValue) {
+    assert.equal(hasValue(text), true, text);
+    assert.equal(hasValueWithoutParents(text), true, text);
   }
 });
