@@ -166,7 +166,15 @@ test('mission finalization records the run and changed files before removing eac
     assert.ok(job);
     await writeFile(join(job.worktreePath, `${verdict}.config.ts`), 'export {};\n');
     const key = { cacheRoot, runId: run.runId, jobId: job.jobId };
-    if (verdict === 'approve') await runMissionGate({ ...key, gateVerifier: async () => ({ passed: true }) });
+    if (verdict === 'approve') await runMissionGate({
+      ...key, gateVerifier: async () => ({
+        passed: true,
+        checks: [{
+          tool: 'node-test', mode: 'diff-files', status: 'pass', execution: 'success',
+          durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --test',
+        }],
+      }),
+    });
     await finalizeMissionJob({
       ...key, verdict, summary: 'Test outcome', onTrailEvent: (entry) => appendOutcomeTrail(outcomeDir, entry),
     });

@@ -1,3 +1,4 @@
+import { missionTestBinary } from './mission-exercise.test.fixture.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -260,7 +261,7 @@ test('verdict record imports an approved mission without re-entering its evidenc
   const baseSha = main.commit('parent.txt', 'Parent\n', 'Stack parent');
   const jobId = 'mission-proof';
   const prepared = main.json(['mission', 'prepare', '--prompt', 'Add the result', '--job-id', jobId,
-    '--builder', 'claude', '--verifier', 'codex']);
+    '--test-mode', 'unit', '--builder', 'claude', '--verifier', 'codex']);
   assert.ok(prepared && typeof prepared === 'object' && 'runId' in prepared && typeof prepared.runId === 'string'
     && 'jobs' in prepared && Array.isArray(prepared.jobs));
   const { runId } = prepared;
@@ -269,8 +270,9 @@ test('verdict record imports an approved mission without re-entering its evidenc
     && 'branchName' in job && typeof job.branchName === 'string');
 
   writeFileSync(join(job.worktreePath, 'result.txt'), 'Verified result\n');
-  const gate = main.json(['mission', 'gate', runId, jobId]);
-  assert.partialDeepStrictEqual(gate, { status: 'pass', checks: [{ id: 'check', status: 'pass' }] });
+  const gate = main.json(['mission', 'gate', runId, jobId,
+    '--svega-bin', missionTestBinary(main.root, 'result.txt', 'Verified result\n')]);
+  assert.partialDeepStrictEqual(gate, { status: 'pass', checks: [{ id: 'check', status: 'pass' }, { id: 'test', status: 'pass' }] });
   assert.ok(gate && typeof gate === 'object' && 'treeSha' in gate && typeof gate.treeSha === 'string');
   const importVerdict = ['verdict', 'record', '--from-mission', runId, '--job-id', jobId, '--pr', '77'];
   const unfinalized = main.cli(...importVerdict);
@@ -301,7 +303,7 @@ test('verdict record imports an approved mission without re-entering its evidenc
   assert.partialDeepStrictEqual(record, {
     prRef: '77', ownerId: 'claude', verifierId: 'codex', baseSha, headSha, decision: 'pass', summary,
     runId: `mission:${runId}:${jobId}`,
-    gateSummary: 'Passed checks: check', liveEvidence: [`mission:${runId}/${jobId}`, `tree:${gate.treeSha}`, 'gate:check'],
+    gateSummary: 'Passed checks: check, test', liveEvidence: [`mission:${runId}/${jobId}`, `tree:${gate.treeSha}`, 'gate:check', 'gate:test'],
   });
   assert.deepEqual(main.json(['verdict', 'list']), [record]);
 
