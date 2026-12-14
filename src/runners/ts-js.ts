@@ -33,6 +33,16 @@ function resolveEntrypoint(require: NodeJS.Require, entrypoint: string): string 
   }
 }
 
+function resolveDepcruise(require: NodeJS.Require): string | undefined {
+  for (const directory of require.resolve.paths('dependency-cruiser') ?? []) {
+    for (const name of ['dependency-cruise.mjs', 'dependency-cruiser.mjs']) {
+      const path = join(directory, 'dependency-cruiser', 'bin', name);
+      if (statSync(path, { throwIfNoEntry: false })?.isFile()) return require.resolve(path);
+    }
+  }
+  return undefined;
+}
+
 function isIgnoredPath(path: string): boolean {
   return path.split(sep).some((name) => name === '.git' || name === 'node_modules');
 }
@@ -277,12 +287,7 @@ export async function runTsJsDepcruise(options: TsJsCheckOptions): Promise<RawCh
       throw new Error(`${config} requires repository trust. Review the repository and run svega trust approve.`);
     }
     const requireTarget = createRequire(join(root, 'package.json'));
-    const legacyEntrypoint = 'dependency-cruiser/bin/dependency-cruise.mjs';
-    const renamedEntrypoint = 'dependency-cruiser/bin/dependency-cruiser.mjs';
-    const depcruise = resolveEntrypoint(requireTarget, legacyEntrypoint)
-      ?? resolveEntrypoint(requireTarget, renamedEntrypoint)
-      ?? resolveEntrypoint(requireSvega, legacyEntrypoint)
-      ?? resolveEntrypoint(requireSvega, renamedEntrypoint);
+    const depcruise = resolveDepcruise(requireTarget) ?? resolveDepcruise(requireSvega);
     if (depcruise === undefined) throw new Error('dependency-cruiser was not found.');
     const targets = workspaceDirectories(root, [...options.profile.workspaceRoots, 'src']);
     const args = [depcruise, '--config', config, '--output-type', 'json', '--no-cache', '--',

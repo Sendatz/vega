@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { resolveCachePaths } from '../core/cache.js';
+import { resolveCachePaths, resolveCacheRoot } from '../core/cache.js';
 import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
 import { applyRatchet, buildBaselineSnapshot } from '../core/ratchet.js';
@@ -361,6 +361,50 @@ test('off policy returns immediately without reading the worktree', async (conte
   assert.equal(result.error, undefined);
   assert.deepEqual(result.findings, []);
   assert.deepEqual(result.skip, { kind: 'disabled', reason: 'policy preset is off' });
+});
+
+async function selectedCruiser(
+  context: TestContext,
+  parentStems: readonly string[],
+  childStems: readonly string[],
+): Promise<string | undefined> {
+  await mkdir(resolveCacheRoot(), { recursive: true });
+  const parent = await mkdtemp(join(resolveCacheRoot(), 'svega-cruiser-lookup-'));
+  context.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, 'child');
+  await put(root, '.dependency-cruiser.cjs', 'module.exports = {};');
+  for (const [directory, owner, stems] of [[parent, 'parent', parentStems], [root, 'child', childStems]] as const) {
+    for (const stem of stems) {
+      const report = { modules: [{ source: 'app.js', dependencies: [{
+        resolved: 'shared.js', rules: [{ name: `${owner}:${stem}`, severity: 'error' }],
+      }] }] };
+      await put(directory, 'node_modules/dependency-cruiser/package.json', '{"exports": {}}');
+      await put(directory, `node_modules/dependency-cruiser/bin/${stem}.mjs`,
+        `process.stdout.write(${JSON.stringify(JSON.stringify(report))}); process.exitCode = 1;`);
+    }
+  }
+  const options = await fixture(context);
+  const result = await runTsJsDepcruise({
+    ...options, profile: { ...options.profile, worktreeRoot: root }, trustStatus: 'trusted',
+  });
+  assert.equal(result?.error, undefined);
+  return result?.findings[0]?.ruleId;
+}
+
+test('dependency-cruiser prefers a nested v18 executable over a parent v17 one', async (context) => {
+  assert.equal(await selectedCruiser(context, ['dependency-cruise'], ['dependency-cruiser']), 'child:dependency-cruiser');
+});
+
+test('dependency-cruiser prefers a nested v17 executable over a parent v18 one', async (context) => {
+  assert.equal(await selectedCruiser(context, ['dependency-cruiser'], ['dependency-cruise']), 'child:dependency-cruise');
+});
+
+test('dependency-cruiser prefers the v17 executable when one package has both', async (context) => {
+  assert.equal(await selectedCruiser(context, [], ['dependency-cruiser', 'dependency-cruise']), 'child:dependency-cruise');
+});
+
+test('dependency-cruiser uses an ancestor installation when the target has none', async (context) => {
+  assert.equal(await selectedCruiser(context, ['dependency-cruiser'], []), 'parent:dependency-cruiser');
 });
 
 test('static checks omit unavailable dependency-cruiser and audit explicit target files', async (context) => {
