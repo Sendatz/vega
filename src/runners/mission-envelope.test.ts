@@ -19,6 +19,10 @@ const rows: readonly (readonly [string, VegaReport, string, number, MissionEnvel
   ['E12 mode before status', { ...pass, mode: 'x', status: 'fail' }, 'unit', 0, { ok: false, reason: 'mode' }],
   ['E13 empty streams are returned unchanged', { ...pass, stdout: '', stderr: '' }, 'unit', 0, { ok: true, stdout: '', stderr: '' }],
   ['E14 empty expected mode matches an empty mode', { ...pass, mode: '' }, '', 0, { ok: true, stdout: 'OUT', stderr: 'ERR' }],
+  ['E15 report exit -1', { ...pass, exitCode: -1 }, 'unit', 0, { ok: false, reason: 'report-exit' }],
+  ['E16 mode with trailing space', { ...pass, mode: 'unit ' }, 'unit', 0, { ok: false, reason: 'mode' }],
+  ['E17 status with leading space', { ...pass, status: ' pass' }, 'unit', 0, { ok: false, reason: 'status' }],
+  ['E18 stream whitespace kept', { ...pass, stdout: ' OUT\n', stderr: '\tERR ' }, 'unit', 0, { ok: true, stdout: ' OUT\n', stderr: '\tERR ' }],
 ];
 for (const [name, report, mode, exitCode, expected] of rows) {
   test(name, () => assert.deepEqual(checkMissionEnvelope(report, mode, exitCode), expected));
