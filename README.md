@@ -296,6 +296,7 @@ Vega does not execute repository-local executable configs, custom check commands
 
 - [Architecture overview](docs/architecture/inverted-pyramid-redesign.md)
 - [Architecture analysis contributor guide](docs/architecture/analysis.md)
+- [Compare agents on routine changes and replay past defects](docs/architecture/verified-changes.md)
 - [Security policy and vulnerability reporting](SECURITY.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
