@@ -44,7 +44,11 @@ export function decodeCallerRecords(raw: string): CallerRecords {
     } else if (record.startsWith('# branch.head ')) {
       if (branch !== undefined) throw new Error('Duplicate Git branch head');
       branch = record.slice('# branch.head '.length);
-      if (!branch || /[\x00-\x20\x7f\ufffd]/.test(branch)) throw new Error('Invalid Git branch head');
+      if (
+        /[\x00-\x20\x7f\ufffd~^:?*\[\\]/.test(branch) ||
+        branch.includes('..') || branch.includes('@{') || branch.endsWith('.') ||
+        branch.split('/').some((part) => !part || part.startsWith('.') || part.endsWith('.lock'))
+      ) throw new Error('Invalid Git branch head');
     } else if (/^# branch\.(?:upstream [^\x00-\x20]+|ab \+(?:\d+|\?) -(?:\d+|\?))$/.test(record)) {
       continue;
     } else {

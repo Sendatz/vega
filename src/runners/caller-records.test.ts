@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -103,7 +103,25 @@ test('refuses incomplete, duplicate or malformed branch identity and missing del
   for (const raw of [
     '', head, branch, headers + head, headers + branch, headers.slice(0, -1), headers + '? path',
     '# branch.oid bad\0' + branch, head + '# branch.head \0', head + '# branch.head two words\0',
+    head + '# branch.head bad\ufffdname\0',
   ]) assert.throws(() => decodeCallerRecords(raw), JSON.stringify(raw));
+});
+
+test('accepts branch names exactly as Git checks refs/heads and preserves their spelling', () => {
+  for (const name of [
+    'a//b', 'a/b', '/a', 'a/', '.a', 'a/.b', 'a./b', 'a/b.', 'a.lock/b', 'a/b.lock', 'a.locked/b',
+    'a..b', 'a@{b', '@', 'a@b', '-a', "user's+topic", '開発/機能', 'a]b',
+    'a b', 'a\x01b', 'a\tb', 'a\nb', 'a\x1fb', 'a\x7fb', 'a~b', 'a^b', 'a:b', 'a?b', 'a*b', 'a[b', 'a\\b',
+  ]) {
+    const { status } = spawnSync('git', ['check-ref-format', 'refs/heads/' + name]);
+    const decode = () => decodeCallerRecords(head + '# branch.head ' + name + '\0');
+    if (status === 0) {
+      assert.equal(decode().branch, name);
+    } else {
+      assert.equal(status, 1, name);
+      assert.throws(decode, JSON.stringify(name));
+    }
+  }
 });
 
 test('refuses malformed fields and unsupported status records', () => {
