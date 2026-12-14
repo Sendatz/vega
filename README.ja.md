@@ -126,6 +126,40 @@ svega pack export-shared search-app --to team --match-repo example/search-app
 
 ---
 
+## 繰り返す修正を見つける
+
+修正内容は、コミットメッセージの最後の段落に `Invariant`・`Feature`・`Repro` トレーラーを付けて記録します。
+
+```text
+fix(invoices): store refund totals in cents
+
+Invariant: invoice.minor-units
+Feature: invoicing
+Repro: test/refund-total.test.ts
+```
+
+次のコマンドで、2 回以上起きた原因を一覧にします。Vega は直近の Git コミット（既定は 100 件、`--lookback` で変更）と、失敗または差し戻しになった実行履歴を読み取ります。
+
+```sh
+svega pack find-recurring-issues --min-occurrences 2 --json
+```
+
+`Invariant` が同じ修正は、ディレクトリが違っても 1 つの原因にまとまります。その中で `Repro` が同じ記録は 1 件と数えます。`Repro` は文字列として比較するだけで、Vega が実行することはありません。
+
+`causes[].coverage` の `totalOccurrences` は重複をまとめた後の件数です。`representedOccurrences` は過去の事例で試せるルールを適用できた件数で、残りの参照元が `uncoveredRefs` に並びます。このルールは、`db/migrations/` 配下の修正やメッセージに書かれた破壊的なコマンドといった機械的なパターンから作られます。`representedOccurrences` に含まれていても、ルールが検出できたとは限りません。
+
+| `causes[].replay.verdict` | 意味 |
+| --- | --- |
+| `caught` | ルールが過去の違反を 1 件以上検出して見逃しがなく、正しいとみなした近くの追跡ファイル（1 件以上）をすべて許可しました。すべての件が確認対象に含まれています。 |
+| `false-positive` | ルールがそのような正しいとみなしたファイルに一致しました。使う前に対象を絞ってください。 |
+| `inconclusive` | 判定する材料が足りません。過去の事例で試せるルールがない場合や、確認対象外の件がある場合などです。理由は `replay.reason` を確認してください。 |
+
+過去の違反にルールが一致しなかった場合は `missed` になります。`caught` であっても経験則による結果（`replay.basis` は `tracked-neighbor-heuristic`）であり、再発しないことの証明ではありません。このコマンドは結果を報告するだけで、ルールは追加しません。
+
+`Invariant` のない修正も、機械的なパターンに当てはまるか同じディレクトリに集まれば表示されます。ディレクトリでまとめたものは `basis: "directory-fallback"`、`confidence: "low"` になります。`Repro` と `Feature` は使わず、過去の事例で試せるルールもないため `inconclusive` のままです。原因が同じと確定したものではなく、調査の手がかりとして扱ってください。
+
+---
+
 ## 不具合修正を追跡する
 
 `svega task` は、実行結果・チェック結果・別の担当者による確認結果・Git/PR の状態をもとにタスクの進捗を記録します。
