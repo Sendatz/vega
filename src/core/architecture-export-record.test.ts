@@ -147,7 +147,7 @@ test('a directly exported interface or type alias is marked type-only', () => {
 
 test('runtime declarations carry no type-only marker', () => {
   const exports = declared(
-    'export const a = 1;\nexport function b() {}\nexport class C {}\nexport enum D {}\nexport namespace E {}',
+    'export const a = 1;\nexport function b() {}\nexport class C {}\nexport enum D {}\nexport namespace E { export const e = 1; }',
   );
   assert.deepEqual([...exports.keys()], ['a', 'b', 'C', 'D', 'E']);
   for (const entry of exports.values()) assert.equal('typeOnly' in entry, false, entry.name);
