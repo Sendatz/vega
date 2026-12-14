@@ -36,6 +36,19 @@
         "src/core/automation-hold.ts"
       ],
       "syncedCommitSha": "eb596c05f438cefda90af7da2ac9bd49658e60e6"
+    },
+    {
+      "id": "mission-scheduling",
+      "file": "mission-scheduling.qnt",
+      "main": "MissionScheduling",
+      "invariant": "safetyInvariant",
+      "witnessTest": "allPassedWitnessTest",
+      "bounds": "8",
+      "coveredFiles": [
+        "src/runners/mission.ts",
+        "src/core/task-wave-planner.ts"
+      ],
+      "syncedCommitSha": "1588f1a2014b88f57fd2fec7a0aec2463de76fcb"
     }
   ]
 }
