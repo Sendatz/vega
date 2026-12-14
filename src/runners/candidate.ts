@@ -82,7 +82,7 @@ async function isAncestor(cwd: string, env: NodeJS.ProcessEnv, ancestor: string,
 
 export async function localCommit(repoRoot: string, sha: string, parent: '' | '^1' = ''): Promise<string | undefined> {
   if (!fullOid.test(sha)) return undefined;
-  const env = sourceEnvironment();
+  const env = { ...sourceEnvironment(), GIT_GRAFT_FILE: '/dev/null' };
   const commitOf = (revision: string) => git(repoRoot, env, ['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`])
     .then((output) => output.trim(), () => undefined);
   if (await commitOf(sha) !== sha) return undefined;

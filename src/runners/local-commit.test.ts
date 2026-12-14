@@ -10,11 +10,14 @@ import { localCommit } from './candidate.js';
 
 type ObjectFormat = 'sha1' | 'sha256';
 
-const fixtureEnvironment = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+function fixtureEnvironment(): NodeJS.ProcessEnv {
+  const inherited = Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'));
+  return { ...Object.fromEntries(inherited), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+}
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
-    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...fixtureEnvironment },
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: fixtureEnvironment(),
   }).trim();
 }
 
@@ -126,6 +129,31 @@ for (const [objectFormat, length] of [['sha1', 40], ['sha256', 64]] as const) {
       assert.equal(await localCommit(remote, object), undefined, revision);
       assert.equal(await localCommit(remote, object, '^1'), undefined, revision);
     }
+  });
+}
+
+for (const objectFormat of ['sha1', 'sha256'] as const) {
+  test(`returns the literal first parent of a ${objectFormat} merge that a legacy graft rearranges`, async (t) => {
+    const { remote, initial, merge } = await fixture(t, objectFormat);
+    const landed = await merge();
+    const feature = git(remote, 'rev-parse', 'feature');
+    await mkdir(join(remote, '.git', 'info'), { recursive: true });
+    await writeFile(join(remote, '.git', 'info', 'grafts'), `${landed} ${feature} ${initial}\n`);
+    assert.equal(git(remote, 'rev-parse', `${landed}^1`), feature);
+    const before = await state(remote);
+    assert.equal(await localCommit(remote, landed), landed);
+    assert.equal(await localCommit(remote, landed, '^1'), initial);
+    assert.equal(await state(remote), before);
+  });
+
+  test(`keeps a ${objectFormat} shallow boundary whose parent objects are present`, async (t) => {
+    const { remote, initial, merge } = await fixture(t, objectFormat);
+    const landed = await merge();
+    await writeFile(join(remote, '.git', 'shallow'), `${landed}\n`);
+    await mkdir(join(remote, '.git', 'info'), { recursive: true });
+    await writeFile(join(remote, '.git', 'info', 'grafts'), `${landed} ${initial}\n`);
+    assert.equal(await localCommit(remote, landed), landed);
+    assert.equal(await localCommit(remote, landed, '^1'), undefined);
   });
 }
 
