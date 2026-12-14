@@ -64,3 +64,23 @@ test('unresolved and external aliases keep their existing runtime supply', () =>
 test('a bare export import of an interface does not add a named replacement', () => {
   assertSupplies(`${root} export ${alias}`, 'Current', { runtime: false, type: false });
 });
+
+test('a bare export import of a local class supplies its type and value through a barrel', () => {
+  assertSupplies(`${root} export import Current = Root.Model;`, 'Current', valueAndType);
+});
+
+test('a bare alias requires an exported, qualified namespace value for a named replacement', () => {
+  for (const source of [
+    `${root} import Current = Root.Model;`,
+    `${root} export import type Current = Root.Model;`,
+    `${root} export import Current = Root;`,
+    `${intl} export import Current = Intl.DateTimeFormat;`,
+    `${root} export import Current = Root.Missing;`,
+    `${root} export import Current = Unknown.Model;`,
+    'namespace Root { export interface Model {} } export import Current = Root.Model;',
+    'namespace Root { class Model {} } export import Current = Root.Model;',
+    "export import Current = require('./external.js');",
+  ]) {
+    assertSupplies(source, 'Current', { runtime: false, type: false });
+  }
+});
