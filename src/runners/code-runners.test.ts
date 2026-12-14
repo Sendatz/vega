@@ -291,6 +291,21 @@ process.exitCode = 1;
   assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['app.js', 'layers']]);
 });
 
+test('dependency-cruiser runs a target that only installs the renamed v18 executable', async (context) => {
+  const options = await fixture(context);
+  const root = options.profile.worktreeRoot;
+  await put(root, '.dependency-cruiser.cjs', 'module.exports = {};');
+  await put(root, 'node_modules/dependency-cruiser/package.json', '{"exports": {}}');
+  await put(root, 'node_modules/dependency-cruiser/bin/dependency-cruiser.mjs', `
+process.stdout.write('{"modules":[{"source":"renamed-app.js","dependencies":[{"resolved":"shared.js","rules":[{"name":"renamed-boundary","severity":"error"}]}]}]}');
+process.exitCode = 1;
+`);
+  const result = await runTsJsDepcruise({ ...options, trustStatus: 'trusted' });
+  assert.ok(result);
+  assert.equal(result.error, undefined);
+  assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['renamed-app.js', 'renamed-boundary']]);
+});
+
 test('strict policy scans configured workspace directories for both rules', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
