@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { TestExecutionFormat } from '../types.js';
+import { parseFrameworkReports } from './framework-reports.js';
+import type { ExecutionReport, ParsedReports } from './report-decision.js';
+
+function report(
+  format: TestExecutionFormat,
+  total: number,
+  passed: number,
+  failed: number,
+  skipped: number,
+  cancelled: number,
+): ExecutionReport {
+  return { format, counts: { total, passed, failed, skipped, cancelled }, positiveProof: true };
+}
+
+function assertParses(rows: readonly (readonly [string, ExecutionReport])[]): void {
+  for (const [line, expected] of rows) {
+    assert.deepEqual(parseFrameworkReports(`${line}\n`), { reports: [expected], malformed: false }, line);
+  }
+}
+
+function assertAll(lines: readonly string[], expected: ParsedReports): void {
+  for (const line of lines) {
+    assert.deepEqual(parseFrameworkReports(`${line}\n`), expected, line);
+  }
+}
+
+test('reads passing, failing, and skipped Jest and Vitest summaries', () => {
+  assertParses([
+    ['Tests:       1 passed, 1 total', report('jest', 1, 1, 0, 0, 0)],
+    ['Tests:       1 skipped, 1 total', report('jest', 1, 0, 0, 1, 0)],
+    ['Tests:       1 failed, 1 passed, 2 total', report('jest', 2, 1, 1, 0, 0)],
+    ['      Tests  1 passed (1)', report('vitest', 1, 1, 0, 0, 0)],
+    ['      Tests  1 skipped (1)', report('vitest', 1, 0, 0, 1, 0)],
+    ['      Tests  1 failed | 1 passed (2)', report('vitest', 2, 1, 1, 0, 0)],
+  ]);
+});
+
+test('counts todo tests as skipped and keeps cancelled tests separate', () => {
+  assertParses([
+    ['Tests:       1 skipped, 2 todo, 3 passed, 6 total', report('jest', 6, 3, 0, 3, 0)],
+    ['      Tests  1 passed | 1 skipped | 2 todo (4)', report('vitest', 4, 1, 0, 3, 0)],
+    ['Tests:       1 cancelled, 1 passed, 2 total', report('jest', 2, 1, 0, 0, 1)],
+    ['      Tests  2 cancelled (2)', report('vitest', 2, 0, 0, 0, 2)],
+  ]);
+});
+
+test('reads zero-test summaries that state a zero count', () => {
+  assertParses([
+    ['Tests:       0 total', report('jest', 0, 0, 0, 0, 0)],
+    ['      Tests  0 passed (0)', report('vitest', 0, 0, 0, 0, 0)],
+  ]);
+  assertAll(['      Tests  (0)'], { reports: [], malformed: true });
+  assertAll(['      Tests  no tests'], { reports: [], malformed: false });
+});
+
+test('flags incomplete, contradictory, or unsupported summaries as malformed', () => {
+  assertAll([
+    'Tests:       1 passed',
+    'Tests:       2 passed, 1 total',
+    'Tests:       1 passed, 1 passed, 2 total',
+    'Tests:       1 passed, 1 total, 1 total',
+    'Tests:       1 passed, 1 total, 1 flaky',
+    '      Tests  1 passed',
+    '      Tests  1 passed | 1 skipped (1)',
+    '      Tests  1 passed | 1 passed (2)',
+    '      Tests  1 passed | 1 total (1)',
+    '      Tests  1 flaky | 1 passed (2)',
+    'Tests:       9007199254740993 passed, 9007199254740993 total',
+    '      Tests  9007199254740993 passed (9007199254740993)',
+    '      Tests  1 passed (9007199254740993)',
+  ], { reports: [], malformed: true });
+});
+
+test('keeps every report in order and still flags a malformed neighbour', () => {
+  const output = [
+    'Tests:       1 passed, 1 total',
+    '      Tests  1 failed (1)',
+    'Tests:       1 passed',
+    'Tests:       1 passed, 1 total',
+  ].join('\r\n');
+  assert.deepEqual(parseFrameworkReports(output), {
+    reports: [
+      report('jest', 1, 1, 0, 0, 0),
+      report('vitest', 1, 0, 1, 0, 0),
+      report('jest', 1, 1, 0, 0, 0),
+    ],
+    malformed: true,
+  });
+});
+
+test('ignores prose and neighbouring summary lines', () => {
+  assertAll([
+    '',
+    'Test Suites: 1 passed, 1 total',
+    ' Test Files  1 passed (1)',
+    'Snapshots:   0 total',
+    'ran Tests: 1 passed, 1 total',
+    'Tests: see the log',
+    'Testsuite 1 passed',
+  ], { reports: [], malformed: false });
+});
