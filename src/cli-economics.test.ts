@@ -1,3 +1,4 @@
+import { missionTestBinary } from './mission-exercise.test.fixture.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -292,9 +293,9 @@ test('job-run finish appends the sample once when the economics lock outlasts th
 
 test('agents economics counts one run when concurrent job-run finish calls both append past a held lock', async (t) => {
   const { repo, env, start, succeed, stored } = setupRepo(t);
-  const run = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
+  const run = JSON.parse(succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--test-mode', 'unit', '--json'));
   const { jobId } = run.jobs[0];
-  succeed('job-run', 'gate', run.runId, jobId);
+  succeed('job-run', 'gate', run.runId, jobId, '--svega-bin', missionTestBinary(dirname(repo), 'search.js', 'export const limit = 1;\n'));
   const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
   const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
   const lock = await acquireLock(join(env.SVEGA_CACHE_DIR ?? '', 'locks'), `economics-${repoId}`);
