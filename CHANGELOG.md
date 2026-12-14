@@ -2,6 +2,21 @@
 
 This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog format](https://keepachangelog.com/en/1.1.0/)
 
+## [Unreleased]
+
+### Added
+
+- `svega agents compare --input <path>` compares recorded model trials from a JSON file. It needs all four arms (`low` and `reference` price tiers, each with `legacy` and `hardened` gates) covering the same task, base and repeat set, with one model per price tier and one observation period. It runs no models, and a total built from a missing value is reported as unknown.
+- `svega pr watch-post-merge <pr> --release-check <name>` reports `investigate-release` with no revert command when every failed check is a named release check. It still exits 1. A name cannot be both a release check and an expected check.
+
+### Fixed
+
+- `svega task next` and `svega task status` now ask for a fresh independent review when no recorded review applies to the current change, for example after the approved base moves.
+- The dependency-cruiser check in `svega check` now finds both CLI filenames, `dependency-cruise.mjs` and `dependency-cruiser.mjs`, and picks the nearest installation found from the repository root before falling back to the one available to Vega.
+- Read-only lookups such as `svega doctor` can now reopen a local archive rule set that Vega already resolved, including after the archive file moves. The archive contents must be unchanged.
+- `svega task plan-waves` now compares owned paths after normalizing separators, dot segments, letter case and Unicode form. A task with an absolute or parent-traversing path gets its own wave.
+- `svega agents economics --recommend` now ranks a target by average cost only when every one of its recorded runs has a cost.
+
 ## [0.4.1] - 2026-12-12
 
 ### Fixed
