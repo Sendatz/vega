@@ -68,3 +68,56 @@ test('runs real CLI, API, and web-style drivers and records digests, artifacts, 
   assert.equal(await execGit(options.repoRoot, ['status', '--porcelain']), '');
   assert.equal((await execGit(options.repoRoot, ['rev-parse', 'HEAD'])).trim(), options.headSha);
 });
+
+test('a web mismatch fails the report while the other mapped features still run', async (t) => {
+  const options = await featureDriverFixture(t);
+  const report = await runFeatureDrivers({
+    ...options, expected: { ...options.expected, 'pay-web': '{"status":"refunded","title":"Fixture Checkout"}' },
+  });
+  assert.equal(report.status, 'fail');
+  assert.deepEqual(report.features.map(({ featureId, status }) => [featureId, status]), [
+    ['pay-web', 'fail'], ['pay-api', 'pass'], ['pay-cli', 'pass'],
+  ]);
+  const [web, api, cli] = report.features;
+  assert.deepEqual(web?.expected, { status: 'refunded', title: 'Fixture Checkout' });
+  assert.deepEqual(web.observed, { status: 'paid', title: 'Fixture Checkout' });
+  assert.deepEqual(api?.observed, { currency: 'USD', total: 42 });
+  assert.deepEqual(cli?.observed, { answer: '42' });
+  assert.deepEqual(web.reasons, ['Observed JSON does not match the expected value.']);
+  assert.equal(web.steps.teardown?.exitCode, 0);
+});
+
+test('a README-only change remains uncovered and creates no run directory', async (t) => {
+  const options = await featureDriverFixture(t);
+  const { repoRoot, baseSha } = options;
+  await execGit(repoRoot, ['checkout', '--detach', baseSha]);
+  await execGit(repoRoot, ['checkout', options.headSha, '--', 'README.md']);
+  await execGit(repoRoot, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'README only']);
+  const headSha = (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim();
+  assert.deepEqual(await runFeatureDrivers({ ...options, headSha }), {
+    baseSha, headSha, changedPaths: ['README.md'], uncoveredPaths: ['README.md'],
+    status: 'none', requiredFeatureIds: [], features: [],
+  });
+  await assert.rejects(readdir(options.cacheRoot), { code: 'ENOENT' });
+});
+
+test('the driver rejects an internal cache and checks stale HEAD only for selected features', async (t) => {
+  const options = await featureDriverFixture(t);
+  const cacheRoot = join(options.repoRoot, '.cache');
+  await assert.rejects(runFeatureDrivers({ ...options, cacheRoot }), /outside the target worktree/);
+  await assert.rejects(readdir(cacheRoot), { code: 'ENOENT' });
+
+  const empty = await runFeatureDrivers({ ...options, headSha: options.baseSha });
+  assert.equal(empty.status, 'none');
+  assert.deepEqual(empty.features, []);
+  assert.equal(empty.runDir, undefined);
+  await assert.rejects(readdir(options.cacheRoot), { code: 'ENOENT' });
+
+  await execGit(options.repoRoot, ['checkout', '--detach', options.baseSha]);
+  const stale = await runFeatureDrivers({
+    ...options, featureMap: options.featureMap.filter((entry) => entry.id === 'pay-api'), drivers: [],
+  });
+  assert.equal(stale.status, 'fail');
+  assert.deepEqual(stale.features.map(({ featureId, status }) => [featureId, status]), [['pay-api', 'blocked']]);
+  assert.deepEqual(stale.features[0]?.reasons, ['Target worktree HEAD is not the evaluated head commit.']);
+});
