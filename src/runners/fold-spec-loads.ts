@@ -7,6 +7,7 @@ type ReportLines = ReturnType<typeof splitReportLines>;
 
 const MAX_SPLIT_NAME_LENGTH = 4096;
 const MAX_SPLIT_CROSSING_PROBES = 32;
+const SPEC_LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
 
 interface FoldedLines {
   readonly lines: readonly string[];
@@ -41,7 +42,7 @@ export function foldSplitFileLoads(
         crossed += 1;
         if (crossed > surplus) break;
       } else if (after > start && summarizedPoints(lines, next) !== undefined) break;
-      const end = next > after ? /^(.*) \(\d+(?:\.\d+)?ms\)$/.exec(line) : null;
+      const end = next > after ? SPEC_LABEL_END.exec(line) : null;
       if (end !== null) {
         if (crossed > 0) {
           if (crossingProbes === 0) {
@@ -76,11 +77,19 @@ export function foldSplitFileLoads(
   // Longer names are tried only after every label is found, so they spend what the search left over.
   labels.forEach(({ start, end }, position) => {
     const longest = labelEnd(start, end, labels[position + 1]?.start ?? lines.length, true) ?? end;
+    fileLoads.add(start);
     for (let next = start + 1; next <= longest; next += 1) {
-      if (SPEC_POINT_LINE.test(lines[next] ?? '') && !closers.has(next)) foldedPoints.add(next);
+      const line = lines[next] ?? '';
+      if (!SPEC_POINT_LINE.test(line) || closers.has(next)) continue;
+      foldedPoints.add(next);
+      if (next <= end || !line.startsWith('✔ ')) continue;
+      const name = SPEC_LABEL_END.exec(line.slice('✔ '.length))?.[1];
+      if (name === undefined) continue;
+      if (namesReportedFile(namesFile, name) || namesReportedFile(namesFile, printedSpecName(source.lines[next] ?? ''))) {
+        fileLoads.add(next);
+      }
     }
     folded.fill('', start, longest + 1);
-    fileLoads.add(start);
   });
   const possible = possibleSplitLoads(folded, fileLoads, ruledOut);
   return { lines: folded, fileLoads, loadLimits: unresolvedLoadLimits(surpluses, possible, foldedPoints, skippedFrom) };

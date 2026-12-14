@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { foldSplitFileLoads } from './fold-spec-loads.js';
 import type { NamesFile } from './report-files.js';
 import { splitReportLines } from './report-lines.js';
+import { classifyTestExecution } from './test-evidence.js';
 
 function summary(tests: number, suites = 0): readonly string[] {
   return [
@@ -61,6 +66,60 @@ test('keeps the longest file name when a shorter one matches its start', () => {
   const result = fold(printed, knownFiles('run (2ms)\nsegment', 'run (2ms)\nsegment (3ms)\n✔ more'));
   assert.deepEqual(result.lines, blanked(result.input, [0, 2]));
   assert.deepEqual([...result.fileLoads], [0]);
+});
+
+test('a longer split name cannot hide a second file load beside a printed checkmark', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const first = 'a (3ms)\nend';
+  await writeFile(join(root, first), '');
+  for (const last of ['c.cjs', 'c\x1b[31mheck']) {
+    await writeFile(join(root, last), '');
+    await writeFile(join(root, `${first} (9ms)\n✔ ${last}`), '');
+    const lines = ['✔ arithmetic (1ms)', `✔ ${first} (9ms)`, `✔ ${last} (9ms)`];
+    const classify = (...tail: readonly string[]) => classifyTestExecution({
+      exitCode: 0, stdout: [...lines, ...tail].join('\n'), stderr: '', workspace: { root, cwd: root },
+    });
+    const empty = classify(...summary(2));
+    assert.deepEqual([empty.status, empty.passed], ['unknown', 2], last);
+    const beside = classify('✔ genuine (2ms)', ...summary(3));
+    assert.deepEqual([beside.status, beside.passed], ['success', 3], last);
+  }
+});
+
+test('a script suffix inside a real Node spec file name does not hide a genuine test', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const shorter = 'a (3ms)\nend';
+  const longer = `${shorter} (9ms)\n✔ c.cjs`;
+  await writeFile(join(root, shorter), '');
+  await writeFile(join(root, longer), '');
+  await writeFile(join(root, 'genuine.cjs'), "require('node:test')('genuine', () => require('node:assert/strict').equal(2 + 2, 4));");
+  for (const color of ['0', '1']) {
+    const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', longer, 'genuine.cjs'],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    const result = classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { root, cwd: root } });
+    assert.deepEqual([result.status, result.passed], ['success', 2], stdout);
+  }
+});
+
+test('keeps a covered file load possible when the shared lookup budget runs out', () => {
+  const shorter = 'a (3ms)\nend';
+  const longer = `${shorter} (9ms)\n✔ last`;
+  const printed = [...`✔ ${longer} (1.5ms)`.split('\n'), ...summary(1)];
+  const known = knownFiles(shorter, longer);
+  const exhausted = fold(printed, (name, whenExhausted = true) => known(name) || whenExhausted);
+  assert.deepEqual([...exhausted.fileLoads], [0, 2]);
+  assert.deepEqual([...fold(printed, known).fileLoads], [0]);
 });
 
 test('leaves ordinary points alone, including single line names and tests that together spell a file name', () => {
