@@ -1,3 +1,5 @@
+import { lstat } from 'node:fs/promises';
+import { sep } from 'node:path';
 import type { NamesFile } from './report-files.js';
 
 interface DirectNodeSpec {
@@ -34,6 +36,20 @@ export function directNodeSpec(command: string, env: NodeJS.ProcessEnv): DirectN
   const pair = literalPair(files);
   if (pair === undefined) return undefined;
   return { executable, args: ['--test', '--test-reporter=spec', pair.first, pair.second] };
+}
+
+export async function regularNodeSpec(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<DirectNodeSpec | undefined> {
+  const launch = directNodeSpec(command, env);
+  if (launch === undefined) return undefined;
+  for (const file of launch.args.slice(2)) {
+    const entry = await lstat(`${cwd}${sep}${file}`).catch(() => undefined);
+    if (!entry?.isFile()) return undefined;
+  }
+  return launch;
 }
 
 const time = String.raw`(?:0|[1-9]\d{0,15})(?:\.\d{1,16})?`;

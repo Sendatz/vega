@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { directNodeSpec } from './direct-node-spec.js';
+import { directNodeSpec, regularNodeSpec } from './direct-node-spec.js';
 
 const multiline = 'batch (12ms)\nlast (7ms)\n✔ batch (12ms)\nlast';
 const script = 'check.cjs';
@@ -33,6 +33,40 @@ test('runs both literal Node spec inputs in either argv order', async (context) 
     const stdout = execFileSync(launch.executable, launch.args, { cwd, env, encoding: 'utf8' });
     assert.match(stdout, /loaded multiline/);
     assert.match(stdout, /loaded script/);
+  }
+});
+
+test('requires both literal Node spec inputs to be regular files in the working directory', async (context) => {
+  if (process.platform === 'win32' || process.execPath.includes("'")) {
+    assert.equal(await regularNodeSpec(command(), resolveCacheRoot(), {}), undefined);
+    return;
+  }
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'regular-node-spec-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'spec inputs');
+  await mkdir(cwd);
+  const outside = join(root, 'outside.js');
+  await writeFile(outside, '');
+  await writeFile(join(cwd, multiline), '');
+  await writeFile(join(cwd, script), '');
+  assert.equal(await regularNodeSpec(command(), cwd, { NODE_OPTIONS: '' }), undefined);
+  for (const [first, second] of [[multiline, script], [script, multiline]] as const) {
+    const launch = await regularNodeSpec(command(first, second), cwd, {});
+    assert.deepEqual(launch, { executable: process.execPath, args: ['--test', '--test-reporter=spec', first, second] });
+    const file = join(cwd, first);
+    await rm(file);
+    assert.equal(await regularNodeSpec(command(), cwd, {}), undefined);
+    await mkdir(file);
+    assert.equal(await regularNodeSpec(command(), cwd, {}), undefined);
+    await rmdir(file);
+    for (const target of [join(cwd, second), outside]) {
+      await symlink(target, file);
+      assert.equal(await regularNodeSpec(command(), cwd, {}), undefined);
+      await rm(file);
+    }
+    await writeFile(file, '');
   }
 });
 
