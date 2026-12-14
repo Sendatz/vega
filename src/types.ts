@@ -962,10 +962,17 @@ export interface GateProof {
   readonly baseSha: string;
   readonly policyHash: string;
   readonly summary: string;
-  readonly checks: readonly { readonly tool: string; readonly status: 'pass' | 'skip' }[];
+  readonly checks: readonly {
+    readonly tool: string;
+    readonly status: 'pass' | 'skip';
+    readonly customCheckId?: string;
+    readonly evidence?: CustomCheckEvidence;
+    readonly execution?: CheckExecutionStatus;
+  }[];
   readonly models?: readonly FormalModelGateOutcome[];
   readonly modelWarnings?: readonly string[];
   readonly testMode?: string;
+  readonly testExecution?: TestExecutionEvidence;
   readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
   readonly ranAt: string;
 }
