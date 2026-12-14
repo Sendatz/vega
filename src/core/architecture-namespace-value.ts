@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import { hasModifier } from './architecture-local-type.js';
-import { namesCompetingWithTypes } from './architecture-value-names.js';
+import { bindingNames, namesCompetingWithTypes } from './architecture-value-names.js';
 
 function isLocalBinding(namespace: ts.ModuleDeclaration): namespace is ts.ModuleDeclaration & { name: ts.Identifier } {
   return ts.isIdentifier(namespace.name) && (namespace.flags & ts.NodeFlags.GlobalAugmentation) === 0;
@@ -55,11 +55,19 @@ function valueImportNames(statement: ts.Statement): string[] {
   return [...(clause.name === undefined ? [] : [clause.name.text]), ...elements.map((element) => element.name.text)];
 }
 
+function declaredNames(statement: ts.Statement, sourceFile: ts.SourceFile): string[] {
+  if (ts.isVariableStatement(statement)) {
+    return statement.declarationList.declarations.flatMap((variable) => bindingNames(variable.name).map((name) => name.text));
+  }
+  if (ts.isModuleDeclaration(statement)) return isLocalBinding(statement) ? [statement.name.text] : [];
+  if (!ts.isFunctionDeclaration(statement) && !ts.isClassDeclaration(statement) && !ts.isEnumDeclaration(statement)) return [];
+  if (statement.name !== undefined) return [statement.name.text];
+  return sourceFile.isDeclarationFile ? ['default'] : [];
+}
+
 export function erasedNamespaceNames(sourceFile: ts.SourceFile): ReadonlySet<string> {
   const erased = sourceFile.statements.flatMap((statement) =>
-    ts.isModuleDeclaration(statement) && isLocalBinding(statement)
-      && (sourceFile.isDeclarationFile || isErased(statement))
-      ? [statement.name.text] : []);
+    sourceFile.isDeclarationFile || isErased(statement) ? declaredNames(statement, sourceFile) : []);
   if (erased.length === 0 || sourceFile.isDeclarationFile) return new Set(erased);
   const valueNames = new Set([
     ...sourceFile.statements.flatMap(valueImportNames),
