@@ -58,12 +58,11 @@ function parseNodeCountReports(
       return;
     }
     const negative = complete.failed > 0 || complete.cancelled > 0;
-    const countsOnly = tap?.points === 0 && (framed || complete.cancelled === complete.total);
     const matchesPlan = tap?.expected !== undefined && tap.expected > 0
-      && tap.expected === (countsOnly ? complete.total : tap.points);
+      && tap.expected === (tap.points === 0 ? complete.total : tap.points);
     const plannedTap = tap?.planned === true && (!negative || matchesPlan);
     const tapFailure = plannedTap && negative;
-    unfinishedTapFailure ||= tap?.failing === true && !tapFailure;
+    unfinishedTapFailure ||= tap !== undefined && (tap.failing || negative) && !tapFailure;
     tap = undefined;
     if (tapFailure) reports.push({ format, counts: complete, positiveProof: false });
     else if (framed && (format === 'node-spec' || plannedTap)) {
@@ -104,9 +103,9 @@ function parseNodeCountReports(
         if (plan !== null) {
           tap.planned ||= plan[1] === '1';
           tap.expected = tap.expected === undefined && plan[1] === '1' ? integer(plan[2]) ?? 0 : 0;
-        } else if (/^(?:not )?ok \d+ - \s*\S/.test(line)) {
+        } else if (/^(?:not )?ok \d+(?:\s|$)/.test(line)) {
           tap.points += 1;
-          if (line.startsWith('not ') && !/\s#\s*(?:SKIP|TODO)\b/i.test(line)) tap.failing = true;
+          tap.failing ||= /^not ok \d+ - \s*\S/.test(line) && !/\s#\s*(?:SKIP|TODO)\b/i.test(line);
         }
       }
       if (!framed) continue;

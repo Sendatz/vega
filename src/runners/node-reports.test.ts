@@ -196,6 +196,36 @@ test('real TAP failures override a passing spec report in either order or stream
   }
 });
 
+test('TAP plans count blank names and can match a failure summary without points', async (context) => {
+  const directory = await fixture(context, {
+    'ready.mjs': IMPORTS + "test('ready', () => {});",
+    'space.mjs': IMPORTS + "test(' ', () => { throw Error(); });",
+    'blank-pass.mjs': IMPORTS + "test(' ', () => {}); test('broken', () => { throw Error(); });",
+  });
+  const workspace = { cwd: directory, root: directory };
+  const classify = (stdout: string, stderr = '') => classifyTestExecution({ exitCode: 0, stdout, stderr, workspace }).status;
+  const spec = runOutput(directory, 'spec', '0', ['ready.mjs']);
+  const space = runOutput(directory, 'tap', '0', ['space.mjs'], 1);
+  const mixed = runOutput(directory, 'tap', '0', ['ready.mjs', 'space.mjs'], 1);
+  const blankPass = runOutput(directory, 'tap', '0', ['blank-pass.mjs'], 1);
+  const footer = mixed.slice(mixed.indexOf('1..2\n'));
+  const countsOnly = 'TAP version 13\n' + footer;
+  const check = (tap: string, expected: string) => {
+    assert.equal(classify(spec, tap), expected);
+    assert.equal(classify(tap, spec), expected);
+    for (const combined of [spec + tap, tap + spec]) {
+      assert.equal(classify(combined), expected);
+      assert.equal(classify('', combined), expected);
+    }
+  };
+  for (const tap of [space, mixed, blankPass, countsOnly]) check(tap, 'failure');
+  for (const tap of [mixed, countsOnly]) {
+    for (const plan of ['', '1..1', '1..2\n1..2']) check(tap.replace(/^1\.\.2$/m, plan), 'unknown');
+  }
+  check(footer, 'success');
+  check(space.slice(0, space.indexOf('1..1\n')), 'success');
+});
+
 test('a TAP failure needs exactly one plan matching its top-level points', async (context) => {
   const directory = await fixture(context, {
     'ready.mjs': IMPORTS + "test('ready', () => {});",
