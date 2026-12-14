@@ -8,11 +8,12 @@ function isLocalBinding(namespace: ts.ModuleDeclaration): namespace is ts.Module
 
 function isAmbient(node: ts.Node): boolean {
   if (ts.isSourceFile(node)) return node.isDeclarationFile;
-  return hasModifier(node, ts.SyntaxKind.DeclareKeyword) || isAmbient(node.parent);
+  const parent: ts.Node | undefined = node.parent;
+  return hasModifier(node, ts.SyntaxKind.DeclareKeyword) || (parent !== undefined && isAmbient(parent));
 }
 
 function isErased(statement: ts.Statement): boolean {
-  if (hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) return true;
+  if (ts.isEmptyStatement(statement) || hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) return true;
   if (ts.isModuleDeclaration(statement)) return !namespaceHasValue(statement);
   if (ts.isFunctionDeclaration(statement)) return statement.body === undefined;
   if (ts.isEnumDeclaration(statement)) return hasModifier(statement, ts.SyntaxKind.ConstKeyword);
@@ -46,7 +47,8 @@ function valueImportNames(statement: ts.Statement): string[] {
 
 export function erasedNamespaceNames(sourceFile: ts.SourceFile): ReadonlySet<string> {
   const erased = sourceFile.statements.flatMap((statement) =>
-    ts.isModuleDeclaration(statement) && isLocalBinding(statement) && !namespaceHasValue(statement)
+    ts.isModuleDeclaration(statement) && isLocalBinding(statement)
+      && (sourceFile.isDeclarationFile || !namespaceHasValue(statement))
       ? [statement.name.text] : []);
   if (erased.length === 0 || sourceFile.isDeclarationFile) return new Set(erased);
   const valueNames = new Set([
