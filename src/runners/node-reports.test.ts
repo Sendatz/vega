@@ -32,7 +32,7 @@ async function fixture(context: TestContext, files: Readonly<Record<string, stri
   return directory;
 }
 
-function run(directory: string, reporter: Reporter, color: '0' | '1', files: readonly string[]): ParsedReports {
+function runOutput(directory: string, reporter: Reporter, color: '0' | '1', files: readonly string[], exitCode = 0): string {
   const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color };
   for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
   const result = spawnSync(
@@ -40,8 +40,12 @@ function run(directory: string, reporter: Reporter, color: '0' | '1', files: rea
     ['--test', '--test-concurrency=1', `--test-reporter=${reporter}`, ...files],
     { cwd: directory, env, encoding: 'utf8' },
   );
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  return parse(result.stdout, workspaceFiles({ cwd: directory, root: directory }));
+  assert.equal(result.status, exitCode, result.stdout + result.stderr);
+  return result.stdout;
+}
+
+function run(directory: string, reporter: Reporter, color: '0' | '1', files: readonly string[]): ParsedReports {
+  return parse(runOutput(directory, reporter, color, files), workspaceFiles({ cwd: directory, root: directory }));
 }
 
 function single(format: 'tap' | 'node-spec', total: number, passed: number, skipped: number, positiveProof: boolean): ParsedReports {
@@ -157,6 +161,75 @@ test('reads TAP counts only inside a TAP frame', () => {
   assert.deepEqual(parse(printed.join('\n')), { reports: [], malformed: false });
   assert.deepEqual(parse(['TAP version 13', 'ok 1 - adds', ...summary('#')].join('\n')), { reports: [], malformed: false });
   assert.deepEqual(parse(['', '> demo@1.0.0 test', '> node --test', '', 'TAP version 13', ...printed].join('\n')), single('tap', 1, 1, 0, true));
+});
+
+test('real TAP failures override a passing spec report in either order or stream', async (context) => {
+  const directory = await fixture(context, {
+    'ready.mjs': IMPORTS + "test('ready', () => {});",
+    'broken.mjs': IMPORTS + "test('broken', () => { throw Error('broken'); });",
+    'omitted.mjs': IMPORTS + "test.skip('omitted', () => {}); test('later', { todo: true }, () => { throw Error('later'); });",
+  });
+  const workspace = { cwd: directory, root: directory };
+  const classify = (stdout: string, stderr = '') => classifyTestExecution({ exitCode: 0, stdout, stderr, workspace });
+  const spec = runOutput(directory, 'spec', '1', ['ready.mjs']);
+  const failure = runOutput(directory, 'tap', '0', ['broken.mjs'], 1);
+  const interrupted = failure.slice(0, failure.indexOf('1..1\n'));
+  const omitted = runOutput(directory, 'tap', '0', ['omitted.mjs']);
+  const passing = runOutput(directory, 'tap', '0', ['ready.mjs']);
+  const banner = '\n> demo@1.0.0 test\n> node --test\n\n';
+  assert.equal(classify(spec).status, 'success');
+  assert.equal(classify(omitted).status, 'skipped');
+  assert.deepEqual(classify(spec + omitted), classify(spec));
+  assert.deepEqual(classify(spec + passing), classify(spec));
+  assert.equal(classify('building\n' + passing).status, 'unknown');
+  for (const [report, expected] of [[failure, 'failure'], [interrupted, 'unknown']] as const) {
+    const colored = report.replace('TAP version 13', '\x1b[31mTAP version 13\x1b[0m').replaceAll('\n', '\r\n');
+    const withLog = report.replace('TAP version 13\n', 'TAP version 13\n# tests below\n# tests 1\n');
+    for (const tap of [report, banner + colored, withLog]) {
+      assert.equal(classify(spec, tap).status, expected);
+      assert.equal(classify(tap, spec).status, expected);
+      for (const combined of [spec + tap, tap + spec]) {
+        assert.equal(classify(combined).status, expected);
+        assert.equal(classify('', combined).status, expected);
+      }
+    }
+  }
+});
+
+test('each TAP failure or cancellation needs its own header and top-level plan', () => {
+  const status = (stdout: string) => classifyTestExecution({ exitCode: 0, stdout, stderr: '' }).status;
+  const spec = ['✔ adds (1ms)', ...summary('ℹ'), ''].join('\n');
+  const pass = tapReport(['ok 1 - adds']);
+  const point = 'TAP version 13\nnot ok 1 - broken\n';
+  const counts = [...summary('#', { pass: 0, fail: 1 }), ''].join('\n');
+  const failure = point + '1..1\n' + counts;
+  const cancellation = tapReport([], { pass: 0, cancelled: 1 });
+  for (const report of [failure, cancellation]) {
+    assert.equal(status(spec + pass + report), 'failure');
+    assert.equal(status(spec + report + pass), 'failure');
+    assert.equal(status(spec + point + report), 'failure');
+    assert.equal(status(spec + report + point), 'failure');
+  }
+  for (const partial of [
+    point + counts,
+    point + '    1..1\n' + counts,
+    point + '1..1\nTAP version 13\n' + counts,
+    point + '1..1\n# tests 1\nTAP version 13\n' + counts,
+    point + '1..1\n' + counts.replace('# fail 1', '# fail 2'),
+    point + '1..1\n' + counts.replace('# suites 0', '# suites 0\n# suites 0'),
+  ]) {
+    for (const other of [spec, pass]) {
+      assert.equal(status(other + partial), 'unknown', partial);
+      assert.equal(status(partial + other), 'unknown', partial);
+    }
+  }
+  assert.equal(status(spec + '1..1\n' + counts), 'success');
+  assert.equal(status(spec + '  TAP version 13\n1..1\n' + counts), 'success');
+  assert.equal(status('TAP version 13\nok 1 - orphan\n' + tapReport([])), 'unknown');
+  const plan = 'TAP version 13\n1..1\n';
+  const unplanned = pass.replace('1..1\n', '');
+  assert.equal(status(plan + unplanned), 'unknown');
+  assert.equal(status(unplanned + plan), 'unknown');
 });
 
 test('an unfinished TAP failure blocks passing reports in either stream or order', () => {
