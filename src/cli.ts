@@ -4636,6 +4636,14 @@ function missionSamples(report: MissionReport, targets: readonly AgentTarget[]):
     }));
 }
 
+function missionSchedule(jobs: readonly AgentJobSpec[]) {
+  const declared = (field: 'ownedPaths' | 'dependsOn') => Object.fromEntries(jobs.flatMap((job) => {
+    const values = job[field];
+    return values === undefined ? [] : [[job.id, values] as const];
+  }));
+  return { jobPaths: declared('ownedPaths'), jobDependencies: declared('dependsOn') };
+}
+
 async function mission(args: Invocation, useCandidates = false): Promise<number> {
   const [rawAction = 'run', first, second] = args.positionals;
   const action = rawAction === 'run-checks' ? 'gate' : rawAction === 'finish' ? 'finalize' : rawAction;
@@ -4741,11 +4749,10 @@ ${outcome.summary}`);
   if (mode !== 'headless') throw new Error('Use job-run prepare for harness-native or orchestrator-native execution');
   const dir = outcomeDir(args, repo);
   await assertOutsideWorktree(repo.root, dir);
-  const jobPaths = Object.fromEntries(resolvedJobs.flatMap(({ id, ownedPaths }) =>
-    ownedPaths === undefined ? [] : [[id, ownedPaths] as const]));
+  const schedule = missionSchedule(resolvedJobs);
   const report = await runMission({
     ...settings, ...invocation, executionMode: mode, executor, gateVerifier: gateVerifier(args, repo.root),
-    jobPaths, scopeBudget: { jobAllowedPaths: jobPaths },
+    ...schedule, scopeBudget: { jobAllowedPaths: schedule.jobPaths },
     runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),

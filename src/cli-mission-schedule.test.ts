@@ -12,10 +12,14 @@ const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const posixOnly = { skip: process.platform === 'win32', timeout: 120_000 };
 
 const builder = String.raw`#!/usr/bin/env node
-const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { dirname } = require('node:path');
 const { execFileSync } = require('node:child_process');
-const task = /^Task: (.*)$/m.exec(readFileSync(0, 'utf8'))[1];
+const prompt = readFileSync(0, 'utf8');
+const task = /^Task: (.*)$/m.exec(prompt)[1];
+const id = /^Implement job (\S+) in /m.exec(prompt)[1];
+const log = process.env.FIXTURE_EVENTS;
+appendFileSync(log, 'start ' + id + '\n');
 for (const step of task.split(' ')) {
   const [action, value] = step.split('=');
   if (action === 'write') {
@@ -25,13 +29,17 @@ for (const step of task.split(' ')) {
   if (action === 'move') execFileSync('git', ['mv', ...value.split(':')]);
   if (action === 'remove') execFileSync('git', ['rm', '-q', value]);
 }
+appendFileSync(log, 'end ' + id + '\n');
 `;
 
 const verifier = String.raw`#!/usr/bin/env node
 const { appendFileSync, readFileSync } = require('node:fs');
-const id = /^Independently review job (\S+) in /m.exec(readFileSync(0, 'utf8'))[1];
+const prompt = readFileSync(0, 'utf8');
+const id = /^Independently review job (\S+) in /m.exec(prompt)[1];
 appendFileSync(process.env.FIXTURE_LOG, id + '\n');
-process.stdout.write(JSON.stringify({ verdict: 'approve', summary: 'Approved' }));
+process.stdout.write(JSON.stringify(/^Task: .*REJECT/m.test(prompt)
+  ? { verdict: 'reject', summary: 'Rejected', blockingReasons: ['fixture rejection'] }
+  : { verdict: 'approve', summary: 'Approved' }));
 `;
 
 async function setup(t: TestContext) {
@@ -44,6 +52,7 @@ async function setup(t: TestContext) {
   const bin = join(root, 'bin');
   const configDir = join(home, '.config', 'svega');
   const log = join(root, 'reviews.log');
+  const builds = join(root, 'events.log');
   for (const dir of [repo, bin, configDir]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(configDir, 'agents.json'), JSON.stringify({
     version: 1,
@@ -56,7 +65,7 @@ async function setup(t: TestContext) {
   const env = {
     PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter),
     HOME: home, XDG_CONFIG_HOME: dirname(configDir), XDG_CACHE_HOME: join(home, '.cache'),
-    SVEGA_CACHE_DIR: join(root, 'cache'), TMPDIR: root, FIXTURE_LOG: log,
+    SVEGA_CACHE_DIR: join(root, 'cache'), TMPDIR: root, FIXTURE_LOG: log, FIXTURE_EVENTS: builds,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   };
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
@@ -67,7 +76,7 @@ async function setup(t: TestContext) {
   git('add', '.');
   git('commit', '-qm', 'init');
 
-  const jobRun = (jobs: readonly AgentJobSpec[]) => {
+  const runJobs = (jobs: readonly AgentJobSpec[]) => {
     const manifest = join(root, 'jobs.json');
     writeFileSync(manifest, JSON.stringify(jobs));
     const result = spawnSync(process.execPath, [
@@ -77,10 +86,15 @@ async function setup(t: TestContext) {
     assert.ifError(result.error);
     assert.ok(result.stdout, result.stderr);
     const report: MissionReport = JSON.parse(result.stdout);
-    return { code: result.status, jobs: report.jobs.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]) };
+    return { code: result.status, jobs: report.jobs };
+  };
+  const jobRun = (jobs: readonly AgentJobSpec[]) => {
+    const { code, jobs: outcomes } = runJobs(jobs);
+    return { code, jobs: outcomes.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]) };
   };
   const reviews = () => readFileSync(log, 'utf8').trim().split('\n');
-  return { root, repo, git, jobRun, reviews };
+  const events = () => existsSync(builds) ? readFileSync(builds, 'utf8').trim().split('\n') : [];
+  return { root, repo, git, jobRun, runJobs, reviews, events };
 }
 
 function job(id: string, prompt: string, ownedPaths?: readonly string[]): AgentJobSpec {
@@ -88,6 +102,37 @@ function job(id: string, prompt: string, ownedPaths?: readonly string[]): AgentJ
 }
 
 const outside = (file: string) => ['escalate', ['Mission scope budget exceeded', `${file}: not-allowed`]];
+
+test('job-run orders dependencies without --parallel', posixOnly, async (t) => {
+  const { jobRun, events, reviews } = await setup(t);
+  const report = jobRun([
+    { ...job('child', 'write=child.txt'), dependsOn: ['parent'] },
+    job('parent', 'write=parent.txt'),
+  ]);
+
+  assert.deepEqual(report, { code: 0, jobs: [['child', 'approve', []], ['parent', 'approve', []]] });
+  assert.deepEqual(events(), ['start parent', 'end parent', 'start child', 'end child']);
+  assert.deepEqual(reviews(), ['parent', 'child']);
+});
+
+test('job-run skips descendants of a failed dependency without --parallel', posixOnly, async (t) => {
+  const { runJobs, events, reviews } = await setup(t);
+  const report = runJobs([
+    { ...job('grandchild', 'write=grandchild.txt'), dependsOn: ['child'] },
+    { ...job('child', 'write=child.txt'), dependsOn: ['parent'] },
+    job('parent', 'write=parent.txt REJECT'),
+    job('solo', 'write=solo.txt'),
+  ]);
+
+  assert.equal(report.code, 1);
+  assert.deepEqual(report.jobs.map(({ jobId, verdict, attempts }) => [jobId, verdict, attempts.length]), [
+    ['grandchild', 'escalate', 0], ['child', 'escalate', 0], ['parent', 'escalate', 1], ['solo', 'approve', 1],
+  ]);
+  assert.deepEqual(report.jobs.slice(0, 2).map(({ summary }) => summary),
+    ['Skipped: dependency child did not pass', 'Skipped: dependency parent did not pass']);
+  assert.deepEqual(events(), ['start parent', 'end parent', 'start solo', 'end solo']);
+  assert.deepEqual(reviews(), ['parent', 'solo']);
+});
 
 test('job-run stops changes outside ownedPaths before review, including either side of a rename', posixOnly, async (t) => {
   const { jobRun, reviews } = await setup(t);
