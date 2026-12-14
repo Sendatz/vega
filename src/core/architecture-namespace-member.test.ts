@@ -94,7 +94,40 @@ test('missing, hidden, external and unqualified paths are unknown', () => {
   assertKind('unknown', "import * as Root from './root.js';");
   assertKind('unknown', 'class Root { static Info = 1; }');
   assertKind('unknown', 'namespace Outer { export namespace Root { export class Info {} } }');
-  assertKind('unknown', 'namespace Root { export interface Info {} }\nnamespace Outer { namespace Root { export class Info {} } }');
+});
+
+test('unrelated nested names do not shadow the root of a qualified reference', () => {
+  assertKind('erased', 'namespace Root { export interface Info {} }\nnamespace Outer { namespace Root { export class Info {} } }');
+  const other = 'namespace Other { export enum Root { A } }';
+  assertKind('value', `namespace Root { export class Info {} }\n${other}`);
+  assertKind('erased', `namespace Root { export interface Info {} }\n${other}`);
+  assertKind('value', 'namespace Root.Root { export class Info {} }', 'Root.Root.Info');
+});
+
+test('only a visible declaration shadows an alias target in a merged namespace', () => {
+  const source = 'namespace A { export class T {} }';
+  const alias = 'namespace Root { export import Info = A.T; }';
+  const nested = 'namespace A { export interface T {} }';
+  assertKind('unknown', `${source} namespace Root { export ${nested} } ${alias}`);
+  assertKind('value', `${source} namespace Root { ${nested} } ${alias}`);
+});
+
+test('ambient namespaces keep imports private and global augmentations supply no local members', () => {
+  const source = 'namespace A { export class T {} }';
+  assertKind('unknown', `${source} declare namespace Root { const Other: number; import Info = A.T; }`);
+  assertKind('erased', `${source} declare namespace Root { const Other: number; export import Info = A.T; }`);
+  assertKind('unknown', 'export {}; namespace global { export class Other {} } declare global { interface Info {} }', 'global.Info');
+  assertKind('erased', 'declare namespace global { interface Info {} }', 'global.Info');
+});
+
+test('an unresolved exported alias survives a merge with a type in either order', () => {
+  const source = "import * as A from './external.js';";
+  const alias = 'namespace Root { export import Info = A.T; }';
+  const shape = 'namespace Root { export interface Info {} }';
+  assertKind('unknown', `${source} ${shape} ${alias}`);
+  assertKind('unknown', `${source} ${alias} ${shape}`);
+  assertKind('value', `namespace A { export const T = 1; } ${shape} ${alias}`);
+  assertKind('value', `${source} namespace Root { export class Info {} } ${alias}`);
 });
 
 test('local aliases are followed to their target', () => {
