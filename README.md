@@ -126,6 +126,42 @@ Combine locked shared rules with `guard.requirePassingReview`, `svega task`, and
 
 ---
 
+## Find recurring corrections
+
+Describe a correction in the last paragraph of its commit message with `Invariant`, `Feature`, and `Repro` trailers, as in this example.
+
+```text
+fix(invoices): store refund totals in cents
+
+Invariant: invoice.minor-units
+Feature: invoicing
+Repro: test/refund-total.test.ts
+```
+
+Then list the causes that occur at least twice. Vega reads recent Git commits (100 by default, set with `--lookback`) and failed or rejected runs.
+
+```sh
+svega pack find-recurring-issues --min-occurrences 2 --json
+```
+
+`Invariant` groups corrections across directories. Within one invariant, records with the same `Repro` count as one occurrence. `Repro` is only compared as text, and Vega does not run it.
+
+In `causes[].coverage`, `totalOccurrences` counts occurrences after deduplication. `representedOccurrences` counts those that the cause's replayable rules could test, and `uncoveredRefs` lists the source references of the rest. These rules come from mechanical patterns, such as a fix under `db/migrations/` or a destructive command named in the message. A represented occurrence is not necessarily a caught one.
+
+| `causes[].replay.verdict` | Meaning |
+| --- | --- |
+| `caught` | The rules matched at least one past violation, missed none, and allowed every nearby tracked file treated as correct (at least one). Every occurrence is represented. |
+| `false-positive` | A rule matched one of those files. Narrow it before use. |
+| `inconclusive` | The evidence is not enough to judge, for example because no rule can be replayed or an occurrence is uncovered. See `replay.reason`. |
+
+A `missed` verdict means a rule did not match a past violation. A `caught` verdict is a heuristic based on tracked neighbors (`replay.basis` is `tracked-neighbor-heuristic`) and cannot rule out recurrence. The command reports findings and adds no rules.
+
+Without `Invariant`, Vega first groups corrections by mechanical pattern, and each pattern gets its own group. Only corrections that match no pattern are grouped by directory. Every group must still reach the threshold. For example, one fix to `lib/config.json`, which matches a pattern, and one fix to `lib/total.ts` do not reach 2 together even though they share `lib`.
+
+A directory group has `basis: "directory-fallback"` and `confidence: "low"`. It ignores `Repro` and `Feature`, has no rule to replay, and stays `inconclusive`. Treat it as a lead to investigate.
+
+---
+
 ## Track a bug fix
 
 `svega task` tracks each bug fix or planned change through recorded evidence and observed Git and pull request state:
