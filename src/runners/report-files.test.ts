@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { namesReportedFile, workspaceFiles } from './report-files.js';
 
 function fixture(t: TestContext): { readonly root: string; readonly outside: string } {
@@ -19,6 +20,26 @@ function file(path: string): string {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, '');
   return path;
+}
+
+async function cacheFixture(t: TestContext): Promise<{ readonly root: string; readonly outside: string }> {
+  const cache = resolveCacheRoot();
+  await ensureDir(cache);
+  const base = mkdtempSync(join(cache, 'svega-report-files-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const root = join(base, 'root');
+  const outside = join(base, 'outside');
+  mkdirSync(root);
+  mkdirSync(outside);
+  return { root, outside };
+}
+
+function osSeesFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 test('only a regular file under the working directory names a file', (t) => {
@@ -139,4 +160,263 @@ test('repeated cached names do not spend the probe budget', (t) => {
   for (let index = 0; index < 255; index += 1) namesFile(`absent-${index}`);
   assert.equal(namesFile('last-probe'), false);
   assert.equal(namesFile('over-budget'), true);
+});
+
+test('an internal absolute symlink under an aliased root agrees with its real spelling', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  const realRoot = realpathSync(root);
+  const alias = join(outside, 'alias');
+  symlinkSync(realRoot, alias);
+  file(join(root, 'lib', 'target.test.js'));
+  mkdirSync(join(root, 'packages', 'app'), { recursive: true });
+  symlinkSync(join(realRoot, 'lib'), join(root, 'real-link'));
+  symlinkSync(join(alias, 'lib'), join(root, 'alias-link'));
+  symlinkSync(realRoot, join(root, 'real-root-link'));
+  symlinkSync(alias, join(root, 'alias-root-link'));
+  const links = ['real-link', 'alias-link', 'real-root-link/lib', 'alias-root-link/lib'];
+  for (const [cwd, prefix] of [[alias, ''], [join(alias, 'packages', 'app'), '../../']] as const) {
+    const namesFile = workspaceFiles({ cwd, root: alias });
+    for (const link of links) {
+      for (const name of [`${prefix}${link}`, join(realRoot, link)]) {
+        assert.equal(namesFile(name), false, name);
+        assert.equal(namesFile(`${name}/absent`), false, name);
+        assert.equal(namesFile(`${name}/target.test.js`), true, name);
+      }
+    }
+  }
+
+  const canonical = workspaceFiles({ cwd: realRoot, root: realRoot });
+  for (const link of ['real-link', 'real-root-link/lib']) {
+    assert.equal(canonical(link), false, link);
+    assert.equal(canonical(`${link}/absent`), false, link);
+    assert.equal(canonical(`${link}/target.test.js`), true, link);
+  }
+  assert.equal(canonical('alias-link'), true, 'a spelling the workspace was not given is external');
+});
+
+test('an aliased root keeps external, cyclic and outside paths as before', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  const alias = join(outside, 'alias');
+  symlinkSync(root, alias);
+  const external = file(join(outside, 'external', 'external.test.js'));
+  symlinkSync(dirname(external), join(root, 'outside-link'));
+  symlinkSync(join(alias, 'second'), join(root, 'first'));
+  symlinkSync(join(realpathSync(root), 'first'), join(root, 'second'));
+  const namesFile = workspaceFiles({ cwd: alias, root: alias });
+  assert.equal(namesFile('outside-link'), true);
+  assert.equal(namesFile('outside-link/absent'), true);
+  assert.equal(namesFile('first'), true);
+  assert.equal(namesFile(external), false);
+  assert.equal(namesFile('../external/external.test.js'), false);
+});
+
+test('absolute links through either root spelling share one hop budget', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  const alias = join(outside, 'alias');
+  symlinkSync(root, alias);
+  const spellings = [realpathSync(root), alias];
+  mkdirSync(join(root, 'folder'));
+  let previous = 'folder';
+  for (let hop = 1; hop <= 9; hop += 1) {
+    symlinkSync(join(spellings[hop % 2] ?? alias, previous), join(root, `hop-${hop}`));
+    previous = `hop-${hop}`;
+  }
+  const namesFile = workspaceFiles({ cwd: alias, root: alias });
+  assert.equal(namesFile('hop-8'), false);
+  assert.equal(namesFile('hop-9'), true);
+});
+
+test('a symlink target is walked component by component under either root spelling', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  const alias = join(outside, 'alias');
+  symlinkSync(root, alias);
+  mkdirSync(join(root, 'lib', 'nested'), { recursive: true });
+  file(join(root, 'lib', 'real.js'));
+  const external = file(join(outside, 'sibling', 'external.js'));
+  mkdirSync(join(outside, 'sibling', 'folder'));
+  symlinkSync(join(outside, 'sibling', 'folder'), join(root, 'redirect'));
+  for (const [spelling, prefix] of [['real', realpathSync(root)], ['alias', alias], ['relative', '.']] as const) {
+    const link = (name: string, target: string): void => symlinkSync(`${prefix}/${target}`, join(root, `${spelling}-${name}`));
+    symlinkSync(`${prefix}/lib/nested`, join(root, `${spelling}-shortcut`));
+    link('internal', `${spelling}-shortcut/../real.js`);
+    link('external', 'redirect/../external.js');
+    link('loop', `${spelling}-loop/../never.js`);
+    link('ordinary', 'lib/nested/../real.js');
+    link('directory', `${spelling}-shortcut/..`);
+    link('missing', `${spelling}-shortcut/../absent.js`);
+    link('through-file', 'lib/real.js/../real.js');
+    link('trailing', 'lib/real.js/');
+    link('dot', 'lib/./real.js');
+  }
+  for (const dir of [alias, realpathSync(root)]) {
+    const namesFile = workspaceFiles({ cwd: dir, root: dir });
+    for (const spelling of ['real', 'alias', 'relative']) {
+      if (spelling === 'alias' && dir !== alias) continue;
+      const observed = ['internal', 'external', 'loop', 'ordinary'].map((name) => namesFile(`${spelling}-${name}`));
+      assert.deepEqual(observed, [true, true, true, true], spelling);
+      assert.equal(namesFile(`${spelling}-directory`), false, spelling);
+      assert.equal(namesFile(`${spelling}-directory/real.js`), true, spelling);
+      assert.equal(namesFile(`${spelling}-missing`), false, spelling);
+      assert.equal(namesFile(`${spelling}-through-file`), false, spelling);
+      assert.equal(namesFile(`${spelling}-trailing`), false, spelling);
+      assert.equal(namesFile(`${spelling}-dot`), true, spelling);
+    }
+    assert.equal(namesFile('redirect'), true);
+    assert.equal(namesFile(external), false);
+  }
+});
+
+test('a symlink target that climbs above the root is conservatively treated as a file', async (t) => {
+  const { root } = await cacheFixture(t);
+  mkdirSync(join(root, 'folder'));
+  symlinkSync('../root/folder', join(root, 'relative-climb'));
+  symlinkSync(`${realpathSync(root)}/../root/folder`, join(root, 'absolute-climb'));
+  const namesFile = workspaceFiles({ cwd: root, root });
+  assert.equal(namesFile('relative-climb'), true);
+  assert.equal(namesFile('absolute-climb'), true);
+});
+
+test('redundant delimiters and dot components in a symlink target root prefix stay internal', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  const realRoot = realpathSync(root);
+  const alias = join(outside, 'alias');
+  symlinkSync(realRoot, alias);
+  file(join(root, 'lib', 'file'));
+  const spellings: string[] = [];
+  for (const spelling of [realRoot, alias]) {
+    const parent = dirname(spelling);
+    const name = basename(spelling);
+    spellings.push(
+      `${parent}//${name}`,
+      `${parent}/./${name}`,
+      `/${spelling}`,
+      `/.${spelling}`,
+      `/.//./${parent.slice(1)}/.//${name}`,
+    );
+  }
+  const namesFile = workspaceFiles({ cwd: alias, root: alias });
+  for (const [index, spelling] of spellings.entries()) {
+    const link = (suffix: string, rest: string): string => {
+      symlinkSync(`${spelling}${rest}`, join(root, `${suffix}-${index}`));
+      return `${suffix}-${index}`;
+    };
+    const folder = link('folder', '/lib');
+    assert.equal(namesFile(folder), false, spelling);
+    assert.equal(namesFile(`${folder}/absent`), false, spelling);
+    assert.equal(namesFile(`${folder}/file`), true, spelling);
+    assert.equal(namesFile(link('root', '')), false, spelling);
+    assert.equal(namesFile(link('plain', '/lib/file')), true, spelling);
+    assert.equal(namesFile(link('trailing', '/lib/file/')), false, spelling);
+    assert.equal(namesFile(link('dot', '/lib/file/.')), false, spelling);
+  }
+});
+
+test('a symlink target whose prefix only resembles a root is conservatively treated as a file', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  const realRoot = realpathSync(root);
+  const alias = join(outside, 'alias');
+  symlinkSync(realRoot, alias);
+  mkdirSync(join(root, 'lib'));
+  const targets = [
+    `${realRoot}-neighbor/lib`,
+    `${alias}-neighbor/lib`,
+    `${dirname(realRoot)}//./${basename(realRoot)}.neighbor/lib`,
+    `${dirname(realRoot)}/../${basename(dirname(realRoot))}/${basename(realRoot)}/lib`,
+    dirname(realRoot),
+  ];
+  const namesFile = workspaceFiles({ cwd: alias, root: alias });
+  for (const [index, target] of targets.entries()) {
+    symlinkSync(target, join(root, `neighbor-${index}`));
+    assert.equal(namesFile(`neighbor-${index}`), true, target);
+  }
+});
+
+test('a linked working directory applies parent components in operating system order', async (t) => {
+  const { root } = await cacheFixture(t);
+  mkdirSync(join(root, 'nested', 'child'), { recursive: true });
+  symlinkSync('nested/child', join(root, 'via'));
+  symlinkSync('../only-real.js', join(root, 'nested', 'child', 'file-link'));
+  symlinkSync('absent', join(root, 'nested', 'dangling'));
+  file(join(root, 'nested', 'only-real.js'));
+  file(join(root, 'only-lexical.js'));
+  const cwd = `${root}/via`;
+  const namesFile = workspaceFiles({ cwd, root });
+  const names = [
+    '../only-real.js',
+    '../only-lexical.js',
+    '../../only-lexical.js',
+    '../../via/../only-real.js',
+    '../child/../only-real.js',
+    './/..//./only-real.js',
+    'file-link',
+    'file-link/',
+    'file-link/.',
+    'file-link/../only-real.js',
+    '../only-real.js/',
+    '../only-real.js/.',
+    '../only-real.js/..',
+    '../only-real.js/../only-real.js',
+    'absent/../../only-real.js',
+    '../dangling',
+    '../dangling/../only-real.js',
+    '..',
+    '../',
+    '.',
+    `../../../${basename(root)}/only-lexical.js`,
+    `../../../../${basename(dirname(root))}/../${basename(dirname(root))}/${basename(root)}/only-lexical.js`,
+    `${root}/via/../only-real.js`,
+    `${root}/via/../only-lexical.js`,
+  ];
+  for (const name of names) {
+    assert.equal(namesFile(name), osSeesFile(isAbsolute(name) ? name : `${cwd}/${name}`), name);
+  }
+});
+
+test('a linked directory inside a reported name keeps its physical parent', async (t) => {
+  const { root } = await cacheFixture(t);
+  mkdirSync(join(root, 'nested', 'child'), { recursive: true });
+  symlinkSync('nested/child', join(root, 'via'));
+  file(join(root, 'nested', 'only-real.js'));
+  file(join(root, 'only-lexical.js'));
+  const namesFile = workspaceFiles({ cwd: root, root });
+  assert.equal(namesFile('via/../only-real.js'), true);
+  assert.equal(namesFile('via/../only-lexical.js'), false);
+});
+
+test('escaping by name components is outside while escaping by a link is indeterminate', async (t) => {
+  const { root, outside } = await cacheFixture(t);
+  file(join(outside, 'external.js'));
+  mkdirSync(join(root, 'nested', 'child'), { recursive: true });
+  symlinkSync('nested/child', join(root, 'via'));
+  symlinkSync(outside, join(root, 'away'));
+  symlinkSync('../..', join(root, 'nested', 'climb'));
+  const linked = workspaceFiles({ cwd: `${root}/via`, root });
+  assert.equal(linked('../../../outside/external.js'), false);
+  assert.equal(linked('../../../outside/absent.js'), false);
+  assert.equal(linked('../../away/../outside/external.js'), true);
+  assert.equal(linked('../climb/absent.js'), true);
+  assert.equal(workspaceFiles({ cwd: `${root}/away`, root })('absent.js'), true);
+});
+
+test('a root alias whose stored target has a parent component maps to the physical root', async (t) => {
+  const { root: base } = await cacheFixture(t);
+  const root = join(base, 'nested', 'repo');
+  mkdirSync(join(base, 'nested', 'dir'), { recursive: true });
+  mkdirSync(join(root, 'lib'), { recursive: true });
+  file(join(root, 'file'));
+  file(join(root, 'lib', 'hit'));
+  file(join(base, 'repo', 'decoy'));
+  symlinkSync(join(base, 'nested', 'dir'), join(base, 'step'));
+  const names = ['internal', 'internal/missing', 'internal/hit', 'file', 'decoy'];
+  const stored = { plain: root, absolute: `${base}/step/../repo`, relative: 'step/../repo' };
+  for (const [id, target] of Object.entries(stored)) {
+    const alias = join(base, `alias-${id}`);
+    symlinkSync(target, alias);
+    for (const spelling of [alias, `${base}/step/../repo`]) {
+      rmSync(join(root, 'internal'), { force: true });
+      symlinkSync(`${spelling}/lib`, join(root, 'internal'));
+      const namesFile = workspaceFiles({ cwd: spelling, root: spelling });
+      assert.deepEqual(names.map((name) => namesFile(name)), [false, false, true, true, false], `${id} ${spelling}`);
+    }
+  }
 });
