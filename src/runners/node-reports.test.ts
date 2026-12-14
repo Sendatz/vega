@@ -301,15 +301,55 @@ test('an unfinished TAP failure blocks passing reports in either stream or order
     point + '1..1\n# tests',
     point + '1..1\n# tests 1\n# pass 0\n# fail 1\n',
     'TAP version 13\nnot ok 12 - literal \\# TODO',
+    'TAP version 13\nnot ok - broken\n',
+    'TAP version 13\nnot ok - broken\n1..1\n',
+    'TAP version 13\nnot ok broken\n1..1\n',
+    'TAP version 13\n1..1\nnot ok 1 broken\n',
+    'TAP version 13\nnot ok\n1..1\n',
+    'TAP version 13\nBail out! crash\n',
+    'TAP version 13\r\n\x1b[31mBail out!\x1b[0m\r\nTAP version 13\r\n',
   ]) {
     assert.deepEqual(parse(partial), { reports: [], malformed: true }, partial);
     assert.deepEqual(classify(partial), { status: 'unknown' }, partial);
-    for (const pass of [spec, tapReport(['ok 1 - adds'])]) {
+    for (const pass of [spec, tapReport(['ok 1 - adds']), 'Tests: 1 passed, 1 total\n']) {
       assert.deepEqual(classify(pass, partial), { status: 'unknown' }, partial);
       assert.deepEqual(classify(partial, pass), { status: 'unknown' }, partial);
       assert.deepEqual(classify(pass + partial), { status: 'unknown' }, partial);
       assert.deepEqual(classify(partial + pass), { status: 'unknown' }, partial);
+      assert.deepEqual(classify('', pass + partial), { status: 'unknown' }, partial);
+      assert.deepEqual(classify('', partial + pass), { status: 'unknown' }, partial);
     }
+  }
+});
+
+test('TAP failure plans count unnumbered points without proving a pass', () => {
+  const classify = (stdout: string, stderr = '') => classifyTestExecution({ exitCode: 0, stdout, stderr });
+  const interrupted = 'TAP version 13\nBail out! crash\n';
+  const counts = summary('#', { tests: 2, fail: 1 });
+  for (const points of [['ok - adds', 'not ok 2 - broken'], ['ok 1 - adds', 'not ok broken']]) {
+    const failure = ['TAP version 13', ...points, '1..2', ...counts, ''].join('\n');
+    assert.equal(classify(failure, interrupted).status, 'failure');
+    assert.equal(classify(interrupted + failure).status, 'failure');
+    assert.deepEqual(classify(failure.replace('1..2', '1..1')), { status: 'unknown' });
+  }
+  assert.equal(classify(tapReport(['ok - adds'])).status, 'unknown');
+  assert.deepEqual(classify(tapReport(['not ok - broken'])), { status: 'unknown' });
+});
+
+test('TAP interruptions require their own header and ignore directives, nested points and logs', () => {
+  const pass = tapReport(['ok 1 - adds']);
+  for (const other of [
+    'Bail out! log',
+    'not ok - log',
+    'TAP version 14\nBail out! log',
+    'TAP version 13\nTAP version 14\nBail out! log',
+    'TAP version 13\n    Bail out! nested\n    not ok - nested\n1..1',
+    'TAP version 13\n# Bail out! log\n# not ok - log',
+    'TAP version 13\nnot ok - later # TODO reason\nnot ok omitted #skip\n1..2',
+    'TAP version 13\nnot ok\nTAP version 13\n1..1',
+    'TAP version 13\n1..1\nTAP version 13\nnot ok 1',
+  ]) {
+    assert.equal(classifyTestExecution({ exitCode: 0, stdout: pass + other, stderr: '' }).status, 'success', other);
   }
 });
 
