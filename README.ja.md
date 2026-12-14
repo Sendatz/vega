@@ -162,6 +162,26 @@ svega pack find-recurring-issues --min-occurrences 2 --json
 
 ---
 
+## タスクの並列実行を計画する
+
+タスクの登録やワーカーの起動をせずに、並列で進められるタスクを確認できます。`format` は `parse` に依存するため、`Wave 1: parse, docs` と `Wave 2: format` が表示されます。
+
+```sh
+svega task plan-waves --tasks - <<'JSON'
+[
+  {"id":"parse","title":"Parse CSV","ownedPaths":["src/parse.ts"]},
+  {"id":"docs","title":"Document CSV","ownedPaths":["README.md"]},
+  {"id":"format","title":"Format rows","ownedPaths":["src/format.ts"],"dependsOn":["parse"]}
+]
+JSON
+```
+
+実装ごとに作業ツリーを分け、同じファイルを編集するタスクは順番に進めます。マージする前に、各変更を実装者以外の担当者にレビューしてもらいます。
+
+[並列タスクの手順](skills/svega/playbooks/parallel-tasks.md)に沿って通知をまとめ、文面が同じでも個別の結果はすべて残します。
+
+---
+
 ## 不具合修正を追跡する
 
 `svega task` は、実行結果・チェック結果・別の担当者による確認結果・Git/PR の状態をもとにタスクの進捗を記録します。

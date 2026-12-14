@@ -162,6 +162,26 @@ A directory group has `basis: "directory-fallback"` and `confidence: "low"`. It 
 
 ---
 
+## Plan parallel tasks
+
+Preview which tasks can run together without registering tasks or starting workers. The plan shows `Wave 1: parse, docs` and `Wave 2: format` because `format` depends on `parse`.
+
+```sh
+svega task plan-waves --tasks - <<'JSON'
+[
+  {"id":"parse","title":"Parse CSV","ownedPaths":["src/parse.ts"]},
+  {"id":"docs","title":"Document CSV","ownedPaths":["README.md"]},
+  {"id":"format","title":"Format rows","ownedPaths":["src/format.ts"],"dependsOn":["parse"]}
+]
+JSON
+```
+
+Use a separate worktree for each implementation. Run tasks that edit the same file in sequence. Have someone else review each change before merging.
+
+Follow the [parallel tasks playbook](skills/svega/playbooks/parallel-tasks.md) to batch notifications and keep every distinct result, even when messages match.
+
+---
+
 ## Track a bug fix
 
 `svega task` tracks each bug fix or planned change through recorded evidence and observed Git and pull request state:
