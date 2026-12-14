@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { after, before, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { localCommit } from './candidate.js';
@@ -12,7 +12,24 @@ type ObjectFormat = 'sha1' | 'sha256';
 
 function fixtureEnvironment(): NodeJS.ProcessEnv {
   const inherited = Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'));
-  return { ...Object.fromEntries(inherited), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  return {
+    ...Object.fromEntries(inherited), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.excludesFile', GIT_CONFIG_VALUE_0: '/dev/null',
+    GIT_CONFIG_KEY_1: 'core.attributesFile', GIT_CONFIG_VALUE_1: '/dev/null',
+  };
+}
+
+function replaceGitVariables(next: NodeJS.ProcessEnv): void {
+  for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
+  Object.assign(process.env, Object.fromEntries(Object.entries(next).filter(([name]) => name.startsWith('GIT_'))));
+}
+
+const inheritedEnvironment = { ...process.env };
+before(() => replaceGitVariables(fixtureEnvironment()));
+after(() => replaceGitVariables(inheritedEnvironment));
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function git(cwd: string, ...args: string[]): string {
@@ -65,15 +82,15 @@ async function state(repo: string): Promise<string> {
   ].join('\n');
 }
 
-async function partialCloneMissingMerge(t: TestContext) {
-  const { root, clone, merge } = await fixture(t);
+async function partialCloneMissingMerge(t: TestContext, objectFormat: ObjectFormat) {
+  const { root, clone, merge } = await fixture(t, objectFormat);
   const partial = clone('partial', '--filter=blob:none');
   const landed = await merge();
   const marker = join(root, 'transport-invoked');
   const uploadPack = join(root, 'upload-pack');
-  await writeFile(uploadPack, `#!/bin/sh\n: > '${marker}'\nexec git-upload-pack "$@"\n`);
+  await writeFile(uploadPack, `#!/bin/sh\n: > ${shellQuote(marker)}\nexec git-upload-pack "$@"\n`);
   await chmod(uploadPack, 0o700);
-  git(partial, 'config', 'remote.origin.uploadpack', uploadPack);
+  git(partial, 'config', 'remote.origin.uploadpack', shellQuote(uploadPack));
   return { root, partial, landed, transportInvoked: () => existsSync(marker) };
 }
 
@@ -81,14 +98,15 @@ async function withoutGitVariables<T>(root: string, names: readonly string[], us
   const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
   const bin = join(root, 'bin');
   await mkdir(bin);
-  await writeFile(join(bin, 'git'), `#!/bin/sh\nunset ${names.join(' ')}\nexec '${realGit}' "$@"\n`);
+  await writeFile(join(bin, 'git'), `#!/bin/sh\nunset ${names.join(' ')}\nexec ${shellQuote(realGit)} "$@"\n`);
   await chmod(join(bin, 'git'), 0o700);
   const path = process.env['PATH'];
   process.env['PATH'] = `${bin}:${path ?? ''}`;
   try {
     return await use();
   } finally {
-    process.env['PATH'] = path;
+    if (path === undefined) delete process.env['PATH'];
+    else process.env['PATH'] = path;
   }
 }
 
@@ -198,27 +216,29 @@ test('returns undefined for the parent that a shallow checkout lacks', async (t)
   assert.equal(await state(shallow), before);
 });
 
-test('returns undefined for a commit missing from a partial clone without invoking a transport', async (t) => {
-  const { partial, landed, transportInvoked } = await partialCloneMissingMerge(t);
-  const before = await state(partial);
-  assert.equal(await localCommit(partial, landed), undefined);
-  assert.equal(await localCommit(partial, landed, '^1'), undefined);
-  assert.equal(transportInvoked(), false);
-  assert.equal(await state(partial), before);
-});
+for (const objectFormat of ['sha1', 'sha256'] as const) {
+  test(`returns undefined for a commit missing from a ${objectFormat} partial clone without invoking a transport`, async (t) => {
+    const { partial, landed, transportInvoked } = await partialCloneMissingMerge(t, objectFormat);
+    const before = await state(partial);
+    assert.equal(await localCommit(partial, landed), undefined);
+    assert.equal(await localCommit(partial, landed, '^1'), undefined);
+    assert.equal(transportInvoked(), false);
+    assert.equal(await state(partial), before);
+  });
 
-test('invokes no transport when Git ignores GIT_NO_LAZY_FETCH', async (t) => {
-  const { root, partial, landed, transportInvoked } = await partialCloneMissingMerge(t);
-  const before = await state(partial);
-  const resolved = await withoutGitVariables(root, ['GIT_NO_LAZY_FETCH'], () => localCommit(partial, landed));
-  assert.equal(resolved, undefined);
-  assert.equal(transportInvoked(), false);
-  assert.equal(await state(partial), before);
-});
+  test(`invokes no transport in a ${objectFormat} partial clone when Git ignores GIT_NO_LAZY_FETCH`, async (t) => {
+    const { root, partial, landed, transportInvoked } = await partialCloneMissingMerge(t, objectFormat);
+    const before = await state(partial);
+    const resolved = await withoutGitVariables(root, ['GIT_NO_LAZY_FETCH'], () => localCommit(partial, landed));
+    assert.equal(resolved, undefined);
+    assert.equal(transportInvoked(), false);
+    assert.equal(await state(partial), before);
+  });
 
-test('detects the lazy fetch that would happen without both suppressions', async (t) => {
-  const { root, partial, landed, transportInvoked } = await partialCloneMissingMerge(t);
-  const resolved = await withoutGitVariables(root, ['GIT_NO_LAZY_FETCH', 'GIT_ALLOW_PROTOCOL'], () => localCommit(partial, landed));
-  assert.equal(resolved, landed);
-  assert.equal(transportInvoked(), true);
-});
+  test(`detects the ${objectFormat} lazy fetch that would happen without both suppressions`, async (t) => {
+    const { root, partial, landed, transportInvoked } = await partialCloneMissingMerge(t, objectFormat);
+    const resolved = await withoutGitVariables(root, ['GIT_NO_LAZY_FETCH', 'GIT_ALLOW_PROTOCOL'], () => localCommit(partial, landed));
+    assert.equal(resolved, landed);
+    assert.equal(transportInvoked(), true);
+  });
+}
