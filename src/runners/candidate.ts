@@ -45,7 +45,7 @@ const identityVariables = {
 
 function sourceEnvironment(): NodeJS.ProcessEnv {
   const inherited = Object.entries(process.env).filter(([name]) => !repositoryVariables.has(name));
-  return { ...Object.fromEntries(inherited), ...readOnly, GIT_ALLOW_PROTOCOL: '' };
+  return { ...Object.fromEntries(inherited), ...readOnly, GIT_ALLOW_PROTOCOL: '', GIT_GRAFT_FILE: '/dev/null' };
 }
 
 function isolatedEnvironment(): NodeJS.ProcessEnv {
@@ -88,7 +88,7 @@ async function isAncestor(cwd: string, env: NodeJS.ProcessEnv, ancestor: string,
 
 export async function localCommit(repoRoot: string, sha: string, parent: '' | '^1' = ''): Promise<string | undefined> {
   if (!fullOid.test(sha)) return undefined;
-  const env = { ...sourceEnvironment(), GIT_GRAFT_FILE: '/dev/null' };
+  const env = sourceEnvironment();
   const commitOf = (revision: string) => git(repoRoot, env, ['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`])
     .then((output) => output.trim(), () => undefined);
   if (await commitOf(sha) !== sha) return undefined;

@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
+import { withLandedCandidate } from './landed-candidate.js';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
@@ -25,7 +26,9 @@ async function commit(cwd: string, files: Readonly<Record<string, string>>): Pro
 }
 
 async function fixture(t: TestContext): Promise<{ root: string; repo: string; cache: string; base: string; head: string; input: CandidateInput }> {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'svega-candidate-test-')));
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await realpath(await mkdtemp(join(cacheRoot, 'svega-candidate-test-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'Repo');
   const cache = join(root, 'cache');
@@ -110,6 +113,48 @@ test('works from a shallow checkout', async (t) => {
   await withCandidate({ ...input, repoRoot: shallow, baseSha: parent, trunkSha: parent, headSha: next }, async (c: Candidate) => {
     assert.deepEqual(c.changedPaths, ['c.txt']);
     git(c.repoRoot, 'log', '--oneline', c.candidateSha);
+  });
+});
+
+async function withGraft(repo: string, child: string, parent: string, verify: () => Promise<void>): Promise<void> {
+  const grafts = join(repo, '.git', 'info', 'grafts');
+  await ensureDir(dirname(grafts));
+  const entry = `${child} ${parent}\n`;
+  await writeFile(grafts, entry);
+  assert.equal(git(repo, 'rev-parse', `${child}^1`), parent);
+  const before = await snapshot(repo);
+  await verify();
+  assert.equal(await readFile(grafts, 'utf8'), entry);
+  assert.equal(await snapshot(repo), before);
+}
+
+test('materializes the same merge when a graft hides its first parent', async (t) => {
+  const { repo, cache, head: topic } = await fixture(t);
+  const parent = await commit(repo, { 'main.txt': 'main\n' });
+  git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'topic');
+  const merge = git(repo, 'rev-parse', 'HEAD');
+  const input = { repoRoot: repo, cacheRoot: cache, mergeCommitSha: merge };
+  const inspect = () => withLandedCandidate(input, async ({ repoRoot, ...candidate }) => {
+    assert.equal(git(repoRoot, 'rev-parse', 'HEAD^1'), parent);
+    assert.equal(await readFile(join(repoRoot, 'b.txt'), 'utf8'), 'b\n');
+    return candidate;
+  });
+  const control = await inspect();
+  assert.deepEqual(control, {
+    baseSha: parent, headSha: merge, trunkSha: parent, candidateSha: merge,
+    candidateTreeSha: git(repo, 'rev-parse', 'HEAD^{tree}'), changedPaths: ['b.txt'],
+  });
+  await withGraft(repo, merge, topic, async () => {
+    assert.deepEqual(await inspect(), control);
+  });
+});
+
+test('rejects ancestry invented by a graft before creating a candidate', async (t) => {
+  const { repo, cache, base, input } = await fixture(t);
+  const orphan = git(repo, 'commit-tree', 'HEAD^{tree}', '-m', 'unrelated');
+  await withGraft(repo, orphan, base, async () => {
+    await rejectsWithoutUse({ ...input, headSha: orphan, materialize: true }, /not an ancestor/);
+    assert.equal(existsSync(cache), false);
   });
 });
 
