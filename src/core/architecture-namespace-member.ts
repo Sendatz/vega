@@ -8,7 +8,8 @@ interface Declaration {
   readonly ambient: boolean;
 }
 
-type Target = Declaration | 'unknown';
+type Alias = 'ambient' | 'assignment';
+type Target = (Declaration & { readonly alias?: Alias }) | 'unknown';
 
 function combine(kinds: readonly MemberKind[]): MemberKind {
   if (kinds.includes('value')) return 'value';
@@ -70,6 +71,10 @@ function segments(reference: ts.EntityName): [string, ...string[]] {
   return [...segments(reference.left), reference.right.text];
 }
 
+function throughAlias(targets: readonly Target[], alias: Alias): Target[] {
+  return targets.map((target) => target === 'unknown' ? target : { ...target, alias });
+}
+
 function followAlias(
   sourceFile: ts.SourceFile, declaration: Declaration, seen: ReadonlySet<ts.Node>,
 ): Target[] {
@@ -78,7 +83,8 @@ function followAlias(
   if (ts.isExternalModuleReference(node.moduleReference) || seen.has(node)) return ['unknown'];
   const targets = resolve(sourceFile, node.moduleReference, new Set([...seen, node]));
   if (targets.length === 0) return ['unknown'];
-  return targets.map((target) => target === 'unknown' ? target : { node: target.node, ambient: ambient || target.ambient });
+  if (ambient) return throughAlias(targets, 'ambient');
+  return hasModifier(node, ts.SyntaxKind.ExportKeyword) ? throughAlias(targets, 'assignment') : targets;
 }
 
 function resolve(
@@ -90,26 +96,31 @@ function resolve(
   const follow = (declaration: Declaration) => followAlias(sourceFile, declaration, seen);
   let found = named(scope, head).flatMap(follow);
   for (const member of members) {
-    found = found.flatMap((target): Target[] =>
-      target === 'unknown' ? [target] : named(membersOf(target), member).flatMap(follow));
+    found = found.flatMap((target): Target[] => {
+      if (target === 'unknown') return [target];
+      const children = named(membersOf(target), member).flatMap(follow);
+      return target.alias === 'ambient' ? throughAlias(children, 'ambient') : children;
+    });
   }
   return found;
 }
 
-function namespaceKind(namespace: ts.ModuleDeclaration): MemberKind {
+function namespaceKind(namespace: ts.ModuleDeclaration, ambient: boolean, alias?: Alias): MemberKind {
   const body = namespace.body;
   if (body === undefined) return 'erased';
-  if (ts.isModuleDeclaration(body)) return statementKind(declare(body, false));
+  const classify = (statement: ts.Statement) => statementKind(declare(statement, ambient), alias);
+  if (ts.isModuleDeclaration(body)) return classify(body);
   if (!ts.isModuleBlock(body)) return 'unknown';
-  return combine(body.statements.map((statement) => statementKind(declare(statement, false))));
+  return combine(body.statements.map(classify));
 }
 
-function statementKind({ node, ambient }: Declaration): MemberKind {
-  if (ambient || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return 'erased';
+function statementKind({ node, ambient }: Declaration, alias?: Alias): MemberKind {
+  if (alias === 'ambient' || (ambient && alias !== 'assignment')) return 'erased';
+  if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return 'erased';
   if (ts.isClassDeclaration(node) || ts.isVariableStatement(node)) return 'value';
-  if (ts.isFunctionDeclaration(node)) return node.body === undefined ? 'erased' : 'value';
+  if (ts.isFunctionDeclaration(node)) return ambient || node.body !== undefined ? 'value' : 'erased';
   if (ts.isEnumDeclaration(node)) return hasModifier(node, ts.SyntaxKind.ConstKeyword) ? 'erased' : 'value';
-  if (ts.isModuleDeclaration(node)) return namespaceKind(node);
+  if (ts.isModuleDeclaration(node)) return namespaceKind(node, ambient, alias);
   if (ts.isImportEqualsDeclaration(node)) {
     return node.isTypeOnly || !hasModifier(node, ts.SyntaxKind.ExportKeyword) ? 'erased' : 'unknown';
   }
@@ -119,5 +130,6 @@ function statementKind({ node, ambient }: Declaration): MemberKind {
 export function namespaceMemberKind(sourceFile: ts.SourceFile, reference: ts.EntityName): MemberKind {
   if (!ts.isQualifiedName(reference)) return 'unknown';
   const found = resolve(sourceFile, reference, new Set());
-  return found.length === 0 ? 'unknown' : combine(found.map((target) => target === 'unknown' ? target : statementKind(target)));
+  if (found.length === 0) return 'unknown';
+  return combine(found.map((target) => target === 'unknown' ? target : statementKind(target, target.alias)));
 }

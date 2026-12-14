@@ -147,3 +147,41 @@ test('an alias whose target cannot be established is unknown', () => {
   assertKind('unknown', "import Other = require('./other.js');\nnamespace Root { export import Info = Other.Thing; }");
   assertKind('unknown', 'namespace Other { export class T {} }\nnamespace Root { export namespace Other { export interface T {} } export import Info = Other.T; }');
 });
+
+test('a declared alias preserves the exports of its target without emitting a value', () => {
+  for (const target of ['A', 'A.B']) {
+    const source = `namespace ${target} { class Hidden {} export class Visible {} }
+      declare namespace Root { export import Sub = ${target}; }`;
+    assertKind('unknown', source, 'Root.Sub.Hidden');
+    assertKind('erased', source, 'Root.Sub.Visible');
+  }
+});
+
+test('an exported import assigns declared value symbols, including through a local alias', () => {
+  for (const member of ['class T {}', 'const T: number;', 'function T(): void;', 'enum T { One }']) {
+    const source = `declare namespace A { ${member} }`;
+    const alias = 'namespace Root { export import Info = A.T; }';
+    assertKind('erased', source, 'A.T');
+    assertKind('erased', `${source} declare ${alias}`);
+    assertKind('value', `${source} ${alias}`);
+    const chain = 'namespace B { export import T = A.T; } namespace Root { export import Info = B.T; }';
+    assertKind('value', `${source} ${chain}`);
+    assertKind('value', `${source} declare ${chain}`);
+  }
+});
+
+test('an exported import of a declared type or const enum stays erased', () => {
+  for (const member of ['interface T {}', 'type T = number;', 'const enum T { One }']) {
+    const source = `declare namespace A { ${member} }`;
+    assertKind('erased', `${source} namespace Root { export import Info = A.T; }`);
+    assertKind('erased', `${source} namespace B { export import T = A.T; } namespace Root { export import Info = B.T; }`);
+  }
+});
+
+test('assigning a declared namespace does not assign its individual members', () => {
+  const alias = 'namespace Root { export import Info = A; }';
+  const source = `declare namespace A { function T(): void; } ${alias}`;
+  assertKind('value', source);
+  assertKind('erased', source, 'Root.Info.T');
+  assertKind('erased', `declare namespace A { interface T {} } ${alias}`);
+});
