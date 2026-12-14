@@ -211,3 +211,123 @@ test('keeps receipt signing variables out of every Git child', { skip: process.p
   assert.deepEqual(calls.filter((call) => call.split(' ').slice(1).join(' ') !== control), []);
   for (const name of signing) assert.equal(process.env[name], 'synthetic-marker');
 });
+
+interface Blob { readonly body: string; readonly mode: '100644' | '120000' }
+type Entry = string | Blob | { readonly gitlink: string } | Tree;
+interface Tree { readonly [name: string]: Entry }
+
+function isBlob(entry: Exclude<Entry, string>): entry is Blob {
+  return typeof (entry as Partial<Blob>).mode === 'string';
+}
+
+function plumb(cwd: string, input: string | Buffer, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, input, encoding: 'utf8' }).trim();
+}
+
+function record(repo: string, entry: Entry): string {
+  const blob = (body: string): string => plumb(repo, body, 'hash-object', '-w', '--stdin');
+  if (typeof entry === 'string') return `100644 blob ${blob(entry)}`;
+  if (isBlob(entry)) return `${entry.mode} blob ${blob(entry.body)}`;
+  if (typeof entry['gitlink'] === 'string') return `160000 commit ${entry['gitlink']}`;
+  return `040000 tree ${writeTree(repo, entry as Tree)}`;
+}
+
+function writeTree(repo: string, tree: Tree): string {
+  const records = Object.entries(tree).map(([name, entry]) => `${record(repo, entry)}\t${name}\0`);
+  return plumb(repo, records.join(''), 'mktree', '-z');
+}
+
+function commitOf(repo: string, parent: string, tree: string): string {
+  return git(repo, 'commit-tree', tree, '-p', parent, '-m', 'tree');
+}
+
+async function aliases(directory: string, name: string, other: string): Promise<boolean> {
+  const probe = await mkdtemp(join(directory, 'probe '));
+  await writeFile(join(probe, name), '');
+  const found = existsSync(join(probe, other));
+  await rm(probe, { recursive: true });
+  return found;
+}
+
+async function assertRejected(f: Fixture, headSha: string, message: RegExp): Promise<void> {
+  await makeDirty(f.repo);
+  const before = await snapshot(f.repo);
+  let calls = 0;
+  await assert.rejects(withCandidate({ ...f.input, headSha, materialize: true }, async () => { calls++; }), message);
+  assert.equal(calls, 0);
+  assert.deepEqual(await leftovers(f.cache), []);
+  assert.deepEqual(await snapshot(f.repo), before);
+}
+
+const caseNames = ['Readme.txt', 'readme.txt'] as const;
+const collisions: readonly { readonly name: string; readonly names: readonly [string, string]; readonly tree: Tree }[] = [
+  { name: 'file case with distinct contents', names: caseNames, tree: { 'Readme.txt': 'upper\n', 'readme.txt': 'lowercase\n' } },
+  { name: 'file case with equal-length contents', names: caseNames, tree: { 'Readme.txt': 'one\n', 'readme.txt': 'two\n' } },
+  { name: 'file case with equal contents', names: caseNames, tree: { 'Readme.txt': 'same\n', 'readme.txt': 'same\n' } },
+  { name: 'nested file case with equal contents', names: caseNames, tree: { dir: { 'Peer': 'same\n', 'peer': 'same\n' } } },
+  { name: 'directory case with different peers', names: ['Dir', 'dir'], tree: { Dir: { one: '1\n' }, dir: { two: '2\n' } } },
+  { name: 'directory case with equal peers', names: ['Dir', 'dir'], tree: { Dir: { same: 's\n' }, dir: { same: 's\n' } } },
+  { name: 'directory and submodule case', names: ['Sub', 'sub'], tree: { Sub: { gitlink: '1'.repeat(40) }, sub: { file: 'f\n' } } },
+  { name: 'Unicode composition with equal contents', names: ['é', 'é'], tree: { 'é': 'same\n', 'é': 'same\n' } },
+  { name: 'Unicode directory composition', names: ['é', 'é'], tree: { 'é': { one: '1\n' }, 'é': { two: '2\n' } } },
+];
+
+for (const { name, names, tree } of collisions) {
+  test(`materializes distinct files or nothing: ${name}`, async (t) => {
+    const f = await fixture(t);
+    const headSha = commitOf(f.repo, f.base, writeTree(f.repo, tree));
+    if (await aliases(f.root, ...names)) return assertRejected(f, headSha, /materialize/);
+    let calls = 0;
+    await withCandidate({ ...f.input, headSha, materialize: true }, async (c) => {
+      calls++;
+      assertCleanCheckout(c);
+    });
+    assert.equal(calls, 1);
+  });
+}
+
+test('materializes symlinks, submodules, equal peers and decomposed names as stored', async (t) => {
+  const { repo, root, base, input } = await fixture(t);
+  const outside = join(root, 'outside');
+  await writeFile(outside, 'o\n');
+  const link = (body: string): Blob => ({ body, mode: '120000' });
+  const headSha = commitOf(repo, base, writeTree(repo, {
+    one: { same: 's\n' }, two: { same: 's\n' }, 'é': 'd\n', 'sp ace\n"q"': 'q\n',
+    first: link(outside), second: link(outside), dangling: link('missing'), module: { gitlink: base },
+  }));
+  await withCandidate({ ...input, headSha, materialize: true }, async (c) => {
+    assert.equal(await readlink(join(c.repoRoot, 'first')), outside);
+    assert.equal(await readlink(join(c.repoRoot, 'dangling')), 'missing');
+    assert.deepEqual(await readdir(join(c.repoRoot, 'module')), []);
+    assert.ok((await readdir(c.repoRoot)).includes('é'));
+    assertCleanCheckout(c);
+  });
+});
+
+test('handles a name that is not UTF-8 by its bytes', async (t) => {
+  const { repo, root, base, input } = await fixture(t);
+  const name = Buffer.from([0xff]);
+  const probe = Buffer.concat([Buffer.from(`${root}/`), name]);
+  const supported = await writeFile(probe, '').then(() => true, () => false);
+  const blob = plumb(repo, 'x\n', 'hash-object', '-w', '--stdin');
+  const tree = plumb(repo, Buffer.concat([Buffer.from(`100644 blob ${blob}\t`), name, Buffer.from('\0')]), 'mktree', '-z');
+  const sha = commitOf(repo, base, tree);
+  let calls = 0;
+  const run = withCandidate({ ...input, headSha: sha, trunkSha: sha, materialize: true }, async () => { calls++; });
+  if (supported) await run;
+  else await assert.rejects(run);
+  assert.equal(calls, supported ? 1 : 0);
+});
+
+test('refuses a checkout that is not clean', { skip: process.platform === 'win32' }, async (t) => {
+  const f = await fixture(t);
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = join(f.root, 'stray bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'git'), ['#!/bin/sh', `'${realGit}' "$@" || exit`, '[ "$3" != reset ] || : > stray', ''].join('\n'));
+  await chmod(join(bin, 'git'), 0o755);
+  const path = process.env['PATH'] ?? '';
+  t.after(() => { process.env['PATH'] = path; });
+  process.env['PATH'] = `${bin}${delimiter}${path}`;
+  await assertRejected(f, f.head, /not clean/);
+});
