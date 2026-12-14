@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ensureDir, resolveCacheRoot } from './core/cache.js';
 
 const entrypoint = fileURLToPath(new URL('../bin/svega', import.meta.url));
 
-function fixture(t: TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-capabilities-')));
+function fixture(t: TestContext, parent = tmpdir()) {
+  const root = realpathSync(mkdtempSync(join(parent, 'svega-capabilities-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
@@ -92,18 +93,36 @@ function writePack(root: string, capabilities: object) {
   return pack;
 }
 
-test('verify dry-run uses a config bundled with a pack', (t) => {
-  const { root, repo, git, run } = fixture(t);
-  const pack = writePack(root, { verify: { config: './browser.config.mjs' } });
-  writeFileSync(join(pack, 'browser.config.mjs'), 'throw new Error("dry-run must not load the config");\n');
-  const bundle = join(root, 'pack.tgz');
-  run(['pack', 'bundle', pack, '--out', bundle]);
-  run(['pack', 'add', bundle]);
-  const preview = run(['verify', '--dry-run', '--spec', 'smoke', '--json']);
-  assert.match(preview, /"status": "dry-run"/);
-  assert.match(preview, /playwright test --config .*\/browser\.config\.mjs .* -- smoke/);
-  assert.equal(existsSync(join(repo, 'playwright.config.mjs')), false);
-  assert.equal(git('status', '--porcelain', '--ignored'), '');
+test('verify dry-run uses a config bundled with a pack', async (t) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const spaced = mkdtempSync(join(cacheRoot, 'capability preview '));
+  t.after(() => rmSync(spaced, { recursive: true, force: true }));
+  const quoted = (argument: string) => /\s/.test(argument) ? JSON.stringify(argument) : argument;
+
+  for (const parent of [tmpdir(), spaced]) {
+    const { root, repo, cache, git, run } = fixture(t, parent);
+    const pack = writePack(root, { verify: { config: './browser.config.mjs' } });
+    const config = 'throw new Error("dry-run must not load the config");\n';
+    writeFileSync(join(pack, 'browser.config.mjs'), config);
+    const bundle = join(root, 'pack.tgz');
+    run(['pack', 'bundle', pack, '--out', bundle]);
+    run(['pack', 'add', bundle]);
+    const preview = run(['verify', '--dry-run', '--spec', 'smoke', '--json']);
+    assert.match(preview, /"status": "dry-run"/);
+    const report: unknown = JSON.parse(preview);
+    assert.ok(typeof report === 'object' && report !== null
+      && 'command' in report && typeof report.command === 'string'
+      && 'configPath' in report && typeof report.configPath === 'string'
+      && 'artifactDir' in report && typeof report.artifactDir === 'string', preview);
+    assert.equal(basename(report.configPath), 'browser.config.mjs');
+    assert.match(relative(join(cache, 'packs'), report.configPath), /^(?!\.\.)/);
+    assert.equal(readFileSync(report.configPath, 'utf8'), config);
+    assert.equal(report.command, `playwright test --config ${quoted(report.configPath)} --output ${
+      quoted(report.artifactDir)} --reporter=json --update-snapshots=none -- smoke`);
+    assert.equal(existsSync(join(repo, 'playwright.config.mjs')), false);
+    assert.equal(git('status', '--porcelain', '--ignored'), '');
+  }
 });
 
 test('verify checks the source of an inherited command even when the repo overlay is approved', (t) => {
