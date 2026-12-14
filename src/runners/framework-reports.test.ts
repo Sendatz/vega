@@ -158,3 +158,69 @@ test('leaves prose without a standalone outcome neutral next to a pass', () => {
     assert.equal(decide(passingJest, line), 'success', line);
   }
 });
+
+function bothFormats(bodies: readonly string[]): string[] {
+  return bodies.flatMap((body) => [`Tests: ${body}`, `      Tests  ${body}`]);
+}
+
+function layouts(passing: string, line: string): [stdout: string, stderr: string][] {
+  return [
+    [passing, line],
+    [line, passing],
+    [`${passing}\n${line}\n`, ''],
+    [`${line}\n${passing}\n`, ''],
+    ['', `${passing}\r\n${line}`],
+    ['', `${line}\n${passing}`],
+  ];
+}
+
+test('keeps first words that only resemble an outcome neutral next to a pass', () => {
+  const neighbours = bothFormats([
+    'see the log for total runtime',
+    'see todo.md',
+    'see failed.log',
+    'use the total runtime for sharding',
+    'failed.log',
+    'failed-tests.log has the details',
+    'failed_tests.txt',
+    'failed/output.txt',
+    'todo.md lists the gaps',
+    'total.json',
+    'passed:results',
+    'total runtime is in the log',
+    'todo list lives in the tracker',
+    'failedTests.log',
+    'no tests, failed.log',
+  ]);
+  assertAll(neighbours, { reports: [], malformed: false });
+  for (const line of neighbours) {
+    for (const passing of [passingJest, passingVitest]) {
+      for (const [stdout, stderr] of layouts(passing, line)) assert.equal(decide(stdout, stderr), 'success', line);
+    }
+  }
+});
+
+test('flags a leading incomplete status before a boundary or status phrase', () => {
+  const statuses = bothFormats([
+    'failed',
+    '(failed)',
+    'failed!',
+    'failed.',
+    'failed. See the log',
+    'failed: see the log',
+    'failed; see the log',
+    'failed,see the log',
+    'failed|passed',
+    'failed - see the log',
+    'failed (see failed.log)',
+    'failed to run',
+    'cancelled due to a timeout',
+    'skipped because the setup threw',
+  ]);
+  assertAll(statuses, { reports: [], malformed: true });
+  for (const line of statuses) {
+    for (const passing of [passingJest, passingVitest]) {
+      for (const [stdout, stderr] of layouts(passing, line)) assert.equal(decide(stdout, stderr), 'unknown', line);
+    }
+  }
+});

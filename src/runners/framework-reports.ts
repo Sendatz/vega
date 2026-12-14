@@ -37,11 +37,17 @@ function hasOnlySupportedSegments(format: TestExecutionFormat, body: string): bo
     && withoutVitestTotal.split(/[,|]/).every((entry) => segment.test(entry));
 }
 
-const namedOutcome = /(?<![\w-])(?:passed|failed|skipped|todo|cancelled|total)(?![\w-])/;
+const outcome = '(?:passed|failed|skipped|todo|cancelled|total)';
+// A digit-free body is incomplete only when it opens with an outcome that then ends, hits a delimiter,
+// or continues as a status phrase. This keeps filenames such as failed.log and ordinary prose neutral.
+const incompleteStatus = new RegExp(
+  `^(?:\\(${outcome}\\)|${outcome})`
+  + '(?=$|[.!?:]+(?:\\s|$)|\\s*[,|;]|\\s+(?:[-–—](?:\\s|$)|\\(|(?:to (?:run|start|load|execute|complete|finish|compile)|due to|because)\\b))',
+);
 
 function malformedOrReport(format: TestExecutionFormat, body: string): FrameworkLineParse {
   if (!hasOnlySupportedSegments(format, body)) {
-    return /\d/.test(body) || namedOutcome.test(body) ? { kind: 'malformed' } : { kind: 'none' };
+    return /\d/.test(body) || incompleteStatus.test(body) ? { kind: 'malformed' } : { kind: 'none' };
   }
   const passedValues = countValues(body, 'passed');
   const failedValues = countValues(body, 'failed');
