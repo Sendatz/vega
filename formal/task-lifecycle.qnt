@@ -7,8 +7,10 @@ module TaskLifecycle {
   var reviewer: int
   var failedVerdicts: int
   var protectedMergeAllowed: bool
+  var isBug: bool
 
-  action init = all {
+  action initTask(bug: bool): bool = all {
+    isBug' = bug,
     stage' = "created",
     headSha' = 0,
     gateHeadSha' = -1,
@@ -17,6 +19,15 @@ module TaskLifecycle {
     reviewer' = 0,
     failedVerdicts' = 0,
     protectedMergeAllowed' = false,
+  }
+
+  action initBug = initTask(true)
+
+  action initChange = initTask(false)
+
+  action init = any {
+    initBug,
+    initChange,
   }
 
   action recordRepro = all {
@@ -29,10 +40,12 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action commitChange = all {
-    stage == "base-result-recorded"
+    (stage == "created" and not(isBug))
+      or stage == "base-result-recorded"
       or stage == "in-progress"
       or stage == "checks-passed"
       or stage == "review-passed",
@@ -45,6 +58,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action passChecks = all {
@@ -58,6 +72,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action failChecks = all {
@@ -71,6 +86,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action recordReviewPass(actor: int): bool = all {
@@ -86,6 +102,7 @@ module TaskLifecycle {
     reviewer' = actor,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = true,
+    isBug' = isBug,
   }
 
   action recordReviewFail(actor: int): bool = all {
@@ -101,6 +118,7 @@ module TaskLifecycle {
     owner' = owner,
     reviewer' = reviewer,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action mergeProtected = all {
@@ -118,6 +136,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    isBug' = isBug,
   }
 
   action stopTask = all {
@@ -131,6 +150,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    isBug' = isBug,
   }
 
   action stutter = all {
@@ -142,6 +162,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    isBug' = isBug,
   }
 
   action step = any {
@@ -185,7 +206,7 @@ module TaskLifecycle {
   }
 
   run fullLifecycleWitnessTest =
-    init
+    initBug
       .then(recordRepro)
       .then(commitChange)
       .then(passChecks)
@@ -195,4 +216,32 @@ module TaskLifecycle {
       .then(recordReviewPass(2))
       .then(mergeProtected)
       .expect(stage == "merged" and headSha == 2 and verdictHeadSha == 2 and reviewer == 2)
+
+  run svegaCliTraceTest =
+    initBug
+      .expect(and { stage == "created", headSha == 0, gateHeadSha == -1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(recordRepro)
+      .expect(and { stage == "base-result-recorded", headSha == 0, gateHeadSha == -1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(commitChange)
+      .expect(and { stage == "in-progress", headSha == 1, gateHeadSha == -1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(passChecks)
+      .expect(and { stage == "checks-passed", headSha == 1, gateHeadSha == 1, verdictHeadSha == -1, failedVerdicts == 0, protectedMergeAllowed == false, safetyInvariant })
+      .then(recordReviewFail(2))
+      .expect(and { stage == "in-progress", headSha == 1, gateHeadSha == 1, verdictHeadSha == -1, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+      .then(commitChange)
+      .expect(and { stage == "in-progress", headSha == 2, gateHeadSha == 1, verdictHeadSha == -1, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+      .then(passChecks)
+      .expect(and { stage == "checks-passed", headSha == 2, gateHeadSha == 2, verdictHeadSha == -1, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+      .then(recordReviewPass(2))
+      .expect(and { stage == "review-passed", headSha == 2, gateHeadSha == 2, verdictHeadSha == 2, failedVerdicts == 1, protectedMergeAllowed == true, safetyInvariant })
+      .then(commitChange)
+      .expect(and { stage == "in-progress", headSha == 3, gateHeadSha == 2, verdictHeadSha == 2, failedVerdicts == 1, protectedMergeAllowed == false, safetyInvariant })
+
+  run changeTaskCommitsFromCreatedWitnessTest =
+    initChange
+      .then(commitChange)
+      .expect(stage == "in-progress" and headSha == 1)
+
+  run bugTaskCannotCommitBeforeBaseResultTest =
+    initBug.then(commitChange).fail()
 }
