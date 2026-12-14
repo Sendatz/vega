@@ -4741,8 +4741,11 @@ ${outcome.summary}`);
   if (mode !== 'headless') throw new Error('Use job-run prepare for harness-native or orchestrator-native execution');
   const dir = outcomeDir(args, repo);
   await assertOutsideWorktree(repo.root, dir);
+  const jobPaths = Object.fromEntries(resolvedJobs.flatMap(({ id, ownedPaths }) =>
+    ownedPaths === undefined ? [] : [[id, ownedPaths] as const]));
   const report = await runMission({
     ...settings, ...invocation, executionMode: mode, executor, gateVerifier: gateVerifier(args, repo.root),
+    jobPaths, scopeBudget: { jobAllowedPaths: jobPaths },
     runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
