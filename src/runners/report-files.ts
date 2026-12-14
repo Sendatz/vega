@@ -1,5 +1,6 @@
 import { lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
+import { matchesPrintedLabel } from './printed-label.js';
 
 export interface TestWorkspace {
   readonly cwd: string;
@@ -122,12 +123,7 @@ export function workspaceFiles(workspace: TestWorkspace | undefined): NamesFile 
   };
 }
 
-const CONTROL_CHARACTERS: Readonly<Record<string, string>> = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
-
 // Node prints control characters in a name as backslash sequences, which a file name can also hold.
 export function namesReportedFile(namesFile: NamesFile, name: string, whenExhausted?: boolean): boolean {
-  return namesFile(name, whenExhausted) || namesFile(
-    name.replace(/\\([bfnrtv])/g, (sequence, letter: string) => CONTROL_CHARACTERS[letter] ?? sequence),
-    whenExhausted,
-  );
+  return matchesPrintedLabel(name, (candidate) => namesFile(candidate, whenExhausted), whenExhausted);
 }
