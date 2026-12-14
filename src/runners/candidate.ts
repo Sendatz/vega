@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { copyFile, lstat, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 
 export interface Candidate {
   readonly repoRoot: string;
@@ -19,6 +20,7 @@ export interface CandidateInput {
   readonly baseSha: string;
   readonly headSha: string;
   readonly trunkSha: string;
+  readonly materialize?: true;
 }
 
 interface Source {
@@ -62,11 +64,15 @@ function decodeOutput(output: Buffer): string {
   }
 }
 
-async function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[]): Promise<string> {
+async function gitBytes(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[]): Promise<Buffer> {
   const { stdout } = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
-    cwd, env, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer',
+    cwd, env: withoutReceiptSigningKeys(env), maxBuffer: 64 * 1024 * 1024, encoding: 'buffer',
   });
-  return decodeOutput(stdout);
+  return stdout;
+}
+
+async function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[]): Promise<string> {
+  return decodeOutput(await gitBytes(cwd, env, args));
 }
 
 function exitedWithOne(error: unknown): boolean {
@@ -166,6 +172,34 @@ async function merge(directory: string, trunkSha: string, headSha: string): Prom
   return (await git(directory, { ...env, ...identityVariables }, commit)).trim();
 }
 
+async function assertDistinctFiles(directory: string, listing: Buffer): Promise<void> {
+  const paths = new Set(listing.toString('latin1').split('\0').filter(Boolean).flatMap((path) => {
+    const parts = path.split('/');
+    return parts.map((_, depth) => parts.slice(0, depth + 1).join('/'));
+  }));
+  const root = Buffer.from(`${directory}/`);
+  const owners = new Map<string, string>();
+  for (const path of paths) {
+    const stats = await lstat(Buffer.concat([root, Buffer.from(path, 'latin1')]), { bigint: true });
+    const file = `${stats.dev}:${stats.ino}`;
+    const owner = owners.get(file);
+    if (owner !== undefined) {
+      const names = [owner, path].map((name) => JSON.stringify(Buffer.from(name, 'latin1').toString()));
+      throw new Error(`Cannot materialize the candidate: ${names.join(' and ')} are one file on this disk`);
+    }
+    owners.set(file, path);
+  }
+}
+
+async function checkout(directory: string): Promise<void> {
+  const env = isolatedEnvironment();
+  await git(directory, env, ['config', '--local', 'core.precomposeunicode', 'false']);
+  await git(directory, env, ['reset', '--hard', '--quiet']);
+  await assertDistinctFiles(directory, await gitBytes(directory, env, ['ls-files', '-z']));
+  const status = await gitBytes(directory, env, ['status', '--porcelain', '-z', '--untracked-files=all', '--ignored', '--ignore-submodules=none']);
+  if (status.length > 0) throw new Error('Cannot materialize the candidate: the checkout is not clean');
+}
+
 async function snapshot(directory: string, input: CandidateInput): Promise<Candidate> {
   const env = isolatedEnvironment();
   const run = (...args: string[]): Promise<string> => git(directory, env, args);
@@ -173,6 +207,7 @@ async function snapshot(directory: string, input: CandidateInput): Promise<Candi
   const candidateSha = await merge(directory, trunkSha, headSha);
   const candidateTreeSha = (await run('rev-parse', `${candidateSha}^{tree}`)).trim();
   await run('update-ref', '--no-deref', 'HEAD', candidateSha);
+  if (input.materialize === true) await checkout(directory);
   const diff = await run('diff', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', '--name-only', '-z', trunkSha, candidateSha, '--');
   return {
     repoRoot: directory, baseSha, headSha, trunkSha, candidateTreeSha, candidateSha,
