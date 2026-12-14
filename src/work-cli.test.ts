@@ -1,17 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import { resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath, workArtifactsDir } from './core/work.js';
-
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
 function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
@@ -19,81 +12,6 @@ function sha256(text: string): string {
 
 function lastNonEmptyLine(stdout: string): string {
   return stdout.trimEnd().split('\n').filter((line) => line.trim().length > 0).at(-1) ?? '';
-}
-
-interface RepoFixture {
-  readonly root: string;
-  readonly repo: string;
-  readonly home: string;
-  readonly cacheDir: string;
-  readonly env: NodeJS.ProcessEnv;
-  readonly git: (cwd: string, ...args: string[]) => string;
-  readonly run: (args: readonly string[], opts?: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv }) => Promise<{
-    readonly code: number;
-    readonly stdout: string;
-    readonly stderr: string;
-  }>;
-  readonly stateDir: () => string;
-}
-
-function makeFixture(t: test.TestContext, files: Record<string, string> = { 'app.txt': 'v1\n' }): RepoFixture {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-work-cli-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const repo = join(root, 'repo');
-  const home = join(root, 'home');
-  const cacheDir = join(root, 'cache');
-  mkdirSync(repo, { recursive: true });
-  mkdirSync(home, { recursive: true });
-
-  const git = (cwd: string, ...args: string[]) =>
-    execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
-
-  git(repo, 'init', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test User');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(repo, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content);
-  }
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-m', 'init');
-
-  const baseEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    HOME: home,
-    XDG_CONFIG_HOME: join(home, '.config'),
-    XDG_CACHE_HOME: join(home, '.cache'),
-    SVEGA_CACHE_DIR: cacheDir,
-  };
-
-  const run = async (
-    args: readonly string[],
-    opts: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv } = {},
-  ) => {
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        process.execPath,
-        [cli, '--cwd', opts.cwd ?? repo, '--home', home, ...args],
-        { cwd: opts.cwd ?? repo, env: opts.env ?? baseEnv, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
-      );
-      return { code: 0, stdout, stderr };
-    } catch (error) {
-      const err = error as { code?: number; stdout?: string; stderr?: string };
-      return {
-        code: typeof err.code === 'number' ? err.code : 1,
-        stdout: err.stdout ?? '',
-        stderr: err.stderr ?? '',
-      };
-    }
-  };
-
-  const stateDir = () => {
-    const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-    return resolveRepoStateDir(commonDir, baseEnv);
-  };
-
-  return { root, repo, home, cacheDir, env: baseEnv, git, run, stateDir };
 }
 
 function makeFakeGhDir(root: string, behavior: 'merged' | 'open-after-merge', branch: string, headSha: string, trunkSha: string): string {
@@ -149,16 +67,6 @@ process.exit(1);
   writeFileSync(scriptPath, script, { mode: 0o755 });
   chmodSync(scriptPath, 0o755);
   return binDir;
-}
-
-function envWithoutGh(baseEnv: NodeJS.ProcessEnv, root: string): NodeJS.ProcessEnv {
-  const safeBin = join(root, 'no-gh-bin');
-  mkdirSync(safeBin, { recursive: true });
-  const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
-  const gitShim = join(safeBin, 'git');
-  writeFileSync(gitShim, `#!/bin/sh\nexec ${JSON.stringify(gitPath)} "$@"\n`, { mode: 0o755 });
-  chmodSync(gitShim, 0o755);
-  return { ...baseEnv, PATH: `${safeBin}:${dirname(process.execPath)}` };
 }
 
 test('checks 1 & 25: task has no --stage option, primary help lists canonical 7 commands, help --all lists Advanced', async (t) => {
@@ -604,7 +512,7 @@ test('multi-repo work add isolates worktree paths per repo and detached worktree
 
   const repo2 = join(fx1.root, 'repo-two');
   mkdirSync(repo2, { recursive: true });
-  const git2 = (...args: string[]) => execFileSync('git', args, { cwd: repo2, stdio: 'pipe', encoding: 'utf8' });
+  const git2 = (...args: string[]) => fx1.git(repo2, ...args);
   git2('init', '-b', 'main');
   git2('config', 'user.email', 'test@example.com');
   git2('config', 'user.name', 'Test User');
