@@ -81,7 +81,7 @@ svega doctor                         # 最新状態になっているか確認
 
 ローカルのアップグレード検査は常にオフラインで実行され、同梱スキル（ネストされたリファレンスを含む）の SHA-256 コンテンツ指紋とフック定義の意味的整合性を検証します。ローカルで手動編集されたスキルコピーや Vega 管理外のプラグインは上書きせず、手動確認項目として報告します。
 
-旧バージョンのコマンド名（`svega pack`・`svega work`・`svega verify`・`svega verdict`・`svega land` 等）や既存の `w1` タスクも互換エイリアスとして引き続き動作します。
+旧バージョンのコマンド名（`svega rules`・`svega work`・`svega verify`・`svega verdict`・`svega land` 等）や既存の `w1` タスクも互換エイリアスとして引き続き動作します。
 
 ---
 
@@ -178,7 +178,7 @@ JSON
 
 実装ごとに作業ツリーを分け、同じファイルを編集するタスクは順番に進めます。マージする前に、各変更を実装者以外の担当者にレビューしてもらいます。
 
-[並列タスクの手順](skills/svega/playbooks/parallel-tasks.md)に沿って通知をまとめ、文面が同じでも個別の結果はすべて残します。
+[並行タスク手順（英語）](skills/svega/playbooks/parallel-tasks.md)に沿って通知をまとめ、文面が同じでも個別の結果はすべて残します。
 
 ---
 
@@ -199,7 +199,7 @@ created ─► (不具合: base-result-recorded) ─► in-progress ─► check
 
 ```sh
 svega task add "検索結果が0件のときの表示を修正" --bug --owner implementer
-# Created task-1 · 検索結果が0件のときの表示を修正
+# Created task-1  検索結果が0件のときの表示を修正 (bug)
 svega task reproduce task-1 -- node --test test/search.test.js
 ```
 
@@ -270,16 +270,16 @@ svega task status
 | `doctor` | `--pstack`, `--no-pstack` | インストールやリポジトリ設定の問題を調べる。 |
 | `status` | *（Git リポジトリ内の既定動作）* | チェックの設定、未完了のタスク、次に行う操作を表示する。 |
 | `check` | `--base`, `--files`, `--full` | 現在の変更に静的チェック（`filePatternChecks` を含む）を実行する。 |
-| `rules` | `generate [--apply]`, `export-shared`, `add-pattern-check`, `register`, `sync`, `show-active`, `validate`, `test-restriction` | チェック、テスト、操作制限のルールを作成・管理する。 |
+| `pack` | `generate [--apply]`, `export-shared`, `add-pattern-check`, `register`, `sync`, `show-active`, `validate`, `test-restriction` | チェック、テスト、操作制限のルールパックを作成・管理する。 |
 | `trust` | `status`, `approve`, `revoke`, `add-source`, `remove-source` | リポジトリやルールの配布元に含まれるコマンドの実行許可を管理する。 |
-| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop` | 不具合修正や変更をタスクに登録し、レビューとマージまで追跡する。 |
+| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop`, `plan-waves` | 不具合修正や変更をタスクに登録し、レビューとマージまで追跡する。 |
 
 <details>
 <summary>全コマンド一覧（<code>svega help --all</code>）</summary>
 
 - **初期設定:** `init`, `doctor`, `integrations`, `config`, `upgrade`, `help`
 - **リポジトリ:** `status`, `context`, `repositories`, `extensions`
-- **チェック:** `check`, `rules`, `trust`, `test`, `test-ui`, `check-api`, `check-model`, `baseline`
+- **チェック:** `check`, `pack`, `trust`, `test`, `test-ui`, `check-api`, `check-model`, `baseline`
 - **タスク:** `task`, `run-summary`, `check-history`
 - **自動化:** `agents`, `select-agent`, `run-agent`, `run-jobs`, `suggest-tasks`, `schedule`, `fix-suggestions`, `worker-tools`
 - **詳細コマンド:** `pr`, `job-run`, `parallel-tasks`, `hook`
