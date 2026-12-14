@@ -34,7 +34,7 @@ function parseArgs(argv) {
       options.once = true;
       continue;
     }
-    if (!['--pr-number', '--head-sha', '--merge-sha', '--root', '--output', '--timeout-ms'].includes(arg)) {
+    if (!['--pr-number', '--head-sha', '--merge-sha', '--root', '--output', '--timeout-ms', '--interval-ms'].includes(arg)) {
       throw new Error(`Unknown argument: ${arg}`);
     }
     const value = argv[index + 1];
@@ -45,7 +45,6 @@ function parseArgs(argv) {
   for (const required of ['pr-number', 'head-sha', 'merge-sha', 'root']) {
     if (options[required] === undefined) throw new Error(`--${required} is required`);
   }
-  if (!options.once) throw new Error('--once is required');
   return options;
 }
 
@@ -384,6 +383,10 @@ async function scanOnce(context, intended, deadline) {
   }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function writeOutput(path, result) {
   if (path === undefined) return;
   appendFileSync(path, `digest=${result.digest}\ndecision=${result.decision}\n`);
@@ -396,6 +399,7 @@ async function main() {
   const mergeSha = requireSha(args['merge-sha'], 'tested merge SHA', 40);
   if (!isCommitSha(headSha) || !isCommitSha(mergeSha)) throw new Error('revision SHAs must use lowercase hexadecimal');
   const timeoutMs = integer(args['timeout-ms'], '--timeout-ms', 600_000);
+  const intervalMs = integer(args['interval-ms'], '--interval-ms', 5_000);
   const repository = process.env.GITHUB_REPOSITORY;
   const [owner, repo] = repositoryParts(repository);
   const context = {
@@ -407,10 +411,24 @@ async function main() {
   const actualInputs = executableConfigInputs(args.root);
   const intended = { repository, prNumber, headSha, mergeSha, actualInputs };
   const deadline = Date.now() + timeoutMs;
-  const result = await scanOnce(context, intended, deadline);
-  if (result === undefined) throw new Error(`no approval artifact for pull request ${prNumber} head ${headSha}`);
-  writeOutput(args.output, result);
-  process.stdout.write(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
+  let lastReason = `no approval artifact for pull request ${prNumber} head ${headSha}`;
+  for (;;) {
+    let result;
+    try {
+      result = await scanOnce(context, intended, deadline);
+    } catch (error) {
+      if (error instanceof RejectedEvidence) throw error;
+      lastReason = error instanceof Error ? error.message : String(error);
+    }
+    if (result !== undefined) {
+      writeOutput(args.output, result);
+      process.stdout.write(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
+      return;
+    }
+    if (args.once || Date.now() + intervalMs >= deadline) break;
+    await sleep(intervalMs);
+  }
+  throw new Error(`independent executable-config approval is absent or still unavailable after bounded waiting: ${lastReason}`);
 }
 
 try {
