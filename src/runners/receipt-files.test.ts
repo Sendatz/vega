@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import {
+  openReceiptDirectory, readBlob, readReceipt, readText, receiptDirectory, writeBlob, writeReceipt,
+} from './receipt-files.js';
+
+const headSha = 'a'.repeat(40);
+
+async function freshCache(context: TestContext): Promise<string> {
+  const parent = resolveCacheRoot();
+  await ensureDir(parent);
+  const cacheRoot = await mkdtemp(join(parent, 'receipt files '));
+  context.after(() => rm(cacheRoot, { recursive: true, force: true }));
+  return cacheRoot;
+}
+
+async function freshStore(context: TestContext) {
+  const cacheRoot = await freshCache(context);
+  return openReceiptDirectory({ cacheRoot, headSha });
+}
+
+function blobRef(bytes: Uint8Array): string {
+  return `blobs/${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
+test('round trips distinct bytes, text, and the receipt', async (context) => {
+  const store = await freshStore(context);
+  const binary = Buffer.from([0, 255, 128, 10]);
+  const text = '﻿a legitimate � stays';
+  const binaryRef = await writeBlob(store, binary);
+  const textRef = await writeBlob(store, text);
+  await writeReceipt(store, '{"n":1}');
+
+  assert.equal(binaryRef, blobRef(binary));
+  assert.deepEqual(await readBlob(store.directory, binaryRef), binary);
+  assert.equal(await readText(store.directory, textRef), text);
+  assert.equal(await readReceipt(store.directory), '{"n":1}');
+});
+
+test('repeated writes of identical content leave one blob and no temp files', async (context) => {
+  const store = await freshStore(context);
+  const first = await writeBlob(store, 'same');
+  const second = await writeBlob(store, 'same');
+  await writeReceipt(store, 'old');
+  await writeReceipt(store, 'new');
+
+  assert.equal(second, first);
+  assert.equal(await readReceipt(store.directory), 'new');
+  assert.deepEqual(await readdir(join(store.directory, 'blobs')), [first.slice('blobs/'.length)]);
+  assert.deepEqual((await readdir(store.directory)).sort(), ['blobs', 'receipt.json']);
+});
+
+test('opening removes a stale receipt and keeps blobs', async (context) => {
+  const cacheRoot = await freshCache(context);
+  const input = { cacheRoot, headSha: 'b'.repeat(64) };
+  const stale = await openReceiptDirectory(input);
+  const ref = await writeBlob(stale, 'kept');
+  await writeReceipt(stale, 'stale');
+
+  const reopened = await openReceiptDirectory(input);
+
+  assert.equal(reopened.directory, await receiptDirectory(input));
+  await assert.rejects(readReceipt(reopened.directory), /Stored evidence is missing: receipt\.json/);
+  assert.equal(await readText(reopened.directory, ref), 'kept');
+});
+
+test('rejects a head that is not a full lowercase commit id before touching the cache', async (context) => {
+  const cacheRoot = await freshCache(context);
+  for (const bad of ['', '../escape', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), `${headSha}\n`]) {
+    await assert.rejects(receiptDirectory({ cacheRoot, headSha: bad }), /full commit SHA/);
+    await assert.rejects(openReceiptDirectory({ cacheRoot, headSha: bad }), /full commit SHA/);
+  }
+  assert.deepEqual(await readdir(cacheRoot), []);
+});
+
+test('rejects a cache child that is a link and leaves its target alone', async (context) => {
+  const cacheRoot = await freshCache(context);
+  const outside = await freshCache(context);
+  await symlink(outside, join(cacheRoot, 'verified-candidates'));
+
+  await assert.rejects(openReceiptDirectory({ cacheRoot, headSha }), /not a plain directory/);
+  assert.deepEqual(await readdir(outside), []);
+});
+
+test('refuses to write after a pinned directory is replaced', async (context) => {
+  const store = await freshStore(context);
+  const moved = `${store.directory}-moved`;
+  await rename(store.directory, moved);
+  await mkdir(join(store.directory, 'blobs'), { recursive: true });
+
+  await assert.rejects(writeBlob(store, 'late'), /Cache directory was replaced/);
+  await assert.rejects(writeReceipt(store, 'late'), /Cache directory was replaced/);
+  assert.deepEqual(await readdir(store.directory), ['blobs']);
+  assert.deepEqual(await readdir(join(store.directory, 'blobs')), []);
+  assert.deepEqual(await readdir(join(moved, 'blobs')), []);
+});
+
+test('removes its own temp file when publishing fails', async (context) => {
+  const store = await freshStore(context);
+  await mkdir(join(store.directory, 'receipt.json'));
+  await writeFile(join(store.directory, 'receipt.json.neighbor'), 'not ours');
+
+  await assert.rejects(writeReceipt(store, 'blocked'), { syscall: 'rename' });
+  assert.deepEqual((await readdir(store.directory)).sort(), ['blobs', 'receipt.json', 'receipt.json.neighbor']);
+  assert.equal(await readFile(join(store.directory, 'receipt.json.neighbor'), 'utf8'), 'not ours');
+});
+
+test('rejects missing, altered, and nonregular leaves', async (context) => {
+  const store = await freshStore(context);
+  const ref = await writeBlob(store, 'evidence');
+  const path = join(store.directory, ref);
+
+  await writeFile(path, 'tampered');
+  await assert.rejects(readBlob(store.directory, ref), /bytes were altered/);
+  await rm(path);
+  await assert.rejects(readBlob(store.directory, ref), /Stored evidence is missing/);
+  await mkdir(path);
+  await assert.rejects(readBlob(store.directory, ref), /not a regular file/);
+  await rm(path, { recursive: true });
+  const target = join(store.directory, 'target');
+  await writeFile(target, 'evidence');
+  await symlink(target, path);
+  await assert.rejects(readBlob(store.directory, ref), /not a regular file/);
+  await assert.rejects(readReceipt(store.directory), /Stored evidence is missing: receipt\.json/);
+});
+
+test('rejects invalid refs', async (context) => {
+  const store = await freshStore(context);
+  for (const ref of [undefined, 7, 'receipt.json', 'blobs/../receipt.json', `blobs/${'A'.repeat(64)}`]) {
+    await assert.rejects(readBlob(store.directory, ref), /Stored receipt is malformed/);
+    await assert.rejects(readText(store.directory, ref), /Stored receipt is malformed/);
+  }
+});
+
+test('rejects invalid UTF-8 text and receipts', async (context) => {
+  const store = await freshStore(context);
+  const invalid = Buffer.from([0x61, 0xc3, 0x28]);
+  const ref = await writeBlob(store, invalid);
+  await writeFile(join(store.directory, 'receipt.json'), invalid);
+
+  await assert.rejects(readText(store.directory, ref), /not valid UTF-8: blobs\//);
+  await assert.rejects(readReceipt(store.directory), /not valid UTF-8: receipt\.json/);
+});
