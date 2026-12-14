@@ -9,6 +9,7 @@ import type {
   OpenWorkStage,
   ReproProof,
   StopTheLineReason,
+  TestExecutionEvidence,
   WorkActiveRun,
   WorkBinding,
   WorkEvent,
@@ -241,11 +242,22 @@ function isFormalModelGateOutcome(value: unknown): boolean {
     && isNonnegative(durationMs);
 }
 
+function isTestExecutionEvidence(value: unknown): value is TestExecutionEvidence {
+  if (!isRecord(value)) return false;
+  const { status, format, total, passed, failed, skipped, cancelled } = value;
+  return (status === 'success' || status === 'failure' || status === 'skipped' || status === 'unknown' || status === 'not-run')
+    && (format === undefined || format === 'tap' || format === 'node-spec' || format === 'jest' || format === 'vitest')
+    && [total, passed, failed, skipped, cancelled].every((count) => count === undefined || isCount(count));
+}
+
 function isGateProof(value: unknown): value is GateProof {
   if (!isRecord(value)) return false;
-  const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, reproRerun, ranAt } = value;
+  const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, reproRerun, ranAt } = value;
   const validChecks = Array.isArray(checks) && checks.every((entry) =>
-    isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip'));
+    isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip')
+    && (entry.customCheckId === undefined || isText(entry.customCheckId))
+    && (entry.execution === undefined || entry.execution === 'success' || entry.execution === 'failure' || entry.execution === 'not-run')
+    && (entry.evidence === undefined || entry.evidence === 'static' || entry.evidence === 'exercise'));
   const validModels = models === undefined || (Array.isArray(models) && models.every(isFormalModelGateOutcome));
   const validWarnings = modelWarnings === undefined || (Array.isArray(modelWarnings) && modelWarnings.every(isText));
   const validRepro = reproRerun === undefined || (
@@ -257,6 +269,7 @@ function isGateProof(value: unknown): value is GateProof {
     && validModels
     && validWarnings
     && (testMode === undefined || isText(testMode))
+    && (testExecution === undefined || isTestExecutionEvidence(testExecution))
     && validRepro
     && isTimestamp(ranAt);
 }

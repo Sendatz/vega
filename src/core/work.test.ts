@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { ensureDir, resolveCacheRoot } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
 import {
   allocateWorkId,
@@ -33,6 +34,7 @@ import type { GateOutcome, ReproRun } from './work.js';
 import type {
   GateProof,
   ReproProof,
+  TestExecutionEvidence,
   WorkBinding,
   WorkItem,
   WorkLanding,
@@ -505,6 +507,82 @@ test('nextAction points a pinned-trunk fresh review at the latest PR base, not t
     assert.equal(next.command, undefined);
     assert.match(next.action, /fresh independent review of task-1 against the latest PR base \(/);
     assert.ok(!next.action.includes(trunkRef));
+  }
+});
+
+async function gateStorePath(t: test.TestContext): Promise<string> {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const dir = mkdtempSync(join(cacheRoot, 'work-gate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return defaultWorkStorePath(dir);
+}
+
+test('work store loads legacy gate proofs without execution evidence', async (t) => {
+  const storePath = await gateStorePath(t);
+  const { gatedBug } = makeItemsByStage();
+  const legacy = { version: 1, updatedAt: T3, nextSeq: 2, items: [gatedBug] };
+  writeFileSync(storePath, JSON.stringify(legacy));
+  assert.deepEqual(await loadWorkStore(storePath), legacy);
+});
+
+test('work store preserves typed check and test evidence across gate updates', async (t) => {
+  const storePath = await gateStorePath(t);
+  const { buildingChange } = makeItemsByStage();
+  const executions: readonly TestExecutionEvidence[] = [
+    { status: 'success', format: 'tap', total: 3, passed: 2, failed: 0, skipped: 1, cancelled: 0 },
+    { status: 'failure', format: 'node-spec', failed: 1 },
+    { status: 'skipped', format: 'jest' },
+    { status: 'unknown', format: 'vitest' },
+    { status: 'not-run' },
+  ];
+  for (const testExecution of executions) {
+    const proof: GateProof = {
+      ...GATE_PROOF,
+      checks: [
+        { tool: 'custom', status: 'pass', customCheckId: 'integration', evidence: 'exercise', execution: 'success' },
+        { tool: 'custom', status: 'skip', customCheckId: 'lint', evidence: 'static', execution: 'not-run' },
+        { tool: 'custom', status: 'pass', execution: 'failure' },
+      ],
+      testMode: 'unit',
+      testExecution,
+    };
+    const item = applyGate(buildingChange, { passed: true, proof }, T3);
+    await updateWorkStore(storePath, (store) => ({
+      store: { ...store, updatedAt: T3, nextSeq: 3, items: [item] },
+      result: undefined,
+    }));
+    assert.deepEqual((await loadWorkStore(storePath)).items, [item]);
+  }
+});
+
+test('work store rejects malformed check and test evidence in saved gates', async (t) => {
+  const { gatedBug } = makeItemsByStage();
+  const check = { tool: 'custom', status: 'pass' };
+  const invalid = [
+    { checks: [{ ...check, status: 'fail' }] },
+    { checks: [{ ...check, customCheckId: ' ' }] },
+    { checks: [{ ...check, customCheckId: 1 }] },
+    { checks: [{ ...check, evidence: 'dynamic' }] },
+    { checks: [{ ...check, execution: 'skipped' }] },
+    { checks: [{ ...check, execution: 'unknown' }] },
+    { testExecution: null },
+    { testExecution: {} },
+    { testExecution: { status: 'pass' } },
+    { testExecution: { status: 'success', format: 'xml' } },
+    { testExecution: { status: 'success', total: -1 } },
+    { testExecution: { status: 'success', passed: 1.5 } },
+    { testExecution: { status: 'success', failed: Number.MAX_SAFE_INTEGER + 1 } },
+    { testExecution: { status: 'success', skipped: '0' } },
+    { testExecution: { status: 'success', cancelled: null } },
+  ];
+  for (const fields of invalid) {
+    await t.test(JSON.stringify(fields), async (subtest) => {
+      const storePath = await gateStorePath(subtest);
+      const item = { ...gatedBug, gate: { ...GATE_PROOF, ...fields } };
+      writeFileSync(storePath, JSON.stringify({ version: 1, updatedAt: T3, nextSeq: 2, items: [item] }));
+      await assert.rejects(() => loadWorkStore(storePath), /Invalid work store:/);
+    });
   }
 });
 
