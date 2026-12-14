@@ -50,3 +50,43 @@ test('S3-8 known loads count toward the margin', () => {
   assert.deepEqual(relevant(lines), [[1, 10]]);
   assert.deepEqual(relevant(lines, [11]), [[1, 10], [0, 10]]);
 });
+
+const counted = (tests: number, pass: number) => [`ℹ tests ${tests}`, 'ℹ suites 0', `ℹ pass ${pass}`, 'ℹ fail 0',
+  'ℹ cancelled 0', 'ℹ skipped ' + String(tests - pass), 'ℹ todo 0'];
+const block = (names: readonly string[], tests: number, pass: number, tail: readonly string[] = []) =>
+  [...names.map((name) => `✔ ${name} (1ms)`), ...tail, ...counted(tests, pass), duration];
+
+test('S3-9 the proof margin as a whole: a run needs pass above loads and surplus', () => {
+  const lines = [...block(['a'], 1, 0), ...block(['b'], 1, 0), ...block(['c'], 1, 0)];
+  assert.deepEqual(relevant(lines, [18]), [[0, 9], [9, 18], [0, 18]]);
+});
+
+test('S3-10 the loads term of the proof margin', () => {
+  const lines = [...block(['a'], 2, 1, ['bye']), ...block(['b', 'c'], 2, 1), ...block([], 2, 1)];
+  assert.deepEqual(relevant(lines, [11]), [[0, 10]]);
+});
+
+test('S3-11 the surplus term of the proof margin', () => {
+  const lines = [...block(['a', 'b', 'c'], 1, 1), ...block(['d'], 1, 1), ...block([], 1, 1)];
+  assert.deepEqual(relevant(lines), []);
+});
+
+test('S3-12 the anchor when the first run with proof is the last run', () => {
+  const lines = [...block(['a', 'b'], 1, 1), ...block(['c'], 1, 1)];
+  assert.deepEqual(relevant(lines), [[1, 10], [0, 10]]);
+});
+
+test('S3-13 the final sort is by length, then by start', () => {
+  const lines = [...block(['a', 'b'], 2, 1), ...block(['c', 'd'], 2, 1)];
+  assert.deepEqual(relevant(lines), [[1, 10], [0, 10], [1, 11]]);
+});
+
+test('S3-14 the loads term of the fourth relevance condition', () => {
+  const lines = [...block(['a', 'b'], 3, 2), ...block(['c', 'd'], 3, 2)];
+  assert.deepEqual(relevant(lines, [11]), [[1, 10]]);
+});
+
+test('S3-15 the agree guard on its own', () => {
+  const lines = [...block(['a'], 2, 2), ...block(['b'], 1, 1)];
+  assert.deepEqual(relevant(lines), []);
+});
