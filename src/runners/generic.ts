@@ -198,7 +198,9 @@ export async function runGenericTest(options: TestRunOptions & {
     }
     if (options.trustStatus !== 'trusted') throw new Error(trustRequiredMessage(options.trustFix));
     if (options.dryRun) {
-      return { ...base, status: 'pass', exitCode: 0, durationMs: 0, stdout: '', stderr: '', scrubbedEnvKeys };
+      return {
+        ...base, status: 'pass', execution: { status: 'not-run' }, exitCode: 0, durationMs: 0, stdout: '', stderr: '', scrubbedEnvKeys,
+      };
     }
     if (requireEnvFile !== undefined) await assertEnvFile(worktreeRoot, requireEnvFile);
     const sandbox = readOnlyWorktree && process.platform === 'darwin' && !isDirectDockerCommand(command) ? {
@@ -216,6 +218,10 @@ export async function runGenericTest(options: TestRunOptions & {
       });
       return {
         ...base, exitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
+        execution: classifyTestExecution({
+          exitCode, stdout, stderr, workspace: { cwd: worktreeRoot, root: worktreeRoot },
+          ...(failure === undefined ? {} : { startupFailure: failure }),
+        }),
         status: failure !== undefined ? 'error' : exitCode === 0 ? 'pass' : 'fail',
         stderr: failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n'),
         durationMs: performance.now() - start,
@@ -225,7 +231,7 @@ export async function runGenericTest(options: TestRunOptions & {
     }
   } catch (error) {
     return {
-      ...base, status: 'error', exitCode: 1,
+      ...base, status: 'error', execution: { status: 'not-run' }, exitCode: 1,
       durationMs: performance.now() - start, stdout: '', stderr: messageOf(error), scrubbedEnvKeys: [],
     };
   }
