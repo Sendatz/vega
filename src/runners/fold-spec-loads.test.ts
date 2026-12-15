@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { specPassingPoint } from './report-points.js';
 import { crossingBudget, foldSplitFileLoads, foldSplitLabels, spendCrossing } from './fold-spec-loads.js';
 import type { NamesFile } from './report-files.js';
 import { splitReportLines } from './report-lines.js';
@@ -59,6 +60,38 @@ test('matches a file name that holds ANSI codes through the raw printed span', (
     const result = fold([...label.split('\n'), ...summary(1)], knownFiles(name));
     assert.deepEqual(result.lines, blanked(result.input, [0, 1]));
     assert.deepEqual([...result.fileLoads], [0]);
+  }
+});
+
+test('treats Unicode line and paragraph separators as file name content', () => {
+  for (const separator of ['\u2028', '\u2029']) {
+    const name = `line${separator}break`;
+    assert.equal(specPassingPoint([`✔ ${name} (1ms)`], 0, knownFiles(name), `✔ ${name} (1ms)`), 'file-load');
+  }
+});
+
+test('does not let separate multiline loads explain each other', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const first = ['a (1ms)', '✔ b (1ms)', ...summary(2), '✔ c'].join('\n');
+  const second = ['d (1ms)', ...summary(2), '✔ e (1ms)', '✔ f'].join('\n');
+  await writeFile(join(root, first), '');
+  await writeFile(join(root, second), '');
+
+  for (const color of ['0', '1']) {
+    const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color, HOME: root };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', first, second],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    for (const output of [stdout, stdout.replace(/(?:\x1b\[34m)?ℹ duration_ms [^\n]*(?:\x1b\[39m)?\n$/, '')]) {
+      const result = classifyTestExecution({ exitCode: status, stdout: output, stderr, workspace: { root, cwd: root } });
+      assert.deepEqual([result.status, result.passed], ['unknown', 2], output);
+    }
   }
 });
 

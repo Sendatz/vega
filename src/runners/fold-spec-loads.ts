@@ -11,7 +11,7 @@ type ReportLines = ReturnType<typeof splitReportLines>;
 
 const MAX_SPLIT_NAME_LENGTH = 4096;
 const MAX_SPLIT_CROSSING_PROBES = 32;
-const SPEC_LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
+const SPEC_LABEL_END = /^([^\r\n]*) \(\d+(?:\.\d+)?ms\)$/;
 const LOAD_MARK = '﹣ \u0000';
 const MAX_ROUNDS = 64;
 
@@ -112,7 +112,9 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
           blocks: runs.blocks.map((block, position) => position === runs.blocks.length - 1 ? { ...block, framed: true } : block),
         },
       };
-      const outcome = search(relevantSpans(relevance, kinds, before.loadLimits));
+      const candidates = relevantSpans(relevance, kinds, before.loadLimits, true);
+      const outcome = search(candidates.toSorted((left, right) =>
+        right[1] - right[0] - (left[1] - left[0]) || left[0] - right[0]));
       if (outcome === 'found') continue;
       refused = outcome === 'refused';
     }

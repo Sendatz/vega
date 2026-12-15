@@ -2,7 +2,7 @@ import { crossingSpans, isFeasibleSpan, MAX_SPAN_NAME_LENGTH, type SpanContext, 
 
 export type SpecPointKind = 'test' | 'load';
 
-const LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
+const LABEL_END = /^([^\r\n]*) \(\d+(?:\.\d+)?ms\)$/;
 
 // Spans whose load could leave no report with proof, shortest first. `kinds` marks each line that is a test point
 // or a known file load; `limits` are the unresolved load counts by line. Only agreeing reports in a stream that ends
@@ -11,6 +11,7 @@ export function relevantSpans(
   context: SpanContext,
   kinds: readonly (SpecPointKind | undefined)[],
   limits: readonly number[],
+  allowDisjoint = false,
 ): SpecSpan[] {
   const { lines, runs } = context;
   const { blocks } = runs;
@@ -42,6 +43,15 @@ export function relevantSpans(
     const first = runs.blockAfter(start);
     const closingAt = runs.blockAfter(end);
     const closing = blocks[closingAt];
+    const hidesOneProof = allowDisjoint && blocks.some((block, position) => {
+      if (proof[position] !== true || start >= block.index || end <= block.end) return false;
+      const from = runs.runStart(position);
+      const to = block.index;
+      const total = count(tests, from, to);
+      const inside = count(tests, Math.max(from, start), Math.min(to, end + 1));
+      return total > 0 && total === inside;
+    });
+    if (hidesOneProof) return true;
     if (closing === undefined || (firstProof >= 0 && (firstProof < first || lastProof > closingAt))) return false;
     const tail = lastLine(closing.index);
     if (tail < 0 || (!context.covered(tail, tail) && tail !== end && !LABEL_END.test(lines[tail] ?? ''))) return false;
@@ -55,8 +65,15 @@ export function relevantSpans(
   const anchor = blocks[Math.min(firstProof, blocks.length - 2)];
   if (firstProof < 0) {
     for (const position of blocks.keys()) for (const span of crossingSpans(context, position)) if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
+  } else if (anchor !== undefined && allowDisjoint) {
+    for (let position = firstProof; position <= lastProof; position += 1) {
+      if (proof[position] !== true) continue;
+      const boundary = Math.min(position, blocks.length - 2);
+      for (const span of crossingSpans(context, boundary, false)) {
+        if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
+      }
+    }
   } else if (anchor !== undefined) {
-    // The span merges every run with proof: it starts before the first one closes and ends in or after the last.
     const latestStart = anchor.index - 1;
     const earliestEnd = Math.max(anchor.end + 1, lastProof > 0 ? (blocks[lastProof - 1]?.end ?? 0) + 1 : 0);
     const reach = MAX_SPAN_NAME_LENGTH + 64;
