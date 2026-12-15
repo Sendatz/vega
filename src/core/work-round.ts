@@ -99,11 +99,12 @@ function firstAdmission(ready: readonly ReadyDecision[], candidates: readonly Ra
   return null;
 }
 
-function queuedScopeCandidate(candidate: StageCandidate, ledger: readonly RoundLedger[]): ReadyCandidate {
+function queuedScopeCandidate(candidate: StageCandidate, ledger: readonly RoundLedger[]): ReadyCandidate & { readonly state: 'running' } {
   const entry = ledger.find((row) => row.id === candidate.id);
   if (!entry) throw new Error(`Round queued work ${candidate.id} has no ledger entry`);
   return {
     id: candidate.id,
+    state: 'running',
     dependsOn: [],
     ownedPaths: entry.ownedPaths,
     approved: true,
@@ -134,9 +135,7 @@ function admitQueuedWork(
       continue;
     }
     remaining[candidate.stage] -= 1;
-    const entry = ledger.find((row) => row.id === candidate.id);
-    if (!entry) throw new Error(`Round queued work ${candidate.id} has no ledger entry`);
-    scopeLedger.push({ ...entry, state: 'running' });
+    scopeLedger.push(projected);
     decisions.push({ id: candidate.id, stage: candidate.stage, decision: 'start' });
   }
   return decisions;

@@ -27,6 +27,7 @@ async function evaluate(options: FeatureDriverOptions, operation: 'change' | 'ba
     }
     features.push(await runFeature({
       repoRoot: root, runDir, baseSha, headSha, operation, entry, driver: selection.driver, oracle: selection.oracle,
+      ...(options.readinessClock === undefined ? {} : { readinessClock: options.readinessClock }),
     }));
   }
   const status = features.every((feature) => feature.status === 'pass') ? 'pass' : 'fail';
