@@ -90,3 +90,19 @@ test('blocked commands, invalid paths and startup failures report no execution',
   ]);
   for (const result of results) assert.ok(result.error);
 });
+
+test('a parent-relative custom test runs from its configured working directory', async (context) => {
+  const options = await fixture(context, [
+    { id: 'parent', cwd: 'client', tool: 'node-test', command: 'node --test --test-reporter=tap ../checks/real.cjs' },
+  ]);
+  const root = options.profile.worktreeRoot;
+  await mkdir(join(root, 'client'));
+  await mkdir(join(root, 'checks'));
+  await mkdir(join(root, 'unrelated', 'checks'), { recursive: true });
+  await writeFile(join(root, 'checks', 'real.cjs'), "require('node:test')('selected test passes', () => {})");
+  await writeFile(join(root, 'unrelated', 'checks', 'real.cjs'), "require('node:test')('decoy fails', () => { throw new Error('decoy'); })");
+
+  const [result] = await runGenericCustomChecks({ ...options, trustStatus: 'trusted' });
+  assert.equal(result?.execution, 'success');
+  assert.deepEqual(result?.findings, []);
+});

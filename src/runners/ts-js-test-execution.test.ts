@@ -99,3 +99,20 @@ test('J7 a launched runner that prints nothing and exits 1 is failure, not not-r
   assert.equal(result.exitCode, 1);
   assert.deepEqual(result.execution, { status: 'failure' });
 });
+
+test('an explicit TypeScript test file runs alone beside a failing discovery decoy', async (t) => {
+  const paths = await fixture(t, {
+    'checks/real.cjs': "require('node:test')('selected test passes', () => {});\n",
+    'checks/load': '',
+    'checks/decoy.test.cjs': "require('node:test')('discovery decoy fails', () => { throw new Error('decoy'); });\n",
+  });
+  const selected = await runTsJsTest({ ...paths, mode: 'unit', file: 'checks/real.cjs' });
+  assert.equal(selected.status, 'pass', selected.stderr);
+  assert.equal(selected.execution?.status, 'success');
+  assert.equal(selected.execution?.total, 1);
+  assert.equal(selected.execution?.passed, 1);
+
+  const discovered = await runTsJsTest({ ...paths, mode: 'unit' });
+  assert.equal(discovered.status, 'fail');
+  assert.equal(discovered.execution?.status, 'failure');
+});
