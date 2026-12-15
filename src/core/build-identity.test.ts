@@ -88,6 +88,27 @@ test('ignores creation order, test modules, metadata, declarations, and source m
   }
 });
 
+test('excludes full relative paths matching the package test rule', async () => {
+  const root = await fixture();
+  try {
+    const excludedPath = join(root, 'dist', 'b.test.module', 'live.js');
+    await mkdir(join(root, 'dist', 'b.test.module'));
+    await writeFile(excludedPath, 'excluded');
+    const baseline = await measureBuild(root, source);
+    assert.equal(baseline.moduleCount, 2);
+    await writeFile(excludedPath, 'different excluded bytes');
+    assert.deepEqual(await measureBuild(root, source), baseline);
+    const nearbyPath = join(root, 'dist', 'b.testing.module', 'live.js');
+    await mkdir(join(root, 'dist', 'b.testing.module'));
+    await writeFile(nearbyPath, 'included');
+    const included = await measureBuild(root, source);
+    assert.equal(included.moduleCount, 3);
+    assert.notEqual(included.buildId, baseline.buildId);
+  } finally {
+    await cleanup(root);
+  }
+});
+
 test('allows the explicit package root itself to be a symlink', async () => {
   const root = await fixture();
   const parent = join(root, '..');

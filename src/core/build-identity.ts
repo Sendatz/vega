@@ -51,7 +51,7 @@ const collectDistModules = async (root: string, directory = '', files: ModuleFil
     if (metadata.isSymbolicLink()) throw new Error(`symlinks are not allowed in dist: ${relativePath}`);
     if (metadata.isDirectory()) {
       await collectDistModules(root, relativePath, files);
-    } else if (metadata.isFile() && /\.(?:js|mjs|cjs)$/.test(name) && !/\.test\./.test(name)) {
+    } else if (metadata.isFile() && /\.(?:js|mjs|cjs)$/.test(name) && !/(?:^|\/)[^/]*\.test\.[^/]*(?:\/|$)/.test(relativePath)) {
       files.push({ relativePath: `dist/${relativePath}`, bytesSha256: sha256(await readFile(path)) });
     }
   }
