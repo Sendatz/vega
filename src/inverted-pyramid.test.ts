@@ -16,6 +16,7 @@ import { computeWorktreeId } from './core/stack-detector.js';
 import { computeConfigHash } from './core/trust.js';
 import { computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, loadVerdictLedger, recordVerdict } from './core/verdict-ledger.js';
 import { dispatchAgentJobs } from './runners/agent-dispatch.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
 const cliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
 
@@ -498,31 +499,75 @@ test('land checks trunk overlap and requires a confirmed read-back for a full me
   const head = commit('shared.txt', 'Topic\n', 'Update shared file on topic');
   json([...recordArgs('#42'), '--base', base]);
   git('switch', '-q', 'main');
-  const trunk = commit('disjoint.txt', 'Trunk\n', 'Update disjoint file');
+  commit('disjoint.txt', 'Trunk\n', 'Update disjoint file');
   git('switch', '-q', 'topic');
   const check = ['land', 'check', '--pr', '42'];
   const merge = ['land', 'merge', '--pr', '42'];
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  const requiredCi = requiredCiFixture.toString();
+  const previewGh = `
+const { execFileSync } = require('node:child_process');
+const { writeSync } = require('node:fs');
+const requiredCiFixture = ${requiredCi};
+function respond(value) { writeSync(1, JSON.stringify(value) + '\\n'); }
+function runGh(args) {
+  const trunk = execFileSync('git', ['rev-parse', 'main'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  const [group, action] = args;
+  if (group === 'repo' && action === 'view') {
+    respond({ nameWithOwner: 'example/repo', defaultBranchRef: { name: 'main', target: { oid: trunk } } });
+    return;
+  }
+  if (group === 'pr' && action === 'view') {
+    respond({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefName: 'topic', headRefOid: head,
+      statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+    return;
+  }
+  if (group === 'api') {
+    const fixture = requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head });
+    if (fixture !== undefined) { respond(fixture); return; }
+  }
+  throw new Error('Unexpected gh invocation: ' + args.join(' '));
+}
+`;
+  if (process.platform === 'win32') {
+    copyFileSync(process.execPath, join(bin, 'gh.exe'));
+    const preload = join(bin, 'preview-gh.cjs');
+    writeFileSync(preload, previewGh + `
+const { basename } = require('node:path');
+if (basename(process.execPath).toLowerCase() === 'gh.exe') { runGh(process.argv.slice(1)); process.exit(0); }
+`);
+    env.NODE_OPTIONS = [env.NODE_OPTIONS, '--require ' + JSON.stringify(preload)].filter(Boolean).join(' ');
+  } else {
+    writeFileSync(join(bin, 'gh'), '#!/usr/bin/env node\n' + previewGh + 'runGh(process.argv.slice(2));\n', { mode: 0o700 });
+  }
+  env.PATH = [bin, env.PATH ?? env.Path ?? ''].join(delimiter);
   assert.partialDeepStrictEqual(json(check), { action: 'merge', overlappingFiles: [] });
   assert.partialDeepStrictEqual(json(merge), { result: { status: 'verified' } });
   assert.partialDeepStrictEqual(json([...merge, '--mode', 'full', '--dry-run'], 1), { result: { status: 'dry-run' } });
   assert.partialDeepStrictEqual(json(['land', 'check', '--pr', '43'], 1), { action: 'blocked-no-verdict' });
 
-  const bin = join(root, 'bin');
-  mkdirSync(bin);
   const merged = join(root, 'merged');
   const gh = `
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { existsSync, writeFileSync, writeSync } = require('node:fs');
 const { basename } = require('node:path');
+const requiredCiFixture = ${requiredCi};
 
 function runGh(args) {
   const merged = ${JSON.stringify(merged)};
-  const head = ${JSON.stringify(head)};
-  const trunk = ${JSON.stringify(trunk)};
-  const ref = { baseRefName: 'main', headRefOid: head };
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  const trunk = execFileSync('git', ['rev-parse', 'main'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  const ref = { baseRefName: 'main', headRefOid: head, statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] };
   const mode = process.env.CONFIRM_MERGE;
   const respond = (value) => writeSync(1, JSON.stringify(value) + '\\n');
   const [group, action] = args;
+  if (group === 'api') {
+    const fixture = requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head });
+    if (fixture !== undefined) { respond(fixture); return; }
+  }
   switch (basename(group) + ' ' + action) {
     case 'repo view':
       respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'example/repo' });
