@@ -30,11 +30,11 @@ const RECEIPT = 'receipt.json';
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function decodeStored(bytes: Uint8Array, ref: string): string {
-  try {
-    return strictUtf8.decode(bytes);
-  } catch {
+  const decoded = Buffer.from(bytes).toString('utf8');
+  if (!Buffer.from(decoded).equals(Buffer.from(bytes))) {
     throw new InvalidStoredEvidence(`Stored evidence is not valid UTF-8: ${ref}`);
   }
+  return strictUtf8.decode(bytes);
 }
 
 function sha256(value: Uint8Array): string {
@@ -92,14 +92,14 @@ async function assertSameFile(path: string, opened: BigIntStats, storedEvidence 
 
 async function withRegularFile<T>(
   store: ReceiptStore, path: string, flags: number, use: (handle: FileHandle, opened: BigIntStats) => Promise<T>,
-  discardOnFailure?: (opened: BigIntStats) => Promise<void>,
+  discardOnFailure?: (opened: BigIntStats) => Promise<void>, storedEvidence = false,
 ): Promise<T> {
   await assertPinned(store);
   const handle = await open(path, flags | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
     const opened = await handle.stat({ bigint: true });
     try {
-      await assertSameFile(path, opened);
+      await assertSameFile(path, opened, storedEvidence);
       await assertPinned(store);
       return await use(handle, opened);
     } catch (error) {
@@ -172,7 +172,7 @@ async function readStored(directory: string, ref: string): Promise<Buffer> {
     await assertSameFile(path, opened, true);
     await assertPinned(store);
     return bytes;
-  });
+  }, undefined, true);
 }
 
 export async function readReceipt(directory: string): Promise<string> {
