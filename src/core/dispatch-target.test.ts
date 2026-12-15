@@ -158,6 +158,40 @@ test('rejects stale review evidence, queued landings, and a mismatched registere
   await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
 });
 
+test('land dispatch requires a non-empty reviewer distinct from the owner after trimming', async (t) => {
+  const fx = await fixture(t);
+  const { items } = JSON.parse(await readFile(fx.storePath, 'utf8')) as { readonly items: WorkItem[] };
+  const created = items.find((item) => item.kind === 'change' && item.stage === 'created');
+  assert.ok(created);
+  const gate = { headSha: fx.head, treeSha: fx.head, baseSha: fx.head, policyHash: 'policy', summary: 'passed', checks: [], ranAt: time };
+  const checksPassed = applyGate({ ...created, stage: 'in-progress' as const }, { passed: true, proof: gate }, time);
+  const reviewPassed = { ...applyVerdict(checksPassed, {
+    decision: 'pass', prRef: 'https://example.test/pull/1', verifierId: 'reviewer', headSha: fx.head,
+    patchId: 'patch', recordedAt: time,
+  }, time), pr: 1 } as Extract<WorkItem, { readonly stage: 'review-passed' }>;
+  const request = { ...fx.request, stage: 'land' as const };
+  const accepted = [
+    { ...reviewPassed, verdict: { ...reviewPassed.verdict, verifierId: 'reviewer' } },
+    { ...reviewPassed, verdict: { ...reviewPassed.verdict, verifierId: ' reviewer ' } },
+  ];
+  for (const item of accepted) {
+    await saveStore(fx.storePath, [item]);
+    await verifyDispatchTarget(fx.repoRoot, fx.storePath, request);
+  }
+  const rejected = [
+    { ...reviewPassed, verdict: { ...reviewPassed.verdict, verifierId: 'builder' } },
+    { ...reviewPassed, verdict: { ...reviewPassed.verdict, verifierId: ' builder ' } },
+    { ...reviewPassed, ownerId: ' builder ', verdict: { ...reviewPassed.verdict, verifierId: 'builder' } },
+    { ...reviewPassed, ownerId: 'builder', verdict: { ...reviewPassed.verdict, verifierId: '' } },
+    { ...reviewPassed, ownerId: '   ', verdict: { ...reviewPassed.verdict, verifierId: 'reviewer' } },
+    { ...reviewPassed, ownerId: 'builder', verdict: { ...reviewPassed.verdict, verifierId: '   ' } },
+  ];
+  for (const item of rejected) {
+    await saveStore(fx.storePath, [item]);
+    await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, request));
+  }
+});
+
 test('rejects relative roots and stores and a symlink alias for the registered worktree', async (t) => {
   const fx = await fixture(t);
   await assert.rejects(verifyDispatchTarget('.', fx.storePath, fx.request));

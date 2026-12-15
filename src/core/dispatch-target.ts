@@ -43,7 +43,9 @@ function stageAllowed(item: WorkItem, request: DispatchRequest): boolean {
         && typeof item.pr === 'number' && Number.isSafeInteger(item.pr) && item.pr > 0
         && item.gate.headSha === request.observedHead
         && item.verdict.headSha === request.observedHead
-        && item.verdict.verifierId !== item.ownerId;
+        && item.verdict.verifierId.trim().length > 0
+        && item.ownerId.trim().length > 0
+        && item.verdict.verifierId.trim() !== item.ownerId.trim();
   }
 }
 
