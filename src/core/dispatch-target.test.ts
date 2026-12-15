@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { applyGate, applyRepro, applyVerdict, createWork } from './work.js';
@@ -14,9 +14,10 @@ const time = '2026-12-15T00:00:00.000Z';
 async function fixture(t: TestContext) {
   const cacheRoot = resolveCacheRoot();
   await mkdir(cacheRoot, { recursive: true });
-  const root = await mkdtemp(join(cacheRoot, 'dispatch-target-test-'));
+  const root = await realpath(await mkdtemp(join(cacheRoot, 'dispatch-target-test-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repoRoot = join(root, 'repo');
+  const targetRoot = join(root, 'task-worktree');
   const storePath = join(root, 'store.json');
   await mkdir(repoRoot);
   await execGit(repoRoot, ['init', '-q', '-b', 'work']);
@@ -24,16 +25,17 @@ async function fixture(t: TestContext) {
   await execGit(repoRoot, ['config', 'user.email', 'fixture@example.test']);
   await execGit(repoRoot, ['commit', '-qm', 'base', '--allow-empty']);
   const head = (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim();
+  await execGit(repoRoot, ['worktree', 'add', '-qb', 'task-work', targetRoot]);
   const item = createWork({
     title: 'dispatch target', kind: 'change', ownerId: 'builder',
-    binding: { ownership: 'external', worktreeRoot: repoRoot, branch: 'work', baseRef: 'HEAD', baseSha: head },
+    binding: { ownership: 'external', worktreeRoot: targetRoot, branch: 'task-work', baseRef: 'HEAD', baseSha: head },
   }, 'task-1', time);
   await saveStore(storePath, [item]);
   const request: DispatchRequest = {
     requestId: 'request-1', taskId: 'task-1', stage: 'implement', observedHead: head,
     expiresAt: Date.now() + 60_000, status: 'reserved',
   };
-  return { root, repoRoot, storePath, head, request };
+  return { root, repoRoot, targetRoot, storePath, head, request };
 }
 
 async function saveStore(storePath: string, items: readonly unknown[]): Promise<void> {
@@ -48,9 +50,9 @@ test('accepts a clean exact Git target for a reserved or issued request', async 
 
 test('rejects a changed head, wrong repository, wrong branch, detached or dirty target', async (t) => {
   const fx = await fixture(t);
-  await execGit(fx.repoRoot, ['commit', '-qm', 'advance', '--allow-empty']);
+  await execGit(fx.targetRoot, ['commit', '-qm', 'advance', '--allow-empty']);
   await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
-  await execGit(fx.repoRoot, ['reset', '--hard', fx.head]);
+  await execGit(fx.targetRoot, ['reset', '--hard', fx.head]);
   const { items } = JSON.parse(await readFile(fx.storePath, 'utf8')) as { readonly items: WorkItem[] };
   const [item] = items;
   assert.ok(item);
@@ -65,15 +67,15 @@ test('rejects a changed head, wrong repository, wrong branch, detached or dirty 
   await execGit(otherRepo, ['config', 'user.email', 'fixture@example.test']);
   await execGit(otherRepo, ['commit', '-qm', 'other', '--allow-empty']);
   await assert.rejects(verifyDispatchTarget(otherRepo, fx.storePath, fx.request));
-  const subdir = join(fx.repoRoot, 'nested');
+  const subdir = join(fx.targetRoot, 'nested');
   await mkdir(subdir);
   await assert.rejects(verifyDispatchTarget(subdir, fx.storePath, fx.request));
-  await execGit(fx.repoRoot, ['checkout', '-qb', 'wrong']);
+  await execGit(fx.targetRoot, ['checkout', '-qb', 'wrong']);
   await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
-  await execGit(fx.repoRoot, ['checkout', '--detach', fx.head]);
+  await execGit(fx.targetRoot, ['checkout', '--detach', fx.head]);
   await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
-  await execGit(fx.repoRoot, ['checkout', 'work']);
-  await writeFile(join(fx.repoRoot, 'untracked'), 'dirty');
+  await execGit(fx.targetRoot, ['checkout', 'task-work']);
+  await writeFile(join(fx.targetRoot, 'untracked'), 'dirty');
   await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
 });
 
@@ -153,5 +155,29 @@ test('rejects stale review evidence, queued landings, and a mismatched registere
   await saveStore(fx.storePath, [{ ...reviewPassed, verdict: { ...reviewPassed.verdict, verifierId: reviewPassed.ownerId } }]);
   await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, { ...fx.request, stage: 'land' }));
   await saveStore(fx.storePath, [{ ...createdChange, binding: { ...createdChange.binding, worktreeRoot: join(fx.root, 'other') } }]);
+  await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
+});
+
+test('rejects relative roots and stores and a symlink alias for the registered worktree', async (t) => {
+  const fx = await fixture(t);
+  await assert.rejects(verifyDispatchTarget('.', fx.storePath, fx.request));
+  await assert.rejects(verifyDispatchTarget(fx.repoRoot, 'store.json', fx.request));
+  const { items } = JSON.parse(await readFile(fx.storePath, 'utf8')) as { readonly items: WorkItem[] };
+  const item = items[0];
+  assert.ok(item);
+  await saveStore(fx.storePath, [{ ...item, binding: { ...item.binding, worktreeRoot: 'task-worktree' } }]);
+  await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
+  const movedRoot = join(fx.root, 'moved-task-worktree');
+  await rename(fx.targetRoot, movedRoot);
+  await symlink(movedRoot, fx.targetRoot);
+  await saveStore(fx.storePath, [item]);
+  await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
+});
+
+test('uses the full symbolic branch ref and refuses HEAD attached to a tag', async (t) => {
+  const fx = await fixture(t);
+  await execGit(fx.targetRoot, ['tag', 'task-work']);
+  await verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request);
+  await execGit(fx.targetRoot, ['symbolic-ref', 'HEAD', 'refs/tags/task-work']);
   await assert.rejects(verifyDispatchTarget(fx.repoRoot, fx.storePath, fx.request));
 });

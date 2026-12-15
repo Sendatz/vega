@@ -1,4 +1,5 @@
 import { realpath } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import type { WorkItem } from '../types.js';
 import { loadWorkStore } from './work.js';
 import type { DispatchRequest } from './dispatch-state.js';
@@ -52,6 +53,7 @@ async function commonDir(root: string): Promise<string> {
 }
 
 export async function verifyDispatchTarget(repoRoot: string, storePath: string, request: DispatchRequest): Promise<void> {
+  if (!isAbsolute(repoRoot) || !isAbsolute(storePath)) reject('repository root and work store path must be absolute');
   if (!isWellFormedRequest(request)) reject('request is not reserved or issued with valid task and head identifiers');
   const store = await loadWorkStore(storePath);
   const matches = store.items.filter((item) => item.id === request.taskId);
@@ -59,6 +61,7 @@ export async function verifyDispatchTarget(repoRoot: string, storePath: string, 
   const item = matches[0];
   if (item === undefined || item.activeRun !== undefined) reject('task has an active run or missing target');
   if (!stageAllowed(item, request)) reject('task stage does not allow this dispatch');
+  if (!isAbsolute(item.binding.worktreeRoot)) reject('registered task worktree path must be absolute');
 
   let canonicalRepo: string;
   let canonicalWorktree: string;
@@ -67,26 +70,34 @@ export async function verifyDispatchTarget(repoRoot: string, storePath: string, 
   } catch {
     reject('repository or task worktree is unreadable');
   }
-  if (canonicalRepo !== canonicalWorktree) reject('repository does not match the registered worktree');
-  const reportedRoot = (await execGit(canonicalRepo, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/u, '');
-  if (await realpath(reportedRoot) !== canonicalRepo) reject('repository path is not the canonical worktree root');
+  if (canonicalWorktree !== item.binding.worktreeRoot) {
+    reject('registered task worktree path is not its canonical absolute path');
+  }
+  const [reportedRepoRoot, reportedWorktreeRoot] = await Promise.all([
+    execGit(canonicalRepo, ['rev-parse', '--show-toplevel']),
+    execGit(canonicalWorktree, ['rev-parse', '--show-toplevel']),
+  ]);
+  if (await realpath(reportedRepoRoot.replace(/\r?\n$/u, '')) !== canonicalRepo
+    || await realpath(reportedWorktreeRoot.replace(/\r?\n$/u, '')) !== canonicalWorktree) {
+    reject('repository or registered task path is not a Git worktree root');
+  }
   const [repoCommon, worktreeCommon] = await Promise.all([commonDir(canonicalRepo), commonDir(canonicalWorktree)]);
   if (repoCommon !== worktreeCommon) reject('repository does not share the registered Git common directory');
 
   let branch: string;
   try {
-    branch = (await execGit(canonicalRepo, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).replace(/\r?\n$/u, '');
+    branch = (await execGit(canonicalWorktree, ['symbolic-ref', '--quiet', 'HEAD'])).replace(/\r?\n$/u, '');
   } catch {
     reject('worktree is detached or branch is unreadable');
   }
-  if (branch !== item.binding.branch) reject('checked out branch does not match the task binding');
-  const dirty = await execGit(canonicalRepo, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all']);
+  if (branch !== `refs/heads/${item.binding.branch}`) reject('checked out branch does not match the task binding');
+  const dirty = await execGit(canonicalWorktree, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all']);
   if (dirty.length > 0) reject('worktree has tracked or untracked changes');
-  const head = (await execGit(canonicalRepo, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
+  const head = (await execGit(canonicalWorktree, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
   if (head !== request.observedHead) reject('observed head no longer matches Git HEAD');
   if (!GIT_OID.test(item.binding.baseSha)) reject('task base commit is malformed');
   try {
-    await execGit(canonicalRepo, ['merge-base', '--is-ancestor', item.binding.baseSha, head]);
+    await execGit(canonicalWorktree, ['merge-base', '--is-ancestor', item.binding.baseSha, head]);
   } catch {
     reject('current head is not descended from the task base');
   }
