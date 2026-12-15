@@ -149,14 +149,16 @@ function uniqueIds(rows: readonly { readonly id: string }[], path: string): void
 }
 
 function parseWork(value: unknown): RoundInput {
-  const row = object(value, 'work', ['capacity', 'candidates', 'ledger', 'queued']);
+  const row = object(value, 'work', ['capacity', 'candidates', 'ledger', 'queued'], ['workerLimit']);
   const candidates = list(row.candidates, 'work.candidates', parseReady);
   const ledger = list(row.ledger, 'work.ledger', parseLedger);
   const queued = list(row.queued, 'work.queued', parseQueued);
   uniqueIds(candidates, 'work.candidates');
   uniqueIds(ledger, 'work.ledger');
   uniqueIds(queued, 'work.queued');
-  return { capacity: parseCapacity(row.capacity, 'work.capacity'), candidates, ledger, queued };
+  const capacity = parseCapacity(row.capacity, 'work.capacity');
+  const workerLimit = Object.hasOwn(row, 'workerLimit') ? integer(row.workerLimit, 'work.workerLimit') : undefined;
+  return { capacity, candidates, ledger, queued, ...(workerLimit === undefined ? {} : { workerLimit }) };
 }
 
 function parseTarget(value: unknown, path: string): PrWatchTarget {
