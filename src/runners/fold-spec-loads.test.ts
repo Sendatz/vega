@@ -112,6 +112,52 @@ test('a script suffix inside a real Node spec file name does not hide a genuine 
   }
 });
 
+test('short repeated summaries in a file name do not prove tests and do not hide independent tests', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const summaries = summary(1);
+  const empty = ['x (1ms)', ...summaries, '✔ middle (2ms)', ...summaries, 'last'].join('\n');
+  const repeated = empty.replace(/last$/, '✔ last');
+  const real = "require('node:test')('genuine', () => require('node:assert/strict').equal(2 + 2, 4));";
+  for (const filename of [empty, repeated]) await writeFile(join(root, filename), '');
+  for (const filename of ['aaa.cjs', 'zzz.cjs']) await writeFile(join(root, filename), real);
+  const classify = (...files: readonly string[]) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', ...files],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { root, cwd: root } });
+  };
+  assert.equal(classify(empty).status, 'unknown');
+  assert.equal(classify(empty, 'zzz.cjs').status, 'success');
+  assert.equal(classify('aaa.cjs', empty).status, 'success');
+  assert.equal(classify(repeated, 'zzz.cjs').status, 'success');
+  assert.equal(classify('aaa.cjs', repeated).status, 'success');
+});
+
+test('multiple summaries refuse uncertain loads and bound distinct crossing lookups', () => {
+  const refusing: NamesFile = (_name, whenExhausted = true) => whenExhausted;
+  const uncertain = fold(['✔ head', ...summary(1), 'tail (2ms)', ...summary(1)], refusing);
+  assert.ok(uncertain.loadLimits.every((limit) => limit === Number.MAX_SAFE_INTEGER));
+
+  const starts = Array.from({ length: 40 }, (_, index) => `✔ head${index}`);
+  const ends = Array.from({ length: 40 }, (_, index) => `tail${index} (2ms)`);
+  const queried = new Set<string>();
+  const uniqueNames = new Set<string>();
+  fold([...starts, ...summary(1), ...ends, ...summary(1)], (name, whenExhausted) => {
+    uniqueNames.add(name);
+    if (whenExhausted === false && name.startsWith('head') && name.includes('\ntail')) queried.add(name);
+    return false;
+  });
+  assert.ok(queried.size > 0);
+  assert.ok(uniqueNames.size <= 256, `${uniqueNames.size}`);
+});
+
 test('keeps a covered file load possible when the shared lookup budget runs out', () => {
   const shorter = 'a (3ms)\nend';
   const longer = `${shorter} (9ms)\n✔ last`;
