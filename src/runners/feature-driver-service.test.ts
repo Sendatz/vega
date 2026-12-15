@@ -34,7 +34,6 @@ const served = '"$(dirname "$SERVICE_PID")/served"';
 const clientReady = '"$SVEGA_TMP_DIR/client.ready"';
 const clientRequest = '"$SVEGA_TMP_DIR/client.request"';
 const clientExit = '"$SVEGA_TMP_DIR/client.exit"';
-const clientPid = '"$SVEGA_TMP_DIR/client.pid"';
 const teardownPreload = [
   "import { existsSync } from 'node:fs';",
   "import { writeFile } from 'node:fs/promises';",
@@ -182,8 +181,35 @@ test('failed teardown fails the feature and still reaps the service', async (t) 
 });
 
 test('a service that never becomes ready fails diagnosis and is torn down', async (t) => {
-  const start = `${guardServer}; ${fixtureCommand('serve')} & service_pid=$!; echo "$service_pid" > "$SERVICE_PID"; ( NODE_OPTIONS="$NODE_OPTIONS ${preloadOption}" ${fixtureCommand('teardown')}; client_result=$?; printf '%s\n' "$client_result" > ${clientExit}; exit "$client_result" ) > "$SVEGA_TMP_DIR/client.log" 2>&1 & client_pid=$!; echo "$client_pid" > ${clientPid}; wait "$service_pid"; service_status=$?; wait "$client_pid"; client_status=$?; client_result=$(cat ${clientExit} 2>/dev/null); test "$service_status" -eq 0 && test "$client_status" -eq 0 && test "$client_result" -eq 0`;
-  const teardown = `touch ${clientRequest}; while [ ! -e ${clientExit} ]; do test -s "$SERVICE_PID" && test -s ${clientPid} || exit 1; client_pid=$(cat ${clientPid}) || exit 1; kill -0 "$client_pid" 2>/dev/null || exit 1; sleep 0.05; done; client_result=$(cat ${clientExit}) || exit 1; exit "$client_result"`;
+  const start = `${guardServer}
+${fixtureCommand('serve')} &
+service_pid=$!
+echo "$service_pid" > "$SERVICE_PID"
+(
+  NODE_OPTIONS="$NODE_OPTIONS ${preloadOption}" \
+  ${fixtureCommand('teardown')}
+  client_result=$?
+  printf '%s\n' "$client_result" > "$SVEGA_TMP_DIR/client.exit.tmp" &&\
+    mv "$SVEGA_TMP_DIR/client.exit.tmp" ${clientExit} || exit 1
+  exit "$client_result"
+) > "$SVEGA_TMP_DIR/client.log" 2>&1 &
+client_pid=$!
+wait "$service_pid"
+service_status=$?
+wait "$client_pid"
+client_status=$?
+if [ "$service_status" -ne 0 ]; then exit "$service_status"; fi
+exit "$client_status"`;
+  const teardown = `touch ${clientRequest}
+while [ ! -s ${clientExit} ]; do
+  test -s "$SERVICE_PID" || exit 1
+  sleep 0.05
+done
+client_result=$(cat ${clientExit}) || exit 1
+case "$client_result" in
+  ''|*[!0-9]*) exit 1 ;;
+esac
+exit "$client_result"`;
   const feature = await runOne(t, 'unready', {
     start,
     diagnose: failsOnceServed, timeoutMs: 600, teardown,
