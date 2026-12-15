@@ -143,6 +143,39 @@ test('rejects malformed identities, unsafe numbers, and inconsistent Git metadat
   }
 });
 
+test('rejects all-zero source identities even when their lengths look valid', async () => {
+  const root = await fixture();
+  try {
+    const path = join(root, 'dist', 'build-identity.json');
+    for (const length of [40, 64]) {
+      const build = await measureBuild(root, { sourceSha: 'a'.repeat(length), dirty: false });
+      await writeFile(path, JSON.stringify({ ...build, sourceSha: '0'.repeat(length) }));
+      const result = await inspectRuntimeIdentity(root, join(root, 'bin', 'svega'));
+      assert.equal(result.status, 'invalid');
+      assert.equal(result.build, null);
+    }
+  } finally {
+    await cleanup(root);
+  }
+});
+
+test('rejects package manifests symlinked to an identical version outside the package', async () => {
+  const root = await fixture();
+  const outside = await mkdtemp(join(root, '..', 'runtime-package-metadata-'));
+  try {
+    await writeFile(join(outside, 'package.json'), JSON.stringify({ version: '1.2.3' }));
+    await rm(join(root, 'package.json'));
+    await symlink(join(outside, 'package.json'), join(root, 'package.json'));
+    await installManifest(root);
+    const result = await inspectRuntimeIdentity(root, join(root, 'bin', 'svega'));
+    assert.equal(result.status, 'invalid');
+    assert.equal(result.build, null);
+  } finally {
+    await cleanup(root);
+    await cleanup(outside);
+  }
+});
+
 test('rejects symlink escapes for entries, dist, internal modules, and manifest', async () => {
   const root = await fixture();
   const outside = await fixture();

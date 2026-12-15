@@ -26,7 +26,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const isBuildIdentity = (value: unknown): value is BuildIdentity => {
   if (!isRecord(value) || Object.keys(value).length !== fields.length || !fields.every((field) => Object.hasOwn(value, field))) return false;
   if (value.schemaVersion !== 1 || typeof value.version !== 'string' || value.version.trim().length === 0) return false;
-  if (value.sourceSha !== null && (typeof value.sourceSha !== 'string' || !shaPattern.test(value.sourceSha))) return false;
+  if (value.sourceSha !== null && (typeof value.sourceSha !== 'string' || !shaPattern.test(value.sourceSha) || /^0+$/.test(value.sourceSha))) return false;
   if (value.dirty !== null && typeof value.dirty !== 'boolean') return false;
   if ((value.sourceSha === null) !== (value.dirty === null)) return false;
   if (typeof value.moduleCount !== 'number' || !Number.isSafeInteger(value.moduleCount) || value.moduleCount < 1) return false;
@@ -83,6 +83,7 @@ export const inspectRuntimeIdentity = async (packageRoot: string, entryFile: str
     if (binDirectory.isSymbolicLink() || !binDirectory.isDirectory() || distDirectory.isSymbolicLink() || !distDirectory.isDirectory()) {
       return result(entryRealpath, 'invalid');
     }
+    await requireRegular(join(root, 'package.json'));
     await requireRegular(entryRealpath);
     await requireTreeWithoutSymlinks(join(root, 'bin'));
     await requireTreeWithoutSymlinks(join(root, 'dist'));
