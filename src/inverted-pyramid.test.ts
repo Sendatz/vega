@@ -1,7 +1,7 @@
 import { missionTestBinary } from './mission-exercise.test.fixture.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -16,6 +16,7 @@ import { computeWorktreeId } from './core/stack-detector.js';
 import { computeConfigHash } from './core/trust.js';
 import { computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, loadVerdictLedger, recordVerdict } from './core/verdict-ledger.js';
 import { dispatchAgentJobs } from './runners/agent-dispatch.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
 const cliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
 
@@ -498,58 +499,75 @@ test('land checks trunk overlap and requires a confirmed read-back for a full me
   const head = commit('shared.txt', 'Topic\n', 'Update shared file on topic');
   json([...recordArgs('#42'), '--base', base]);
   git('switch', '-q', 'main');
-  const trunk = commit('disjoint.txt', 'Trunk\n', 'Update disjoint file');
+  commit('disjoint.txt', 'Trunk\n', 'Update disjoint file');
   git('switch', '-q', 'topic');
   const check = ['land', 'check', '--pr', '42'];
   const merge = ['land', 'merge', '--pr', '42'];
-  assert.partialDeepStrictEqual(json(check), { action: 'merge', overlappingFiles: [] });
-  assert.partialDeepStrictEqual(json(merge), { result: { status: 'verified' } });
-  assert.partialDeepStrictEqual(json([...merge, '--mode', 'full', '--dry-run'], 1), { result: { status: 'dry-run' } });
-  assert.partialDeepStrictEqual(json(['land', 'check', '--pr', '43'], 1), { action: 'blocked-no-verdict' });
-
   const bin = join(root, 'bin');
   mkdirSync(bin);
+  const requiredCi = requiredCiFixture.toString();
   const merged = join(root, 'merged');
   const gh = `
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { existsSync, writeFileSync, writeSync } = require('node:fs');
 const { basename } = require('node:path');
+const requiredCiFixture = ${requiredCi};
 
 function runGh(args) {
   const merged = ${JSON.stringify(merged)};
-  const head = ${JSON.stringify(head)};
-  const trunk = ${JSON.stringify(trunk)};
-  const ref = { baseRefName: 'main', headRefOid: head };
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  const trunk = execFileSync('git', ['rev-parse', 'main'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  const ref = { baseRefName: 'main', headRefOid: head, statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] };
   const mode = process.env.CONFIRM_MERGE;
   const respond = (value) => writeSync(1, JSON.stringify(value) + '\\n');
   const [group, action] = args;
-  switch (basename(group) + ' ' + action) {
-    case 'repo view':
-      respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'example/repo' });
-      return;
-    case 'api graphql':
+  if (group === 'api') {
+    const fixture = requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head });
+    if (fixture !== undefined) { respond(fixture); return; }
+    const queueQuery = 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state baseRefName headRefOid mergeQueueEntry{state headCommit{oid}}}}}';
+    if (args.length === 10 && args[1] === 'graphql' && args[2] === '-f' && args[3] === 'query=' + queueQuery &&
+        args[4] === '-f' && args[5] === 'owner=example' && args[6] === '-f' && args[7] === 'name=repo' &&
+        args[8] === '-F' && args[9] === 'number=42') {
       respond({ data: { repository: { pullRequest: {
-        ...ref, state: 'OPEN',
-        mergeQueueEntry: mode === 'graphql-queue' ? { state: 'QUEUED', headCommit: { oid: head } } : null,
+        ...ref, state: 'OPEN', mergeQueueEntry: mode === 'graphql-queue' ? { state: 'QUEUED', headCommit: { oid: head } } : null,
       } } } });
       return;
-    case 'pr view':
-      if (existsSync(merged) && mode === 'queue') {
-        respond({ ...ref, state: 'OPEN', baseRefOid: trunk, autoMergeRequest: {} });
-      } else if (existsSync(merged) && mode === 'yes') {
-        respond({ ...ref, state: 'MERGED', mergedAt: '2026-12-05T00:00:00Z', mergeCommit: { oid: head } });
+    }
+    if (args[1] === 'graphql') assert.fail('Unexpected GraphQL query: ' + args.join(' '));
+    throw new Error('Unexpected gh invocation: ' + args.join(' '));
+  }
+  if (group === 'repo' && action === 'view' && args.length === 4 && args[2] === '--json' &&
+      args[3] === 'defaultBranchRef,nameWithOwner,url') {
+      respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'example/repo' });
+      return;
+  }
+  if (group === 'pr' && action === 'view' && args.length === 5 && args[2] === '42' && args[3] === '--json' &&
+      ['state,mergedAt,baseRefName,headRefOid,baseRefOid',
+        'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup',
+        'state,mergedAt,baseRefName,headRefOid,mergeCommit',
+        'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest'].includes(args[4])) {
+      const fields = args[4];
+      const queueRead = fields === 'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest';
+      const mergeRead = fields !== 'state,mergedAt,baseRefName,headRefOid,baseRefOid' &&
+        fields !== 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup';
+      if (existsSync(merged) && mode === 'queue' && queueRead) {
+        respond({ number: 42, ...ref, headRefName: 'topic', state: 'OPEN', baseRefOid: trunk, autoMergeRequest: {} });
+      } else if (existsSync(merged) && mode === 'yes' && mergeRead && !queueRead) {
+        respond({ number: 42, ...ref, headRefName: 'topic', state: 'MERGED', baseRefOid: trunk, mergedAt: '2026-12-05T00:00:00Z', mergeCommit: { oid: head } });
       } else {
-        respond({ ...ref, state: 'OPEN', baseRefOid: trunk });
+        respond({ number: 42, ...ref, headRefName: 'topic', state: 'OPEN', baseRefOid: trunk });
       }
       return;
-    case 'pr merge':
+  }
+  if (group === 'pr' && action === 'merge') {
+      assert.ok(mode === 'no' || mode === 'yes' || mode === 'queue' || mode === 'graphql-queue', 'Preview-only fake refuses pr merge');
       assert.deepEqual(args.slice(1), ['merge', '42', '--squash',
         ...(mode === 'queue' || mode === 'graphql-queue' ? ['--auto'] : []), '--match-head-commit', head]);
       writeFileSync(merged, '');
       return;
-    default:
-      assert.fail('Unexpected gh invocation: ' + args.join(' '));
   }
+  assert.fail('Unexpected gh invocation: ' + args.join(' '));
 }
 `;
   if (process.platform === 'win32') {
@@ -567,6 +585,76 @@ if (basename(process.execPath).toLowerCase() === 'gh.exe') {
     writeFileSync(join(bin, 'gh'), '#!/usr/bin/env node\n' + gh + 'runGh(process.argv.slice(2));\n', { mode: 0o700 });
   }
   env.PATH = [bin, env.PATH ?? env.Path ?? ''].join(delimiter);
+  const repoView = JSON.parse(execFileSync('gh', ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8',
+  })) as { nameWithOwner: string; defaultBranchRef: { name: string; target: { oid: string } } };
+  assert.deepEqual(repoView, { nameWithOwner: 'example/repo', defaultBranchRef: { name: 'main', target: { oid: git('rev-parse', 'main') } } });
+  assert.throws(() => execFileSync('gh', ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url', '--repo', 'wrong/repo'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+  const prRead = JSON.parse(execFileSync('gh', ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8',
+  })) as { number: number; state: string; baseRefName: string; headRefOid: string; headRefName: string; baseRefOid: string };
+  assert.equal(prRead.number, 42);
+  assert.equal(prRead.state, 'OPEN');
+  assert.equal(prRead.baseRefName, 'main');
+  assert.equal(prRead.baseRefOid, git('rev-parse', 'main'));
+  assert.equal(prRead.headRefName, 'topic');
+  assert.equal(prRead.headRefOid, head);
+  assert.throws(() => execFileSync('gh', ['pr', 'view', '43', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+  assert.throws(() => execFileSync('gh', ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup', '-R', 'wrong/repo'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+  const branch = JSON.parse(execFileSync('gh', ['api', 'repos/example/repo/branches/main'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8',
+  })) as { commit: { sha: string } };
+  assert.equal(branch.commit.sha, git('rev-parse', 'main'));
+  assert.notEqual(branch.commit.sha, head);
+  const requiredQuery = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }';
+  const identity = JSON.parse(execFileSync('gh', ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${requiredQuery}`,
+    '-f', 'owner=example', '-f', 'repo=repo', '-f', `oid=${head}`], { cwd: join(root, 'repo'), env, encoding: 'utf8' })) as
+    Array<{ data: { repository: { object: { oid: string } } } }>;
+  assert.equal(identity[0]?.data.repository.object.oid, head);
+  const queueQuery = 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state baseRefName headRefOid mergeQueueEntry{state headCommit{oid}}}}}';
+  const queueRead = JSON.parse(execFileSync('gh', ['api', 'graphql', '-f', `query=${queueQuery}`, '-f', 'owner=example',
+    '-f', 'name=repo', '-F', 'number=42'], { cwd: join(root, 'repo'), env, encoding: 'utf8' })) as
+    { data: { repository: { pullRequest: { headRefOid: string; mergeQueueEntry: unknown } } } };
+  assert.equal(queueRead.data.repository.pullRequest.headRefOid, head);
+  assert.equal(queueRead.data.repository.pullRequest.mergeQueueEntry, null);
+  assert.throws(() => execFileSync('gh', ['api', 'graphql', '-f', 'query={ viewer { login } }', '-f', 'owner=example',
+    '-f', 'name=repo', '-F', 'number=42'], { cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+  assert.throws(() => execFileSync('gh', ['api', 'repos/example/repo/unexpected'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+  assert.throws(() => execFileSync('gh', ['pr', 'merge', '42', '--squash', '--match-head-commit', head], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }));
+  env.CONFIRM_MERGE = 'no';
+  execFileSync('gh', ['pr', 'merge', '42', '--squash', '--match-head-commit', head], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8',
+  });
+  assert.equal(existsSync(merged), true);
+  rmSync(merged);
+  delete env.CONFIRM_MERGE;
+  env.CONFIRM_MERGE = 'yes';
+  execFileSync('gh', ['pr', 'merge', '42', '--squash', '--match-head-commit', head], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8',
+  });
+  const confirmedPr = JSON.parse(execFileSync('gh', ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,mergeCommit'], {
+    cwd: join(root, 'repo'), env, encoding: 'utf8',
+  })) as { state: string; baseRefName: string; headRefOid: string; mergeCommit: { oid: string } };
+  assert.equal(confirmedPr.state, 'MERGED');
+  assert.equal(confirmedPr.baseRefName, 'main');
+  assert.equal(confirmedPr.headRefOid, head);
+  assert.equal(confirmedPr.mergeCommit.oid, head);
+  rmSync(merged);
+  delete env.CONFIRM_MERGE;
+  assert.partialDeepStrictEqual(json(check), { action: 'merge', overlappingFiles: [] });
+  assert.partialDeepStrictEqual(json(merge), { result: { status: 'verified' } });
+  assert.partialDeepStrictEqual(json([...merge, '--mode', 'full', '--dry-run'], 1), { result: { status: 'dry-run' } });
+  assert.partialDeepStrictEqual(json(['land', 'check', '--pr', '43'], 1), { action: 'blocked-no-verdict' });
   env.CONFIRM_MERGE = 'no';
   assert.partialDeepStrictEqual(json([...merge, '--mode', 'full'], 1), { result: { status: 'unconfirmed' } });
   env.CONFIRM_MERGE = 'yes';
