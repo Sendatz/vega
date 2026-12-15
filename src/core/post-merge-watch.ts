@@ -73,6 +73,10 @@ function isOptionalSkippedOrNeutral(checks: readonly PostMergeCheckRun[], name: 
     check.status === 'completed' && (check.conclusion === 'skipped' || check.conclusion === 'neutral'));
 }
 
+function hasLatestSuccessfulCheck(jobs: readonly PostMergeJobEvidence[], names: readonly string[]): boolean {
+  return names.some((name) => summarizePostMergeCauses(jobs, [name]).status === 'passed');
+}
+
 export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWatchVerdict {
   assertValidInput(input);
   const { mergeCommitSha, prNumber, branch, checks, expectedChecks = [] } = input;
@@ -104,8 +108,9 @@ export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWat
     };
   }
   const expected = new Set(nonBlank(expectedChecks));
+  const hasSuccessfulProof = hasLatestSuccessfulCheck(jobs, names);
   const relevantUnproven = causes.unproven.filter((name) => expected.has(name)
-    || !isOptionalSkippedOrNeutral(checks, name));
+    || !isOptionalSkippedOrNeutral(checks, name) || !hasSuccessfulProof);
   const hasUnresolvedCause = checks.length === 0 || causes.pending.length > 0
     || causes.notAllocated.length > 0 || relevantUnproven.length > 0;
   if (hasUnresolvedCause) {
