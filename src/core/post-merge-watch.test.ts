@@ -18,6 +18,9 @@ test('reports healthy when every check completed without a failing conclusion', 
   }));
   assert.equal(verdict.status, 'healthy');
   assert.deepEqual(verdict.failedChecks, []);
+  assert.deepEqual(verdict.causes, {
+    status: 'unproven', failed: [], pending: [], unproven: ['docs', 'lint'], notAllocated: [],
+  });
   assert.equal(verdict.revertBranch, undefined);
   assert.equal(verdict.revertCommand, undefined);
 });
@@ -26,6 +29,7 @@ test('reports pending when there are no checks', () => {
   const verdict = evaluatePostMergeWatch(inputWith());
   assert.equal(verdict.status, 'pending');
   assert.deepEqual(verdict.failedChecks, []);
+  assert.match(verdict.summary, /no checks observed/);
 });
 
 test('reports pending while a check is in progress', () => {
@@ -49,10 +53,14 @@ test('recommends a revert with sorted unique failed checks even while others are
     ],
   }));
   assert.equal(verdict.status, 'revert-recommended');
-  assert.deepEqual(verdict.failedChecks, ['boot', 'deploy', 'e2e', 'unit']);
+  assert.deepEqual(verdict.failedChecks, ['e2e', 'unit']);
+  assert.deepEqual(verdict.causes, {
+    status: 'failed', failed: ['unit', 'e2e'], pending: ['slow'],
+    unproven: ['deploy', 'boot'], notAllocated: [],
+  });
   assert.equal(verdict.revertBranch, 'svega/revert-pr-7');
   assert.deepEqual(verdict.revertCommand, ['git', 'revert', '--no-edit', sha]);
-  assert.match(verdict.summary, /PR #7 on main.*boot, deploy, e2e, unit/);
+  assert.match(verdict.summary, /PR #7 on main.*e2e, unit/);
 });
 
 test('accepts 64 character and uppercase commit SHAs', () => {
@@ -124,6 +132,9 @@ test('classifies a release-only failure as investigate-release without a revert'
   }));
   assert.equal(verdict.status, 'investigate-release');
   assert.deepEqual(verdict.failedChecks, ['publish']);
+  assert.deepEqual(verdict.causes, {
+    status: 'failed', failed: ['publish'], pending: [], unproven: [], notAllocated: [],
+  });
   assert.equal(verdict.revertBranch, undefined);
   assert.equal(verdict.revertCommand, undefined);
 });
@@ -160,4 +171,129 @@ test('release check still pending or healthy outside failure', () => {
     releaseChecks: ['publish'], checks: [completed('build', 'success'), completed('publish', 'success')],
   }));
   assert.equal(done.status, 'healthy');
+});
+
+test('does not revert when unproven or not-allocated checks are the only issues', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    expectedChecks: ['boot', 'runner'],
+    checks: [completed('boot', 'cancelled'), {
+      name: 'runner', status: 'completed', conclusion: 'cancelled', stepCount: 0, allocationNotice: true,
+    }],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.failedChecks, []);
+  assert.deepEqual(verdict.causes, {
+    status: 'unproven', failed: [], pending: [], unproven: ['boot'], notAllocated: ['runner'],
+  });
+  assert.equal(verdict.revertBranch, undefined);
+  assert.equal(verdict.revertCommand, undefined);
+  assert.match(verdict.summary, /boot.*runner/);
+});
+
+test('does not hide a genuine failure behind a cancellation', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    expectedChecks: ['unit', 'boot'],
+    checks: [completed('unit', 'failure'), completed('boot', 'cancelled')],
+  }));
+  assert.equal(verdict.status, 'revert-recommended');
+  assert.deepEqual(verdict.failedChecks, ['unit']);
+  assert.deepEqual(verdict.causes.failed, ['unit']);
+  assert.deepEqual(verdict.causes.unproven, ['boot']);
+});
+
+test('explicitly expected skipped and neutral checks remain unproven', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    expectedChecks: ['docs', 'lint'],
+    checks: [completed('docs', 'skipped'), completed('lint', 'neutral')],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.causes.unproven, ['docs', 'lint']);
+});
+
+test('uses the latest completed attempt for each check cause', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [
+      { ...completed('build', 'failure'), attempt: 1 },
+      { ...completed('build', 'success'), attempt: 2 },
+    ],
+  }));
+  assert.equal(verdict.status, 'healthy');
+  assert.deepEqual(verdict.failedChecks, []);
+  assert.deepEqual(verdict.causes, {
+    status: 'passed', failed: [], pending: [], unproven: [], notAllocated: [],
+  });
+});
+
+test('does not let an earlier skipped attempt hide a later unexplained cancellation', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [
+      { ...completed('build', 'skipped'), attempt: 1 },
+      { ...completed('build', 'cancelled'), attempt: 2 },
+    ],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.causes.unproven, ['build']);
+});
+
+test('keeps optional skipped and neutral checks pending without a latest successful proof', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [completed('docs', 'skipped'), completed('lint', 'neutral')],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.causes.unproven, ['docs', 'lint']);
+  assert.match(verdict.summary, /unproven: docs, lint/);
+  assert.equal(verdict.revertBranch, undefined);
+  assert.equal(verdict.revertCommand, undefined);
+});
+
+test('does not count an earlier successful attempt when the latest attempt is optional skipped or neutral', () => {
+  for (const checks of [
+    [
+      { ...completed('docs', 'success'), attempt: 1 },
+      { ...completed('docs', 'skipped'), attempt: 2 },
+    ],
+    [
+      { ...completed('docs', 'skipped'), attempt: 2 },
+      { ...completed('docs', 'success'), attempt: 1 },
+    ],
+    [
+      { ...completed('lint', 'success'), attempt: 1 },
+      { ...completed('lint', 'neutral'), attempt: 2 },
+    ],
+    [
+      { ...completed('lint', 'neutral'), attempt: 2 },
+      { ...completed('lint', 'success'), attempt: 1 },
+    ],
+  ]) {
+    const verdict = evaluatePostMergeWatch(inputWith({ checks }));
+    assert.equal(verdict.status, 'pending');
+    assert.deepEqual(verdict.causes.unproven.length, 1);
+    assert.match(verdict.summary, /unproven:/);
+  }
+});
+
+test('does not count an ambiguous latest attempt as a successful proof', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [
+      { ...completed('docs', 'skipped'), attempt: 2 },
+      { ...completed('docs', 'success'), attempt: 2 },
+    ],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.causes.unproven, ['docs']);
+  assert.match(verdict.summary, /unproven: docs/);
+});
+
+test('preserves frozen inputs and defaults optional evidence fields', () => {
+  const run = Object.freeze(completed('build', 'success'));
+  const checks = Object.freeze([run]);
+  const expectedChecks = Object.freeze(['build']);
+  const input = Object.freeze(inputWith({ checks, expectedChecks }));
+  const verdict = evaluatePostMergeWatch(input);
+  assert.equal(verdict.status, 'healthy');
+  assert.deepEqual(verdict.causes, {
+    status: 'passed', failed: [], pending: [], unproven: [], notAllocated: [],
+  });
+  assert.deepEqual(input.checks, [run]);
+  assert.deepEqual(input.expectedChecks, ['build']);
 });
