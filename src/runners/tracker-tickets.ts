@@ -26,6 +26,7 @@ function canonicalUrl(value: unknown, tracker: Tracker): value is string {
     const authority = structure?.[1];
     const path = structure?.[2];
     if (!authority || !path || authority.includes('@') || authority.includes(':') || authority.toLowerCase() !== url.hostname || url.pathname !== path) return false;
+    decodeURI(path);
     if (tracker === 'github') return url.hostname === 'github.com' && /^\/[^/]+\/[^/]+\/issues\/[1-9]\d*$/.test(path);
     return url.hostname === 'linear.app' && /^\/[^/]+\/issue\/[a-zA-Z0-9-]+(?:\/[^/]*)?$/.test(path);
   } catch {
