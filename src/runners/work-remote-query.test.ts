@@ -127,6 +127,24 @@ test('generates dense q0 through q19 aliases and rejects invalid branch batches 
   }
 });
 
+test('rejects every Unicode C1 control at any branch position before IO and allows visible Unicode', async () => {
+  for (let codePoint = 0x80; codePoint <= 0x9f; codePoint += 1) {
+    const control = String.fromCodePoint(codePoint);
+    for (let branchIndex = 0; branchIndex < 3; branchIndex += 1) {
+      for (const branch of [`${control}name`, `na${control}me`, `name${control}`]) {
+        const branches = ['first', 'second', 'third'];
+        branches[branchIndex] = branch;
+        const attempt = setup([]);
+        assert.equal(await readObservationGroup(REPO, branches, attempt.options), undefined);
+        assert.equal(attempt.calls.length, 0);
+      }
+    }
+  }
+  const visibleUnicode = setup([result(JSON.stringify(REMOTE_JSON))]);
+  assert.deepEqual(await readObservationGroup(REPO, ['branch/¡'], visibleUnicode.options), REMOTE_JSON);
+  assert.equal(visibleUnicode.calls.length, 1);
+});
+
 test('rejects invalid host, timeout, and incomplete GraphQL transport without exposing payloads', async () => {
   for (const timeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
     const { calls, options } = setup([], { timeoutMs });

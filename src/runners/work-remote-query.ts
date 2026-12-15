@@ -38,7 +38,7 @@ function validBranches(branches: readonly string[]): boolean {
   for (let index = 0; index < branches.length; index += 1) {
     if (!Object.hasOwn(branches, index)) return false;
     const branch = branches[index];
-    if (typeof branch !== 'string' || branch.trim() === '' || /[\x00-\x1f\x7f]/.test(branch)) return false;
+    if (typeof branch !== 'string' || branch.trim() === '' || /\p{Cc}/u.test(branch)) return false;
   }
   return true;
 }
