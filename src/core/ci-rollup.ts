@@ -112,3 +112,24 @@ export function rollupRun(entry: RollupEntry, headSha: string): RollupRun | unde
     completedAt: entry.completedAt,
   };
 }
+
+export type RollupRead =
+  | { readonly kind: 'runs'; readonly runs: readonly RollupRun[] }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+export function rollupRequiredCiRead(rollup: unknown, headSha: string): RollupRead {
+  if (rollup === null) return { kind: 'runs', runs: [] };
+  if (!Array.isArray(rollup)) {
+    return { kind: 'unreadable', reason: 'statusCheckRollup is missing or not a list' };
+  }
+
+  const entries: readonly unknown[] = rollup;
+  const runs: RollupRun[] = [];
+  for (const value of entries) {
+    const entry = recogniseRollupEntry(value);
+    if (entry === undefined) continue;
+    const run = rollupRun(entry, headSha);
+    if (run !== undefined) runs.push(run);
+  }
+  return { kind: 'runs', runs };
+}

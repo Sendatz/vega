@@ -27,6 +27,7 @@ import type {
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
 import type { LockHandle } from './lock.js';
+import type { ScopeReviewRecord } from './scope-review-record.js';
 
 export interface NewWork {
   readonly title: string;
@@ -250,9 +251,17 @@ function isTestExecutionEvidence(value: unknown): value is TestExecutionEvidence
     && [total, passed, failed, skipped, cancelled].every((count) => count === undefined || isCount(count));
 }
 
+function isScopeReviewRecord(value: unknown): value is ScopeReviewRecord {
+  if (!isRecord(value)) return false;
+  const { baseSha, headSha, policyHash, maxDiffLines, changedLineCount } = value;
+  return [baseSha, headSha, policyHash].every(isText)
+    && isCount(maxDiffLines) && maxDiffLines >= 1
+    && isCount(changedLineCount) && changedLineCount > maxDiffLines;
+}
+
 function isGateProof(value: unknown): value is GateProof {
   if (!isRecord(value)) return false;
-  const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, reproRerun, ranAt } = value;
+  const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, reproRerun, scopeReview, ranAt } = value;
   const validChecks = Array.isArray(checks) && checks.every((entry) =>
     isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip')
     && (entry.customCheckId === undefined || isText(entry.customCheckId))
@@ -271,7 +280,22 @@ function isGateProof(value: unknown): value is GateProof {
     && (testMode === undefined || isText(testMode))
     && (testExecution === undefined || isTestExecutionEvidence(testExecution))
     && validRepro
+    && (scopeReview === undefined || isScopeReviewRecord(scopeReview))
     && isTimestamp(ranAt);
+}
+
+export function withScopeReview(proof: GateProof, record: ScopeReviewRecord | undefined): GateProof {
+  if (record === undefined) return proof;
+  if (record.baseSha !== proof.baseSha || record.headSha !== proof.headSha || record.policyHash !== proof.policyHash) {
+    throw new Error('Scope review belongs to another gate.');
+  }
+  const next = { ...proof, scopeReview: record };
+  return next;
+}
+
+export function gateScopeReview(gate: GateProof): ScopeReviewRecord | undefined {
+  if (!('scopeReview' in gate)) return undefined;
+  return isScopeReviewRecord(gate.scopeReview) ? gate.scopeReview : undefined;
 }
 
 function isGateFailure(value: unknown): value is GateFailure {
