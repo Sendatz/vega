@@ -1,5 +1,5 @@
 import type { FeatureArtifactBytes, FeatureIdentity, FeatureRecord, FeatureRequirement } from '../core/feature-receipt.js';
-import { readBlob, readText, writeBlob, type ReceiptStore } from './receipt-files.js';
+import { InvalidStoredEvidence, readBlob, readText, writeBlob, type ReceiptStore } from './receipt-files.js';
 
 type Run = Omit<FeatureRecord, 'before'>;
 type Fields = Readonly<Record<string, unknown>>;
@@ -8,12 +8,16 @@ function malformed(): Error {
   return new Error('Stored receipt is malformed.');
 }
 
+function malformedEvidence(): InvalidStoredEvidence {
+  return new InvalidStoredEvidence('Stored receipt is malformed.');
+}
+
 function isRecord(value: unknown): value is Fields {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function text(value: unknown): string {
-  if (typeof value !== 'string' || value.trim() === '') throw malformed();
+function text(value: unknown, invalid: () => Error = malformed): string {
+  if (typeof value !== 'string' || value.trim() === '') throw invalid();
   return value;
 }
 
@@ -21,13 +25,13 @@ function isDigest(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }
 
-function metadata(run: Run | Fields) {
+function metadata(run: Run | Fields, invalid: () => Error = malformed) {
   const { exitCode, stdoutSha256, stderrSha256 } = run;
   if (typeof exitCode !== 'number' || !Number.isSafeInteger(exitCode)
-    || !isDigest(stdoutSha256) || !isDigest(stderrSha256)) throw malformed();
+    || !isDigest(stdoutSha256) || !isDigest(stderrSha256)) throw invalid();
   return {
-    featureId: text(run.featureId), driverId: text(run.driverId),
-    ...('scenario' in run ? { scenario: text(run.scenario) } : {}),
+    featureId: text(run.featureId, invalid), driverId: text(run.driverId, invalid),
+    ...('scenario' in run ? { scenario: text(run.scenario, invalid) } : {}),
     exitCode, stdoutSha256, stderrSha256,
   };
 }
@@ -50,10 +54,10 @@ export async function storeObservation(store: ReceiptStore, record: FeatureRecor
   return { before: await storeRun(store, before), ...await storeRun(store, record) };
 }
 
-function parseRun(raw: Fields) {
-  if (!Array.isArray(raw.artifacts)) throw malformed();
+function parseRun(raw: Fields, invalid: () => Error = malformed) {
+  if (!Array.isArray(raw.artifacts)) throw invalid();
   const artifacts: readonly unknown[] = raw.artifacts;
-  return { fields: metadata(raw), observed: raw.observed, artifacts };
+  return { fields: metadata(raw, invalid), observed: raw.observed, artifacts };
 }
 
 async function loadRun(
@@ -62,8 +66,8 @@ async function loadRun(
   const observed = await readText(directory, run.observed);
   const artifacts: FeatureArtifactBytes[] = [];
   for (const item of run.artifacts) {
-    if (!isRecord(item)) throw malformed();
-    artifacts.push({ path: text(item.path), bytes: await readBlob(directory, item.ref) });
+    if (!isRecord(item)) throw malformedEvidence();
+    artifacts.push({ path: text(item.path, malformedEvidence), bytes: await readBlob(directory, item.ref) });
   }
   return { ...run.fields, expected, command, observed, artifacts };
 }
@@ -71,16 +75,16 @@ async function loadRun(
 export async function loadRecord(
   directory: string, raw: unknown, required: readonly FeatureRequirement[],
 ): Promise<FeatureRecord> {
-  if (!isRecord(raw)) throw malformed();
-  const after = parseRun(raw);
+  if (!isRecord(raw)) throw malformedEvidence();
+  const after = parseRun(raw, malformedEvidence);
   const [requirement, ...others] = required.filter((item) => sameIdentity(item, after.fields));
   if (requirement === undefined || others.length > 0) {
-    throw new Error('Stored observation must match exactly one required feature.');
+    throw new InvalidStoredEvidence('Stored observation must match exactly one required feature.');
   }
   if (!('before' in raw)) return loadRun(directory, after, requirement);
-  if (!isRecord(raw.before) || 'before' in raw.before) throw malformed();
-  const prior = parseRun(raw.before);
-  if (!sameIdentity(prior.fields, requirement)) throw malformed();
+  if (!isRecord(raw.before) || 'before' in raw.before) throw malformedEvidence();
+  const prior = parseRun(raw.before, malformedEvidence);
+  if (!sameIdentity(prior.fields, requirement)) throw malformedEvidence();
   const before = await loadRun(directory, prior, requirement);
   return { ...await loadRun(directory, after, requirement), before: { ...before, failureReason: before.observed } };
 }
