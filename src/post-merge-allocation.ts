@@ -42,7 +42,7 @@ function validRepository(value: string): boolean {
 }
 
 function hasControl(value: string): boolean {
-  return /[\u0000-\u001f\u007f]/.test(value);
+  return /[\u0000-\u001f\u007f-\u009f]/.test(value);
 }
 
 function parseJobLocation(detailsUrl: string, repository: string): JobLocation | undefined {
@@ -75,6 +75,7 @@ function checkRunUrlMatches(value: unknown, repository: string, checkRunId: numb
   const actualRepository = match?.[1];
   const actualId = match?.[2];
   return actualRepository !== undefined && actualId !== undefined &&
+    validRepository(actualRepository) &&
     actualRepository.toLowerCase() === repository.toLowerCase() && decimalId(actualId) === checkRunId;
 }
 

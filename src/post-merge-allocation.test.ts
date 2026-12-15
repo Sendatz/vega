@@ -140,6 +140,44 @@ test('URL attempt and every job identity binding must match', async () => {
   assert.equal((await readAllocationEvidence(caseVariant.gh, input))?.allocationNotice, false);
 });
 
+test('returned repository identity rejects Unicode case-fold aliases', async () => {
+  const aliasInput = {
+    ...input,
+    repository: 'kit/pkg',
+    detailsUrl: 'https://github.com/kit/pkg/actions/runs/51/job/987',
+  };
+  const aliasJobArgs = ['api', 'repos/kit/pkg/actions/jobs/987'];
+  for (const repository of [
+    'KIT/PKG',
+    'kit/pKg',
+  ]) {
+    const { gh, calls } = github(JSON.stringify({
+      ...job,
+      check_run_url: `https://api.github.com/repos/${repository}/check-runs/42`,
+    }));
+    assert.equal(await readAllocationEvidence(gh, aliasInput), undefined);
+    assert.deepEqual(calls, [aliasJobArgs]);
+  }
+});
+
+test('C1 controls in check names are rejected before calls while international names remain valid', async () => {
+  for (const name of ['build\u0080', 'build\u009f']) {
+    const { gh, calls } = github();
+    assert.equal(await readAllocationEvidence(gh, { ...input, name }), undefined);
+    assert.deepEqual(calls, []);
+  }
+
+  const internationalName = '構築';
+  const { gh, calls } = github(
+    JSON.stringify({ ...job, name: internationalName }), JSON.stringify([[]]),
+  );
+  assert.equal(
+    (await readAllocationEvidence(gh, { ...input, name: internationalName }))?.name,
+    internationalName,
+  );
+  assert.deepEqual(calls, [jobArgs, annotationArgs]);
+});
+
 test('malformed job evidence and job transport failures stop before annotation reads', async () => {
   for (const response of [new Error('offline'), '{', 'null', JSON.stringify({ ...job, id: 0 }), JSON.stringify({ ...job, steps: undefined })]) {
     const { gh, calls } = github(response);
