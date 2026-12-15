@@ -109,6 +109,54 @@ test('excludes full relative paths matching the package test rule', async () => 
   }
 });
 
+test('matches both case-insensitive package exclusions across every path component', async () => {
+  const root = await fixture();
+  try {
+    const includedPaths = [
+      'a.test/x.js',
+      'test/a.js',
+      'leaf.testfile.js',
+      'some.map.js',
+      'b.testing.module/live.js',
+      'old.mapping/live.js',
+      'ordinary.cjs',
+      'extra.mjs',
+    ];
+    const excludedPaths = [
+      'FOO.TEST.js',
+      'mixed.TeSt.module/live.js',
+      'foo.map/live.js',
+      'm.MAP/x.js',
+      't.tEst.cjs',
+      '.map/m.js',
+    ];
+    for (const path of [...includedPaths, ...excludedPaths]) {
+      const fullPath = join(root, 'dist', path);
+      await mkdir(join(fullPath, '..'), { recursive: true });
+      await writeFile(fullPath, `bytes:${path}`);
+    }
+    const baseline = await measureBuild(root, source);
+    assert.equal(baseline.moduleCount, 10);
+
+    for (const path of excludedPaths) {
+      const fullPath = join(root, 'dist', path);
+      const before = await measureBuild(root, source);
+      await writeFile(fullPath, `changed:${path}`);
+      assert.deepEqual(await measureBuild(root, source), before);
+    }
+
+    for (const path of includedPaths) {
+      const fullPath = join(root, 'dist', path);
+      const before = await measureBuild(root, source);
+      await writeFile(fullPath, `changed:${path}`);
+      const after = await measureBuild(root, source);
+      assert.notEqual(after.buildId, before.buildId, path);
+    }
+  } finally {
+    await cleanup(root);
+  }
+});
+
 test('allows the explicit package root itself to be a symlink', async () => {
   const root = await fixture();
   const parent = join(root, '..');
@@ -168,7 +216,9 @@ test('rejects missing required files and symlinked module trees', async () => {
     await rm(cli);
     await assert.rejects(measureBuild(root, source));
     await writeFile(cli, cliBytes);
-    await symlink(join(root, 'dist', 'cli.js'), join(root, 'dist', 'nested', 'linked.js'));
+    const excludedDirectory = join(root, 'dist', 'excluded.test.directory');
+    await mkdir(excludedDirectory);
+    await symlink(cli, join(excludedDirectory, 'linked.js'));
     await assert.rejects(measureBuild(root, source));
   } finally {
     await cleanup(root);
