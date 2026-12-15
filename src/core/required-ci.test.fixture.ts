@@ -15,7 +15,7 @@ export function requiredCiFixture(args: readonly string[], input: RequiredCiFixt
   if (commandArgs.length >= 2 && commandArgs[commandArgs.length - 2] === '--hostname') {
     const hostname = commandArgs[commandArgs.length - 1];
     if (hostname === undefined || hostname.trim().length === 0 || hostname !== hostname.trim() ||
-        /[\x00-\x20\x7f]/.test(hostname) || hostname.startsWith('-')) return undefined;
+        /[\p{Cc}\s]/u.test(hostname) || hostname.startsWith('-')) return undefined;
     commandArgs = commandArgs.slice(0, -2);
   }
   if (commandArgs.some(argument => argument === '--hostname' || argument.startsWith('--hostname='))) return undefined;
