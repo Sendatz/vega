@@ -1,13 +1,20 @@
 import { namesReportedFile, type NamesFile } from './report-files.js';
 import type { splitReportLines } from './report-lines.js';
 import { possibleSplitLoads, unresolvedLoadLimits } from './possible-split-loads.js';
+import { specPassingPoint } from './report-points.js';
 import { SPEC_POINT_LINE, printedSpecName, specCloserIndexes, summarizedPoints, surplusPointLines } from './spec-shape.js';
+import { crossingSpans, spanContext, spanName, type SpecSpan } from './spec-span-candidates.js';
+import { specRuns, specSummaryBlocks } from './spec-summary-blocks.js';
 
 type ReportLines = ReturnType<typeof splitReportLines>;
 
 const MAX_SPLIT_NAME_LENGTH = 4096;
 const MAX_SPLIT_CROSSING_PROBES = 32;
 const SPEC_LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
+const LOAD_MARK = '﹣ \u0000';
+const MAX_ROUNDS = 64;
+
+type Outcome = 'found' | 'absent' | 'refused';
 
 export interface FoldedLines {
   readonly lines: readonly string[];
@@ -37,7 +44,89 @@ export function spendCrossing(budget: CrossingBudget, start: number, end: number
 // Node prints a line feed in a file name as is, so the label of its load can span lines that read
 // like counts or points. Blank each label that names a file and keep where it started.
 export function foldSplitFileLoads(lines: readonly string[], source: ReportLines, namesFile: NamesFile): FoldedLines {
-  return foldSplitLabels(lines, source, namesFile);
+  if (specSummaryBlocks(lines).length < 2) return foldSplitLabels(lines, source, namesFile);
+  lookUpShortRecords(lines, source, namesFile);
+  const aligned = source.lines.length === lines.length;
+  const view = [...lines];
+  const covered = lines.map(() => false);
+  const loads = new Set<number>();
+  const budget = crossingBudget();
+  const outcomes = new Map<string, Outcome>();
+  const probe = ([start, end]: SpecSpan): Outcome => {
+    const known = outcomes.get(`${start}:${end}`);
+    if (known !== undefined) return known;
+    if (!spendCrossing(budget, start, end)) return 'refused';
+    const name = spanName(lines, start, end) ?? '';
+    const printed = aligned ? printedSpecName(source.rawSpan(start, end)) : name;
+    const outcome = namesReportedFile(namesFile, name, false) || namesReportedFile(namesFile, printed, false) ? 'found'
+      : namesReportedFile(namesFile, name) || namesReportedFile(namesFile, printed) ? 'refused' : 'absent';
+    outcomes.set(`${start}:${end}`, outcome);
+    return outcome;
+  };
+  const search = (spans: readonly SpecSpan[]): Outcome => {
+    let refused = false;
+    for (const span of spans) {
+      const outcome = probe(span);
+      if (outcome === 'found') {
+        const [start, end] = span;
+        loads.add(start);
+        view.fill('', start, end + 1);
+        view[start] = LOAD_MARK;
+        covered.fill(true, start, end + 1);
+        return 'found';
+      }
+      refused ||= outcome === 'refused';
+      if (refused && budget.left === 0) break;
+    }
+    return refused ? 'refused' : 'absent';
+  };
+  let unproven = false;
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    const runs = specRuns(view);
+    if (runs.blocks.length < 2 || runs.blocks.some((block) => block.failing)) break;
+    const context = spanContext(view, runs, covered);
+    const explain = (focus: readonly boolean[]): Outcome => {
+      let refused = false;
+      for (let position = 0; position < runs.blocks.length - 1 && !(refused && budget.left === 0); position += 1) {
+        if (focus[position] !== true && focus[position + 1] !== true) continue;
+        const outcome = search(crossingSpans(context, position));
+        if (outcome === 'found') return 'found';
+        refused ||= outcome === 'refused';
+      }
+      return refused ? 'refused' : 'absent';
+    };
+    if (!runs.agree) {
+      if (runs.impossible.some(Boolean) && explain(runs.impossible) === 'found') continue;
+      break;
+    }
+    let refused = false;
+    if (runs.deficit.some(Boolean)) {
+      const outcome = explain(runs.deficit);
+      if (outcome === 'found') continue;
+      refused ||= outcome === 'refused';
+    }
+    unproven = refused;
+    break;
+  }
+  const rest = foldSplitLabels(view, source, namesFile, budget, loads.size > 0);
+  const folded = rest.lines.map((line) => (line === LOAD_MARK ? '' : line));
+  return {
+    lines: folded,
+    fileLoads: new Set([...rest.fileLoads, ...loads]),
+    loadLimits: unproven ? folded.map(() => Number.MAX_SAFE_INTEGER) : rest.loadLimits,
+  };
+}
+
+function lookUpShortRecords(lines: readonly string[], source: ReportLines, namesFile: NamesFile): void {
+  const aligned = source.lines.length === lines.length;
+  lines.forEach((line, index) => {
+    if (!line.startsWith('✔ ')) return;
+    specPassingPoint(lines, index, namesFile, source.lines[index] ?? '');
+    const next = lines[index + 1] ?? '';
+    const end = SPEC_POINT_LINE.test(next) ? null : SPEC_LABEL_END.exec(next);
+    if (end === null || namesReportedFile(namesFile, `${line.slice('✔ '.length)}\n${end[1] ?? ''}`, false) || !aligned) return;
+    namesReportedFile(namesFile, printedSpecName(source.rawSpan(index, index + 1)), false);
+  });
 }
 
 // With `refusedUnresolved`, a crossing label whose lookup was refused leaves its later points unresolved.
