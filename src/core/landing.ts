@@ -7,6 +7,7 @@ import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
 import { classifyRequiredCi, type RequiredCheckList } from './required-ci.js';
+import { readTargetRequiredCi } from './pr-required-ci.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -281,6 +282,10 @@ export async function executeSafeLanding({
     if (!isGitHubObject(defaultBranchRef) || typeof defaultBranchRef.name !== 'string' || !defaultBranchRef.name.trim()) {
       return { status: 'blocked', reason: 'GitHub did not identify the repository default branch.' };
     }
+    const hasTarget = Object.hasOwn(defaultBranchRef, 'target');
+    if (hasTarget && (!isGitHubObject(defaultBranchRef.target) || !isCommitSha(defaultBranchRef.target.oid))) {
+      return { status: 'blocked', reason: 'GitHub did not identify the default branch commit.' };
+    }
     const trunk = defaultBranchRef.name;
     const preflightFields = 'state,mergedAt,baseRefName,headRefOid,baseRefOid'
       + (requiredChecks === undefined ? '' : ',statusCheckRollup');
@@ -301,11 +306,20 @@ export async function executeSafeLanding({
       return { status: 'blocked', reason: 'Trunk advanced since impact evaluation. Evaluate trunk impact again.' };
     }
     if (before.state !== 'OPEN') return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
+    if (before.mergedAt !== undefined && before.mergedAt !== null) {
+      return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
+    }
     if (requiredChecks !== undefined) {
       const ci = classifyRequiredCi(requiredChecks, rollupRequiredCiRead(before.statusCheckRollup, refs.head), refs.head);
       if (ci.status !== 'passed' && ci.status !== 'none-required') {
         return { status: 'blocked', reason: `Required CI for ${refs.head} is ${ci.status}. Read CI again before landing.` };
       }
+    }
+    const liveCi = await readTargetRequiredCi({
+      repoRoot, nameWithOwner, url, branch: trunk, headSha: refs.head, trunkSha: refs.trunk, executor,
+    });
+    if (liveCi.status !== 'passed' && liveCi.status !== 'none-required') {
+      return { status: 'blocked', reason: `Required CI for ${refs.head} is ${liveCi.status}. Read CI again before landing.` };
     }
     const merge = ['pr', 'merge', pr, '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', refs.head];
     await executor('gh', merge, { cwd: repoRoot });
