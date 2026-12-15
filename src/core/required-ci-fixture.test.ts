@@ -83,6 +83,24 @@ test('refuses other commands, identities, flags, and merge queue reads', () => {
   assert.equal(run(['git', 'rev-parse', 'HEAD']), undefined);
 });
 
+test('rejects control and whitespace characters in hostnames while allowing ports', () => {
+  const branchArgs = ['api', `repos/${repo}/branches/${encodeURIComponent(branch)}`];
+  assert.deepEqual(run([...branchArgs, '--hostname', 'github.example:443']), run(branchArgs));
+
+  for (const hostname of ['github\u0085.example', 'github.\u009fexample', 'github\u00a0.example']) {
+    assert.equal(run([...branchArgs, '--hostname', hostname]), undefined);
+    const serialized = `(${requiredCiFixture.toString()})(${JSON.stringify([...branchArgs, '--hostname', hostname])},${JSON.stringify(identity)})`;
+    const output = execFileSync(process.execPath, ['-e', `process.stdout.write(JSON.stringify(${serialized}) ?? 'undefined')`], { encoding: 'utf8' });
+    assert.equal(output, 'undefined');
+  }
+
+  const controls = Array.from({ length: 0xa0 }, (_, codePoint) => String.fromCodePoint(codePoint))
+    .filter(character => /\p{Cc}/u.test(character));
+  for (const character of controls) {
+    assert.equal(run([...branchArgs, '--hostname', `github${character}.example`]), undefined);
+  }
+});
+
 test('serialized function runs as a standalone Node expression without evaluation', () => {
   const serialized = `(${requiredCiFixture.toString()})(['api', 'repos/acme/widget/branches/feature%2Fci-fixture'], {repo:'acme/widget',branch:'feature/ci-fixture',trunk:'${trunk}',head:'${head}'})`;
   const output = execFileSync(process.execPath, ['-e', `process.stdout.write(JSON.stringify(${serialized}))`], { encoding: 'utf8' });
