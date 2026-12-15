@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { delimiter, dirname, join } from 'node:path';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import type { TestRunOptions } from '../types.js';
@@ -82,4 +82,52 @@ test('receives operation environment and runs assertions', () => {
     HOME: join(directory, 'second', 'home'), SVEGA_CACHE_DIR: join(directory, 'second', 'svega-cache'),
     PATH: `${nodeBin}${delimiter}svega-test-path`,
   });
+});
+
+test('Windows package manager lookup accepts case-insensitive supplied environment keys', async (t) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const directory = mkdtempSync(join(cacheRoot, 'svega-tsjs-windows-env-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const root = join(directory, 'repo');
+  const bin = join(directory, 'bin');
+  const workCache = join(directory, 'runner-cache');
+  mkdirSync(root, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(root, 'package.json'), '{"type":"module","scripts":{"test":"pass"}}\n');
+  writeFileSync(join(bin, 'pnpm.cmd'), 'Windows package manager fixture\n');
+  writeFileSync(join(bin, 'pnpm.exe'), 'Windows package manager fixture\n');
+  const commandShell = join(directory, 'command-shell');
+  writeFileSync(commandShell, '#!/bin/sh\nprintf "windows-launcher-selected\\n%s\\n" "$SVEGA_PACKAGE_MANAGER_ARG_0"\n');
+  chmodSync(commandShell, 0o755);
+  const environment = Object.freeze({
+    pAtH: bin,
+    pAtHeXt: '.CMD',
+    COMSPEC: commandShell,
+  });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  if (platform === undefined || !platform.configurable) throw new Error('Unable to control the platform for this regression.');
+  try {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    const result = await runTsJsTest({ worktreeRoot: root, cacheRoot: workCache, mode: 'unit', packageManager: 'pnpm' }, environment);
+    assert.equal(result.status, 'pass', `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /windows-launcher-selected/);
+    assert.match(result.stdout, /pnpm\.cmd/);
+    const precedenceResult = await runTsJsTest(
+      { worktreeRoot: root, cacheRoot: workCache, mode: 'unit', packageManager: 'pnpm' },
+      Object.freeze({
+        pAtH: join(directory, 'missing-bin'),
+        PATH: bin,
+        pAtHeXt: '.EXE;.CMD',
+        PATHEXT: '.CMD',
+        COMSPEC: join(directory, 'missing-command-shell'),
+        ComSpec: commandShell,
+      }),
+    );
+    assert.equal(precedenceResult.status, 'pass', `${precedenceResult.stdout}\n${precedenceResult.stderr}`);
+    assert.match(precedenceResult.stdout, /pnpm\.cmd/);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+  assert.deepEqual({ ...environment }, { pAtH: bin, pAtHeXt: '.CMD', COMSPEC: commandShell });
 });

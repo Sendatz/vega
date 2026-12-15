@@ -92,9 +92,9 @@ async function executeFile(
 
 function executePackageManager(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
   if (process.platform !== 'win32') return executeFile(executable, args, cwd, env);
-  const extensions = (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(delimiter)
+  const extensions = (windowsEnvironmentValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(delimiter)
     .filter((extension) => ['.com', '.exe', '.bat', '.cmd'].includes(extension));
-  const launcher = (env.PATH ?? '').split(delimiter).filter(Boolean)
+  const launcher = (windowsEnvironmentValue(env, 'PATH') ?? '').split(delimiter).filter(Boolean)
     .flatMap((directory) => extensions.map((extension) => resolve(cwd, directory.replace(/^"|"$/g, ''), executable + extension)))
     .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile()) ?? executable;
   if (!/\.(cmd|bat)$/i.test(launcher)) return executeFile(launcher, args, cwd, env);
@@ -105,7 +105,13 @@ function executePackageManager(executable: string, args: readonly string[], cwd:
   // Expand quoted values once in cmd.exe, with delayed expansion disabled.
   const command = '"' + names.map((name) => `"%${name}%"`).join(' ') + '"';
   const batchEnv = { ...env, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
-  return executeFile(env.ComSpec ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true);
+  return executeFile(windowsEnvironmentValue(env, 'ComSpec') ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true);
+}
+
+function windowsEnvironmentValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (Object.hasOwn(env, name)) return env[name];
+  const normalizedName = name.toLowerCase();
+  return Object.entries(env).find(([key, value]) => key.toLowerCase() === normalizedName && value !== undefined)?.[1];
 }
 
 function findingPath(root: string, file: string): string {
