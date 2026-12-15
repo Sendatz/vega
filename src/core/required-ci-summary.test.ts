@@ -61,3 +61,17 @@ const rows: readonly (readonly [string, RequiredCheckList, RequiredCiRead, Requi
 for (const [name, list, read, expected] of rows) {
   test(name, () => assert.deepEqual(classifyRequiredCi(list, read, HEAD), expected));
 }
+
+test('S17 an unreadable list keeps its reason unchanged', () => {
+  assert.deepEqual(classifyRequiredCi({ kind: 'unreadable', reason: ' No trusted config ' }, runs(), HEAD),
+    { status: 'list-unreadable', reason: ' No trusted config ' });
+});
+
+test('S18 an unreadable list keeps an empty reason', () => {
+  assert.deepEqual(classifyRequiredCi({ kind: 'unreadable', reason: '' }, runs(), HEAD), { status: 'list-unreadable', reason: '' });
+});
+
+test('S19 a repeated name keeps the position of its first occurrence', () => {
+  assert.deepEqual(classifyRequiredCi({ kind: 'names', names: [MAC, LINUX, MAC] }, runs(run(MAC, 'success'), run(LINUX, 'failure')), HEAD),
+    { status: 'failed', checks: [{ name: MAC, state: 'passed' }, { name: LINUX, state: 'failed' }] });
+});
