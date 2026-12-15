@@ -68,6 +68,7 @@ import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
+import { planNextRound } from './core/next-plan.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
@@ -311,7 +312,8 @@ const commands = {
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
-      + '       svega task plan-waves --tasks <file|->',
+      + '       svega task plan-waves --tasks <file|->\n'
+      + '       svega task plan-next --json',
     options: {
       tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
       base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
@@ -4406,9 +4408,44 @@ async function workPlanWaves(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function workPlanNext(args: Invocation): Promise<number> {
+  if (args.positionals.length !== 1 || args.positionals[0] !== 'plan-next' || !args.flag('json')) {
+    throw new Error('Usage: svega task plan-next --json');
+  }
+  const unsupportedFlags = [
+    'cwd', 'home', 'pstack', 'no-pstack', 'bug', 'change', 'accept-passing-base', 'allow-pass', 'stacked',
+    'pass', 'pass-with-notes', 'pass-notes', 'fail', 'auto-merge', 'merge', 'merge-queue', 'risk-auto',
+  ];
+  const unsupportedValues = [
+    'tasks', 'expected-result', 'contract', 'owner', 'model', 'branch', 'worktree', 'base', 'timeout-ms',
+    'test-mode', 'max-diff-lines', 'by', 'summary', 'mode', 'trunk', 'reason', 'note',
+  ];
+  if (unsupportedFlags.some((name) => args.flag(name)) || unsupportedValues.some((name) => args.value(name) !== undefined)
+    || args.list('evidence').length > 0) {
+    throw new Error('Usage: svega task plan-next --json');
+  }
+  if (args.io.stdin === undefined && process.stdin.isTTY) throw new Error('plan-next requires JSON on stdin.');
+  const text = await readStreamText(args.io.stdin ?? process.stdin);
+  if (text.trim() === '') throw new Error('Missing JSON on stdin.');
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    throw new Error('Invalid JSON on stdin.');
+  }
+  let plan: ReturnType<typeof planNextRound>;
+  try {
+    plan = planNextRound(value);
+  } catch {
+    throw new Error('Invalid round snapshot.');
+  }
+  args.print(plan);
+  return 0;
+}
+
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next'>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -4423,12 +4460,14 @@ async function work(args: Invocation): Promise<number> {
     status: 'status',
     next: 'next',
     'plan-waves': 'plan-waves',
+    'plan-next': 'plan-next',
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves, plan-next');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
+  if (action === 'plan-next') return workPlanNext(args);
   const state = await workState(args);
   switch (action) {
     case 'add': return workAdd(args, state);
