@@ -142,9 +142,10 @@ export async function prepareLandedSources(
   } catch {
     throw new Error('Unable to validate a trusted local feature pack source.');
   }
-  const registrations = await Promise.all(originalSources.map(async ({ registration }) => {
+  const registrations = await Promise.all(originalSources.map(async ({ registration, parsed }) => {
     try {
-      return await landedPackRegistration(registration, canonicalSourceRoot, (original) => externalLandedRegistration(original, sourceRoot));
+      const resolved = parsed.kind === 'file' ? { ...registration, source: parsed.path } : registration;
+      return await landedPackRegistration(resolved, canonicalSourceRoot, (original) => externalLandedRegistration(original, sourceRoot));
     } catch {
       throw new Error('Feature pack source is invalid or unsupported.');
     }
