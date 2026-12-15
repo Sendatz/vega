@@ -24,6 +24,9 @@ interface Policy {
   readonly failRead?: boolean;
   readonly unknownPolicy?: boolean;
   readonly resultHead?: string;
+  readonly runStatus?: 'COMPLETED' | 'IN_PROGRESS' | 'QUEUED';
+  readonly conclusion?: string | null;
+  readonly duplicate?: boolean;
 }
 
 function fixture(policy: Policy, mergeQueue: boolean) {
@@ -50,6 +53,24 @@ function fixture(policy: Policy, mergeQueue: boolean) {
       },
     } }) };
     if (rules) return { stdout: JSON.stringify(policy.unknownPolicy === true ? [[{ type: 'workflows' }]] : [[]]) };
+    if (graphql && args.find(argument => argument.startsWith('query='))?.includes('mergeQueueEntry') === true) {
+      return { stdout: JSON.stringify({ data: { repository: { pullRequest: {
+        state: 'OPEN', baseRefName: 'main', headRefOid: HEAD,
+        mergeQueueEntry: { state: 'QUEUED', headCommit: { oid: HEAD } },
+      } } } }) };
+    }
+    if (graphql && (policy.runStatus !== undefined || policy.conclusion !== undefined || policy.duplicate === true)) {
+      const check = {
+        __typename: 'CheckRun', name: REQUIRED, status: policy.runStatus ?? 'COMPLETED',
+        conclusion: policy.conclusion === undefined ? policy.state ?? 'SUCCESS' : policy.conclusion,
+        checkSuite: { app: { databaseId: policy.appId ?? 15368 } },
+      };
+      const nodes = policy.duplicate === true ? [check, check] : [check];
+      return { stdout: JSON.stringify([{ data: { repository: { object: {
+        oid: policy.resultHead ?? HEAD,
+        statusCheckRollup: { contexts: { nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false } } },
+      } } } }]) };
+    }
     if (graphql) return { stdout: JSON.stringify(policy.resultHead !== undefined ? [{ data: { repository: { object: {
       oid: policy.resultHead, statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', name: REQUIRED,
         status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { databaseId: 15368 } } }], totalCount: 1,
@@ -61,9 +82,10 @@ function fixture(policy: Policy, mergeQueue: boolean) {
       defaultBranchRef: { name: 'main', target: { oid: TRUNK } }, nameWithOwner: APP, url: URL,
     }) };
     if (args[0] === 'pr' && args[1] === 'view') return { stdout: JSON.stringify(policy.pr ?? {
-      state: writes > 0 ? 'MERGED' : 'OPEN', mergedAt: writes > 0 ? '2026-12-15T00:00:00Z' : null,
+      state: writes > 0 && !mergeQueue ? 'MERGED' : 'OPEN', mergedAt: writes > 0 && !mergeQueue ? '2026-12-15T00:00:00Z' : null,
       baseRefName: 'main', headRefOid: HEAD, baseRefOid: TRUNK,
-      mergeCommit: writes > 0 ? { oid: 'd'.repeat(40) } : null,
+      mergeCommit: writes > 0 && !mergeQueue ? { oid: 'd'.repeat(40) } : null,
+      ...(writes > 0 && mergeQueue ? { autoMergeRequest: { enabledAt: '2026-12-15T00:00:00Z' } } : {}),
     }) };
     if (args[0] === 'pr' && args[1] === 'merge') { writes += 1; return { stdout: '' }; }
     throw new Error(`unexpected command ${args.join(' ')}`);
@@ -77,15 +99,29 @@ for (const mergeQueue of [false, true]) {
     const github = fixture({}, mergeQueue);
     const result = await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact,
       executor: github.executor, mergeQueue });
-    assert.ok(result.status === 'merged' || result.status === 'unconfirmed');
+    if (mergeQueue) {
+      assert.equal(result.status, 'queued');
+      assert.equal(result.headRefOid, HEAD);
+    } else {
+      assert.equal(result.status, 'merged');
+      assert.equal(result.baseRefName, 'main');
+    }
     const mergeIndex = github.calls.findIndex(args => args[0] === 'pr' && args[1] === 'merge');
     const branchIndex = github.calls.findIndex(args => args[1] === `repos/${APP}/branches/main`);
     const graphqlIndex = github.calls.findIndex(args => args[1] === 'graphql');
+    const mergeArgs = github.calls[mergeIndex];
     assert.ok(branchIndex >= 0 && graphqlIndex > branchIndex && mergeIndex > graphqlIndex);
+    assert.ok(mergeArgs?.includes('--match-head-commit'));
+    assert.equal(mergeArgs?.[mergeArgs.indexOf('--match-head-commit') + 1], HEAD);
     const queryArgs = github.calls[graphqlIndex];
     assert.ok(queryArgs?.includes(`oid=${HEAD}`));
     assert.match(queryArgs?.find(argument => argument.startsWith('query=')) ?? '', /statusCheckRollup/);
     assert.match(queryArgs?.find(argument => argument.startsWith('query=')) ?? '', /checkSuite\s*\{\s*app\s*\{\s*databaseId/);
+    if (mergeQueue) {
+      const queueIndex = github.calls.findIndex(args => args.find(argument => argument.startsWith('query='))?.includes('mergeQueueEntry') === true);
+      assert.ok(queueIndex > mergeIndex);
+      assert.ok(github.calls[queueIndex]?.some(argument => argument.startsWith('query=')));
+    }
     assert.equal(github.writes(), 1);
   });
 
@@ -94,10 +130,12 @@ for (const mergeQueue of [false, true]) {
     ['required check failed', { state: 'FAILURE' as const }],
     ['required check cancelled', { state: 'CANCELLED' as const }],
     ['required check pending', { state: 'IN_PROGRESS' as const }],
+    ['required check actually in progress', { runStatus: 'IN_PROGRESS' as const, conclusion: null }],
     ['policy unreadable', { failRead: true }],
     ['unknown policy rule', { unknownPolicy: true }],
     ['wrong policy commit', { resultHead: 'c'.repeat(40) }],
     ['wrong check app', { appId: 99 }],
+    ['ambiguous duplicate required checks', { duplicate: true }],
     ['branch moved', { branchSha: 'c'.repeat(40) }],
     ['malformed explicit default target', { repo: { defaultBranchRef: { name: 'main', target: {} }, nameWithOwner: APP, url: URL } }],
     ['open PR with mergedAt', { pr: { state: 'OPEN', mergedAt: '2026-12-15T00:00:00Z', baseRefName: 'main', headRefOid: HEAD } }],
@@ -107,6 +145,9 @@ for (const mergeQueue of [false, true]) {
       const result = await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact,
         executor: github.executor, mergeQueue });
       assert.equal(result.status, 'blocked');
+      if (name === 'required check pending') assert.match(result.reason, /is unproven\./);
+      if (name === 'required check actually in progress') assert.match(result.reason, /is pending\./);
+      if (name === 'ambiguous duplicate required checks') assert.match(result.reason, /runs-unreadable/);
       assert.equal(github.writes(), 0);
     });
   }
@@ -117,29 +158,38 @@ for (const mergeQueue of [false, true]) {
     const github = fixture({ noChecks: true }, mergeQueue);
     const result = await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact,
       executor: github.executor, mergeQueue });
-    assert.ok(result.status === 'merged' || result.status === 'unconfirmed');
+    if (mergeQueue) {
+      assert.equal(result.status, 'queued');
+      assert.equal(result.headRefOid, HEAD);
+    } else {
+      assert.equal(result.status, 'merged');
+    }
     assert.equal(github.writes(), 1);
   });
 }
 
-test('caller supplied none does not bypass live required checks', async () => {
-  const github = fixture({ state: 'FAILURE' }, false);
-  const result = await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact,
-    executor: github.executor, requiredChecks: { kind: 'none' } });
-  assert.equal(result.status, 'blocked');
-  assert.equal(github.writes(), 0);
-});
+for (const mergeQueue of [false, true]) {
+  test(`${mergeQueue ? 'queued' : 'direct'} caller supplied none does not bypass live required checks`, async () => {
+    const github = fixture({ state: 'FAILURE' }, mergeQueue);
+    const result = await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact,
+      executor: github.executor, requiredChecks: { kind: 'none' }, mergeQueue });
+    assert.equal(result.status, 'blocked');
+    assert.equal(github.writes(), 0);
+  });
+}
 
-test('routes live required-CI reads to the repository enterprise hostname', async () => {
-  const github = fixture({ repo: {
-    defaultBranchRef: { name: 'main', target: { oid: TRUNK } }, nameWithOwner: APP,
-    url: 'https://git.example.test:8443/owner/repo',
-  } }, false);
-  await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact, executor: github.executor });
-  const apiCalls = github.calls.filter(args => args[0] === 'api');
-  assert.ok(apiCalls.length > 0);
-  assert.ok(apiCalls.every(args => args.at(-2) === '--hostname' && args.at(-1) === 'git.example.test:8443'));
-});
+for (const mergeQueue of [false, true]) {
+  test(`routes ${mergeQueue ? 'queued' : 'direct'} live reads to the repository enterprise hostname`, async () => {
+    const github = fixture({ repo: {
+      defaultBranchRef: { name: 'main', target: { oid: TRUNK } }, nameWithOwner: APP,
+      url: 'https://git.example.test:8443/owner/repo',
+    } }, mergeQueue);
+    await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact, executor: github.executor, mergeQueue });
+    const apiCalls = github.calls.filter(args => args[0] === 'api');
+    assert.ok(apiCalls.length > 0);
+    assert.ok(apiCalls.every(args => args.at(-2) === '--hostname' && args.at(-1) === 'git.example.test:8443'));
+  });
+}
 
 test('uses the live Git ref when GitHub omits the default branch target', async () => {
   const github = fixture({ repo: { defaultBranchRef: { name: 'main' }, nameWithOwner: APP, url: URL } }, false);
