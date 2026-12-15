@@ -43,15 +43,12 @@ export function relevantSpans(
     const first = runs.blockAfter(start);
     const closingAt = runs.blockAfter(end);
     const closing = blocks[closingAt];
-    const hidesOneProof = allowDisjoint && blocks.some((block, position) => {
-      if (proof[position] !== true || start >= block.index || end <= block.end) return false;
-      const from = runs.runStart(position);
-      const to = block.index;
-      const total = count(tests, from, to);
-      const inside = count(tests, Math.max(from, start), Math.min(to, end + 1));
-      return total > 0 && total === inside;
-    });
-    if (hidesOneProof) return true;
+    if (allowDisjoint && firstProof >= 0) {
+      const block = blocks[firstProof];
+      const from = runs.runStart(firstProof);
+      if (block !== undefined && start < block.index && end > block.end
+        && count(tests, from, Math.max(from, start)) === 0) return true;
+    }
     if (closing === undefined || (firstProof >= 0 && (firstProof < first || lastProof > closingAt))) return false;
     const tail = lastLine(closing.index);
     if (tail < 0 || (!context.covered(tail, tail) && tail !== end && !LABEL_END.test(lines[tail] ?? ''))) return false;
@@ -66,12 +63,9 @@ export function relevantSpans(
   if (firstProof < 0) {
     for (const position of blocks.keys()) for (const span of crossingSpans(context, position)) if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
   } else if (anchor !== undefined && allowDisjoint) {
-    for (let position = firstProof; position <= firstProof; position += 1) {
-      if (proof[position] !== true) continue;
-      const boundary = Math.min(position, blocks.length - 2);
-      for (const span of crossingSpans(context, boundary, false)) {
-        if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
-      }
+    const boundary = Math.min(firstProof, blocks.length - 2);
+    for (const span of crossingSpans(context, boundary, false)) {
+      if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
     }
   } else if (anchor !== undefined) {
     const latestStart = anchor.index - 1;
