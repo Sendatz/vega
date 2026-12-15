@@ -4,7 +4,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFile, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { delimiter, dirname, join, sep } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolvePackSource } from './core/pack-sources.js';
@@ -339,9 +339,8 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   assert.ok(Array.isArray(manifest.files));
   for (const file of ['dist/', 'bin/', 'skills/']) assert.ok(manifest.files.includes(file), file);
 
-  const nodeDirectory = dirname(process.execPath);
+  const nodeDirectory = dirname(await realpath(process.execPath));
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
     HOME: home,
     USERPROFILE: home,
     XDG_CONFIG_HOME: join(home, '.config'),
@@ -350,10 +349,12 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
     npm_config_offline: 'true',
     npm_config_update_notifier: 'false',
     npm_config_registry: 'http://127.0.0.1:9/',
+    npm_config_fetch_retries: '0',
     TMPDIR: temporary,
     TEMP: temporary,
-    PATH: `${nodeDirectory}${sep}${process.env.PATH ?? ''}`,
+    PATH: [nodeDirectory, process.env.PATH].filter((entry): entry is string => entry !== undefined && entry !== '').join(delimiter),
   };
+  assert.equal(env.PATH?.split(delimiter)[0], nodeDirectory);
   const pack = await runStep('npm pack --json --pack-destination ../out > ../out/pack.json', directory, env, 30_000);
   assert.equal(pack.evidence.timedOut, false, pack.tail);
   assert.equal(pack.signal, null, pack.tail);
@@ -377,7 +378,7 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   assert.equal(archives.length, 1);
   assert.equal(packedRecord.filename, archives[0]);
   const archive = join(outputDirectory, archives[0] ?? '');
-  execFileSync('tar', ['-xzf', archive, '-C', extract]);
+  execFileSync('tar', ['-xzf', archive, '-C', extract], { timeout: 10_000, killSignal: 'SIGKILL' });
   const packageDirectory = join(extract, 'package');
   async function inventory(directory: string, prefix = ''): Promise<string[]> {
     const entries = await readdir(directory, { withFileTypes: true });
@@ -405,10 +406,14 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
     SVEGA_CONFIG_DIR: join(home, '.config', 'svega'),
   };
   const cliPath = join(packageDirectory, 'bin', 'svega');
-  const version = execFileSync(process.execPath, [cliPath, '--version'], { cwd: packageDirectory, env: cliEnv, encoding: 'utf8' }).trim();
+  const version = execFileSync(process.execPath, [cliPath, '--version'], {
+    cwd: packageDirectory, env: cliEnv, encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL',
+  }).trim();
   assert.equal(version, `svega ${String(extractedManifest.version)}`);
-  const help = execFileSync(process.execPath, [cliPath, '--help'], { cwd: packageDirectory, env: cliEnv, encoding: 'utf8' });
+  const help = execFileSync(process.execPath, [cliPath, '--help'], {
+    cwd: packageDirectory, env: cliEnv, encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL',
+  });
   for (const command of ['init', 'doctor', 'status', 'check', 'pack', 'trust', 'task']) {
-    assert.match(help, new RegExp(`\\b${command}\\b`));
+    assert.match(help, new RegExp(`\\b${command}\\b`), `Primary command missing from --help: ${command}`);
   }
 });
