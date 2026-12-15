@@ -19,6 +19,13 @@ export interface ReceiptStore {
   readonly pins: readonly PinnedDirectory[];
 }
 
+export class InvalidStoredEvidence extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidStoredEvidence';
+  }
+}
+
 const RECEIPT = 'receipt.json';
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -26,7 +33,7 @@ function decodeStored(bytes: Uint8Array, ref: string): string {
   try {
     return strictUtf8.decode(bytes);
   } catch {
-    throw new Error(`Stored evidence is not valid UTF-8: ${ref}`);
+    throw new InvalidStoredEvidence(`Stored evidence is not valid UTF-8: ${ref}`);
   }
 }
 
@@ -74,10 +81,12 @@ async function assertPinned({ pins }: ReceiptStore): Promise<void> {
   }
 }
 
-async function assertSameFile(path: string, opened: BigIntStats): Promise<void> {
+async function assertSameFile(path: string, opened: BigIntStats, storedEvidence = false): Promise<void> {
   const current = await lstat(path, { bigint: true });
   if (!current.isFile() || identityOf(current) !== identityOf(opened)) {
-    throw new Error(`Cache file was replaced: ${path}`);
+    const message = `Cache file was replaced: ${path}`;
+    if (storedEvidence) throw new InvalidStoredEvidence(message);
+    throw new Error(message);
   }
 }
 
@@ -148,16 +157,19 @@ export async function writeReceipt(store: ReceiptStore, data: string): Promise<v
 
 async function readStored(directory: string, ref: string): Promise<Buffer> {
   const path = join(directory, ref);
-  const resolved = await realpath(path).catch(() => undefined);
-  if (resolved === undefined) throw new Error(`Stored evidence is missing: ${ref}`);
+  const resolved = await realpath(path).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (resolved === undefined) throw new InvalidStoredEvidence(`Stored evidence is missing: ${ref}`);
   if (resolved !== path || !(await lstat(path)).isFile()) {
-    throw new Error(`Stored evidence is not a regular file inside the cache: ${ref}`);
+    throw new InvalidStoredEvidence(`Stored evidence is not a regular file inside the cache: ${ref}`);
   }
   const store = await pinStore(directory);
   const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
   return withRegularFile(store, path, flags, async (handle, opened) => {
     const bytes = await handle.readFile();
-    await assertSameFile(path, opened);
+    await assertSameFile(path, opened, true);
     await assertPinned(store);
     return bytes;
   });
@@ -168,9 +180,11 @@ export async function readReceipt(directory: string): Promise<string> {
 }
 
 export async function readBlob(directory: string, ref: unknown): Promise<Buffer> {
-  if (typeof ref !== 'string' || !/^blobs\/[0-9a-f]{64}$/.test(ref)) throw new Error('Stored receipt is malformed.');
+  if (typeof ref !== 'string' || !/^blobs\/[0-9a-f]{64}$/.test(ref)) {
+    throw new InvalidStoredEvidence('Stored receipt is malformed.');
+  }
   const bytes = await readStored(directory, ref);
-  if (`blobs/${sha256(bytes)}` !== ref) throw new Error(`Stored evidence bytes were altered: ${ref}`);
+  if (`blobs/${sha256(bytes)}` !== ref) throw new InvalidStoredEvidence(`Stored evidence bytes were altered: ${ref}`);
   return bytes;
 }
 
