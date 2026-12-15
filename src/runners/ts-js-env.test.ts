@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { delimiter, dirname, join } from 'node:path';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import type { TestRunOptions } from '../types.js';
 import { runTsJsTest } from './ts-js.js';
+
+const runFile = promisify(execFile);
 
 test('test children use each operation environment without mutating either input', async (t) => {
   const cacheRoot = resolveCacheRoot();
@@ -92,6 +97,8 @@ test('Windows package manager lookup accepts case-insensitive supplied environme
   const root = join(directory, 'repo');
   const bin = join(directory, 'bin');
   const workCache = join(directory, 'runner-cache');
+  const missingBin = join(directory, 'missing-bin');
+  const missingCommandShell = join(directory, 'missing-command-shell');
   mkdirSync(root, { recursive: true });
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(root, 'package.json'), '{"type":"module","scripts":{"test":"pass"}}\n');
@@ -105,29 +112,92 @@ test('Windows package manager lookup accepts case-insensitive supplied environme
     pAtHeXt: '.CMD',
     COMSPEC: commandShell,
   });
-  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-  if (platform === undefined || !platform.configurable) throw new Error('Unable to control the platform for this regression.');
-  try {
-    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
-    const result = await runTsJsTest({ worktreeRoot: root, cacheRoot: workCache, mode: 'unit', packageManager: 'pnpm' }, environment);
-    assert.equal(result.status, 'pass', `${result.stdout}\n${result.stderr}`);
-    assert.match(result.stdout, /windows-launcher-selected/);
-    assert.match(result.stdout, /pnpm\.cmd/);
-    const precedenceResult = await runTsJsTest(
-      { worktreeRoot: root, cacheRoot: workCache, mode: 'unit', packageManager: 'pnpm' },
-      Object.freeze({
-        pAtH: join(directory, 'missing-bin'),
+  const runnerModule = join(dirname(fileURLToPath(import.meta.url)), 'ts-js.js');
+  const scenario = `
+    import assert from 'node:assert/strict';
+    import { readFile } from 'node:fs/promises';
+    import vm from 'node:vm';
+    import { pathToFileURL } from 'node:url';
+
+    const [runnerPath, root, workCache, bin, commandShell, directory, missingBin, missingCommandShell] = process.argv.slice(1);
+    if ([runnerPath, root, workCache, bin, commandShell, directory, missingBin, missingCommandShell].some((value) => value === undefined)) {
+      throw new Error('Missing Windows lookup fixture arguments.');
+    }
+    const hostPlatform = process.platform;
+    let observerFailure;
+    const observer = setInterval(() => {
+      if (process.platform !== hostPlatform) observerFailure = new Error('The host platform changed during the isolated import.');
+    }, 0);
+    try {
+      const context = vm.createContext({
+        Error,
+        performance,
+        process: { ...process, execPath: process.execPath, env: { ...process.env }, platform: 'win32' },
+      });
+      const imports = new Map();
+      const linker = async (specifier, referencingModule) => {
+        const moduleUrl = specifier.startsWith('.')
+          ? new URL(specifier, referencingModule.identifier).href
+          : specifier;
+        let imported = imports.get(moduleUrl);
+        if (imported === undefined) {
+          const namespace = await import(moduleUrl);
+          const exports = { ...namespace };
+          if (specifier === 'node:path') exports.delimiter = ';';
+          imported = new vm.SyntheticModule(Object.keys(exports), function () {
+            for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
+          }, { context, identifier: moduleUrl });
+          imports.set(moduleUrl, imported);
+        }
+        return imported;
+      };
+      const identifier = pathToFileURL(runnerPath).href;
+      const source = await readFile(runnerPath, 'utf8');
+      const runner = new vm.SourceTextModule(source, {
+        context,
+        identifier,
+        initializeImportMeta(meta) { meta.url = identifier; },
+      });
+      await runner.link(linker);
+      await runner.evaluate();
+      const runTsJsTest = runner.namespace.runTsJsTest;
+      if (typeof runTsJsTest !== 'function') throw new Error('Runner export was not loaded.');
+      const options = { worktreeRoot: root, cacheRoot: workCache, mode: 'unit', packageManager: 'pnpm' };
+      const result = await runTsJsTest(options, Object.freeze({ pAtH: bin, pAtHeXt: '.CMD', COMSPEC: commandShell }));
+      assert.equal(result.status, 'pass', result.tool + ' ' + result.command + '\\n' + result.stderr);
+      assert.match(result.stdout, /windows-launcher-selected/);
+      assert.match(result.stdout, /pnpm\\.cmd/);
+      const precedenceResult = await runTsJsTest(options, Object.freeze({
+        pAtH: missingBin,
         PATH: bin,
         pAtHeXt: '.EXE;.CMD',
         PATHEXT: '.CMD',
-        COMSPEC: join(directory, 'missing-command-shell'),
+        COMSPEC: missingCommandShell,
         ComSpec: commandShell,
-      }),
-    );
-    assert.equal(precedenceResult.status, 'pass', `${precedenceResult.stdout}\n${precedenceResult.stderr}`);
-    assert.match(precedenceResult.stdout, /pnpm\.cmd/);
+      }));
+      assert.equal(precedenceResult.status, 'pass', precedenceResult.tool + ' ' + precedenceResult.command + '\\n' + precedenceResult.stderr);
+      assert.match(precedenceResult.stdout, /pnpm\\.cmd/);
+      if (observerFailure !== undefined) throw observerFailure;
+      process.stdout.write('Windows lookup assertions passed.\\n');
+    } finally {
+      clearInterval(observer);
+    }
+  `;
+  const hostPlatform = process.platform;
+  let observerSamples = 0;
+  const observer = setInterval(() => {
+    observerSamples += 1;
+    assert.equal(process.platform, hostPlatform);
+  }, 0);
+  try {
+    const result = await runFile(process.execPath, [
+      '--experimental-vm-modules', '--input-type=module', '-e', scenario,
+      runnerModule, root, workCache, bin, commandShell, directory, missingBin, missingCommandShell,
+    ], { cwd: process.cwd() });
+    assert.ok(observerSamples > 0);
+    assert.match(result.stdout, /Windows lookup assertions passed/);
   } finally {
-    Object.defineProperty(process, 'platform', platform);
+    clearInterval(observer);
   }
   assert.deepEqual({ ...environment }, { pAtH: bin, pAtHeXt: '.CMD', COMSPEC: commandShell });
 });
