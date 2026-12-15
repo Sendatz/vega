@@ -50,12 +50,30 @@ if (requiredCiResponse !== undefined) {
   process.stdout.write(JSON.stringify(requiredCiResponse));
   process.exit(0);
 }
-if (args[0] === 'repo') {
-  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo' }));
-} else if (args[1] === 'view') {
-  process.stdout.write(JSON.stringify({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
-    mergedAt: null, mergeCommit: null, statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] }));
-} else { process.exit(1); }
+const respond = value => { process.stdout.write(JSON.stringify(value)); process.exit(0); };
+if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
+  respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo', url: 'https://github.com/lab/repo' });
+}
+if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,state,headRefOid') {
+  respond({ number: 42, state: 'OPEN', headRefOid: head });
+}
+if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,headRefName,baseRefName,headRefOid') {
+  respond({ number: 42, headRefName: branch, baseRefName: 'main', headRefOid: head });
+}
+if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup') {
+  respond({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null,
+    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+}
+if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
+    (args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid' || args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup')) {
+  respond({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
+    mergedAt: null, mergeCommit: null, statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+}
+if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
+    args[4] === 'state,mergedAt,baseRefName,headRefOid,mergeCommit') {
+  respond({ number: 42, state: 'OPEN', baseRefName: 'main', headRefOid: head, mergedAt: null, mergeCommit: null });
+}
+process.exit(1);
 `;
 }
 
