@@ -108,6 +108,7 @@ async function verifyShutdown(file: string): Promise<number | undefined> {
 
 async function runOne(
   t: TestContext, scenario: Scenario, service: Service, clockFor?: (serviceDir: string) => ReadinessClock,
+  waitForEarlyExit = false,
 ) {
   const fixture = await featureDriverFixture(t);
   const { repoRoot, baseSha } = fixture;
@@ -125,7 +126,8 @@ async function runOne(
     command = before ? `${exercise}; grep -q 'retry = 5' src/old/pay.ts || exit 1` : exercise;
   }
   const driver: VerifyDriverSpec = {
-    id: 'd', kind: web ? 'web' : retry ? 'custom' : 'api', timeoutMs: 10_000, exercise: command,
+    id: 'd', kind: web ? 'web' : retry ? 'custom' : 'api', timeoutMs: 10_000,
+    exercise: waitForEarlyExit ? `until [ -s "$SERVICE_PID" ] && ${gone}; do sleep 0.05; done; ${command}` : command,
     envTemplate: { SERVICE_PID: pidFile, ...(before ? { SVEGA_BEFORE_JSON: '{"retry":3}' } : {}) },
     ...service,
   };
@@ -158,8 +160,9 @@ async function runOne(
 
 async function checkExit(
   t: TestContext, scenario: Scenario, service: Service, exit: number | null, failures: readonly string[], teardown = 0,
+  waitForEarlyExit = false,
 ) {
-  const feature = await runOne(t, scenario, service);
+  const feature = await runOne(t, scenario, service, undefined, waitForEarlyExit);
   const before = scenario === 'baseline';
   assert.equal(feature.steps.start?.exitCode, exit);
   if (service.teardown !== undefined) assert.equal(feature.steps.teardown?.exitCode, teardown);
@@ -223,7 +226,8 @@ exit "$client_result"`;
 });
 
 test('an early service failure overrides a matching exercise', async (t) => {
-  await checkExit(t, 'cli', { start: `${recordPid}; exit 23`, teardown: 'true' }, 23, ['Service exited with 23.']);
+  await checkExit(t, 'cli', { start: `${recordPid}; exit 23`, teardown: 'true' }, 23,
+    ['Service exited with 23.'], 0, true);
 });
 
 test('teardown preserves service exit codes and distinguishes a runner stop from an early signal', async (t) => {
@@ -269,7 +273,7 @@ test('a service that kills itself before teardown voids the reproduction', async
 
 test('a service that exits zero before shutdown fails even with a declared teardown', async (t) => {
   const early = { start: `${recordPid}; exit 0` };
-  await checkExit(t, 'cli', { ...early, teardown: 'true' }, 0, [earlyZero]);
-  await checkExit(t, 'cli', early, 0, [earlyZero]);
-  await checkExit(t, 'baseline', early, 0, [earlyZero]);
+  await checkExit(t, 'cli', { ...early, teardown: 'true' }, 0, [earlyZero], 0, true);
+  await checkExit(t, 'cli', early, 0, [earlyZero], 0, true);
+  await checkExit(t, 'baseline', early, 0, [earlyZero], 0, true);
 });
