@@ -51,8 +51,7 @@ function validateTokens(id: string, field: 'features' | 'resources', value: unkn
   }
 }
 
-function validateInputs(candidates: readonly ReadyCandidate[], ledger: readonly LedgerWork[], capacity: number): void {
-  if (!Number.isSafeInteger(capacity) || capacity < 0) throw new Error('Ready work capacity must be a non-negative safe integer');
+function validateWork(candidates: readonly ReadyCandidate[], ledger: readonly LedgerWork[]): void {
   for (const candidate of candidates) {
     validateTokens(candidate.id, 'features', candidate.features);
     validateTokens(candidate.id, 'resources', candidate.resources);
@@ -63,19 +62,23 @@ function validateInputs(candidates: readonly ReadyCandidate[], ledger: readonly 
   }
 }
 
-export function selectReadyWork(
+function validateInputs(candidates: readonly ReadyCandidate[], ledger: readonly LedgerWork[], capacity: number): void {
+  if (!Number.isSafeInteger(capacity) || capacity < 0) throw new Error('Ready work capacity must be a non-negative safe integer');
+  validateWork(candidates, ledger);
+}
+
+function selectReadyWorkWithSlots(
   candidates: readonly ReadyCandidate[],
   ledger: readonly LedgerWork[],
-  capacity: number,
+  freeSlots: number,
 ): readonly ReadyDecision[] {
-  validateInputs(candidates, ledger, capacity);
   const candidateIds = candidates.map((candidate) => candidate.id);
   const seen = new Set<string>();
   const activeLedger = ledger.filter((entry) => entry.state !== 'done');
   const takenPaths: (readonly string[])[] = activeLedger.map((entry) => entry.ownedPaths);
   const takenFeatures = new Set(activeLedger.flatMap((entry) => entry.features ?? []));
   const takenResources = new Set(activeLedger.flatMap((entry) => entry.resources ?? []));
-  let freeSlots = capacity - ledger.filter((entry) => entry.state === 'running').length;
+  let availableSlots = freeSlots;
   return candidates.map((candidate): ReadyDecision => {
     const duplicate = seen.has(candidate.id);
     seen.add(candidate.id);
@@ -85,11 +88,31 @@ export function selectReadyWork(
     if (takenPaths.some((paths) => ownedPathsOverlap(candidate.ownedPaths, paths))) return { id: candidate.id, reason: 'path-busy' };
     if ((candidate.features ?? []).some((feature) => takenFeatures.has(feature))) return { id: candidate.id, reason: 'feature-busy' };
     if ((candidate.resources ?? []).some((resource) => takenResources.has(resource))) return { id: candidate.id, reason: 'resource-busy' };
-    if (freeSlots <= 0) return { id: candidate.id, reason: 'no-slot' };
-    freeSlots -= 1;
+    if (availableSlots <= 0) return { id: candidate.id, reason: 'no-slot' };
+    availableSlots -= 1;
     takenPaths.push(candidate.ownedPaths);
     for (const feature of candidate.features ?? []) takenFeatures.add(feature);
     for (const resource of candidate.resources ?? []) takenResources.add(resource);
     return { id: candidate.id, reason: 'ready' };
   });
+}
+
+export function selectReadyWorkForSlots(
+  candidates: readonly ReadyCandidate[],
+  ledger: readonly LedgerWork[],
+  freeSlots: number,
+): readonly ReadyDecision[] {
+  if (!Number.isSafeInteger(freeSlots) || freeSlots < 0) throw new Error('Ready work capacity must be a non-negative safe integer');
+  validateWork(candidates, ledger);
+  return selectReadyWorkWithSlots(candidates, ledger, freeSlots);
+}
+
+export function selectReadyWork(
+  candidates: readonly ReadyCandidate[],
+  ledger: readonly LedgerWork[],
+  capacity: number,
+): readonly ReadyDecision[] {
+  validateInputs(candidates, ledger, capacity);
+  const freeSlots = capacity - ledger.filter((entry) => entry.state === 'running').length;
+  return selectReadyWorkWithSlots(candidates, ledger, freeSlots);
 }
