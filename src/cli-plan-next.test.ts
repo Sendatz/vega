@@ -132,4 +132,3 @@ test('plan-next output does not depend on environment or current directory', (t)
   assert.equal(second.status, 0, second.stderr);
   assert.equal(first.stdout, second.stdout);
 });
-

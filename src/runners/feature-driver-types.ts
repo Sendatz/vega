@@ -1,4 +1,5 @@
 import type { FeatureMapEntry, TrustStatus, VerifyDriverSpec } from '../types.js';
+import type { ReadinessClock } from './feature-ready.js';
 
 export interface FeatureDriverAuthorization {
   readonly trust: TrustStatus;
@@ -19,4 +20,5 @@ export interface FeatureDriverOptions {
   readonly drivers: readonly VerifyDriverSpec[];
   readonly authorization: FeatureDriverAuthorization;
   readonly expected?: Readonly<Record<string, string>>;
+  readonly readinessClock?: ReadinessClock;
 }
