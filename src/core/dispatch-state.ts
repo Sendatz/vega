@@ -1,4 +1,5 @@
 import type { WorkStageSlot } from './stage-capacity.js';
+import { parseObservationJson } from './observation-json.js';
 
 export interface DispatchRequest {
   readonly requestId: string;
@@ -40,6 +41,16 @@ export type DispatchAction =
   | (DispatchContext & { readonly kind: 'confirm'; readonly requestId: string; readonly receipt: string })
   | (DispatchContext & { readonly kind: 'complete'; readonly requestId: string; readonly receipt: string });
 
+const ACTION_FIELDS: Readonly<Record<DispatchAction['kind'], readonly string[]>> = {
+  handoff: ['kind', 'repo', 'owner', 'generation', 'nextOwner'],
+  reserve: ['kind', 'repo', 'owner', 'generation', 'requestId', 'taskId', 'stage', 'observedHead', 'expiresAt', 'now'],
+  issue: ['kind', 'repo', 'owner', 'generation', 'requestId', 'now'],
+  expire: ['kind', 'repo', 'owner', 'generation', 'requestId', 'now'],
+  uncertain: ['kind', 'repo', 'owner', 'generation', 'requestId'],
+  confirm: ['kind', 'repo', 'owner', 'generation', 'requestId', 'receipt'],
+  complete: ['kind', 'repo', 'owner', 'generation', 'requestId', 'receipt'],
+};
+
 const STAGES: readonly WorkStageSlot[] = ['design', 'implement', 'full-check', 'review', 'land'];
 const STATUSES: readonly DispatchRequest['status'][] = ['reserved', 'issued', 'unknown', 'confirmed', 'completed', 'released'];
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -63,8 +74,16 @@ function validIdentifier(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.trim() === value && !CONTROL.test(value);
 }
 
+function validReceipt(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !CONTROL.test(value);
+}
+
 function validCounter(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isDispatchActionKind(value: string): value is DispatchAction['kind'] {
+  return Object.hasOwn(ACTION_FIELDS, value);
 }
 
 function validRequest(value: unknown): value is DispatchRequest {
@@ -140,18 +159,9 @@ export function initialDispatch(repo: string, owner: string): DispatchState {
   return freezeState({ repo, owner, generation: 1, requests: [] });
 }
 
-function validateAction(state: DispatchState, action: unknown): asserts action is DispatchAction {
-  if (!record(action) || typeof action.kind !== 'string') fail();
-  const fields: Record<string, readonly string[]> = {
-    handoff: ['kind', 'repo', 'owner', 'generation', 'nextOwner'],
-    reserve: ['kind', 'repo', 'owner', 'generation', 'requestId', 'taskId', 'stage', 'observedHead', 'expiresAt', 'now'],
-    issue: ['kind', 'repo', 'owner', 'generation', 'requestId', 'now'],
-    expire: ['kind', 'repo', 'owner', 'generation', 'requestId', 'now'],
-    uncertain: ['kind', 'repo', 'owner', 'generation', 'requestId'],
-    confirm: ['kind', 'repo', 'owner', 'generation', 'requestId', 'receipt'],
-    complete: ['kind', 'repo', 'owner', 'generation', 'requestId', 'receipt'],
-  };
-  const keys = fields[action.kind];
+function validateAction(state: DispatchContext, action: unknown): asserts action is DispatchAction {
+  if (!record(action) || typeof action.kind !== 'string' || !isDispatchActionKind(action.kind)) fail();
+  const keys = ACTION_FIELDS[action.kind];
   if (keys === undefined || !exactKeys(action, keys)
     || action.repo !== state.repo || action.owner !== state.owner || action.generation !== state.generation) fail();
   if (action.kind === 'handoff') {
@@ -172,6 +182,43 @@ function validateAction(state: DispatchState, action: unknown): asserts action i
   if ((action.kind === 'issue' || action.kind === 'expire') && !validCounter(action.now)) fail();
   if ((action.kind === 'confirm' || action.kind === 'complete')
     && (typeof action.receipt !== 'string' || action.receipt.length === 0)) fail();
+}
+
+function structuralColonCount(raw: string): number {
+  let count = 0;
+  let inString = false;
+  let escaped = false;
+  for (const character of raw) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') inString = false;
+    } else if (character === '"') inString = true;
+    else if (character === ':') count += 1;
+  }
+  return count;
+}
+
+export function parseDispatchAction(raw: string): DispatchAction {
+  const parsed = parseObservationJson(raw);
+  if (!parsed.ok || !record(parsed.value)) fail();
+  const fields = parsed.value;
+  const keys = Object.keys(fields);
+  if (keys.length !== structuralColonCount(raw) || typeof fields.kind !== 'string'
+    || !isDispatchActionKind(fields.kind)) fail();
+  const actionFields = ACTION_FIELDS[fields.kind];
+  const callerFields = actionFields.filter((field) => field !== 'now');
+  if (!exactKeys(fields, callerFields)) fail();
+  const repo = fields.repo;
+  const owner = fields.owner;
+  const generation = fields.generation;
+  if (!validIdentifier(repo) || !validIdentifier(owner)
+    || typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) fail();
+  const context: DispatchContext = { repo, owner, generation };
+  let candidate: unknown = actionFields.includes('now') ? { ...fields, now: 0 } : fields;
+  validateAction(context, candidate);
+  if ((candidate.kind === 'confirm' || candidate.kind === 'complete') && !validReceipt(candidate.receipt)) fail();
+  return candidate;
 }
 
 function findRequest(state: DispatchState, requestId: string): DispatchRequest {
