@@ -113,13 +113,56 @@ async function setup(t: TestContext) {
     }
     return { code: result.status, jobs: report.jobs };
   };
+  const planWaves = (jobs: readonly AgentJobSpec[]) => {
+    writeFileSync(manifest, JSON.stringify(jobs.map(({ id, ownedPaths, dependsOn, features, resources }) => ({
+      id, ownedPaths: ownedPaths ?? [], ...(dependsOn === undefined ? {} : { dependsOn }),
+      ...(features === undefined ? {} : { features }), ...(resources === undefined ? {} : { resources }),
+    }))));
+    const result = run('task', 'plan-waves', '--tasks', manifest, '--json');
+    assert.equal(result.status, 0, result.stderr);
+    const parsed: unknown = JSON.parse(result.stdout);
+    assert.ok(typeof parsed === 'object' && parsed !== null && 'waves' in parsed && Array.isArray(parsed.waves));
+    return (parsed.waves as unknown[]).map((wave: unknown) => {
+      assert.ok(typeof wave === 'object' && wave !== null && 'tasks' in wave && Array.isArray(wave.tasks));
+      return (wave.tasks as unknown[]).map((task: unknown) => {
+        assert.ok(typeof task === 'object' && task !== null && 'id' in task && typeof task.id === 'string');
+        return task.id;
+      });
+    });
+  };
   const jobRun = (jobs: readonly AgentJobSpec[], ...args: string[]) => {
     const { code, jobs: outcomes } = runJobs(jobs, ...args);
     return { code, jobs: outcomes.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]) };
   };
   const reviews = () => readFileSync(log, 'utf8').trim().split('\n');
   const events = () => existsSync(builds) ? readFileSync(builds, 'utf8').trim().split('\n') : [];
-  return { root, repo, git, jobRun, runJobs, reviews, events, run, manifest, proof, cache: env.SVEGA_CACHE_DIR };
+  const dispatchWaves = () => {
+    const waves: string[][] = [];
+    let active = new Set<string>();
+    let wave: string[] = [];
+    for (const event of events()) {
+      const [action, id] = event.split(' ');
+      assert.ok(id);
+      if (action === 'start') {
+        if (active.size === 0) wave = [];
+        active.add(id);
+        wave.push(id);
+      } else {
+        assert.equal(action, 'end');
+        assert.ok(active.delete(id), event);
+        if (active.size === 0) waves.push(wave.sort());
+      }
+    }
+    assert.equal(active.size, 0);
+    return waves;
+  };
+  const assertParity = (jobs: readonly AgentJobSpec[], expected: readonly (readonly string[])[]) => {
+    assert.deepEqual(planWaves(jobs), expected);
+    const { code } = runJobs(jobs, '--parallel', '2');
+    assert.equal(code, 0);
+    assert.deepEqual(dispatchWaves(), expected.map((wave) => [...wave].sort()));
+  };
+  return { root, repo, git, jobRun, runJobs, reviews, events, dispatchWaves, assertParity, run, manifest, proof, cache: env.SVEGA_CACHE_DIR };
 }
 
 function job(id: string, prompt: string, ownedPaths?: readonly string[]): AgentJobSpec {
@@ -138,6 +181,60 @@ test('job-run orders dependencies without --parallel', posixOnly, async (t) => {
   assert.deepEqual(report, { code: 0, jobs: [['child', 'approve', []], ['parent', 'approve', []]] });
   assert.deepEqual(events(), ['start parent', 'end parent', 'start child', 'end child']);
   assert.deepEqual(reviews(), ['parent', 'child']);
+});
+
+test('plan-waves and job-run dispatch the same ordered dependency waves', posixOnly, async (t) => {
+  const { assertParity } = await setup(t);
+  assertParity([
+    { ...job('child', 'inspect'), dependsOn: ['parent'], ownedPaths: ['child.txt'] },
+    job('parent', 'inspect', ['parent.txt']),
+  ], [['parent'], ['child']]);
+});
+
+test('plan-waves and job-run dispatch the same path, feature, and resource waves', posixOnly, async (t) => {
+  const paths = await setup(t);
+  paths.assertParity([
+    job('directory', 'inspect', ['dir/']),
+    job('descendant', 'inspect', ['dir/file.txt']),
+  ], [['directory'], ['descendant']]);
+
+  const folded = await setup(t);
+  folded.assertParity([
+    job('upper', 'inspect', ['Café/']),
+    job('lower', 'inspect', ['café/file.txt']),
+  ], [['upper'], ['lower']]);
+
+  const disjoint = await setup(t);
+  disjoint.assertParity([
+    job('dir', 'inspect PAIR', ['dir/']),
+    job('dir2', 'inspect PAIR', ['dir2/file.txt']),
+  ], [['dir', 'dir2']]);
+
+  const feature = await setup(t);
+  feature.assertParity([
+    { ...job('feature-a', 'inspect', ['a.txt']), features: ['login'] },
+    { ...job('feature-b', 'inspect', ['b.txt']), features: ['login'] },
+  ], [['feature-a'], ['feature-b']]);
+
+  const resource = await setup(t);
+  resource.assertParity([
+    { ...job('resource-a', 'inspect', ['a.txt']), resources: ['db'] },
+    { ...job('resource-b', 'inspect', ['b.txt']), resources: ['db'] },
+  ], [['resource-a'], ['resource-b']]);
+});
+
+test('plan-waves and job-run account for both paths of a rename declaration', posixOnly, async (t) => {
+  const { assertParity } = await setup(t);
+  assertParity([
+    job('rename', 'inspect', ['old.txt', 'new.txt']),
+    job('old-side', 'inspect PAIR', ['old.txt']),
+    job('new-side', 'inspect PAIR', ['new.txt']),
+  ], [['rename'], ['old-side', 'new-side']]);
+});
+
+test('job-run missing scope matches plan-waves with an explicit empty scope', posixOnly, async (t) => {
+  const { assertParity } = await setup(t);
+  assertParity([job('unknown-scope', 'inspect'), job('other', 'inspect', ['other.txt'])], [['unknown-scope'], ['other']]);
 });
 
 test('job-run skips descendants of a failed dependency without --parallel', posixOnly, async (t) => {
