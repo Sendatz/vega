@@ -75,7 +75,7 @@ test('unreadable or malformed pull requests and unknown states explain why landi
   }
 });
 
-test('check runs parse all pages using the merge commit and exact paginated projection', async () => {
+test('check runs use the paginated projection and pass all pages to the caller once', async () => {
   const checks: readonly PostMergeCheckRun[] = [
     { name: 'build', status: 'completed', conclusion: 'success' },
     { name: 'test', status: 'queued', conclusion: null },
@@ -106,6 +106,14 @@ test('malformed repository names never reach the check-runs API', async () => {
     assert.match(result.problems.join(' '), /\S/);
     assert.deepEqual(calls, [repoArgs]);
   }
+});
+
+test('malformed repository JSON never echoes raw input and stops after one call', async () => {
+  const { gh, calls } = github('REVIEW_RAW_SENTINEL');
+  const result = await readCheckRuns(gh, sha);
+  assert.deepEqual(result.checks, []);
+  assert.equal(result.problems.join(' ').includes('REVIEW_RAW_SENTINEL'), false);
+  assert.deepEqual(calls, [repoArgs]);
 });
 
 test('an empty check list is distinct from a failed lookup or malformed page', async () => {
@@ -150,6 +158,43 @@ test('malformed or ambiguous pages return no checks and do no supplemental I/O',
     assert.equal(result.problems.length > 0, true);
     assert.deepEqual(calls, [repoArgs, apiArgs]);
   }
+});
+
+test('cross-page duplicate identities and C1 names reject all pages before lookups', async () => {
+  const cases: readonly [string, string][] = [
+    [page([check()], 2), page([check({ id: 8 })], 2)],
+    [page([check()], 2), page([check({ id: 7, name: 'test' })], 2)],
+  ];
+  for (const [first, second] of cases) {
+    const { gh, calls } = github(repo, first + second);
+    const result = await readCheckRuns(gh, sha);
+    assert.deepEqual(result.checks, []);
+    assert.equal(result.problems.length > 0, true);
+    assert.deepEqual(calls, [repoArgs, apiArgs]);
+  }
+
+  const firstRuns = Array.from({ length: 100 }, (_, index) => check({
+    id: index + 1, name: index === 0 ? 'cancelled' : `build-${index}`,
+    conclusion: index === 0 ? 'cancelled' : 'success',
+    details_url: index === 0 ? 'https://github.com/test-org/repo.v2_1/actions/runs/51/job/987' : null,
+  }));
+  const { gh, calls } = github(repo, page(firstRuns, 101) + page([check({ id: 101, name: 'bad\u0085name' })], 101));
+  const result = await readCheckRuns(gh, sha);
+  assert.deepEqual(result.checks, []);
+  assert.equal(result.problems.length > 0, true);
+  assert.deepEqual(calls, [repoArgs, apiArgs]);
+});
+
+test('different cross-page identities with normal Unicode names remain valid', async () => {
+  const { gh } = github(repo,
+    page([check({ name: 'build-日本語' })], 2) + page([check({ id: 8, name: 'test-✅' })], 2));
+  assert.deepEqual(await readCheckRuns(gh, sha), {
+    checks: [
+      { name: 'build-日本語', status: 'completed', conclusion: 'success' },
+      { name: 'test-✅', status: 'completed', conclusion: 'success' },
+    ],
+    problems: [],
+  });
 });
 
 test('unknown conclusions stay unproven and waiting statuses map to queued', async () => {

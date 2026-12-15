@@ -45,7 +45,7 @@ function errorText(error: unknown): string {
 function parseCheckRun(value: unknown, sha: string): ParsedCheckRun | undefined {
   if (!isRecord(value) || typeof value.id !== 'number' || !Number.isSafeInteger(value.id) || value.id <= 0 ||
     value.head_sha !== sha || typeof value.name !== 'string' || value.name.trim() === '' || value.name.trim() !== value.name ||
-    /[\u0000-\u001f\u007f]/.test(value.name) || typeof value.status !== 'string' ||
+    /\p{Cc}/u.test(value.name) || typeof value.status !== 'string' ||
     !(value.conclusion === null || typeof value.conclusion === 'string')) return undefined;
 
   const status = value.status === 'waiting' || value.status === 'requested' || value.status === 'pending'
@@ -111,13 +111,27 @@ export async function readLanding(gh: Gh, prNumber: number): Promise<Landing> {
 export async function readCheckRuns(
   gh: Gh, mergeCommitSha: string,
 ): Promise<{ readonly checks: readonly PostMergeCheckRun[]; readonly problems: string[] }> {
+  const sha = commitSha(mergeCommitSha);
+  if (sha === undefined) return { checks: [], problems: ['The merge commit identifier is invalid.'] };
+
+  let repositoryJson: string;
   try {
-    const sha = commitSha(mergeCommitSha);
-    if (sha === undefined) return { checks: [], problems: ['The merge commit identifier is invalid.'] };
-    const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
-    if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string' || !REPOSITORY.test(repo.nameWithOwner)) {
-      return { checks: [], problems: ['GitHub returned an invalid repository name.'] };
-    }
+    repositoryJson = await gh('repo', 'view', '--json', 'nameWithOwner');
+  } catch (error) {
+    return { checks: [], problems: [`Could not read the check runs: ${errorText(error)}`] };
+  }
+
+  let repo: unknown;
+  try {
+    repo = JSON.parse(repositoryJson);
+  } catch {
+    return { checks: [], problems: ['GitHub returned an invalid repository response.'] };
+  }
+  if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string' || !REPOSITORY.test(repo.nameWithOwner)) {
+    return { checks: [], problems: ['GitHub returned an invalid repository name.'] };
+  }
+
+  try {
     const stdout = await gh(
       'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${sha}/check-runs?filter=latest&per_page=100`,
       '--jq', '{total_count,check_runs:[.check_runs[] | {id,head_sha,name,status,conclusion,details_url}]}',
