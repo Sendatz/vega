@@ -178,6 +178,27 @@ JSON
 
 実装ごとに作業ツリーを分け、同じファイルを編集するタスクは順番に進めます。マージする前に、各変更を実装者以外の担当者にレビューしてもらいます。
 
+`plan-waves` はプレビューだけで、何も起動しません。`svega job-run run` はジョブごとにビルダーとベリファイアのエージェントを起動します。ジョブをマニフェストとしてリポジトリの外（例: `~/svega-jobs/csv.json`）に保存します。各ジョブには `id` と `role` が必要です。`prompt` には作業内容を書き、省略するとジョブ ID が使われます。`ownedPaths` はリポジトリからの相対パスで書きます。
+
+```json
+[
+  {"id":"parse","role":"implement","prompt":"Parse CSV rows in src/parse.ts.","ownedPaths":["src/parse.ts"]},
+  {"id":"docs","role":"implement","prompt":"Document CSV support in README.md.","ownedPaths":["README.md"]},
+  {"id":"format","role":"implement","prompt":"Format parsed rows in src/format.ts.","ownedPaths":["src/format.ts"],"dependsOn":["parse"]}
+]
+```
+
+`svega task plan-waves --tasks ~/svega-jobs/csv.json` は同じファイルを読み、上のプランを表示します。実行するときは、`svega agents list` に表示される異なる 2 つのターゲットを指定します。
+
+```sh
+svega job-run run --jobs ~/svega-jobs/csv.json --parallel 2 --max-diff-lines 40 \
+  --builder claude --verifier codex
+```
+
+- `--parallel 2` は同時に最大 2 ジョブを実行します。同じウェーブのジョブは、所有パス、`features`、`resources` を共有できません。`ownedPaths` のないジョブは単独で実行されます。
+- 各ジョブが変更できるのは `ownedPaths` の範囲だけで、変更行数（追加と削除の合計）は 40 行までです。超えた場合はビルダーに差し戻され、それでも収まらなければ失敗します。
+- `parse` が通らなければ `format` はスキップされ、失敗として数えられます。どのジョブの作業ツリーも同じベースコミットから始まるため、`format` から `parse` の変更は見えません。
+
 [並行タスク手順（英語）](skills/svega/playbooks/parallel-tasks.md)に沿って通知をまとめ、文面が同じでも個別の結果はすべて残します。
 
 ---

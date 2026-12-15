@@ -30,3 +30,47 @@ export function requiredCheckState(
   const states = new Set(kept.filter((run) => run.attempt === latest).map(runState));
   return PRECEDENCE.find((state) => states.has(state)) ?? 'unproven';
 }
+
+export type RequiredCheckList =
+  | { readonly kind: 'names'; readonly names: readonly [string, ...string[]] }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+export type RequiredCiRead =
+  | { readonly kind: 'runs'; readonly runs: readonly RequiredCiRun[] }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+export interface RequiredCheckResult {
+  readonly name: string;
+  readonly state: RequiredCheckState;
+}
+
+export type RequiredCiVerdict =
+  | { readonly status: 'list-unreadable' | 'runs-unreadable'; readonly reason: string }
+  | { readonly status: 'none-required' }
+  | { readonly status: RequiredCheckState; readonly checks: readonly RequiredCheckResult[] };
+
+const VERDICT_PRECEDENCE: readonly RequiredCheckState[] = [
+  'failed',
+  'pending',
+  'missing',
+  'unproven',
+  'passed',
+];
+
+export function classifyRequiredCi(
+  list: RequiredCheckList,
+  read: RequiredCiRead,
+  headSha: string,
+): RequiredCiVerdict {
+  if (list.kind === 'unreadable') return { status: 'list-unreadable', reason: list.reason };
+  if (list.kind === 'none') return { status: 'none-required' };
+  if (read.kind === 'unreadable') return { status: 'runs-unreadable', reason: read.reason };
+  const checks = [...new Set(list.names)].map((name) => ({
+    name,
+    state: requiredCheckState(read.runs, name, headSha),
+  }));
+  const states = new Set(checks.map((check) => check.state));
+  const status = VERDICT_PRECEDENCE.find((state) => states.has(state)) ?? 'passed';
+  return { status, checks };
+}
