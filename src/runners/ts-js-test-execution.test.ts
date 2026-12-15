@@ -102,7 +102,7 @@ test('J7 a launched runner that prints nothing and exits 1 is failure, not not-r
 
 test('an explicit TypeScript test file runs alone beside a failing discovery decoy', async (t) => {
   const paths = await fixture(t, {
-    'checks/real.cjs': "require('node:test')('selected test passes', () => {});\n",
+    'checks/real.cjs': "require('node:test')('selected test passes', () => require('node:assert/strict').equal(1 + 1, 2));\n",
     'checks/load': '',
     'checks/decoy.test.cjs': "require('node:test')('discovery decoy fails', () => { throw new Error('decoy'); });\n",
   });
@@ -111,6 +111,9 @@ test('an explicit TypeScript test file runs alone beside a failing discovery dec
   assert.equal(selected.execution?.status, 'success');
   assert.equal(selected.execution?.total, 1);
   assert.equal(selected.execution?.passed, 1);
+
+  const loadOnly = await runTsJsTest({ ...paths, mode: 'unit', file: 'checks/load' });
+  assert.equal(loadOnly.execution?.status, 'unknown');
 
   const discovered = await runTsJsTest({ ...paths, mode: 'unit' });
   assert.equal(discovered.status, 'fail');
