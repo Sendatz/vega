@@ -480,9 +480,11 @@ async function producedEvidenceApiFixture(
   t: TestContext,
   evidence: readonly ProducedEvidence[],
   visibilityDelays: ReadonlyMap<number, number> = new Map(),
+  onArchiveResponse?: (responseCount: number) => void,
 ) {
   const started = Date.now();
   let firstRunListAt: number | undefined;
+  let archiveResponses = 0;
   const visible = (item: ProducedEvidence) => Date.now() - (firstRunListAt ?? started) >= (visibilityDelays.get(item.runId) ?? 0);
   return apiServer(t, (request, response) => {
     const url = new URL(request.url ?? '/', 'http://fixture.local');
@@ -508,6 +510,8 @@ async function producedEvidenceApiFixture(
       }
       response.writeHead(200, { 'content-type': 'application/zip' });
       response.end(item.zip);
+      archiveResponses += 1;
+      onArchiveResponse?.(archiveResponses);
       return;
     }
     jsonResponse(response, 404, { message: 'not found' });
@@ -932,8 +936,13 @@ test('consumer keeps polling past genuine unbound evidence until exact approval 
 
 test('genuine unbound evidence alone times out without approval or denial', async (t) => {
   const unbound = await produceEvidence(t, { runId: runId + 320, mergeSha: null });
-  const api = await producedEvidenceApiFixture(t, [unbound]);
-  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '180', '--interval-ms', '30']);
+  const clock = controlledClock(t);
+  const realTimeGuard = setTimeout(() => clock.advance(180), 1500);
+  t.after(() => clearTimeout(realTimeGuard));
+  const api = await producedEvidenceApiFixture(t, [unbound], new Map(), (responseCount) => {
+    if (responseCount === 2) clock.advance(180);
+  });
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '180', '--interval-ms', '30'], defaultCandidateFiles, clock);
   const runListRequests = api.requests.filter((request) => request.url?.includes('/actions/workflows/ci-approval.yml/runs'));
 
   assert.equal(result.status, 1);
