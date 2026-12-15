@@ -18,6 +18,7 @@ import type {
 } from '../types.js';
 import { ensureDir } from '../core/cache.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
+import { evaluateTrunkImpact } from '../core/landing.js';
 import {
   checkVerdictValidity,
   computeDeltaFingerprint,
@@ -560,27 +561,35 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
 
       if (options.item.stage === 'review-passed' && options.ledgerRecord !== undefined) {
         try {
-          const baseSha = branchHeadSha === options.item.verdict.headSha
-            ? options.item.gate.baseSha
-            : await (async () => {
-                const mb = await execLocal(
-                  executor,
-                  'git',
-                  ['merge-base', options.trunkRef, branchHeadSha],
-                  gitCwd,
-                  env,
-                  5000,
-                );
-                return mb.exitCode === 0 && mb.stdout.toString('utf8').trim()
-                  ? mb.stdout.toString('utf8').trim()
-                  : options.item.binding.baseSha;
-              })();
+          const moved = branchHeadSha !== options.item.gate.headSha;
+          let baseSha = options.item.gate.baseSha;
+          if (moved) {
+            const mergeBase = await execLocal(
+              executor,
+              'git',
+              ['merge-base', options.trunkRef, branchHeadSha],
+              gitCwd,
+              env,
+              5000,
+            );
+            const resolvedBase = mergeBase.stdout.toString('utf8').trim();
+            if (mergeBase.exitCode !== 0 || mergeBase.timedOut || !resolvedBase) {
+              verdictValid = {
+                valid: false,
+                carriedByPatchId: false,
+                reason: 'Git could not prove the current comparison base. Fresh independent verification is required.',
+              };
+            } else {
+              baseSha = resolvedBase;
+            }
+          }
+          if (verdictValid?.valid === false) throw new Error(verdictValid.reason);
           const [currentPatchId, currentDeltaFingerprint, gateLoosening] = await Promise.all([
             computeGitPatchId(gitCwd, baseSha, branchHeadSha),
             computeDeltaFingerprint(gitCwd, baseSha, branchHeadSha),
             detectGateLoosening(gitCwd, baseSha, branchHeadSha),
           ]);
-          verdictValid = checkVerdictValidity({
+          const validity = checkVerdictValidity({
             record: options.ledgerRecord,
             currentHeadSha: branchHeadSha,
             currentPatchId,
@@ -590,8 +599,72 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
             ...(options.authPolicy === undefined ? {} : { authPolicy: options.authPolicy }),
             requireCountersign: gateLoosening.length > 0,
           });
+          verdictValid = validity;
+          if (moved && validity.valid) {
+            const gate = options.item.gate;
+            const record = options.ledgerRecord;
+            if (record.headSha !== gate.headSha || record.baseSha !== gate.baseSha
+              || options.item.verdict.patchId !== record.patchId
+              || options.item.verdict.prRef !== record.prRef) {
+              verdictValid = {
+                valid: false,
+                carriedByPatchId: false,
+                reason: 'The original gate and verdict do not match. Fresh independent verification is required.',
+              };
+            } else {
+              const baseAncestor = await execLocal(
+                executor,
+                'git',
+                ['merge-base', '--is-ancestor', gate.baseSha, baseSha],
+                gitCwd,
+                env,
+                5000,
+              );
+              if (baseAncestor.exitCode !== 0 || baseAncestor.timedOut) {
+                verdictValid = {
+                  valid: false,
+                  carriedByPatchId: false,
+                  reason: 'The original gate base is not proven to precede the incorporated base. Fresh independent verification is required.',
+                };
+              } else {
+                const [testedPatchId, testedDeltaFingerprint, testedGateLoosening] = await Promise.all([
+                  computeGitPatchId(gitCwd, gate.baseSha, gate.headSha),
+                  computeDeltaFingerprint(gitCwd, gate.baseSha, gate.headSha),
+                  detectGateLoosening(gitCwd, gate.baseSha, gate.headSha),
+                ]);
+                const impact = await evaluateTrunkImpact({
+                  worktreeRoot: gitCwd,
+                  baseRef: gate.baseSha,
+                  headRef: gate.headSha,
+                  trunkRef: baseSha,
+                  rebasedCount: options.item.rebases,
+                  verdictRecord: record,
+                  gateLoosening: testedGateLoosening,
+                  currentHeadSha: gate.headSha,
+                  currentPatchId: testedPatchId,
+                  currentBaseSha: gate.baseSha,
+                  currentDeltaFingerprint: testedDeltaFingerprint,
+                  ...(options.currentPolicyHash === undefined ? {} : { currentPolicyHash: options.currentPolicyHash }),
+                  ...(options.authPolicy === undefined ? {} : { authPolicy: options.authPolicy }),
+                });
+                verdictValid = impact.action === 'merge'
+                  ? validity
+                  : {
+                      valid: false,
+                      carriedByPatchId: false,
+                      reason: `The incorporated trunk is not proven safe for the original gate. ${impact.reasons.join(' ')} Fresh independent verification is required.`,
+                    };
+              }
+            }
+          }
         } catch {
-          verdictValid = undefined;
+          if (verdictValid?.valid !== false) {
+            verdictValid = {
+              valid: false,
+              carriedByPatchId: false,
+              reason: 'Git could not prove the verdict carry. Fresh independent verification is required.',
+            };
+          }
         }
       }
     }

@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { ensureDir, resolveCacheRoot } from './core/cache.js';
+
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+const gitEnv = {
+  PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
+  TMPDIR: process.env.TMPDIR,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'Test User',
+  GIT_AUTHOR_EMAIL: 'test@example.com',
+  GIT_COMMITTER_NAME: 'Test User',
+  GIT_COMMITTER_EMAIL: 'test@example.com',
+};
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+}
+
+function write(root: string, path: string, content: string): void {
+  writeFileSync(join(root, path), content);
+}
+
+const lib = (n: number, extra = '') => `export function value() {\n  return ${n};\n}\n${extra}`;
+const caller = (extra = '') => `import { value } from './lib.mjs';\n\nexport const doubled = () => value() * 2;\n${extra}`;
+const notes = (marks: Readonly<Record<number, string>> = {}) =>
+  `${Array.from({ length: 10 }, (_, i) => `line ${i + 1}${marks[i + 1] ?? ''}`).join('\n')}\n`;
+const libTest = "import test from 'node:test';\nimport { value } from './lib.mjs';\ntest('value', () => { if (value() !== 2) throw new Error('value'); });\n";
+
+function fakeGh(root: string): string {
+  return `#!${process.execPath}
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
+const branch = fs.readFileSync(${JSON.stringify(join(root, 'branch'))}, 'utf8').trim();
+const head = git('rev-parse', 'refs/heads/' + branch);
+const trunk = git('rev-parse', 'refs/remotes/origin/main');
+if (args[0] === 'repo') {
+  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo' }));
+} else if (args[1] === 'view') {
+  process.stdout.write(JSON.stringify({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
+    mergedAt: null, mergeCommit: null, statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }));
+} else { process.exit(1); }
+`;
+}
+
+interface Run { readonly code: number; readonly stdout: string; readonly stderr: string }
+
+async function reviewedTask(t: test.TestContext, overlap = false) {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-landing-base-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  const origin = join(root, 'origin.git');
+  for (const dir of [repo, home, bin]) mkdirSync(dir);
+  const env: NodeJS.ProcessEnv = {
+    ...gitEnv,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: join(root, 'cache'),
+    PATH: `${bin}${delimiter}${gitEnv.PATH}`,
+  };
+  writeFileSync(join(bin, 'gh'), fakeGh(root), { mode: 0o755 });
+
+  git(repo, 'init', '-b', 'main');
+  write(repo, 'lib.mjs', lib(1));
+  write(repo, 'caller.mjs', caller());
+  write(repo, 'notes.txt', notes());
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-m', 'init');
+  git(root, 'init', '-b', 'main', '--bare', origin);
+  git(repo, 'remote', 'add', 'origin', origin);
+  git(repo, 'push', '-u', 'origin', 'main');
+  git(repo, 'remote', 'set-head', 'origin', 'main');
+  const b0 = git(repo, 'rev-parse', 'HEAD');
+
+  const run = async (...args: string[]): Promise<Run> => {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 90_000 },
+      );
+      return { code: 0, stdout, stderr };
+    } catch (error) {
+      const failed = error as { code?: number; stdout?: string; stderr?: string };
+      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
+    }
+  };
+  const succeed = async (...args: string[]): Promise<Run> => {
+    const result = await run(...args);
+    assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+    return result;
+  };
+
+  const added = await succeed('task', 'add', 'Change value', '--change', '--owner', 'implementer');
+  const worktree = /^Worktree {2}(.+)$/m.exec(added.stdout)?.[1];
+  assert.ok(worktree, added.stdout);
+  const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
+  writeFileSync(join(root, 'branch'), branch);
+  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--input-type=module', '-e',
+    "const m = await import('./lib.mjs'); if (typeof m.value !== 'function') process.exit(1);");
+
+  write(worktree, 'lib.mjs', lib(2));
+  write(worktree, 'lib.test.mjs', libTest);
+  if (overlap) write(worktree, 'notes.txt', notes({ 2: ' (task)' }));
+  git(worktree, 'add', '-A');
+  git(worktree, 'commit', '-m', 'change value');
+  git(worktree, 'push', 'origin', branch);
+  await succeed('task', 'run-checks', 'task-1');
+  await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified value() returns 2');
+
+  const trunkCommit = (files: Readonly<Record<string, string>>): string => {
+    for (const [path, content] of Object.entries(files)) write(repo, path, content);
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-m', 'trunk change');
+    git(repo, 'push', 'origin', 'main');
+    git(repo, 'fetch', 'origin');
+    return git(repo, 'rev-parse', 'origin/main');
+  };
+  const commit = (files: Readonly<Record<string, string>>, message: string): string => {
+    for (const [path, content] of Object.entries(files)) write(worktree, path, content);
+    git(worktree, 'add', '-A');
+    git(worktree, 'commit', '-m', message);
+    git(worktree, 'push', '-f', 'origin', branch);
+    return git(worktree, 'rev-parse', 'HEAD');
+  };
+  const update = (mode: 'merge' | 'rebase'): void => {
+    if (mode === 'merge') git(worktree, 'merge', '--no-edit', 'origin/main');
+    else git(worktree, 'rebase', 'origin/main');
+    git(worktree, 'push', '-f', 'origin', branch);
+  };
+  const checkMerge = () => run('task', 'check-merge', 'task-1', '--trunk', 'origin/main');
+  const rereview = async (): Promise<Run> => {
+    const checks = await succeed('task', 'run-checks', 'task-1');
+    await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer2', '--evidence', 'verified updated head');
+    return checks;
+  };
+  return { b0, worktree, run, succeed, trunkCommit, commit, update, checkMerge, rereview, git: (...args: string[]) => git(worktree, ...args) };
+}
+
+
+test('a carried verdict stays pinned and valid on two observations after unrelated trunk movement', async (t) => {
+  const task = await reviewedTask(t);
+  const before = await task.succeed('task', 'status', '--json');
+  const beforeItems = JSON.parse(before.stdout) as { items: Array<{ gate?: { headSha: string } }> };
+  const originalGateHead = beforeItems.items[0]?.gate?.headSha;
+  assert.ok(originalGateHead);
+  task.trunkCommit({ 'unrelated.txt': 'unrelated\n' });
+  task.update('merge');
+
+  for (let index = 0; index < 2; index += 1) {
+    const observed = await task.checkMerge();
+    assert.equal(observed.code, 0, `${observed.stdout}\n${observed.stderr}`);
+    assert.match(observed.stdout, /^Trunk impact: merge$/m);
+    assert.match(observed.stdout, /Verdict carried by stable patch ID/);
+  }
+  const after = await task.succeed('task', 'status', '--json');
+  const afterItems = JSON.parse(after.stdout) as { items: Array<{ stage: string; rebases: number; gate?: { headSha: string } }> };
+  assert.equal(afterItems.items[0]?.stage, 'review-passed');
+  assert.equal(afterItems.items[0]?.rebases, 1);
+  assert.equal(afterItems.items[0]?.gate?.headSha, originalGateHead);
+});
+
+test('a carried verdict is withheld when incorporated trunk changed a tested caller', async (t) => {
+  const task = await reviewedTask(t);
+  task.trunkCommit({ 'caller.mjs': caller("export const tripled = () => value() * 3;\n") });
+  task.update('merge');
+
+  for (let index = 0; index < 2; index += 1) {
+    const observed = await task.checkMerge();
+    assert.equal(observed.code, 1, `${observed.stdout}\n${observed.stderr}`);
+    assert.match(`${observed.stdout}\n${observed.stderr}`, /Fresh independent verification is required|in stage in-progress/);
+  }
+  const status = await task.succeed('task', 'status', '--json');
+  const items = JSON.parse(status.stdout) as { items: Array<{ stage: string; rebases: number }> };
+  assert.equal(items.items[0]?.stage, 'in-progress');
+  assert.equal(items.items[0]?.rebases, 0);
+  await task.rereview();
+  const reviewed = await task.checkMerge();
+  assert.equal(reviewed.code, 0, `${reviewed.stdout}\n${reviewed.stderr}`);
+  assert.match(reviewed.stdout, /^Trunk impact: merge$/m);
+});
+
+test('a carried verdict is withheld after the branch content changes', async (t) => {
+  const task = await reviewedTask(t);
+  task.trunkCommit({ 'unrelated.txt': 'unrelated\n' });
+  task.update('merge');
+  task.commit({ 'lib.mjs': lib(3) }, 'change after carry');
+
+  for (let index = 0; index < 2; index += 1) {
+    const observed = await task.checkMerge();
+    assert.equal(observed.code, 1, `${observed.stdout}\n${observed.stderr}`);
+  }
+  const status = await task.succeed('task', 'status', '--json');
+  const items = JSON.parse(status.stdout) as { items: Array<{ stage: string; rebases: number }> };
+  assert.equal(items.items[0]?.stage, 'in-progress');
+  assert.equal(items.items[0]?.rebases, 0);
+});
+
+test('a carried verdict is withheld when trunk changes policy', async (t) => {
+  const task = await reviewedTask(t);
+  task.trunkCommit({ '.svega.json': '{"policyPreset":"off"}\n' });
+  task.update('merge');
+
+  const observed = await task.checkMerge();
+  assert.equal(observed.code, 1, `${observed.stdout}\n${observed.stderr}`);
+  const status = await task.succeed('task', 'status', '--json');
+  const items = JSON.parse(status.stdout) as { items: Array<{ stage: string; rebases: number }> };
+  assert.equal(items.items[0]?.stage, 'in-progress');
+  assert.equal(items.items[0]?.rebases, 0);
+});
