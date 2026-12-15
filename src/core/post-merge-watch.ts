@@ -167,3 +167,22 @@ export function planLandedHolds(
   if (release.status === 'not-proven') holds.set('@release', 'missing-proof');
   return [...holds].map(([featureId, reason]) => ({ featureId, reason }));
 }
+
+export interface PostMergeJobEvidence {
+  readonly name: string;
+  readonly attempt: number;
+  readonly status: 'queued' | 'in_progress' | 'completed';
+  readonly conclusion: string | null;
+  readonly stepCount: number | null;
+  readonly allocationNotice: boolean | null;
+}
+
+export type PostMergeJobCause = 'pending' | 'passed' | 'failed' | 'not-allocated' | 'unproven';
+
+export function classifyPostMergeJob(job: PostMergeJobEvidence): PostMergeJobCause {
+  if (job.status !== 'completed') return 'pending';
+  if (job.conclusion === 'success') return 'passed';
+  if (job.conclusion === 'failure' || job.conclusion === 'timed_out') return 'failed';
+  if (job.conclusion === 'cancelled' && job.stepCount === 0 && job.allocationNotice === true) return 'not-allocated';
+  return 'unproven';
+}
