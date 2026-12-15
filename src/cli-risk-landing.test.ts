@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 const execFileAsync = promisify(execFile);
@@ -37,15 +38,21 @@ function writeFiles(root: string, files: Readonly<Record<string, string>>): void
   }
 }
 
-function fakeGhScript(logFile: string, headSha: string, trunkSha: string): string {
+function fakeGhScript(logFile: string, branch: string, headSha: string, trunkSha: string): string {
   return `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const log = ${JSON.stringify(logFile)};
 fs.appendFileSync(log, args.slice(0, 2).join(' ') + '\\n');
+const requiredCiFixture = (${requiredCiFixture.toString()});
+const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch: ${JSON.stringify(branch)}, head: ${JSON.stringify(headSha)}, trunk: ${JSON.stringify(trunkSha)} });
+if (requiredCiResponse !== undefined) {
+  process.stdout.write(JSON.stringify(requiredCiResponse));
+  process.exit(0);
+}
 const merged = fs.readFileSync(log, 'utf8').includes('pr merge');
 if (args[0] === 'repo') {
-  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: ${JSON.stringify(trunkSha)} } } }));
+  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: ${JSON.stringify(trunkSha)} } }, nameWithOwner: 'org/repo' }));
 } else if (args[1] === 'view') {
   process.stdout.write(JSON.stringify({
     number: 42,
@@ -55,7 +62,7 @@ if (args[0] === 'repo') {
     headRefOid: ${JSON.stringify(headSha)},
     mergedAt: merged ? '2026-01-01T06:00:00.000Z' : null,
     mergeCommit: merged ? { oid: '${'9'.repeat(40)}' } : null,
-    statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }],
   }));
 }
 `;
@@ -148,7 +155,7 @@ async function reviewedTask(
   git(worktree, 'commit', '-m', 'change search');
   await succeed('task', 'run-checks', 'task-1');
   await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified');
-  writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
+  writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'branch', '--show-current'), git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
 
   const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
   return { run, ghCalls };

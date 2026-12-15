@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -43,11 +44,17 @@ const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
 const branch = fs.readFileSync(${JSON.stringify(join(root, 'branch'))}, 'utf8').trim();
 const head = git('rev-parse', 'refs/heads/' + branch);
 const trunk = git('rev-parse', 'refs/remotes/origin/main');
+const requiredCiFixture = (${requiredCiFixture.toString()});
+const requiredCiResponse = requiredCiFixture(args, { repo: 'lab/repo', branch, head, trunk });
+if (requiredCiResponse !== undefined) {
+  process.stdout.write(JSON.stringify(requiredCiResponse));
+  process.exit(0);
+}
 if (args[0] === 'repo') {
   process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo' }));
 } else if (args[1] === 'view') {
   process.stdout.write(JSON.stringify({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
-    mergedAt: null, mergeCommit: null, statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }));
+    mergedAt: null, mergeCommit: null, statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] }));
 } else { process.exit(1); }
 `;
 }

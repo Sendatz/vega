@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath, workArtifactsDir } from './core/work.js';
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
@@ -27,6 +29,12 @@ const mode = ${JSON.stringify(behavior)};
 const branch = ${JSON.stringify(branch)};
 const headSha = ${JSON.stringify(headSha)};
 const trunkSha = ${JSON.stringify(trunkSha)};
+const requiredCiFixture = (${requiredCiFixture.toString()});
+const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch, head: headSha, trunk: trunkSha });
+if (requiredCiResponse !== undefined) {
+  process.stdout.write(JSON.stringify(requiredCiResponse));
+  process.exit(0);
+}
 const mergedAt = '2026-01-01T06:00:00.000Z';
 const mergeOid = '${'9'.repeat(40)}';
 
@@ -38,6 +46,7 @@ if (args[0] === 'repo' && args[1] === 'view') {
   }));
   process.exit(0);
 }
+
 if (args[0] === 'pr' && args[1] === 'merge') {
   fs.writeFileSync(flagFile, '1');
   process.exit(0);
@@ -57,7 +66,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     headRefOid: headSha,
     mergedAt: merged ? mergedAt : null,
     mergeCommit: merged ? { oid: mergeOid } : null,
-    statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }],
   }));
   process.exit(0);
 }
@@ -68,6 +77,49 @@ process.exit(1);
   chmodSync(scriptPath, 0o755);
   return binDir;
 }
+
+test('fake gh returns required CI reads only for matching fixture arguments', (t) => {
+  const fx = makeFixture(t);
+  const branch = 'topic/fixture';
+  const head = 'a'.repeat(40);
+  const trunk = 'b'.repeat(40);
+  const binDir = makeFakeGhDir(fx.root, 'merged', branch, head, trunk);
+  const gh = join(binDir, 'gh');
+  const runGh = (...args: string[]) => spawnSync(gh, args, { encoding: 'utf8' });
+
+  const repoRead = runGh('repo', 'view');
+  assert.equal(repoRead.status, 0, repoRead.stderr);
+  assert.equal(JSON.parse(repoRead.stdout).nameWithOwner, 'org/repo');
+  assert.equal(JSON.parse(repoRead.stdout).defaultBranchRef.target.oid, trunk);
+
+  const branchRead = runGh('api', 'repos/org/repo/branches/topic%2Ffixture');
+  assert.equal(branchRead.status, 0, branchRead.stderr);
+  assert.equal(JSON.parse(branchRead.stdout).name, branch);
+  assert.equal(JSON.parse(branchRead.stdout).commit.sha, head);
+  assert.deepEqual(JSON.parse(branchRead.stdout).protection.required_status_checks.contexts, ['unit']);
+
+  const rulesRead = runGh('api', 'repos/org/repo/rules/branches/topic%2Ffixture?per_page=100', '--paginate', '--slurp');
+  assert.equal(rulesRead.status, 0, rulesRead.stderr);
+  assert.deepEqual(JSON.parse(rulesRead.stdout), [[]]);
+
+  const query = 'query { repository(owner: $owner, name: $repo) { object(oid: $oid) { statusCheckRollup { contexts { nodes { __typename name status conclusion checkSuite { app { databaseId } } } } } } } }';
+  const graphRead = runGh('api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`, '-f', 'owner=org', '-f', 'repo=repo', '-f', `oid=${head}`);
+  assert.equal(graphRead.status, 0, graphRead.stderr);
+  const graphFixture = JSON.parse(graphRead.stdout)[0].data.repository.object;
+  assert.equal(graphFixture.oid, head);
+  assert.deepEqual(graphFixture.statusCheckRollup.contexts.nodes[0], {
+    __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { databaseId: 15368 } },
+  });
+
+  const prRead = runGh('pr', 'view', branch);
+  assert.equal(prRead.status, 0, prRead.stderr);
+  assert.deepEqual(JSON.parse(prRead.stdout).statusCheckRollup[0], {
+    __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS',
+  });
+
+  const unrelated = runGh('api', 'repos/org/repo/commits/main/status');
+  assert.notEqual(unrelated.status, 0);
+});
 
 test('checks 1 & 25: task has no --stage option, primary help lists canonical 7 commands, help --all lists Advanced', async (t) => {
   const fx = makeFixture(t);
