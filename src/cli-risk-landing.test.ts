@@ -56,35 +56,41 @@ const logCall = () => fs.appendFileSync(log, args.slice(0, 2).join(' ') + '\\n')
 const respond = value => { logCall(); process.stdout.write(JSON.stringify(value)); process.exit(0); };
 const head = ${JSON.stringify(headSha)};
 const trunk = ${JSON.stringify(trunkSha)};
+const merged = fs.existsSync(log) && fs.readFileSync(log, 'utf8').split('\\n').includes('pr merge');
+const mergeProjection = {
+  state: merged ? 'MERGED' : 'OPEN',
+  mergedAt: merged ? '2026-01-01T06:00:00.000Z' : null,
+  mergeCommit: merged ? { oid: '${'9'.repeat(40)}' } : null,
+};
 const mergeArgs = ['pr', 'merge', '42', '--squash', '--match-head-commit', head];
 if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
   respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' });
 }
 if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,state,headRefOid') {
-  respond({ number: 42, state: 'OPEN', headRefOid: head });
+  respond({ number: 42, state: mergeProjection.state, headRefOid: head });
 }
 if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,headRefName,baseRefName,headRefOid') {
   respond({ number: 42, headRefName: branch, baseRefName: 'main', headRefOid: head });
 }
 if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup') {
-  respond({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null,
+  respond({ number: 42, ...mergeProjection, headRefOid: head,
     statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
 }
-const merged = fs.existsSync(log) && fs.readFileSync(log, 'utf8').split('\\n').includes('pr merge');
 if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
     (args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid' || args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup')) {
-  respond({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
-    mergedAt: null, mergeCommit: null, statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+  respond({ number: 42, state: mergeProjection.state, mergedAt: mergeProjection.mergedAt,
+    baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
+    ...(args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup'
+      ? { statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] }
+      : {}) });
 }
 if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
     args[4] === 'state,mergedAt,baseRefName,headRefOid,mergeCommit') {
-  respond({ number: 42, state: merged ? 'MERGED' : 'OPEN', baseRefName: 'main', headRefOid: head,
-    mergedAt: merged ? '2026-01-01T06:00:00.000Z' : null, mergeCommit: merged ? { oid: '${'9'.repeat(40)}' } : null });
+  respond({ number: 42, ...mergeProjection, baseRefName: 'main', headRefOid: head });
 }
 if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
     args[4] === 'state,mergedAt,mergeCommit') {
-  respond({ state: merged ? 'MERGED' : 'OPEN', mergedAt: merged ? '2026-01-01T06:00:00.000Z' : null,
-    mergeCommit: merged ? { oid: '${'9'.repeat(40)}' } : null });
+  respond(mergeProjection);
 }
 if (args.length === mergeArgs.length && args.every((argument, index) => argument === mergeArgs[index])) {
   logCall();
