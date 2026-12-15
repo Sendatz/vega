@@ -200,7 +200,7 @@ const CAUSE_ORDER: readonly PostMergeJobCause[] = ['failed', 'pending', 'unprove
 function causeOfName(jobs: readonly PostMergeJobEvidence[], name: string): PostMergeJobCause {
   const named = jobs.filter((job) => job.name === name);
   if (named.length === 0) return 'pending';
-  const latest = Math.max(...named.map((job) => job.attempt));
+  const latest = named.reduce((largest, job) => Math.max(largest, job.attempt), -Infinity);
   const latestCauses = named.filter((job) => job.attempt === latest).map(classifyPostMergeJob);
   const cause = CAUSE_ORDER.find((candidate) => latestCauses.includes(candidate)) ?? 'pending';
   if (cause !== 'passed' && named.some((job) => classifyPostMergeJob(job) === 'failed')) return 'failed';
