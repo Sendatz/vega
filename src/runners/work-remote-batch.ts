@@ -48,7 +48,7 @@ function summarizeCi(value: unknown): WorkRemotePr['ci'] | undefined {
   if (!isRecord(value) || typeof value.state !== 'string' || !ROLLUP_STATES.has(value.state)) return undefined;
   const contexts = value.contexts;
   if (!isRecord(contexts) || !Array.isArray(contexts.nodes) || !isRecord(contexts.pageInfo)) return undefined;
-  if (contexts.pageInfo.hasNextPage !== false || contexts.nodes.length === 0) return undefined;
+  if (contexts.pageInfo.hasNextPage !== false || contexts.nodes.length === 0 || contexts.nodes.length > 32) return undefined;
 
   let hasFailure = value.state === 'ERROR' || value.state === 'FAILURE';
   let hasPending = value.state === 'EXPECTED' || value.state === 'PENDING';

@@ -125,6 +125,17 @@ test('rejects malformed SHA, incomplete CI contexts, unknown states, and truncat
   ]);
 });
 
+test('accepts at most 32 complete CI contexts', () => {
+  const branch = 'feature/one';
+  const contexts = (length: number) => Array.from({ length }, () => ({ __typename: 'StatusContext', state: 'SUCCESS' }));
+  const observation = (length: number) => candidate(branch, { commits: { nodes: [{ commit: { oid: HEAD, statusCheckRollup: {
+    state: 'SUCCESS', contexts: { nodes: contexts(length), pageInfo: { hasNextPage: false } },
+  } } }] } });
+
+  assert.equal(parseRemoteBatch(response([group([observation(32)])]), REPOSITORY, [item(branch)])[0]?.available, true);
+  assert.equal(parseRemoteBatch(response([group([observation(33)])]), REPOSITORY, [item(branch)])[0]?.available, false);
+});
+
 test('holds recognized noncompleted CheckRun statuses as pending and rejects unknown statuses', () => {
   const branch = 'feature/one';
   for (const status of ['WAITING', 'REQUESTED', 'PENDING', 'EXPECTED']) {
