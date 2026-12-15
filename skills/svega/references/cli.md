@@ -49,7 +49,7 @@ JSON
 
 The planned wave IDs are `web` and `styles`, then `api`, then `submit`.
 
-Run `svega task next --json` to inspect the live ledger. It refreshes remote branches, CI, and pull request state. It is not a dry run. The output is a JSON array. Use `jq` to print each item's `actor`, `action`, and optional `command`:
+Run `svega task next --json` to inspect the live ledger. It refreshes remote branches, CI, and pull request state. It is not a dry run. The output is a JSON array. The following `jq` filter prints each item's `actor`, `action`, and optional `command`.
 
 ```sh
 svega task next --json | jq '.[] | {actor, action, command}'
