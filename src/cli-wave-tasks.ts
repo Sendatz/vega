@@ -11,11 +11,19 @@ function isStringArray(value: unknown): value is string[] {
 function parseWaveTask(value: unknown, index: number): WaveTaskInput {
   const label = `Task ${index + 1}`;
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
-  const { id, ownedPaths, dependsOn } = value;
+  const { id, ownedPaths, dependsOn, features, resources } = value;
   if (typeof id !== 'string' || !id.trim()) throw new Error(`${label} needs a non-empty string id`);
   if (!isStringArray(ownedPaths)) throw new Error(`${label} needs ownedPaths as an array of strings`);
   if (dependsOn !== undefined && !isStringArray(dependsOn)) throw new Error(`${label} needs dependsOn as an array of strings`);
-  return { id, paths: ownedPaths, ...(dependsOn === undefined ? {} : { dependsOn }) };
+  if (features !== undefined && !isStringArray(features)) throw new Error(`${label} needs features as an array of strings`);
+  if (resources !== undefined && !isStringArray(resources)) throw new Error(`${label} needs resources as an array of strings`);
+  return {
+    id,
+    paths: ownedPaths,
+    ...(dependsOn === undefined ? {} : { dependsOn }),
+    ...(features === undefined ? {} : { features }),
+    ...(resources === undefined ? {} : { resources }),
+  };
 }
 
 export function parseWaveTasks(text: string): WaveTaskInput[] {
