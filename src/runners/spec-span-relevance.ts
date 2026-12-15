@@ -3,6 +3,7 @@ import { crossingSpans, isFeasibleSpan, MAX_SPAN_NAME_LENGTH, type SpanContext, 
 export type SpecPointKind = 'test' | 'load';
 
 const LABEL_END = /^([^\r\n]*) \(\d+(?:\.\d+)?ms\)$/;
+const MAX_RELEVANT_CROSSINGS = 33;
 
 // Spans whose load could leave no report with proof, shortest first. `kinds` marks each line that is a test point
 // or a known file load; `limits` are the unresolved load counts by line. Only agreeing reports in a stream that ends
@@ -59,14 +60,35 @@ export function relevantSpans(
     return closing.pass <= 1 + count(loads, from, closing.index) - count(loads, start, end + 1) + extra;
   };
   const found = new Map<string, SpecSpan>();
+  const addCrossings = (position: number, include: (span: SpecSpan) => boolean, bounded: boolean) => {
+    for (const span of crossingSpans(context, position, false)) {
+      if (include(span)) found.set(`${span[0]}:${span[1]}`, span);
+      if (bounded && found.size >= MAX_RELEVANT_CROSSINGS) return;
+    }
+  };
   const anchor = blocks[Math.min(firstProof, blocks.length - 2)];
   if (firstProof < 0) {
-    for (const position of blocks.keys()) for (const span of crossingSpans(context, position)) if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
-  } else if (anchor !== undefined && allowDisjoint) {
-    const boundary = Math.min(firstProof, blocks.length - 2);
-    for (const span of crossingSpans(context, boundary, false)) {
-      if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
+    if (allowDisjoint) {
+      for (const position of blocks.keys()) {
+        addCrossings(position, () => true, true);
+        if (found.size >= MAX_RELEVANT_CROSSINGS) break;
+      }
+    } else {
+      for (const position of blocks.keys()) {
+        for (const span of crossingSpans(context, position)) if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
+      }
     }
+  } else if (anchor !== undefined && allowDisjoint) {
+    const proofBlock = blocks[firstProof];
+    const proofStart = runs.runStart(firstProof);
+    const previous = firstProof - 1;
+    if (previous >= 0 && proofBlock !== undefined) {
+      addCrossings(previous, ([start, end]) =>
+        start < proofBlock.index && end >= proofStart
+        && count(tests, Math.max(start, proofStart), Math.min(end + 1, proofBlock.index)) > 0, false);
+    }
+    const boundary = Math.min(firstProof, blocks.length - 2);
+    addCrossings(boundary, relevant, false);
   } else if (anchor !== undefined) {
     const latestStart = anchor.index - 1;
     const earliestEnd = Math.max(anchor.end + 1, lastProof > 0 ? (blocks[lastProof - 1]?.end ?? 0) + 1 : 0);

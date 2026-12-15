@@ -115,9 +115,35 @@ test('keeps 33 genuine tests in repeated reports proven with ordinary diagnostic
   const second = run();
   assert.equal(first.status, 0, first.stdout + first.stderr);
   assert.equal(second.status, 0, second.stdout + second.stderr);
-  const stdout = `ordinary diagnostic\n${first.stdout}\nordinary diagnostic\n${second.stdout}`;
+  const stdout = `ordinary diagnostic /test\n${first.stdout}\n${second.stdout}`;
   const result = classifyTestExecution({ exitCode: 0, stdout, stderr: '', workspace: { root, cwd: root } });
   assert.deepEqual([result.status, result.passed], ['success', 33]);
+});
+
+test('does not combine incoming labels across the preceding summary into test proof', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const totals = summary(2);
+  const incoming = ['q.cjs (2ms)', '✔ pre0 (3ms)', '✔ pre1 (3ms)', ...totals, '✔ post0 (4ms)', 'end'].join('\n');
+  const outgoing = ['s (2ms)', ...totals, '✔ post0 (4ms)', '✔ tail'].join('\n');
+  await writeFile(join(root, incoming), '');
+  await writeFile(join(root, outgoing), '');
+
+  for (const names of [[incoming, outgoing], [outgoing, incoming]]) {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', ...names],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    for (const output of [stdout, stdout.replace(/(?:\x1b\[34m)?ℹ duration_ms [^\n]*(?:\x1b\[39m)?\n$/, '')]) {
+      const result = classifyTestExecution({ exitCode: status, stdout: output, stderr, workspace: { root, cwd: root } });
+      assert.deepEqual([result.status, result.passed], ['unknown', 2], output);
+    }
+  }
 });
 
 test('keeps repeated one-test reports proven from an ordinary source directory', async (context) => {

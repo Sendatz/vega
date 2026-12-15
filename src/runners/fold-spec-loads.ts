@@ -120,8 +120,16 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
         },
       };
       const candidates = relevantSpans(relevance, kinds, before.loadLimits, true);
+      const pathSeparators = new Int32Array(lines.length + 1);
+      lines.forEach((line, index) => {
+        const raw = source.lines[index] ?? '';
+        pathSeparators[index + 1] = (pathSeparators[index] ?? 0)
+          + Number(/[\\/]/.test(line) || /[\\/]/.test(raw));
+      });
+      const candidatesWithoutSeparators = candidates.every(([start, end]) =>
+        (pathSeparators[end + 1] ?? 0) === (pathSeparators[start] ?? 0));
       const clearWorkspace = candidates.length > budget.left && aligned
-        && !source.lines.some((line) => /[\\/]/.test(line))
+        && candidatesWithoutSeparators
         && hasNoMultilineChildren(namesFile);
       const outcome = search(clearWorkspace ? [] : candidates.toSorted((left, right) =>
         right[1] - right[0] - (left[1] - left[0]) || left[0] - right[0]));
