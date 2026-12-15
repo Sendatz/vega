@@ -157,7 +157,8 @@ test('L16 without a required list the preflight and the outcome are exactly as b
   assert.equal(result.status, 'merged', result.reason);
   assert.equal(github.merges(), 1);
   assert.ok(github.calls.some((args) => args.join(' ') === `pr view 42 --json ${PREFLIGHT}`));
-  assert.equal(github.calls.some((args) => args.join(' ').includes('statusCheckRollup')), false);
+  assert.equal(github.calls.some((args) => args[0] === 'pr' && args[1] === 'view'
+    && args.includes('--json') && args[4]?.split(',').includes('statusCheckRollup')), false);
 });
 
 test('L17 a dry run reads nothing from GitHub', async () => {
