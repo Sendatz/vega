@@ -54,6 +54,9 @@ const ACTION_FIELDS: Readonly<Record<DispatchAction['kind'], readonly string[]>>
 const STAGES: readonly WorkStageSlot[] = ['design', 'implement', 'full-check', 'review', 'land'];
 const STATUSES: readonly DispatchRequest['status'][] = ['reserved', 'issued', 'unknown', 'confirmed', 'completed', 'released'];
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
+const PRINTABLE_RECEIPT = /[\p{L}\p{N}\p{P}\p{S}]/u;
+const DEFAULT_IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
+const LINE_OR_PARAGRAPH_SEPARATOR = /[\p{Zl}\p{Zp}]/u;
 const TASK_ID = /^task-[1-9][0-9]*$/u;
 const GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
@@ -75,7 +78,16 @@ function validIdentifier(value: unknown): value is string {
 }
 
 function validReceipt(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0 && !CONTROL.test(value);
+  if (typeof value !== 'string' || CONTROL.test(value) || LINE_OR_PARAGRAPH_SEPARATOR.test(value)) return false;
+  let hasPrintableIdentifier = false;
+  for (const character of value) {
+    const codePoint = character.codePointAt(0);
+    if (codePoint === undefined || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return false;
+    if (character !== '\u2800' && !DEFAULT_IGNORABLE.test(character) && PRINTABLE_RECEIPT.test(character)) {
+      hasPrintableIdentifier = true;
+    }
+  }
+  return hasPrintableIdentifier;
 }
 
 function validCounter(value: unknown): value is number {

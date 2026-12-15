@@ -54,11 +54,48 @@ test('parses all seven variants and preserves transition behavior', () => {
 
 test('accepts flat receipts with punctuation, escapes, and Unicode', () => {
   const state = initialDispatch('repo', 'worker-a');
-  for (const receipt of ['x:y', 'x"y', 'x\\y', '識別子']) {
+  for (const receipt of ['x:y', 'x"y', 'x\\y', '識別子', 'café', '🧑🏽‍💻']) {
     const parsed = parseDispatchAction(rawAction(state, 'confirm', { requestId: 'request-1', receipt }));
     assert.equal(parsed.kind, 'confirm');
     if (parsed.kind !== 'confirm') assert.fail();
     assert.equal(parsed.receipt, receipt);
+  }
+  for (const raw of [
+    '{"kind":"confirm","repo":"repo","owner":"worker-a","generation":1,"requestId":"request-1","receipt":"caf\\u00e9"}',
+    '{"kind":"complete","repo":"repo","owner":"worker-a","generation":1,"requestId":"request-1","receipt":"\\ud83e\\uddd1\\ud83c\\udffd\\u200d\\ud83d\\udcbb"}',
+  ]) {
+    const parsed = parseDispatchAction(raw);
+    assert.ok(parsed.kind === 'confirm' || parsed.kind === 'complete');
+    assert.equal(parsed.receipt, parsed.kind === 'confirm' ? 'café' : '🧑🏽‍💻');
+  }
+});
+
+test('rejects receipts without a visible printable identifier on both routes', () => {
+  const state = initialDispatch('repo', 'worker-a');
+  const rejectedReceipts = [
+    '\u200b',
+    '\ud800',
+    `visible${'\ud800'}`,
+    '\u2028',
+    '\u200d',
+    '\u2800',
+    ' \u0301 ',
+  ];
+  for (const kind of ['confirm', 'complete'] as const) {
+    for (const receipt of rejectedReceipts) {
+      const raw = rawAction(state, kind, { requestId: 'request-1', receipt });
+      assert.throws(() => parseDispatchAction(raw), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, 'Invalid dispatch transition');
+        assert.equal(error.message.includes(receipt), false);
+        return true;
+      });
+    }
+  }
+  for (const kind of ['confirm', 'complete'] as const) {
+    assert.throws(() => parseDispatchAction(
+      `{"kind":"${kind}","repo":"repo","owner":"worker-a","generation":1,"requestId":"request-1","receipt":"visible\\u0000"}`,
+    ), Error);
   }
 });
 
