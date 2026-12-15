@@ -167,6 +167,48 @@ test('keeps repeated one-test reports proven from an ordinary source directory',
   assert.deepEqual([result.status, result.passed], ['success', 1]);
 });
 
+test('keeps concatenated genuine runs proven when exit logs consume the crossing budget', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const printer = (title: string) => `process.on('exit',()=>console.log('bye'));require('node:test')(${JSON.stringify(title)},()=>{console.log(${JSON.stringify(Array.from({ length: 4 }, (_, index) => `✔ step ${index} (1ms)`).join('\n'))});require('node:assert/strict').equal(2+2,4)});`;
+  await writeFile(join(root, 'a.cjs'), printer('first'));
+  await writeFile(join(root, 'b.cjs'), printer('second'));
+  const run = (file: string) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    return spawnSync(process.execPath,
+      ['--test', '--test-concurrency=1', '--test-reporter=spec', file], { cwd: root, encoding: 'utf8', env });
+  };
+  const first = run('a.cjs');
+  const second = run('b.cjs');
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  const result = classifyTestExecution({ exitCode: 0, stdout: first.stdout + second.stdout, stderr: '', workspace: { root, cwd: root } });
+  assert.equal(result.status, 'success');
+});
+
+test('keeps a later path separator in the unenumerated candidate window from certifying it away', () => {
+  let certificates = 0;
+  const names = Object.assign((_name: string) => false, {
+    noMultilineChildren: () => {
+      certificates += 1;
+      return true;
+    },
+  });
+  const lines = [
+    ...Array.from({ length: 8 }, (_, index) => `✔ head${index} (1ms)`),
+    ...summary(1),
+    ...Array.from({ length: 8 }, (_, index) => `✔ middle${index} (1ms)`),
+    '✔ later/path (1ms)',
+    ...summary(1),
+    'ℹ duration_ms 3',
+  ];
+  fold(lines, names);
+  assert.equal(certificates, 0);
+});
+
 test('does not clear nested multiline file evidence when many proof spans are present', async (context) => {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);

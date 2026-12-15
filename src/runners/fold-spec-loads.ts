@@ -3,7 +3,7 @@ import type { splitReportLines } from './report-lines.js';
 import { possibleSplitLoads, unresolvedLoadLimits } from './possible-split-loads.js';
 import { specPassingPoint } from './report-points.js';
 import { SPEC_POINT_LINE, printedSpecName, specCloserIndexes, summarizedPoints, surplusPointLines } from './spec-shape.js';
-import { crossingSpans, spanContext, spanName, type SpecSpan } from './spec-span-candidates.js';
+import { crossingSpans, MAX_SPAN_NAME_LENGTH, spanContext, spanName, type SpecSpan } from './spec-span-candidates.js';
 import { relevantSpans, type SpecPointKind } from './spec-span-relevance.js';
 import { specRuns, specSummaryBlocks } from './spec-summary-blocks.js';
 
@@ -120,16 +120,15 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
         },
       };
       const candidates = relevantSpans(relevance, kinds, before.loadLimits, true);
-      const pathSeparators = new Int32Array(lines.length + 1);
-      lines.forEach((line, index) => {
-        const raw = source.lines[index] ?? '';
-        pathSeparators[index + 1] = (pathSeparators[index] ?? 0)
-          + Number(/[\\/]/.test(line) || /[\\/]/.test(raw));
-      });
-      const candidatesWithoutSeparators = candidates.every(([start, end]) =>
-        (pathSeparators[end + 1] ?? 0) === (pathSeparators[start] ?? 0));
-      const clearWorkspace = candidates.length > budget.left && aligned
-        && candidatesWithoutSeparators
+      const pointCount = runs.points(0, lines.length);
+      const possiblePairs = pointCount * (pointCount - 1) / 2;
+      const candidateSearchExceedsBudget = candidates.length > budget.left
+        || (candidates.length > 0 && possiblePairs > budget.left);
+      const candidateWindow = candidateSearchExceedsBudget && aligned && candidates.length > 0
+        ? candidateSeparatorWindow(context, runs.blocks)
+        : undefined;
+      const clearWorkspace = candidateWindow !== undefined
+        && hasNoSeparators(lines, source.lines, candidateWindow[0], candidateWindow[1])
         && hasNoMultilineChildren(namesFile);
       const outcome = search(clearWorkspace ? [] : candidates.toSorted((left, right) =>
         right[1] - right[0] - (left[1] - left[0]) || left[0] - right[0]));
@@ -151,6 +150,41 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
     fileLoads: new Set([...rest.fileLoads, ...loads]),
     loadLimits: unproven ? folded.map(() => Number.MAX_SAFE_INTEGER) : rest.loadLimits,
   };
+}
+
+function candidateSeparatorWindow(
+  context: ReturnType<typeof spanContext>,
+  blocks: ReturnType<typeof specRuns>['blocks'],
+): readonly [start: number, end: number] | undefined {
+  const final = blocks.at(-1);
+  if (final === undefined) return undefined;
+  let first = context.lines.length;
+  let last = -1;
+  for (let position = 0; position < blocks.length - 1; position += 1) {
+    const block = blocks[position];
+    if (block === undefined) continue;
+    for (let start = block.index - 1; start >= 0 && context.chars(start, block.end) <= MAX_SPAN_NAME_LENGTH; start -= 1) {
+      if (context.isStart(start)) first = Math.min(first, start);
+    }
+    for (let end = block.end + 1; end < final.index && context.chars(block.index, end) <= MAX_SPAN_NAME_LENGTH; end += 1) {
+      if (context.isEnd(end)) last = Math.max(last, end);
+    }
+  }
+  return first <= last ? [first, last] : undefined;
+}
+
+function hasNoSeparators(
+  lines: readonly string[],
+  rawLines: readonly string[],
+  start: number,
+  end: number,
+): boolean {
+  const separators = new Int32Array(end - start + 2);
+  for (let index = start; index <= end; index += 1) {
+    separators[index - start + 1] = (separators[index - start] ?? 0)
+      + Number(/[\\/]/.test(lines[index] ?? '') || /[\\/]/.test(rawLines[index] ?? ''));
+  }
+  return separators[end - start + 1] === 0;
 }
 
 function pointKinds(
