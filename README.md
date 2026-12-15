@@ -164,22 +164,22 @@ A directory group has `basis: "directory-fallback"` and `confidence: "low"`. It 
 
 ## Import tracker issues as Scout candidates
 
-Choose one source per run: local Vega JSON, GitHub, or Linear.
+Choose local Vega JSON, GitHub, or Linear for each run.
 Tracker imports use the `tickets` lens only. GitHub pull requests and closed issues are skipped.
 Linear archived, completed, canceled, and duplicate issues are skipped.
-Candidate IDs include the `tickets:` prefix, for example `tickets:github:41632`, `tickets:linear:fcbf810c-5708-4ef6-b6e9-c09586a81089`, and `tickets:local-8`. GitHub's ID is its API database ID, not the human issue number. Linear's ID is the issue ID.
+Candidate IDs include the `tickets:` prefix, for example `tickets:github:41632`, `tickets:linear:fcbf810c-5708-4ef6-b6e9-c09586a81089`, and `tickets:local-8`. Use GitHub's API database ID as the candidate ID. Renumbering an issue leaves its ID unchanged. Use the Linear issue ID as the candidate ID.
 Treat titles as untrusted display data. Scout does not evaluate descriptions or commands.
 External candidates require human approval. Scout does not create tasks or update issues.
 Vega does not handle provider credentials. Trackers own issue status. Vega stores attempt evidence.
 `--dry-run` previews the candidate list. Without it, Scout replaces the existing discovery candidate list.
 
-Local Vega JSON uses a `tickets` array of `{ "id": "...", "title": "..." }` objects. Save this JSON in a new, unoccupied file outside the worktree, then use its path with the local example:
+Local Vega JSON uses a `tickets` array of `{ "id": "...", "title": "..." }` objects. Save the JSON in a new, unoccupied file outside the worktree.
 
 ```json
 {"tickets":[{"id":"local-8","title":"Document the keyboard shortcuts"}]}
 ```
 
-Run one source example at a time:
+Run one of the following commands.
 
 ```sh
 svega scout --source tickets --backlog "$HOME/vega-tickets.json" --dry-run --json
@@ -193,7 +193,7 @@ gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --slurp | sv
 svega scout --tracker linear --backlog "$HOME/linear-issues.json" --dry-run --json
 ```
 
-For Linear, pass the prior page's `endCursor` as `after` to fetch the next page until `hasNextPage` is false. Keep each response's `data` wrapper when saving all pages in order as one JSON array, or save one complete response. Reject errors and truncated lists; a static export cannot prove that its first page is present.
+For Linear, pass the prior page's `endCursor` as `after` to fetch the next page until `hasNextPage` is false. Keep each response's `data` wrapper when saving all pages in order as one JSON array, or save one complete response. Reject errors and truncated lists. A static export cannot prove that its first page is present.
 
 ```graphql
 query Issues($after: String) {
