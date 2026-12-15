@@ -4888,10 +4888,10 @@ async function scout(args: Invocation, defaults?: readonly ScoutLens[]): Promise
   const backlogTokens = args.optionTokens.filter((token) => token === '--backlog' || token.startsWith('--backlog='));
   if (trackerTokens.length > 1) throw new Error('--tracker may be given only once');
   if (tracker !== undefined && backlogTokens.length > 1) throw new Error('--backlog may be given only once with --tracker');
-  const selected = [...args.positionals, ...args.list('source'), ...args.list('lens')]
+  const rawSelected = [...args.positionals, ...args.list('source'), ...args.list('lens')]
     .flatMap((value) => value.split(','))
-    .map((value) => value.trim())
-    .filter(Boolean);
+    .map((value) => value.trim());
+  const selected = rawSelected.filter(Boolean);
   const lenses = selected.length
     ? selected.map((value): ScoutLens => {
         const normalized = value === 'maintenance' ? 'tech-debt' : value;
@@ -4904,7 +4904,7 @@ async function scout(args: Invocation, defaults?: readonly ScoutLens[]): Promise
   let ticketFetcher: (() => Promise<readonly ScoutSuggestion[]>) | undefined;
   if (tracker !== undefined) {
     if (!backlogPath) throw new Error('--tracker requires --backlog <path|->');
-    if (selected.length > 1 || selected.some((value) => value !== 'tickets')) throw new Error('--tracker accepts only one tickets source');
+    if (rawSelected.length > 1 || rawSelected.some((value) => value !== 'tickets')) throw new Error('--tracker accepts only one tickets source');
     ticketFetcher = async () => {
       const source = backlogPath === '-' ? await readStreamText(args.io.stdin ?? process.stdin)
         : await readFile(resolve(args.cwd, backlogPath), 'utf8');

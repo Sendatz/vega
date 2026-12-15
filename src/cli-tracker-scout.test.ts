@@ -154,6 +154,33 @@ test('tracker option errors reject incomplete, duplicate, unknown and mixed requ
   }
 });
 
+test('tracker source validation rejects empty and duplicate raw selections before saving', async (t) => {
+  const paths = fixture();
+  t.after(() => rmSync(paths.root, { recursive: true, force: true }));
+  const payload = JSON.stringify([{ id: 9, title: 'Keep saved candidate', html_url: 'https://github.com/acme/project/issues/9', state: 'open' }]);
+  const saved = await invoke(paths, ['--tracker', 'github', '--backlog', '-'], payload);
+  assert.equal(saved.code, 0, saved.stderr);
+  const candidatePath = savedFiles(paths.cache).find((entry) => entry.endsWith('candidates.json'));
+  assert.ok(candidatePath);
+  const previous = readFileSync(join(paths.cache, candidatePath), 'utf8');
+  const cases: readonly { readonly args: readonly string[]; readonly label: string }[] = [
+    { args: ['--tracker', 'github', '--backlog', '-', '--source=tickets', '--source='], label: 'repeated source with empty value' },
+    { args: ['--tracker', 'github', '--backlog', '-', '--source='], label: 'empty source' },
+    { args: ['--tracker', 'github', '--backlog', '-', ''], label: 'empty positional source' },
+    { args: ['--tracker', 'github', '--source', '--backlog', '-'], label: 'missing source value' },
+    { args: ['--tracker', 'github', '--backlog', '-', '--source', ',tickets'], label: 'leading empty component' },
+    { args: ['--tracker', 'github', '--backlog', '-', '--source', 'tickets,'], label: 'trailing empty component' },
+    { args: ['--tracker', 'github', '--backlog', '-', '--source', '   '], label: 'whitespace source' },
+    { args: ['--tracker', 'github', '--backlog', '-', 'tickets', '--source', 'tickets'], label: 'duplicate positional and source aliases' },
+    { args: ['--tracker', 'github', '--backlog', '-', '--source', 'tickets', '--lens', 'tickets'], label: 'duplicate source and lens aliases' },
+  ];
+  for (const entry of cases) {
+    const result = await invoke(paths, entry.args, payload);
+    assert.equal(result.code, 1, `${entry.label}: ${result.stdout}`);
+    assert.equal(readFileSync(join(paths.cache, candidatePath), 'utf8'), previous, `${entry.label} replaced saved candidates`);
+  }
+});
+
 test('invalid JSON and incomplete Linear pages fail without echoing input', async (t) => {
   const paths = fixture();
   t.after(() => rmSync(paths.root, { recursive: true, force: true }));
