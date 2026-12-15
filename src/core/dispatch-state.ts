@@ -100,6 +100,7 @@ export function isDispatchState(value: unknown): value is DispatchState {
   const ids = new Set<string>();
   const receipts = new Set<string>();
   const heldTasks = new Set<string>();
+  const heldKeys = new Set<string>();
   const completedKeys = new Set<string>();
   for (const request of requests) {
     if (!validRequest(request) || ids.has(request.requestId)) return false;
@@ -110,12 +111,15 @@ export function isDispatchState(value: unknown): value is DispatchState {
     }
     if (request.status === 'reserved' || request.status === 'issued' || request.status === 'unknown'
       || request.status === 'confirmed') {
+      const key = `${request.taskId}\u0000${request.stage}\u0000${request.observedHead}`;
+      if (completedKeys.has(key)) return false;
       if (heldTasks.has(request.taskId)) return false;
       heldTasks.add(request.taskId);
+      heldKeys.add(key);
     }
     if (request.status === 'completed') {
       const key = `${request.taskId}\u0000${request.stage}\u0000${request.observedHead}`;
-      if (completedKeys.has(key)) return false;
+      if (completedKeys.has(key) || heldKeys.has(key)) return false;
       completedKeys.add(key);
     }
   }
@@ -227,7 +231,7 @@ function advanceRequest(state: DispatchState, action: Exclude<DispatchAction, { 
       if (current.receipt === action.receipt) return freezeState(state);
       return fail();
     }
-    if (current.status !== 'unknown') fail();
+    if (current.status !== 'issued' && current.status !== 'unknown') fail();
     return replaceRequest(state, { ...current, status: 'confirmed', receipt: action.receipt });
   }
   if (current.status === 'completed') {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advanceDispatch, initialDispatch, isDispatchState, type DispatchAction, type DispatchState } from './dispatch-state.js';
+import { advanceDispatch, initialDispatch, isDispatchState, type DispatchAction, type DispatchRequest, type DispatchState } from './dispatch-state.js';
 
 const REPO = 'repo';
 const OWNER = 'worker-a';
@@ -123,6 +123,31 @@ test('uncertain issued work remains held and same receipt replays are idempotent
   state = step(state, action(state, 'expire', { requestId: 'request-3', now: 100 }));
   state = reserve(state, 'request-4', 'task-1', 'review', HEAD);
   assert.equal(state.requests.at(-1)?.stage, 'review');
+});
+
+test('issued work can be confirmed directly and impossible completed duplicates are rejected', () => {
+  let state = initialDispatch(REPO, OWNER);
+  state = reserve(state, 'request-1', 'task-1');
+  state = runToIssued(state, 'request-1');
+  state = step(state, action(state, 'confirm', { requestId: 'request-1', receipt: 'receipt' }));
+  state = step(state, action(state, 'complete', { requestId: 'request-1', receipt: 'receipt' }));
+  const completed = state.requests[0];
+  assert.ok(completed);
+  for (const status of ['reserved', 'issued', 'unknown', 'confirmed'] as const) {
+    const held: DispatchRequest = {
+      requestId: `held-${status}`,
+      taskId: completed.taskId,
+      stage: completed.stage,
+      observedHead: completed.observedHead,
+      expiresAt: completed.expiresAt,
+      status,
+      ...(status === 'confirmed' ? { receipt: 'held-receipt' } : {}),
+    };
+    assert.equal(isDispatchState({ ...state, requests: [completed, held] }), false);
+    assert.equal(isDispatchState({ ...state, requests: [held, completed] }), false);
+    assert.equal(isDispatchState({ ...state, requests: [completed, { ...held, stage: 'land' }] }), true);
+    assert.equal(isDispatchState({ ...state, requests: [completed, { ...held, observedHead: NEXT_HEAD }] }), true);
+  }
 });
 
 test('duplicate receipt across requests is refused and released records remain retained', () => {
