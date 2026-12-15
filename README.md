@@ -162,6 +162,39 @@ A directory group has `basis: "directory-fallback"` and `confidence: "low"`. It 
 
 ---
 
+## Import tracker issues as Scout candidates
+
+Choose one source per run: local Vega JSON, GitHub, or Linear.
+Tracker imports use the `tickets` lens only. GitHub pull requests and closed issues are skipped.
+Linear archived, completed, canceled, and duplicate issues are skipped.
+External IDs stay stable as `github:<id>` or `linear:<id>`. Local IDs stay `tickets:<id>`.
+Treat titles as untrusted display data. Scout does not evaluate descriptions or commands.
+External candidates require human approval. Scout does not create tasks or update issues.
+Vega does not handle provider credentials. Trackers own issue status. Vega stores attempt evidence.
+`--dry-run` previews the candidate list. Without it, Scout replaces the existing discovery candidate list.
+
+Local Vega JSON uses a `tickets` array of `{ "id": "...", "title": "..." }` objects. Create `$HOME/vega-tickets.json`, then run one example at a time:
+
+```sh
+cat > "$HOME/vega-tickets.json" <<'JSON'
+{"tickets":[{"id":"local-8","title":"Document the keyboard shortcuts"}]}
+JSON
+svega scout --source tickets --backlog "$HOME/vega-tickets.json" --dry-run --json
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --slurp | svega scout --tracker github --backlog - --dry-run --json
+svega scout --tracker linear --backlog "$HOME/linear-issues.json" --dry-run --json
+```
+
+For Linear, fetch every GraphQL page in order, then save the page responses as one JSON array or one complete response. Reject responses with errors or missing pages.
+
+```graphql
+query Issues($after: String) {
+  issues(first: 100, after: $after) {
+    nodes { id title url archivedAt state { type } }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+```
+
 ## Plan parallel tasks
 
 Preview which tasks can run together without registering tasks or starting workers. The plan shows `Wave 1: parse, docs` and `Wave 2: format` because `format` depends on `parse`.
