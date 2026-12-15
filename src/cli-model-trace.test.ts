@@ -169,7 +169,8 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
     args[3] === 'defaultBranchRef,nameWithOwner,url') {
   respond({ nameWithOwner: repo, defaultBranchRef: { name: 'main', target: { oid: trunk } }, url: 'https://github.com/example/repo' });
 } else if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === 'svega/task-1' &&
-    args[3] === '--json' && args[4] === 'number,state,headRefOid') {
+    args[3] === '--json' && (args[4] === 'number,state,headRefOid' ||
+      args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
   respond({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefName: 'svega/task-1', headRefOid: head,
     statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
 } else if (args[0] === 'api') {
@@ -196,6 +197,21 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
     })), { number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk,
       headRefName: 'svega/task-1', headRefOid: headSha,
       statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+    const observedPr = JSON.parse(execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json',
+      'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup'], {
+      cwd: ghCwd, env: probeEnv, encoding: 'utf8',
+    })) as { number: number; state: string; headRefOid: string; mergedAt?: string | null; mergeCommit?: unknown;
+      statusCheckRollup: readonly { __typename: string; name: string; status: string; conclusion: string }[] };
+    assert.equal(observedPr.number, 42);
+    assert.equal(observedPr.state, 'OPEN');
+    assert.equal(observedPr.headRefOid, headSha);
+    assert.equal(observedPr.mergedAt, undefined);
+    assert.equal(observedPr.mergeCommit, undefined);
+    assert.deepEqual(observedPr.statusCheckRollup, [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }]);
+    assert.throws(() => execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json',
+      'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup,url'], {
+      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }));
     assert.throws(() => execFileSync('gh', ['pr', 'view', '42', '--json', 'number,state,headRefOid'], {
       cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
     }));

@@ -623,6 +623,8 @@ if (basename(process.execPath).toLowerCase() === 'gh.exe') {
     { data: { repository: { pullRequest: { headRefOid: string; mergeQueueEntry: unknown } } } };
   assert.equal(queueRead.data.repository.pullRequest.headRefOid, head);
   assert.equal(queueRead.data.repository.pullRequest.mergeQueueEntry, null);
+  assert.throws(() => execFileSync('gh', ['api', 'graphql', '-f', 'query={ viewer { login } }', '-f', 'owner=example',
+    '-f', 'name=repo', '-F', 'number=42'], { cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
   assert.throws(() => execFileSync('gh', ['api', 'repos/example/repo/unexpected'], {
     cwd: join(root, 'repo'), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
   }));
