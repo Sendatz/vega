@@ -19,6 +19,8 @@ import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
+import { automationHoldDir } from './cli-feature-decision.js';
+import { listAutomationHolds } from './core/automation-hold.js';
 import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
 import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
@@ -31,8 +33,8 @@ import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './core/git.js';
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
-import { assessLandingRiskFromDiff, evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
-import type { LandingDiffFile } from './core/landing.js';
+import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import { assessPatchRisk } from './cli-patch-risk.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
@@ -53,7 +55,7 @@ import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
-import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, matchesProtectedPath, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
+import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
@@ -387,6 +389,7 @@ const commands = {
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
+      + '       svega pr list-holds [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -2987,6 +2990,20 @@ function exportRuleset(args: Invocation): number {
   return 0;
 }
 
+async function holdDirectory(args: Invocation): Promise<string> {
+  if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
+  return automationHoldDir((await autopilotState(args)).evidenceDir);
+}
+
+async function listHolds(args: Invocation): Promise<number> {
+  const holds = await listAutomationHolds(await holdDirectory(args));
+  const text = holds.length === 0
+    ? 'No active automation holds.'
+    : holds.map(({ id, featureId, reason, revision }) => `${id} ${featureId} ${reason} ${revision}`).join('\n');
+  args.print({ holds }, text);
+  return 0;
+}
+
 async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
   if (invokedAs === 'verdict') return verdict(args);
   if (invokedAs === 'land') return land(args, true);
@@ -2996,6 +3013,7 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
   }
   if (action === 'export-ruleset') return exportRuleset(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
+  if (action === 'list-holds') return listHolds(args);
   return verdict(args);
 }
 
@@ -3680,43 +3698,6 @@ async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) 
   return { changedFiles, changedLineCount };
 }
 
-async function collectLandingDiffStats(worktreeRoot: string, baseSha: string, headSha: string) {
-  const [nameStatus, numstat] = await Promise.all([
-    execGit(worktreeRoot, ['diff', '--name-status', '-z', '-M', `${baseSha}..${headSha}`]),
-    execGit(worktreeRoot, ['diff', '--numstat', '-z', '-M', `${baseSha}..${headSha}`]),
-  ]);
-  const files: LandingDiffFile[] = [];
-  const fields = nameStatus.split('\0').values();
-  const nextPath = (label: string): string => {
-    const path = fields.next().value;
-    if (path === undefined || path.length === 0) throw new Error(`${label} is required`);
-    return path;
-  };
-  for (const code of fields) {
-    if (code === '') continue;
-    const path = nextPath('Changed path');
-    if (code.startsWith('R')) {
-      files.push({ path: nextPath('Renamed path'), previousPath: path, status: 'renamed' });
-    } else {
-      files.push({ path, status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified' });
-    }
-  }
-  let addedLines = 0;
-  let deletedLines = 0;
-  const rows = numstat.split('\0').values();
-  for (const row of rows) {
-    if (row === '') continue;
-    const [added, deleted, ...path] = row.split('\t');
-    addedLines += added === '-' ? 0 : Number(added);
-    deletedLines += deleted === '-' ? 0 : Number(deleted);
-    if (path.join('\t') === '') {
-      rows.next();
-      rows.next();
-    }
-  }
-  return { files, addedLines, deletedLines };
-}
-
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
@@ -4079,19 +4060,11 @@ async function assessWorkLanding(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
-  const [diffStats, { policy }] = await Promise.all([
-    collectLandingDiffStats(worktreeRoot, patch.baseSha, patch.headSha),
-    repository(args, worktreeRoot).then((repo) => resolvePolicy(args, repo)),
-  ]);
-  const protectedPathHits = diffStats.files
-    .flatMap(({ path, previousPath }) => previousPath === undefined ? [path] : [path, previousPath])
-    .filter((path) => policy.protectedPaths.some((rule) => matchesProtectedPath(rule, join(worktreeRoot, path), worktreeRoot)));
-  const riskVerdict = assessLandingRiskFromDiff({
-    changedFiles: diffStats.files,
-    addedLines: diffStats.addedLines,
-    deletedLines: diffStats.deletedLines,
-    protectedPathHits,
-    gateLoosening: patch.gateLoosening,
+  const riskVerdict = await assessPatchRisk({
+    worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha, gateLoosening: patch.gateLoosening,
+    protectedPaths: repository(args, worktreeRoot)
+      .then((repo) => resolvePolicy(args, repo))
+      .then(({ policy }) => policy.protectedPaths),
   });
   return { patch, impact, riskVerdict };
 }
@@ -6244,8 +6217,11 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (resolved === undefined) throw new Error(`Unknown command: ${command}. Run: svega help --all`);
     const { canonical, invokedAs } = resolved;
     const definition = commands[canonical];
-    const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
+    let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
+    if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
+      options = { ...globalOptions };
+    }
     if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
       delete options.input;
     }
