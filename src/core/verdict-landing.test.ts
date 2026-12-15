@@ -975,14 +975,15 @@ test('pins the head for auto-merge and distinguishes pending auto-merge from que
           state: 'OPEN', baseRefName: 'trunk', headRefOid: evaluatedRefs.head, mergeQueueEntry: null,
         } } } }) };
       }
-      if (args[0] !== 'pr' || args[1] !== 'view' || args[2] !== '42' || args[3] !== '--json' ||
+      if (args.length !== 5 || args[0] !== 'pr' || args[1] !== 'view' || args[2] !== '42' || args[3] !== '--json' ||
           !['state,mergedAt,baseRefName,headRefOid,baseRefOid', 'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest']
             .includes(args[4] ?? '')) throw new Error(`unexpected gh ${args.join(' ')}`);
       const preflight = args.at(-1)?.endsWith('baseRefOid');
       return { stdout: JSON.stringify({
         state: preflight ? 'OPEN' : state, baseRefName: 'trunk',
         headRefOid: evaluatedRefs.head, baseRefOid: evaluatedRefs.trunk,
-        mergedAt: state === 'MERGED' ? '2026-10-01T12:01:00Z' : null, mergeCommit: { oid: 'd'.repeat(40) },
+        mergedAt: !preflight && state === 'MERGED' ? '2026-10-01T12:01:00Z' : null,
+        mergeCommit: { oid: 'd'.repeat(40) },
         autoMergeRequest,
       }) };
     };
@@ -1109,11 +1110,27 @@ test('pins the assessed head and refuses a remote change after trunk impact eval
     [input.headRef, 'new-base', 'blocked'],
   ]) {
     const merges: string[][] = [];
-    const executor: LandingExecutor = async (_command, args) => {
-      if (args[0] === 'repo') return { stdout: '{"defaultBranchRef":{"name":"main"}}' };
-      if (args[1] === 'merge') {
+    const executor: LandingExecutor = async (command, args) => {
+      assert.equal(command, 'gh');
+      const requiredCi = requiredCiFixture(args, {
+        repo: 'owner/repo', branch: 'main', trunk: input.trunkRef, head: input.headRef,
+      });
+      if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+      if (args.join(' ') === 'repo view --json defaultBranchRef,nameWithOwner,url') {
+        return { stdout: JSON.stringify({
+          defaultBranchRef: { name: 'main', target: { oid: baseRefOid } }, nameWithOwner: 'owner/repo',
+          url: 'https://github.com/owner/repo',
+        }) };
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--match-head-commit', input.headRef]);
         merges.push([...args]);
         return { stdout: '' };
+      }
+      if (args[0] !== 'pr' || args[1] !== 'view' || args[2] !== '42' || args[3] !== '--json' ||
+          args[4] !== 'state,mergedAt,baseRefName,headRefOid,baseRefOid' &&
+          args[4] !== 'state,mergedAt,baseRefName,headRefOid,mergeCommit') {
+        throw new Error(`unexpected gh ${args.join(' ')}`);
       }
       return { stdout: JSON.stringify({
         baseRefName: 'main', headRefOid, baseRefOid, mergeCommit: { oid: 'd'.repeat(40) },
