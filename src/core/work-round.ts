@@ -99,6 +99,49 @@ function firstAdmission(ready: readonly ReadyDecision[], candidates: readonly Ra
   return null;
 }
 
+function queuedScopeCandidate(candidate: StageCandidate, ledger: readonly RoundLedger[]): ReadyCandidate {
+  const entry = ledger.find((row) => row.id === candidate.id);
+  if (!entry) throw new Error(`Round queued work ${candidate.id} has no ledger entry`);
+  return {
+    id: candidate.id,
+    dependsOn: [],
+    ownedPaths: entry.ownedPaths,
+    approved: true,
+    ...(entry.features === undefined ? {} : { features: entry.features }),
+    ...(entry.resources === undefined ? {} : { resources: entry.resources }),
+  };
+}
+
+function admitQueuedWork(
+  free: StageSlots,
+  queued: readonly StageCandidate[],
+  ledger: readonly RoundLedger[],
+): readonly StageDecision[] {
+  const queuedIds = new Set(queued.map(({ id }) => id));
+  const scopeLedger: LedgerWork[] = ledger.filter((entry) => entry.state !== 'done' && !queuedIds.has(entry.id));
+  const remaining: Record<WorkStageSlot, number> = { ...free };
+  const decisions: StageDecision[] = [];
+  for (const candidate of queued) {
+    const capacityDecision = pickStageStarts(remaining, [candidate])[0];
+    if (capacityDecision?.decision !== 'start') {
+      decisions.push({ id: candidate.id, stage: candidate.stage, decision: 'wait' });
+      continue;
+    }
+    const projected = queuedScopeCandidate(candidate, ledger);
+    const scopeDecision = selectReadyWorkForSlots([projected], scopeLedger, 1)[0];
+    if (scopeDecision?.reason !== 'ready') {
+      decisions.push({ id: candidate.id, stage: candidate.stage, decision: 'wait' });
+      continue;
+    }
+    remaining[candidate.stage] -= 1;
+    const entry = ledger.find((row) => row.id === candidate.id);
+    if (!entry) throw new Error(`Round queued work ${candidate.id} has no ledger entry`);
+    scopeLedger.push({ ...entry, state: 'running' });
+    decisions.push({ id: candidate.id, stage: candidate.stage, decision: 'start' });
+  }
+  return decisions;
+}
+
 export function planWorkRound(input: RoundInput): WorkRoundPlan {
   validateInput(input);
   const occupants: readonly StageOccupant[] = input.ledger
@@ -109,7 +152,7 @@ export function planWorkRound(input: RoundInput): WorkRoundPlan {
   const candidates = [...input.candidates].sort(compareRank);
   const queued = [...input.queued].sort(compareRank);
   const ready = selectReadyWorkForSlots(candidates, input.ledger, free.implement);
-  const stageDecisions = pickStageStarts(free, queued);
+  const stageDecisions = admitQueuedWork(free, queued, input.ledger);
   return {
     free,
     ready,

@@ -110,6 +110,90 @@ test('starts queued checks within stage capacity and leaves excess checks waitin
   assert.equal(result.first?.id, 'a');
 });
 
+test('skips queued work that conflicts with running work and admits a later disjoint row', () => {
+  const queued = [
+    { id: 'b', stage: 'full-check' as const, priority: 1, queuedAt: 1 },
+    { id: 'c', stage: 'review' as const, priority: 2, queuedAt: 1 },
+    { id: 'd', stage: 'full-check' as const, priority: 3, queuedAt: 1 },
+  ];
+  const ledger: RoundLedger[] = [
+    { ...ledgerWork('active', 'running', 'implement', ['src/shared']), features: ['shared'], resources: ['shared'] },
+    { ...ledgerWork('b', 'waiting-pr', 'full-check', ['src/shared/file.ts']), resources: ['shared'] },
+    { ...ledgerWork('c', 'waiting-pr', 'review', ['src/c.ts']), features: ['shared'] },
+    ledgerWork('d', 'waiting-pr', 'full-check', ['src/d.ts']),
+  ];
+  const result = planWorkRound(input({ queued, ledger }));
+  assert.deepEqual(stages(result.stages), [
+    ['b', 'full-check', 'wait'], ['c', 'review', 'wait'], ['d', 'full-check', 'start'],
+  ]);
+});
+
+test('earlier admitted queued work reserves its scope across stages', () => {
+  const queued = [
+    { id: 'first', stage: 'full-check' as const, priority: 1, queuedAt: 1 },
+    { id: 'second', stage: 'review' as const, priority: 2, queuedAt: 1 },
+    { id: 'disjoint', stage: 'review' as const, priority: 3, queuedAt: 1 },
+  ];
+  const ledger: RoundLedger[] = [
+    ledgerWork('first', 'waiting-pr', 'full-check', ['src/a']),
+    ledgerWork('second', 'waiting-pr', 'review', ['src/a/child']),
+    ledgerWork('disjoint', 'waiting-pr', 'review', ['lib/disjoint']),
+  ];
+  const result = planWorkRound(input({ queued, ledger }));
+  assert.deepEqual(stages(result.stages), [
+    ['first', 'full-check', 'start'], ['second', 'review', 'wait'], ['disjoint', 'review', 'start'],
+  ]);
+});
+
+test('non-queued held and waiting PR rows reserve scope while disjoint stages proceed', () => {
+  const queued = [
+    { id: 'held-conflict', stage: 'review' as const, priority: 1, queuedAt: 1 },
+    { id: 'pr-conflict', stage: 'full-check' as const, priority: 2, queuedAt: 1 },
+    { id: 'clear', stage: 'review' as const, priority: 3, queuedAt: 1 },
+  ];
+  const ledger: RoundLedger[] = [
+    ledgerWork('held', 'held', 'design', ['src/held']),
+    { ...ledgerWork('pr', 'waiting-pr', 'implement', ['src/pr.ts']), features: ['busy'] },
+    ledgerWork('held-conflict', 'waiting-pr', 'review', ['src/held/child']),
+    { ...ledgerWork('pr-conflict', 'waiting-pr', 'full-check', ['src/elsewhere']), features: ['busy'] },
+    ledgerWork('clear', 'waiting-pr', 'review', ['docs/clear']),
+  ];
+  const result = planWorkRound(input({ queued, ledger }));
+  assert.deepEqual(stages(result.stages), [
+    ['held-conflict', 'review', 'wait'], ['pr-conflict', 'full-check', 'wait'], ['clear', 'review', 'start'],
+  ]);
+});
+
+test('a queued row without a stage slot cannot reserve scope from a lower ranked row', () => {
+  const queued = [
+    { id: 'no-slot', stage: 'full-check' as const, priority: 1, queuedAt: 1 },
+    { id: 'available', stage: 'review' as const, priority: 2, queuedAt: 1 },
+  ];
+  const ledger: RoundLedger[] = [
+    ledgerWork('no-slot', 'waiting-pr', 'full-check', ['src/same']),
+    ledgerWork('available', 'waiting-pr', 'review', ['src/same']),
+  ];
+  const result = planWorkRound(input({ capacity: { ...CAPACITY, 'full-check': 0 }, queued, ledger }));
+  assert.deepEqual(stages(result.stages), [
+    ['no-slot', 'full-check', 'wait'], ['available', 'review', 'start'],
+  ]);
+});
+
+test('queued admission is stable under input permutations and leaves inputs frozen', () => {
+  const queued = Object.freeze([
+    Object.freeze({ id: 'z', stage: 'review' as const, priority: 1, queuedAt: 1 }),
+    Object.freeze({ id: 'a', stage: 'review' as const, priority: 1, queuedAt: 1 }),
+    Object.freeze({ id: 'later', stage: 'full-check' as const, priority: 2, queuedAt: 1 }),
+  ]);
+  const ledger = Object.freeze(queued.map(({ id, stage }) => ledgerWork(id, 'waiting-pr', stage)));
+  const forward = planWorkRound(input({ queued, ledger }));
+  const reverse = planWorkRound(input({ queued: [...queued].reverse(), ledger: [...ledger].reverse() }));
+  assert.deepEqual(stages(forward.stages), [['a', 'review', 'start'], ['z', 'review', 'wait'], ['later', 'full-check', 'start']]);
+  assert.deepEqual(reverse.stages, forward.stages);
+  assert.deepEqual(queued.map(({ id }) => id), ['z', 'a', 'later']);
+  assert.deepEqual(ledger.map(({ id }) => id), ['z', 'a', 'later']);
+});
+
 test('selects the first admission globally across stages', () => {
   const queued = [{ id: 'pr', stage: 'review' as const, priority: 1, queuedAt: 20 }];
   const result = planWorkRound(input({
