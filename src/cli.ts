@@ -49,7 +49,8 @@ import { promotePolicyPack } from './core/pack-promote.js';
 import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
-import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
+import { evaluatePostMergeWatch } from './core/post-merge-watch.js';
+import { readCheckRuns, readLanding } from './cli-post-merge.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
@@ -2926,24 +2927,6 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
 }
 
-function parseCheckRun(value: unknown): PostMergeCheckRun {
-  if (!isRecord(value) || typeof value.name !== 'string') throw new Error('GitHub returned a malformed check run');
-  const { name, status, conclusion } = value;
-  return {
-    name,
-    status: status === 'completed' || status === 'in_progress' ? status : 'queued',
-    conclusion: typeof conclusion === 'string' ? conclusion : null,
-  };
-}
-
-function parseCheckRunPages(stdout: string): PostMergeCheckRun[] {
-  return stdout.split('\n').filter((line) => line.trim() !== '').flatMap((line) => {
-    const page: unknown = JSON.parse(line);
-    if (!Array.isArray(page)) throw new Error('GitHub returned a malformed check run page');
-    return page.map(parseCheckRun);
-  });
-}
-
 async function watchPostMerge(args: Invocation): Promise<number> {
   const prNumber = integer(required(args.positionals[1], 'PR number'), 'PR number', 1);
   const expectedChecks = args.list('expected-check');
@@ -2953,29 +2936,32 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const cwd = await repoRoot(args.cwd);
   const executor = makeGhExecutor(args.env);
   const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
-  const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'state,mergeCommit,baseRefName'));
-  if (!isRecord(pr) || typeof pr.state !== 'string') throw new Error('GitHub returned a malformed pull request');
-  const mergeCommitSha = isRecord(pr.mergeCommit) ? pr.mergeCommit.oid : undefined;
-  if (pr.state !== 'MERGED' || typeof mergeCommitSha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(mergeCommitSha)) {
-    const summary = `PR #${prNumber} is not merged yet (state: ${pr.state}).`;
+  const landing = await readLanding(gh, prNumber);
+  if (landing.kind === 'open') {
+    const summary = `PR #${prNumber} is not merged yet (state: ${landing.state}).`;
     args.print({ prNumber, status: 'pending', summary }, summary);
-    return 0;
+    return 2;
   }
-  const { baseRefName: branch } = pr;
-  if (typeof branch !== 'string') throw new Error('GitHub returned a pull request without a base branch');
-  const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
-  if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string') throw new Error('GitHub returned a repository without a name');
-  const checks = parseCheckRunPages(await gh(
-    'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${mergeCommitSha}/check-runs`, '--jq', '[.check_runs[] | {name, status, conclusion}]',
-  ));
+  if (landing.kind === 'unknown' || landing.branch === undefined) {
+    const summary = `PR #${prNumber} landing state could not be verified.`;
+    args.print({ prNumber, status: 'pending', summary }, summary);
+    return 2;
+  }
+  const { mergeCommitSha, branch } = landing;
+  const { checks, problems } = await readCheckRuns(gh, mergeCommitSha);
   const verdict = evaluatePostMergeWatch({
-    mergeCommitSha, prNumber, branch, checks,
+    mergeCommitSha, prNumber, branch, checks: problems.length === 0 ? checks : [],
     ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
     ...(releaseChecks.length > 0 ? { releaseChecks } : {}),
   });
-  const revert = verdict.revertCommand === undefined ? '' : `\nRevert: ${verdict.revertCommand.join(' ')}`;
-  args.print({ prNumber, mergeCommitSha, branch, verdict }, `${verdict.summary}${revert}`);
-  return verdict.status === 'revert-recommended' || verdict.status === 'investigate-release' ? 1 : 0;
+  const reportedVerdict = problems.length === 0 ? verdict : {
+    ...verdict,
+    status: 'pending' as const,
+    summary: `PR #${prNumber} on ${branch}: check lookup incomplete; verify GitHub access and check again.`,
+  };
+  const revert = reportedVerdict.revertCommand === undefined ? '' : `\nRevert: ${reportedVerdict.revertCommand.join(' ')}`;
+  args.print({ prNumber, mergeCommitSha, branch, verdict: reportedVerdict }, `${reportedVerdict.summary}${revert}`);
+  return reportedVerdict.status === 'healthy' ? 0 : reportedVerdict.status === 'pending' ? 2 : 1;
 }
 
 function exportRuleset(args: Invocation): number {
