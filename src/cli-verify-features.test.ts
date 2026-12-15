@@ -268,3 +268,92 @@ test('rejects an invalid signature, untrusted driver, and same-PR bug without be
   assert.equal((await spawns(value.spawnLog)).length, 0);
   assert.equal(await hasReceipt(options), false);
 });
+
+async function samePrBugFixture(
+  mode: 'missing-candidate-artifact' | 'different-base-failure' | 'baseline-teardown-failure' | 'matching-baseline',
+) {
+  const value = await fixture();
+  await checkout(value.root, 'reviewed-topic');
+  const script = join(value.parent, `same-pr-bug-${mode}.mjs`);
+  const omitFixedArtifact = mode === 'missing-candidate-artifact';
+  const differentBaseFailure = mode === 'different-base-failure';
+  await writeFile(script, [
+    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    'const [log, action] = process.argv.slice(2);',
+    "const state = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'src', 'app.txt'), 'utf8').trim();",
+    "if (action === 'teardown') process.exit(state === 'broken' ? 7 : 0);",
+    "appendFileSync(log, JSON.stringify({ state }) + '\\n');",
+    `const observedState = state === 'broken' && ${differentBaseFailure ? 'true' : 'false'} ? 'different' : state;`,
+    "writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state: observedState, extra: true }));",
+    `if (!(state === 'fixed' && ${omitFixedArtifact ? 'true' : 'false'})) writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), 'screen: ' + state);`,
+    "process.exit(state === 'fixed' ? 0 : 1);",
+  ].join('\n'));
+  const driver: Driver = {
+    ...value.driver,
+    exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)}`,
+    ...(mode === 'baseline-teardown-failure'
+      ? { teardown: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)} teardown` }
+      : {}),
+    envTemplate: {
+      SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed"}',
+      SVEGA_BEFORE_JSON: '{"extra":true,"state":"broken"}',
+    },
+  };
+  const options = { ...value.options, drivers: [driver] };
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record, [workItem(value.root, record), bugItem(value.root, record.baseSha)]);
+  return { value, options, record, input };
+}
+
+test('same-PR bug refuses a candidate missing a required artifact after one launch', async () => {
+  const { value, options, input, record } = await samePrBugFixture('missing-candidate-artifact');
+  const result = await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  assert.equal(result.valid, false);
+  assert.match(result.reasons.join('\n'), /Required artifact is absent: screen\.txt/);
+  assert.equal(result.receiptPath, undefined);
+  assert.equal((await spawns(value.spawnLog)).length, 1);
+  assert.deepEqual((await spawns(value.spawnLog)).map(({ state }) => state), ['fixed']);
+  assert.equal(await hasReceipt(options), false);
+  assert.equal(record.prRef, 'work:task-599');
+});
+
+test('same-PR bug refuses a baseline failure that differs from its approved observation', async () => {
+  const { value, options, input } = await samePrBugFixture('different-base-failure');
+  const result = await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  assert.equal(result.valid, false);
+  assert.match(result.reasons.join('\n'), /Observed JSON does not match the approved before observation/);
+  assert.equal(result.receiptPath, undefined);
+  assert.equal((await spawns(value.spawnLog)).length, 2);
+  assert.deepEqual((await spawns(value.spawnLog)).map(({ state }) => state), ['fixed', 'broken']);
+  assert.equal(await hasReceipt(options), false);
+});
+
+test('same-PR bug refuses a matching baseline failure when baseline teardown exits 7', async () => {
+  const { value, options, input } = await samePrBugFixture('baseline-teardown-failure');
+  const result = await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  assert.equal(result.valid, false);
+  assert.match(result.reasons.join('\n'), /Teardown exited with 7/);
+  assert.equal(result.receiptPath, undefined);
+  assert.equal((await spawns(value.spawnLog)).length, 2);
+  assert.deepEqual((await spawns(value.spawnLog)).map(({ state }) => state), ['fixed', 'broken']);
+  assert.equal(await hasReceipt(options), false);
+});
+
+test('same-PR bug issues a receipt when the signed approved baseline failure matches and cleanup succeeds', async () => {
+  const { value, options, input } = await samePrBugFixture('matching-baseline');
+  const result = await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  assert.equal(result.valid, true, result.reasons.join('\n'));
+  assert.ok(result.receiptPath);
+  assert.deepEqual((await spawns(value.spawnLog)).map(({ state }) => state), ['fixed', 'broken']);
+  assert.equal((await spawns(value.spawnLog)).length, 2);
+  const bundle = JSON.parse(await readFile(result.receiptPath, 'utf8')) as {
+    readonly observations: readonly { readonly observed: string; readonly before?: { readonly observed: string } }[];
+  };
+  const observation = bundle.observations[0];
+  assert.ok(observation);
+  assert.ok(observation.before);
+  const directory = join(options.cacheRoot, 'verified-candidates', options.headSha);
+  assert.equal(await readFile(join(directory, observation.observed), 'utf8'), '{"extra":true,"state":"fixed"}');
+  assert.equal(await readFile(join(directory, observation.before.observed), 'utf8'), '{"extra":true,"state":"broken"}');
+});
