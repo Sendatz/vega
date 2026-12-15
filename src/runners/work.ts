@@ -333,6 +333,15 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   if (testResult !== undefined && testResult.status !== 'pass') {
     const firstLine = testResult.stderr.trim().split('\n')[0];
     failing.push(`test:${testResult.mode}${firstLine ? ` (${firstLine})` : ` (exit ${testResult.exitCode})`}`);
+  } else if (testResult !== undefined) {
+    const mode = options.testModeName ?? testResult.mode;
+    if (options.testModeName !== undefined && testResult.mode !== options.testModeName) {
+      failing.push(`test:${mode} (ran mode ${testResult.mode})`);
+    } else if (testResult.exitCode !== 0) {
+      failing.push(`test:${mode} (exit ${testResult.exitCode})`);
+    } else if (testResult.execution?.status !== 'success') {
+      failing.push(`test:${mode} (execution ${testResult.execution?.status ?? 'missing'})`);
+    }
   }
   if (reproResult !== undefined) {
     if (reproResult.timedOut) {

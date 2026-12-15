@@ -48,35 +48,40 @@ test('P1 a successful execution is recorded on the proof unchanged', async () =>
   assert.equal(outcome.proof.summary, 'policy:pass, test:unit:pass');
 });
 
-test('P2 an unknown execution is recorded and the verdict stays pass', async () => {
+test('P2 an unknown execution fails with one message and no proof', async () => {
   const outcome = await gate(result({ execution: tap('unknown') }));
-  assert.equal(outcome.passed, true);
-  if (!outcome.passed) return;
-  assert.deepEqual(outcome.proof.testExecution, tap('unknown'));
-  assert.equal(outcome.proof.summary, 'policy:pass, test:unit:pass');
+  assert.equal(outcome.passed, false);
+  if (outcome.passed) return;
+  assert.deepEqual(outcome.failure.failing, ['test:unit (execution unknown)']);
 });
 
-test('P3 a not-run execution is recorded and the verdict stays pass', async () => {
+test('P3 a not-run execution fails with one message and no proof', async () => {
   const execution: TestExecutionEvidence = { status: 'not-run', format: 'tap', total: 0, passed: 0, failed: 0, skipped: 0, cancelled: 0 };
   const outcome = await gate(result({ execution }));
-  assert.equal(outcome.passed, true);
-  if (!outcome.passed) return;
-  assert.deepEqual(outcome.proof.testExecution, execution);
+  assert.equal(outcome.passed, false);
+  if (outcome.passed) return;
+  assert.deepEqual(outcome.failure.failing, ['test:unit (execution not-run)']);
 });
 
-test('P4 a result without execution adds no testExecution key', async () => {
+test('P4 a result without execution fails with one message and no proof', async () => {
   const outcome = await gate(result({}));
-  assert.equal(outcome.passed, true);
-  if (!outcome.passed) return;
-  assert.equal('testExecution' in outcome.proof, false);
-  assert.equal(outcome.proof.testMode, 'unit');
+  assert.equal(outcome.passed, false);
+  if (outcome.passed) return;
+  assert.deepEqual(outcome.failure.failing, ['test:unit (execution missing)']);
 });
 
-test('P5 evidence without counts is not padded or defaulted', async () => {
-  const outcome = await gate(result({ execution: { status: 'unknown' } }));
+test('P5 successful evidence without counts is not padded or defaulted', async () => {
+  const outcome = await gate(result({ execution: { status: 'success' } }));
   assert.equal(outcome.passed, true);
   if (!outcome.passed) return;
-  assert.deepEqual(outcome.proof.testExecution, { status: 'unknown' });
+  assert.deepEqual(outcome.proof.testExecution, { status: 'success' });
+});
+
+test('P5 unknown evidence without counts is rejected', async () => {
+  const outcome = await gate(result({ execution: { status: 'unknown' } }));
+  assert.equal(outcome.passed, false);
+  if (outcome.passed) return;
+  assert.deepEqual(outcome.failure.failing, ['test:unit (execution unknown)']);
 });
 
 test('P6 a failing test still fails with the same message and no proof', async () => {
@@ -95,12 +100,11 @@ test('P7 without a test option the proof has neither testMode nor testExecution'
   assert.equal('testExecution' in outcome.proof, false);
 });
 
-test('P8 other result fields are not copied into the proof', async () => {
+test('P8 mismatched mode is rejected before proof fields are copied', async () => {
   const outcome = await gate(result({ execution: tap('success'), mode: 'integration' }));
-  assert.equal(outcome.passed, true);
-  if (!outcome.passed) return;
-  assert.equal(outcome.proof.testMode, 'unit');
-  assert.deepEqual(Object.keys(outcome.proof).filter((key) => key.startsWith('test')), ['testMode', 'testExecution']);
+  assert.equal(outcome.passed, false);
+  if (outcome.passed) return;
+  assert.deepEqual(outcome.failure.failing, ['test:unit (ran mode integration)']);
 });
 
 test('P9 the evidence keeps the key order the runner gave', async () => {
