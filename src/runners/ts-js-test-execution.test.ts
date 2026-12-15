@@ -47,3 +47,55 @@ test('J4 a refused isolated run is not-run', async (t) => {
   assert.equal(result.status, 'error');
   assert.deepEqual(result.execution, { status: 'not-run' });
 });
+
+const PASSING_TAP = 'TAP version 13\n# Subtest: adds\nok 1 - adds\n  ---\n  duration_ms: 0.5\n  ...\n1..1\n# tests 1\n# suites 0\n'
+  + '# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.5\n';
+
+function runnerStub(worktreeRoot: string, body: string): void {
+  mkdirSync(join(worktreeRoot, 'node_modules', 'jest', 'bin'), { recursive: true });
+  writeFileSync(join(worktreeRoot, 'node_modules', 'jest', 'package.json'), '{"name":"jest","version":"0.0.0"}\n');
+  writeFileSync(join(worktreeRoot, 'node_modules', 'jest', 'bin', 'jest.js'), body);
+}
+
+async function withPath<T>(path: string, run: () => Promise<T>): Promise<T> {
+  const saved = process.env.PATH;
+  process.env.PATH = path;
+  try {
+    return await run();
+  } finally {
+    if (saved === undefined) delete process.env.PATH;
+    else process.env.PATH = saved;
+  }
+}
+
+test('J5 a test runner that cannot be launched is not-run, not a test failure', async (t) => {
+  const paths = await fixture(t, {});
+  writeFileSync(join(paths.worktreeRoot, 'package.json'), '{"type":"module","scripts":{"test":"node --test"}}\n');
+  const emptyBin = join(paths.worktreeRoot, '..', 'empty-bin');
+  mkdirSync(emptyBin);
+  const result = await withPath(emptyBin, () => runTsJsTest({ ...paths, mode: 'unit', packageManager: 'npm' }));
+  assert.equal(result.tool, 'generic-test');
+  assert.equal(result.status, 'error');
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.execution, { status: 'not-run' });
+});
+
+test('J6 a launched runner that reports a pass but exits non-zero is failure', async (t) => {
+  const paths = await fixture(t, {});
+  runnerStub(paths.worktreeRoot, `process.stdout.write(${JSON.stringify(PASSING_TAP)}); process.exitCode = 3;\n`);
+  const result = await runTsJsTest({ ...paths, mode: 'unit' });
+  assert.equal(result.tool, 'jest');
+  assert.equal(result.status, 'fail');
+  assert.equal(result.exitCode, 3);
+  assert.deepEqual(result.execution, { status: 'failure', format: 'tap', total: 1, passed: 1, failed: 0, skipped: 0, cancelled: 0 });
+});
+
+test('J7 a launched runner that prints nothing and exits 1 is failure, not not-run', async (t) => {
+  const paths = await fixture(t, {});
+  runnerStub(paths.worktreeRoot, 'process.exitCode = 1;\n');
+  const result = await runTsJsTest({ ...paths, mode: 'unit' });
+  assert.equal(result.tool, 'jest');
+  assert.equal(result.status, 'fail');
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.execution, { status: 'failure' });
+});
