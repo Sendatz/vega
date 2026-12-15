@@ -141,6 +141,34 @@ test('short repeated summaries in a file name do not prove tests and do not hide
   assert.equal(classify('aaa.cjs', repeated).status, 'success');
 });
 
+test('a full summary inside an unused short file name does not prove the selected multiline file ran tests', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const onePassingSummary = summary(1);
+  const short = ['middle (2ms)', ...onePassingSummary, 'last'].join('\n');
+  const full = ['x (1ms)', ...onePassingSummary, `✔ ${short}`].join('\n');
+  await writeFile(join(root, short), '');
+  await writeFile(join(root, full), '');
+
+  for (const color of ['0', '1']) {
+    const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color, HOME: root };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', full],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    const result = classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { root, cwd: root } });
+    assert.deepEqual([result.status, result.passed], ['unknown', 1], stdout);
+    const truncated = stdout.replace(/(?:\x1b\[34m)?ℹ duration_ms [^\n]*(?:\x1b\[39m)?\n$/, '');
+    assert.notEqual(truncated, stdout);
+    const partial = classifyTestExecution({ exitCode: status, stdout: truncated, stderr, workspace: { root, cwd: root } });
+    assert.deepEqual([partial.status, partial.passed], ['unknown', 1], truncated);
+  }
+});
+
 test('multiple summaries refuse uncertain loads and bound distinct crossing lookups', () => {
   const refusing: NamesFile = (_name, whenExhausted = true) => whenExhausted;
   const uncertain = fold(['✔ head', ...summary(1), 'tail (2ms)', ...summary(1)], refusing);

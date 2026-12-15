@@ -4,6 +4,7 @@ import { possibleSplitLoads, unresolvedLoadLimits } from './possible-split-loads
 import { specPassingPoint } from './report-points.js';
 import { SPEC_POINT_LINE, printedSpecName, specCloserIndexes, summarizedPoints, surplusPointLines } from './spec-shape.js';
 import { crossingSpans, spanContext, spanName, type SpecSpan } from './spec-span-candidates.js';
+import { relevantSpans, type SpecPointKind } from './spec-span-relevance.js';
 import { specRuns, specSummaryBlocks } from './spec-summary-blocks.js';
 
 type ReportLines = ReturnType<typeof splitReportLines>;
@@ -100,6 +101,21 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
       break;
     }
     let refused = false;
+    const final = runs.blocks.at(-1);
+    if (final !== undefined) {
+      const before = foldSplitLabels(view, source, namesFile, { left: 0, spent: new Set(budget.spent) }, loads.size > 0);
+      const kinds = pointKinds(view, source, namesFile, runs.closers, covered, new Set([...loads, ...before.fileLoads]));
+      const relevance = final.framed ? context : {
+        ...context,
+        runs: {
+          ...runs,
+          blocks: runs.blocks.map((block, position) => position === runs.blocks.length - 1 ? { ...block, framed: true } : block),
+        },
+      };
+      const outcome = search(relevantSpans(relevance, kinds, before.loadLimits));
+      if (outcome === 'found') continue;
+      refused = outcome === 'refused';
+    }
     if (runs.deficit.some(Boolean)) {
       const outcome = explain(runs.deficit);
       if (outcome === 'found') continue;
@@ -115,6 +131,23 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
     fileLoads: new Set([...rest.fileLoads, ...loads]),
     loadLimits: unproven ? folded.map(() => Number.MAX_SAFE_INTEGER) : rest.loadLimits,
   };
+}
+
+function pointKinds(
+  view: readonly string[],
+  source: ReportLines,
+  namesFile: NamesFile,
+  closers: ReadonlySet<number>,
+  covered: readonly boolean[],
+  loads: ReadonlySet<number>,
+): (SpecPointKind | undefined)[] {
+  const last = specSummaryBlocks(view).at(-1)?.index ?? 0;
+  return view.map((line, index) => {
+    if (loads.has(index)) return 'load';
+    if (index >= last || covered[index] === true || closers.has(index) || !/^\s*✔ /.test(line)) return undefined;
+    const point = specPassingPoint(view, index, namesFile, source.lines[index] ?? '');
+    return point === 'test' ? 'test' : point === 'file-load' ? 'load' : undefined;
+  });
 }
 
 function lookUpShortRecords(lines: readonly string[], source: ReportLines, namesFile: NamesFile): void {
