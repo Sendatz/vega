@@ -1,6 +1,7 @@
 import type { PostMergeCheckRun } from './core/post-merge-watch.js';
+import { readAllocationEvidence, type Gh } from './post-merge-allocation.js';
 
-export type Gh = (...ghArgs: string[]) => Promise<string>;
+export type { Gh } from './post-merge-allocation.js';
 
 export type Landing =
   | { readonly kind: 'open'; readonly state: 'OPEN' | 'CLOSED' }
@@ -12,7 +13,21 @@ export type Landing =
       readonly changedFiles: number | undefined;
     };
 
-const REPOSITORY = /^[a-z0-9]+(?:[-_][a-z0-9]+)*\/(?!\.{1,2}$)[a-z0-9._-]+$/i;
+const REPOSITORY = /^[a-z0-9]+(?:[-_][a-z0-9]+)*\/(?!\.{1,2}(?![\s\S]))[a-z0-9._-]+(?![\s\S])/i;
+
+interface CheckRunPage {
+  readonly totalCount: number;
+  readonly runs: readonly ParsedCheckRun[];
+}
+
+interface ParsedCheckRun {
+  readonly id: number;
+  readonly headSha: string;
+  readonly name: string;
+  readonly status: PostMergeCheckRun['status'];
+  readonly conclusion: string | null;
+  readonly detailsUrl: unknown;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -25,6 +40,51 @@ function commitSha(value: unknown): string | undefined {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function parseCheckRun(value: unknown, sha: string): ParsedCheckRun | undefined {
+  if (!isRecord(value) || typeof value.id !== 'number' || !Number.isSafeInteger(value.id) || value.id <= 0 ||
+    value.head_sha !== sha || typeof value.name !== 'string' || value.name.trim() === '' || value.name.trim() !== value.name ||
+    /[\u0000-\u001f\u007f]/.test(value.name) || typeof value.status !== 'string' ||
+    !(value.conclusion === null || typeof value.conclusion === 'string')) return undefined;
+
+  const status = value.status === 'waiting' || value.status === 'requested' || value.status === 'pending'
+    ? 'queued'
+    : value.status;
+  if (status !== 'queued' && status !== 'in_progress' && status !== 'completed') return undefined;
+  if (status !== 'completed' && value.conclusion !== null) return undefined;
+  return {
+    id: value.id, headSha: value.head_sha, name: value.name, status,
+    conclusion: value.conclusion, detailsUrl: value.details_url,
+  };
+}
+
+function parseCheckRunPages(stdout: string, sha: string): readonly ParsedCheckRun[] | undefined {
+  const pages: CheckRunPage[] = [];
+  for (const line of stdout.split(/\r?\n/).filter((part) => part.trim() !== '')) {
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (!isRecord(value) || typeof value.total_count !== 'number' || !Number.isSafeInteger(value.total_count) ||
+      value.total_count < 0 || !Array.isArray(value.check_runs)) return undefined;
+    const runs: ParsedCheckRun[] = [];
+    for (const item of value.check_runs) {
+      const parsed = parseCheckRun(item, sha);
+      if (parsed === undefined) return undefined;
+      runs.push(parsed);
+    }
+    pages.push({ totalCount: value.total_count, runs });
+  }
+
+  const first = pages[0];
+  if (first === undefined || pages.some((page) => page.totalCount !== first.totalCount)) return undefined;
+  const runs = pages.flatMap((page) => page.runs);
+  if (first.totalCount !== runs.length || new Set(runs.map((run) => run.id)).size !== runs.length ||
+    new Set(runs.map((run) => run.name)).size !== runs.length) return undefined;
+  return runs;
 }
 
 export async function readLanding(gh: Gh, prNumber: number): Promise<Landing> {
@@ -49,20 +109,34 @@ export async function readLanding(gh: Gh, prNumber: number): Promise<Landing> {
 }
 
 export async function readCheckRuns(
-  gh: Gh, mergeCommitSha: string, parsePages: (stdout: string) => readonly PostMergeCheckRun[],
+  gh: Gh, mergeCommitSha: string,
 ): Promise<{ readonly checks: readonly PostMergeCheckRun[]; readonly problems: string[] }> {
   try {
     const sha = commitSha(mergeCommitSha);
-    if (sha === undefined) throw new Error('Invalid merge commit');
+    if (sha === undefined) return { checks: [], problems: ['The merge commit identifier is invalid.'] };
     const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
     if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string' || !REPOSITORY.test(repo.nameWithOwner)) {
-      throw new Error('GitHub returned an invalid repository name');
+      return { checks: [], problems: ['GitHub returned an invalid repository name.'] };
     }
     const stdout = await gh(
-      'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${sha}/check-runs`,
-      '--jq', '[.check_runs[] | {name, status, conclusion}]',
+      'api', '--paginate', `repos/${repo.nameWithOwner}/commits/${sha}/check-runs?filter=latest&per_page=100`,
+      '--jq', '{total_count,check_runs:[.check_runs[] | {id,head_sha,name,status,conclusion,details_url}]}',
     );
-    return { checks: parsePages(stdout), problems: [] };
+    const runs = parseCheckRunPages(stdout, sha);
+    if (runs === undefined) return { checks: [], problems: ['GitHub returned malformed or ambiguous check-run pages.'] };
+    const checks: PostMergeCheckRun[] = [];
+    for (const run of runs) {
+      if (run.status === 'completed' && run.conclusion === 'cancelled' && typeof run.detailsUrl === 'string') {
+        const evidence = await readAllocationEvidence(gh, {
+          repository: repo.nameWithOwner, mergeCommitSha: sha, name: run.name,
+          checkRunId: run.id, detailsUrl: run.detailsUrl,
+        });
+        checks.push(evidence ?? { name: run.name, status: run.status, conclusion: run.conclusion });
+      } else {
+        checks.push({ name: run.name, status: run.status, conclusion: run.conclusion });
+      }
+    }
+    return { checks, problems: [] };
   } catch (error) {
     return { checks: [], problems: [`Could not read the check runs: ${errorText(error)}`] };
   }
