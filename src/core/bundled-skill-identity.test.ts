@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -122,4 +123,24 @@ test('missing skill directories and skills root return null', async (t) => {
   populate(root);
   rmSync(join(root, 'skills', BUNDLED_SKILLS[0]), { recursive: true });
   assert.equal(await measureBundledSkills(root), null);
+});
+
+test('unreadable skills root returns null when listing is denied', async (t) => {
+  const root = fixture(t);
+  populate(root);
+  const skillsRoot = join(root, 'skills');
+  chmodSync(skillsRoot, 0o111);
+  try {
+    let listingDenied = false;
+    try {
+      await readdir(skillsRoot);
+    } catch {
+      listingDenied = true;
+    }
+    const result = await measureBundledSkills(root);
+    if (listingDenied) assert.equal(result, null);
+    else assert.ok(result);
+  } finally {
+    chmodSync(skillsRoot, 0o755);
+  }
 });

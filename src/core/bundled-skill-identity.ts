@@ -11,6 +11,7 @@ export async function measureBundledSkills(packageRoot: string): Promise<{ reado
     const skillsRoot = join(root, 'skills');
     const skillsStat = await lstat(skillsRoot);
     if (!skillsStat.isDirectory()) return null;
+    await readdir(skillsRoot);
 
     const files: FileDigest[] = [];
     for (const skill of BUNDLED_SKILLS) {
