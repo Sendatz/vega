@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,7 +20,9 @@ async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1'): P
 }
 
 function writeBlob(repo: string, content: Buffer): string {
-  return execFileSync('git', ['hash-object', '-w', '--stdin', '--no-filters'], { cwd: repo, input: content, encoding: 'utf8' }).trim();
+  const path = join(repo, 'blob-fixture');
+  writeFileSync(path, content);
+  return execFileSync('git', ['hash-object', '-w', '--no-filters', '--', path], { cwd: repo, encoding: 'utf8' }).trim();
 }
 
 function record(object: string, content: Buffer): Buffer {

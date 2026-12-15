@@ -31,6 +31,7 @@ import {
   verifierKickoff,
 } from './work.js';
 import type { GateOutcome, ReproRun } from './work.js';
+import type { RequiredCiVerdict } from './required-ci.js';
 import type {
   GateProof,
   ReproProof,
@@ -448,7 +449,12 @@ test('stuckFindings, nextAction, computeWorkMetrics, and text formatters cover e
   assert.ok(!(nextGated.command ?? '').includes('--pass|'));
 
   assert.match(nextAction(verifiedBug, OFFLINE_EMPTY, ctx).command ?? '', /^gh pr create/);
-  assert.match(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, { ...ctx, landingAction: 'merge' }).command ?? '', /svega task merge task-1/);
+  assert.match(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, {
+    ...ctx,
+    landingAction: 'merge',
+    requiredCi: { status: 'passed', checks: [{ name: 'check', state: 'passed' }] },
+  }).command ?? '', /svega task merge task-1/);
+  assert.equal(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, { ...ctx, landingAction: 'merge' }).command, 'svega task check-merge task-1');
   assert.match(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, { ...ctx, landingAction: 'rebase-required' }).command ?? '', /git rebase main/);
   assert.equal(nextAction(markLandingPending(verifiedBug, 'queued', T4), OFFLINE_EMPTY, ctx).actor, 'none');
 
@@ -495,7 +501,38 @@ test('nextAction asks for a fresh review instead of a merge when no verdict appl
   assert.doesNotMatch(next.action, /merge/);
   assert.match(formatWorkNextText([next]), /fresh independent review/);
   assert.match(nextAction(verifiedBug, OFFLINE_EMPTY, { ...ctx, landingAction: 'blocked-no-verdict' }).command ?? '', /^gh pr create/);
-  assert.equal(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, ctx).command, 'svega task merge task-1');
+  assert.equal(nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, {
+    ...ctx,
+    landingAction: 'merge',
+    requiredCi: { status: 'none-required' },
+  }).command, 'svega task merge task-1');
+});
+
+test('nextAction fails closed for every negative required CI verdict', () => {
+  const { verifiedBug } = makeItemsByStage();
+  const verdicts: readonly (readonly [RequiredCiVerdict, RegExp])[] = [
+    [{ status: 'failed', checks: [{ name: 'unit', state: 'failed' }] }, /required checks failed: unit/],
+    [{ status: 'pending', checks: [{ name: 'build', state: 'pending' }] }, /required checks are pending: build/],
+    [{ status: 'missing', checks: [{ name: 'lint', state: 'missing' }] }, /required checks are unconfirmed: lint/],
+    [{ status: 'unproven', checks: [{ name: 'security', state: 'unproven' }] }, /required checks are unconfirmed: security/],
+    [{ status: 'list-unreadable', reason: 'required list unavailable' }, /required CI data is unreadable \(required list unavailable\)/],
+    [{ status: 'runs-unreadable', reason: 'run data unavailable' }, /required CI data is unreadable \(run data unavailable\)/],
+    [{ status: 'passed', checks: [] }, /required CI verdict is invalid/],
+    [{ status: 'passed', checks: [{ name: 'unit', state: 'pending' }] }, /required CI verdict is invalid/],
+    [{ status: 'passed', checks: new Array<{ readonly name: string; readonly state: 'passed' }>(1) }, /required CI verdict is invalid/],
+    [{ status: 'passed', checks: [{ name: 'unit', state: 'passed' }, { name: 'unit', state: 'passed' }] }, /required CI verdict is invalid/],
+    [{ status: 'none-required', checks: [{ name: 'unit', state: 'failed' }] } as unknown as RequiredCiVerdict, /required CI verdict is invalid/],
+    [{ status: 'green' } as unknown as RequiredCiVerdict, /required CI verdict is invalid/],
+  ];
+  for (const [requiredCi, expectedReason] of verdicts) {
+    const next = nextAction({ ...verifiedBug, pr: 42 }, OFFLINE_EMPTY, {
+      svegaRoot: '/opt/svega', landingAction: 'merge', requiredCi,
+    });
+    assert.equal(next.actor, 'none');
+    assert.equal(next.command, 'svega task check-merge task-1');
+    assert.match(next.action, expectedReason);
+    assert.doesNotMatch(next.action, /\{"/);
+  }
 });
 
 test('nextAction points a pinned-trunk fresh review at the latest PR base, not the recorded commit', () => {
