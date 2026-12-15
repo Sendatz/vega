@@ -6243,19 +6243,19 @@ function isPlanNextTaskSubcommand(args: readonly string[], options: ParseArgsOpt
   }
 }
 
-function validatePlanNextTaskUsage(args: readonly string[], options: ParseArgsOptionsConfig, hasSeparator: boolean): void {
-  try {
-    const parsed = parseArgs({ args, options, strict: false, allowPositionals: true, tokens: true });
-    if (parsed.values.help === true) return;
-    const valid = !hasSeparator
-      && parsed.positionals.length === 1
-      && parsed.positionals[0] === 'plan-next'
-      && parsed.tokens.length === 2
-      && parsed.tokens.some((token) => token.kind === 'option' && token.name === 'json' && token.rawName === '--json')
-      && parsed.tokens.some((token) => token.kind === 'positional' && token.value === 'plan-next');
-    if (!valid) throw new Error('Usage: svega task plan-next --json');
-  } catch {
-    throw new Error('Usage: svega task plan-next --json');
+function validatePlanNextTaskUsage(args: readonly string[], hasSeparator: boolean): void {
+  const usage = 'Usage: svega task plan-next --json';
+  const positionals = args.filter((value) => value === 'plan-next');
+  const flags = args.filter((value) => value !== 'plan-next');
+  const jsonCount = flags.filter((value) => value === '--json').length;
+  const helpCount = flags.filter((value) => value === '--help' || value === '-h').length;
+  const validFlags = flags.every((value) => value === '--json' || value === '--help' || value === '-h');
+  const oneHelpSpelling = helpCount === 0 || (
+    helpCount === 1 && flags.includes('--help') !== flags.includes('-h')
+  );
+  if (hasSeparator || positionals.length !== 1 || !validFlags || jsonCount > 1 || !oneHelpSpelling
+    || (helpCount === 0 && jsonCount !== 1)) {
+    throw new Error(usage);
   }
 }
 
@@ -6295,7 +6295,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
     if (canonical === 'task' && isPlanNextTaskSubcommand(parsed.options, options)) {
-      validatePlanNextTaskUsage(parsed.options, options, args.includes('--'));
+      validatePlanNextTaskUsage(parsed.options, args.includes('--'));
     }
     if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
       options = { ...globalOptions };

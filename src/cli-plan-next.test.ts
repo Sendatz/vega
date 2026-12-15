@@ -157,6 +157,48 @@ test('plan-next rejects invalid grammar before reading stdin', async (t) => {
   assert.deepEqual(readdirSync(root), []);
 });
 
+test('plan-next rejects non-allowlisted raw flags even when help is present', async (t) => {
+  const { root, env, invoke } = sandbox(t);
+  for (const args of [
+    ['--json', '--sentinel-secret', '--help'],
+    ['--json', '-h', '--sentinel-secret'],
+    ['--json=sentinel-secret'],
+    ['-hh'],
+    ['--json', '--json', '--help'],
+  ]) {
+    const child = spawn(process.execPath, [cli, 'task', 'plan-next', ...args], {
+      cwd: root,
+      env,
+      stdio: 'pipe',
+    });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => stdout.push(chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => stderr.push(chunk));
+    const code = await new Promise<number | null>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        child.kill();
+        reject(new Error('plan-next waited for stdin before rejecting its arguments'));
+      }, 1500);
+      child.once('error', reject);
+      child.once('exit', (exitCode) => {
+        clearTimeout(timeout);
+        resolve(exitCode);
+      });
+    });
+    assert.notEqual(code, 0);
+    assert.equal(stdout.join(''), '');
+    assert.equal(stderr.join(''), 'svega: Usage: svega task plan-next --json\n');
+  }
+  for (const args of [['--help'], ['-h']]) {
+    const result = invoke(['task', 'plan-next', ...args]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /plan-next --json/);
+    assert.equal(result.stderr, '');
+  }
+  assert.deepEqual(readdirSync(root), []);
+});
+
 test('plan-next preserves waiting and held states and carries notification receipts forward', (t) => {
   const { plan } = sandbox(t);
   const base = snapshot();
