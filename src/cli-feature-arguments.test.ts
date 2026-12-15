@@ -54,6 +54,16 @@ test('reports sanitized option errors without echoing untrusted tokens', () => {
   ] as const) {
     assert.throws(() => parseFeatureArguments(tokens), { message });
   }
+  for (const option of ['dry-run', 'merge', 'risk-auto']) {
+    assert.throws(
+      () => parseFeatureArguments(['verify-features', '--pr', '1', '--by', 'Alice', `--${option}`]),
+      { message: `Unsupported feature option --${option}` },
+    );
+    assert.throws(
+      () => parseFeatureArguments(['verify-features', '--pr', '1', '--by', 'Alice', `--${option}=SENSITIVE_SAMPLE`]),
+      { message: `Unsupported feature option --${option}` },
+    );
+  }
   for (const token of ['--made-up SENSITIVE_SAMPLE', '--made-up\nSENSITIVE_SAMPLE']) {
     assert.throws(() => parseFeatureArguments(['verify-features', '--pr', '1', '--by', 'Alice', token]), (error: unknown) => {
       assert.ok(error instanceof Error);

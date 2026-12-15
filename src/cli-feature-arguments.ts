@@ -6,6 +6,7 @@ type FeatureArguments =
 
 const valueOptions = new Set(['home', 'cwd', 'pr', 'base', 'head', 'trunk', 'by', 'mode']);
 const allOptions = new Set(['json', ...valueOptions]);
+const unsupportedOptions = new Set(['dry-run', 'merge', 'risk-auto']);
 const referenceOptions = ['base', 'head', 'trunk'] as const;
 const controlCharacters = /[\u0000-\u001f\u007f-\u009f]/u;
 
@@ -21,6 +22,7 @@ function validateOptionSyntax(tokens: readonly string[]): void {
     if (token === undefined) continue;
     if (token === '--') break;
     const name = optionName(token);
+    if (name !== undefined && unsupportedOptions.has(name)) throw new Error(`Unsupported feature option --${name}`);
     if (name === 'json' && token.includes('=')) throw new Error('--json does not take a value');
     if (name === undefined || !valueOptions.has(name) || token.includes('=')) continue;
     const value = tokens[index + 1];
