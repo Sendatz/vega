@@ -95,6 +95,76 @@ test('does not let separate multiline loads explain each other', async (context)
   }
 });
 
+test('keeps 33 genuine tests in repeated reports proven with ordinary diagnostics', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const files = Array.from({ length: 33 }, (_, index) => `case-${index}.cjs`);
+  for (const [index, file] of files.entries()) {
+    await writeFile(join(root, file), `require('node:test')('case ${index}', () => require('node:assert/strict').equal(2 + 2, 4));`);
+  }
+  const run = () => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    return spawnSync(process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', ...files], {
+      cwd: root, encoding: 'utf8', env,
+    });
+  };
+  const first = run();
+  const second = run();
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  const stdout = `ordinary diagnostic\n${first.stdout}\nordinary diagnostic\n${second.stdout}`;
+  const result = classifyTestExecution({ exitCode: 0, stdout, stderr: '', workspace: { root, cwd: root } });
+  assert.deepEqual([result.status, result.passed], ['success', 33]);
+});
+
+test('keeps repeated one-test reports proven from an ordinary source directory', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'single.cjs'), "require('node:test')('single', () => require('node:assert/strict').equal(2 + 2, 4));");
+  const outputs: string[] = [];
+  for (let attempt = 0; attempt < 33; attempt += 1) {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', 'single.cjs'],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    outputs.push(stdout, 'ordinary diagnostic\n');
+  }
+  const result = classifyTestExecution({ exitCode: 0, stdout: outputs.join(''), stderr: '', workspace: { root, cwd: root } });
+  assert.deepEqual([result.status, result.passed], ['success', 1]);
+});
+
+test('does not clear nested multiline file evidence when many proof spans are present', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const nested = [
+    'nested (1ms)',
+    ...Array.from({ length: 6 }, () => '✔ a'),
+    ...summary(1),
+    ...Array.from({ length: 6 }, () => 'a (1ms)'),
+    'tail',
+  ].join('\n');
+  await writeFile(join(root, nested), '');
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
+  for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+  const { status, stdout, stderr } = spawnSync(
+    process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', nested],
+    { cwd: root, encoding: 'utf8', env },
+  );
+  assert.equal(status, 0, stdout + stderr);
+  const result = classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { root, cwd: root } });
+  assert.deepEqual([result.status, result.passed], ['unknown', 1], stdout);
+});
+
 test('keeps the longest file name when a shorter one matches its start', () => {
   const printed = ['✔ run (2ms)', 'segment (3ms)', '✔ more (9ms)', ...summary(1)];
   const result = fold(printed, knownFiles('run (2ms)\nsegment', 'run (2ms)\nsegment (3ms)\n✔ more'));

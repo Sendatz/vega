@@ -16,6 +16,13 @@ const LOAD_MARK = '﹣ \u0000';
 const MAX_ROUNDS = 64;
 
 type Outcome = 'found' | 'absent' | 'refused';
+type NamesFileWithMultilineScan = NamesFile & { readonly noMultilineChildren: () => boolean };
+
+function hasNoMultilineChildren(namesFile: NamesFile): namesFile is NamesFileWithMultilineScan {
+  return 'noMultilineChildren' in namesFile
+    && typeof namesFile.noMultilineChildren === 'function'
+    && namesFile.noMultilineChildren();
+}
 
 export interface FoldedLines {
   readonly lines: readonly string[];
@@ -113,7 +120,10 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
         },
       };
       const candidates = relevantSpans(relevance, kinds, before.loadLimits, true);
-      const outcome = search(candidates.toSorted((left, right) =>
+      const clearWorkspace = candidates.length > budget.left && aligned
+        && !source.lines.some((line) => /[\\/]/.test(line))
+        && hasNoMultilineChildren(namesFile);
+      const outcome = search(clearWorkspace ? [] : candidates.toSorted((left, right) =>
         right[1] - right[0] - (left[1] - left[0]) || left[0] - right[0]));
       if (outcome === 'found') continue;
       refused = outcome === 'refused';

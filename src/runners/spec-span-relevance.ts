@@ -66,7 +66,7 @@ export function relevantSpans(
   if (firstProof < 0) {
     for (const position of blocks.keys()) for (const span of crossingSpans(context, position)) if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
   } else if (anchor !== undefined && allowDisjoint) {
-    for (let position = firstProof; position <= lastProof; position += 1) {
+    for (let position = firstProof; position <= firstProof; position += 1) {
       if (proof[position] !== true) continue;
       const boundary = Math.min(position, blocks.length - 2);
       for (const span of crossingSpans(context, boundary, false)) {
