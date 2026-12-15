@@ -109,3 +109,10 @@ export function partitionTaskWaves<T extends WaveTaskInput>(tasks: readonly T[])
   }
   return waves.map((wave, waveIndex) => ({ waveIndex, tasks: wave.tasks }));
 }
+
+export function ownedPathsOverlap(left: readonly string[], right: readonly string[]): boolean {
+  const leftKeys = left.map((path) => comparisonKey(normalizePath(path)));
+  const rightKeys = right.map((path) => comparisonKey(normalizePath(path)));
+  if (leftKeys.length === 0 || rightKeys.length === 0 || leftKeys.includes('') || rightKeys.includes('')) return true;
+  return leftKeys.some((a) => rightKeys.some((b) => pathsOverlap(a, b)));
+}
