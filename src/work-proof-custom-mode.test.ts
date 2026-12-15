@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { resolveCacheRoot } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
@@ -25,7 +25,8 @@ for (const scenario of scenarios) {
   test(`custom unit mode ${scenario.name} ${scenario.name === 'unconfigured' ? 'does not advance without configuration' : 'requires real passing assertions'}`, async (t) => {
     const fx = makeFixture(t, { 'math.js': 'module.exports = 41;\n' });
     try {
-      assert.ok(fx.root.startsWith(`${resolveCacheRoot()}/svega-work-cli-`));
+      assert.equal(dirname(fx.root), realpathSync(resolveCacheRoot()));
+      assert.ok(basename(fx.root).startsWith('svega-work-cli-'));
       assert.equal(fx.home, join(fx.root, 'home'));
       assert.equal(fx.env.HOME, fx.home);
       assert.equal(fx.env.XDG_CONFIG_HOME, join(fx.home, '.config'));
@@ -66,6 +67,10 @@ for (const scenario of scenarios) {
         return item;
       };
       const worktree = readItem().binding.worktreeRoot;
+      const relativeWorktree = relative(fx.cacheDir, worktree);
+      assert.ok(relativeWorktree !== '' && relativeWorktree !== '..');
+      assert.ok(!relativeWorktree.startsWith(`..${sep}`));
+      assert.ok(!isAbsolute(relativeWorktree));
       writeFileSync(join(worktree, 'math.js'), 'module.exports = 42;\n');
       if (scenario.source !== null) {
         writeFileSync(join(worktree, 'sum.test.js'), `${scenario.source}\n`);
@@ -109,6 +114,19 @@ for (const scenario of scenarios) {
         assert.equal(checked.code, 1, `${scenario.name} unexpectedly advanced: ${checked.stdout}\n${checked.stderr}`);
         assert.equal(item.stage, 'in-progress');
         assert.ok(!('gate' in item));
+        const expectedFailure = scenario.name === 'empty'
+          ? 'test:unit (execution unknown)'
+          : scenario.name === 'absent'
+            ? 'test:unit (execution not-run)'
+            : scenario.name === 'failed'
+              ? 'test:unit (exit 1)'
+              : undefined;
+        if (expectedFailure !== undefined) {
+          assert.ok('lastGate' in item);
+          if ('lastGate' in item) {
+            assert.deepEqual(item.lastGate.failing, [expectedFailure]);
+          }
+        }
         if (scenario.name === 'unconfigured') {
           assert.match(checked.stderr, /No test command for mode "unit"/);
         }
