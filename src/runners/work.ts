@@ -25,6 +25,7 @@ import {
   detectGateLoosening,
 } from '../core/verdict-ledger.js';
 import type { GateOutcome, ReproRun } from '../core/work.js';
+import { failedTestNames } from './failed-test-names.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 import { classifyTestExecution } from './test-evidence.js';
 
@@ -78,7 +79,7 @@ export interface RunWorkGateOptions {
   readonly baseSha: string;
   readonly policyHash: string;
   readonly check: () => Promise<GateReport>;
-  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'>>;
+  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout'>>>;
   readonly testModeName?: string;
   readonly rerunRepro?: () => Promise<ReproRun>;
   readonly snapshot: () => Promise<string>;
@@ -332,6 +333,15 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   if (testResult !== undefined && testResult.status !== 'pass') {
     const firstLine = testResult.stderr.trim().split('\n')[0];
     failing.push(`test:${testResult.mode}${firstLine ? ` (${firstLine})` : ` (exit ${testResult.exitCode})`}`);
+  } else if (testResult !== undefined) {
+    const mode = options.testModeName ?? testResult.mode;
+    if (options.testModeName !== undefined && testResult.mode !== options.testModeName) {
+      failing.push(`test:${mode} (ran mode ${testResult.mode})`);
+    } else if (testResult.exitCode !== 0) {
+      failing.push(`test:${mode} (exit ${testResult.exitCode})`);
+    } else if (testResult.execution?.status !== 'success') {
+      failing.push(`test:${mode} (execution ${testResult.execution?.status ?? 'missing'})`);
+    }
   }
   if (reproResult !== undefined) {
     if (reproResult.timedOut) {
@@ -344,11 +354,15 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   }
 
   if (failing.length > 0) {
+    const failedTests = testResult !== undefined && testResult.status !== 'pass'
+      ? failedTestNames(testResult.stdout ?? '')
+      : [];
     return {
       passed: false,
       failure: {
         headSha: options.headSha,
         failing,
+        ...(failedTests.length > 0 ? { failedTests } : {}),
         ...(report.models !== undefined && report.models.length > 0 ? { models: report.models } : {}),
         ranAt,
       },

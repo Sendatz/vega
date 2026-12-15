@@ -2,6 +2,7 @@ import type { FeatureOracle } from '../core/feature-oracle.js';
 import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
 import { blocked, evidenceOf, type FeatureDriverEvidence } from './driver-evidence.js';
 import { withFeatureCheckout } from './feature-checkout.js';
+import type { ReadinessClock } from './feature-ready.js';
 import { runFeatureSession } from './feature-session.js';
 import { prepareFeatureWorkspace } from './feature-workspace.js';
 
@@ -9,6 +10,7 @@ type FeatureRunInput = Parameters<typeof withFeatureCheckout>[0] & {
   readonly entry: FeatureMapEntry;
   readonly driver: VerifyDriverSpec;
   readonly oracle: FeatureOracle;
+  readonly readinessClock?: ReadinessClock;
 };
 
 export async function runFeature(input: FeatureRunInput): Promise<FeatureDriverEvidence> {
