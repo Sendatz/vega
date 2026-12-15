@@ -29,3 +29,31 @@ export function rebuildPrWatch(
   }
   return result;
 }
+
+export interface PrWatchRead extends PrWatchTarget {
+  readonly result: 'pending' | 'settled' | 'read-failed';
+}
+
+export function applyPrWatchRead(
+  entries: readonly PrWatchEntry[],
+  read: PrWatchRead,
+  now: number,
+  intervalMs: number,
+): readonly PrWatchEntry[] {
+  const matches = (entry: PrWatchEntry): boolean =>
+    entry.repo === read.repo && entry.pr === read.pr && entry.head === read.head && entry.mergeSha === read.mergeSha;
+  const result: PrWatchEntry[] = [];
+  for (const entry of entries) {
+    if (!matches(entry)) {
+      result.push(entry);
+    } else if (read.result !== 'settled') {
+      result.push({
+        ...entry,
+        attempt: entry.attempt + 1,
+        nextCheckAt: now + intervalMs,
+        reason: read.result === 'pending' ? 'waiting' : 'read-failed',
+      });
+    }
+  }
+  return result;
+}
