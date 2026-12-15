@@ -58,7 +58,7 @@ test('R4 a result without a stdout field is accepted and adds no key', async () 
 
 test('R5 a passing test run adds no names even when another check fails', async () => {
   const blocked: GateReport = { ...report, status: 'fail', checks: [{ ...policy, status: 'fail', error: 'denied' }] };
-  const outcome = await failure(failed({ status: 'pass', exitCode: 0, stdout: 'not ok 1 - leftover\n' }), blocked);
+  const outcome = await failure(failed({ status: 'pass', exitCode: 0, execution: { status: 'success' }, stdout: 'not ok 1 - leftover\n' }), blocked);
   assert.deepEqual(outcome.failure.failing, ['policy: denied']);
   assert.equal('failedTests' in outcome.failure, false);
 });

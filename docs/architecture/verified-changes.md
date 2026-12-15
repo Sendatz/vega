@@ -110,3 +110,17 @@ the build, and the Node.js test suite. See the [CLI tests](../../src/cli-compare
 [task waves](../../src/core/task-wave-planner.test.ts), and
 [routing costs](../../src/core/routing-economics.test.ts).
 You can also [run six post-merge scenarios offline](../../examples/watch-post-merge/USAGE.md) and compare the recorded verdicts with the expected results.
+
+## Recover proof for a known merge
+
+First identify a merged pull request and its merge commit. Then read all check runs for that commit. This documents internal assessment only. A hold plan neither persists a hold nor authorizes a merge.
+
+| Condition | Assessment result |
+| --- | --- |
+| Unreadable or invalid pull request data, or merged pull request without a valid SHA | `readLanding` returns `unknown`. There is no commit to inspect. |
+| Check run lookup fails | `readCheckRuns` returns a problem. A successful empty read has no problem, but `assessLandedChecks` still reports CI as `not-proven`. |
+| Required checks are missing, pending, skipped, or otherwise unproven | CI is `not-proven`. `planLandedHolds` uses `missing-proof` for selected features, or `*` for unknown or unattributable scope. Restore proof with complete successful CI evidence for this merge. |
+| CI failure or selected feature regression is confirmed | Failure uses `ci`. Regression uses `feature` and takes precedence for that feature. |
+| A requested release check is unproven or fails | `@release` independently receives `missing-proof` or `release`, respectively. |
+
+See the [landed check assessment tests](../../src/core/landed-checks.test.ts), [landed hold planning tests](../../src/core/landed-holds.test.ts), [pull request and check lookup tests](../../src/cli-post-merge.test.ts), and [post-merge CLI implementation](../../src/cli.ts).
