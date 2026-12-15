@@ -123,3 +123,12 @@ test('stale diagnostics prefer a numeric PR review, then its alias, then a singl
   const current = review('work:c');
   expectChoice(current, [stale, current], [...items, task('c')]);
 });
+
+test('current linked decisions survive earlier history and unrelated current PR refusals', () => {
+  const history = review('work:a', { headSha: earlier });
+  const unrelatedRefusal = review('8', { decision: 'fail' });
+  for (const decision of ['pass', 'fail'] as const) {
+    const current = review('work:a', { decision });
+    expectChoice(current, [history, current, unrelatedRefusal], [task('a')]);
+  }
+});
