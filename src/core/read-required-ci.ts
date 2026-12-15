@@ -54,9 +54,13 @@ function parseIdentity(input: ReadRequiredCiInput): { readonly owner: string; re
 }
 
 function validBranch(branch: string): boolean {
-  if (branch.length === 0 || branch.startsWith('/') || branch.startsWith('-') || branch === '@' ||
+  if (branch.length === 0 || branch === 'HEAD' || branch.startsWith('/') || branch.startsWith('-') || branch === '@' ||
       branch.includes('@{') || branch.includes('..') || /[\x00-\x20\x7f~^:?*\\[]/.test(branch) ||
       branch.endsWith('/') || branch.endsWith('.')) return false;
+  for (const character of branch) {
+    const codeUnit = character.charCodeAt(0);
+    if (character.length === 1 && codeUnit >= 0xd800 && codeUnit <= 0xdfff) return false;
+  }
   const segments = branch.split('/');
   return segments.every(segment => segment.length > 0 && !segment.startsWith('.') && !segment.endsWith('.lock'));
 }
