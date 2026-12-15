@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { executeSafeLanding, type EvaluatedTrunkImpact, type LandingExecutor, type SafeLandingInput } from './landing.js';
 import type { RequiredCheckList } from './required-ci.js';
+import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
 import { requiredCiFixture } from './required-ci.test.fixture.js';
 
 const HEAD = '2b240d5683fdb06e5a3198f8aeb6c77878389e58';
@@ -36,16 +37,17 @@ function fakeGitHub(remote: Remote) {
     calls.push([...args]);
     const requiredCi = requiredCiFixture(args, { repo: 'owner/repo', branch: 'main', trunk: remote.liveTrunk ?? TRUNK, head: HEAD });
     if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
-    if (args[0] === 'repo') {
+    if (isLandingRepoView(args)) {
       return { stdout: JSON.stringify({
         defaultBranchRef: { name: 'main', target: { oid: remote.liveTrunk ?? TRUNK } }, nameWithOwner: 'owner/repo',
       }) };
     }
-    if (args[0] === 'pr' && args[1] === 'merge') {
+    if (args.length === 6 && args[0] === 'pr' && args[1] === 'merge' && args[2] === '42' &&
+        args[3] === '--squash' && args[4] === '--match-head-commit' && args[5] === HEAD) {
       merged = true;
       return { stdout: '' };
     }
-    if (args[0] === 'pr' && args[1] === 'view') {
+    if (isLandingPrView(args, 42, ['before', 'rollup', 'after'])) {
       return { stdout: JSON.stringify({
         state: merged ? 'MERGED' : remote.state ?? 'OPEN',
         mergedAt: merged ? '2026-12-15T00:00:00Z' : null,
