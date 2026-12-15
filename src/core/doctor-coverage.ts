@@ -45,6 +45,7 @@ export function diagnoseFeatureCoverage(
   options: FeaturePlanOptions,
 ): readonly FeatureCoverageFinding[] {
   const findings: FeatureCoverageFinding[] = [];
+  const seenFindings = new Set<string>();
   const paths = uniqueChangedPaths(changedPaths);
   const duplicates = duplicateIds(options.featureMap);
   for (const [path, normalized] of paths) {
@@ -61,7 +62,12 @@ export function diagnoseFeatureCoverage(
       const reason = duplicates.has(entry.id)
         ? 'Feature identifier is duplicated.'
         : featureGapReason(entry, options);
-      if (reason !== undefined) findings.push({ path, featureId: entry.id, reason });
+      if (reason !== undefined) {
+        const key = JSON.stringify([path, entry.id]);
+        if (seenFindings.has(key)) continue;
+        seenFindings.add(key);
+        findings.push({ path, featureId: entry.id, reason });
+      }
     }
   }
   return findings;

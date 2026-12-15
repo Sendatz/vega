@@ -75,6 +75,35 @@ test('reports duplicate feature identifiers on affected paths', () => {
   ]);
 });
 
+test('reports one finding for overlapping entries with the same feature identifier', () => {
+  const overlap = { ...entry, coveredFiles: ['src/app/view.ts'] };
+  const invalid = { ...driver, exercise: ' ' };
+  assert.deepEqual(diagnoseFeatureCoverage(['src/app/view.ts'], options({
+    featureMap: [entry, overlap], drivers: [invalid],
+  })), [
+    { path: 'src/app/view.ts', featureId: 'app', reason: 'Feature identifier is duplicated.' },
+  ]);
+});
+
+test('keeps separate gaps in first mapped order when duplicate ids are non-adjacent', () => {
+  const first: Entry = { ...entry, id: 'duplicate', coveredFiles: ['src/app'], scenario: ' ' };
+  const middle: Entry = { ...entry, id: 'middle', coveredFiles: ['src/app'], scenario: ' ' };
+  const last: Entry = { ...entry, id: 'duplicate', coveredFiles: ['src/app'], scenario: ' ' };
+  assert.deepEqual(diagnoseFeatureCoverage(['src/app/view.ts'], options({
+    featureMap: [first, middle, last],
+  })), [
+    { path: 'src/app/view.ts', featureId: 'duplicate', reason: 'Feature identifier is duplicated.' },
+    { path: 'src/app/view.ts', featureId: 'middle', reason: 'Feature has no named scenario.' },
+  ]);
+});
+
+test('detects a duplicate id elsewhere when only one duplicate entry matches', () => {
+  const duplicate = { ...entry, coveredFiles: ['src/unrelated'] };
+  assert.deepEqual(diagnoseFeatureCoverage(['src/app/view.ts'], options({ featureMap: [entry, duplicate] })), [
+    { path: 'src/app/view.ts', featureId: 'app', reason: 'Feature identifier is duplicated.' },
+  ]);
+});
+
 test('requires bug before observation only for bug changes', () => {
   const bugOptions = options({ bug: true });
   assert.equal(diagnoseFeatureCoverage(['src/app/view.ts'], bugOptions).length, 1);
