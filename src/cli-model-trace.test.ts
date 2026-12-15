@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import type { WorkStage, WorkStore } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -152,8 +153,31 @@ async function makeTaskFixture(t: test.TestContext) {
   const checkMergeAction = (stdout: string) => (JSON.parse(stdout) as { readonly impact?: { readonly action: string } }).impact?.action;
 
   const mergeAllowed = async (headSha: string) => {
-    const pullRequest = JSON.stringify({ number: 42, state: 'OPEN', baseRefName: 'main', headRefOid: headSha });
-    writeFileSync(join(ghBin, 'gh'), `#!/bin/sh\n[ "$1 $2" = "pr view" ] || exit 1\necho '${pullRequest}'\n`);
+    const requiredCi = requiredCiFixture.toString();
+    writeFileSync(join(ghBin, 'gh'), `#!/usr/bin/env node
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { writeSync } = require('node:fs');
+const requiredCiFixture = ${requiredCi};
+const args = process.argv.slice(2);
+const trunk = execFileSync('git', ['rev-parse', 'main'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+assert.equal(head, ${JSON.stringify(headSha)});
+const respond = value => writeSync(1, JSON.stringify(value) + '\\n');
+const [group, action] = args;
+if (group === 'repo' && action === 'view') {
+  respond({ nameWithOwner: 'example/repo', defaultBranchRef: { name: 'main', target: { oid: trunk } } });
+} else if (group === 'pr' && action === 'view') {
+  respond({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefName: 'task-1', headRefOid: head,
+    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+} else if (group === 'api') {
+  const fixture = requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head });
+  if (fixture === undefined) throw new Error('Unexpected gh invocation: ' + args.join(' '));
+  respond(fixture);
+} else {
+  throw new Error('Unexpected gh invocation: ' + args.join(' '));
+}
+`);
     chmodSync(join(ghBin, 'gh'), 0o755);
     try {
       const { stdout } = await run(['task', 'check-merge', 'task-1', '--json'], probeEnv);
