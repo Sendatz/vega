@@ -20,17 +20,20 @@ const createFixture = async (files: Record<string, string>) => {
     const file = join(root, relativePath);
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, [
-      "import { appendFileSync } from 'node:fs';",
+      "import { appendFileSync, unlinkSync, writeFileSync } from 'node:fs';",
       `if (!process.env.SCHEDULE_MARKERS) throw new Error('missing marker path');`,
       `appendFileSync(process.env.SCHEDULE_MARKERS, ${JSON.stringify(`${marker}\n`)});`,
+      `process.stdout.write(${JSON.stringify(`SCHEDULE_OUTPUT_${marker}\n`)});`,
       `if (process.env.SCHEDULE_FAIL === ${JSON.stringify(marker)}) throw new Error('requested failure');`,
+      `if (${JSON.stringify(marker)} === 'phase5' && process.env.SCHEDULE_MUTATION === 'remove') unlinkSync('dist/alpha.test.js');`,
+      `if (${JSON.stringify(marker)} === 'phase5' && process.env.SCHEDULE_MUTATION === 'add') writeFileSync('dist/added.test.js', ${JSON.stringify("import { appendFileSync } from 'node:fs';\nappendFileSync(process.env.SCHEDULE_MARKERS, 'added\\n');\nprocess.stdout.write('SCHEDULE_OUTPUT_added\\n');\n")});`,
     ].join('\n'));
   }));
   await copyFile(launcher, join(root, 'check-tests.mjs'));
   return { root, markerFile };
 };
 
-const runFixture = (root: string, markerFile: string, failMarker?: string) => spawnSync(
+const runFixture = (root: string, markerFile: string, options: { failMarker?: string; mutation?: string } = {}) => spawnSync(
   process.execPath,
   [join(root, 'check-tests.mjs')],
   {
@@ -40,7 +43,8 @@ const runFixture = (root: string, markerFile: string, failMarker?: string) => sp
       Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT'),
     ), {
       SCHEDULE_MARKERS: markerFile,
-      ...(failMarker === undefined ? {} : { SCHEDULE_FAIL: failMarker }),
+      ...(options.failMarker === undefined ? {} : { SCHEDULE_FAIL: options.failMarker }),
+      ...(options.mutation === undefined ? {} : { SCHEDULE_MUTATION: options.mutation }),
     }),
   },
 );
@@ -53,6 +57,15 @@ test('runs the exact root and nested test inventory with Phase 5 alone first', a
     'dist/alpha.test.js': 'alpha',
     'dist/nested/phase5-mutants.test.js': 'nested-phase5',
     'dist/nested with spaces/test file.test.js': 'spaced',
+    'dist/[x].test.js': 'brackets',
+    'dist/x.test.js': 'decoy-x',
+    'dist/phase5-*.test.js': 'asterisk',
+    'dist/phase5-literal.test.js': 'decoy-asterisk',
+    'dist/pre{one,two}.test.js': 'braces',
+    'dist/what?.test.js': 'question',
+    'dist/whatx.test.js': 'decoy-question',
+    'dist/+(one).test.js': 'extglob',
+    'dist/one.test.js': 'decoy-extglob',
     'dist/not-a-test.js': 'ignored-js',
     'dist/target.d.ts': 'ignored-declaration',
   };
@@ -64,9 +77,14 @@ test('runs the exact root and nested test inventory with Phase 5 alone first', a
     assert.equal(result.status, 0, result.stderr);
     const actual = await markers(markerFile);
     assert.equal(actual[0], 'phase5', `${result.stdout}\n${result.stderr}`);
-    assert.deepEqual(actual.slice(1).sort(), ['alpha', 'nested-phase5', 'spaced']);
-    assert.equal(actual.length, 4);
-    assert.equal((result.stdout.match(/TAP version 13/g) ?? []).length, 2);
+    assert.deepEqual(actual.slice(1).sort(), [
+      'alpha', 'asterisk', 'braces', 'brackets', 'extglob', 'nested-phase5', 'question', 'spaced',
+    ]);
+    assert.equal(actual.length, 9);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
+    for (const marker of actual.slice(1)) {
+      assert.match(result.stdout, new RegExp(`SCHEDULE_OUTPUT_${marker}`));
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -78,13 +96,14 @@ test('runs the remaining group when Phase 5 fails and preserves both test output
     'dist/alpha.test.js': 'alpha',
   });
   try {
-    const result = runFixture(root, markerFile, 'phase5');
+    const result = runFixture(root, markerFile, { failMarker: 'phase5' });
     assert.equal(result.error, undefined);
     assert.equal(result.signal, null);
     assert.notEqual(result.status, 0);
     assert.match(result.stdout, /requested failure/);
     assert.equal((await markers(markerFile)).length, 2);
-    assert.equal((result.stdout.match(/TAP version 13/g) ?? []).length, 2);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_alpha/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -96,15 +115,35 @@ test('fails when a remaining test file fails', async () => {
     'dist/alpha.test.js': 'alpha',
   });
   try {
-    const result = runFixture(root, markerFile, 'alpha');
+    const result = runFixture(root, markerFile, { failMarker: 'alpha' });
     assert.equal(result.error, undefined);
     assert.equal(result.signal, null);
     assert.notEqual(result.status, 0);
     assert.deepEqual((await markers(markerFile)).slice(0, 1), ['phase5']);
     assert.equal((await markers(markerFile)).length, 2);
-    assert.equal((result.stdout.match(/TAP version 13/g) ?? []).length, 2);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_alpha/);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fails closed before the remaining group when Phase 5 changes the inventory', async () => {
+  for (const mutation of ['remove', 'add']) {
+    const { root, markerFile } = await createFixture({
+      [phase5File]: 'phase5',
+      'dist/alpha.test.js': 'alpha',
+      'dist/beta.test.js': 'beta',
+    });
+    try {
+      const result = runFixture(root, markerFile, { mutation });
+      assert.notEqual(result.status, 0, mutation);
+      assert.deepEqual(await markers(markerFile), ['phase5'], mutation);
+      assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/, mutation);
+      assert.doesNotMatch(result.stdout, /SCHEDULE_OUTPUT_(alpha|beta|added)/, mutation);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 
