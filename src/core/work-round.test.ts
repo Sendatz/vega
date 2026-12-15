@@ -428,3 +428,83 @@ test('rejects explicitly undefined, null, and invalid shared worker limits', () 
     assert.throws(() => planWorkRound(inputWithWorkerLimit(workerLimit)), /workerLimit/);
   }
 });
+
+test('reads an inherited class worker limit once and applies it to the round', () => {
+  class GetterRoundInput implements RoundInput {
+    readonly capacity = { ...CAPACITY, implement: 2, review: 2 };
+    readonly candidates = [candidate('impl')];
+    readonly ledger = [
+      ledgerWork('running', 'running', 'implement'),
+      ledgerWork('review', 'waiting-pr', 'review'),
+    ];
+    readonly queued = [{ id: 'review', stage: 'review' as const, priority: 1, queuedAt: 1 }];
+
+    get workerLimit(): number {
+      return 1;
+    }
+  }
+
+  const result = planWorkRound(new GetterRoundInput());
+  assert.equal(result.free.implement, 0);
+  assert.equal(result.free.review, 0);
+  assert.deepEqual(stages(result.stages), [['review', 'review', 'wait']]);
+});
+
+test('captures a getter-backed worker limit once for shared allocation', () => {
+  let reads = 0;
+  const round = {
+    ...input({
+      candidates: [candidate('impl', 2, 1)],
+      queued: [{ id: 'review', stage: 'review' as const, priority: 1, queuedAt: 1 }],
+      ledger: [ledgerWork('review', 'waiting-pr', 'review')],
+    }),
+    get workerLimit(): number {
+      reads += 1;
+      return reads === 1 ? 1 : 2;
+    },
+  } satisfies RoundInput;
+
+  const result = planWorkRound(round);
+  assert.equal(reads, 1);
+  assert.deepEqual(ready(result.ready), [['impl', 'no-slot']]);
+  assert.deepEqual(stages(result.stages), [['review', 'review', 'start']]);
+});
+
+test('uses non-enumerable implementation priority in shared worker arbitration', () => {
+  const impl = { ...candidate('impl', 2, 1) };
+  Object.defineProperty(impl, 'priority', { value: 2, enumerable: false });
+  const result = planWorkRound(inputWithWorkerLimit(1, {
+    candidates: [impl],
+    queued: [{ id: 'review', stage: 'review', priority: 1, queuedAt: 1 }],
+    ledger: [ledgerWork('review', 'waiting-pr', 'review')],
+  }));
+
+  assert.deepEqual(ready(result.ready), [['impl', 'no-slot']]);
+  assert.deepEqual(stages(result.stages), [['review', 'review', 'start']]);
+});
+
+test('uses non-enumerable queuedAt to break equal priority across worker kinds', () => {
+  const impl = { ...candidate('impl', 1, 1) };
+  Object.defineProperty(impl, 'queuedAt', { value: 0, enumerable: false });
+  const result = planWorkRound(inputWithWorkerLimit(1, {
+    candidates: [impl],
+    queued: [{ id: 'review', stage: 'review', priority: 1, queuedAt: 1 }],
+    ledger: [ledgerWork('review', 'waiting-pr', 'review')],
+  }));
+
+  assert.deepEqual(ready(result.ready), [['impl', 'ready']]);
+  assert.deepEqual(stages(result.stages), [['review', 'review', 'wait']]);
+});
+
+test('preserves non-enumerable rank fields on queued reviews', () => {
+  const review = { id: 'review', stage: 'review' as const, priority: 2, queuedAt: 1 };
+  Object.defineProperty(review, 'priority', { value: 1, enumerable: false });
+  const result = planWorkRound(inputWithWorkerLimit(1, {
+    candidates: [candidate('impl', 2, 1)],
+    queued: [review],
+    ledger: [ledgerWork('review', 'waiting-pr', 'review')],
+  }));
+
+  assert.deepEqual(ready(result.ready), [['impl', 'no-slot']]);
+  assert.deepEqual(stages(result.stages), [['review', 'review', 'start']]);
+});

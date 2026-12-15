@@ -68,12 +68,14 @@ function validateCapacity(capacity: StageSlots): void {
   }
 }
 
-function validateInput(input: RoundInput): void {
-  if (Object.prototype.hasOwnProperty.call(input, 'workerLimit')) {
-    const workerLimit: unknown = input.workerLimit;
-    if (typeof workerLimit !== 'number' || !Number.isSafeInteger(workerLimit) || workerLimit < 0) {
+function validateInput(input: RoundInput): number | undefined {
+  let workerLimit: number | undefined;
+  if ('workerLimit' in input) {
+    const value: unknown = input.workerLimit;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new Error('Round workerLimit must be a non-negative safe integer');
     }
+    workerLimit = value;
   }
   validateCapacity(input.capacity);
   validateUniqueIds(input.candidates, 'candidate');
@@ -92,6 +94,7 @@ function validateInput(input: RoundInput): void {
     if (entry.stage !== candidate.stage) throw new Error(`Round queued work ${candidate.id} must match its ledger stage`);
     if (candidate.stage === 'implement') throw new Error(`Round queued work ${candidate.id} cannot queue implementation`);
   }
+  return workerLimit;
 }
 
 function firstAdmission(ready: readonly ReadyDecision[], candidates: readonly RankedReady[], stageDecisions: readonly StageDecision[], queued: readonly StageCandidate[]): WorkRoundPlan['first'] {
@@ -148,11 +151,9 @@ function admitQueuedWork(
   return decisions;
 }
 
-function sharedSlots(input: RoundInput, free: StageSlots): { readonly free: StageSlots; readonly remaining: number } | undefined {
-  if (!Object.prototype.hasOwnProperty.call(input, 'workerLimit')) return undefined;
-  const workerLimit = input.workerLimit;
-  if (workerLimit === undefined) throw new Error('Round workerLimit must be a non-negative safe integer');
-  const running = input.ledger.filter((entry) =>
+function sharedSlots(workerLimit: number | undefined, ledger: readonly RoundLedger[], free: StageSlots): { readonly free: StageSlots; readonly remaining: number } | undefined {
+  if (workerLimit === undefined) return undefined;
+  const running = ledger.filter((entry) =>
     entry.state === 'running' && (entry.stage === 'implement' || entry.stage === 'review'),
   ).length;
   const remaining = Math.max(0, workerLimit - running);
@@ -177,12 +178,12 @@ function sharedAdmissionCounts(
     ...ready.flatMap((decision) => {
       if (decision.reason !== 'ready') return [];
       const candidate = candidates.find((entry) => entry.id === decision.id);
-      return candidate ? [{ ...candidate, stage: 'implement' as const }] : [];
+      return candidate ? [{ id: candidate.id, stage: 'implement' as const, priority: candidate.priority, queuedAt: candidate.queuedAt }] : [];
     }),
     ...stageDecisions.flatMap((decision) => {
       if (decision.stage !== 'review' || decision.decision !== 'start') return [];
       const candidate = queued.find((entry) => entry.id === decision.id);
-      return candidate ? [candidate] : [];
+      return candidate ? [{ id: candidate.id, stage: candidate.stage, priority: candidate.priority, queuedAt: candidate.queuedAt }] : [];
     }),
   ].sort(compareRank);
   const selected = offers.slice(0, remaining);
@@ -193,13 +194,13 @@ function sharedAdmissionCounts(
 }
 
 export function planWorkRound(input: RoundInput): WorkRoundPlan {
-  validateInput(input);
+  const workerLimit = validateInput(input);
   const occupants: readonly StageOccupant[] = input.ledger
     .filter((entry): entry is RoundLedger & { readonly state: 'running' | 'waiting-pr' } =>
       entry.state === 'running' || entry.state === 'waiting-pr')
     .map(({ id, state, stage }) => ({ id, state, stage }));
   const stageFree = freeStageSlots(input.capacity, occupants);
-  const shared = sharedSlots(input, stageFree);
+  const shared = sharedSlots(workerLimit, input.ledger, stageFree);
   const free = shared?.free ?? stageFree;
   const candidates = [...input.candidates].sort(compareRank);
   const queued = [...input.queued].sort(compareRank);
