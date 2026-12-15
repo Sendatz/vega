@@ -67,6 +67,19 @@ test('maps an external alias that points at the original repository', async (t) 
   assert.equal(prepared.get('file-alias')?.source, './pack');
 });
 
+test('prefers a repository registration path when the original checkout replaced it with an internal symlink', async (t) => {
+  const data = fixture();
+  t.after(data.cleanup);
+  mkdirSync(join(data.sourceRoot, 'replacement'));
+  mkdirSync(join(data.landed, 'pack'));
+  mkdirSync(join(data.landed, 'replacement'));
+  symlinkSync(join(data.sourceRoot, 'replacement'), join(data.sourceRoot, 'pack'));
+  const source = join(data.sourceRoot, 'pack');
+  const store = { ...data.store, trustedSources: [source] };
+  const prepared = await prepareLandedSources(input(data.landed, store, [registration(source)]), data.sourceRoot);
+  assert.equal(prepared.get('approved-pack')?.source, './pack');
+});
+
 test('keeps external file sources bound to their original absolute path', async (t) => {
   const data = fixture();
   t.after(data.cleanup);
@@ -82,6 +95,24 @@ test('retains remote registration identities', async (t) => {
   const store = { ...data.store, trustedSources: [source] };
   const prepared = await prepareLandedSources(input(data.landed, store, [registration(source)]), data.sourceRoot);
   assert.equal(prepared.get('approved-pack')?.source, source);
+});
+
+test('resolves external relative file sources against the original source root', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'svega-landed-relative-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const sourceRoot = join(base, 'old', 'source');
+  const landed = join(base, 'temporary', 'M');
+  const outside = join(base, 'old', 'external');
+  const wrongOutside = join(base, 'temporary', 'external');
+  mkdirSync(sourceRoot, { recursive: true });
+  mkdirSync(landed, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  mkdirSync(wrongOutside, { recursive: true });
+  const source = 'file:../external';
+  const store = { version: 1 as const, repos: {}, trustedSources: [outside] };
+  const prepared = await prepareLandedSources(input(landed, store, [registration(source)]), sourceRoot);
+  assert.equal(prepared.get('approved-pack')?.source, outside);
+  assert.notEqual(prepared.get('approved-pack')?.source, wrongOutside);
 });
 
 test('keeps replaced repository paths bound to the landed tree and registration metadata intact', async (t) => {

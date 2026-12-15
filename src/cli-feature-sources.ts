@@ -41,6 +41,26 @@ function approvedSources(source: FeatureSource, store: TrustStore): boolean {
   return sources.some((candidate) => isTrustedSource(candidate, store));
 }
 
+async function externalLandedRegistration(registration: PackRegistration, sourceRoot: string): Promise<PackRegistration> {
+  const parsed = parsePackSource(registration.source, sourceRoot);
+  if (parsed.kind !== 'file') return registration;
+  let canonicalRoot: string;
+  let canonicalPath: string;
+  try {
+    canonicalRoot = await realpath(sourceRoot);
+    canonicalPath = await realpath(parsed.path);
+  } catch {
+    throw new Error('Unable to validate a trusted local feature pack source.');
+  }
+  if (inside(canonicalRoot, canonicalPath)) {
+    return { ...registration, source: `./${relative(canonicalRoot, canonicalPath)}` };
+  }
+  const relativeFileSource = registration.source.startsWith('file:')
+    && !registration.source.startsWith('file://')
+    && !isAbsolute(registration.source);
+  return relativeFileSource ? { ...registration, source: parsed.path } : registration;
+}
+
 function validateFeatureSources(input: FeatureSourcesInput): readonly FeatureSource[] {
   if (input.status === 'changed' || input.status === 'untrusted') {
     throw new Error('Repository configuration must be trusted before feature pack sources can be used.');
@@ -124,19 +144,7 @@ export async function prepareLandedSources(
   }
   const registrations = await Promise.all(originalSources.map(async ({ registration }) => {
     try {
-      const parsed = parsePackSource(registration.source, sourceRoot);
-      if (parsed.kind === 'file') {
-        try {
-          const canonicalPath = await realpath(parsed.path);
-          if (inside(canonicalSourceRoot, canonicalPath)) {
-            const path = relative(canonicalSourceRoot, canonicalPath);
-            return { ...registration, source: `./${path}` };
-          }
-        } catch {
-          return await landedPackRegistration(registration, canonicalSourceRoot, async (original) => original);
-        }
-      }
-      return await landedPackRegistration(registration, canonicalSourceRoot, async (original) => original);
+      return await landedPackRegistration(registration, canonicalSourceRoot, (original) => externalLandedRegistration(original, sourceRoot));
     } catch {
       throw new Error('Feature pack source is invalid or unsupported.');
     }
