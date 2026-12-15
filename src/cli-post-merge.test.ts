@@ -8,6 +8,11 @@ const merged = { state: 'MERGED', mergeCommit: { oid: sha }, baseRefName: 'main'
 const invalidShas = ['', 'abc123', 'z'.repeat(40), 'a'.repeat(41), 'a'.repeat(63), '0'.repeat(40), '0'.repeat(64)];
 const repo = JSON.stringify({ nameWithOwner: 'test-org/repo.v2_1' });
 const repoArgs = ['repo', 'view', '--json', 'nameWithOwner'];
+const apiArgs = ['api', '--paginate', `repos/test-org/repo.v2_1/commits/${sha}/check-runs?filter=latest&per_page=100`, '--jq', '{total_count,check_runs:[.check_runs[] | {id,head_sha,name,status,conclusion,details_url}]}'];
+const check = (patch: Record<string, unknown> = {}) => ({
+  id: 7, head_sha: sha, name: 'build', status: 'completed', conclusion: 'success', details_url: null, ...patch,
+});
+const page = (runs: readonly unknown[], total = runs.length) => JSON.stringify({ total_count: total, check_runs: runs }) + '\n';
 
 function github(...responses: (string | Error)[]) {
   const calls: string[][] = [];
@@ -75,25 +80,17 @@ test('check runs use the paginated projection and pass all pages to the caller o
     { name: 'build', status: 'completed', conclusion: 'success' },
     { name: 'test', status: 'queued', conclusion: null },
   ];
-  const pages = checks.map((check) => JSON.stringify([check]) + '\n').join('');
+  const pages = page([check()], 2) + page([check({ id: 8, name: 'test', status: 'waiting', conclusion: null })], 2);
   const { gh, calls } = github(repo, pages);
-  const inputs: string[] = [];
-  const result = await readCheckRuns(gh, sha, (stdout) => {
-    inputs.push(stdout);
-    return checks;
-  });
+  const result = await readCheckRuns(gh, sha);
   assert.deepEqual(result, { checks, problems: [] });
-  assert.deepEqual(inputs, [pages]);
-  assert.deepEqual(calls, [
-    repoArgs,
-    ['api', '--paginate', `repos/test-org/repo.v2_1/commits/${sha}/check-runs`, '--jq', '[.check_runs[] | {name, status, conclusion}]'],
-  ]);
+  assert.deepEqual(calls, [repoArgs, apiArgs]);
 });
 
 test('invalid commit IDs never reach the check-runs API', async () => {
   for (const oid of invalidShas) {
     const { gh, calls } = github(repo, '[]');
-    const result = await readCheckRuns(gh, oid, () => []);
+    const result = await readCheckRuns(gh, oid);
     assert.deepEqual(result.checks, []);
     assert.match(result.problems.join(' '), /\S/);
     assert.equal(calls.some(([command]) => command === 'api'), false);
@@ -104,22 +101,166 @@ test('malformed repository names never reach the check-runs API', async () => {
   const names = [null, 3, '', '  ', 'owner', '/repo', 'owner/', 'a/b/c', 'a/.', 'a/..', '../repo', 'a/b?x', 'a/ b'];
   for (const response of ['{', 'null', '{}', ...names.map((nameWithOwner) => JSON.stringify({ nameWithOwner }))]) {
     const { gh, calls } = github(response, '[]');
-    const result = await readCheckRuns(gh, sha, () => []);
+    const result = await readCheckRuns(gh, sha);
     assert.deepEqual(result.checks, []);
     assert.match(result.problems.join(' '), /\S/);
     assert.deepEqual(calls, [repoArgs]);
   }
 });
 
+test('malformed repository JSON never echoes raw input and stops after one call', async () => {
+  const { gh, calls } = github('REVIEW_RAW_SENTINEL');
+  const result = await readCheckRuns(gh, sha);
+  assert.deepEqual(result.checks, []);
+  assert.equal(result.problems.join(' ').includes('REVIEW_RAW_SENTINEL'), false);
+  assert.deepEqual(calls, [repoArgs]);
+});
+
 test('an empty check list is distinct from a failed lookup or malformed page', async () => {
-  assert.deepEqual(await readCheckRuns(github(repo, '[]').gh, sha, () => []), { checks: [], problems: [] });
+  assert.deepEqual(await readCheckRuns(github(repo, page([])).gh, sha), { checks: [], problems: [] });
   for (const [{ gh }, reason] of [
     [github(new Error('repo unavailable')), /repo unavailable/],
     [github(repo, new Error('API unavailable')), /API unavailable/],
-    [github(repo, '{'), /bad page/],
+    [github(repo, '{'), /malformed or ambiguous check-run pages/],
   ] as const) {
-    const result = await readCheckRuns(gh, sha, () => { throw new Error('bad page'); });
+    const result = await readCheckRuns(gh, sha);
     assert.deepEqual(result.checks, []);
     assert.match(result.problems.join(' '), reason);
   }
+});
+
+test('repository names with trailing newlines or delimiters never reach the check-runs API', async () => {
+  for (const nameWithOwner of ['test-org/repo\n', 'test-org/repo\r', 'test-org/repo/extra', 'test-org/repo?x']) {
+    const { gh, calls } = github(JSON.stringify({ nameWithOwner }), page([]));
+    const result = await readCheckRuns(gh, sha);
+    assert.deepEqual(result.checks, []);
+    assert.equal(result.problems.length > 0, true);
+    assert.deepEqual(calls, [repoArgs]);
+  }
+});
+
+test('malformed or ambiguous pages return no checks and do no supplemental I/O', async () => {
+  const invalidPages = [
+    '', ' ', '{}\n', '{\n', page([check()], 2), page([check()], 0),
+    page([check()], 1) + page([check({ id: 8 })], 3),
+    page([check(), check({ id: 7, name: 'test' })], 2),
+    page([check(), check({ id: 8, name: 'build' })], 2),
+    page([check({ head_sha: 'cd'.repeat(20) })]),
+    page([check({ id: 0 })]), page([check({ name: ' build' })]), page([check({ name: 'build\n' })]),
+    page([check({ status: 'completed', conclusion: 3 })]), page([check({ status: 'queued', conclusion: 'success' })]),
+    page([check({ status: 'in_progress', conclusion: 'failure' })]), page([check({ status: 'mystery', conclusion: null })]),
+    page([check({ status: 'pending', conclusion: 'success' })]),
+  ];
+  for (const output of invalidPages) {
+    const { gh, calls } = github(repo, output);
+    const result = await readCheckRuns(gh, sha);
+    assert.deepEqual(result.checks, []);
+    assert.equal(result.problems.length > 0, true);
+    assert.deepEqual(calls, [repoArgs, apiArgs]);
+  }
+});
+
+test('cross-page duplicate identities and C1 names reject all pages before lookups', async () => {
+  const cases: readonly [string, string][] = [
+    [page([check()], 2), page([check({ id: 8 })], 2)],
+    [page([check()], 2), page([check({ id: 7, name: 'test' })], 2)],
+  ];
+  for (const [first, second] of cases) {
+    const { gh, calls } = github(repo, first + second);
+    const result = await readCheckRuns(gh, sha);
+    assert.deepEqual(result.checks, []);
+    assert.equal(result.problems.length > 0, true);
+    assert.deepEqual(calls, [repoArgs, apiArgs]);
+  }
+
+  const firstRuns = Array.from({ length: 100 }, (_, index) => check({
+    id: index + 1, name: index === 0 ? 'cancelled' : `build-${index}`,
+    conclusion: index === 0 ? 'cancelled' : 'success',
+    details_url: index === 0 ? 'https://github.com/test-org/repo.v2_1/actions/runs/51/job/987' : null,
+  }));
+  const { gh, calls } = github(repo, page(firstRuns, 101) + page([check({ id: 101, name: 'bad\u0085name' })], 101));
+  const result = await readCheckRuns(gh, sha);
+  assert.deepEqual(result.checks, []);
+  assert.equal(result.problems.length > 0, true);
+  assert.deepEqual(calls, [repoArgs, apiArgs]);
+});
+
+test('different cross-page identities with normal Unicode names remain valid', async () => {
+  const { gh } = github(repo,
+    page([check({ name: 'build-日本語' })], 2) + page([check({ id: 8, name: 'test-✅' })], 2));
+  assert.deepEqual(await readCheckRuns(gh, sha), {
+    checks: [
+      { name: 'build-日本語', status: 'completed', conclusion: 'success' },
+      { name: 'test-✅', status: 'completed', conclusion: 'success' },
+    ],
+    problems: [],
+  });
+});
+
+test('unknown conclusions stay unproven and waiting statuses map to queued', async () => {
+  for (const status of ['waiting', 'requested', 'pending']) {
+    const { gh } = github(repo, page([check({ status, conclusion: null })]));
+    assert.deepEqual(await readCheckRuns(gh, sha), {
+      checks: [{ name: 'build', status: 'queued', conclusion: null }], problems: [],
+    });
+  }
+  const { gh } = github(repo, page([check({ conclusion: 'new_future_result' })]));
+  assert.deepEqual(await readCheckRuns(gh, sha), {
+    checks: [{ name: 'build', status: 'completed', conclusion: 'new_future_result' }], problems: [],
+  });
+});
+
+test('cancelled checks use only allocation evidence bound to the page identity', async () => {
+  const detailsUrl = 'https://github.com/test-org/repo.v2_1/actions/runs/51/job/987';
+  const run = check({ conclusion: 'cancelled', details_url: detailsUrl });
+  const job = {
+    id: 987, run_id: 51, run_attempt: 2, name: 'build', head_sha: sha, status: 'completed', conclusion: 'cancelled',
+    check_run_url: 'https://api.github.com/repos/test-org/repo.v2_1/check-runs/7', steps: [], runner_id: 0, runner_name: '',
+  };
+  const marker = { path: '.github', annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' };
+  const { gh, calls } = github(repo, page([run]), JSON.stringify(job), JSON.stringify([[marker]]));
+  assert.deepEqual(await readCheckRuns(gh, sha), {
+    checks: [{ name: 'build', status: 'completed', conclusion: 'cancelled', attempt: 2, stepCount: 0, allocationNotice: true }],
+    problems: [],
+  });
+  assert.deepEqual(calls, [repoArgs, apiArgs, ['api', 'repos/test-org/repo.v2_1/actions/jobs/987'], ['api', '--paginate', '--slurp', 'repos/test-org/repo.v2_1/check-runs/7/annotations?per_page=100']]);
+});
+
+test('conflicting cancellation identity and missing details URL keep a plain cancellation', async () => {
+  const detailsUrl = 'https://github.com/test-org/repo.v2_1/actions/runs/51/job/987';
+  const run = check({ conclusion: 'cancelled', details_url: detailsUrl });
+  const job = {
+    id: 987, run_id: 51, run_attempt: 2, name: 'build', head_sha: sha, status: 'completed', conclusion: 'cancelled',
+    check_run_url: 'https://api.github.com/repos/test-org/repo.v2_1/check-runs/7', steps: [], runner_id: 0, runner_name: '',
+  };
+  for (const patch of [{ head_sha: 'cd'.repeat(20) }, { name: 'other' }, { id: 988 }, { run_id: 52 }]) {
+    const { gh, calls } = github(repo, page([run]), JSON.stringify({ ...job, ...patch }));
+    assert.deepEqual(await readCheckRuns(gh, sha), {
+      checks: [{ name: 'build', status: 'completed', conclusion: 'cancelled' }], problems: [],
+    });
+    assert.equal(calls.length, 3);
+  }
+  const noUrl = github(repo, page([check({ conclusion: 'cancelled' })]));
+  assert.deepEqual(await readCheckRuns(noUrl.gh, sha), { checks: [{ name: 'build', status: 'completed', conclusion: 'cancelled' }], problems: [] });
+  assert.deepEqual(noUrl.calls, [repoArgs, apiArgs]);
+});
+
+test('no step proof and assigned runner evidence preserve only the helper proof', async () => {
+  const detailsUrl = 'https://github.com/test-org/repo.v2_1/actions/runs/51/job/987';
+  const run = check({ conclusion: 'cancelled', details_url: detailsUrl });
+  const job = {
+    id: 987, run_id: 51, run_attempt: 2, name: 'build', head_sha: sha, status: 'completed', conclusion: 'cancelled',
+    check_run_url: 'https://api.github.com/repos/test-org/repo.v2_1/check-runs/7', steps: [], runner_id: null, runner_name: null,
+  };
+  const noProof = github(repo, page([run]), JSON.stringify(job), new Error('annotations unavailable'));
+  assert.deepEqual(await readCheckRuns(noProof.gh, sha), {
+    checks: [{ name: 'build', attempt: 2, status: 'completed', conclusion: 'cancelled', stepCount: 0, allocationNotice: null }],
+    problems: [],
+  });
+  const assigned = github(repo, page([run]), JSON.stringify({ ...job, runner_id: 17, runner_name: 'hosted' }));
+  assert.deepEqual(await readCheckRuns(assigned.gh, sha), {
+    checks: [{ name: 'build', attempt: 2, status: 'completed', conclusion: 'cancelled', stepCount: 0, allocationNotice: false }],
+    problems: [],
+  });
+  assert.deepEqual(assigned.calls, [repoArgs, apiArgs, ['api', 'repos/test-org/repo.v2_1/actions/jobs/987']]);
 });

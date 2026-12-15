@@ -12,6 +12,8 @@ import {
   attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath,
   detectGateLoosening, loadVerdictLedger, recordVerdict, saveVerdictLedger, signReceiptDigest,
 } from './verdict-ledger.js';
+import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
+import { requiredCiFixture } from './required-ci.test.fixture.js';
 
 async function fixture(t: TestContext) {
   const cache = resolveCacheRoot();
@@ -739,11 +741,21 @@ test('blocks a trunk advance when the PR still reports the evaluated base', asyn
     const calls: string[][] = [];
     const executor: LandingExecutor = async (_command, args) => {
       calls.push([...args]);
-      if (args[0] === 'repo') {
+      const requiredCi = requiredCiFixture(args, {
+        repo: 'owner/repo', branch: 'trunk', trunk: 'c'.repeat(40), head: evaluatedRefs.head,
+      });
+      if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+      if (isLandingRepoView(args)) {
         const defaultBranchRef = remote === 'default branch target' ? { name: 'trunk', target: { oid: 'c'.repeat(40) } } : { name: 'trunk' };
-        return { stdout: JSON.stringify({ defaultBranchRef, nameWithOwner: 'owner/repo', url: 'https://github.com/owner/repo' }) };
+        return { stdout: JSON.stringify({
+          defaultBranchRef, nameWithOwner: 'owner/repo', url: 'https://github.com/owner/repo',
+        }) };
       }
-      if (args[0] === 'api') return { stdout: JSON.stringify({ object: { sha: 'c'.repeat(40) } }) };
+      if (args[0] === 'api' && args[1] === 'repos/owner/repo/git/ref/heads/trunk') {
+        assert.deepEqual(args, ['api', 'repos/owner/repo/git/ref/heads/trunk', '--hostname', 'github.com']);
+        return { stdout: JSON.stringify({ object: { sha: 'c'.repeat(40) } }) };
+      }
+      if (!isLandingPrView(args, 42, ['before', 'after'])) throw new Error(`unexpected gh ${args.join(' ')}`);
       return { stdout: JSON.stringify({
         state: 'OPEN', baseRefName: 'trunk', headRefOid: evaluatedRefs.head, baseRefOid: evaluatedRefs.trunk,
       }) };
@@ -751,7 +763,10 @@ test('blocks a trunk advance when the PR still reports the evaluated base', asyn
     const result = await executeSafeLanding({ repoRoot: '/fixture', prNumber: 42, mode: 'full', impact: fullImpact, executor });
     assert.equal(result.status, 'blocked', remote);
     assert.match(result.reason, /Trunk advanced since impact evaluation/);
-    assert.ok(calls.some((args) => args.join(' ') === 'pr view 42 --json state,mergedAt,baseRefName,headRefOid,baseRefOid'));
+    assert.ok(calls.filter((args) => args[0] === 'pr' && args[1] === 'view').length > 0);
+    for (const args of calls.filter((call) => call[0] === 'pr' && call[1] === 'view')) {
+      assert.ok(isLandingPrView(args, 42, ['before']));
+    }
     assert.equal(calls.some((args) => args[1] === 'merge'), false);
   }
 });
@@ -762,13 +777,21 @@ test('gates on the live trunk commit when the PR merge-base is older', async () 
   for (const [liveTrunk, expected] of [[refs.trunk, 'merged'], ['2'.repeat(40), 'blocked']] as const) {
     let merged = false;
     const executor: LandingExecutor = async (_command, args) => {
-      if (args[0] === 'repo') {
-        return { stdout: JSON.stringify({ defaultBranchRef: { name: 'trunk', target: { oid: liveTrunk } } }) };
+      const requiredCi = requiredCiFixture(args, {
+        repo: 'owner/repo', branch: 'trunk', trunk: liveTrunk, head: refs.head,
+      });
+      if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+      if (isLandingRepoView(args)) {
+        return { stdout: JSON.stringify({
+          defaultBranchRef: { name: 'trunk', target: { oid: liveTrunk } }, nameWithOwner: 'owner/repo',
+        }) };
       }
-      if (args[1] === 'merge') {
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--match-head-commit', refs.head]);
         merged = true;
         return { stdout: '' };
       }
+      if (!isLandingPrView(args, 42, ['before', 'after'])) throw new Error(`unexpected gh ${args.join(' ')}`);
       return { stdout: JSON.stringify({
         state: merged ? 'MERGED' : 'OPEN', baseRefName: 'trunk', headRefOid: refs.head, baseRefOid: mergeBase,
         mergedAt: merged ? '2026-10-01T12:00:00Z' : null, mergeCommit: { oid: 'd'.repeat(40) },
@@ -786,27 +809,68 @@ function fakeGithub(
   baseRefName: string, state: string, mergedAt: string | null, readBack: Record<string, unknown> = {},
 ) {
   const calls: string[][] = [];
-  let viewed = false;
+  let mergeRequested = false;
   const executor: LandingExecutor = async (command, args, { cwd }) => {
     assert.equal(command, 'gh');
     assert.equal(cwd, '/fixture');
     calls.push([...args]);
-    if (args[0] === 'repo' && args[1] === 'view') {
-      return { stdout: JSON.stringify({ defaultBranchRef: { name: 'trunk' } }) };
+    const requiredCi = requiredCiFixture(args, {
+      repo: 'owner/repo', branch: 'trunk', trunk: evaluatedRefs.trunk, head: evaluatedRefs.head,
+    });
+    if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+    if (isLandingRepoView(args)) {
+      return { stdout: JSON.stringify({
+        defaultBranchRef: { name: 'trunk', target: { oid: evaluatedRefs.trunk } }, nameWithOwner: 'owner/repo',
+      }) };
     }
-    if (args[0] === 'pr' && args[1] === 'view') {
+    if (args[0] === 'pr' && args[1] === 'view' && args[2] === '42') {
+      assert.ok(isLandingPrView(args, 42, ['before', 'after']));
       const refs = { headRefOid: evaluatedRefs.head, baseRefOid: evaluatedRefs.trunk };
-      const value = viewed
+      const value = mergeRequested
         ? { baseRefName, state, mergedAt, ...refs, mergeCommit: { oid: 'd'.repeat(40) }, ...readBack }
         : { baseRefName, state: 'OPEN', mergedAt: null, ...refs };
-      viewed = true;
       return { stdout: JSON.stringify(value) };
     }
-    assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--match-head-commit', evaluatedRefs.head]);
-    return { stdout: 'Merge request accepted' };
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--match-head-commit', evaluatedRefs.head]);
+      mergeRequested = true;
+      return { stdout: 'Merge request accepted' };
+    }
+    throw new Error(`unexpected gh ${args.join(' ')}`);
   };
   return { calls, executor };
 }
+
+test('rejected merge requests leave the PR open and a correctly pinned retry can merge', async () => {
+  const expectedMerge = ['pr', 'merge', '42', '--squash', '--match-head-commit', evaluatedRefs.head];
+  const rejectedMerges = [
+    ['pr', 'merge', '43', '--squash', '--match-head-commit', evaluatedRefs.head],
+    ['pr', 'merge', '42', '--squash'],
+    ['pr', 'merge', '42', '--squash', '--match-head-commit', 'f'.repeat(40)],
+    ['pr', 'merge', '42', '--squash', '--match-head-commit', evaluatedRefs.head, '--admin'],
+  ];
+
+  for (const rejectedMerge of rejectedMerges) {
+    const { executor } = fakeGithub('trunk', 'MERGED', '2026-10-01T12:00:00Z');
+    await assert.rejects(() => executor('gh', rejectedMerge, { cwd: '/fixture' }));
+    const beforeRetry = await executor('gh', [
+      'pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,mergeCommit',
+    ], { cwd: '/fixture' });
+    assert.deepEqual(JSON.parse(beforeRetry.stdout), {
+      baseRefName: 'trunk', state: 'OPEN', mergedAt: null,
+      headRefOid: evaluatedRefs.head, baseRefOid: evaluatedRefs.trunk,
+    });
+
+    await executor('gh', expectedMerge, { cwd: '/fixture' });
+    const afterRetry = await executor('gh', [
+      'pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,mergeCommit',
+    ], { cwd: '/fixture' });
+    assert.deepEqual(JSON.parse(afterRetry.stdout), {
+      baseRefName: 'trunk', state: 'MERGED', mergedAt: '2026-10-01T12:00:00Z',
+      headRefOid: evaluatedRefs.head, baseRefOid: evaluatedRefs.trunk, mergeCommit: { oid: 'd'.repeat(40) },
+    });
+  }
+});
 
 test('verifies merged state on the GitHub default branch after a squash merge', async () => {
   const mergedAt = '2026-10-01T12:00:00Z';
@@ -926,20 +990,43 @@ test('pins the head for auto-merge and distinguishes pending auto-merge from que
     const calls: string[][] = [];
     const executor: LandingExecutor = async (_command, args) => {
       calls.push([...args]);
-      if (args[0] === 'repo') return { stdout: JSON.stringify({ defaultBranchRef: { name: 'trunk' } }) };
-      if (args[1] === 'merge') return { stdout: '' };
+      const requiredCi = requiredCiFixture(args, {
+        repo: 'owner/repo', branch: 'trunk', trunk: evaluatedRefs.trunk, head: evaluatedRefs.head,
+      });
+      if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+      if (isLandingRepoView(args)) return { stdout: JSON.stringify({
+        defaultBranchRef: { name: 'trunk', target: { oid: evaluatedRefs.trunk } }, nameWithOwner: 'owner/repo',
+      }) };
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--auto', '--match-head-commit', evaluatedRefs.head]);
+        return { stdout: '' };
+      }
+      if (args[0] === 'api' && args[1] === 'graphql' && args[3]?.includes('mergeQueueEntry')) {
+        assert.deepEqual(args.slice(0, 3), ['api', 'graphql', '-f']);
+        return { stdout: JSON.stringify({ data: { repository: { pullRequest: {
+          state: 'OPEN', baseRefName: 'trunk', headRefOid: evaluatedRefs.head, mergeQueueEntry: null,
+        } } } }) };
+      }
+      if (!isLandingPrView(args, 42, ['before', 'auto'])) throw new Error(`unexpected gh ${args.join(' ')}`);
       const preflight = args.at(-1)?.endsWith('baseRefOid');
       return { stdout: JSON.stringify({
         state: preflight ? 'OPEN' : state, baseRefName: 'trunk',
         headRefOid: evaluatedRefs.head, baseRefOid: evaluatedRefs.trunk,
-        mergedAt: state === 'MERGED' ? '2026-10-01T12:01:00Z' : null, mergeCommit: { oid: 'd'.repeat(40) },
+        mergedAt: !preflight && state === 'MERGED' ? '2026-10-01T12:01:00Z' : null,
+        mergeCommit: { oid: 'd'.repeat(40) },
         autoMergeRequest,
       }) };
     };
     const input = { repoRoot: '/fixture', prNumber: 42, mode: 'full' as const, impact: fullImpact, executor, mergeQueue: true };
     const result = await executeSafeLanding(input);
-    assert.deepEqual(calls.at(-2), ['pr', 'merge', '42', '--squash', '--auto', '--match-head-commit', evaluatedRefs.head]);
-    assert.ok(calls.at(-1)?.at(-1)?.includes('autoMergeRequest'));
+    const mergeIndex = calls.findIndex((args) => args.join(' ') ===
+      `pr merge 42 --squash --auto --match-head-commit ${evaluatedRefs.head}`);
+    const postMergeView = ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest'];
+    assert.notEqual(mergeIndex, -1);
+    assert.deepEqual(calls[mergeIndex + 1], postMergeView);
+    const queueLookups = calls.filter((args) => args[0] === 'api' && args[1] === 'graphql' && args[3]?.includes('mergeQueueEntry'));
+    assert.equal(queueLookups.length, state === 'OPEN' ? 1 : 0);
+    if (state === 'OPEN') assert.deepEqual(calls[mergeIndex + 2], queueLookups[0]);
     assert.equal(result.status, expected);
     if (expected === 'pending-auto-merge') {
       assert.partialDeepStrictEqual(result, { baseRefName: 'trunk', headRefOid: evaluatedRefs.head });
@@ -949,13 +1036,26 @@ test('pins the head for auto-merge and distinguishes pending auto-merge from que
 });
 
 test('preserves confirmed auto-merge status when the merge-queue GraphQL lookup fails', async () => {
+  const calls: string[][] = [];
   const executor: LandingExecutor = async (_command, args) => {
-    if (args[0] === 'repo') return { stdout: JSON.stringify({
+    calls.push([...args]);
+    const requiredCi = requiredCiFixture(args, {
+      repo: 'owner/repo', branch: 'trunk', trunk: evaluatedRefs.trunk, head: evaluatedRefs.head,
+    });
+    if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+    if (isLandingRepoView(args)) return { stdout: JSON.stringify({
       defaultBranchRef: { name: 'trunk', target: { oid: evaluatedRefs.trunk } },
       nameWithOwner: 'owner/repo',
     }) };
-    if (args[1] === 'merge') return { stdout: '' };
-    if (args[0] === 'api') throw new Error('GraphQL unavailable');
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--auto', '--match-head-commit', evaluatedRefs.head]);
+      return { stdout: '' };
+    }
+    if (args[0] === 'api' && args[1] === 'graphql' && args[3]?.includes('mergeQueueEntry')) {
+      assert.deepEqual(args.slice(0, 3), ['api', 'graphql', '-f']);
+      throw new Error('GraphQL unavailable');
+    }
+    if (!isLandingPrView(args, 42, ['before', 'auto'])) throw new Error(`unexpected gh ${args.join(' ')}`);
     return { stdout: JSON.stringify({
       state: 'OPEN', baseRefName: 'trunk', headRefOid: evaluatedRefs.head, baseRefOid: evaluatedRefs.trunk,
       mergedAt: null, autoMergeRequest: { enabledAt: '2026-10-01T12:00:00Z' },
@@ -965,6 +1065,11 @@ test('preserves confirmed auto-merge status when the merge-queue GraphQL lookup 
     repoRoot: '/fixture', prNumber: 42, mode: 'full', impact: fullImpact, executor, mergeQueue: true,
   });
   assert.equal(result.status, 'pending-auto-merge');
+  const queueIndex = calls.findIndex((args) => args[0] === 'api' && args[1] === 'graphql' && args[3]?.includes('mergeQueueEntry'));
+  assert.notEqual(queueIndex, -1);
+  assert.deepEqual(calls[queueIndex - 1], [
+    'pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest',
+  ]);
 });
 
 test('confirms active GitHub queue entries for the evaluated pull request', async () => {
@@ -984,15 +1089,25 @@ test('confirms active GitHub queue entries for the evaluated pull request', asyn
     const calls: string[][] = [];
     const executor: LandingExecutor = async (_command, args) => {
       calls.push([...args]);
-      if (args[0] === 'repo') return { stdout: JSON.stringify({
+      const requiredCi = requiredCiFixture(args, {
+        repo: 'owner/repo', branch: 'trunk', trunk: evaluatedRefs.trunk, head: evaluatedRefs.head,
+      });
+      if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+      if (isLandingRepoView(args)) return { stdout: JSON.stringify({
         defaultBranchRef: { name: 'trunk', target: { oid: evaluatedRefs.trunk } },
         nameWithOwner: 'owner/repo', url: 'https://github.example/owner/repo',
       }) };
-      if (args[1] === 'merge') return { stdout: '' };
-      if (args[0] === 'api') return { stdout: JSON.stringify({
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--auto', '--match-head-commit', evaluatedRefs.head]);
+        return { stdout: '' };
+      }
+      if (args[0] === 'api' && args[1] === 'graphql' && args[3]?.includes('mergeQueueEntry')) return { stdout: JSON.stringify({
         data: { repository: { pullRequest: { ...pr, ...changedPr, mergeQueueEntry: entry } } },
       }) };
-      return { stdout: JSON.stringify({ ...pr, baseRefOid: evaluatedRefs.trunk, mergedAt: null, autoMergeRequest: null }) };
+      if (isLandingPrView(args, 42, ['before', 'auto'])) {
+        return { stdout: JSON.stringify({ ...pr, baseRefOid: evaluatedRefs.trunk, mergedAt: null, autoMergeRequest: null }) };
+      }
+      throw new Error(`unexpected gh ${args.join(' ')}`);
     };
     const result = await executeSafeLanding({
       repoRoot: '/fixture', prNumber: 42, mode: 'full', impact: fullImpact, executor, mergeQueue: true,
@@ -1021,12 +1136,23 @@ test('pins the assessed head and refuses a remote change after trunk impact eval
     [input.headRef, 'new-base', 'blocked'],
   ]) {
     const merges: string[][] = [];
-    const executor: LandingExecutor = async (_command, args) => {
-      if (args[0] === 'repo') return { stdout: '{"defaultBranchRef":{"name":"main"}}' };
-      if (args[1] === 'merge') {
+    const executor: LandingExecutor = async (command, args) => {
+      assert.equal(command, 'gh');
+      const requiredCi = requiredCiFixture(args, {
+        repo: 'owner/repo', branch: 'main', trunk: input.trunkRef, head: input.headRef,
+      });
+      if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+      if (isLandingRepoView(args)) {
+        return { stdout: JSON.stringify({
+          defaultBranchRef: { name: 'main', target: { oid: baseRefOid } }, nameWithOwner: 'owner/repo',
+        }) };
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        assert.deepEqual(args, ['pr', 'merge', '42', '--squash', '--match-head-commit', input.headRef]);
         merges.push([...args]);
         return { stdout: '' };
       }
+      if (!isLandingPrView(args, 42, ['before', 'after'])) throw new Error(`unexpected gh ${args.join(' ')}`);
       return { stdout: JSON.stringify({
         baseRefName: 'main', headRefOid, baseRefOid, mergeCommit: { oid: 'd'.repeat(40) },
         state: merges.length === 0 ? 'OPEN' : 'MERGED',
