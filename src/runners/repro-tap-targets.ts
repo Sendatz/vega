@@ -23,6 +23,22 @@ function positiveInteger(value: string | undefined): number | undefined {
   return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
+function validNodeLabel(name: string): boolean {
+  for (let index = 0; index < name.length; index += 1) {
+    const character = name[index];
+    if (character === '#') return false;
+    if (character !== '\\') continue;
+    const escaped = name[index + 1];
+    if (escaped === undefined || !/[\\#bfnrtv]/.test(escaped)) return false;
+    index += 1;
+  }
+  return true;
+}
+
+function fileLookupName(name: string): string {
+  return name.replace(/\\([\\#])/g, '$1');
+}
+
 function executionMatches(execution: TestExecutionEvidence, counts: Counts): boolean {
   return execution.format === 'tap'
     && (execution.status === 'success' || execution.status === 'failure')
@@ -63,7 +79,7 @@ function point(lines: readonly string[], index: number, expectedNumber: number, 
   const pointName = record[3];
   const directive = record[4]?.toUpperCase();
   const failed = record[1] === 'not ';
-  if (name === undefined || name.trim() === '' || /[\r\n]/.test(name)
+  if (name === undefined || name.trim() === '' || /[\r\n]/.test(name) || !validNodeLabel(name)
     || pointName !== name || number !== expectedNumber || failed && directive !== undefined
     || record[2] !== String(number)) return undefined;
   const block = diagnostics(lines, index + 2);
@@ -77,7 +93,7 @@ function point(lines: readonly string[], index: number, expectedNumber: number, 
   if (!failed && (failureType !== undefined || code !== undefined || errorName !== undefined)) return undefined;
   const passingPoint = tapPassingPoint(lines, index + 1, namesFile);
   const status = failed ? 'fail' : directive === 'SKIP' ? 'skip' : directive === 'TODO' ? 'todo' : 'pass';
-  if (isFileFallbackName(name) || namesReportedFile(namesFile, name, false)) return undefined;
+  if (isFileFallbackName(name) || namesReportedFile(namesFile, fileLookupName(name))) return undefined;
   if (status === 'pass' && passingPoint !== 'test') return undefined;
   if (status !== 'fail' && status !== 'pass' && passingPoint !== undefined && passingPoint !== 'test') return undefined;
   return { point: { name, status }, next: block.end };

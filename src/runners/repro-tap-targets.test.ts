@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { nodeReproTapTargets } from './repro-tap-targets.js';
-import type { NamesFile } from './report-files.js';
+import { workspaceFiles, type NamesFile } from './report-files.js';
 import { classifyTestExecution } from './test-evidence.js';
 
 const imports = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n";
@@ -90,5 +90,70 @@ test('rejects unsupported nested fixtures and ambiguous or incomplete reports', 
     pass + pass,
   ]) {
     assert.equal(targets(altered, evidence(directory, altered, 0)), undefined);
+  }
+});
+
+test('rejects assertion targets whose escaped TAP names collide with extensionless files', async (context) => {
+  const directory = await fixture(context, {
+    'escaped.test.mjs': imports + "test('file#one', () => assert.fail());\ntest('file\\\\one', () => assert.fail());\n",
+    'file#one': '',
+    'file\\one': '',
+  });
+  const output = run(directory, 'escaped.test.mjs', 1);
+  assert.equal(targets(output, evidence(directory, output, 1), workspaceFiles({ cwd: directory, root: directory })), undefined);
+});
+
+test('accepts escaped punctuation targets without file collisions on red and green reports', async (context) => {
+  const directory = await fixture(context, {
+    'red.test.mjs': imports + "test('punctuation#red', () => assert.fail());\ntest('backslash\\\\red', () => assert.fail());\n",
+    'green.test.mjs': imports + "test('punctuation#green', () => {});\ntest('backslash\\\\green', () => {});\n",
+  });
+  const red = run(directory, 'red.test.mjs', 1);
+  const green = run(directory, 'green.test.mjs');
+  assert.deepEqual(targets(red, evidence(directory, red, 1)), ['punctuation\\#red', 'backslash\\\\red']);
+  assert.deepEqual(targets(green, evidence(directory, green, 0)), ['punctuation\\#green', 'backslash\\\\green']);
+});
+
+test('rejects file-like assertions after report lookup exhaustion', async (context) => {
+  const entries: Record<string, string> = {
+    'many.test.mjs': imports + Array.from({ length: 256 }, (_, index) => `test('pass-${index}', () => {});`).join('\n')
+      + "\ntest('fileone', () => assert.fail());\n",
+    fileone: '',
+  };
+  const directory = await fixture(context, entries);
+  const output = run(directory, 'many.test.mjs', 1);
+  assert.equal(targets(output, evidence(directory, output, 1), workspaceFiles({ cwd: directory, root: directory })), undefined);
+});
+
+test('rejects 255 passing points followed by an assertion matching an extensionless file', async (context) => {
+  const entries: Record<string, string> = {
+    'many.test.mjs': imports + Array.from({ length: 255 }, (_, index) => `test('pass-${index}', () => {});`).join('\n')
+      + "\ntest('file255', () => assert.fail());\n",
+    file255: '',
+  };
+  const directory = await fixture(context, entries);
+  const output = run(directory, 'many.test.mjs', 1);
+  const files = workspaceFiles({ cwd: directory, root: directory });
+  const seen = new Map<string, boolean>();
+  const exhaustedAtBoundary: NamesFile = (name, whenExhausted = true) => {
+    const cached = seen.get(name);
+    if (cached !== undefined) return cached;
+    if (seen.size >= 255) return whenExhausted;
+    const result = files(name, whenExhausted);
+    seen.set(name, result);
+    return result;
+  };
+  assert.equal(targets(output, evidence(directory, output, 1), exhaustedAtBoundary), undefined);
+});
+
+test('rejects red target labels that masquerade as TAP directives', async (context) => {
+  const directory = await fixture(context, {
+    'failure.test.mjs': imports + "test('target', () => assert.fail());\n",
+  });
+  const output = run(directory, 'failure.test.mjs', 1);
+  for (const directive of ['# skip', '#TODO']) {
+    const altered = output.replaceAll('# Subtest: target', `# Subtest: target ${directive}`)
+      .replaceAll('not ok 1 - target', `not ok 1 - target ${directive}`);
+    assert.equal(targets(altered, evidence(directory, altered, 1)), undefined);
   }
 });
