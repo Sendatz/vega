@@ -104,3 +104,51 @@ test('does not move item timestamps backward when now predates the store timesta
   assert.equal(result.store.items[0]?.updatedAt, T3);
   assert.equal(result.changes[0]?.event.at, T3);
 });
+
+test('compares store, item, and now timestamps by instant while preserving the winning ISO string', () => {
+  const cases = [
+    {
+      name: 'now is latest across an offset store timestamp',
+      storeAt: '2026-01-01T00:00:00-05:00',
+      itemAt: '2026-01-01T04:59:59.999Z',
+      now: '2026-01-01T05:00:00.001Z',
+      expected: '2026-01-01T05:00:00.001Z',
+    },
+    {
+      name: 'store is latest across an offset now timestamp',
+      storeAt: '2026-01-01T00:00:00-05:00',
+      itemAt: '2026-01-01T04:59:59.999Z',
+      now: '2026-01-01T02:00:00.000Z',
+      expected: '2026-01-01T00:00:00-05:00',
+    },
+    {
+      name: 'item is latest across lower-precision store and now timestamps',
+      storeAt: '2026-01-01T05:00:00Z',
+      itemAt: '2026-01-01T05:00:00.001Z',
+      now: '2026-01-01T00:00:00.000-05:00',
+      expected: '2026-01-01T05:00:00.001Z',
+    },
+  ];
+
+  for (const timestampCase of cases) {
+    const selected = { ...item(timestampCase.name), updatedAt: timestampCase.itemAt };
+    const current = store([selected], timestampCase.storeAt);
+    const result = reconcileObservedSnapshot(current, [selected], { [selected.id]: observation(HEAD) }, timestampCase.now);
+
+    assert.equal(result.store.updatedAt, timestampCase.expected, timestampCase.name);
+    assert.equal(result.store.items[0]?.updatedAt, timestampCase.expected, timestampCase.name);
+    assert.equal(result.changes[0]?.event.at, timestampCase.expected, timestampCase.name);
+  }
+});
+
+test('does not write timestamps that cannot be compared safely', () => {
+  const selected = item('task-10');
+  const current = store([selected], 'not-a-timestamp');
+  const result = reconcileObservedSnapshot(current, [selected], { 'task-10': observation(HEAD) }, T2);
+
+  assert.strictEqual(result.store, current);
+  assert.strictEqual(result.store.items[0], selected);
+  assert.deepEqual(result.changes, []);
+  assert.deepEqual(result.observations, {});
+  assert.deepEqual([...result.staleIds], ['task-10']);
+});
