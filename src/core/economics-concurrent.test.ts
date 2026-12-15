@@ -26,14 +26,14 @@ function sample(runId: string, jobId: string, attempt: number): ModelRunSample {
   };
 }
 
-function runChild(args: readonly string[]): Promise<{ readonly code: number | null; readonly output: string }> {
+function runChild(args: readonly string[]): Promise<{ readonly code: number | null; readonly output: string; readonly signal: string | null }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--input-type=module', '-e', args[0] ?? '', ...args.slice(1)], { stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
     child.once('error', reject);
-    child.once('exit', (code) => resolve({ code, output }));
+    child.once('exit', (code, signal) => resolve({ code, output, signal }));
   });
 }
 
@@ -69,6 +69,11 @@ test('different concurrent measured costs commit only one value and preserve byt
 
   assert.equal(outcomes.filter(({ code }) => code === 0).length, 1);
   assert.equal(outcomes.filter(({ code }) => code !== 0).length, 3);
+  for (const outcome of outcomes.filter(({ code }) => code !== 0)) {
+    assert.equal(outcome.code, 1);
+    assert.equal(outcome.signal, null);
+    assert.match(outcome.output, /Error: Run shared-run job shared-job attempt 1 already has a different cost/);
+  }
   assert.equal(content.trim().split('\n').length, 2);
   assert.equal(costs[1] !== undefined && [0.01, 0.02, 0.03, 0.04].includes(costs[1]), true);
 });
