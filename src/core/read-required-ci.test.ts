@@ -31,8 +31,8 @@ const QUERY = `query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCurso
   }
 }`;
 
-const branch = (sha = TRUNK) => ({
-  name: BRANCH,
+const branch = (sha = TRUNK, name = BRANCH) => ({
+  name,
   commit: { sha },
   protection: { required_status_checks: {
     contexts: [MAC, LINUX],
@@ -224,6 +224,32 @@ test('an invalid request identity performs zero IO', async () => {
     const result = await readRequiredCi({ ...input(executor), ...change });
     assert.equal(result.status, 'list-unreadable');
     assert.equal(calls.length, 0);
+  }
+});
+
+test('literal HEAD and malformed Unicode branches are rejected before IO', async context => {
+  for (const invalidBranch of ['HEAD', '\uD800', '\uDC00', 'feature/\uD800x', 'feature/x\uDC00']) {
+    await context.test(JSON.stringify(invalidBranch), async () => {
+      const { executor, calls } = fakeExecutor([]);
+      const result = await readRequiredCi({ ...input(executor), branch: invalidBranch });
+      assert.equal(result.status, 'list-unreadable');
+      assert.equal(calls.length, 0);
+    });
+  }
+});
+
+test('case-sensitive and valid Unicode branch names are encoded as one route component', async () => {
+  for (const [name, encodedName] of [
+    ['head', 'head'], ['feature/HEAD', 'feature%2FHEAD'],
+    ['feature/例/🚀', 'feature%2F%E4%BE%8B%2F%F0%9F%9A%80'],
+  ] as const) {
+    const { executor, calls } = fakeExecutor([branch(TRUNK, name), rules, checks()]);
+    assert.equal((await readRequiredCi({ ...input(executor), branch: name })).status, 'passed');
+    assert.deepEqual(calls.slice(0, 2), [
+      { command: 'gh', args: ['api', `repos/${OWNER}/${REPO}/branches/${encodedName}`], options: { cwd: ROOT } },
+      { command: 'gh', args: ['api', `repos/${OWNER}/${REPO}/rules/branches/${encodedName}?per_page=100`, '--paginate', '--slurp'], options: { cwd: ROOT } },
+    ]);
+    assert.equal(calls.length, 3);
   }
 });
 
