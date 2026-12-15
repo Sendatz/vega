@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -82,6 +83,36 @@ async function hasReceipt(options: Awaited<ReturnType<typeof fixture>>['options'
   }
 }
 
+function sha256(value: string | Uint8Array): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+interface StoredCandidateReceipt {
+  readonly receipt: {
+    readonly body: {
+      readonly headSha: string;
+      readonly baseSha: string;
+      readonly trunkSha: string;
+      readonly candidateTreeSha: string;
+      readonly ownerId: string;
+      readonly verifierId: string;
+      readonly policyDigest: string;
+      readonly features: readonly {
+        readonly featureId: string;
+        readonly driverId: string;
+        readonly observedSha256: string;
+        readonly artifacts: readonly { readonly path: string; readonly sha256: string }[];
+      }[];
+    };
+  };
+  readonly observations: readonly {
+    readonly featureId: string;
+    readonly driverId: string;
+    readonly observed: string;
+    readonly artifacts: readonly { readonly path: string; readonly ref: string }[];
+  }[];
+}
+
 test('issues a reviewed work candidate through its actual driver and reloads the receipt', async () => {
   const value = await fixture({ 'src/app.txt': 'fixed\n' });
   await value.commit('main', { 'src/trunk.txt': 'trunk-only\n' });
@@ -112,16 +143,46 @@ test('issues a reviewed work candidate through its actual driver and reloads the
   assert.equal(loads, 1);
   assert.equal(result.valid, true, result.reasons.join('\n'));
   assert.equal(result.coveredFeatures.join(','), 'app');
-  assert.equal(result.receiptPath === undefined, false);
+  assert.ok(result.receiptPath);
   const expectedTree = execFileSync('git', ['merge-tree', '--write-tree', trunkSha, options.headSha], { cwd: value.root, encoding: 'utf8' }).trim();
   assert.equal(result.candidateTreeSha, expectedTree);
   assert.equal((await spawns(value.spawnLog)).length, 1);
   assert.equal((await readFile(value.spawnLog, 'utf8')).includes('trunk-only'), true);
   const deployment = unattendedDeployment(input.env, [reviewer]);
-  assert.deepEqual(await checkVerifiedCandidate({ ...options, ownerId: record.ownerId, verifierId: record.verifierId, signingKey, policyDigest: unattendedDigest(deployment, 'policy-599') }), result);
-  const receipt = await readFile(result.receiptPath as string, 'utf8');
-  assert.equal(receipt.includes(options.headSha), true);
-  assert.equal(receipt.includes(record.ownerId), true);
+  const policyDigest = unattendedDigest(deployment, 'policy-599');
+  const receiptPath = result.receiptPath;
+  const stored = JSON.parse(await readFile(receiptPath, 'utf8')) as StoredCandidateReceipt;
+  const body = stored.receipt.body;
+  assert.equal(body.baseSha, record.baseSha);
+  assert.equal(body.headSha, options.headSha);
+  assert.equal(body.trunkSha, trunkSha);
+  assert.equal(body.candidateTreeSha, expectedTree);
+  assert.equal(body.ownerId, record.ownerId);
+  assert.equal(body.verifierId, reviewer);
+  assert.equal(body.policyDigest, policyDigest);
+  const feature = body.features[0];
+  const observation = stored.observations[0];
+  assert.ok(feature);
+  assert.ok(observation);
+  assert.equal(feature.featureId, 'app');
+  assert.equal(feature.driverId, 'cli');
+  assert.equal(observation.featureId, feature.featureId);
+  assert.equal(observation.driverId, feature.driverId);
+  const directory = join(value.options.cacheRoot, 'verified-candidates', options.headSha);
+  assert.equal(await readFile(join(directory, observation.observed), 'utf8'), '{"extra":true,"state":"fixed"}');
+  assert.equal(feature.observedSha256, sha256('{"extra":true,"state":"fixed"}'));
+  const artifact = feature.artifacts[0];
+  const observedArtifact = observation.artifacts[0];
+  assert.ok(artifact);
+  assert.ok(observedArtifact);
+  assert.equal(artifact.path, 'screen.txt');
+  assert.equal(observedArtifact.path, artifact.path);
+  const artifactBytes = await readFile(join(directory, observedArtifact.ref));
+  assert.equal(artifactBytes.toString('utf8'), 'screen: fixed trunk-only');
+  assert.equal(artifact.sha256, sha256(artifactBytes));
+  const beforeReload = await spawns(value.spawnLog);
+  assert.deepEqual(await checkVerifiedCandidate({ ...options, ownerId: record.ownerId, verifierId: record.verifierId, signingKey, policyDigest }), result);
+  assert.equal((await spawns(value.spawnLog)).length, beforeReload.length);
   assert.equal((await spawns(value.spawnLog)).length, 1);
 });
 
@@ -138,7 +199,7 @@ test('rejects invalid source and unauthorized caller before loading a patch', as
   assert.equal(await hasReceipt(options), false);
 });
 
-test('rejects an older signed base and a loader that dirties the checkout without launching a driver', async () => {
+test('rejects an older signed base without launching a driver', async () => {
   const value = await fixture();
   await value.commit('main', { 'src/trunk.txt': 'trunk-only\n' });
   const trunkSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
@@ -153,15 +214,29 @@ test('rejects an older signed base and a loader that dirties the checkout withou
     return patchFor(options, selected);
   };
   await assert.rejects(issueReviewedCandidate(request(options, record), makeOldBase));
+  assert.equal(loads, 1);
   assert.equal((await spawns(value.spawnLog)).length, 0);
   assert.equal(await hasReceipt(options), false);
-  await assert.rejects(issueReviewedCandidate(request(options, record), async () => {
+});
+
+test('rejects a loader that dirties a clean checkout at the signed merge base without launching a driver', async () => {
+  const value = await fixture();
+  await value.commit('main', { 'src/trunk.txt': 'trunk-only\n' });
+  const trunkSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
+  await checkout(value.root, 'reviewed-topic');
+  execFileSync('git', ['rebase', 'main'], { cwd: value.root, stdio: 'ignore' });
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
+  const options = { ...value.options, baseSha: trunkSha, headSha, trunkSha };
+  const record = await signedRecord(value.root, trunkSha, headSha);
+  let loads = 0;
+  await assert.rejects(issueReviewedCandidate(request(options, record), async (selected) => {
     loads += 1;
+    assert.equal(selected, record);
     const { writeFile } = await import('node:fs/promises');
     await writeFile(`${value.root}/dirty.txt`, 'loader dirtied checkout');
-    return patchFor(options, record);
-  }));
-  assert.equal(loads, 2);
+    return patchFor(options, selected);
+  }), { message: 'The repository root must remain a clean checkout at the expected head before candidate issuance.' });
+  assert.equal(loads, 1);
   assert.equal((await spawns(value.spawnLog)).length, 0);
   assert.equal(await hasReceipt(options), false);
 });
