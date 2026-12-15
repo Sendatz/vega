@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { lstat } from 'node:fs/promises';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { advanceDispatch, initialDispatch, isDispatchState, type DispatchAction, type DispatchRequest, type DispatchState } from './dispatch-state.js';
 import { acquireWorkLockWithRetry } from './work.js';
@@ -19,8 +20,22 @@ export function defaultDispatchPath(evidenceDir: string): string {
 }
 
 export async function loadDispatch(evidenceDir: string, repo: string): Promise<DispatchState | undefined> {
-  const value = await readJsonIfExists(defaultDispatchPath(evidenceDir));
-  if (value === undefined) return undefined;
+  const path = defaultDispatchPath(evidenceDir);
+  try {
+    const entry = await lstat(path);
+    if (!entry.isFile()) throw new Error('Invalid dispatch state');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    if (error instanceof Error && error.message === 'Invalid dispatch state') throw error;
+    throw new Error('Invalid dispatch state');
+  }
+  let value: unknown;
+  try {
+    value = await readJsonIfExists(path);
+  } catch {
+    throw new Error('Invalid dispatch state');
+  }
+  if (value === undefined) throw new Error('Invalid dispatch state');
   if (!isDispatchState(value) || value.repo !== repo) throw new Error('Invalid dispatch state');
   return value;
 }
@@ -28,17 +43,15 @@ export async function loadDispatch(evidenceDir: string, repo: string): Promise<D
 export async function updateDispatch(options: UpdateDispatchOptions): Promise<{ readonly state: DispatchState; readonly changed: boolean }> {
   const lock = await acquireWorkLockWithRetry(options.evidenceDir, 'work', options.lockTimeoutMs ?? 5000);
   try {
-    const path = defaultDispatchPath(options.evidenceDir);
-    const currentValue = await readJsonIfExists(path);
+    const currentState = await loadDispatch(options.evidenceDir, options.repo);
     let current: DispatchState;
-    if (currentValue === undefined) {
+    if (currentState === undefined) {
       if (options.action.kind !== 'reserve' || options.action.generation !== 1 || options.action.repo !== options.repo) {
         throw new Error('Invalid dispatch transition');
       }
       current = initialDispatch(options.repo, options.action.owner);
     } else {
-      if (!isDispatchState(currentValue) || currentValue.repo !== options.repo) throw new Error('Invalid dispatch state');
-      current = currentValue;
+      current = currentState;
     }
 
     const samplesClock = options.action.kind === 'reserve' || options.action.kind === 'issue' || options.action.kind === 'expire';
@@ -59,7 +72,7 @@ export async function updateDispatch(options: UpdateDispatchOptions): Promise<{ 
       }
     }
 
-    await writeJsonAtomic(path, next);
+    await writeJsonAtomic(defaultDispatchPath(options.evidenceDir), next);
     return { state: next, changed: true };
   } finally {
     await releaseLock(lock);

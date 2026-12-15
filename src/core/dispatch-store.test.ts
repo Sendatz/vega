@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -53,6 +53,51 @@ describe('dispatch store', () => {
     const mismatched = await readFile(defaultDispatchPath(path));
     await assert.rejects(updateDispatch(options(path, reserve())));
     assert.deepEqual(await readFile(defaultDispatchPath(path)), mismatched);
+  });
+
+  it('rejects malformed state and links through both public functions without changing entries', async () => {
+    const path = await evidenceDir();
+    const dispatchPath = defaultDispatchPath(path);
+    assert.equal(await loadDispatch(path, REPO), undefined);
+
+    await writeFile(dispatchPath, '{');
+    const malformed = await readFile(dispatchPath);
+    let verifierCalls = 0;
+    for (const invoke of [
+      () => loadDispatch(path, REPO),
+      () => updateDispatch(options(path, reserve(), async () => { verifierCalls += 1; })),
+    ]) {
+      await assert.rejects(invoke(), (error: unknown) => error instanceof Error && error.message === 'Invalid dispatch state');
+    }
+    assert.deepEqual(await readFile(dispatchPath), malformed);
+    assert.equal(verifierCalls, 0);
+
+    await rm(dispatchPath);
+    const target = join(path, 'valid-target.json');
+    await writeFile(target, JSON.stringify(initialDispatch(REPO, 'owner-a')));
+    await symlink(target, dispatchPath);
+    const linkTarget = await readlink(dispatchPath);
+    for (const invoke of [
+      () => loadDispatch(path, REPO),
+      () => updateDispatch(options(path, reserve(), async () => { verifierCalls += 1; })),
+    ]) {
+      await assert.rejects(invoke(), (error: unknown) => error instanceof Error && error.message === 'Invalid dispatch state');
+    }
+    assert.equal((await lstat(dispatchPath)).isSymbolicLink(), true);
+    assert.equal(await readlink(dispatchPath), linkTarget);
+    assert.equal(verifierCalls, 0);
+
+    await rm(dispatchPath);
+    const danglingTarget = join(path, 'missing-target.json');
+    await symlink(danglingTarget, dispatchPath);
+    for (const invoke of [
+      () => loadDispatch(path, REPO),
+      () => updateDispatch(options(path, reserve(), async () => { verifierCalls += 1; })),
+    ]) {
+      await assert.rejects(invoke(), (error: unknown) => error instanceof Error && error.message === 'Invalid dispatch state');
+    }
+    assert.equal((await lstat(dispatchPath)).isSymbolicLink(), true);
+    assert.equal(verifierCalls, 0);
   });
 
   it('serializes competing reservations and issues', async () => {
