@@ -227,10 +227,18 @@ test('plan-next preserves waiting and held states and carries notification recei
 });
 
 test('plan-next reports normal task help', (t) => {
-  const { run } = sandbox(t);
+  const { run, invoke } = sandbox(t);
   const result = run(['--help']);
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /plan-next --json/);
+
+  const taskHelp = invoke(['task', '--help']);
+  assert.equal(taskHelp.code, 0, taskHelp.stderr);
+  const lines = taskHelp.stdout.trim().split('\n');
+  const planNextIndex = lines.findIndex((line) => line.includes('svega task plan-next'));
+  assert.notEqual(planNextIndex, -1);
+  assert.equal(lines[planNextIndex]?.trim(), 'svega task plan-next --json');
+  assert.equal(lines[planNextIndex + 1]?.trim(), 'svega task plan-waves --tasks <file|-> [--cwd <dir>] [--home <dir>] [--json]');
 });
 
 test('plan-next output does not depend on environment or current directory', (t) => {

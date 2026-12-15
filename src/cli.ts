@@ -313,8 +313,8 @@ const commands = {
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
-      + '       svega task plan-waves --tasks <file|->\n'
-      + '       svega task plan-next --json',
+      + '       svega task plan-next --json\n'
+      + '       svega task plan-waves --tasks <file|->',
     options: {
       tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
       base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
