@@ -19,6 +19,8 @@ import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
+import { automationHoldDir } from './cli-feature-decision.js';
+import { listAutomationHolds } from './core/automation-hold.js';
 import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
 import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
@@ -387,6 +389,7 @@ const commands = {
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
+      + '       svega pr list-holds [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -2987,6 +2990,20 @@ function exportRuleset(args: Invocation): number {
   return 0;
 }
 
+async function holdDirectory(args: Invocation): Promise<string> {
+  if (args.positionals.length !== 1) throw new Error(`Unexpected argument: ${args.positionals.slice(1).join(' ')}`);
+  return automationHoldDir((await autopilotState(args)).evidenceDir);
+}
+
+async function listHolds(args: Invocation): Promise<number> {
+  const holds = await listAutomationHolds(await holdDirectory(args));
+  const text = holds.length === 0
+    ? 'No active automation holds.'
+    : holds.map(({ id, featureId, reason, revision }) => `${id} ${featureId} ${reason} ${revision}`).join('\n');
+  args.print({ holds }, text);
+  return 0;
+}
+
 async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
   if (invokedAs === 'verdict') return verdict(args);
   if (invokedAs === 'land') return land(args, true);
@@ -2996,6 +3013,7 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
   }
   if (action === 'export-ruleset') return exportRuleset(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
+  if (action === 'list-holds') return listHolds(args);
   return verdict(args);
 }
 
@@ -6244,8 +6262,11 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (resolved === undefined) throw new Error(`Unknown command: ${command}. Run: svega help --all`);
     const { canonical, invokedAs } = resolved;
     const definition = commands[canonical];
-    const options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
+    let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
+    if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
+      options = { ...globalOptions };
+    }
     if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
       delete options.input;
     }
