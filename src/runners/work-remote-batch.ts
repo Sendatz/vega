@@ -83,11 +83,17 @@ function recordedHead(item: WorkItem): string | undefined {
   return undefined;
 }
 
-function parsePullRequest(value: unknown, repository: string, item: WorkItem): WorkRemotePr | undefined {
+function parsePullRequest(
+  value: unknown,
+  repository: string,
+  item: WorkItem,
+  allowDifferentNumber = false,
+  requireRecordedHead = true,
+): WorkRemotePr | undefined {
   if (!isRecord(value)) return undefined;
   const { number, state, headRefOid, headRefName, mergedAt, mergeCommit, isCrossRepository, baseRepository, commits } = value;
   if (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0) return undefined;
-  if (item.pr !== undefined && number !== item.pr) return undefined;
+  if (!allowDifferentNumber && item.pr !== undefined && number !== item.pr) return undefined;
   if (state !== 'OPEN' && state !== 'CLOSED' && state !== 'MERGED') return undefined;
   if (!isOid(headRefOid) || headRefName !== item.binding.branch || isCrossRepository !== false) return undefined;
   if (!isRecord(baseRepository) || baseRepository.nameWithOwner !== repository) return undefined;
@@ -96,7 +102,7 @@ function parsePullRequest(value: unknown, repository: string, item: WorkItem): W
   const mergeCommitSha = isRecord(mergeCommit) && isOid(mergeCommit.oid) ? mergeCommit.oid : undefined;
   const hasMergeCommit = mergeCommitSha !== undefined;
   if (state === 'MERGED') {
-    if (!hasMergeCommit || !isTimestamp(mergedAt) || recordedHead(item) !== headRefOid) return undefined;
+    if (!hasMergeCommit || !isTimestamp(mergedAt) || (requireRecordedHead && recordedHead(item) !== headRefOid)) return undefined;
   } else if (mergeCommit !== null && (!hasMergeCommit || state !== 'OPEN')) {
     return undefined;
   }
@@ -176,6 +182,17 @@ export function parseRemoteBatch(
       return HOLD;
     }
     if (group.nodes.length === 0) return item.pr === undefined ? { available: true } : HOLD;
+    if (item.pr !== undefined && group.nodes.length === 2) {
+      const candidates = group.nodes.map((node) => parsePullRequest(node, repository, item, true, false));
+      if (candidates.some((candidate) => candidate === undefined)) return HOLD;
+      const rows = candidates.filter((candidate): candidate is WorkRemotePr => candidate !== undefined);
+      if (rows[0]?.number === rows[1]?.number) return HOLD;
+      const matches = rows.filter((candidate) => candidate.number === item.pr);
+      if (matches.length !== 1) return HOLD;
+      const matchedNode = group.nodes.find((node) => isRecord(node) && node.number === item.pr);
+      const pr = parsePullRequest(matchedNode, repository, item);
+      return pr === undefined ? HOLD : { available: true, pr };
+    }
     if (group.nodes.length !== 1) return HOLD;
     const pr = parsePullRequest(group.nodes[0], repository, item);
     return pr === undefined ? HOLD : { available: true, pr };

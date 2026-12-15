@@ -164,6 +164,70 @@ test('holds every row involved in duplicate discovered or reserved PR numbers', 
   assert.deepEqual(reserved[2], { available: true, pr: { number: 23, state: 'open', headSha: HEAD, ci: 'passing' } });
 });
 
+test('binds one exact known PR from a complete two-row same-branch page', () => {
+  const branch = 'feature/known';
+  const registered = item(branch, 52);
+  const closedOlder = candidate(branch, { number: 51, state: 'CLOSED' });
+  const openRegistered = candidate(branch, { number: 52 });
+
+  for (const rows of [[closedOlder, openRegistered], [openRegistered, closedOlder]]) {
+    assert.deepEqual(parseRemoteBatch(response([group(rows)]), REPOSITORY, [registered]), [
+      { available: true, pr: { number: 52, state: 'open', headSha: HEAD, ci: 'passing' } },
+    ]);
+  }
+});
+
+test('validates unrelated merged PR metadata without binding it to the known PR head', () => {
+  const branch = 'feature/known';
+  const olderHead = 'd'.repeat(40);
+  const olderMerged = candidate(branch, {
+    number: 51,
+    state: 'MERGED',
+    headRefOid: olderHead,
+    mergedAt: NOW,
+    mergeCommit: { oid: MERGE },
+    commits: { nodes: [{ commit: { oid: olderHead, statusCheckRollup: {
+      state: 'SUCCESS',
+      contexts: { nodes: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' }], pageInfo: { hasNextPage: false } },
+    } } }] },
+  });
+  const registered = candidate(branch, { number: 52 });
+
+  assert.deepEqual(parseRemoteBatch(response([group([olderMerged, registered])]), REPOSITORY, [item(branch, 52)]), [
+    { available: true, pr: { number: 52, state: 'open', headSha: HEAD, ci: 'passing' } },
+  ]);
+});
+
+test('holds ambiguous, incomplete, or invalid known-PR two-row pages', () => {
+  const branch = 'feature/known';
+  const registered = item(branch, 52);
+  const target = candidate(branch, { number: 52 });
+  const other = candidate(branch, { number: 51, state: 'CLOSED' });
+  const rows = [
+    [target, candidate(branch, { number: 52, state: 'CLOSED' })],
+    [other, candidate(branch, { number: 53, state: 'CLOSED' })],
+    [other, target, candidate(branch, { number: 53, state: 'CLOSED' })],
+    [target, candidate(branch, { number: 51, state: 'CLOSED', headRefName: 'feature/other' })],
+    [target, candidate(branch, { number: 51, state: 'CLOSED', isCrossRepository: true })],
+    [target, candidate(branch, { number: 51, state: 'MERGED', mergedAt: NOW, mergeCommit: null })],
+  ];
+  for (const page of rows) {
+    assert.equal(parseRemoteBatch(response([group(page)]), REPOSITORY, [registered])[0]?.available, false);
+  }
+  assert.equal(parseRemoteBatch(response([group([other, target], true)]), REPOSITORY, [registered])[0]?.available, false);
+});
+
+test('holds cross-alias reuse of a known PR number', () => {
+  const knownBranch = 'feature/known';
+  const result = parseRemoteBatch(response([
+    group([candidate(knownBranch, { number: 52 }), candidate(knownBranch, { number: 51, state: 'CLOSED' })]),
+    group([candidate('feature/neighbor', { number: 52 })]),
+  ]), REPOSITORY, [item(knownBranch, 52), item('feature/neighbor')]);
+
+  assert.equal(result[0]?.available, false);
+  assert.equal(result[1]?.available, false);
+});
+
 test('rejects impossible merged timestamps and preserves valid UTC and offset timestamps', () => {
   const branch = 'feature/merged';
   const merged = (mergedAt: string): Record<string, unknown> => candidate(branch, {
