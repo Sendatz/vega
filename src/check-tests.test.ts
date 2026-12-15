@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const sourceRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+const launcher = join(sourceRoot, 'scripts', 'check-tests.mjs');
+const cacheRoot = process.env.SVEGA_CACHE_DIR ?? join(homedir(), '.cache', 'svega');
+const phase5File = 'dist/phase5-mutants.test.js';
+
+const createFixture = async (files: Record<string, string>) => {
+  await mkdir(cacheRoot, { recursive: true });
+  const root = await mkdtemp(join(cacheRoot, 'suite-schedule-'));
+  const markerFile = join(root, 'markers.txt');
+  await writeFile(markerFile, '');
+  await Promise.all(Object.entries(files).map(async ([relativePath, marker]) => {
+    const file = join(root, relativePath);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, [
+      "import { appendFileSync } from 'node:fs';",
+      `if (!process.env.SCHEDULE_MARKERS) throw new Error('missing marker path');`,
+      `appendFileSync(process.env.SCHEDULE_MARKERS, ${JSON.stringify(`${marker}\n`)});`,
+      `if (process.env.SCHEDULE_FAIL === ${JSON.stringify(marker)}) throw new Error('requested failure');`,
+    ].join('\n'));
+  }));
+  await copyFile(launcher, join(root, 'check-tests.mjs'));
+  return { root, markerFile };
+};
+
+const runFixture = (root: string, markerFile: string, failMarker?: string) => spawnSync(
+  process.execPath,
+  [join(root, 'check-tests.mjs')],
+  {
+    cwd: root,
+    encoding: 'utf8',
+    env: Object.assign(Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT'),
+    ), {
+      SCHEDULE_MARKERS: markerFile,
+      ...(failMarker === undefined ? {} : { SCHEDULE_FAIL: failMarker }),
+    }),
+  },
+);
+
+const markers = async (path: string) => (await readFile(path, 'utf8')).trim().split('\n').filter(Boolean);
+
+test('runs the exact root and nested test inventory with Phase 5 alone first', async () => {
+  const files = {
+    [phase5File]: 'phase5',
+    'dist/alpha.test.js': 'alpha',
+    'dist/nested/phase5-mutants.test.js': 'nested-phase5',
+    'dist/nested with spaces/test file.test.js': 'spaced',
+    'dist/not-a-test.js': 'ignored-js',
+    'dist/target.d.ts': 'ignored-declaration',
+  };
+  const { root, markerFile } = await createFixture(files);
+  try {
+    const result = runFixture(root, markerFile);
+    assert.equal(result.error, undefined);
+    assert.equal(result.signal, null);
+    assert.equal(result.status, 0, result.stderr);
+    const actual = await markers(markerFile);
+    assert.equal(actual[0], 'phase5', `${result.stdout}\n${result.stderr}`);
+    assert.deepEqual(actual.slice(1).sort(), ['alpha', 'nested-phase5', 'spaced']);
+    assert.equal(actual.length, 4);
+    assert.equal((result.stdout.match(/TAP version 13/g) ?? []).length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runs the remaining group when Phase 5 fails and preserves both test outputs', async () => {
+  const { root, markerFile } = await createFixture({
+    [phase5File]: 'phase5',
+    'dist/alpha.test.js': 'alpha',
+  });
+  try {
+    const result = runFixture(root, markerFile, 'phase5');
+    assert.equal(result.error, undefined);
+    assert.equal(result.signal, null);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, /requested failure/);
+    assert.equal((await markers(markerFile)).length, 2);
+    assert.equal((result.stdout.match(/TAP version 13/g) ?? []).length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fails when a remaining test file fails', async () => {
+  const { root, markerFile } = await createFixture({
+    [phase5File]: 'phase5',
+    'dist/alpha.test.js': 'alpha',
+  });
+  try {
+    const result = runFixture(root, markerFile, 'alpha');
+    assert.equal(result.error, undefined);
+    assert.equal(result.signal, null);
+    assert.notEqual(result.status, 0);
+    assert.deepEqual((await markers(markerFile)).slice(0, 1), ['phase5']);
+    assert.equal((await markers(markerFile)).length, 2);
+    assert.equal((result.stdout.match(/TAP version 13/g) ?? []).length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fails closed when Phase 5 is absent or no other test file remains', async () => {
+  const absent = await createFixture({ 'dist/alpha.test.js': 'alpha' });
+  try {
+    const result = runFixture(absent.root, absent.markerFile);
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(await markers(absent.markerFile), []);
+  } finally {
+    await rm(absent.root, { recursive: true, force: true });
+  }
+
+  const onlyPhase5 = await createFixture({ [phase5File]: 'phase5' });
+  try {
+    const result = runFixture(onlyPhase5.root, onlyPhase5.markerFile);
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(await markers(onlyPhase5.markerFile), []);
+  } finally {
+    await rm(onlyPhase5.root, { recursive: true, force: true });
+  }
+});
