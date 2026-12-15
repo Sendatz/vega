@@ -210,3 +210,31 @@ test('rejects missing children, orphan links, duplicate ids, repeated children a
     : item.id === 'b' ? splitDecision(item, 'e'.repeat(40)) : undefined;
   assert.equal(validSplitLinks([a, b, c, d], latest), false);
 });
+
+test('rejects an extra splitInto key with otherwise matching links', () => {
+  const family = parentFamily();
+  assert.equal(validSplitLinks([family.parent, ...family.children], family.latest), true);
+  const parentWithExtraKey = {
+    ...family.parent,
+    splitInto: { ...splitInto(family.parent), extra: true },
+  } as unknown as WorkItem & SplitFields;
+  assert.equal(validSplitLinks([parentWithExtraKey, ...family.children], family.latest), false);
+});
+
+test('rejects a one-child family after removing the second child and its backlink', () => {
+  const family = parentFamily();
+  assert.equal(validSplitLinks([family.parent, ...family.children], family.latest), true);
+  const parentWithOneChild = linked(family.parent, {
+    splitInto: { ...splitInto(family.parent), childIds: ['child-a'] },
+  });
+  assert.equal(validSplitLinks([parentWithOneChild, required(family.children[0])], family.latest), false);
+});
+
+test('rejects a backlink to an existing parent that omits the child', () => {
+  const family = parentFamily();
+  assert.equal(validSplitLinks([family.parent, ...family.children], family.latest), true);
+  const omittedChild = linked(active('child-c'), {
+    splitFrom: { parentId: family.parent.id, position: 0, planHash: hash },
+  });
+  assert.equal(validSplitLinks([family.parent, ...family.children, omittedChild], family.latest), false);
+});
