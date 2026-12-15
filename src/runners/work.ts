@@ -600,7 +600,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
             requireCountersign: gateLoosening.length > 0,
           });
           verdictValid = validity;
-          if (moved && validity.valid) {
+          if (validity.valid) {
             const gate = options.item.gate;
             const record = options.ledgerRecord;
             if (record.headSha !== gate.headSha || record.baseSha !== gate.baseSha
@@ -611,7 +611,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
                 carriedByPatchId: false,
                 reason: 'The original gate and verdict do not match. Fresh independent verification is required.',
               };
-            } else {
+            } else if (moved) {
               const baseAncestor = await execLocal(
                 executor,
                 'git',

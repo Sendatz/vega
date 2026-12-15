@@ -24,6 +24,17 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
 }
 
+function commitPatchId(cwd: string, head: string): string {
+  const patch = execFileSync('git', ['show', '--format=', '--no-ext-diff', head], {
+    cwd,
+    env: gitEnv,
+    encoding: 'utf8',
+  });
+  return execFileSync('git', ['patch-id', '--stable'], { cwd, env: gitEnv, input: patch, encoding: 'utf8' })
+    .trim()
+    .split(/\s+/)[0] ?? '';
+}
+
 function write(root: string, path: string, content: string): void {
   writeFileSync(join(root, path), content);
 }
@@ -146,7 +157,21 @@ async function reviewedTask(t: test.TestContext, overlap = false) {
     await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer2', '--evidence', 'verified updated head');
     return checks;
   };
-  return { b0, worktree, run, succeed, trunkCommit, commit, update, checkMerge, rereview, git: (...args: string[]) => git(worktree, ...args) };
+  return {
+    b0,
+    repo,
+    worktree,
+    run,
+    succeed,
+    trunkCommit,
+    commit,
+    update,
+    checkMerge,
+    rereview,
+    git: (...args: string[]) => git(worktree, ...args),
+    repoGit: (...args: string[]) => git(repo, ...args),
+    repoWrite: (path: string, content: string) => write(repo, path, content),
+  };
 }
 
 
@@ -170,6 +195,41 @@ test('a carried verdict stays pinned and valid on two observations after unrelat
   assert.equal(afterItems.items[0]?.stage, 'review-passed');
   assert.equal(afterItems.items[0]?.rebases, 1);
   assert.equal(afterItems.items[0]?.gate?.headSha, originalGateHead);
+});
+
+test('a second review for the same PR on another head invalidates the pinned gate', async (t) => {
+  const task = await reviewedTask(t);
+  const original = await task.checkMerge();
+  assert.equal(original.code, 0, `${original.stdout}\n${original.stderr}`);
+
+  const originalHead = task.git('rev-parse', 'HEAD');
+  task.repoGit('checkout', '-b', 'alternate', task.b0);
+  task.repoWrite('caller.mjs', caller("export const tripled = () => value() * 3;\n"));
+  task.repoGit('add', 'caller.mjs');
+  task.repoGit('commit', '-m', 'change caller');
+  const alternateBase = task.repoGit('rev-parse', 'HEAD');
+  task.repoGit('cherry-pick', originalHead);
+  const alternateHead = task.repoGit('rev-parse', 'HEAD');
+  assert.equal(commitPatchId(task.repo, alternateHead), commitPatchId(task.repo, originalHead));
+  task.repoGit('checkout', '--detach', alternateHead);
+
+  const recorded = await task.succeed(
+    'pr', 'record-review', '--pr', 'work:task-1', '--owner', 'implementer', '--verifier', 'second-verifier',
+    '--decision', 'pass', '--summary', 'reviewed a different head', '--evidence', 'reviewed alternate head',
+    '--head', alternateHead, '--base', alternateBase,
+  );
+  assert.match(recorded.stdout, /Recorded pass verdict for work:task-1/);
+  task.repoGit('checkout', 'main');
+
+  for (let index = 0; index < 2; index += 1) {
+    const observed = await task.checkMerge();
+    assert.equal(observed.code, 1, `${observed.stdout}\n${observed.stderr}`);
+    assert.doesNotMatch(observed.stdout, /^Trunk impact: merge$/m);
+  }
+  const after = await task.succeed('task', 'status', '--json');
+  const items = JSON.parse(after.stdout) as { items: Array<{ stage: string; rebases: number }> };
+  assert.equal(items.items[0]?.stage, 'in-progress');
+  assert.equal(items.items[0]?.rebases, 0);
 });
 
 test('a carried verdict is withheld when incorporated trunk changed a tested caller', async (t) => {
