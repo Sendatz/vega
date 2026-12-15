@@ -4,6 +4,9 @@ export interface PostMergeCheckRun {
   readonly name: string;
   readonly status: 'queued' | 'in_progress' | 'completed';
   readonly conclusion: string | null;
+  readonly attempt?: number;
+  readonly stepCount?: number | null;
+  readonly allocationNotice?: boolean | null;
 }
 
 export interface PostMergeWatchInput {
@@ -18,14 +21,13 @@ export interface PostMergeWatchInput {
 export interface PostMergeWatchVerdict {
   readonly status: 'pending' | 'healthy' | 'revert-recommended' | 'investigate-release';
   readonly failedChecks: readonly string[];
+  readonly causes: PostMergeCauseSummary;
   readonly revertBranch?: string;
   readonly revertCommand?: readonly string[];
   readonly summary: string;
 }
 
 const COMMIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
-
-const HEALTHY_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'skipped', 'neutral']);
 
 const FAILING_CONCLUSIONS: ReadonlySet<string> = new Set([
   'failure',
@@ -63,28 +65,35 @@ function isFailed({ status, conclusion }: PostMergeCheckRun): boolean {
   return status === 'completed' && conclusion !== null && FAILING_CONCLUSIONS.has(conclusion);
 }
 
-function isHealthy({ status, conclusion }: PostMergeCheckRun): boolean {
-  return status === 'completed' && conclusion !== null && HEALTHY_CONCLUSIONS.has(conclusion);
+function isOptionalSkippedOrNeutral(checks: readonly PostMergeCheckRun[], name: string): boolean {
+  const named = checks.filter((check) => check.name === name);
+  if (named.length === 0) return false;
+  const latestAttempt = named.reduce((largest, check) => Math.max(largest, check.attempt ?? 1), -Infinity);
+  return named.filter((check) => (check.attempt ?? 1) === latestAttempt).every((check) =>
+    check.status === 'completed' && (check.conclusion === 'skipped' || check.conclusion === 'neutral'));
 }
 
-function isPending({ checks, expectedChecks = [] }: PostMergeWatchInput): boolean {
-  const present = new Set(checks.map(({ name }) => name));
-  return checks.length === 0
-    || !checks.every(isHealthy)
-    || expectedChecks.some((name) => name.trim() !== '' && !present.has(name));
+function hasLatestSuccessfulCheck(jobs: readonly PostMergeJobEvidence[], names: readonly string[]): boolean {
+  return names.some((name) => summarizePostMergeCauses(jobs, [name]).status === 'passed');
 }
 
 export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWatchVerdict {
   assertValidInput(input);
-  const { mergeCommitSha, prNumber, branch, checks } = input;
+  const { mergeCommitSha, prNumber, branch, checks, expectedChecks = [] } = input;
   const subject = `PR #${prNumber} on ${branch}`;
-  const failedChecks = [...new Set(checks.filter(isFailed).map(({ name }) => name))].sort();
+  const jobs = checks.map(({ name, status, conclusion, attempt = 1, stepCount = null, allocationNotice = null }) => ({
+    name, status, conclusion, attempt, stepCount, allocationNotice,
+  }));
+  const names = [...new Set([...checks.map(({ name }) => name), ...nonBlank(expectedChecks)])];
+  const causes = summarizePostMergeCauses(jobs, names);
+  const failedChecks = [...causes.failed].sort();
   const releaseChecks = input.releaseChecks ?? [];
 
   if (failedChecks.length > 0 && failedChecks.every((name) => releaseChecks.includes(name))) {
     return {
       status: 'investigate-release',
       failedChecks,
+      causes,
       summary: `${subject}: release check failed, investigate the release instead of reverting: ${failedChecks.join(', ')}`,
     };
   }
@@ -92,15 +101,28 @@ export function evaluatePostMergeWatch(input: PostMergeWatchInput): PostMergeWat
     return {
       status: 'revert-recommended',
       failedChecks,
+      causes,
       revertBranch: `svega/revert-pr-${prNumber}`,
       revertCommand: ['git', 'revert', '--no-edit', mergeCommitSha],
       summary: `${subject}: revert recommended, failed checks: ${failedChecks.join(', ')}`,
     };
   }
-  if (isPending(input)) {
-    return { status: 'pending', failedChecks, summary: `${subject}: waiting for checks to complete` };
+  const expected = new Set(nonBlank(expectedChecks));
+  const hasSuccessfulProof = hasLatestSuccessfulCheck(jobs, names);
+  const relevantUnproven = causes.unproven.filter((name) => expected.has(name)
+    || !isOptionalSkippedOrNeutral(checks, name) || !hasSuccessfulProof);
+  const hasUnresolvedCause = checks.length === 0 || causes.pending.length > 0
+    || causes.notAllocated.length > 0 || relevantUnproven.length > 0;
+  if (hasUnresolvedCause) {
+    const reasons = [
+      checks.length === 0 ? 'no checks observed' : '',
+      causes.pending.length > 0 ? `pending: ${causes.pending.join(', ')}` : '',
+      relevantUnproven.length > 0 ? `unproven: ${relevantUnproven.join(', ')}` : '',
+      causes.notAllocated.length > 0 ? `not allocated: ${causes.notAllocated.join(', ')}` : '',
+    ].filter((reason) => reason !== '');
+    return { status: 'pending', failedChecks, causes, summary: `${subject}: waiting for checks; ${reasons.join('; ')}` };
   }
-  return { status: 'healthy', failedChecks, summary: `${subject}: all checks passed` };
+  return { status: 'healthy', failedChecks, causes, summary: `${subject}: all checks passed` };
 }
 
 export interface LandedChecks {
