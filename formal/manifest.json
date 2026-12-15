@@ -48,7 +48,7 @@
         "src/runners/mission.ts",
         "src/core/task-wave-planner.ts"
       ],
-      "syncedCommitSha": "e77628a25534c399d4b26ee962ea49cd7f279374"
+      "syncedCommitSha": "4153010b22ca9a544fa54115a88ea53caff7ce2b"
     },
     {
       "id": "step-lifetime",
