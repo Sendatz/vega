@@ -77,3 +77,36 @@ test('ignores command-looking unused fields, does not mutate inputs, and namespa
   assert.deepEqual(input, before);
   assert.deepEqual(readTrackerTickets('linear', linearPage([linear])).map((row) => row.id), ['linear:1']);
 });
+
+test('requires exact Linear ids and state types while accepting hyphenated UUIDs', () => {
+  const uuid = '550e8400-e29b-41d4-a716-446655440000';
+  assert.deepEqual(readTrackerTickets('linear', linearPage([linearIssue(uuid)])), [
+    { id: `linear:${uuid}`, title: `${uuid} title`, evidence: [`https://linear.app/acme/issue/${uuid}/example`] },
+  ]);
+  assert.throws(() => readTrackerTickets('linear', linearPage([
+    { ...linearIssue('ABC-1'), id: ' ABC-1 ', url: 'https://linear.app/acme/issue/ABC-1' },
+  ])));
+  assert.throws(() => readTrackerTickets('linear', linearPage([
+    { ...linearIssue('ABC-1', ' started '), url: 'https://linear.app/acme/issue/ABC-1' },
+  ])));
+});
+
+test('rejects empty GitHub userinfo and raw whitespace or backslashes in both provider URLs', () => {
+  assert.throws(() => readTrackerTickets('github', [
+    { ...githubIssue(1, 'issue'), html_url: 'https://@github.com/acme/project/issues/1' },
+  ]));
+  for (const url of [
+    'https://github.com/acme/project/issues/1\n',
+    'https://github.com/acme/project/issues/1 ',
+    'https://github.com\\acme\\project\\issues\\1',
+  ]) {
+    assert.throws(() => readTrackerTickets('github', [{ ...githubIssue(1, 'issue'), html_url: url }]));
+  }
+  for (const url of [
+    'https://linear.app/acme/issue/ABC-1\n',
+    'https://linear.app/acme/issue/ABC-1 ',
+    'https://linear.app\\acme\\issue\\ABC-1',
+  ]) {
+    assert.throws(() => readTrackerTickets('linear', linearPage([{ ...linearIssue('ABC-1'), url }])));
+  }
+});

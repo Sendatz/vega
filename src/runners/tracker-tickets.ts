@@ -18,15 +18,16 @@ function nonblank(value: unknown): value is string {
 
 function canonicalUrl(value: unknown, tracker: Tracker): value is string {
   if (!nonblank(value)) return false;
-  if (/[?#]/.test(value)) return false;
+  if (/[?#\\\s]/.test(value)) return false;
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash) return false;
-    const authority = /^https:\/\/([^/]+)/i.exec(value)?.[1];
-    const host = authority?.split('@').at(-1);
-    if (!host || host.includes(':')) return false;
-    if (tracker === 'github') return url.hostname === 'github.com' && /^\/[^/]+\/[^/]+\/issues\/[1-9]\d*$/.test(url.pathname);
-    return url.hostname === 'linear.app' && /^\/[^/]+\/issue\/[a-zA-Z0-9-]+(?:\/[^/]*)?$/.test(url.pathname);
+    const structure = /^https:\/\/([^/]+)(\/[^?#]*)$/i.exec(value);
+    const authority = structure?.[1];
+    const path = structure?.[2];
+    if (!authority || !path || authority.includes('@') || authority.includes(':') || authority.toLowerCase() !== url.hostname || url.pathname !== path) return false;
+    if (tracker === 'github') return url.hostname === 'github.com' && /^\/[^/]+\/[^/]+\/issues\/[1-9]\d*$/.test(path);
+    return url.hostname === 'linear.app' && /^\/[^/]+\/issue\/[a-zA-Z0-9-]+(?:\/[^/]*)?$/.test(path);
   } catch {
     return false;
   }
@@ -99,8 +100,8 @@ function readLinear(data: unknown): readonly ScoutSuggestion[] {
     }
     for (const item of issues.nodes) {
       if (!isRecord(item) || !nonblank(item.id) || !isRecord(item.state) || !nonblank(item.state.type)) fail('Linear issue fields are malformed');
-      const id = item.id.trim();
-      const state = item.state.type.trim();
+      const id = item.id;
+      const state = item.state.type;
       const knownStates = ['triage', 'backlog', 'unstarted', 'started', 'completed', 'canceled', 'duplicate'];
       if (!knownStates.includes(state)) fail('Linear issue state is unknown');
       const archived = item.archivedAt !== undefined && item.archivedAt !== null;
