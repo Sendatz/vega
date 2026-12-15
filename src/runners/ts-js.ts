@@ -92,9 +92,9 @@ async function executeFile(
 
 function executePackageManager(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
   if (process.platform !== 'win32') return executeFile(executable, args, cwd, env);
-  const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(delimiter)
+  const extensions = (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(delimiter)
     .filter((extension) => ['.com', '.exe', '.bat', '.cmd'].includes(extension));
-  const launcher = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  const launcher = (env.PATH ?? '').split(delimiter).filter(Boolean)
     .flatMap((directory) => extensions.map((extension) => resolve(cwd, directory.replace(/^"|"$/g, ''), executable + extension)))
     .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile()) ?? executable;
   if (!/\.(cmd|bat)$/i.test(launcher)) return executeFile(launcher, args, cwd, env);
@@ -105,7 +105,7 @@ function executePackageManager(executable: string, args: readonly string[], cwd:
   // Expand quoted values once in cmd.exe, with delayed expansion disabled.
   const command = '"' + names.map((name) => `"%${name}%"`).join(' ') + '"';
   const batchEnv = { ...env, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
-  return executeFile(process.env.ComSpec ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true);
+  return executeFile(env.ComSpec ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true);
 }
 
 function findingPath(root: string, file: string): string {
@@ -472,7 +472,7 @@ export async function previewTsJsTestCommand(options: TestRunOptions): Promise<s
   return displayCommand(executable, args);
 }
 
-export async function runTsJsTest(options: TestRunOptions): Promise<TestRunResult> {
+export async function runTsJsTest(options: TestRunOptions, environment: NodeJS.ProcessEnv = process.env): Promise<TestRunResult> {
   const { mode } = options;
   const start = performance.now();
   const root = resolve(options.worktreeRoot);
@@ -488,7 +488,7 @@ export async function runTsJsTest(options: TestRunOptions): Promise<TestRunResul
       const cache = join(scratch, 'cache');
       await Promise.all([ensureDir(temporary), ensureDir(cache)]);
       const env = {
-        ...process.env,
+        ...environment,
         NODE_TEST_CONTEXT: undefined,
         TMPDIR: temporary,
         TMP: temporary,
