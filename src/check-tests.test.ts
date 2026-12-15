@@ -65,7 +65,10 @@ test('runs the exact root and nested test inventory with Phase 5 alone first', a
     'dist/what?.test.js': 'question',
     'dist/whatx.test.js': 'decoy-question',
     'dist/+(one).test.js': 'extglob',
+    'dist/!(one).test.js': 'extglob-negation',
     'dist/one.test.js': 'decoy-extglob',
+    'dist/left{.test.js': 'brace-open',
+    'dist/right}.test.js': 'brace-close',
     'dist/not-a-test.js': 'ignored-js',
     'dist/target.d.ts': 'ignored-declaration',
   };
@@ -78,9 +81,11 @@ test('runs the exact root and nested test inventory with Phase 5 alone first', a
     const actual = await markers(markerFile);
     assert.equal(actual[0], 'phase5', `${result.stdout}\n${result.stderr}`);
     assert.deepEqual(actual.slice(1).sort(), [
-      'alpha', 'asterisk', 'braces', 'brackets', 'extglob', 'nested-phase5', 'question', 'spaced',
+      'alpha', 'asterisk', 'brace-close', 'brace-open', 'braces', 'brackets',
+      'decoy-asterisk', 'decoy-extglob', 'decoy-question', 'decoy-x', 'extglob', 'extglob-negation',
+      'nested-phase5', 'question', 'spaced',
     ]);
-    assert.equal(actual.length, 9);
+    assert.equal(actual.length, 16);
     assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
     for (const marker of actual.slice(1)) {
       assert.match(result.stdout, new RegExp(`SCHEDULE_OUTPUT_${marker}`));
@@ -123,6 +128,27 @@ test('fails when a remaining test file fails', async () => {
     assert.equal((await markers(markerFile)).length, 2);
     assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
     assert.match(result.stdout, /SCHEDULE_OUTPUT_alpha/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fails when a literal bracketed test fails beside its glob match', async () => {
+  const { root, markerFile } = await createFixture({
+    [phase5File]: 'phase5',
+    'dist/alpha.test.js': 'alpha',
+    'dist/[x].test.js': 'literal-bracket',
+    'dist/x.test.js': 'bracket-match',
+  });
+  try {
+    const result = runFixture(root, markerFile, { failMarker: 'literal-bracket' });
+    assert.notEqual(result.status, 0);
+    assert.deepEqual((await markers(markerFile)).slice(0, 1), ['phase5']);
+    assert.deepEqual((await markers(markerFile)).slice(1).sort(), [
+      'alpha', 'bracket-match', 'literal-bracket',
+    ]);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_literal-bracket/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
