@@ -5,6 +5,8 @@ import type { GateLooseningFinding, TrunkImpactVerdict, VerdictAuthPolicy, Verdi
 import { execGit } from './git.js';
 import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
+import { rollupRequiredCiRead } from './ci-rollup.js';
+import { classifyRequiredCi, type RequiredCheckList } from './required-ci.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -183,6 +185,7 @@ export interface SafeLandingInput {
   readonly mergeQueue?: boolean;
   readonly riskAutoOnly?: boolean;
   readonly riskVerdict?: LandingRiskVerdict;
+  readonly requiredChecks?: RequiredCheckList;
 }
 
 export type SafeLandingResult = {
@@ -237,7 +240,7 @@ async function hasActiveMergeQueueEntry(repoRoot: string, executor: LandingExecu
 
 export async function executeSafeLanding({
   repoRoot, prNumber, mode, impact, executor = execute, dryRun = false, mergeQueue = false,
-  riskAutoOnly = false, riskVerdict,
+  riskAutoOnly = false, riskVerdict, requiredChecks,
 }: SafeLandingInput): Promise<SafeLandingResult> {
   if (impact.action === 'blocked-no-verdict' || impact.action === 'blocked-unverified-loosening') {
     return { status: 'blocked', reason: impact.reasons.join(' ') };
@@ -279,7 +282,9 @@ export async function executeSafeLanding({
       return { status: 'blocked', reason: 'GitHub did not identify the repository default branch.' };
     }
     const trunk = defaultBranchRef.name;
-    const before = await githubJson(repoRoot, executor, ['pr', 'view', pr, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid']);
+    const preflightFields = 'state,mergedAt,baseRefName,headRefOid,baseRefOid'
+      + (requiredChecks === undefined ? '' : ',statusCheckRollup');
+    const before = await githubJson(repoRoot, executor, ['pr', 'view', pr, '--json', preflightFields]);
     if (before.baseRefName !== trunk) return { status: 'blocked', reason: `PR #${pr} must target ${trunk}.` };
     if (before.headRefOid !== refs.head) return { status: 'blocked', reason: 'PR head changed. Evaluate trunk impact again.' };
     const targetOid = isGitHubObject(defaultBranchRef.target) ? defaultBranchRef.target.oid : undefined;
@@ -296,6 +301,12 @@ export async function executeSafeLanding({
       return { status: 'blocked', reason: 'Trunk advanced since impact evaluation. Evaluate trunk impact again.' };
     }
     if (before.state !== 'OPEN') return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
+    if (requiredChecks !== undefined) {
+      const ci = classifyRequiredCi(requiredChecks, rollupRequiredCiRead(before.statusCheckRollup, refs.head), refs.head);
+      if (ci.status !== 'passed' && ci.status !== 'none-required') {
+        return { status: 'blocked', reason: `Required CI for ${refs.head} is ${ci.status}. Read CI again before landing.` };
+      }
+    }
     const merge = ['pr', 'merge', pr, '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', refs.head];
     await executor('gh', merge, { cwd: repoRoot });
     const { state, mergedAt, baseRefName, headRefOid, mergeCommit, autoMergeRequest } = await githubJson(

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -6,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { execGit } from '../core/git.js';
 import type { VerifyDriverSpec } from '../types.js';
 import { runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
+import type { ReadinessClock } from './feature-ready.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
 for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
@@ -28,6 +30,19 @@ const gone = '! kill -0 "$(cat "$SERVICE_PID")" 2>/dev/null';
 const exercise = `printf '{"retry":%s}' "$(tr -cd 0-9 < src/old/pay.ts)" > "$SVEGA_OBSERVED_JSON"`;
 const signalled = 'Service exited with a signal.';
 const earlyZero = 'Service exited before teardown; the start command must stay in the foreground.';
+const served = '"$(dirname "$SERVICE_PID")/served"';
+const failsOnceServed = `if [ -e ${served} ]; then sleep 5; fi; if [ -s "$SVEGA_TMP_DIR/service.pid" ]; then touch ${served}; fi; exit 1`;
+
+function deadlinePassesOnceServed(serviceDir: string): ReadinessClock {
+  let now = 0;
+  return {
+    now: () => now,
+    sleep: async (ms) => {
+      if (existsSync(join(serviceDir, 'served'))) now += ms * 10;
+      else await delay(ms);
+    },
+  };
+}
 
 function endsOnClose(command: string) {
   return {
@@ -75,7 +90,9 @@ async function verifyShutdown(file: string): Promise<number | undefined> {
   assert.fail(`the driver left service ${pid} running`);
 }
 
-async function runOne(t: TestContext, scenario: Scenario, service: Service) {
+async function runOne(
+  t: TestContext, scenario: Scenario, service: Service, clockFor?: (serviceDir: string) => ReadinessClock,
+) {
   const fixture = await featureDriverFixture(t);
   const { repoRoot, baseSha } = fixture;
   const pidFile = join(dirname(repoRoot), 'service.pid');
@@ -103,6 +120,7 @@ async function runOne(t: TestContext, scenario: Scenario, service: Service) {
     featureMap: [{ id: 'f', driverId: 'd', coveredFiles: ['src/old'], required: true, scenario: retry ? 'retries five times' : 'answer' }],
     drivers: [driver], authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
     expected: { f: retry ? '{"retry":5}' : '{"answer":"42"}' },
+    ...(clockFor === undefined ? {} : { readinessClock: clockFor(dirname(pidFile)) }),
   }).finally(async () => { pid = await verifyShutdown(pidFile); });
   const [feature] = report.features;
   assert.equal(report.features.length, 1);
@@ -149,8 +167,8 @@ test('failed teardown fails the feature and still reaps the service', async (t) 
 test('a service that never becomes ready fails diagnosis and is torn down', async (t) => {
   const feature = await runOne(t, 'unready', {
     start: `${guardServer}; ${fixtureCommand('serve')} & echo "$!" > "$SERVICE_PID"; wait`,
-    diagnose: 'exit 1', timeoutMs: 600, teardown: fixtureCommand('teardown'),
-  });
+    diagnose: failsOnceServed, timeoutMs: 600, teardown: fixtureCommand('teardown'),
+  }, deadlinePassesOnceServed);
   assert.equal(feature.status, 'fail');
   assert.deepEqual(feature.reasons, ['Diagnose failed: the probe produced no output.']);
   assert.equal(feature.steps.diagnose?.exitCode, 1);
