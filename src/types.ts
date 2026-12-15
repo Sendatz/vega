@@ -606,6 +606,7 @@ export interface TestRunResult {
   readonly tool: 'jest' | 'vitest' | 'node-test' | 'generic-test';
   readonly mode: TestRunMode;
   readonly status: 'pass' | 'fail' | 'error';
+  readonly execution?: TestExecutionEvidence;
   readonly exitCode: number;
   readonly durationMs: number;
   readonly command: string;
