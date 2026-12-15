@@ -981,6 +981,7 @@ export interface GateProof {
 export interface GateFailure {
   readonly headSha: string;
   readonly failing: readonly string[];
+  readonly failedTests?: readonly string[];
   readonly models?: readonly FormalModelGateOutcome[];
   readonly ranAt: string;
 }

@@ -65,3 +65,76 @@ export function duePrWatch(entries: readonly PrWatchEntry[], now: number, limit:
     .sort((a, b) => a.nextCheckAt - b.nextCheckAt)
     .slice(0, limit);
 }
+
+export interface PrWatchSnapshot {
+  readonly entries: readonly PrWatchEntry[];
+  readonly settled: readonly PrWatchTarget[];
+}
+
+export function planPrWatchRound(
+  previous: PrWatchSnapshot,
+  targets: readonly PrWatchTarget[] | undefined,
+  reads: readonly (PrWatchRead & { readonly attempt: number })[],
+  now: number,
+  intervalMs: number,
+  limit: number,
+): { readonly snapshot: PrWatchSnapshot; readonly due: readonly PrWatchEntry[]; readonly nextCheckAt: number | null } {
+  const validClock = Number.isSafeInteger(now) && now >= 0;
+  const validInterval = Number.isSafeInteger(intervalMs) && intervalMs > 0;
+  const validLimit = Number.isSafeInteger(limit) && limit >= 0;
+  if (!validClock || !validInterval || !validLimit) throw new RangeError('Invalid watch round bounds');
+
+  if (targets === undefined) return { snapshot: previous, due: [], nextCheckAt: null };
+
+  const uniqueTargets: PrWatchTarget[] = [];
+  const targetByKey = new Map<string, PrWatchTarget>();
+  for (const target of targets) {
+    const key = JSON.stringify([target.repo, target.pr]);
+    const known = targetByKey.get(key);
+    if (known !== undefined) {
+      if (known.head !== target.head || known.mergeSha !== target.mergeSha) {
+        throw new Error('Conflicting targets for one pull request');
+      }
+      continue;
+    }
+    targetByKey.set(key, target);
+    uniqueTargets.push(target);
+  }
+
+  const settled: PrWatchTarget[] = [];
+  const addSettled = (target: PrWatchTarget): void => {
+    if (!settled.some((item) => sameTarget(item, target))) settled.push(targetOnly(target));
+  };
+  for (const receipt of previous.settled) addSettled(receipt);
+
+  const activeTargets = uniqueTargets.filter((target) => !settled.some((receipt) => sameTarget(receipt, target)));
+  let entries = rebuildPrWatch(previous.entries, activeTargets, now);
+  const handled = new Set<string>();
+
+  for (const read of reads) {
+    const key = JSON.stringify([read.repo, read.pr, read.head, read.mergeSha]);
+    if (handled.has(key)) continue;
+    const wasPending = previous.entries.find((entry) => sameTarget(entry, read));
+    const target = targetByKey.get(JSON.stringify([read.repo, read.pr]));
+    if (wasPending === undefined || wasPending.attempt !== read.attempt || target === undefined || !sameTarget(target, read)) continue;
+    if (read.result !== 'settled' && !Number.isSafeInteger(now + intervalMs)) {
+      throw new RangeError('Watch retry time exceeds the safe integer range');
+    }
+    handled.add(key);
+    entries = applyPrWatchRead(entries, read, now, intervalMs);
+    if (read.result === 'settled') addSettled(read);
+  }
+
+  const due = duePrWatch(entries, now, limit);
+  const nextCheckAt = entries.reduce<number | null>((next, entry) =>
+    next === null || entry.nextCheckAt < next ? entry.nextCheckAt : next, null);
+  return { snapshot: { entries, settled }, due, nextCheckAt };
+}
+
+function sameTarget(left: PrWatchTarget, right: PrWatchTarget): boolean {
+  return left.repo === right.repo && left.pr === right.pr && left.head === right.head && left.mergeSha === right.mergeSha;
+}
+
+function targetOnly(target: PrWatchTarget): PrWatchTarget {
+  return { repo: target.repo, pr: target.pr, head: target.head, mergeSha: target.mergeSha };
+}
