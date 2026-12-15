@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 const execFileAsync = promisify(execFile);
@@ -43,9 +44,15 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 const log = ${JSON.stringify(logFile)};
 fs.appendFileSync(log, args.slice(0, 2).join(' ') + '\\n');
+const requiredCiFixture = (${requiredCiFixture.toString()});
+const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch: 'main', head: ${JSON.stringify(headSha)}, trunk: ${JSON.stringify(trunkSha)} });
+if (requiredCiResponse !== undefined) {
+  process.stdout.write(JSON.stringify(requiredCiResponse));
+  process.exit(0);
+}
 const merged = fs.readFileSync(log, 'utf8').includes('pr merge');
 if (args[0] === 'repo') {
-  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: ${JSON.stringify(trunkSha)} } } }));
+  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: ${JSON.stringify(trunkSha)} } }, nameWithOwner: 'org/repo' }));
 } else if (args[1] === 'view') {
   process.stdout.write(JSON.stringify({
     number: 42,
@@ -55,7 +62,7 @@ if (args[0] === 'repo') {
     headRefOid: ${JSON.stringify(headSha)},
     mergedAt: merged ? '2026-01-01T06:00:00.000Z' : null,
     mergeCommit: merged ? { oid: '${'9'.repeat(40)}' } : null,
-    statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }],
   }));
 }
 `;
