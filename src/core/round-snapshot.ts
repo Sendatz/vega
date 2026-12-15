@@ -43,7 +43,7 @@ function object(value: unknown, path: string, required: readonly string[], optio
 }
 
 function text(value: unknown, path: string): string {
-  if (typeof value !== 'string' || value.trim() === '' || value.trim() !== value || /[\u0000-\u001f\u007f]/u.test(value)) return invalid(path);
+  if (typeof value !== 'string' || value.trim() === '' || value.trim() !== value || /\p{Cc}/u.test(value)) return invalid(path);
   return value;
 }
 
