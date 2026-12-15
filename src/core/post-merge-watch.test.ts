@@ -235,6 +235,55 @@ test('does not let an earlier skipped attempt hide a later unexplained cancellat
   assert.deepEqual(verdict.causes.unproven, ['build']);
 });
 
+test('keeps optional skipped and neutral checks pending without a latest successful proof', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [completed('docs', 'skipped'), completed('lint', 'neutral')],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.causes.unproven, ['docs', 'lint']);
+  assert.match(verdict.summary, /unproven: docs, lint/);
+  assert.equal(verdict.revertBranch, undefined);
+  assert.equal(verdict.revertCommand, undefined);
+});
+
+test('does not count an earlier successful attempt when the latest attempt is optional skipped or neutral', () => {
+  for (const checks of [
+    [
+      { ...completed('docs', 'success'), attempt: 1 },
+      { ...completed('docs', 'skipped'), attempt: 2 },
+    ],
+    [
+      { ...completed('docs', 'skipped'), attempt: 2 },
+      { ...completed('docs', 'success'), attempt: 1 },
+    ],
+    [
+      { ...completed('lint', 'success'), attempt: 1 },
+      { ...completed('lint', 'neutral'), attempt: 2 },
+    ],
+    [
+      { ...completed('lint', 'neutral'), attempt: 2 },
+      { ...completed('lint', 'success'), attempt: 1 },
+    ],
+  ]) {
+    const verdict = evaluatePostMergeWatch(inputWith({ checks }));
+    assert.equal(verdict.status, 'pending');
+    assert.deepEqual(verdict.causes.unproven.length, 1);
+    assert.match(verdict.summary, /unproven:/);
+  }
+});
+
+test('does not count an ambiguous latest attempt as a successful proof', () => {
+  const verdict = evaluatePostMergeWatch(inputWith({
+    checks: [
+      { ...completed('docs', 'skipped'), attempt: 2 },
+      { ...completed('docs', 'success'), attempt: 2 },
+    ],
+  }));
+  assert.equal(verdict.status, 'pending');
+  assert.deepEqual(verdict.causes.unproven, ['docs']);
+  assert.match(verdict.summary, /unproven: docs/);
+});
+
 test('preserves frozen inputs and defaults optional evidence fields', () => {
   const run = Object.freeze(completed('build', 'success'));
   const checks = Object.freeze([run]);
