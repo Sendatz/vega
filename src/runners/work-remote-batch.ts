@@ -5,7 +5,7 @@ type JsonRecord = Record<string, unknown>;
 const HOLD: WorkRemoteObservation = { available: false, reason: 'remote batch data is incomplete or ambiguous' };
 const ROLLUP_STATES = new Set(['EXPECTED', 'ERROR', 'FAILURE', 'PENDING', 'SUCCESS']);
 const CONTEXT_STATES = new Set(['EXPECTED', 'ERROR', 'FAILURE', 'PENDING', 'SUCCESS']);
-const CHECK_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'COMPLETED']);
+const CHECK_STATUSES = new Set(['EXPECTED', 'IN_PROGRESS', 'PENDING', 'QUEUED', 'REQUESTED', 'WAITING', 'COMPLETED']);
 const CHECK_CONCLUSIONS = new Set([
   'ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'STALE', 'STARTUP_FAILURE', 'SUCCESS', 'TIMED_OUT',
 ]);
@@ -20,9 +20,27 @@ function isOid(value: unknown): value is string {
 }
 
 function isTimestamp(value: unknown): value is string {
-  return typeof value === 'string'
-    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
-    && Number.isFinite(Date.parse(value));
+  if (typeof value !== 'string') return false;
+  const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (parts === null) return false;
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  const hour = Number(parts[4]);
+  const minute = Number(parts[5]);
+  const second = Number(parts[6]);
+  const zone = parts[7];
+  if (zone === undefined) return false;
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const monthDays = daysInMonth[month - 1];
+  if (monthDays === undefined || day < 1 || day > monthDays || hour > 23 || minute > 59 || second > 59) return false;
+  if (zone !== 'Z') {
+    const offsetHour = Number(zone.slice(1, 3));
+    const offsetMinute = Number(zone.slice(4, 6));
+    if (offsetHour > 23 || offsetMinute > 59) return false;
+  }
+  return Number.isFinite(Date.parse(value));
 }
 
 function summarizeCi(value: unknown): WorkRemotePr['ci'] | undefined {
@@ -104,12 +122,42 @@ export function parseRemoteBatch(
   repository: string,
   items: readonly WorkItem[],
 ): readonly WorkRemoteObservation[] {
-  const duplicateNumbers = new Set<number>();
-  const seenNumbers = new Set<number>();
-  for (const item of items) {
+  const conflicts = new Set<number>();
+  const reservations = new Map<number, Set<number>>();
+  for (const [index, item] of items.entries()) {
     if (item.pr === undefined) continue;
-    if (seenNumbers.has(item.pr)) duplicateNumbers.add(item.pr);
-    seenNumbers.add(item.pr);
+    const indexes = reservations.get(item.pr) ?? new Set<number>();
+    indexes.add(index);
+    reservations.set(item.pr, indexes);
+    if (indexes.size > 1) for (const reservedIndex of indexes) conflicts.add(reservedIndex);
+  }
+
+  const discoveries = new Map<number, Set<number>>();
+  if (isRecord(value) && isRecord(value.data) && isRecord(value.data.repository)) {
+    const remoteRepository = value.data.repository;
+    for (const [index] of items.entries()) {
+      const group = remoteRepository[`q${index}`];
+      if (!isRecord(group) || !Array.isArray(group.nodes)) continue;
+      for (const node of group.nodes) {
+        if (!isRecord(node) || typeof node.number !== 'number' || !Number.isSafeInteger(node.number) || node.number <= 0) continue;
+        const indexes = discoveries.get(node.number) ?? new Set<number>();
+        indexes.add(index);
+        discoveries.set(node.number, indexes);
+      }
+    }
+  }
+  for (const [number, indexes] of discoveries) {
+    if (indexes.size > 1) for (const index of indexes) conflicts.add(index);
+    const reservedIndexes = reservations.get(number);
+    if (reservedIndexes === undefined) continue;
+    for (const index of indexes) {
+      for (const reservedIndex of reservedIndexes) {
+        if (index !== reservedIndex) {
+          conflicts.add(index);
+          conflicts.add(reservedIndex);
+        }
+      }
+    }
   }
 
   if (!isRecord(value) || ('errors' in value && (!Array.isArray(value.errors) || value.errors.length > 0))) {
@@ -122,7 +170,7 @@ export function parseRemoteBatch(
   const remoteRepository = data.repository;
 
   return items.map((item, index) => {
-    if (item.pr !== undefined && duplicateNumbers.has(item.pr)) return HOLD;
+    if (conflicts.has(index)) return HOLD;
     const group = remoteRepository[`q${index}`];
     if (!isRecord(group) || !Array.isArray(group.nodes) || !isRecord(group.pageInfo) || group.pageInfo.hasNextPage !== false) {
       return HOLD;

@@ -124,3 +124,73 @@ test('rejects malformed SHA, incomplete CI contexts, unknown states, and truncat
     { available: true, pr: { number: 17, state: 'open', headSha: HEAD, ci: 'failing' } },
   ]);
 });
+
+test('holds recognized noncompleted CheckRun statuses as pending and rejects unknown statuses', () => {
+  const branch = 'feature/one';
+  for (const status of ['WAITING', 'REQUESTED', 'PENDING', 'EXPECTED']) {
+    const pending = candidate(branch, { commits: { nodes: [{ commit: { oid: HEAD, statusCheckRollup: {
+      state: 'PENDING', contexts: { nodes: [{ __typename: 'CheckRun', status, conclusion: null }], pageInfo: { hasNextPage: false } },
+    } } }] } });
+    assert.deepEqual(parseRemoteBatch(response([group([pending])]), REPOSITORY, [item(branch)]), [
+      { available: true, pr: { number: 17, state: 'open', headSha: HEAD, ci: 'pending' } },
+    ]);
+  }
+  const unknown = candidate(branch, { commits: { nodes: [{ commit: { oid: HEAD, statusCheckRollup: {
+    state: 'PENDING', contexts: { nodes: [{ __typename: 'CheckRun', status: 'MYSTERY', conclusion: null }], pageInfo: { hasNextPage: false } },
+  } } }] } });
+  assert.equal(parseRemoteBatch(response([group([unknown])]), REPOSITORY, [item(branch)])[0]?.available, false);
+});
+
+test('holds every row involved in duplicate discovered or reserved PR numbers', () => {
+  const rows = [
+    group([candidate('feature/known', { number: 17 })]),
+    group([candidate('feature/discovered', { number: 17 })]),
+    group([candidate('feature/isolated', { number: 19 })]),
+  ];
+  const result = parseRemoteBatch(response(rows), REPOSITORY, [
+    item('feature/known', 17), item('feature/discovered'), item('feature/isolated'),
+  ]);
+  assert.equal(result[0]?.available, false);
+  assert.equal(result[1]?.available, false);
+  assert.deepEqual(result[2], { available: true, pr: { number: 19, state: 'open', headSha: HEAD, ci: 'passing' } });
+
+  const reserved = parseRemoteBatch(response([
+    group([candidate('feature/first', { number: 21 })]),
+    group([candidate('feature/reserved', { number: 22 })]),
+    group([candidate('feature/isolated', { number: 23 })]),
+  ]), REPOSITORY, [item('feature/first'), item('feature/reserved', 21), item('feature/isolated')]);
+  assert.equal(reserved[0]?.available, false);
+  assert.equal(reserved[1]?.available, false);
+  assert.deepEqual(reserved[2], { available: true, pr: { number: 23, state: 'open', headSha: HEAD, ci: 'passing' } });
+});
+
+test('rejects impossible merged timestamps and preserves valid UTC and offset timestamps', () => {
+  const branch = 'feature/merged';
+  const merged = (mergedAt: string): Record<string, unknown> => candidate(branch, {
+    state: 'MERGED', mergedAt, mergeCommit: { oid: MERGE },
+  });
+  const created = item(branch, 17);
+  const mergedItem: WorkItem = {
+    ...created,
+    kind: 'change',
+    stage: 'review-passed',
+    gate: {
+      headSha: HEAD,
+      treeSha: HEAD,
+      baseSha: HEAD,
+      policyHash: HEAD,
+      summary: '',
+      checks: [],
+      ranAt: NOW,
+    },
+    verdict: { prRef: '17', verifierId: 'reviewer', decision: 'pass', headSha: HEAD, patchId: HEAD, recordedAt: NOW },
+  };
+  for (const timestamp of ['2026-02-30T12:00:00Z', '2026-01-01T24:01:00Z']) {
+    assert.equal(parseRemoteBatch(response([group([merged(timestamp)])]), REPOSITORY, [mergedItem])[0]?.available, false);
+  }
+  for (const timestamp of ['2026-02-28T12:00:00Z', '2026-02-28T12:00:00+05:30']) {
+    assert.deepEqual(parseRemoteBatch(response([group([merged(timestamp)])]), REPOSITORY, [mergedItem]), [
+      { available: true, pr: { number: 17, state: 'merged', headSha: HEAD, ci: 'passing', mergeCommitSha: MERGE, mergedAt: timestamp } },
+    ]);
+  }
+});
