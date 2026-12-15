@@ -186,3 +186,41 @@ export function classifyPostMergeJob(job: PostMergeJobEvidence): PostMergeJobCau
   if (job.conclusion === 'cancelled' && job.stepCount === 0 && job.allocationNotice === true) return 'not-allocated';
   return 'unproven';
 }
+
+export interface PostMergeCauseSummary {
+  readonly status: PostMergeJobCause | 'not-required';
+  readonly failed: readonly string[];
+  readonly pending: readonly string[];
+  readonly unproven: readonly string[];
+  readonly notAllocated: readonly string[];
+}
+
+const CAUSE_ORDER: readonly PostMergeJobCause[] = ['failed', 'pending', 'unproven', 'not-allocated', 'passed'];
+
+function causeOfName(jobs: readonly PostMergeJobEvidence[], name: string): PostMergeJobCause {
+  const named = jobs.filter((job) => job.name === name);
+  if (named.length === 0) return 'pending';
+  const latest = Math.max(...named.map((job) => job.attempt));
+  const latestCauses = named.filter((job) => job.attempt === latest).map(classifyPostMergeJob);
+  const cause = CAUSE_ORDER.find((candidate) => latestCauses.includes(candidate)) ?? 'pending';
+  if (cause !== 'passed' && named.some((job) => classifyPostMergeJob(job) === 'failed')) return 'failed';
+  return cause;
+}
+
+export function summarizePostMergeCauses(
+  jobs: readonly PostMergeJobEvidence[], names: readonly string[],
+): PostMergeCauseSummary {
+  const causes = [...new Set(names)].map((name) => ({ name, cause: causeOfName(jobs, name) }));
+  const namesOf = (cause: PostMergeJobCause): readonly string[] =>
+    causes.filter((entry) => entry.cause === cause).map((entry) => entry.name);
+  const status = causes.length === 0
+    ? 'not-required'
+    : CAUSE_ORDER.find((cause) => causes.some((entry) => entry.cause === cause)) ?? 'not-required';
+  return {
+    status,
+    failed: namesOf('failed'),
+    pending: namesOf('pending'),
+    unproven: namesOf('unproven'),
+    notAllocated: namesOf('not-allocated'),
+  };
+}
