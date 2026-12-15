@@ -71,3 +71,15 @@ test('D11 a head that differs only in case changes nothing', () => {
   const entries = Object.freeze([entry(405, 1, { head: 'a'.repeat(40) })]);
   assert.deepEqual(applyPrWatchRead(entries, read(405, 'settled', { head: 'A'.repeat(40) }), NOW, STEP), entries);
 });
+
+test('D12 a read for another PR with the same head changes only that PR', () => {
+  const entries = Object.freeze([entry(405), entry(415)]);
+  const result = applyPrWatchRead(entries, read(415, 'pending'), NOW, STEP);
+  assert.deepEqual(result, [entries[0], { ...entry(415, 2), nextCheckAt: NOW + STEP }]);
+  assert.equal(result[0], entries[0]);
+});
+
+test('D13 a read for an unwatched PR whose head is watched changes nothing', () => {
+  const entries = Object.freeze([entry(405)]);
+  assert.deepEqual(applyPrWatchRead(entries, read(425, 'settled'), NOW, STEP), entries);
+});

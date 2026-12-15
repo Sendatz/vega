@@ -102,3 +102,12 @@ test('P8 other result fields are not copied into the proof', async () => {
   assert.equal(outcome.proof.testMode, 'unit');
   assert.deepEqual(Object.keys(outcome.proof).filter((key) => key.startsWith('test')), ['testMode', 'testExecution']);
 });
+
+test('P9 the evidence keeps the key order the runner gave', async () => {
+  const execution: TestExecutionEvidence = { cancelled: 0, skipped: 0, failed: 0, passed: 1, total: 1, format: 'tap', status: 'success' };
+  const outcome = await gate(result({ execution }));
+  assert.equal(outcome.passed, true);
+  if (!outcome.passed) return;
+  assert.deepEqual(Object.keys(outcome.proof.testExecution ?? {}), ['cancelled', 'skipped', 'failed', 'passed', 'total', 'format', 'status']);
+  assert.equal(JSON.stringify(outcome.proof.testExecution), JSON.stringify(execution));
+});

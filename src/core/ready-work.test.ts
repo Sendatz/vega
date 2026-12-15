@@ -39,3 +39,19 @@ const rows: readonly (readonly [string, ReadyCandidate, readonly LedgerWork[], R
 for (const [name, item, entries, expected] of rows) {
   test(name, () => assert.equal(readyBlocker(item, entries, others), expected));
 }
+
+test('B22 a ledger id that differs only in case is not the candidate', () => {
+  assert.equal(readyBlocker(candidate([], { id: 'Run' }), ledger, others), undefined);
+});
+
+test('B23 a dependency with a leading space is not a known candidate', () => {
+  assert.equal(readyBlocker(candidate([' c2']), ledger, others), 'unknown-dependency');
+});
+
+test('B24 a candidate id with a leading space does not name the dependency', () => {
+  assert.equal(readyBlocker(candidate(['c4']), ledger, Object.freeze(['c1', ' c4'])), 'unknown-dependency');
+});
+
+test('B25 a dependency that differs only in case from a candidate id is unknown', () => {
+  assert.equal(readyBlocker(candidate(['C2']), ledger, others), 'unknown-dependency');
+});
