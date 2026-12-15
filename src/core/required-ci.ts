@@ -26,7 +26,7 @@ export function requiredCheckState(
 ): RequiredCheckState {
   const kept = runs.filter((run) => run.name === name && run.headSha === headSha);
   if (kept.length === 0) return 'missing';
-  const latest = Math.max(...kept.map((run) => run.attempt));
+  const latest = kept.reduce((max, run) => Math.max(max, run.attempt), Number.NEGATIVE_INFINITY);
   const states = new Set(kept.filter((run) => run.attempt === latest).map(runState));
   return PRECEDENCE.find((state) => states.has(state)) ?? 'unproven';
 }

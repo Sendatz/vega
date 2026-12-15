@@ -98,6 +98,29 @@ test('allows identical repeated reads and notices without mutating input', () =>
   assert.deepEqual(value, before);
 });
 
+test('rejects every Unicode control code point in text without mutating input', () => {
+  const controlPoints = [...Array(32).keys(), ...Array.from({ length: 33 }, (_, index) => index + 127)];
+  for (const codePoint of controlPoints) {
+    const value = snapshot();
+    const candidate = value.work.candidates[0];
+    assert.ok(candidate);
+    candidate.id = `candidate${String.fromCodePoint(codePoint)}id`;
+    const before = structuredClone(value);
+    assert.throws(() => parseRoundSnapshot(value), /work\.candidates\[0\]\.id/);
+    assert.deepEqual(value, before);
+  }
+});
+
+test('preserves Japanese, Unicode, punctuation and characters adjacent to controls', () => {
+  const value = snapshot();
+  const candidate = value.work.candidates[0];
+  assert.ok(candidate);
+  candidate.id = '日本語🧪!_v1.2';
+  assert.equal(parseRoundSnapshot(value).work.candidates[0]?.id, candidate.id);
+  candidate.id = 'a\u00a0\u00a1b';
+  assert.equal(parseRoundSnapshot(value).work.candidates[0]?.id, candidate.id);
+});
+
 test('rejects missing nested fields and malformed notice and watch identifiers', () => {
   const missingCandidate = snapshot();
   delete (missingCandidate.work.candidates[0] as { approved?: boolean }).approved;

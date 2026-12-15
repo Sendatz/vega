@@ -145,6 +145,58 @@ test('earlier admitted queued work reserves its scope across stages', () => {
   ]);
 });
 
+test('retains getter-backed queued scope when reserving an admitted row', () => {
+  const queued = [
+    { id: 'first', stage: 'full-check' as const, priority: 1, queuedAt: 1 },
+    { id: 'second', stage: 'review' as const, priority: 2, queuedAt: 1 },
+  ];
+  const cases: readonly [string, Pick<RoundLedger, 'ownedPaths' | 'features' | 'resources'>, Pick<RoundLedger, 'ownedPaths' | 'features' | 'resources'>][] = [
+    ['resources', { ownedPaths: ['src/first.ts'], resources: ['gpu'] }, { ownedPaths: ['src/second.ts'], resources: ['gpu'] }],
+    ['features', { ownedPaths: ['src/first.ts'], features: ['api'] }, { ownedPaths: ['src/second.ts'], features: ['api'] }],
+    ['ownedPaths', { ownedPaths: ['src/shared'] }, { ownedPaths: ['src/shared/file.ts'] }],
+  ];
+  for (const [scope, fields, secondFields] of cases) {
+    const first = ledgerWork('first', 'waiting-pr', 'full-check', ['src/first.ts']);
+    const backing = { ...first, ...fields };
+    const getterBacked: RoundLedger = { ...first, ...fields };
+    const getterField = scope as keyof typeof fields;
+    Object.defineProperty(getterBacked, getterField, {
+      enumerable: false,
+      get: () => fields[getterField],
+    });
+    const second = { ...ledgerWork('second', 'waiting-pr', 'review'), ...secondFields };
+    const plain = planWorkRound(input({ queued, ledger: [backing, second] }));
+    const actual = planWorkRound(input({ queued, ledger: [getterBacked, second] }));
+    assert.deepEqual(actual.stages, plain.stages, scope);
+    assert.deepEqual(stages(actual.stages), [
+      ['first', 'full-check', 'start'], ['second', 'review', 'wait'],
+    ], scope);
+  }
+});
+
+test('preserves resource-only queued conflicts across stages and keeps feature-resource pairs disjoint', () => {
+  const queued = [
+    { id: 'first', stage: 'full-check' as const, priority: 1, queuedAt: 1 },
+    { id: 'second', stage: 'review' as const, priority: 2, queuedAt: 1 },
+  ];
+  const first = ledgerWork('first', 'waiting-pr', 'full-check', ['src/first.ts']);
+  const second = ledgerWork('second', 'waiting-pr', 'review', ['src/second.ts']);
+  const resourceConflict = planWorkRound(input({
+    queued,
+    ledger: [{ ...first, resources: ['gpu'] }, { ...second, resources: ['gpu'] }],
+  }));
+  assert.deepEqual(stages(resourceConflict.stages), [
+    ['first', 'full-check', 'start'], ['second', 'review', 'wait'],
+  ]);
+  const distinctKinds = planWorkRound(input({
+    queued,
+    ledger: [{ ...first, features: ['gpu'] }, { ...second, resources: ['gpu'] }],
+  }));
+  assert.deepEqual(stages(distinctKinds.stages), [
+    ['first', 'full-check', 'start'], ['second', 'review', 'start'],
+  ]);
+});
+
 test('non-queued held and waiting PR rows reserve scope while disjoint stages proceed', () => {
   const queued = [
     { id: 'held-conflict', stage: 'review' as const, priority: 1, queuedAt: 1 },

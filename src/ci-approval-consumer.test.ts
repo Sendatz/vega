@@ -237,6 +237,7 @@ interface ConsumerApiOptions {
   readonly zipBodyDelayMs?: number;
   readonly delayedWorkflowRunPage?: number;
   readonly workflowRunPageDelayMs?: number;
+  readonly onDelayedPageRequest?: () => void;
 }
 
 function respondAfterDelay(delayMs: number, respond: () => void): void {
@@ -279,6 +280,7 @@ async function consumerApiFixture(t: TestContext, options: ConsumerApiOptions = 
       const listedRuns = options.runs ?? [run];
       const runs = options.paginateMatch === true && page === 1 ? fillers : listedRuns;
       const delayMs = page === options.delayedWorkflowRunPage ? options.workflowRunPageDelayMs ?? 0 : 0;
+      if (page === options.delayedWorkflowRunPage) options.onDelayedPageRequest?.();
       respondAfterDelay(delayMs, () => jsonResponse(response, 200, { workflow_runs: runs }));
       return;
     }
@@ -296,6 +298,7 @@ async function consumerApiFixture(t: TestContext, options: ConsumerApiOptions = 
       const delayMs = artifactPage === options.delayedArtifactListPage
         ? options.artifactListPageDelayMs ?? 0
         : options.artifactListDelayMs ?? 0;
+      if (artifactPage === options.delayedArtifactListPage) options.onDelayedPageRequest?.();
       respondAfterDelay(delayMs, () => jsonResponse(response, 200, { artifacts }));
       return;
     }
@@ -553,6 +556,39 @@ async function staleThenCurrentApiFixture(t: TestContext, hiddenRunLists = 0) {
   return { ...api, staleRunId: stale.runId, currentRunId: current.runId };
 }
 
+const controlledClockSource = `
+import { readFileSync } from 'node:fs';
+const file = process.env.SVEGA_TEST_CLOCK_FILE;
+const start = Date.now();
+Date.now = () => start + (Number(readFileSync(file, 'utf8')) || 0);
+const timeouts = new Set();
+AbortSignal.timeout = (ms) => {
+  const controller = new AbortController();
+  timeouts.add({ at: Date.now() + ms, controller });
+  return controller.signal;
+};
+setInterval(() => {
+  for (const timeout of timeouts) {
+    if (Date.now() < timeout.at) continue;
+    timeouts.delete(timeout);
+    timeout.controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  }
+}, 5).unref();
+`;
+
+interface ControlledClock {
+  readonly file: string;
+  readonly advance: (ms: number) => void;
+}
+
+function controlledClock(t: TestContext): ControlledClock {
+  const directory = mkdtempSync(join(cacheRoot, 'svega-approval-clock-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, 'elapsed-ms');
+  writeFileSync(file, '0');
+  return { file, advance: (ms) => writeFileSync(file, String(ms)) };
+}
+
 interface ConsumerResult {
   readonly status: number;
   readonly stdout: string;
@@ -565,6 +601,7 @@ async function runConsumer(
   apiUrl: string,
   args: readonly string[] = [],
   candidateFiles: ReadonlyMap<string, string> = defaultCandidateFiles,
+  clock?: ControlledClock,
 ): Promise<ConsumerResult> {
   const outer = mkdtempSync(join(cacheRoot, 'svega-approval-consumer-'));
   t.after(() => rmSync(outer, { recursive: true, force: true }));
@@ -573,6 +610,7 @@ async function runConsumer(
   mkdirSync(candidateRoot, { recursive: true });
   for (const [path, content] of candidateFiles) writeFileSync(join(candidateRoot, path), content);
   const child = spawn(process.execPath, [
+    ...(clock === undefined ? [] : [`--import=data:text/javascript,${encodeURIComponent(controlledClockSource)}`]),
     consumerScript,
     '--pr-number', String(prNumber),
     '--head-sha', headSha,
@@ -586,6 +624,7 @@ async function runConsumer(
       GITHUB_API_URL: apiUrl,
       GITHUB_SERVER_URL: 'https://github.test',
       GITHUB_TOKEN: 'fixture-token',
+      ...(clock === undefined ? {} : { SVEGA_TEST_CLOCK_FILE: clock.file }),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -684,13 +723,15 @@ test('consumer paginates workflow runs backward until it finds the matching arti
 });
 
 test('consumer bounds delayed workflow-run paging at the overall deadline', async (t) => {
+  const clock = controlledClock(t);
   const api = await consumerApiFixture(t, {
     paginateMatch: true,
     delayedWorkflowRunPage: 2,
     workflowRunPageDelayMs: 300,
+    onDelayedPageRequest: () => clock.advance(120),
   });
   const started = Date.now();
-  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '120', '--interval-ms', '10']);
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '120', '--interval-ms', '10'], defaultCandidateFiles, clock);
   const elapsed = Date.now() - started;
   const runListRequests = api.requests.filter((request) => request.url?.includes('/actions/workflows/ci-approval.yml/runs'));
 
@@ -727,12 +768,14 @@ test('consumer makes no later per-run artifact requests after the overall deadli
 });
 
 test('consumer bounds delayed artifact pagination at the overall deadline', async (t) => {
+  const clock = controlledClock(t);
   const api = await consumerApiFixture(t, {
     paginateArtifactMatch: true,
     delayedArtifactListPage: 2,
     artifactListPageDelayMs: 300,
+    onDelayedPageRequest: () => clock.advance(120),
   });
-  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '120', '--interval-ms', '10']);
+  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '120', '--interval-ms', '10'], defaultCandidateFiles, clock);
   const artifactListRequests = api.requests.filter((request) => request.url?.includes(`/actions/runs/${runId}/artifacts`));
 
   assert.equal(result.status, 1);
