@@ -541,6 +541,33 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
       if (sha) branchHeadSha = sha;
     }
 
+    if (worktreeExists && options.item.stage === 'review-passed' && options.ledgerRecord !== undefined) {
+      const identityFailure = 'The bound worktree checkout does not match its task branch. Fresh independent verification is required.';
+      if (branchHeadSha === undefined) {
+        verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
+      } else {
+        try {
+          const checkout = await execLocal(
+            executor,
+            'git',
+            ['rev-parse', '--verify', 'HEAD'],
+            options.item.binding.worktreeRoot,
+            env,
+            5000,
+          );
+          const checkoutSha = checkout.stdout.toString('utf8').trim();
+          if (checkout.exitCode !== 0 || checkout.signal !== null || checkout.timedOut
+            || checkout.stderr.length !== 0 || checkout.stdoutTruncated === true || checkout.stderrTruncated === true
+            || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(checkoutSha)
+            || checkoutSha !== branchHeadSha) {
+            verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
+          }
+        } catch {
+          verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
+        }
+      }
+    }
+
     if (worktreeExists) {
       const status = await execLocal(
         executor,

@@ -280,3 +280,47 @@ test('a carried verdict is withheld when trunk changes policy', async (t) => {
   assert.equal(items.items[0]?.stage, 'in-progress');
   assert.equal(items.items[0]?.rebases, 0);
 });
+
+test('a reviewed verdict is withheld when the bound worktree checks out a different HEAD', async (t) => {
+  for (const scenario of ['after-carry', 'without-carry', 'carry-without-remote-update'] as const) {
+    await t.test(scenario, async (subtest) => {
+      const task = await reviewedTask(subtest);
+      if (scenario !== 'without-carry') {
+        task.trunkCommit({ 'unrelated.txt': 'unrelated\n' });
+        task.update('rebase');
+        const carried = await task.checkMerge();
+        assert.equal(carried.code, 0, `${carried.stdout}\n${carried.stderr}`);
+        assert.match(carried.stdout, /^Trunk impact: merge$/m);
+      }
+
+      task.trunkCommit({ 'caller.mjs': caller("export const tripled = () => value() * 3;\n") });
+      task.git('checkout', '--detach', 'HEAD');
+      task.git('merge', '--no-edit', 'origin/main');
+      if (scenario !== 'carry-without-remote-update') {
+        task.git('push', 'origin', 'HEAD:refs/heads/svega/task-1');
+      }
+
+      for (let index = 0; index < 2; index += 1) {
+        const observed = await task.checkMerge();
+        assert.equal(observed.code, 1, `${observed.stdout}\n${observed.stderr}`);
+        assert.match(`${observed.stdout}\n${observed.stderr}`, /Fresh independent verification is required|in stage in-progress/);
+        assert.doesNotMatch(observed.stdout, /^Trunk impact: merge$/m);
+        const next = await task.run('task', 'next', 'task-1', '--trunk', 'origin/main');
+        assert.doesNotMatch(next.stdout, /svega task merge task-1/);
+      }
+
+      const status = await task.succeed('task', 'status', '--json');
+      const items = JSON.parse(status.stdout) as { items: Array<{ stage: string }> };
+      assert.equal(items.items[0]?.stage, 'in-progress');
+    });
+  }
+});
+
+test('a detached checkout of the bound task head keeps its verdict valid', async (t) => {
+  const task = await reviewedTask(t);
+  task.git('checkout', '--detach', 'HEAD');
+
+  const observed = await task.checkMerge();
+  assert.equal(observed.code, 0, `${observed.stdout}\n${observed.stderr}`);
+  assert.match(observed.stdout, /^Trunk impact: merge$/m);
+});
