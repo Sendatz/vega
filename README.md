@@ -178,7 +178,7 @@ JSON
 
 Use a separate worktree for each implementation. Run tasks that edit the same file in sequence. Have someone else review each change before merging.
 
-`plan-waves` only previews and starts nothing. `svega job-run run` starts a builder and a verifier agent for each job. Save the jobs as a manifest outside the repository, for example `~/svega-jobs/csv.json`. Each job needs `id`, `role` and `prompt`; `ownedPaths` are repository-relative.
+`plan-waves` only previews and starts nothing. `svega job-run run` starts a builder and a verifier agent for each job. Save the jobs as a manifest outside the repository, for example `~/svega-jobs/csv.json`. Each job needs `id` and `role`; `prompt` describes the work, and without it the job ID is used; `ownedPaths` are repository-relative.
 
 ```json
 [
