@@ -243,6 +243,16 @@ function isFormalModelGateOutcome(value: unknown): boolean {
     && isNonnegative(durationMs);
 }
 
+function isFailedTestNames(value: unknown): value is readonly string[] {
+  if (!Array.isArray(value) || value.length > 20) return false;
+  const names: readonly unknown[] = value;
+  for (let index = 0; index < names.length; index += 1) {
+    const name = names[index];
+    if (!Object.hasOwn(names, index) || typeof name !== 'string' || Array.from(name).length > 200) return false;
+  }
+  return true;
+}
+
 function isTestExecutionEvidence(value: unknown): value is TestExecutionEvidence {
   if (!isRecord(value)) return false;
   const { status, format, total, passed, failed, skipped, cancelled } = value;
@@ -300,9 +310,11 @@ export function gateScopeReview(gate: GateProof): ScopeReviewRecord | undefined 
 
 function isGateFailure(value: unknown): value is GateFailure {
   if (!isRecord(value)) return false;
-  const { headSha, failing, models, ranAt } = value;
+  const { headSha, failing, failedTests, models, ranAt } = value;
   const validModels = models === undefined || (Array.isArray(models) && models.every(isFormalModelGateOutcome));
-  return isText(headSha) && Array.isArray(failing) && failing.every(isText) && validModels && isTimestamp(ranAt);
+  const validFailedTests = failedTests === undefined || isFailedTestNames(failedTests);
+  return isText(headSha) && Array.isArray(failing) && failing.every(isText)
+    && validFailedTests && validModels && isTimestamp(ranAt);
 }
 
 function isWorkVerdictRef(value: unknown): value is WorkVerdictRef {
