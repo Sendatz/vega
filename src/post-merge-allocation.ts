@@ -1,5 +1,6 @@
-import type { Gh } from './cli-post-merge.js';
 import type { PostMergeJobEvidence } from './core/post-merge-watch.js';
+
+export type Gh = (...ghArgs: string[]) => Promise<string>;
 
 interface AllocationInput {
   readonly repository: string;
