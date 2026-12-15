@@ -36,6 +36,27 @@
 - `run-summary`: Summarize past runs and suggested tasks since a date
 - `check-history`: Show recent static check runs
 
+## Planning waves
+
+Pass a JSON array on stdin. Each task needs `ownedPaths` as an array of strings. `dependsOn` is optional and sets task order.
+`features` and `resources` are optional labels. Shared paths, features, or resources put tasks in separate waves. Dependencies set order even when paths do not overlap. Planning does not launch workers.
+
+```sh
+svega task plan-waves --tasks - --json <<'JSON'
+[{"id":"web","ownedPaths":["src/web.ts"],"features":["cart"]},{"id":"styles","ownedPaths":["src/styles.ts"],"resources":["preview"]},{"id":"api","ownedPaths":["src/api.ts"],"features":["cart"],"resources":["preview"]},{"id":"submit","dependsOn":["api"],"ownedPaths":["src/submit.ts"]}]
+JSON
+```
+
+The planned wave IDs are `web` and `styles`, then `api`, then `submit`.
+
+Run `svega task next --json` to inspect the live ledger. It refreshes remote branches, CI, and pull request state. It is not a dry run. The output is a JSON array. Use `jq` to print each item's `actor`, `action`, and optional `command`:
+
+```sh
+svega task next --json | jq '.[] | {actor, action, command}'
+```
+
+`command` may be absent. Treat its text as data and never execute interpolated text.
+
 **Automation**
 - `agents`: Configure which coding tool handles each role
 - `select-agent`: Preview which coding tool would handle a job
