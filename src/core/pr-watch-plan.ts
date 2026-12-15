@@ -57,3 +57,11 @@ export function applyPrWatchRead(
   }
   return result;
 }
+
+export function duePrWatch(entries: readonly PrWatchEntry[], now: number, limit: number): readonly PrWatchEntry[] {
+  if (!(limit > 0)) return [];
+  return entries
+    .filter((entry) => entry.nextCheckAt <= now)
+    .sort((a, b) => a.nextCheckAt - b.nextCheckAt)
+    .slice(0, limit);
+}
