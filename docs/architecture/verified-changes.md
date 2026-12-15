@@ -111,19 +111,16 @@ the build, and the Node.js test suite. See the [CLI tests](../../src/cli-compare
 [routing costs](../../src/core/routing-economics.test.ts).
 You can also [run six post-merge scenarios offline](../../examples/watch-post-merge/USAGE.md) and compare the recorded verdicts with the expected results.
 
-## Distinguish missing landing data from missing checks
+## Recover proof for a known merge
 
-The offline landed helpers separate pull request lookup from evidence on a known merge. `readLanding` returns `unknown` when the pull request cannot be read, its answer is malformed or has an unknown state, or GitHub reports a merge without a valid commit SHA. It cannot establish which commit to inspect. An `OPEN` or `CLOSED` pull request returns the `open` kind, even if a merge SHA happens to be present.
+First identify a merged pull request and its merge commit. Then read all check runs for that commit. This documents internal assessment only. A hold plan neither persists a hold nor authorizes a merge.
 
-After `readLanding` supplies a valid merge SHA, `readCheckRuns` queries that commit's paginated check runs. A lookup or parsing error returns no checks and a problem message. A successful query with an empty list has no problem message, but still supplies no proof. Those cases differ from an observed completed failure. To recover, first obtain a valid merged pull request and merge SHA, then read the check runs successfully and supply completed `success` or `neutral` runs for every required check. Any required check with missing, pending, skipped, or otherwise unproven runs remains missing proof. A completed failing run is a CI failure.
-
-| Helper | Evidence and decision |
+| Condition | Assessment result |
 | --- | --- |
-| `readLanding` | Reads pull request state, merge SHA, base branch, and changed file count. Unreadable or invalid pull request data is `unknown`. A valid merged result identifies the SHA for the next lookup. |
-| `readCheckRuns` | Reads check runs for a valid merge SHA. Its `problems` distinguishes a failed lookup from a successfully read empty result. |
-| `assessLandedChecks` | Separates CI from named release checks. CI is passed only when required evidence is complete and successful or neutral, failed when a completed failure is observed, and otherwise not proven. Release evidence is assessed independently. |
-| `planLandedHolds` | Plans holds from CI, release, and feature evidence. Failed CI uses `ci`. Absent proof uses `missing-proof`. A feature regression uses `feature` and takes precedence over CI or missing proof for that selected feature. Unscoped changes or unattributed problems use `*`. Failed release evidence independently adds `@release` with `release`, while unproven release evidence adds `@release` with `missing-proof`. |
+| Unreadable or invalid pull request data, or merged pull request without a valid SHA | `readLanding` returns `unknown`. There is no commit to inspect. |
+| Check run lookup fails | `readCheckRuns` returns a problem. A successful empty read has no problem, but `assessLandedChecks` still reports CI as `not-proven`. |
+| Required checks are missing, pending, skipped, or otherwise unproven | CI is `not-proven`. `planLandedHolds` uses `missing-proof` for selected features, or `*` for unknown or unattributable scope. Restore proof with complete successful CI evidence for this merge. |
+| CI failure or selected feature regression is confirmed | Failure uses `ci`. Regression uses `feature` and takes precedence for that feature. |
+| A requested release check is unproven or fails | `@release` independently receives `missing-proof` or `release`, respectively. |
 
-Missing pull request data prevents identifying a merge and does not itself mean that check runs are missing. Missing checks after a known merge can scope a `missing-proof` hold to selected affected features, or to `*` when impact is unscoped or cannot be attributed. A known failed CI check uses reason `ci`, not `missing-proof`. Feature regressions retain their own `feature` reason even when CI failed. Release holds do not replace feature or CI holds.
-
-These helpers define assessment and a hold plan. The `watch-post-merge` CLI currently performs its own inline pull-request lookup and uses `evaluatePostMergeWatch`. It does not call `readLanding`, `readCheckRuns`, `assessLandedChecks`, or `planLandedHolds`, and it does not persist this plan. Its watch verdict is not a rule that authorizes a merge. See the [landed check assessment tests](../../src/core/landed-checks.test.ts), [landed hold planning tests](../../src/core/landed-holds.test.ts), [pull request and check lookup tests](../../src/cli-post-merge.test.ts), and [post-merge CLI implementation](../../src/cli.ts).
+See the [landed check assessment tests](../../src/core/landed-checks.test.ts), [landed hold planning tests](../../src/core/landed-holds.test.ts), [pull request and check lookup tests](../../src/cli-post-merge.test.ts), and [post-merge CLI implementation](../../src/cli.ts).
