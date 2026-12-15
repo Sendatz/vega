@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parsePackSource } from './core/pack-sources.js';
 import { isTrustedSource } from './core/trust.js';
+import { landedPackRegistration } from './cli-landed-pack.js';
 import type { PackRegistration, TrustStatus, TrustStore } from './types.js';
 
 interface FeatureSourcesInput {
@@ -40,7 +41,7 @@ function approvedSources(source: FeatureSource, store: TrustStore): boolean {
   return sources.some((candidate) => isTrustedSource(candidate, store));
 }
 
-export async function assertFeatureSources(input: FeatureSourcesInput): Promise<void> {
+function validateFeatureSources(input: FeatureSourcesInput): readonly FeatureSource[] {
   if (input.status === 'changed' || input.status === 'untrusted') {
     throw new Error('Repository configuration must be trusted before feature pack sources can be used.');
   }
@@ -74,6 +75,10 @@ export async function assertFeatureSources(input: FeatureSourcesInput): Promise<
     throw new Error('In-repository feature packs require trusted repository configuration.');
   }
 
+  return sources;
+}
+
+async function validateLocalSources(sources: readonly FeatureSource[], root: string, status: TrustStatus): Promise<void> {
   const local = sources.flatMap((source) => source.parsed.kind === 'file' || source.parsed.kind === 'in-repo'
     ? [{ source, path: source.parsed.path }]
     : []);
@@ -82,7 +87,7 @@ export async function assertFeatureSources(input: FeatureSourcesInput): Promise<
   let canonicalRoot: string;
   let canonicalPaths: readonly string[];
   try {
-    canonicalRoot = await realpath(input.root);
+    canonicalRoot = await realpath(root);
     canonicalPaths = await Promise.all(local.map(({ path }) => realpath(path)));
   } catch {
     throw new Error('Unable to validate a trusted local feature pack source.');
@@ -95,8 +100,48 @@ export async function assertFeatureSources(input: FeatureSourcesInput): Promise<
     if (entry.source.parsed.kind === 'in-repo' && !inRepository) {
       throw new Error('In-repository feature pack source resolves outside the repository.');
     }
-    if (inRepository && input.status !== 'trusted') {
+    if (inRepository && status !== 'trusted') {
       throw new Error('Feature packs inside the repository require trusted repository configuration.');
     }
   }
+}
+
+export async function assertFeatureSources(input: FeatureSourcesInput): Promise<void> {
+  const sources = validateFeatureSources(input);
+  await validateLocalSources(sources, input.root, input.status);
+}
+
+export async function prepareLandedSources(
+  input: FeatureSourcesInput,
+  sourceRoot: string,
+): Promise<ReadonlyMap<string, PackRegistration>> {
+  const originalSources = validateFeatureSources({ ...input, root: sourceRoot });
+  let canonicalSourceRoot: string;
+  try {
+    canonicalSourceRoot = await realpath(sourceRoot);
+  } catch {
+    throw new Error('Unable to validate a trusted local feature pack source.');
+  }
+  const registrations = await Promise.all(originalSources.map(async ({ registration }) => {
+    try {
+      const parsed = parsePackSource(registration.source, sourceRoot);
+      if (parsed.kind === 'file') {
+        try {
+          const canonicalPath = await realpath(parsed.path);
+          if (inside(canonicalSourceRoot, canonicalPath)) {
+            const path = relative(canonicalSourceRoot, canonicalPath);
+            return { ...registration, source: `./${path}` };
+          }
+        } catch {
+          return await landedPackRegistration(registration, canonicalSourceRoot, async (original) => original);
+        }
+      }
+      return await landedPackRegistration(registration, canonicalSourceRoot, async (original) => original);
+    } catch {
+      throw new Error('Feature pack source is invalid or unsupported.');
+    }
+  }));
+  const effectiveSources = registrations.map((registration) => parseSource(registration, input.root));
+  await validateLocalSources(effectiveSources, input.root, input.status);
+  return new Map(registrations.map((registration) => [registration.id, registration]));
 }
