@@ -4414,18 +4414,6 @@ async function workPlanNext(args: Invocation): Promise<number> {
   if (args.positionals.length !== 1 || args.positionals[0] !== 'plan-next' || !args.flag('json')) {
     throw new Error('Usage: svega task plan-next --json');
   }
-  const unsupportedFlags = [
-    'cwd', 'home', 'pstack', 'no-pstack', 'bug', 'change', 'accept-passing-base', 'allow-pass', 'stacked',
-    'pass', 'pass-with-notes', 'pass-notes', 'fail', 'auto-merge', 'merge', 'merge-queue', 'risk-auto',
-  ];
-  const unsupportedValues = [
-    'tasks', 'expected-result', 'contract', 'owner', 'model', 'branch', 'worktree', 'base', 'timeout-ms',
-    'test-mode', 'max-diff-lines', 'by', 'summary', 'mode', 'trunk', 'reason', 'note',
-  ];
-  if (unsupportedFlags.some((name) => args.flag(name)) || unsupportedValues.some((name) => args.value(name) !== undefined)
-    || args.list('evidence').length > 0) {
-    throw new Error('Usage: svega task plan-next --json');
-  }
   if (args.io.stdin === undefined && process.stdin.isTTY) throw new Error('plan-next requires JSON on stdin.');
   const text = await readStreamText(args.io.stdin ?? process.stdin);
   if (text.trim() === '') throw new Error('Missing JSON on stdin.');
@@ -6229,6 +6217,48 @@ function splitResolverArgs(command: CanonicalCommand, args: readonly string[]) {
   return { options, commandArgs };
 }
 
+function isPlanNextTaskSubcommand(args: readonly string[], options: ParseArgsOptionsConfig): boolean {
+  try {
+    const { positionals } = parseArgs({ args, options, strict: false, allowPositionals: true });
+    return positionals[0] === 'plan-next';
+  } catch {
+    let index = 0;
+    while (index < args.length) {
+      const value = args[index];
+      if (value === undefined || value === '--') return false;
+      if (value.startsWith('--')) {
+        const name = value.slice(2).split('=', 1)[0];
+        const definition = name === undefined ? undefined : options[name];
+        if (!value.includes('=') && definition?.type === 'string') index++;
+        index++;
+        continue;
+      }
+      if (value.startsWith('-')) {
+        index++;
+        continue;
+      }
+      return value === 'plan-next';
+    }
+    return false;
+  }
+}
+
+function validatePlanNextTaskUsage(args: readonly string[], options: ParseArgsOptionsConfig, hasSeparator: boolean): void {
+  try {
+    const parsed = parseArgs({ args, options, strict: false, allowPositionals: true, tokens: true });
+    if (parsed.values.help === true) return;
+    const valid = !hasSeparator
+      && parsed.positionals.length === 1
+      && parsed.positionals[0] === 'plan-next'
+      && parsed.tokens.length === 2
+      && parsed.tokens.some((token) => token.kind === 'option' && token.name === 'json' && token.rawName === '--json')
+      && parsed.tokens.some((token) => token.kind === 'positional' && token.value === 'plan-next');
+    if (!valid) throw new Error('Usage: svega task plan-next --json');
+  } catch {
+    throw new Error('Usage: svega task plan-next --json');
+  }
+}
+
 export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<number> {
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
@@ -6264,6 +6294,9 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const definition = commands[canonical];
     let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
+    if (canonical === 'task' && isPlanNextTaskSubcommand(parsed.options, options)) {
+      validatePlanNextTaskUsage(parsed.options, options, args.includes('--'));
+    }
     if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
       options = { ...globalOptions };
     }

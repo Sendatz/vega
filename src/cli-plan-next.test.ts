@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,13 +37,14 @@ function sandbox(t: test.TestContext) {
     SVEGA_CACHE_DIR: join(root, 'cache'),
     PATH: '',
   };
-  const run = (args: readonly string[], input = '') => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [cli, 'task', 'plan-next', ...args],
+  const invoke = (argv: readonly string[], input = '') => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [cli, ...argv],
       { cwd: root, env, input, encoding: 'utf8' });
     return { code: status, stdout, stderr };
   };
+  const run = (args: readonly string[], input = '') => invoke(['task', 'plan-next', ...args], input);
   const plan = (value: unknown) => run(['--json'], JSON.stringify(value));
-  return { root, env, run, plan };
+  return { root, env, invoke, run, plan };
 }
 
 test('plan-next prints one deterministic read-only round from stdin without writing state', (t) => {
@@ -63,23 +64,97 @@ test('plan-next prints one deterministic read-only round from stdin without writ
 });
 
 test('plan-next fails closed on invalid input, missing input, and unsupported arguments', (t) => {
-  const { run } = sandbox(t);
+  const { root, run } = sandbox(t);
   for (const [args, input, message] of [
     [['--json'], '{secret invalid', /Invalid JSON on stdin/],
     [['--json'], JSON.stringify({ repo: 'untrusted snapshot' }), /Invalid round snapshot/],
     [['--json'], '', /Missing JSON on stdin/],
-    [['--json', '--unknown'], JSON.stringify(snapshot()), /Unknown option/],
+    [['--json', '--unknown'], JSON.stringify(snapshot()), /Usage: svega task plan-next --json/],
     [['--json', '--merge'], JSON.stringify(snapshot()), /Usage: svega task plan-next --json/],
     [['--json', '--evidence', 'extra'], JSON.stringify(snapshot()), /Usage: svega task plan-next --json/],
     [['--json', 'extra'], JSON.stringify(snapshot()), /Usage: svega task plan-next --json/],
     [[], JSON.stringify(snapshot()), /Usage: svega task plan-next --json/],
+    [['--json', '--home', 'sentinel-secret'], '', /Usage: svega task plan-next --json/],
+    [['--json', '--cwd', 'sentinel-secret'], '', /Usage: svega task plan-next --json/],
+    [['--json', '--home=sentinel-secret'], '', /Usage: svega task plan-next --json/],
+    [['--json', '--cwd=sentinel-secret'], '', /Usage: svega task plan-next --json/],
+    [['--json', '--json'], '', /Usage: svega task plan-next --json/],
+    [['--json', '--'], '', /Usage: svega task plan-next --json/],
+    [['--json', '--', 'execute-me'], '', /Usage: svega task plan-next --json/],
+    [['--json', '--mystery', 'sentinel-secret'], '', /Usage: svega task plan-next --json/],
   ] as const) {
     const result = run(args, input);
     assert.notEqual(result.code, 0);
     assert.equal(result.stdout, '');
     assert.match(result.stderr, message);
-    assert.doesNotMatch(result.stderr, /secret invalid|untrusted snapshot|at .*\(/);
+    assert.doesNotMatch(result.stderr, /secret invalid|untrusted snapshot|sentinel-secret|--unknown|--merge|--evidence|--home|--cwd|--mystery|execute-me|at .*\(/);
+    assert.deepEqual(readdirSync(root), []);
   }
+});
+
+test('plan-next accepts global JSON before the command and keeps unrelated task routing', (t) => {
+  const { invoke, root } = sandbox(t);
+  const result = invoke(['--json', 'task', 'plan-next'], JSON.stringify(snapshot()));
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal((JSON.parse(result.stdout) as { status: string }).status, 'ready');
+
+  const help = invoke(['task', 'plan-next', '--help']);
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /plan-next --json/);
+
+  const unrelated = invoke(['task', 'add', 'plan-next', '--help']);
+  assert.equal(unrelated.code, 0, unrelated.stderr);
+  assert.match(unrelated.stdout, /task add/);
+
+  const optionValue = invoke(['task', '--home', 'plan-next', '--help']);
+  assert.equal(optionValue.code, 0, optionValue.stderr);
+  assert.doesNotMatch(optionValue.stdout, /Usage: svega task plan-next --json/);
+
+  const afterSeparator = invoke(['task', '--help', '--', 'plan-next']);
+  assert.equal(afterSeparator.code, 0, afterSeparator.stderr);
+  assert.doesNotMatch(afterSeparator.stdout, /Usage: svega task plan-next --json/);
+
+  for (const argv of [
+    ['task', '--home', 'sentinel-secret', 'plan-next', '--json'],
+    ['task', '--cwd', 'sentinel-secret', 'plan-next', '--json'],
+    ['--home=sentinel-secret', 'task', 'plan-next', '--json'],
+    ['--cwd=sentinel-secret', 'task', 'plan-next', '--json'],
+  ]) {
+    const invalidGlobalOption = invoke(argv);
+    assert.notEqual(invalidGlobalOption.code, 0);
+    assert.equal(invalidGlobalOption.stdout, '');
+    assert.equal(invalidGlobalOption.stderr, 'svega: Usage: svega task plan-next --json\n');
+  }
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test('plan-next rejects invalid grammar before reading stdin', async (t) => {
+  const { root, env } = sandbox(t);
+  const child = spawn(process.execPath, [cli, 'task', 'plan-next', '--json', '--home', 'sentinel-secret'], {
+    cwd: root,
+    env,
+    stdio: 'pipe',
+  });
+  t.after(() => child.kill());
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => stdout.push(chunk));
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => stderr.push(chunk));
+  const code = await new Promise<number | null>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      child.kill();
+      reject(new Error('plan-next waited for stdin before rejecting its arguments'));
+    }, 1500);
+    child.once('error', reject);
+    child.once('exit', (exitCode) => {
+      clearTimeout(timeout);
+      resolve(exitCode);
+    });
+  });
+  assert.notEqual(code, 0);
+  assert.equal(stdout.join(''), '');
+  assert.equal(stderr.join(''), 'svega: Usage: svega task plan-next --json\n');
+  assert.deepEqual(readdirSync(root), []);
 });
 
 test('plan-next preserves waiting and held states and carries notification receipts forward', (t) => {
