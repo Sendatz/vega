@@ -30,7 +30,7 @@ const branch = ${JSON.stringify(branch)};
 const headSha = ${JSON.stringify(headSha)};
 const trunkSha = ${JSON.stringify(trunkSha)};
 const requiredCiFixture = (${requiredCiFixture.toString()});
-const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch, head: headSha, trunk: trunkSha });
+const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch: 'main', head: headSha, trunk: trunkSha });
 if (requiredCiResponse !== undefined) {
   process.stdout.write(JSON.stringify(requiredCiResponse));
   process.exit(0);
@@ -92,17 +92,17 @@ test('fake gh returns required CI reads only for matching fixture arguments', (t
   assert.equal(JSON.parse(repoRead.stdout).nameWithOwner, 'org/repo');
   assert.equal(JSON.parse(repoRead.stdout).defaultBranchRef.target.oid, trunk);
 
-  const branchRead = runGh('api', 'repos/org/repo/branches/topic%2Ffixture');
+  const branchRead = runGh('api', 'repos/org/repo/branches/main');
   assert.equal(branchRead.status, 0, branchRead.stderr);
-  assert.equal(JSON.parse(branchRead.stdout).name, branch);
-  assert.equal(JSON.parse(branchRead.stdout).commit.sha, head);
+  assert.equal(JSON.parse(branchRead.stdout).name, 'main');
+  assert.equal(JSON.parse(branchRead.stdout).commit.sha, trunk);
   assert.deepEqual(JSON.parse(branchRead.stdout).protection.required_status_checks.contexts, ['unit']);
 
-  const rulesRead = runGh('api', 'repos/org/repo/rules/branches/topic%2Ffixture?per_page=100', '--paginate', '--slurp');
+  const rulesRead = runGh('api', 'repos/org/repo/rules/branches/main?per_page=100', '--paginate', '--slurp');
   assert.equal(rulesRead.status, 0, rulesRead.stderr);
   assert.deepEqual(JSON.parse(rulesRead.stdout), [[]]);
 
-  const query = 'query { repository(owner: $owner, name: $repo) { object(oid: $oid) { statusCheckRollup { contexts { nodes { __typename name status conclusion checkSuite { app { databaseId } } } } } } } }';
+  const query = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }';
   const graphRead = runGh('api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`, '-f', 'owner=org', '-f', 'repo=repo', '-f', `oid=${head}`);
   assert.equal(graphRead.status, 0, graphRead.stderr);
   const graphFixture = JSON.parse(graphRead.stdout)[0].data.repository.object;
@@ -110,6 +110,12 @@ test('fake gh returns required CI reads only for matching fixture arguments', (t
   assert.deepEqual(graphFixture.statusCheckRollup.contexts.nodes[0], {
     __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { app: { databaseId: 15368 } },
   });
+
+  const sourceBranchRead = runGh('api', 'repos/org/repo/branches/topic%2Ffixture');
+  assert.notEqual(sourceBranchRead.status, 0);
+
+  const unrelatedQuery = runGh('api', 'graphql', '--paginate', '--slurp', '-f', 'query=query { viewer { login } }', '-f', 'owner=org', '-f', 'repo=repo', '-f', `oid=${head}`);
+  assert.notEqual(unrelatedQuery.status, 0);
 
   const prRead = runGh('pr', 'view', branch);
   assert.equal(prRead.status, 0, prRead.stderr);

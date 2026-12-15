@@ -38,14 +38,14 @@ function writeFiles(root: string, files: Readonly<Record<string, string>>): void
   }
 }
 
-function fakeGhScript(logFile: string, branch: string, headSha: string, trunkSha: string): string {
+function fakeGhScript(logFile: string, headSha: string, trunkSha: string): string {
   return `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const log = ${JSON.stringify(logFile)};
 fs.appendFileSync(log, args.slice(0, 2).join(' ') + '\\n');
 const requiredCiFixture = (${requiredCiFixture.toString()});
-const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch: ${JSON.stringify(branch)}, head: ${JSON.stringify(headSha)}, trunk: ${JSON.stringify(trunkSha)} });
+const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch: 'main', head: ${JSON.stringify(headSha)}, trunk: ${JSON.stringify(trunkSha)} });
 if (requiredCiResponse !== undefined) {
   process.stdout.write(JSON.stringify(requiredCiResponse));
   process.exit(0);
@@ -155,7 +155,7 @@ async function reviewedTask(
   git(worktree, 'commit', '-m', 'change search');
   await succeed('task', 'run-checks', 'task-1');
   await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified');
-  writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'branch', '--show-current'), git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
+  writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
 
   const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
   return { run, ghCalls };

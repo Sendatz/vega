@@ -45,7 +45,7 @@ const branch = fs.readFileSync(${JSON.stringify(join(root, 'branch'))}, 'utf8').
 const head = git('rev-parse', 'refs/heads/' + branch);
 const trunk = git('rev-parse', 'refs/remotes/origin/main');
 const requiredCiFixture = (${requiredCiFixture.toString()});
-const requiredCiResponse = requiredCiFixture(args, { repo: 'lab/repo', branch, head, trunk });
+const requiredCiResponse = requiredCiFixture(args, { repo: 'lab/repo', branch: 'main', head, trunk });
 if (requiredCiResponse !== undefined) {
   process.stdout.write(JSON.stringify(requiredCiResponse));
   process.exit(0);
