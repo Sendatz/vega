@@ -14,8 +14,8 @@ function input(overrides: Partial<PostMergeWatchInput> = {}): PostMergeWatchInpu
   };
 }
 
-function completed(name: string, conclusion: string | null): PostMergeCheckRun {
-  return { name, status: 'completed', conclusion };
+function completed(name: string, conclusion: string | null, attempt = 1): PostMergeCheckRun {
+  return { name, status: 'completed', conclusion, attempt };
 }
 
 function running(name: string, status: 'queued' | 'in_progress' = 'in_progress'): PostMergeCheckRun {
@@ -86,11 +86,11 @@ test('does not turn an unallocated runner cancellation into a proven failure', (
   assert.equal(result.exitCode, 2);
 });
 
-test('preserves an actual cancellation as a failure', () => {
+test('keeps an ordinary cancellation unproven', () => {
   const result = assessLandedResult(input({ checks: [completed('build', 'cancelled')] }), [], features());
   assert.equal(result.verdict.status, 'pending');
-  assert.deepEqual(result.ci, checks('failed', ['build']));
-  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.ci, checks('not-proven', [], ['build']));
+  assert.equal(result.exitCode, 2);
 });
 
 test('ignores partial checks when lookup has problems without exposing raw errors in summary', () => {
@@ -99,7 +99,7 @@ test('ignores partial checks when lookup has problems without exposing raw error
   assert.equal(result.verdict.status, 'pending');
   assert.match(result.verdict.summary, /lookup/i);
   assert.equal(result.verdict.summary.includes(problem), false);
-  assert.equal(result.problems[0], problem);
+  assert.deepEqual(result.problems, ['Check lookup incomplete (1 problem)']);
   assert.deepEqual(result.ci, checks('not-proven'));
   assert.equal(result.exitCode, 2);
 });
@@ -133,4 +133,68 @@ test('does not erase a CI failure when other evidence is incomplete', () => {
   assert.equal(result.verdict.status, 'revert-recommended');
   assert.deepEqual(result.ci, checks('failed', ['build'], ['test']));
   assert.equal(result.exitCode, 1);
+});
+
+test('normalizes each check using the post-merge cause precedence', () => {
+  const cases: readonly {
+    readonly checks: readonly PostMergeCheckRun[];
+    readonly expectedStatus: LandedChecks['status'];
+    readonly exitCode: 0 | 1 | 2;
+  }[] = [
+    { checks: [completed('build', 'cancelled')], expectedStatus: 'not-proven', exitCode: 2 },
+    { checks: [completed('build', 'neutral')], expectedStatus: 'not-proven', exitCode: 2 },
+    { checks: [completed('build', 'startup_failure')], expectedStatus: 'not-proven', exitCode: 2 },
+    { checks: [completed('build', 'action_required')], expectedStatus: 'not-proven', exitCode: 2 },
+    { checks: [completed('build', 'failure'), completed('build', 'success', 2)], expectedStatus: 'passed', exitCode: 0 },
+    { checks: [completed('build', 'failure'), completed('build', 'cancelled', 2)], expectedStatus: 'failed', exitCode: 1 },
+    { checks: [completed('build', 'failure'), completed('build', 'success', 2), completed('build', 'cancelled', 2)], expectedStatus: 'failed', exitCode: 1 },
+    { checks: [completed('build', 'success', 2), completed('build', 'failure')], expectedStatus: 'passed', exitCode: 0 },
+    { checks: [completed('build', 'timed_out')], expectedStatus: 'failed', exitCode: 1 },
+  ];
+  for (const { checks: runs, expectedStatus, exitCode } of cases) {
+    const result = assessLandedResult(input({ checks: runs, expectedChecks: ['build'] }), [], features());
+    assert.equal(result.ci.status, expectedStatus, JSON.stringify(runs));
+    assert.equal(result.exitCode, exitCode, JSON.stringify(runs));
+  }
+});
+
+test('keeps CI and release allocation evidence in their own scopes', () => {
+  const cases: readonly {
+    readonly runs: readonly PostMergeCheckRun[];
+    readonly releaseChecks: readonly string[];
+    readonly ciStatus: LandedChecks['status'];
+    readonly releaseStatus: LandedChecks['status'];
+    readonly exitCode: 0 | 1 | 2;
+  }[] = [
+    {
+      runs: [{ name: 'build', status: 'completed', conclusion: 'cancelled', stepCount: 0, allocationNotice: true }],
+      releaseChecks: [], ciStatus: 'not-proven', releaseStatus: 'not-required', exitCode: 2,
+    },
+    {
+      runs: [completed('build', 'success'), { name: 'publish', status: 'completed', conclusion: 'cancelled', stepCount: 0, allocationNotice: true }],
+      releaseChecks: ['publish'], ciStatus: 'passed', releaseStatus: 'not-proven', exitCode: 2,
+    },
+    {
+      runs: [{ name: 'build', status: 'completed', conclusion: 'cancelled', stepCount: 0, allocationNotice: true }, completed('publish', 'success')],
+      releaseChecks: ['publish'], ciStatus: 'not-proven', releaseStatus: 'passed', exitCode: 2,
+    },
+    {
+      runs: [{ name: 'build', status: 'completed', conclusion: 'cancelled', stepCount: 0, allocationNotice: true }, completed('publish', 'failure')],
+      releaseChecks: ['publish'], ciStatus: 'not-proven', releaseStatus: 'failed', exitCode: 1,
+    },
+  ];
+  for (const { runs, releaseChecks, ciStatus, releaseStatus, exitCode } of cases) {
+    const result = assessLandedResult(input({ checks: runs, expectedChecks: ['build'], releaseChecks }), [], features());
+    assert.equal(result.ci.status, ciStatus, JSON.stringify(runs));
+    assert.equal(result.release.status, releaseStatus, JSON.stringify(runs));
+    assert.equal(result.exitCode, exitCode, JSON.stringify(runs));
+    assert.equal(result.ci.unprovenChecks.includes('publish'), false);
+    assert.equal(result.release.unprovenChecks.includes('build'), false);
+  }
+});
+
+test('keeps missing required checks unproven after cause normalization', () => {
+  const result = assessLandedResult(input({ checks: [], expectedChecks: ['build'] }), [], features());
+  assert.deepEqual(result.ci, checks('not-proven', [], ['build']));
+  assert.equal(result.exitCode, 2);
 });
