@@ -78,7 +78,7 @@ export interface RunWorkGateOptions {
   readonly baseSha: string;
   readonly policyHash: string;
   readonly check: () => Promise<GateReport>;
-  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr'>>;
+  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'>>;
   readonly testModeName?: string;
   readonly rerunRepro?: () => Promise<ReproRun>;
   readonly snapshot: () => Promise<string>;
@@ -402,6 +402,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     ...(report.models !== undefined && report.models.length > 0 ? { models: report.models } : {}),
     ...(report.modelWarnings !== undefined && report.modelWarnings.length > 0 ? { modelWarnings: report.modelWarnings } : {}),
     ...(testResult === undefined ? {} : { testMode: options.testModeName ?? testResult.mode }),
+    ...(testResult?.execution === undefined ? {} : { testExecution: testResult.execution }),
     ...(reproResult === undefined
       ? {}
       : {
