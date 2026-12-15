@@ -12,8 +12,10 @@ export function requiredCiFixture(args: readonly string[], input: RequiredCiFixt
   if (owner === undefined || repository === undefined || extra !== undefined || owner.length === 0 || repository.length === 0) return undefined;
 
   let commandArgs = args;
-  if (commandArgs.length >= 2 && commandArgs[commandArgs.length - 2] === '--hostname' &&
-      commandArgs[commandArgs.length - 1] !== undefined && commandArgs[commandArgs.length - 1] !== '') {
+  if (commandArgs.length >= 2 && commandArgs[commandArgs.length - 2] === '--hostname') {
+    const hostname = commandArgs[commandArgs.length - 1];
+    if (hostname === undefined || hostname.trim().length === 0 || hostname !== hostname.trim() ||
+        /[\x00-\x20\x7f]/.test(hostname) || hostname.startsWith('-')) return undefined;
     commandArgs = commandArgs.slice(0, -2);
   }
   if (commandArgs.some(argument => argument === '--hostname' || argument.startsWith('--hostname='))) return undefined;
@@ -23,7 +25,7 @@ export function requiredCiFixture(args: readonly string[], input: RequiredCiFixt
   if (commandArgs.length === 2 && commandArgs[0] === 'api' && commandArgs[1] === branchRoute) {
     return {
       name: input.branch,
-      commit: { sha: input.head },
+      commit: { sha: input.trunk },
       protection: { required_status_checks: { contexts: ['unit'], checks: [{ context: 'unit', app_id: 15368 }] } },
     };
   }
@@ -38,10 +40,8 @@ export function requiredCiFixture(args: readonly string[], input: RequiredCiFixt
       commandArgs[10] !== '-f' || commandArgs[11] !== `oid=${input.head}`) return undefined;
 
   const query = commandArgs[5]?.slice('query='.length) ?? '';
-  if (!/^\s*query\b/.test(query) || /\bmutation\b|mergeQueueEntry/i.test(query) || !/\bstatusCheckRollup\b/.test(query) ||
-      !/\bcontexts\b/.test(query) || !/\bcheckSuite\b/.test(query) ||
-      !/repository\s*\(\s*owner\s*:\s*\$owner\s*,\s*name\s*:\s*\$repo\s*\)/.test(query) ||
-      !/object\s*\(\s*oid\s*:\s*\$oid\s*\)/.test(query)) return undefined;
+  const expectedQuery = `query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }`;
+  if (query.replace(/\s+/g, ' ').trim() !== expectedQuery) return undefined;
 
   return [{
     data: {
