@@ -20,11 +20,13 @@ const prompt = readFileSync(0, 'utf8');
 const task = /^Task: (.*)$/m.exec(prompt)[1];
 const id = /^Implement job (\S+) in /m.exec(prompt)[1];
 const log = process.env.FIXTURE_EVENTS;
+const pairLog = log + '.pair';
 appendFileSync(log, 'start ' + id + '\n');
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 if (task.includes('PAIR')) {
+  appendFileSync(pairLog, id + '\n');
   const deadline = Date.now() + 30000;
-  while (readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('start ')).length < 2) {
+  while (new Set(readFileSync(pairLog, 'utf8').split('\n').slice(0, -1).filter(Boolean)).size < 2) {
     if (Date.now() > deadline) process.exit(3);
     sleep(20);
   }
