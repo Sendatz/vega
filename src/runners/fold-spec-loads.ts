@@ -145,20 +145,26 @@ export function foldSplitLabels(
   let skippedFrom = lines.length;
   const ruledOut = new Set<string>();
   const aligned = source.lines.length === lines.length;
+  const summaries = new Uint32Array(lines.length + 1);
+  lines.forEach((_, index) => {
+    summaries[index + 1] = (summaries[index] ?? 0) + Number(summarizedPoints(lines, index) !== undefined);
+  });
   // The last line past `after` and before `before` that completes a file name for the label at `start`.
   const labelEnd = (start: number, after: number, before: number, longest: boolean): number | undefined => {
     let label = (lines[start] ?? '').slice('✔ '.length);
     let crossed = 0;
+    let crossedSummary = (summaries[after + 1] ?? 0) > (summaries[start + 1] ?? 0);
     let found: number | undefined;
     for (let next = start + 1; next < before && label.length <= MAX_SPLIT_NAME_LENGTH; next += 1) {
       const line = lines[next] ?? '';
+      crossedSummary ||= (summaries[next + 1] ?? 0) > (summaries[next] ?? 0);
       if (SPEC_POINT_LINE.test(line)) {
         crossed += 1;
         if (crossed > surplus) break;
-      } else if (after > start && summarizedPoints(lines, next) !== undefined) break;
+      } else if (after > start && (summaries[next + 1] ?? 0) > (summaries[next] ?? 0)) break;
       const end = next > after ? SPEC_LABEL_END.exec(line) : null;
       if (end !== null) {
-        if (crossed > 0 && !spendCrossing(budget, start, next)) {
+        if ((crossed > 0 || crossedSummary) && !spendCrossing(budget, start, next)) {
           skippedFrom = Math.min(skippedFrom, next);
           break;
         }
@@ -170,7 +176,7 @@ export function foldSplitLabels(
         } else if (aligned && !namesReportedFile(namesFile, name) && !namesReportedFile(namesFile, printed)) {
           // Node may have loaded the printed bytes rather than the normalized name, so both must be absent.
           ruledOut.add(`${start}:${next}`);
-        } else if (refusedUnresolved && crossed > 0) {
+        } else if (refusedUnresolved && (crossed > 0 || crossedSummary)) {
           skippedFrom = Math.min(skippedFrom, next);
         }
       }
