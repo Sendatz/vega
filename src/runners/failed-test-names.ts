@@ -1,4 +1,4 @@
-const FAILED_LINE = /^ *not ok \d+ - (.*)$/s;
+const FAILED_LINE = /^ *not ok \d+ - (.*)$/;
 const NOT_A_FAILURE = / # (?:todo|skip)/i;
 const MAX_NAMES = 20;
 const MAX_NAME_CODE_POINTS = 200;
