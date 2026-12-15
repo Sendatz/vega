@@ -41,20 +41,24 @@ const discoverInventory = async () => {
   return inventory;
 };
 
-const nodeTestPattern = async (file) => {
-  const escaped = [...file].map((character) => {
-    if (character === '\\') {
-      throw new Error(`test file path cannot be represented as a Node test pattern: ${file}`);
-    }
-    return globPatterns[character] ?? character;
-  }).join('');
-  const matches = [...await Array.fromAsync(glob(escaped))]
-    .map((match) => match.split(sep).join('/'))
-    .sort();
-  if (matches.length !== 1 || matches[0] !== file) {
-    throw new Error(`test file path cannot be represented uniquely as a Node test pattern: ${file}`);
+const nodeTestPattern = (file) => [...file].map((character) => {
+  if (character === '\\') {
+    throw new Error(`test file path cannot be represented as a Node test pattern: ${file}`);
   }
-  return escaped;
+  return globPatterns[character] ?? character;
+}).join('');
+
+const matchesForPattern = async (pattern) => [...await Array.fromAsync(glob(pattern))]
+  .map((match) => match.split(sep).join('/'))
+  .sort();
+
+const patternsForInventory = async (files) => {
+  const patterns = [...new Set(files.map(nodeTestPattern))];
+  const matches = (await Promise.all(patterns.map(matchesForPattern))).flat().sort();
+  if (!sameInventory(matches, [...files].sort())) {
+    throw new Error('test file patterns do not match the requested inventory exactly');
+  }
+  return patterns;
 };
 
 const sameInventory = (left, right) => left.length === right.length
@@ -84,15 +88,14 @@ if (process.argv.length !== 2) {
       throw new Error('test inventory has no files after the Phase 5 suite');
     }
 
-    const patterns = await Promise.all(inventory.map(nodeTestPattern));
-    const phase5Index = inventory.indexOf(phase5File);
-    const phase5Result = runGroup([patterns[phase5Index]]);
+    const phase5Patterns = await patternsForInventory([phase5File]);
+    const remainingPatterns = await patternsForInventory(remaining);
+    const phase5Result = runGroup(phase5Patterns);
     const afterPhase5 = await discoverInventory();
     if (!sameInventory(inventory, afterPhase5)) {
       throw new Error('test inventory changed during the Phase 5 suite');
     }
 
-    const remainingPatterns = patterns.filter((_, index) => index !== phase5Index);
     const remainingResult = runGroup(remainingPatterns);
     const results = [phase5Result, remainingResult];
     const signaled = results.find((result) => result.signal !== null)?.signal;
@@ -101,6 +104,11 @@ if (process.argv.length !== 2) {
     }
 
     for (const result of results) propagateResult(result);
+
+    const afterRemaining = await discoverInventory();
+    if (!sameInventory(inventory, afterRemaining)) {
+      fail('test inventory changed during the ordinary suite');
+    }
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
   }

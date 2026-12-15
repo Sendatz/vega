@@ -27,6 +27,7 @@ const createFixture = async (files: Record<string, string>) => {
       `if (process.env.SCHEDULE_FAIL === ${JSON.stringify(marker)}) throw new Error('requested failure');`,
       `if (${JSON.stringify(marker)} === 'phase5' && process.env.SCHEDULE_MUTATION === 'remove') unlinkSync('dist/alpha.test.js');`,
       `if (${JSON.stringify(marker)} === 'phase5' && process.env.SCHEDULE_MUTATION === 'add') writeFileSync('dist/added.test.js', ${JSON.stringify("import { appendFileSync } from 'node:fs';\nappendFileSync(process.env.SCHEDULE_MARKERS, 'added\\n');\nprocess.stdout.write('SCHEDULE_OUTPUT_added\\n');\n")});`,
+      `if (${JSON.stringify(marker)} === 'alpha' && process.env.SCHEDULE_MUTATION === 'after-group') writeFileSync('dist/added.test.js', ${JSON.stringify("import { appendFileSync } from 'node:fs';\nappendFileSync(process.env.SCHEDULE_MARKERS, 'added\\n');\nprocess.stdout.write('SCHEDULE_OUTPUT_added\\n');\n")});`,
     ].join('\n'));
   }));
   await copyFile(launcher, join(root, 'check-tests.mjs'));
@@ -62,6 +63,12 @@ test('runs the exact root and nested test inventory with Phase 5 alone first', a
     'dist/phase5-*.test.js': 'asterisk',
     'dist/phase5-literal.test.js': 'decoy-asterisk',
     'dist/pre{one,two}.test.js': 'braces',
+    'dist/pre{.test.js': 'open-brace-pair',
+    'dist/pre}.test.js': 'close-brace-pair',
+    'dist/nested/pre{.test.js': 'nested-open-brace-pair',
+    'dist/nested/pre}.test.js': 'nested-close-brace-pair',
+    'dist/nested/deeper/pre{.test.js': 'deep-open-brace-pair',
+    'dist/nested/deeper/pre}.test.js': 'deep-close-brace-pair',
     'dist/what?.test.js': 'question',
     'dist/whatx.test.js': 'decoy-question',
     'dist/+(one).test.js': 'extglob',
@@ -83,9 +90,10 @@ test('runs the exact root and nested test inventory with Phase 5 alone first', a
     assert.deepEqual(actual.slice(1).sort(), [
       'alpha', 'asterisk', 'brace-close', 'brace-open', 'braces', 'brackets',
       'decoy-asterisk', 'decoy-extglob', 'decoy-question', 'decoy-x', 'extglob', 'extglob-negation',
-      'nested-phase5', 'question', 'spaced',
-    ]);
-    assert.equal(actual.length, 16);
+      'nested-phase5', 'question', 'spaced', 'open-brace-pair', 'close-brace-pair',
+      'nested-open-brace-pair', 'nested-close-brace-pair', 'deep-open-brace-pair', 'deep-close-brace-pair',
+    ].sort());
+    assert.equal(actual.length, 22);
     assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
     for (const marker of actual.slice(1)) {
       assert.match(result.stdout, new RegExp(`SCHEDULE_OUTPUT_${marker}`));
@@ -170,6 +178,25 @@ test('fails closed before the remaining group when Phase 5 changes the inventory
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  }
+});
+
+test('fails after the ordinary group when its test inventory changes', async () => {
+  const { root, markerFile } = await createFixture({
+    [phase5File]: 'phase5',
+    'dist/alpha.test.js': 'alpha',
+    'dist/beta.test.js': 'beta',
+  });
+  try {
+    const result = runFixture(root, markerFile, { mutation: 'after-group' });
+    assert.notEqual(result.status, 0);
+    assert.deepEqual((await markers(markerFile)).slice(0, 1), ['phase5']);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_phase5/);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_alpha/);
+    assert.match(result.stdout, /SCHEDULE_OUTPUT_beta/);
+    assert.deepEqual((await markers(markerFile)).sort(), ['alpha', 'beta', 'phase5']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
