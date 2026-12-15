@@ -151,6 +151,7 @@ async function makeTaskFixture(t: test.TestContext) {
 
   const probeEnv: NodeJS.ProcessEnv = { ...env, PATH: `${ghBin}:${env.PATH}` };
   const checkMergeAction = (stdout: string) => (JSON.parse(stdout) as { readonly impact?: { readonly action: string } }).impact?.action;
+  let numericProjectionChecked = false;
 
   const mergeAllowed = async (headSha: string) => {
     const requiredCi = requiredCiFixture.toString();
@@ -168,6 +169,9 @@ const repo = 'example/repo';
 if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' &&
     args[3] === 'defaultBranchRef,nameWithOwner,url') {
   respond({ nameWithOwner: repo, defaultBranchRef: { name: 'main', target: { oid: trunk } }, url: 'https://github.com/example/repo' });
+} else if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' &&
+    args[3] === '--json' && args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid') {
+  respond({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
 } else if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === 'svega/task-1' &&
     args[3] === '--json' && (args[4] === 'number,state,headRefOid' ||
       args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
@@ -215,6 +219,23 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
     assert.throws(() => execFileSync('gh', ['pr', 'view', '42', '--json', 'number,state,headRefOid'], {
       cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
     }));
+    if (!numericProjectionChecked) {
+      assert.deepEqual(JSON.parse(execFileSync('gh', ['pr', 'view', '42', '--json',
+        'state,mergedAt,baseRefName,headRefOid,baseRefOid'], {
+        cwd: ghCwd, env: probeEnv, encoding: 'utf8',
+      })), { state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: headSha, baseRefOid: trunk });
+      for (const args of [
+        ['pr', 'view', '43', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid'],
+        ['pr', 'view', 'svega/task-1', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid'],
+        ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid', '--repo', 'example/repo'],
+        ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid,url'],
+      ]) {
+        assert.throws(() => execFileSync('gh', args, {
+          cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }));
+      }
+      numericProjectionChecked = true;
+    }
     assert.throws(() => execFileSync('gh', ['pr', 'view', '43', '--json', 'number,state,headRefOid'], {
       cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
     }));
