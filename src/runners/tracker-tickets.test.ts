@@ -16,7 +16,7 @@ const linearIssue = (id: string, stateType = 'started'): Record<string, unknown>
   url: `https://linear.app/acme/issue/${id}/example`,
 });
 
-const linearPage = (nodes: readonly unknown[], hasNextPage = false, endCursor: string | null = null): unknown => ({
+const linearPage = (nodes: readonly unknown[], hasNextPage = false, endCursor: unknown = null): unknown => ({
   data: { issues: { nodes, pageInfo: { hasNextPage, endCursor } } },
 });
 
@@ -109,4 +109,55 @@ test('rejects empty GitHub userinfo and raw whitespace or backslashes in both pr
   ]) {
     assert.throws(() => readTrackerTickets('linear', linearPage([{ ...linearIssue('ABC-1'), url }])));
   }
+});
+
+test('rejects malformed final Linear cursors after accepting a valid earlier page', () => {
+  for (const endCursor of [{}, true, 42, [], ' ']) {
+    assert.throws(() => readTrackerTickets('linear', [
+      linearPage([linearIssue('ABC-1')], true, 'cursor-1'),
+      linearPage([linearIssue('ABC-2')], false, endCursor),
+    ]), /cursor/i);
+  }
+  assert.deepEqual(readTrackerTickets('linear', [
+    linearPage([linearIssue('ABC-1')], true, 'cursor-1'),
+    linearPage([linearIssue('ABC-2')], false, null),
+  ]).map(({ id }) => id), ['linear:ABC-1', 'linear:ABC-2']);
+  assert.deepEqual(readTrackerTickets('linear', [
+    linearPage([linearIssue('ABC-3')], true, 'cursor-1'),
+    { data: { issues: { nodes: [linearIssue('ABC-4')], pageInfo: { hasNextPage: false } } } },
+  ]).map(({ id }) => id), ['linear:ABC-3', 'linear:ABC-4']);
+});
+
+test('rejects malformed non-null Linear archive fields atomically', () => {
+  for (const archivedAt of [1, true, {}, [], '', ' ']) {
+    assert.throws(() => readTrackerTickets('linear', linearPage([
+      linearIssue('ABC-1'),
+      { ...linearIssue('ABC-2'), archivedAt },
+    ])), /archive/i);
+  }
+  assert.deepEqual(readTrackerTickets('linear', linearPage([
+    { ...linearIssue('ABC-1'), archivedAt: null },
+    { ...linearIssue('ABC-2'), archivedAt: '2026-01-01' },
+  ])).map(({ id }) => id), ['linear:ABC-1']);
+  assert.deepEqual(readTrackerTickets('linear', linearPage([linearIssue('ABC-3')])).map(({ id }) => id), ['linear:ABC-3']);
+});
+
+test('rejects malformed percent encoding in evidence paths and preserves valid encoded slugs', () => {
+  assert.throws(() => readTrackerTickets('github', [
+    [githubIssue(1, 'valid')],
+    [{ ...githubIssue(2, 'invalid'), html_url: 'https://github.com/%ZZ/repo/issues/2' }],
+  ]));
+  assert.throws(() => readTrackerTickets('linear', [
+    linearPage([linearIssue('A-1')], true, 'cursor-1'),
+    linearPage([{ ...linearIssue('A-2'), url: 'https://linear.app/org/issue/A-2/bad%' }]),
+  ]));
+  for (const slug of ['bad%', 'bad%2', '%E6%97']) {
+    assert.throws(() => readTrackerTickets('linear', linearPage([
+      { ...linearIssue('A-3'), url: `https://linear.app/org/issue/A-3/${slug}` },
+    ])));
+  }
+  const encodedUrl = 'https://linear.app/org/issue/A-4/%E6%97%A5';
+  assert.deepEqual(readTrackerTickets('linear', linearPage([
+    { ...linearIssue('A-4'), url: encodedUrl },
+  ])), [{ id: 'linear:A-4', title: 'A-4 title', evidence: [encodedUrl] }]);
 });

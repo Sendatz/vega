@@ -26,6 +26,7 @@ function canonicalUrl(value: unknown, tracker: Tracker): value is string {
     const authority = structure?.[1];
     const path = structure?.[2];
     if (!authority || !path || authority.includes('@') || authority.includes(':') || authority.toLowerCase() !== url.hostname || url.pathname !== path) return false;
+    decodeURI(path);
     if (tracker === 'github') return url.hostname === 'github.com' && /^\/[^/]+\/[^/]+\/issues\/[1-9]\d*$/.test(path);
     return url.hostname === 'linear.app' && /^\/[^/]+\/issue\/[a-zA-Z0-9-]+(?:\/[^/]*)?$/.test(path);
   } catch {
@@ -97,6 +98,8 @@ function readLinear(data: unknown): readonly ScoutSuggestion[] {
       if (!nonblank(pageInfo.endCursor)) fail('Linear next page cursor is missing');
       if (cursors.has(pageInfo.endCursor)) fail('Linear page cursor is repeated');
       cursors.add(pageInfo.endCursor);
+    } else if (pageInfo.endCursor !== undefined && pageInfo.endCursor !== null && !nonblank(pageInfo.endCursor)) {
+      fail('Linear final page cursor is malformed');
     }
     for (const item of issues.nodes) {
       if (!isRecord(item) || !nonblank(item.id) || !isRecord(item.state) || !nonblank(item.state.type)) fail('Linear issue fields are malformed');
@@ -104,7 +107,9 @@ function readLinear(data: unknown): readonly ScoutSuggestion[] {
       const state = item.state.type;
       const knownStates = ['triage', 'backlog', 'unstarted', 'started', 'completed', 'canceled', 'duplicate'];
       if (!knownStates.includes(state)) fail('Linear issue state is unknown');
-      const archived = item.archivedAt !== undefined && item.archivedAt !== null;
+      const archivedAt = item.archivedAt;
+      if (archivedAt !== undefined && archivedAt !== null && !nonblank(archivedAt)) fail('Linear archive timestamp is malformed');
+      const archived = typeof archivedAt === 'string';
       const previousState = states.get(id);
       const identity = `${state}:${archived ? 'archived' : 'active'}`;
       if (previousState && previousState !== identity) fail('contradictory Linear issue state');
