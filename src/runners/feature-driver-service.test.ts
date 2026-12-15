@@ -31,7 +31,24 @@ const exercise = `printf '{"retry":%s}' "$(tr -cd 0-9 < src/old/pay.ts)" > "$SVE
 const signalled = 'Service exited with a signal.';
 const earlyZero = 'Service exited before teardown; the start command must stay in the foreground.';
 const served = '"$(dirname "$SERVICE_PID")/served"';
-const failsOnceServed = `if [ -e ${served} ]; then sleep 5; fi; if [ -s "$SVEGA_TMP_DIR/service.pid" ]; then touch ${served}; fi; exit 1`;
+const clientReady = '"$SVEGA_TMP_DIR/client.ready"';
+const clientRequest = '"$SVEGA_TMP_DIR/client.request"';
+const clientExit = '"$SVEGA_TMP_DIR/client.exit"';
+const clientPid = '"$SVEGA_TMP_DIR/client.pid"';
+const teardownPreload = [
+  "import { existsSync } from 'node:fs';",
+  "import { writeFile } from 'node:fs/promises';",
+  "import { setTimeout as delay } from 'node:timers/promises';",
+  "let ready = false;",
+  "while (!ready) {",
+  "  try { const response = await fetch(`http://127.0.0.1:${process.env.SVEGA_PORT}/health`); await response.arrayBuffer(); ready = response.ok; } catch {}",
+  "  if (!ready) { if (!existsSync(process.env.SERVICE_PID)) process.exit(1); await delay(20); }",
+  "}",
+  "await writeFile(`${process.env.SVEGA_TMP_DIR}/client.ready`, 'ready');",
+  "while (!existsSync(`${process.env.SVEGA_TMP_DIR}/client.request`)) await delay(20);",
+].join(' ');
+const preloadOption = `--import=data:text/javascript,${encodeURIComponent(teardownPreload)}`;
+const failsOnceServed = `if [ -s "$SVEGA_TMP_DIR/service.pid" ] && [ -e ${clientReady} ]; then if [ -e ${served} ]; then sleep 5; fi; touch ${served}; fi; exit 1`;
 
 function deadlinePassesOnceServed(serviceDir: string): ReadinessClock {
   let now = 0;
@@ -165,9 +182,11 @@ test('failed teardown fails the feature and still reaps the service', async (t) 
 });
 
 test('a service that never becomes ready fails diagnosis and is torn down', async (t) => {
+  const start = `${guardServer}; ${fixtureCommand('serve')} & service_pid=$!; echo "$service_pid" > "$SERVICE_PID"; ( NODE_OPTIONS="$NODE_OPTIONS ${preloadOption}" ${fixtureCommand('teardown')}; client_result=$?; printf '%s\n' "$client_result" > ${clientExit}; exit "$client_result" ) > "$SVEGA_TMP_DIR/client.log" 2>&1 & client_pid=$!; echo "$client_pid" > ${clientPid}; wait "$service_pid"; service_status=$?; wait "$client_pid"; client_status=$?; client_result=$(cat ${clientExit} 2>/dev/null); test "$service_status" -eq 0 && test "$client_status" -eq 0 && test "$client_result" -eq 0`;
+  const teardown = `touch ${clientRequest}; while [ ! -e ${clientExit} ]; do test -s "$SERVICE_PID" && test -s ${clientPid} || exit 1; client_pid=$(cat ${clientPid}) || exit 1; kill -0 "$client_pid" 2>/dev/null || exit 1; sleep 0.05; done; client_result=$(cat ${clientExit}) || exit 1; exit "$client_result"`;
   const feature = await runOne(t, 'unready', {
-    start: `${guardServer}; ${fixtureCommand('serve')} & echo "$!" > "$SERVICE_PID"; wait`,
-    diagnose: failsOnceServed, timeoutMs: 600, teardown: fixtureCommand('teardown'),
+    start,
+    diagnose: failsOnceServed, timeoutMs: 600, teardown,
   }, deadlinePassesOnceServed);
   assert.equal(feature.status, 'fail');
   assert.deepEqual(feature.reasons, ['Diagnose failed: the probe produced no output.']);
