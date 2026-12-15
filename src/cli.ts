@@ -35,8 +35,8 @@ import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from '.
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
+import { parseWaveTasks } from './cli-wave-tasks.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
-import type { WaveTaskInput } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
 import type { ResolvedPullRequest } from './core/landing-guard.js';
 import { acquireLock, releaseLock } from './core/lock.js';
@@ -4393,32 +4393,6 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
   }
   args.print(actions, formatWorkNextText(actions));
   return 0;
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
-}
-
-function parseWaveTask(value: unknown, index: number): WaveTaskInput {
-  const label = `Task ${index + 1}`;
-  if (!isRecord(value)) throw new Error(`${label} must be an object`);
-  const { id, ownedPaths, dependsOn } = value;
-  if (typeof id !== 'string' || !id.trim()) throw new Error(`${label} needs a non-empty string id`);
-  if (!isStringArray(ownedPaths)) throw new Error(`${label} needs ownedPaths as an array of strings`);
-  if (dependsOn !== undefined && !isStringArray(dependsOn)) throw new Error(`${label} needs dependsOn as an array of strings`);
-  return { id, paths: ownedPaths, ...(dependsOn === undefined ? {} : { dependsOn }) };
-}
-
-function parseWaveTasks(text: string): WaveTaskInput[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`Invalid JSON in --tasks input: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  const tasks = isRecord(parsed) ? parsed.tasks : parsed;
-  if (!Array.isArray(tasks)) throw new Error('--tasks input must be a JSON array of tasks or { "tasks": [...] }');
-  return tasks.map(parseWaveTask);
 }
 
 async function workPlanWaves(args: Invocation): Promise<number> {

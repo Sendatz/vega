@@ -69,3 +69,19 @@ const rows: readonly (readonly [string, readonly PostMergeJobEvidence[], readonl
 for (const [name, jobs, names, expected] of rows) {
   test(name, () => assert.deepEqual(summarizePostMergeCauses(Object.freeze([...jobs]), Object.freeze([...names])), expected));
 }
+
+test('P19 a job name with a trailing space does not match the name', () => {
+  assert.deepEqual(summarizePostMergeCauses(Object.freeze([job(`${MAC} `, 'success')]), Object.freeze([MAC])),
+    summary('pending', { pending: [MAC] }));
+});
+
+test('P20 a name with a leading space does not match the job', () => {
+  assert.deepEqual(summarizePostMergeCauses(Object.freeze([job(MAC, 'success')]), Object.freeze([` ${MAC}`])),
+    summary('pending', { pending: [` ${MAC}`] }));
+});
+
+test('P21 200,000 attempts of one name are summarised by their largest attempt', () => {
+  const failures = Array.from({ length: 199_999 }, (_, index) => job(MAC, 'failure', index + 1));
+  const jobs = Object.freeze([...failures.slice(0, 100_000), job(MAC, 'success', 200_000), ...failures.slice(100_000)]);
+  assert.deepEqual(summarizePostMergeCauses(jobs, Object.freeze([MAC])), summary('passed'));
+});
