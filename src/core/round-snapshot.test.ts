@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { planNextRound } from './next-plan.js';
 import { parseRoundSnapshot } from './round-snapshot.js';
+import type { RoundSnapshot } from './round-snapshot.js';
 
 const head = 'a'.repeat(40);
 const snapshot = () => ({
@@ -137,6 +139,55 @@ test('rejects missing nested fields and malformed notice and watch identifiers',
   const badReceipt = snapshot();
   (badReceipt.notices.delivered[0] as { receipt: string }).receipt = 'delivered';
   assert.throws(() => parseRoundSnapshot(badReceipt), /notices\.delivered\[0\]\.receipt/);
+});
+
+test('decodes optional worker limits without synthesizing omitted values', () => {
+  const omitted = parseRoundSnapshot(snapshot());
+  assert.equal(Object.hasOwn(omitted.work, 'workerLimit'), false);
+  assert.deepEqual(Object.keys(omitted.work), ['capacity', 'candidates', 'ledger', 'queued']);
+  for (const workerLimit of [0, 1, Number.MAX_SAFE_INTEGER]) {
+    const value = snapshot();
+    (value.work as Record<string, unknown>).workerLimit = workerLimit;
+    const decoded = parseRoundSnapshot(value);
+    assert.equal(Object.hasOwn(decoded.work, 'workerLimit'), true);
+    assert.deepEqual(Object.keys(decoded.work), ['capacity', 'candidates', 'ledger', 'queued', 'workerLimit']);
+    assert.equal(decoded.work.workerLimit, workerLimit);
+  }
+});
+
+test('rejects invalid optional worker limits and unknown work fields', () => {
+  for (const workerLimit of [undefined, null, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '1']) {
+    const value = snapshot();
+    (value.work as Record<string, unknown>).workerLimit = workerLimit;
+    assert.throws(() => parseRoundSnapshot(value), /work\.workerLimit/);
+  }
+  const sibling = snapshot();
+  (sibling.work as Record<string, unknown>).other = true;
+  assert.throws(() => parseRoundSnapshot(sibling), /work/);
+  const root = snapshot();
+  (root as Record<string, unknown>).other = true;
+  assert.throws(() => parseRoundSnapshot(root), /snapshot/);
+});
+
+test('worker limits cap combined implementation and review admissions through the snapshot planner', () => {
+  const work: RoundSnapshot['work'] = {
+    capacity: { design: 1, implement: 2, 'full-check': 1, review: 2, land: 1 },
+    candidates: [{ id: 'implement', priority: 0, queuedAt: 0, dependsOn: [], ownedPaths: ['src/implement.ts'], approved: true }],
+    ledger: [{ id: 'review', state: 'waiting-pr', ownedPaths: ['src/review.ts'], stage: 'review' }],
+    queued: [{ id: 'review', stage: 'review', priority: 1, queuedAt: 1 }],
+  };
+  const input = (workerLimit?: number): unknown => ({ ...snapshot(), work: { ...work, ...(workerLimit === undefined ? {} : { workerLimit }) } });
+  const uncapped = planNextRound(input());
+  assert.deepEqual(uncapped.work.ready.map(({ id, reason }) => ({ id, reason })), [{ id: 'implement', reason: 'ready' }]);
+  assert.deepEqual(uncapped.work.stages, [{ id: 'review', stage: 'review', decision: 'start' }]);
+
+  const capped = planNextRound(input(1));
+  assert.equal(capped.work.ready.filter(({ reason }) => reason === 'ready').length +
+    capped.work.stages.filter(({ decision }) => decision === 'start').length, 1);
+
+  const blocked = planNextRound(input(0));
+  assert.equal(blocked.work.ready.some(({ reason }) => reason === 'ready'), false);
+  assert.equal(blocked.work.stages.some(({ decision }) => decision === 'start'), false);
 });
 
 test('rejects duplicate PR entries, settled active keys and attempt overflow', () => {

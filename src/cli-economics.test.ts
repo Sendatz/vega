@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { resolveRepoStateDir } from './core/cache.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { defaultWorkStorePath } from './core/work.js';
+import { economicsSamplesPath } from './core/economics-store.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 
@@ -302,23 +303,36 @@ test('agents economics counts one run when concurrent job-run finish calls both 
   t.after(() => releaseLock(lock));
   const barrier = join(dirname(repo), 'barrier');
   mkdirSync(barrier);
-  const holdAppendsUntilBothArrive = `
+  const economicsPath = resolve(economicsSamplesPath(env.SVEGA_CACHE_DIR ?? '', repoId));
+  const originalNodeOptions = env.NODE_OPTIONS;
+  const holdReadsUntilBothArrive = `
     import fs from 'node:fs/promises';
     import { readdirSync, writeFileSync } from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     import { setTimeout as delay } from 'node:timers/promises';
     const now = Date.now, start = now(); Date.now = () => start + (now() - start) * 100;
-    const append = fs.appendFile;
-    fs.appendFile = async (path, ...rest) => {
-      if (String(path).endsWith(${JSON.stringify(`${repoId}.jsonl`)})) {
-        writeFileSync(${JSON.stringify(`${barrier}/`)} + process.pid, '');
-        while (readdirSync(${JSON.stringify(barrier)}).length < 2) await delay(10);
+    const read = fs.readFile;
+    let waited = false;
+    fs.readFile = async (path, ...rest) => {
+      if (String(path) !== ${JSON.stringify(economicsPath)} || waited) return read(path, ...rest);
+      waited = true;
+      let result;
+      let readError;
+      try {
+        result = await read(path, ...rest);
+      } catch (error) {
+        readError = error;
       }
-      return append(path, ...rest);
+      Date.now = now;
+      const contents = readError?.code === 'ENOENT' ? 'missing' : readError ? 'error' : result.length === 0 ? 'empty' : 'non-empty';
+      writeFileSync(${JSON.stringify(`${barrier}/read-`)} + process.pid, contents);
+      while (readdirSync(${JSON.stringify(barrier)}).filter((name) => name.startsWith('read-')).length < 2) await delay(10);
+      if (readError) throw readError;
+      return result;
     };
     syncBuiltinESMExports();
   `;
-  env.NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(holdAppendsUntilBothArrive)}`;
+  env.NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(holdReadsUntilBothArrive)}`;
   const finish = async () => {
     for (;;) {
       const result = await start('job-run', 'finish', run.runId, jobId, '--verdict', 'approve', '--summary', 'Done');
@@ -330,6 +344,13 @@ test('agents economics counts one run when concurrent job-run finish calls both 
     assert.equal(status, 0, stderr);
     assert.doesNotMatch(stderr, /Could not record model economics/);
   }
+
+  if (originalNodeOptions === undefined) delete env.NODE_OPTIONS;
+  else env.NODE_OPTIONS = originalNodeOptions;
+  const readMarkers = readdirSync(barrier).filter((name) => name.startsWith('read-'));
+  assert.equal(new Set(readMarkers.map((name) => name.slice('read-'.length))).size, 2);
+  assert.equal(readMarkers.length, 2);
+  for (const marker of readMarkers) assert.match(readFileSync(join(barrier, marker), 'utf8'), /^(missing|empty)$/);
 
   const sample = [run.runId, jobId, 1, true];
   assert.deepEqual(stored().map(({ runId, jobId, attempt, passed }) => [runId, jobId, attempt, passed]), [sample, sample]);
