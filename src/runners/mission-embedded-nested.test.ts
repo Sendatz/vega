@@ -69,3 +69,18 @@ test('N12 a nested object that is not last was already found and still is', () =
 test('N11 a nested report cut before its last line finds nothing', () => {
   assert.deepEqual(findVegaReports(`x\n${pretty().slice(0, -2)}`), []);
 });
+
+const mixed = { mode: 'Unit', status: 'PASS', stdout: 'OK 1 - A\n', stderr: 'Warn X' };
+const M: VegaReport = { mode: 'Unit', status: 'PASS', exitCode: 0, stdout: 'OK 1 - A\n', stderr: 'Warn X' };
+
+test('N13 a nested report after a log line keeps the case of its string fields', () => {
+  assert.deepEqual(findVegaReports(`npm warn x\n${pretty(mixed)}`), [M]);
+});
+
+test('N14 a whole nested report keeps the case of its string fields', () => {
+  assert.deepEqual(findVegaReports(pretty(mixed)), [M]);
+});
+
+test('N15 a one-line report after a log line keeps the case of its string fields', () => {
+  assert.deepEqual(findVegaReports(`log\n${JSON.stringify(fields(mixed))}`), [M]);
+});
