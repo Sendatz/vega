@@ -70,7 +70,7 @@ if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === b
   respond({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null,
     statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
 }
-const merged = fs.readFileSync(log, 'utf8').split('\\n').includes('pr merge');
+const merged = fs.existsSync(log) && fs.readFileSync(log, 'utf8').split('\\n').includes('pr merge');
 if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
     (args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid' || args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup')) {
   respond({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
@@ -90,6 +90,7 @@ if (args.length === mergeArgs.length && args.every((argument, index) => argument
   logCall();
   process.exit(0);
 }
+fs.appendFileSync(log, 'rejected ' + JSON.stringify(args.slice(0, 2)) + '\\n');
 process.exit(1);
 `;
 }
