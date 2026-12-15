@@ -15,48 +15,54 @@ function optionName(token: string): string | undefined {
   return token.slice(2, equals < 0 ? undefined : equals);
 }
 
-function checkDuplicates(tokens: readonly string[]): void {
-  const seen = new Set<string>();
+function validateOptionSyntax(tokens: readonly string[]): void {
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
-    if (token === '--') throw new Error('Option terminator is not supported');
     if (token === undefined) continue;
+    if (token === '--') break;
     const name = optionName(token);
-    if (name === undefined) continue;
-    if (!allOptions.has(name)) throw new Error(`Unsupported feature option --${name}`);
     if (name === 'json' && token.includes('=')) throw new Error('--json does not take a value');
-    if (seen.has(name)) throw new Error(`Duplicate --${name} option`);
-    seen.add(name);
-    if (valueOptions.has(name) && !token.includes('=')) {
-      const value = tokens[index + 1];
-      if (value === undefined || value.startsWith('--')) throw new Error(`--${name} requires a value`);
-      index += 1;
-    }
+    if (name === undefined || !valueOptions.has(name) || token.includes('=')) continue;
+    const value = tokens[index + 1];
+    if (value === undefined || value.startsWith('-')) throw new Error(`--${name} requires a value`);
+    index += 1;
   }
 }
 
 function parsed(tokens: readonly string[]) {
-  checkDuplicates(tokens);
-  try {
-    return parseArgs({
-      args: [...tokens],
-      options: {
-        json: { type: 'boolean' },
-        home: { type: 'string' },
-        cwd: { type: 'string' },
-        pr: { type: 'string' },
-        base: { type: 'string' },
-        head: { type: 'string' },
-        trunk: { type: 'string' },
-        by: { type: 'string' },
-        mode: { type: 'string' },
-      },
-      strict: true,
-      allowPositionals: true,
-    });
-  } catch {
-    throw new Error('Invalid feature option syntax');
+  validateOptionSyntax(tokens);
+  const result = (() => {
+    try {
+      return parseArgs({
+        args: [...tokens],
+        options: {
+          json: { type: 'boolean' },
+          home: { type: 'string' },
+          cwd: { type: 'string' },
+          pr: { type: 'string' },
+          base: { type: 'string' },
+          head: { type: 'string' },
+          trunk: { type: 'string' },
+          by: { type: 'string' },
+          mode: { type: 'string' },
+        },
+        strict: true,
+        allowPositionals: true,
+        tokens: true,
+      });
+    } catch {
+      throw new Error('Invalid feature option syntax');
+    }
+  })();
+  const seen = new Set<string>();
+  for (const token of result.tokens) {
+    if (token.kind === 'option-terminator') throw new Error('Option terminator is not supported');
+    if (token.kind !== 'option') continue;
+    if (!allOptions.has(token.name)) throw new Error('Invalid feature option syntax');
+    if (seen.has(token.name)) throw new Error(`Duplicate --${token.name} option`);
+    seen.add(token.name);
   }
+  return result;
 }
 
 function requiredValue(value: string | undefined, option: string): string {

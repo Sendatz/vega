@@ -45,3 +45,21 @@ test('rejects malformed, duplicate, unexpected and incompatible arguments', () =
   ];
   for (const tokens of invalid) assert.throws(() => parseFeatureArguments(tokens));
 });
+
+test('reports sanitized option errors without echoing untrusted tokens', () => {
+  for (const [tokens, message] of [
+    [['verify-features', '--pr', '-1', '--by', 'Alice'], '--pr requires a value'],
+    [['verify-features', '--pr', '1', '--by', '-someone'], '--by requires a value'],
+    [['verify-features', '--pr', '1', '--by', 'Alice', '--base', '-b'], '--base requires a value'],
+  ] as const) {
+    assert.throws(() => parseFeatureArguments(tokens), { message });
+  }
+  for (const token of ['--made-up SENSITIVE_SAMPLE', '--made-up\nSENSITIVE_SAMPLE']) {
+    assert.throws(() => parseFeatureArguments(['verify-features', '--pr', '1', '--by', 'Alice', token]), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message.includes('SENSITIVE_SAMPLE'), false);
+      assert.equal(error.message.includes('\n'), false);
+      return true;
+    });
+  }
+});
