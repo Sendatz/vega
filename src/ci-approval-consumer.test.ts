@@ -480,9 +480,11 @@ async function producedEvidenceApiFixture(
   t: TestContext,
   evidence: readonly ProducedEvidence[],
   visibilityDelays: ReadonlyMap<number, number> = new Map(),
+  onArchiveResponse?: (responseCount: number) => void,
 ) {
   const started = Date.now();
   let firstRunListAt: number | undefined;
+  let archiveResponses = 0;
   const visible = (item: ProducedEvidence) => Date.now() - (firstRunListAt ?? started) >= (visibilityDelays.get(item.runId) ?? 0);
   return apiServer(t, (request, response) => {
     const url = new URL(request.url ?? '/', 'http://fixture.local');
@@ -508,6 +510,8 @@ async function producedEvidenceApiFixture(
       }
       response.writeHead(200, { 'content-type': 'application/zip' });
       response.end(item.zip);
+      archiveResponses += 1;
+      onArchiveResponse?.(archiveResponses);
       return;
     }
     jsonResponse(response, 404, { message: 'not found' });
@@ -602,6 +606,7 @@ async function runConsumer(
   args: readonly string[] = [],
   candidateFiles: ReadonlyMap<string, string> = defaultCandidateFiles,
   clock?: ControlledClock,
+  signal?: AbortSignal,
 ): Promise<ConsumerResult> {
   const outer = mkdtempSync(join(cacheRoot, 'svega-approval-consumer-'));
   t.after(() => rmSync(outer, { recursive: true, force: true }));
@@ -627,6 +632,7 @@ async function runConsumer(
       ...(clock === undefined ? {} : { SVEGA_TEST_CLOCK_FILE: clock.file }),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
+    ...(signal === undefined ? {} : { signal }),
   });
   let stdout = '';
   let stderr = '';
@@ -932,14 +938,27 @@ test('consumer keeps polling past genuine unbound evidence until exact approval 
 
 test('genuine unbound evidence alone times out without approval or denial', async (t) => {
   const unbound = await produceEvidence(t, { runId: runId + 320, mergeSha: null });
-  const api = await producedEvidenceApiFixture(t, [unbound]);
-  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '180', '--interval-ms', '30']);
+  const clock = controlledClock(t);
+  let archiveResponses = 0;
+  const api = await producedEvidenceApiFixture(t, [unbound], new Map(), (responseCount) => {
+    archiveResponses = responseCount;
+    if (archiveResponses === 2) clock.advance(180);
+  });
+  const result = await runConsumer(
+    t,
+    api.apiUrl,
+    ['--timeout-ms', '180', '--interval-ms', '30'],
+    defaultCandidateFiles,
+    clock,
+    AbortSignal.timeout(15_000),
+  );
   const runListRequests = api.requests.filter((request) => request.url?.includes('/actions/workflows/ci-approval.yml/runs'));
 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /absent|still unavailable|no approval/i);
   assert.equal(result.output, '');
   assert.ok(runListRequests.length >= 2, `expected polling, saw ${runListRequests.length} run list requests`);
+  assert.ok(archiveResponses >= 2, `expected two archive responses, saw ${archiveResponses}`);
 });
 
 test('a genuine denial for the intended merge stops before an older approval', async (t) => {

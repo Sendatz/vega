@@ -162,6 +162,48 @@ svega pack find-recurring-issues --min-occurrences 2 --json
 
 ---
 
+## トラッカーの課題を Scout 候補に取り込む
+
+1 回の実行で選ぶ入力元は、ローカル Vega JSON、GitHub、Linear のいずれか 1 つです。
+トラッカー入力では `tickets` レンズだけを使います。GitHub のプルリクエストとクローズ済み課題を除外します。
+Linear のアーカイブ済み・完了・キャンセル・重複課題も除外します。
+候補 ID には `tickets:` が付きます。例は `tickets:github:41632`、`tickets:linear:fcbf810c-5708-4ef6-b6e9-c09586a81089`、`tickets:local-8` です。GitHub の ID は API のデータベース ID で、人が見る課題番号とは異なります。Linear の ID は課題 ID です。
+タイトルは信頼しない表示データとして扱います。Scout は説明やコマンドを評価しません。
+外部候補はすべて人の承認が必要です。Scout はタスクを作成せず、課題も更新しません。
+Vega はトラッカーの認証情報を扱いません。課題の状態はトラッカーが管理し、Vega は試行の記録を保存します。
+`--dry-run` は候補一覧をプレビューします。外すと既存の検出候補一覧を置き換えます。
+
+ローカル Vega JSON は `{ "id": "...", "title": "..." }` を要素とする `tickets` 配列です。次の JSON をワークツリー外の未使用の新しいファイルに保存し、そのパスをローカル例で指定してください。
+
+```json
+{"tickets":[{"id":"local-8","title":"Document the keyboard shortcuts"}]}
+```
+
+入力元ごとの例は 1 回に 1 つ実行してください。
+
+```sh
+svega scout --source tickets --backlog "$HOME/vega-tickets.json" --dry-run --json
+```
+
+```sh
+gh api 'repos/OWNER/REPO/issues?state=open&per_page=100' --paginate --slurp | svega scout --tracker github --backlog - --dry-run --json
+```
+
+```sh
+svega scout --tracker linear --backlog "$HOME/linear-issues.json" --dry-run --json
+```
+
+Linear では前ページの `endCursor` を `after` に渡して次のページを取得し、`hasNextPage` が false になるまで続けます。全ページは順序を保ち、それぞれの `data` ラッパーを含めて 1 つの JSON 配列に保存するか、完全な応答 1 件を保存してください。エラーや途中で切れた一覧は使わないでください。静的なエクスポートだけでは先頭ページの欠落を確認できません。
+
+```graphql
+query Issues($after: String) {
+  issues(first: 100, after: $after) {
+    nodes { id title url archivedAt state { type } }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+```
+
 ## タスクの並列実行を計画する
 
 タスクの登録やワーカーの起動をせずに、並列で進められるタスクを確認できます。`format` は `parse` に依存するため、`Wave 1: parse, docs` と `Wave 2: format` が表示されます。

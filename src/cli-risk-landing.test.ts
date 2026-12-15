@@ -221,11 +221,6 @@ test('change without a test needs human review and --risk-auto blocks before lan
     writeFiles(worktree, { 'search.js': changedSource });
   });
 
-  const preview = await task.run('task', 'check-merge', 'task-1');
-  assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
-  assert.match(preview.stdout, /^Risk: medium \(human-review\) — non-doc change without test changes$/m);
-  assert.match(preview.stdout, /^next: svega task merge task-1$/m);
-
   const gated = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
   assert.equal(gated.code, 1, `${gated.stdout}\n${gated.stderr}`);
   assert.match(JSON.parse(gated.stdout).next, /human review/);
@@ -237,6 +232,12 @@ test('change without a test needs human review and --risk-auto blocks before lan
   assert.match(report.result.reason, /Risk policy \(medium\/human-review\)/);
   assert.equal(report.risk.decision, 'human-review');
   assert.deepEqual(task.ghCalls().filter((call) => call !== 'pr view'), []);
+
+  const preview = await task.run('task', 'check-merge', 'task-1');
+  assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
+  assert.match(preview.stdout, /^Risk: medium \(human-review\) — non-doc change without test changes$/m);
+  assert.match(preview.stdout, /^next: svega task merge task-1$/m);
+  assert.equal(task.ghCalls().includes('pr merge'), false);
 
   const merged = await task.run('task', 'merge', 'task-1');
   assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);

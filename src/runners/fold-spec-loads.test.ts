@@ -7,6 +7,7 @@ import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { crossingBudget, foldSplitFileLoads, foldSplitLabels, spendCrossing } from './fold-spec-loads.js';
 import type { NamesFile } from './report-files.js';
 import { splitReportLines } from './report-lines.js';
+import { summarizedPoints } from './spec-shape.js';
 import { classifyTestExecution } from './test-evidence.js';
 
 function summary(tests: number, suites = 0): readonly string[] {
@@ -110,6 +111,85 @@ test('a script suffix inside a real Node spec file name does not hide a genuine 
     const result = classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { root, cwd: root } });
     assert.deepEqual([result.status, result.passed], ['success', 2], stdout);
   }
+});
+
+test('short repeated summaries in a file name do not prove tests and do not hide independent tests', async (context) => {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const summaries = summary(1);
+  const empty = ['x (1ms)', ...summaries, '✔ middle (2ms)', ...summaries, 'last'].join('\n');
+  const repeated = empty.replace(/last$/, '✔ last');
+  const real = "require('node:test')('genuine', () => require('node:assert/strict').equal(2 + 2, 4));";
+  for (const filename of [empty, repeated]) await writeFile(join(root, filename), '');
+  for (const filename of ['aaa.cjs', 'zzz.cjs']) await writeFile(join(root, filename), real);
+  const classify = (...files: readonly string[]) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', ...files],
+      { cwd: root, encoding: 'utf8', env },
+    );
+    assert.equal(status, 0, stdout + stderr);
+    return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { root, cwd: root } });
+  };
+  assert.equal(classify(empty).status, 'unknown');
+  assert.equal(classify(empty, 'zzz.cjs').status, 'success');
+  assert.equal(classify('aaa.cjs', empty).status, 'success');
+  assert.equal(classify(repeated, 'zzz.cjs').status, 'success');
+  assert.equal(classify('aaa.cjs', repeated).status, 'success');
+});
+
+test('multiple summaries refuse uncertain loads and bound distinct crossing lookups', () => {
+  const refusing: NamesFile = (_name, whenExhausted = true) => whenExhausted;
+  const uncertain = fold(['✔ head', ...summary(1), 'tail (2ms)', ...summary(1)], refusing);
+  assert.ok(uncertain.loadLimits.every((limit) => limit === Number.MAX_SAFE_INTEGER));
+
+  const starts = Array.from({ length: 40 }, (_, index) => `✔ head${index}`);
+  const ends = Array.from({ length: 40 }, (_, index) => `tail${index} (2ms)`);
+  const crossed = new Set<string>();
+  const uniqueNames = new Set<string>();
+  fold([...starts, ...summary(1), ...ends, ...summary(1)], (name) => {
+    uniqueNames.add(name);
+    const lines = name.split('\n');
+    if (lines[0]?.startsWith('head') && lines.some((_, index) => summarizedPoints(lines, index) !== undefined)
+      && lines.some((line) => /^tail\d+(?: \(2ms\))?$/.test(line))) crossed.add(name);
+    return false;
+  });
+  assert.ok(crossed.size > 0);
+  assert.ok(crossed.size <= 32, `${crossed.size}`);
+  assert.ok(uniqueNames.size <= 256, `${uniqueNames.size}`);
+});
+
+test('bounds timed tails that cross summaries at 31, 32, 33, and 64 distinct spans', () => {
+  for (const [tails, expected] of [[31, 31], [32, 32], [33, 32], [64, 32]] as const) {
+    const crossed = new Set<string>();
+    const lines = ['✔ head', ...summary(1), ...Array.from({ length: tails }, (_, index) => `tail${index} (2ms)`), ...summary(1)];
+    const output = lines.join('\n');
+    const source = splitReportLines(output);
+    const result = foldSplitLabels(lines, source, (name) => {
+      const parts = name.split('\n');
+      if (parts[0] === 'head' && parts.some((_, index) => summarizedPoints(parts, index) !== undefined)
+        && parts.some((line) => /^tail\d+(?: \(2ms\))?$/.test(line))) crossed.add(name);
+      return false;
+    });
+    assert.equal(crossed.size, expected, `${tails}`);
+    assert.equal(result.loadLimits.length, lines.length);
+  }
+});
+
+test('counts summary crossings with omitted suite totals', () => {
+  const lines = ['✔ head', 'ℹ tests 1', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 0', 'tail (2ms)'];
+  const output = lines.join('\n');
+  const source = splitReportLines(output);
+  const crossed = new Set<string>();
+  foldSplitLabels(lines, source, (name) => {
+    const parts = name.split('\n');
+    if (parts[0] === 'head' && parts.some((_, index) => summarizedPoints(parts, index) !== undefined)) crossed.add(name);
+    return false;
+  });
+  assert.equal(crossed.size, 1);
 });
 
 test('keeps a covered file load possible when the shared lookup budget runs out', () => {
