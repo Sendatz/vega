@@ -67,6 +67,7 @@ import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './c
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
+import { nextActionAfterImpact } from './core/next-hold.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
@@ -4346,7 +4347,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
   for (const item of open) {
     const seen = observations[item.id] ?? { worktreeExists: false, remote: { available: false, reason: 'not observed' } };
     const verifySurface = item.stage === 'checks-passed' ? await resolveVerifySurface(args, item.binding.worktreeRoot) : undefined;
-    let landingAction: LandingAction | undefined;
+    let outcome: { readonly action: LandingAction } | { readonly error: unknown } | undefined;
     if (
       item.stage === 'review-passed'
       && item.landingPending === undefined
@@ -4379,17 +4380,16 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
           authPolicy: verdictAuthPolicy(args.env),
           stackMode: false,
         });
-        landingAction = impact.action;
-      } catch {
-        landingAction = undefined;
+        outcome = { action: impact.action };
+      } catch (error) {
+        outcome = { error };
       }
     }
-    actions.push(nextAction(item, seen, {
+    actions.push(nextActionAfterImpact(item, seen, {
       svegaRoot,
       trunkRef,
       ...(verifySurface === undefined ? {} : { verifySurface }),
-      ...(landingAction === undefined ? {} : { landingAction }),
-    }));
+    }, outcome));
   }
   args.print(actions, formatWorkNextText(actions));
   return 0;
