@@ -26,7 +26,6 @@ function inside(root: string, path: string): boolean {
 function parseSource(registration: PackRegistration, root: string): FeatureSource {
   try {
     const parsed = parsePackSource(registration.source, root);
-    if (parsed.kind === 'custom') throw new Error();
     if (parsed.kind === 'in-repo' && !inside(resolve(root), parsed.path)) throw new Error();
     return { registration, parsed };
   } catch {

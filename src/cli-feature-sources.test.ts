@@ -69,6 +69,15 @@ test('accepts wildcard source approval and rejects a source without approval', a
   await assert.rejects(validate({ root: data.root, store: data.store, registrations: [registration(data.outside)] }), /trust/i);
 });
 
+test('accepts an approved registered custom source by exact or wildcard approval', async (t) => {
+  const data = fixture();
+  t.after(data.cleanup);
+  const source = 'example://team/policy';
+  await validate({ root: data.root, store: { ...data.store, trustedSources: [source] }, registrations: [registration(source)] });
+  await validate({ root: data.root, store: { ...data.store, trustedSources: ['example://team/*'] }, registrations: [registration(source)] });
+  await assert.rejects(validate({ root: data.root, store: data.store, registrations: [registration(source)] }), /trust/i);
+});
+
 test('rejects changed and untrusted configuration before accepting external sources', async (t) => {
   const data = fixture();
   t.after(data.cleanup);
