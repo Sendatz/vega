@@ -1,7 +1,7 @@
 import type { VerifyDriverSpec } from '../types.js';
 import type { MutableSteps } from './driver-evidence.js';
 import type { FeatureEnvironment } from './feature-environment.js';
-import { boundedTimeout, diagnoseFeature } from './feature-ready.js';
+import { boundedTimeout, diagnoseFeature, type ReadinessClock } from './feature-ready.js';
 import { runStep, startStep, type RunningStep } from './feature-step.js';
 import { serviceFailure, type Shutdown } from './service-outcome.js';
 
@@ -10,6 +10,7 @@ interface FeatureServiceInput {
   readonly driver: VerifyDriverSpec;
   readonly tree: string;
   readonly environment: FeatureEnvironment;
+  readonly readinessClock?: ReadinessClock;
 }
 
 type ServiceSteps = Pick<MutableSteps, 'start' | 'diagnose' | 'teardown'>;
@@ -43,6 +44,7 @@ export async function withFeatureService<T>(
         timeoutMs,
         probe: (remainingMs) => runStep(diagnose, tree, serviceEnv, remainingMs),
         ...(service === undefined ? {} : { serviceExited: service.exited }),
+        ...(input.readinessClock === undefined ? {} : { clock: input.readinessClock }),
       });
       steps.diagnose = probe.evidence;
       if (!probe.ready) reasons.push(probe.reason);
