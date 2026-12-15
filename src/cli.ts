@@ -83,7 +83,8 @@ import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, pr
 import type { MissionReport } from './runners/mission.js';
 import type { MissionGateOptions } from './runners/mission.js';
 import { formatScoutReportText, runScout } from './runners/scout.js';
-import type { ScoutLens } from './runners/scout.js';
+import type { ScoutLens, ScoutSuggestion } from './runners/scout.js';
+import { readTrackerTickets } from './runners/tracker-tickets.js';
 import { runTerraformStaticChecks } from './runners/terraform.js';
 import { previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
@@ -132,8 +133,8 @@ const globalOptions = {
 const pstackOptions = { pstack: flag, 'no-pstack': flag };
 const repeated = { ...option, multiple: true } as const;
 const jobOptions = { jobs: option, prompt: option, 'job-id': option, role: option, target: option };
-const scoutOptions = { source: repeated, lens: repeated, base: option, backlog: option, 'business-context': option, 'dry-run': flag };
-const scoutUsage = '[--source <bugs|tickets|maintenance|impact>] [--base <ref>] [--backlog <path>] [--business-context <text>] [--dry-run]';
+const scoutOptions = { source: repeated, lens: repeated, tracker: option, base: option, backlog: option, 'business-context': option, 'dry-run': flag };
+const scoutUsage = '[--source <bugs|tickets|maintenance|impact>] [--tracker <github|linear>] [--base <ref>] [--backlog <path|->] [--business-context <text>] [--dry-run]';
 const dispatchOptions = { ...jobOptions, 'dry-run': flag, base: option, parallel: flag, concurrency: option, 'keep-branches': option };
 const prOptions = { pr: option, base: option, head: option };
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
@@ -494,6 +495,7 @@ interface Invocation {
   readonly positionals: readonly string[];
   readonly io: CliIO;
   readonly commandArgs: readonly string[];
+  readonly optionTokens: readonly string[];
   readonly value: (name: string) => string | undefined;
   readonly flag: (name: string) => boolean;
   readonly list: (name: string) => readonly string[];
@@ -4880,10 +4882,16 @@ async function formal(args: Invocation): Promise<number> {
 async function scout(args: Invocation, defaults?: readonly ScoutLens[]): Promise<number> {
   const repo = await repository(args);
   const { policy } = await resolvePolicy(args, repo);
-  const selected = [...args.positionals, ...args.list('source'), ...args.list('lens')]
+  const trackerValue = args.value('tracker');
+  const tracker = trackerValue === undefined ? undefined : choose(trackerValue, ['github', 'linear'], 'Tracker');
+  const trackerTokens = args.optionTokens.filter((token) => token === '--tracker' || token.startsWith('--tracker='));
+  const backlogTokens = args.optionTokens.filter((token) => token === '--backlog' || token.startsWith('--backlog='));
+  if (trackerTokens.length > 1) throw new Error('--tracker may be given only once');
+  if (tracker !== undefined && backlogTokens.length > 1) throw new Error('--backlog may be given only once with --tracker');
+  const rawSelected = [...args.positionals, ...args.list('source'), ...args.list('lens')]
     .flatMap((value) => value.split(','))
-    .map((value) => value.trim())
-    .filter(Boolean);
+    .map((value) => value.trim());
+  const selected = rawSelected.filter(Boolean);
   const lenses = selected.length
     ? selected.map((value): ScoutLens => {
         const normalized = value === 'maintenance' ? 'tech-debt' : value;
@@ -4893,18 +4901,42 @@ async function scout(args: Invocation, defaults?: readonly ScoutLens[]): Promise
   const baseRef = args.value('base');
   const backlogPath = args.value('backlog');
   const businessContext = args.value('business-context');
+  let ticketFetcher: (() => Promise<readonly ScoutSuggestion[]>) | undefined;
+  if (tracker !== undefined) {
+    if (!backlogPath) throw new Error('--tracker requires --backlog <path|->');
+    if (rawSelected.length > 1 || rawSelected.some((value) => value !== 'tickets')) throw new Error('--tracker accepts only one tickets source');
+    ticketFetcher = async () => {
+      const source = backlogPath === '-' ? await readStreamText(args.io.stdin ?? process.stdin)
+        : await readFile(resolve(args.cwd, backlogPath), 'utf8');
+      let data: unknown;
+      try {
+        data = JSON.parse(source) as unknown;
+      } catch {
+        throw new Error('Invalid tracker JSON input');
+      }
+      return readTrackerTickets(tracker, data).map((ticket) => ({
+        ...ticket,
+        prompt: `Review issue ${ticket.id} before planning work.`,
+      }));
+    };
+  }
+  const selectedLenses: readonly ScoutLens[] | undefined = tracker === undefined ? lenses : ['tickets'];
   const report = await runScout({
-    repoRoot: repo.root, policy, ...(lenses === undefined ? {} : { lenses }),
+    repoRoot: repo.root, policy, ...(selectedLenses === undefined ? {} : { lenses: selectedLenses }),
     ...(baseRef === undefined ? {} : { baseRef }),
     ...(backlogPath === undefined ? {} : { backlogPath: resolve(args.cwd, backlogPath) }),
     ...(businessContext === undefined ? {} : { businessContext }),
+    ...(ticketFetcher === undefined ? {} : { ticketFetcher }),
   });
+  const candidates = tracker === undefined ? report.candidates
+    : report.candidates.map((candidate) => ({ ...candidate, requiresHumanApproval: true }));
+  const output = candidates === report.candidates ? report : { ...report, candidates };
   if (!args.flag('dry-run')) {
     const dir = outcomeDir(args, repo);
     await assertOutsideWorktree(repo.root, dir);
-    await saveCandidates(dir, report.candidates);
+    await saveCandidates(dir, candidates);
   }
-  args.print(report, formatScoutReportText(report));
+  args.print(output, formatScoutReportText(output));
   return 0;
 }
 
@@ -6223,7 +6255,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const home = resolve(homeOverride ?? env.HOME ?? homedir());
     const configDir = defaultSvegaConfigDir(homeOverride ?? (env.XDG_CONFIG_HOME ? undefined : home), env);
     return await execute(canonical, {
-      cwd, home, env, configDir, positionals, io, commandArgs: parsed.commandArgs,
+      cwd, home, env, configDir, positionals, io, commandArgs: parsed.commandArgs, optionTokens: parsed.options,
       ...(homeOverride === undefined ? {} : { homeOverride }),
       value: (name) => typeof values[name] === 'string' ? values[name] : undefined,
       flag: (name) => values[name] === true,
