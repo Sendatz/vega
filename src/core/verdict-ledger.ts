@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,9 +11,12 @@ import type {
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { execGit } from './git.js';
 import { acquireLock, releaseLock } from './lock.js';
+import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
 import { computeConfigHash } from './trust.js';
 
 const execFileAsync = promisify(execFile);
+
+export { signReceiptDigest, verifyReceiptSignature };
 
 export async function resolveCommit(worktreeRoot: string, ref: string): Promise<string> {
   return (await execGit(worktreeRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
@@ -784,15 +787,6 @@ export function computeCountersignReceiptDigest({
   prRef, baseSha, headSha, patchId, deltaFingerprint, signedBy, reason, verifierProofRef,
 }: CountersignInput): string {
   return computeConfigHash({ prRef, baseSha, headSha, patchId, deltaFingerprint, signedBy, reason, verifierProofRef });
-}
-
-export function signReceiptDigest(digest: string, signingKey: string): string {
-  return createHmac('sha256', signingKey).update(digest).digest('hex');
-}
-
-export function verifyReceiptSignature(digest: string, signature: string, signingKey: string): boolean {
-  return /^[a-f0-9]{64}$/i.test(signature)
-    && timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(signReceiptDigest(digest, signingKey), 'hex'));
 }
 
 type ReceiptFields = { readonly receiptDigest?: string; readonly signature?: string };
