@@ -7,6 +7,7 @@ module TaskLifecycle {
   var reviewer: int
   var failedVerdicts: int
   var protectedMergeAllowed: bool
+  var matchesRejection: bool
   var isBug: bool
 
   action initTask(bug: bool): bool = all {
@@ -19,6 +20,7 @@ module TaskLifecycle {
     reviewer' = 0,
     failedVerdicts' = 0,
     protectedMergeAllowed' = false,
+    matchesRejection' = false,
   }
 
   action initBug = initTask(true)
@@ -40,16 +42,18 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
-  action commitChange = all {
+  action commitCandidate(known: bool): bool = all {
     (stage == "created" and not(isBug))
       or stage == "base-result-recorded"
       or stage == "in-progress"
       or stage == "checks-passed"
       or stage == "review-passed",
     headSha < 3,
+    known implies failedVerdicts > 0,
     stage' = "in-progress",
     headSha' = headSha + 1,
     gateHeadSha' = gateHeadSha,
@@ -58,8 +62,13 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = known,
     isBug' = isBug,
   }
+
+  action commitChange = commitCandidate(false)
+
+  action resubmitRejected = commitCandidate(true)
 
   action passChecks = all {
     stage == "in-progress" or stage == "checks-passed",
@@ -72,6 +81,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -86,6 +96,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -93,6 +104,7 @@ module TaskLifecycle {
     stage == "checks-passed",
     gateHeadSha == headSha,
     actor != 0,
+    not(matchesRejection),
     stage' = "review-passed",
     headSha' = headSha,
     gateHeadSha' = gateHeadSha,
@@ -101,6 +113,7 @@ module TaskLifecycle {
     reviewer' = actor,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = true,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -117,6 +130,7 @@ module TaskLifecycle {
     owner' = owner,
     reviewer' = reviewer,
     protectedMergeAllowed' = false,
+    matchesRejection' = true,
     isBug' = isBug,
   }
 
@@ -134,6 +148,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -148,6 +163,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -160,12 +176,14 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
   action step = any {
     recordRepro,
     commitChange,
+    resubmitRejected,
     passChecks,
     failChecks,
     { nondet actor = oneOf(Set(1, 2)); recordReviewPass(actor) },
@@ -197,9 +215,13 @@ module TaskLifecycle {
         and reviewer != owner
     )
 
+  val knownRejectionCannotBeApproved =
+    (stage == "review-passed" or stage == "merged") implies not(matchesRejection)
+
   val safetyInvariant = all {
     mergeRequiresFreshIndependentReview,
     threeFailuresStopTask,
     reviewPassedRequiresFreshChecksAndIndependentReviewer,
+    knownRejectionCannotBeApproved,
   }
 }
