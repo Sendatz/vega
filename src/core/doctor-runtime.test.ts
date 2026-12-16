@@ -5,11 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { measureBuild } from './build-identity.js';
+import { resolveCacheRoot } from './cache.js';
 import { runDoctor } from './doctor.js';
 
 const source = { sourceSha: 'a'.repeat(40), dirty: false } as const;
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const cacheRoot = process.env.SVEGA_CACHE_DIR ?? join(process.env.XDG_CACHE_HOME ?? process.env.HOME ?? '.', 'svega');
+const cacheRoot = resolveCacheRoot();
 
 async function createPackage(target: string): Promise<void> {
   await mkdir(target, { recursive: true });
