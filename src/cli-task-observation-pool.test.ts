@@ -5,7 +5,8 @@ import test from 'node:test';
 import { defaultWorkStorePath } from './core/work.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 
-type GhBehavior = 'batch' | 'fail' | 'change' | 'unreachable' | 'mismatched' | 'partial';
+type GhBehavior = 'batch' | 'fail' | 'change' | 'unreachable' | 'mismatched' | 'partial'
+  | 'logged-out' | 'no-remote' | 'non-github' | 'repo-partial' | 'repo-malformed' | 'malformed' | 'hanging';
 
 function makeGh(root: string, storePath: string, behavior: GhBehavior): string {
   const bin = join(root, `fake-gh-${behavior}`);
@@ -25,7 +26,20 @@ if (behavior === 'change' && !fs.existsSync(changedFlag) && ((args[0] === 'repo'
 }
 const unreachable = () => { process.stderr.write('error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com\\n'); process.exit(1); };
 if (behavior === 'unreachable') unreachable();
+const discoveryFailures = {
+  'logged-out': [4, 'To get started with GitHub CLI, please run:  gh auth login'],
+  'no-remote': [1, 'no git remotes found'],
+  'non-github': [1, 'none of the git remotes configured for this repository point to a known GitHub host'],
+  'repo-partial': [1, 'HTTP 502'],
+};
 if (args[0] === 'repo' && args[1] === 'view') {
+  if (Object.hasOwn(discoveryFailures, behavior)) {
+    if (behavior === 'repo-partial') process.stdout.write('{"nameWithOwner":');
+    process.stderr.write(discoveryFailures[behavior][1] + '\\n');
+    process.exitCode = discoveryFailures[behavior][0];
+    return;
+  }
+  if (behavior === 'repo-malformed') { process.stdout.write('not json'); process.exitCode = 0; return; }
   process.stdout.write(JSON.stringify({nameWithOwner:'org/repo',url:'https://github.com/org/repo'}));
   process.exit(0);
 }
@@ -33,6 +47,8 @@ if (args[0] === 'api' && args[1] === 'graphql') {
   if (behavior === 'fail') { process.stderr.write('offline'); process.exit(1); }
   const branches = args.filter((arg) => /^b[0-9]+=/.test(arg)).map((arg) => arg.slice(arg.indexOf('=') + 1));
   if (behavior === 'partial') unreachable();
+  if (behavior === 'malformed') { process.stdout.write('not json'); process.exitCode = 0; return; }
+  if (behavior === 'hanging') { setInterval(() => {}, 1000); return; }
   const repository = {nameWithOwner:'org/repo'};
   const head = 'a'.repeat(40);
   const other = (branch) => ({number:5,state:'MERGED',headRefOid:head,headRefName:branch,mergedAt:'2026-01-01T00:00:00Z',mergeCommit:{oid:head},isCrossRepository:false,baseRepository:{nameWithOwner:'org/repo'},commits:{nodes:[{commit:{oid:head,statusCheckRollup:null}}]}});
@@ -123,8 +139,13 @@ test('target action retries when its task changes during observation', async (t)
   assert.equal(store.items[0]?.title, 'Changed during observation');
 });
 
-for (const gh of ['absent', 'unreachable', 'mismatched', 'partial'] as const) {
-  const merged = gh === 'absent' || gh === 'unreachable';
+const DISCOVERY_FAILURES: readonly string[] = ['absent', 'unreachable', 'logged-out', 'no-remote', 'non-github'];
+
+for (const gh of [
+  'absent', 'unreachable', 'logged-out', 'no-remote', 'non-github',
+  'mismatched', 'partial', 'repo-partial', 'repo-malformed', 'malformed', 'hanging',
+] as const) {
+  const merged = DISCOVERY_FAILURES.includes(gh);
   test(`task status and next ${merged ? 'record' : 'do not record'} a local merge with multiple open tasks and ${gh} gh`, async (t) => {
     const fx = makeFixture(t, { 'search.js': 'export const empty = null;\n' });
     assert.equal((await fx.run(['task', 'add', 'First task', '--change', '--owner', 'ana'])).code, 0);
@@ -146,10 +167,16 @@ for (const gh of ['absent', 'unreachable', 'mismatched', 'partial'] as const) {
 
     const next = await fx.run(['task', 'next', '--json'], { env });
     assert.equal(next.code, 0, next.stderr);
-    const actions = JSON.parse(next.stdout) as readonly { readonly id: string; readonly command?: string }[];
+    const actions = JSON.parse(next.stdout) as readonly { readonly id: string; readonly actor: string; readonly action: string; readonly command?: string }[];
     assert.ok(actions.some(({ id }) => id === 'task-2'));
     assert.equal(actions.some(({ id }) => id === 'task-1'), !merged);
-    if (merged) assert.ok(actions.every(({ command }) => !/pr create|task merge/.test(command ?? '')));
+    assert.ok(actions.every(({ command }) => !/pr create|task merge/.test(command ?? '')));
+    if (!merged) {
+      const held = actions.find(({ id }) => id === 'task-1');
+      assert.equal(held?.actor, 'none');
+      assert.equal(held?.command, undefined);
+      assert.match(held?.action ?? '', /unavailable.*retry/i);
+    }
 
     const status = await fx.run(['task', 'status', '--json'], { env });
     assert.equal(status.code, 0, status.stderr);

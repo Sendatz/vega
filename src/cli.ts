@@ -3334,12 +3334,9 @@ async function resolveVerifySurface(args: Invocation, worktreeRoot: string): Pro
   }
 }
 
-function isGhUnusable(result: WorkExecResult): boolean {
-  if (result.timedOut || result.signal !== null || result.stdout.length > 0) return false;
-  if (result.exitCode === 126 || result.exitCode === 127) return true;
-  return result.exitCode === 1
-    && /^(?:error connecting to \S+$|(?:Get|Post) "https?:\/\/[^"]+": .*(?:connection refused|no such host|network is unreachable|no route to host)$)/m
-      .test(result.stderr.toString('utf8'));
+function isDiscoveryFailure(result: WorkExecResult): boolean {
+  return result.exitCode !== null && result.exitCode !== 0 && result.signal === null && !result.timedOut
+    && result.stdout.length === 0 && result.stdoutTruncated !== true && result.stderrTruncated !== true;
 }
 
 async function observeGroupedTasks(
@@ -3347,11 +3344,11 @@ async function observeGroupedTasks(
   options: Parameters<typeof observeTaskPool>[1],
 ): Promise<Readonly<Record<string, WorkObservation>>> {
   const locals = new Map<string, WorkObservation>();
-  let ghUnusable = false;
+  let discoveryFailed = false;
   const executor: WorkExecutor = async (command, commandArgs, execOptions) => {
     const result = await defaultWorkExecutor(command, commandArgs, execOptions);
     if (commandArgs[0] === 'repo' && result.durationMs < execOptions.timeoutMs && Date.now() < options.deadlineMs) {
-      ghUnusable = isGhUnusable(result);
+      discoveryFailed = isDiscoveryFailure(result);
     }
     return result;
   };
@@ -3364,12 +3361,13 @@ async function observeGroupedTasks(
       return observation;
     },
   });
-  if (!ghUnusable) return pooled;
+  if (!discoveryFailed) return pooled;
   return Object.fromEntries(Object.entries(pooled).map(([id, observation]) => {
     const local = locals.get(id);
-    const pr = items.find((item) => item.id === id)?.pr;
-    const sharedPr = pr !== undefined && items.some((item) => item.id !== id && item.pr === pr);
-    return [id, local === undefined || sharedPr ? observation : { ...local, remote: observation.remote }];
+    const own = items.find((item) => item.id === id);
+    const duplicate = items.some((item) => item.id !== id
+      && (item.binding.branch === own?.binding.branch || (own?.pr !== undefined && item.pr === own.pr)));
+    return [id, local === undefined || duplicate ? observation : { ...local, remote: observation.remote }];
   }));
 }
 
@@ -3437,7 +3435,7 @@ async function observeAndReconcileAll(
   const remote: WorkRemoteObservation = unavailable ?? (hasUnobservedOpen
     ? { available: false, reason: 'task state changed during observation; retry status' }
     : { available: true });
-  return { store: snapshot.store, observations, changes, remote, trunkRef: trunkRefResolved, now, sharedLedger };
+  return { store: snapshot.store, observations, changes, remote, trunkRef: trunkRefResolved, now, sharedLedger, grouped };
 }
 
 async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<void> {
@@ -4379,7 +4377,7 @@ async function workStatus(args: Invocation, state: Awaited<ReturnType<typeof wor
 }
 
 async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const { store, observations, trunkRef, sharedLedger } = await observeAndReconcileAll(args, state);
+  const { store, observations, trunkRef, sharedLedger, grouped } = await observeAndReconcileAll(args, state);
   const open = store.items.filter(isOpenWorkItem);
   const actions: WorkNext[] = [];
   for (const item of open) {
@@ -4439,7 +4437,8 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
       trunkRef,
       ...(verifySurface === undefined ? {} : { verifySurface }),
     }, outcome);
-    actions.push(action.actor === 'lander' && !seen.remote.available
+    const createsPr = grouped && item.stage === 'review-passed' && item.landingPending === undefined && item.pr === undefined;
+    actions.push((action.actor === 'lander' || createsPr) && !seen.remote.available
       ? { id: item.id, title: item.title, stage: item.stage, stageLabel: formatTaskStageLabel(item), actor: 'none', action: 'remote pull request state is unavailable; retry svega task next' }
       : action);
   }
