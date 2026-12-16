@@ -93,6 +93,8 @@ test('malformed applicable IDs are rejected', async (t) => {
     'a'.repeat(63),
     '0'.repeat(64),
     7,
+    ['a'.repeat(64)],
+    new String('a'.repeat(64)),
   ];
   for (const id of malformed) {
     assert.throws(
