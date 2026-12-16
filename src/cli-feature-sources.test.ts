@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { assertFeatureSources } from './cli-feature-sources.js';
+import { assertFeatureSources, prepareLandedSources } from './cli-feature-sources.js';
+import { parsePackSource } from './core/pack-sources.js';
 import type { PackRegistration, TrustStatus, TrustStore } from './types.js';
 
 const pin = 'a'.repeat(64);
@@ -112,6 +113,38 @@ test('allows not-needed status only for approved external registrations without 
   t.after(data.cleanup);
   await validate({ root: data.root, status: 'not-needed', store: { ...data.store, trustedSources: [data.outside] }, registrations: [registration(data.outside)] });
   await assert.rejects(validate({ root: data.root, status: 'not-needed', store: { ...data.store, trustedSources: [data.outside] }, overlayPacks: ['approved-pack'], registrations: [registration(data.outside)] }), /trusted/i);
+});
+
+test('resolves relative file registrations once through the original root spelling', async (t) => {
+  const data = fixture();
+  t.after(data.cleanup);
+  const originalRoot = join(data.root, 'original', 'repo');
+  const sourceRoot = join(data.root, 'current');
+  const external = join(data.root, 'repo', 'pack');
+  const landed = join(data.root, 'landed');
+  mkdirSync(originalRoot, { recursive: true });
+  mkdirSync(external, { recursive: true });
+  mkdirSync(join(landed, 'pack'), { recursive: true });
+  mkdirSync(join(originalRoot, 'pack'));
+  writeFileSync(join(originalRoot, 'pack', 'source'), 'original-repository-placeholder');
+  writeFileSync(join(external, 'source'), 'approved-external-placeholder');
+  writeFileSync(join(landed, 'pack', 'source'), 'landed-placeholder');
+  symlinkSync(originalRoot, sourceRoot);
+
+  for (const status of ['trusted', 'not-needed'] as const) {
+    const input = {
+      root: landed,
+      status,
+      store: { ...data.store, trustedSources: [external] },
+      overlayPacks: [],
+      registrations: [registration('file:../repo/pack')],
+    };
+    const prepared = await prepareLandedSources(input, sourceRoot);
+    assert.equal(prepared.get('approved-pack')?.source, external);
+    const parsed = parsePackSource(prepared.get('approved-pack')?.source ?? '', landed);
+    assert.equal(parsed.kind, 'file');
+    if (parsed.kind === 'file') assert.equal(parsed.path, external);
+  }
 });
 
 test('rejects unknown overlay IDs and unpinned overlay paths', async (t) => {

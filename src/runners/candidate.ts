@@ -48,6 +48,10 @@ function sourceEnvironment(): NodeJS.ProcessEnv {
   return { ...Object.fromEntries(inherited), ...readOnly, GIT_ALLOW_PROTOCOL: '', GIT_GRAFT_FILE: '/dev/null' };
 }
 
+function isFullNonzeroOid(value: unknown): value is string {
+  return typeof value === 'string' && fullOid.test(value) && !/^0+$/.test(value);
+}
+
 function isolatedEnvironment(): NodeJS.ProcessEnv {
   const inherited = Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'));
   return {
@@ -93,6 +97,33 @@ export async function localCommit(repoRoot: string, sha: string, parent: '' | '^
     .then((output) => output.trim(), () => undefined);
   if (await commitOf(sha) !== sha) return undefined;
   return parent === '' ? sha : commitOf(`${sha}${parent}`);
+}
+
+export async function matchesMergeGroup(input: {
+  readonly repoRoot: string;
+  readonly groupSha: string | undefined;
+  readonly groupBaseSha: string | undefined;
+  readonly trunkSha: string;
+  readonly candidateTreeSha: string;
+}): Promise<boolean> {
+  try {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) return false;
+    const { repoRoot, groupSha, groupBaseSha, trunkSha, candidateTreeSha } = input;
+    if (typeof repoRoot !== 'string' || repoRoot.length === 0) return false;
+    if (!isFullNonzeroOid(groupSha) || !isFullNonzeroOid(groupBaseSha) || !isFullNonzeroOid(trunkSha)
+      || !isFullNonzeroOid(candidateTreeSha)) return false;
+    const validOids = [groupSha, groupBaseSha, trunkSha, candidateTreeSha];
+    if (!validOids.every((oid) => oid.length === validOids[0]?.length)) return false;
+    if (groupBaseSha !== trunkSha) return false;
+    if (await localCommit(repoRoot, groupSha) !== groupSha) return false;
+    if (await localCommit(repoRoot, groupSha, '^1') !== trunkSha) return false;
+    const tree = await git(repoRoot, sourceEnvironment(), [
+      'rev-parse', '--verify', '--end-of-options', `${groupSha}^{tree}`,
+    ]);
+    return tree.trim() === candidateTreeSha;
+  } catch {
+    return false;
+  }
 }
 
 async function inspectSource(input: CandidateInput): Promise<Source> {

@@ -1,7 +1,7 @@
 import { readCheckPages } from './check-pages.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
 import { classifyRequiredCi, type RequiredCiVerdict } from './required-ci.js';
-import { requiredPolicy } from './required-policy.js';
+import { requiredPolicy, type RequiredPolicy } from './required-policy.js';
 
 export type RequiredCiExecutor = (
   command: string,
@@ -16,6 +16,11 @@ export interface ReadRequiredCiInput {
   readonly trunkSha: string;
   readonly headSha: string;
   readonly executor: RequiredCiExecutor;
+}
+
+export interface LandingPolicy {
+  readonly ci: RequiredCiVerdict;
+  readonly queue: 'required' | 'absent' | 'unknown';
 }
 
 type JsonRead =
@@ -100,9 +105,20 @@ function unreadableRuns(reason: string, names: readonly [string, ...string[]], h
   );
 }
 
+function queueState(policy: RequiredPolicy): LandingPolicy['queue'] {
+  if (policy.requiredChecks.kind === 'unreadable') return 'unknown';
+  return policy.mergeQueue === true ? 'required' : 'absent';
+}
+
 export async function readRequiredCi(input: ReadRequiredCiInput): Promise<RequiredCiVerdict> {
+  return (await readLandingPolicy(input)).ci;
+}
+
+export async function readLandingPolicy(input: ReadRequiredCiInput): Promise<LandingPolicy> {
   const identity = parseIdentity(input);
-  if (identity === undefined) return unreadableList('Repository, branch, or commit identity is invalid.', input.headSha);
+  if (identity === undefined) {
+    return { ci: unreadableList('Repository, branch, or commit identity is invalid.', input.headSha), queue: 'unknown' };
+  }
 
   const { owner, repository } = identity;
   const encodedBranch = encodeURIComponent(input.branch);
@@ -119,6 +135,14 @@ export async function readRequiredCi(input: ReadRequiredCiInput): Promise<Requir
     input.trunkSha,
   );
 
+  return { ci: await readPolicyCi(input, identity, policy), queue: queueState(policy) };
+}
+
+async function readPolicyCi(
+  input: ReadRequiredCiInput,
+  { owner, repository }: { readonly owner: string; readonly repository: string },
+  policy: RequiredPolicy,
+): Promise<RequiredCiVerdict> {
   if (policy.requiredChecks.kind === 'unreadable') {
     return unreadableList(policy.requiredChecks.reason, input.headSha);
   }

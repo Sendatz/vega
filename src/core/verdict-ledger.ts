@@ -1,19 +1,23 @@
 import { execFile } from 'node:child_process';
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import ts from 'typescript';
 import type {
-  CachePaths, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding, VerdictAuthPolicy, VerdictRecord,
+  CachePaths, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding, RejectedChange, VerdictAuthPolicy, VerdictRecord,
 } from '../types.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { execGit } from './git.js';
 import { acquireLock, releaseLock } from './lock.js';
+import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
+import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
 import { computeConfigHash } from './trust.js';
 
 const execFileAsync = promisify(execFile);
+
+export { signReceiptDigest, verifyReceiptSignature };
 
 export async function resolveCommit(worktreeRoot: string, ref: string): Promise<string> {
   return (await execGit(worktreeRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
@@ -786,15 +790,6 @@ export function computeCountersignReceiptDigest({
   return computeConfigHash({ prRef, baseSha, headSha, patchId, deltaFingerprint, signedBy, reason, verifierProofRef });
 }
 
-export function signReceiptDigest(digest: string, signingKey: string): string {
-  return createHmac('sha256', signingKey).update(digest).digest('hex');
-}
-
-export function verifyReceiptSignature(digest: string, signature: string, signingKey: string): boolean {
-  return /^[a-f0-9]{64}$/i.test(signature)
-    && timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(signReceiptDigest(digest, signingKey), 'hex'));
-}
-
 type ReceiptFields = { readonly receiptDigest?: string; readonly signature?: string };
 type ReceiptRole = 'verifier' | 'root';
 
@@ -962,8 +957,13 @@ function retainVerificationAttempts(record: VerdictRecord, previous: VerdictReco
   return { ...record, metrics, attemptsHistory: [...attempts.values()] };
 }
 
-export async function recordVerdict(
-  ledgerPath: string, record: VerdictInput, authPolicy?: VerdictAuthPolicy,
+type RejectionScope = {
+  readonly candidate: RejectedChange;
+  readonly taskId: string;
+};
+
+async function persistVerdict(
+  ledgerPath: string, record: VerdictInput, authPolicy: VerdictAuthPolicy | undefined, rejectionScope?: RejectionScope,
 ): Promise<VerdictRecord> {
   if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
@@ -975,6 +975,13 @@ export async function recordVerdict(
   const countersign = record.countersign === undefined ? {} : { countersign: bindCountersign(record, record.countersign, authPolicy) };
   return withLedgerLock(ledgerPath, async () => {
     const records = await loadVerdictLedger(ledgerPath);
+    if (rejectionScope !== undefined && record.decision !== 'fail') {
+      const keys = new Set([verdictPrKey(record.prRef), `work:${rejectionScope.taskId}`]);
+      const rejected = records.some((prior) => prior.decision === 'fail'
+        && keys.has(verdictPrKey(prior.prRef))
+        && matchesRejectedChange(rejectionScope.candidate, prior));
+      if (rejected) throw new Error('This change was already rejected. Modify the change and run checks again.');
+    }
     const sealed = sealReceipt(
       { ...record, ...countersign, recordedAt: new Date().toISOString() }, computeVerdictReceiptDigest(record), 'verifier', authPolicy,
     );
@@ -983,6 +990,23 @@ export async function recordVerdict(
     await writeJsonAtomic(ledgerPath, [...records.filter((entry) => entry !== previous), stored]);
     return stored;
   });
+}
+
+export async function recordVerdict(
+  ledgerPath: string, record: VerdictInput, authPolicy?: VerdictAuthPolicy,
+): Promise<VerdictRecord> {
+  return persistVerdict(ledgerPath, record, authPolicy);
+}
+
+export async function recordTaskVerdict(
+  ledgerPath: string,
+  record: VerdictInput & { readonly deltaFingerprint: string },
+  context: { readonly taskId: string; readonly treeSha: string },
+  authPolicy?: VerdictAuthPolicy,
+): Promise<VerdictRecord> {
+  const candidate = { headSha: record.headSha, treeSha: context.treeSha, deltaFingerprint: record.deltaFingerprint };
+  if (!isRejectedChange(candidate)) throw new TypeError('Invalid rejected change');
+  return persistVerdict(ledgerPath, record, authPolicy, { candidate, taskId: context.taskId });
 }
 
 export async function attachCountersign(

@@ -72,7 +72,9 @@ test('PR view requires a positive safe integer', () => {
   const args = ['pr', 'view', '42', '--json', prFields.before] as const;
   for (const pr of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.equal(isLandingPrView(args, pr, ['before']), false);
+    assert.equal(isLandingPrView(['pr', 'view', String(pr), '--json', prFields.before], pr, ['before']), false);
   }
+  assert.equal(isLandingPrView(['pr', 'view', String(Number.MAX_SAFE_INTEGER), '--json', prFields.before], Number.MAX_SAFE_INTEGER, ['before']), true);
 });
 
 test('view checks accept readonly arrays without changing them', () => {
