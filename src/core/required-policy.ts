@@ -3,6 +3,7 @@ import type { RequiredCheckList } from './required-ci.js';
 export interface RequiredPolicy {
   readonly requiredChecks: RequiredCheckList;
   readonly sources: readonly { readonly name: string; readonly appId: number }[];
+  readonly mergeQueue?: true;
 }
 
 type CheckBindings = Map<string, number | undefined>;
@@ -78,6 +79,7 @@ export function requiredPolicy(
     return unreadable('Branch protection required checks are malformed or inconsistent.');
   }
 
+  let mergeQueue = false;
   if (!isArray(rulePages) || rulePages.length === 0) {
     return unreadable('Active rule pages are missing or malformed.');
   }
@@ -88,6 +90,7 @@ export function requiredPolicy(
         return unreadable('An active rule has a missing or malformed type.');
       }
       if (rule.type === 'workflows') return unreadable('Required workflows cannot be resolved.');
+      if (rule.type === 'merge_queue') mergeQueue = true;
       if (rule.type !== 'required_status_checks') continue;
       if (!isRecord(rule.parameters) ||
           !appendChecks(bindings, rule.parameters.required_status_checks, 'integration_id')) {
@@ -96,11 +99,12 @@ export function requiredPolicy(
     }
   }
 
+  const queue: Pick<RequiredPolicy, 'mergeQueue'> = mergeQueue ? { mergeQueue: true } : {};
   const [first, ...rest] = bindings.keys();
-  if (first === undefined) return { requiredChecks: { kind: 'none' }, sources: [] };
+  if (first === undefined) return { requiredChecks: { kind: 'none' }, sources: [], ...queue };
   const sources: RequiredPolicy['sources'][number][] = [];
   for (const [name, appId] of bindings) {
     if (appId !== undefined) sources.push({ name, appId });
   }
-  return { requiredChecks: { kind: 'names', names: [first, ...rest] }, sources };
+  return { requiredChecks: { kind: 'names', names: [first, ...rest] }, sources, ...queue };
 }
