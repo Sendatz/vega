@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWork } from '../core/work.js';
 import type { WorkItem } from '../types.js';
-import { parseRemoteBatch } from './work-remote-batch.js';
+import { discoveredPrIndexes, parseRemoteBatch } from './work-remote-batch.js';
 
 const REPOSITORY = 'Sendatz/vega';
 const HEAD = 'a'.repeat(40);
@@ -173,6 +173,48 @@ test('holds every row involved in duplicate discovered or reserved PR numbers', 
   assert.equal(reserved[0]?.available, false);
   assert.equal(reserved[1]?.available, false);
   assert.deepEqual(reserved[2], { available: true, pr: { number: 23, state: 'open', headSha: HEAD, ci: 'passing' } });
+});
+
+test('discovers every queried PR number across partial and repeated nodes', () => {
+  const items = [item('feature/one'), item('feature/two'), item('feature/three')];
+  const partial = {
+    errors: [{ message: 'partial' }],
+    data: { repository: {
+      q0: { nodes: [candidate('feature/one', { number: 41 })] },
+      q1: { nodes: [candidate('feature/two', { number: 41 }), candidate('feature/two', { number: 42 })] },
+      q2: { nodes: [candidate('feature/three', { number: 41 }), candidate('feature/three', { number: 42 })] },
+    } },
+  };
+
+  assert.deepEqual(discoveredPrIndexes(partial, items), new Map([
+    [41, new Set([0, 1, 2])],
+    [42, new Set([1, 2])],
+  ]));
+  assert.ok(parseRemoteBatch(partial, REPOSITORY, items).every((observation) => !observation.available));
+
+  const repeated = { data: { repository: { q0: { nodes: [candidate('feature/one', { number: 43 }), candidate('feature/one', { number: 43 })] } } } };
+  assert.deepEqual(discoveredPrIndexes(repeated, [item('feature/one')]), new Map([[43, new Set([0])]]));
+});
+
+test('ignores out-of-range aliases, malformed topology, and unsafe PR numbers', () => {
+  const items = [item('feature/one')];
+  const value = { data: { repository: {
+    q0: { nodes: [
+      candidate('feature/one', { number: 0 }),
+      candidate('feature/one', { number: -1 }),
+      candidate('feature/one', { number: 1.5 }),
+      candidate('feature/one', { number: Number.MAX_SAFE_INTEGER + 1 }),
+      candidate('feature/one', { number: '44' }),
+    ] },
+    q1: { nodes: [candidate('feature/other', { number: 45 })] },
+    q2: [candidate('feature/other', { number: 46 })],
+    q3: { nodes: 'malformed' },
+  } } };
+
+  assert.deepEqual(discoveredPrIndexes(value, items), new Map());
+  const unrelatedSuccess = response([group([candidate('feature/one', { number: 47 })])]);
+  assert.deepEqual(discoveredPrIndexes(unrelatedSuccess, items), new Map([[47, new Set([0])]]));
+  assert.equal(parseRemoteBatch(unrelatedSuccess, REPOSITORY, items)[0]?.available, true);
 });
 
 test('binds one exact known PR from a complete two-row same-branch page', () => {
