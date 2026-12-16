@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { measureBuild } from './build-identity.js';
 import { resolveCacheRoot } from './cache.js';
-import { runDoctor } from './doctor.js';
+import { assertOutsideWorktree, runDoctor } from './doctor.js';
 
 const source = { sourceSha: 'a'.repeat(40), dirty: false } as const;
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const cacheRoot = resolveCacheRoot();
+
+async function createFixtureRoot(prefix: string): Promise<string> {
+  assert.ok(isAbsolute(cacheRoot), `Test cache root must be an absolute path, got "${cacheRoot}"; set HOME, XDG_CACHE_HOME or SVEGA_CACHE_DIR`);
+  await assertOutsideWorktree(projectRoot, cacheRoot);
+  await mkdir(cacheRoot, { recursive: true });
+  return mkdtemp(join(cacheRoot, prefix));
+}
 
 async function createPackage(target: string): Promise<void> {
   await mkdir(target, { recursive: true });
@@ -24,8 +31,7 @@ async function createPackage(target: string): Promise<void> {
 }
 
 test('built doctor JSON reports identity of the executing package and entry', async () => {
-  await mkdir(cacheRoot, { recursive: true });
-  const fixtureRoot = await mkdtemp(join(cacheRoot, 'doctor-runtime-'));
+  const fixtureRoot = await createFixtureRoot('doctor-runtime-');
   const home = join(fixtureRoot, 'home');
   const xdg = join(fixtureRoot, 'xdg');
   const work = join(fixtureRoot, 'work');
@@ -99,8 +105,7 @@ test('built doctor JSON reports identity of the executing package and entry', as
 });
 
 test('doctor reports unavailable identity when the process entry is missing', async () => {
-  await mkdir(cacheRoot, { recursive: true });
-  const fixtureRoot = await mkdtemp(join(cacheRoot, 'doctor-runtime-unavailable-'));
+  const fixtureRoot = await createFixtureRoot('doctor-runtime-unavailable-');
   const home = join(fixtureRoot, 'home');
   const entry = process.argv[1];
   try {
