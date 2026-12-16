@@ -719,6 +719,7 @@ export interface VerdictRecord {
   readonly countersign?: CountersignRecord;
   readonly metrics?: ExecutionCostMetrics;
   readonly attemptsHistory?: readonly ExecutionCostMetrics[];
+  readonly rejectionHistory?: readonly RejectedChange[];
   readonly receiptDigest?: string;
   readonly signature?: string;
   readonly recordedAt: string;
