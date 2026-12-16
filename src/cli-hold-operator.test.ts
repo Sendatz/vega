@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { assertHoldOperator } from './cli-hold-operator.js';
+
+const query = 'query($owner:String!,$name:String!){viewer{login} repository(owner:$owner,name:$name){nameWithOwner viewerCanAdminister}}';
+
+function payload(options: { login?: unknown; nameWithOwner?: unknown; viewerCanAdminister?: unknown; errors?: unknown } = {}): string {
+  return JSON.stringify({
+    ...(options.errors === undefined ? {} : { errors: options.errors }),
+    data: {
+      viewer: { login: options.login ?? 'alice' },
+      repository: {
+        nameWithOwner: options.nameWithOwner ?? 'acme/widget',
+        viewerCanAdminister: 'viewerCanAdminister' in options ? options.viewerCanAdminister : true,
+      },
+    },
+  });
+}
+
+test('accepts canonical GitHub HTTPS remotes and normalizes the .git suffix', async () => {
+  const calls: string[][] = [];
+  await assertHoldOperator('https://github.com/acme/widget.git', 'Alice', async (...args: string[]) => {
+    calls.push(args);
+    return payload({ login: 'alice', nameWithOwner: 'Acme/Widget' });
+  });
+  assert.deepEqual(calls, [[
+    'api', 'graphql', '--hostname', 'github.com', '-f', `query=${query}`,
+    '-f', 'owner=acme', '-f', 'name=widget',
+  ]]);
+});
+
+test('passes a safe underscore-leading repository name as a GraphQL variable', async () => {
+  const calls: string[][] = [];
+  await assertHoldOperator('https://github.com/acme/_widget', 'alice', async (...args: string[]) => {
+    calls.push(args);
+    return payload({ nameWithOwner: 'acme/_widget' });
+  });
+  assert.equal(calls[0]?.at(-1), 'name=_widget');
+});
+
+test('accepts enterprise HTTPS and SSH remote forms', async () => {
+  for (const remote of ['https://ghe.example.com:8443/acme/widget', 'git@ghe.example.com:acme/widget.git', 'ssh://git@ghe.example.com/acme/widget']) {
+    const calls: string[][] = [];
+    await assertHoldOperator(remote, 'alice', async (...args: string[]) => {
+      calls.push(args);
+      return payload();
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.[3], 'ghe.example.com');
+  }
+});
+
+test('rejects a different authenticated viewer or repository', async () => {
+  for (const response of [payload({ login: 'mallory' }), payload({ nameWithOwner: 'acme/other' })]) {
+    await assert.rejects(assertHoldOperator('https://github.com/acme/widget', 'alice', async () => response));
+  }
+});
+
+test('requires the exact boolean admin result', async () => {
+  for (const value of [false, 'true', 1, null, {}]) {
+    await assert.rejects(assertHoldOperator('https://github.com/acme/widget', 'alice', async () => payload({ viewerCanAdminister: value })));
+  }
+});
+
+test('rejects GraphQL errors, malformed responses, and failed transports', async () => {
+  const cases: Array<() => Promise<string>> = [
+    async () => payload({ errors: [{ message: 'partial result' }] }),
+    async () => '{',
+    async () => JSON.stringify({ data: { viewer: { login: 'alice' }, repository: null } }),
+    async () => { throw new Error('private transport detail'); },
+  ];
+  for (const gh of cases) await assert.rejects(assertHoldOperator('https://github.com/acme/widget', 'alice', gh));
+});
+
+test('rejects malformed remotes and operators before invoking gh', async () => {
+  const remotes = [
+    'https://github.com/acme/widget/extra', 'https://github.com//widget', 'https://user@github.com/acme/widget',
+    'https://github.com/acme/widget?x=1', 'https://github.com/acme/widget#fragment',
+    'https://github.com/acme/%77idget', 'https://github.com/-acme/widget', 'https://github.com/acme/..',
+    'https://github.com/acme//widget', 'https://github.com/acme/widget\n', 'https://-bad.example/acme/widget',
+    'git@github.com:acme/widget:22', 'ssh://alice@github.com/acme/widget', 'ssh://git@github.com:22/acme/widget',
+    '--exec=gh',
+  ];
+  let calls = 0;
+  const gh = async () => { calls += 1; return payload(); };
+  for (const remote of remotes) await assert.rejects(assertHoldOperator(remote, 'alice', gh), { message: 'Hold operator verification failed' });
+  for (const operator of ['', '-alice', 'alice!', 'alice with spaces', 'a'.repeat(40), 'alice--bob']) {
+    await assert.rejects(assertHoldOperator('https://github.com/acme/widget', operator, gh), { message: 'Hold operator verification failed' });
+  }
+  assert.equal(calls, 0);
+});
+
+test('does not include raw input or transport details in failures', async () => {
+  const remote = 'https://user:secret@github.com/acme/private-repo';
+  const operator = 'secret-operator';
+  await assert.rejects(assertHoldOperator(remote, operator, async () => { throw new Error('secret transport payload'); }), error => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'Hold operator verification failed');
+    assert.equal(error.message.includes('secret'), false);
+    return true;
+  });
+});
