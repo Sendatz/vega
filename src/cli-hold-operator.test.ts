@@ -39,15 +39,47 @@ test('passes a safe underscore-leading repository name as a GraphQL variable', a
 });
 
 test('accepts enterprise HTTPS and SSH remote forms', async () => {
-  for (const remote of ['https://ghe.example.com:8443/acme/widget', 'git@ghe.example.com:acme/widget.git', 'ssh://git@ghe.example.com/acme/widget']) {
+  const remotes: Array<[string, string]> = [
+    ['https://ghe.example.com:8443/acme/widget', 'ghe.example.com:8443'],
+    ['git@ghe.example.com:acme/widget.git', 'ghe.example.com'],
+    ['ssh://git@ghe.example.com/acme/widget', 'ghe.example.com'],
+  ];
+  for (const [remote, authority] of remotes) {
     const calls: string[][] = [];
     await assertHoldOperator(remote, 'alice', async (...args: string[]) => {
       calls.push(args);
       return payload();
     });
     assert.equal(calls.length, 1);
-    assert.equal(calls[0]?.[3], 'ghe.example.com');
+    assert.equal(calls[0]?.[3], authority);
   }
+});
+
+test('normalizes the default HTTPS port', async () => {
+  const calls: string[][] = [];
+  await assertHoldOperator('https://ghe.example.com:443/acme/widget', 'alice', async (...args: string[]) => {
+    calls.push(args);
+    return payload();
+  });
+  assert.equal(calls[0]?.[3], 'ghe.example.com');
+});
+
+test('does not retry a refused non-default HTTPS authority without its port', async () => {
+  const calls: string[][] = [];
+  await assert.rejects(assertHoldOperator('https://ghe.example.com:8443/acme/widget', 'alice', async (...args: string[]) => {
+    calls.push(args);
+    throw new Error('connection refused');
+  }), { message: 'Hold operator verification failed' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.[3], 'ghe.example.com:8443');
+});
+
+test('rejects non-string remote and operator values before invoking gh', async () => {
+  let calls = 0;
+  const gh = async () => { calls += 1; return payload(); };
+  await assert.rejects(Reflect.apply(assertHoldOperator, undefined, [null, 'alice', gh]), { message: 'Hold operator verification failed' });
+  await assert.rejects(Reflect.apply(assertHoldOperator, undefined, ['https://github.com/acme/widget', 42, gh]), { message: 'Hold operator verification failed' });
+  assert.equal(calls, 0);
 });
 
 test('rejects a different authenticated viewer or repository', async () => {

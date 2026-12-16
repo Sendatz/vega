@@ -38,6 +38,7 @@ function parseRemote(remote: string): RepositoryTarget | undefined {
     host = authorityMatch[1] ?? '';
     const port = authorityMatch[2];
     if (!isDnsHost(host) || (port !== undefined && Number(port) > 65535)) return undefined;
+    if (port !== undefined && Number(port) !== 443) host = `${host}:${port}`;
     owner = https[2];
     name = https[3];
   } else {
@@ -70,6 +71,7 @@ function isAuthorizedResponse(response: unknown, target: RepositoryTarget, opera
 
 export async function assertHoldOperator(remote: string, operator: string, gh: (...args: string[]) => Promise<string>): Promise<void> {
   try {
+    if (typeof remote !== 'string' || typeof operator !== 'string') throw new Error(verificationError);
     const target = parseRemote(remote);
     if (target === undefined || !isAccountLogin(operator)) throw new Error(verificationError);
     const result = await gh('api', 'graphql', '--hostname', target.host, '-f', `query=${repositoryQuery}`, '-f', `owner=${target.owner}`, '-f', `name=${target.name}`);
