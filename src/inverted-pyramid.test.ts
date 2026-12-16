@@ -103,11 +103,11 @@ function fixture(t: TestContext) {
   main.git('config', 'user.email', 'test@example.test');
   main.git('commit', '--allow-empty', '-qm', 'Initial commit');
 
-  function checkout(cwd: string) {
-    const git = (...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: 'pipe' }).trim();
+  function checkout(cwd: string, processEnv = env) {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, env: processEnv, encoding: 'utf8', stdio: 'pipe' }).trim();
 
     function cli(...args: string[]) {
-      const result = spawnSync(process.execPath, [cliPath, '--cwd', cwd, ...args], { env, encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [cliPath, '--cwd', cwd, ...args], { env: processEnv, encoding: 'utf8' });
       assert.ifError(result.error);
       return result;
     }
@@ -131,6 +131,63 @@ function fixture(t: TestContext) {
   return { root, cache, env, checkout, ...main };
 }
 
+function previewLanding(main: ReturnType<typeof fixture>, worktree: { readonly cwd: string }, pr: '41' | '42') {
+  const bin = join(main.root, 'preview-gh');
+  mkdirSync(bin, { recursive: true });
+  const gh = `
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { writeSync } = require('node:fs');
+const { basename } = require('node:path');
+const requiredCiFixture = ${requiredCiFixture.toString()};
+
+function runGh(args) {
+  const rev = (ref) => execFileSync('git', ['rev-parse', ref], { cwd: process.cwd(), encoding: 'utf8' }).trim();
+  const head = rev('HEAD');
+  const trunk = rev('refs/heads/main');
+  const respond = (value) => writeSync(1, JSON.stringify(value) + '\\n');
+  const command = JSON.stringify(args);
+  if (command === JSON.stringify(['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'])) {
+    respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'example/repo' });
+    return;
+  }
+  if (command === JSON.stringify(['pr', 'view', '${pr}', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid'])) {
+    respond({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
+    return;
+  }
+  const requiredCi = args[0] === 'api' && !args.includes('--hostname')
+    ? requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head })
+    : undefined;
+  assert.notEqual(requiredCi, undefined, 'Unexpected gh invocation: ' + args.join(' '));
+  respond(requiredCi);
+}
+`;
+  const env: NodeJS.ProcessEnv = { ...main.env, PATH: [bin, main.env.PATH ?? main.env.Path ?? ''].join(delimiter) };
+  if (process.platform === 'win32') {
+    copyFileSync(process.execPath, join(bin, 'gh.exe'));
+    const preload = join(bin, 'gh.cjs');
+    writeFileSync(preload, gh + `
+if (basename(process.execPath).toLowerCase() === 'gh.exe') {
+  runGh(process.argv.slice(1));
+  process.exit(0);
+}
+`);
+    env.NODE_OPTIONS = [env.NODE_OPTIONS, '--require ' + JSON.stringify(preload)].filter(Boolean).join(' ');
+  } else {
+    writeFileSync(join(bin, 'gh'), '#!/usr/bin/env node\n' + gh + 'runGh(process.argv.slice(2));\n', { mode: 0o700 });
+  }
+  const preview = main.checkout(worktree.cwd, env);
+  const read = (number: string, ...extra: string[]) => execFileSync('gh',
+    ['pr', 'view', number, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid', ...extra],
+    { cwd: preview.cwd, env, encoding: 'utf8', stdio: 'pipe' });
+  assert.partialDeepStrictEqual(JSON.parse(read(pr)), {
+    headRefOid: preview.git('rev-parse', 'HEAD'), baseRefOid: preview.git('rev-parse', 'refs/heads/main'),
+  });
+  assert.throws(() => read(pr === '41' ? '42' : '41'), /Unexpected gh invocation/);
+  assert.throws(() => read(pr, '--repo', 'wrong/repo'), /Unexpected gh invocation/);
+  return preview.json(['land', 'check', '--pr', pr]);
+}
+
 function recordArgs(pr: string) {
   return ['verdict', 'record', '--pr', pr, '--owner', 'builder', '--verifier', 'reviewer',
     '--decision', 'pass', '--summary', 'Independent review', '--evidence', 'test run'];
@@ -149,7 +206,7 @@ test('linked worktrees share fleet items and verdicts while enforcing checkout p
     worktree.json(['fleet', 'add', '--id', branch, '--title', branch, '--branch', branch, '--owner', 'builder']);
     worktree.json(recordArgs(pr));
     assert.partialDeepStrictEqual(worktree.json(['verdict', 'check', '--pr', pr]), { valid: true });
-    assert.partialDeepStrictEqual(worktree.json(['land', 'check', '--pr', pr]), { action: 'merge' });
+    assert.partialDeepStrictEqual(previewLanding(main, worktree, pr), { action: 'merge' });
   }
   const fleet = a.json(['fleet', 'list']);
   const verdicts = a.json(['verdict', 'list']);
@@ -191,7 +248,7 @@ test('linked checkouts of the same policy and patch verify a shared verdict', (t
 
   const record = main.json(recordArgs('41'));
   assert.partialDeepStrictEqual(linked.json(['verdict', 'check', '--pr', '41']), { valid: true });
-  assert.partialDeepStrictEqual(linked.json(['land', 'check', '--pr', '41']), { action: 'merge' });
+  assert.partialDeepStrictEqual(previewLanding(main, linked, '41'), { action: 'merge' });
   assert.ok(record && typeof record === 'object' && 'policyHash' in record && typeof record.policyHash === 'string');
   assert.partialDeepStrictEqual(linked.json(recordArgs('42')), { policyHash: record.policyHash });
 });
@@ -243,7 +300,7 @@ test('the shared stores import legacy records from each linked checkout and pres
   assert.ok(Array.isArray(listing));
   assert.deepEqual(new Map(listing.map((record) => [record.prRef, record])), records);
   assert.partialDeepStrictEqual(a.json(['verdict', 'check', '--pr', '41']), { valid: true });
-  assert.partialDeepStrictEqual(b.json(['land', 'check', '--pr', '42']), { action: 'merge' });
+  assert.partialDeepStrictEqual(previewLanding(main, b, '42'), { action: 'merge' });
   main.git('switch', '-q', '--detach', 'legacy-a');
   assert.partialDeepStrictEqual(main.json(['verdict', 'check', '--pr', '41']), { valid: true });
   a.json(['fleet', 'update', '--id', 'legacy-a', '--stage', 'land']);
@@ -251,7 +308,7 @@ test('the shared stores import legacy records from each linked checkout and pres
   main.git('worktree', 'remove', a.cwd);
   assert.deepEqual(main.json(['verdict', 'list']), listing);
   assert.partialDeepStrictEqual(main.json(['verdict', 'check', '--pr', '41']), { valid: true });
-  assert.partialDeepStrictEqual(main.json(['land', 'check', '--pr', '41']), { action: 'merge' });
+  assert.partialDeepStrictEqual(previewLanding(main, main, '41'), { action: 'merge' });
 });
 
 test('verdict record imports an approved mission without re-entering its evidence', (t) => {
