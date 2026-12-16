@@ -27,6 +27,9 @@ import type {
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
 import type { LockHandle } from './lock.js';
+import { mergeHold } from './merge-hold.js';
+import type { MergeHold } from './merge-hold.js';
+import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
 
 export interface NewWork {
@@ -74,6 +77,55 @@ export interface NextContext {
   readonly trunkRef?: string;
   readonly verifySurface?: string;
   readonly landingAction?: LandingAction;
+  readonly requiredCi?: RequiredCiVerdict;
+  readonly impactError?: unknown;
+}
+
+const requiredCheckStates: ReadonlySet<RequiredCheckState> = new Set(['passed', 'pending', 'failed', 'unproven', 'missing']);
+
+function isRequiredCiCheck(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  const check = value as Record<string, unknown>;
+  return typeof check.name === 'string' && check.name.trim() !== ''
+    && requiredCheckStates.has(check.state as RequiredCheckState);
+}
+
+function isRequiredCiVerdict(value: unknown): value is RequiredCiVerdict {
+  if (value === null || typeof value !== 'object') return false;
+  const verdict = value as Record<string, unknown>;
+  if (verdict.status === 'none-required') return !('checks' in verdict);
+  if (verdict.status === 'list-unreadable' || verdict.status === 'runs-unreadable') return typeof verdict.reason === 'string';
+  if (!requiredCheckStates.has(verdict.status as RequiredCheckState)) return false;
+  if (!Array.isArray(verdict.checks)) return false;
+  const checks: readonly unknown[] = Array.from(verdict.checks);
+  if (!checks.every(isRequiredCiCheck)) return false;
+  return verdict.status !== 'passed'
+    || (checks.length > 0
+      && checks.every((check) => (check as Record<string, unknown>).state === 'passed')
+      && new Set(checks.map((check) => (check as Record<string, unknown>).name)).size === checks.length);
+}
+
+export function formatTrunkImpactError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const first = message.split('\n')[0] ?? '';
+  return first === '' ? 'unknown error' : first;
+}
+
+function formatMergeHold(hold: MergeHold): string {
+  switch (hold.kind) {
+    case 'ci-unreadable':
+      return hold.reason === '' ? 'required CI data is unreadable' : `required CI data is unreadable (${hold.reason})`;
+    case 'ci-failed':
+      return `required checks failed: ${hold.checks.join(', ')}`;
+    case 'ci-pending':
+      return `required checks are pending: ${hold.checks.join(', ')}`;
+    case 'ci-unconfirmed':
+      return `required checks are unconfirmed: ${hold.checks.join(', ')}`;
+    case 'impact-unresolved':
+      return hold.impact === 'not-evaluated'
+        ? 'trunk impact has not been evaluated'
+        : `trunk impact requires ${hold.impact}`;
+  }
 }
 
 const workStages: ReadonlySet<unknown> = new Set<WorkStage>([
@@ -1287,6 +1339,16 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
           command: `gh pr create --head ${item.binding.branch}`,
         };
       }
+      if ('impactError' in context) {
+        return {
+          id: item.id,
+          title: item.title,
+          stage: item.stage,
+          stageLabel,
+          actor: 'none',
+          action: `hold merge: trunk impact could not be computed (${formatTrunkImpactError(context.impactError)})`,
+        };
+      }
       if (context.landingAction === 'rebase-required') {
         const trunk = context.trunkRef ?? item.binding.baseRef;
         return {
@@ -1341,6 +1403,25 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
           stageLabel,
           actor: 'owner',
           action: 'check merge result against target branch before merging',
+          command: `svega task check-merge ${displayId}`,
+        };
+      }
+      const requiredCi = context.requiredCi;
+      const validCi = requiredCi !== undefined && isRequiredCiVerdict(requiredCi);
+      const ciHold = validCi ? mergeHold(requiredCi, context.landingAction) : undefined;
+      if (context.landingAction !== 'merge' || !validCi || ciHold !== undefined) {
+        const mergeHoldReason = requiredCi === undefined
+          ? 'required CI verdict was not supplied'
+          : !validCi
+            ? 'required CI verdict is invalid'
+            : formatMergeHold(ciHold ?? { kind: 'impact-unresolved', impact: 'not-evaluated' });
+        return {
+          id: item.id,
+          title: item.title,
+          stage: item.stage,
+          stageLabel,
+          actor: 'none',
+          action: `hold merge: ${mergeHoldReason}`,
           command: `svega task check-merge ${displayId}`,
         };
       }

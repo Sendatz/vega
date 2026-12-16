@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { executeSafeLanding, type EvaluatedTrunkImpact, type LandingExecutor, type SafeLandingInput } from './landing.js';
 import type { RequiredCheckList } from './required-ci.js';
+import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
+import { requiredCiFixture } from './required-ci.test.fixture.js';
 
 const HEAD = '2b240d5683fdb06e5a3198f8aeb6c77878389e58';
 const TRUNK = 'b'.repeat(40);
@@ -33,14 +35,19 @@ function fakeGitHub(remote: Remote) {
   const executor: LandingExecutor = async (command, args) => {
     assert.equal(command, 'gh');
     calls.push([...args]);
-    if (args[0] === 'repo') {
-      return { stdout: JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: remote.liveTrunk ?? TRUNK } } }) };
+    const requiredCi = requiredCiFixture(args, { repo: 'owner/repo', branch: 'main', trunk: remote.liveTrunk ?? TRUNK, head: HEAD });
+    if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+    if (isLandingRepoView(args)) {
+      return { stdout: JSON.stringify({
+        defaultBranchRef: { name: 'main', target: { oid: remote.liveTrunk ?? TRUNK } }, nameWithOwner: 'owner/repo',
+      }) };
     }
-    if (args[0] === 'pr' && args[1] === 'merge') {
+    if (args.length === 6 && args[0] === 'pr' && args[1] === 'merge' && args[2] === '42' &&
+        args[3] === '--squash' && args[4] === '--match-head-commit' && args[5] === HEAD) {
       merged = true;
       return { stdout: '' };
     }
-    if (args[0] === 'pr' && args[1] === 'view') {
+    if (isLandingPrView(args, 42, ['before', 'rollup', 'after'])) {
       return { stdout: JSON.stringify({
         state: merged ? 'MERGED' : remote.state ?? 'OPEN',
         mergedAt: merged ? '2026-12-15T00:00:00Z' : null,
@@ -56,6 +63,41 @@ function fakeGitHub(remote: Remote) {
   const merges = () => calls.filter((args) => args[0] === 'pr' && args[1] === 'merge').length;
   return { calls, executor, merges };
 }
+
+test('the offline fake serves the protected branch SHA and exact required-CI query before merge', async () => {
+  const github = fakeGitHub({ rollup: green });
+  const query = `query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) {
+  repository(owner:$owner,name:$repo) {
+    object(oid:$oid) {
+      ... on Commit {
+        oid
+        statusCheckRollup {
+          contexts(first:100,after:$endCursor) {
+            totalCount
+            nodes {
+              __typename
+              ... on CheckRun { name status conclusion checkSuite { app { databaseId } } }
+              ... on StatusContext { context state }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }
+  }
+}`;
+  const branch = await github.executor('gh', ['api', 'repos/owner/repo/branches/main'], { cwd: 'fixture' });
+  assert.equal(JSON.parse(branch.stdout).commit.sha, TRUNK);
+  const graphql = await github.executor('gh', [
+    'api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`, '-f', 'owner=owner', '-f', 'repo=repo', '-f', `oid=${HEAD}`,
+  ], { cwd: 'fixture' });
+  const pages = JSON.parse(graphql.stdout);
+  assert.equal(pages[0].data.repository.object.oid, HEAD);
+  for (let index = 0; index < 2; index += 1) {
+    const view = await github.executor('gh', ['pr', 'view', '42', '--json', PREFLIGHT], { cwd: 'fixture' });
+    assert.equal(JSON.parse(view.stdout).state, 'OPEN');
+  }
+});
 
 async function land(remote: Remote, extra: Partial<SafeLandingInput> = {}) {
   const github = fakeGitHub(remote);
@@ -117,7 +159,8 @@ test('L16 without a required list the preflight and the outcome are exactly as b
   assert.equal(result.status, 'merged', result.reason);
   assert.equal(github.merges(), 1);
   assert.ok(github.calls.some((args) => args.join(' ') === `pr view 42 --json ${PREFLIGHT}`));
-  assert.equal(github.calls.some((args) => args.join(' ').includes('statusCheckRollup')), false);
+  assert.equal(github.calls.some((args) => args[0] === 'pr' && args[1] === 'view'
+    && args.includes('--json') && args[4]?.split(',').includes('statusCheckRollup')), false);
 });
 
 test('L17 a dry run reads nothing from GitHub', async () => {

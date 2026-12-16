@@ -30,10 +30,10 @@ export function specPassingPoint(
   namesFile: NamesFile,
   rawLine: string,
 ): PassingPoint | undefined {
-  const match = /^(\s*)✔ (.+)$/.exec(lines[index] ?? '');
+  const match = /^(\s*)✔ ([^\r\n]+)$/.exec(lines[index] ?? '');
   if (match === null) return undefined;
   const [, indent, text = ''] = match;
-  const record = /^(.*) \(\d+(?:\.\d+)?ms\)( #.*)?$/.exec(text);
+  const record = /^([^\r\n]*) \(\d+(?:\.\d+)?ms\)( #.*)?$/.exec(text);
   if (record === null) return undefined;
   const [, title = '', directive] = record;
   const name = `${title}${directive ?? ''}`;
