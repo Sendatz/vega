@@ -22,6 +22,9 @@ const debtFinding: GateFinding = {
   message: 'Check for null or undefined before using this value.',
 };
 
+type Git = (...args: string[]) => string;
+type SetFile = (file: string, content: string | Buffer) => void;
+
 function fixture(t: TestContext, specSource: string | Buffer = debt) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-policy-legacy-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -77,7 +80,9 @@ function fixture(t: TestContext, specSource: string | Buffer = debt) {
     };
   };
   const check = (...args: string[]) => run('check', ...args);
-  return { set, check, audit: () => run('nightly-audit'), snapshot, legacy };
+  const path = (file: string) => join(cwd, file);
+  const read = { path, text: (file: string) => readFileSync(path(file), 'utf8') };
+  return { set, check, git, read, audit: () => run('nightly-audit'), snapshot, legacy };
 }
 
 test('a saved baseline without test findings forgives unchanged assertion sites only', async (t) => {
@@ -264,4 +269,81 @@ test('strict blocks a multiline template turned into a real call by removing its
       code: 1, suppressed: 0, blocking: [`${spec}:1:${call.indexOf('!\n') + 1}`], error: undefined,
     });
   }
+});
+
+const crlf = (text: string) => text.replaceAll('\n', '\r\n');
+const bangColumn = (debtLines[0]?.indexOf('!;') ?? 0) + 1;
+const conversions = [
+  { name: 'core.autocrlf', apply: (git: Git) => git('config', 'core.autocrlf', 'true') },
+  {
+    name: 'eol=crlf attribute',
+    apply: (_: Git, set: SetFile) => set('.git/info/attributes', '*.ts text eol=crlf\n'),
+  },
+];
+
+test('a CRLF checkout of an LF blob forgives unchanged assertion sites only', async (t) => {
+  for (const { name, apply } of conversions) {
+    await t.test(name, async (t) => {
+      const { set, check, git, read, snapshot, legacy } = fixture(t);
+      apply(git, set);
+      rmSync(read.path(spec));
+      git('checkout', '--', spec);
+      assert.equal(read.text(spec), crlf(debt));
+      const passes = { code: 0, suppressed: 51, blocking: [], error: undefined };
+      const cases = [
+        { name: 'unrelated append', source: debt + clean, expected: passes },
+        { name: 'shifted lines', source: clean + debt, expected: passes },
+        {
+          name: 'new assertion', source: debt + added,
+          expected: { code: 1, suppressed: 51, blocking: [`${spec}:52:${addedColumn}`], error: undefined },
+        },
+        {
+          name: 'moved assertion', source: debtLines.slice(1).join('') + debtLines[0],
+          expected: { code: 1, suppressed: 50, blocking: [`${spec}:51:${bangColumn}`], error: undefined },
+        },
+        {
+          name: 'changed assertion', source: debt.replace('f0(x?: number) { return x!', 'f0(y?: number) { return y!'),
+          expected: { code: 1, suppressed: 50, blocking: [`${spec}:1:${bangColumn}`], error: undefined },
+        },
+        {
+          name: 'dropped final newline', source: debt.slice(0, -1),
+          expected: { code: 1, suppressed: 50, blocking: [`${spec}:51:${bangColumn + 1}`], error: undefined },
+        },
+      ];
+      for (const { name, source, expected } of cases) {
+        await t.test(name, () => {
+          set(spec, crlf(source));
+          for (const files of [[], ['--files', spec]]) assert.deepEqual(check(...files), expected);
+        });
+      }
+      for (const { name, source } of [
+        { name: 'mixed line endings', source: crlf(debt) + clean },
+        { name: 'lone carriage return', source: `${crlf(debt)}// a\rb\r\n` },
+      ]) {
+        await t.test(name, () => {
+          set(spec, source);
+          const { code, suppressed, blocking } = check();
+          assert.equal(code, 1);
+          assert.ok(blocking.length > 0);
+          assert.equal((suppressed ?? 0) + blocking.length, 51);
+        });
+      }
+      assert.equal(readFileSync(snapshot, 'utf8'), legacy);
+    });
+  }
+});
+
+test('CRLF written without a checkout conversion is still a change', (t) => {
+  const { set, check } = fixture(t);
+  set(spec, crlf(debt));
+  const { code, suppressed, blocking } = check();
+  assert.deepEqual({ code, suppressed, blocking: blocking.length }, { code: 1, suppressed: 0, blocking: 51 });
+});
+
+test('CRLF committed in the blob keeps matching exact bytes', (t) => {
+  const { set, check } = fixture(t, crlf(debt));
+  set(spec, crlf(debt + clean));
+  assert.deepEqual(check(), { code: 0, suppressed: 51, blocking: [], error: undefined });
+  set(spec, debt + clean);
+  assert.equal(check().blocking.length, 51);
 });

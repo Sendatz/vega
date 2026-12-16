@@ -15,6 +15,12 @@ function fileDiff(root: string, baseSha: string, file: string): Promise<string> 
   ]);
 }
 
+function withoutCheckoutCrlf(base: string, current: string, diff: string): string {
+  if (base.includes('\r') || diff.includes('\r')) return current;
+  const lf = current.replaceAll('\r\n', '\n');
+  return !lf.includes('\r') && lf.replaceAll('\n', '\r\n') === current ? lf : current;
+}
+
 async function unmatchedFindings(
   root: string, { baseSha, changedLines }: ChangedScope, findings: readonly GateFinding[],
 ): Promise<readonly GateFinding[]> {
@@ -28,7 +34,8 @@ async function unmatchedFindings(
       || !isInside(canonicalRoot, await realpath(path))) continue;
     const current = await readFile(path);
     const diff = current.equals(Buffer.from(base)) ? '' : await fileDiff(root, baseSha, file);
-    matches.set(file, matchingAssertionLocations(file, base, current.toString('utf8'), changedLines.get(file) ?? [], diff));
+    const source = withoutCheckoutCrlf(base, current.toString('utf8'), diff);
+    matches.set(file, matchingAssertionLocations(file, base, source, changedLines.get(file) ?? [], diff));
   }
   return findings.filter(({ file, line, column }) => !matches.get(file)?.has(`${line}:${column}`));
 }
