@@ -87,7 +87,7 @@ import { formatScoutReportText, runScout } from './runners/scout.js';
 import type { ScoutLens, ScoutSuggestion } from './runners/scout.js';
 import { readTrackerTickets } from './runners/tracker-tickets.js';
 import { runTerraformStaticChecks } from './runners/terraform.js';
-import { previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
+import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
@@ -4511,7 +4511,7 @@ function commandExecutor(env: NodeJS.ProcessEnv) {
       const launch = resolveCommandLaunch(command, args, childEnv, cwd);
       const child = execFile(launch.command, launch.args, {
         cwd, env: childEnv,
-        timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024,
+        ...MISSION_PROCESS_LIMITS,
         windowsVerbatimArguments: launch.windowsVerbatimArguments ?? false,
       }, (error, stdout, stderr) => {
         const exitCode = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
@@ -4538,12 +4538,21 @@ async function resolveMissionJobPolicy(args: Invocation, source: Repository, wor
   return { repo, resolved };
 }
 
-function missionTestRunner(args: Invocation, source: Repository) {
+function missionTestRunner(args: Invocation, source: Repository, nativeEnvironment?: NodeJS.ProcessEnv) {
   return async (worktreePath: string, mode: TestRunMode, requireConfigured?: boolean) => {
     const { repo, resolved } = await resolveMissionJobPolicy(args, source, worktreePath);
     if (!Object.hasOwn(resolved.policy.tests, mode)) {
       const required = requireConfigured ?? Object.hasOwn((await resolvePolicy(args, source)).policy.tests, mode);
-      if (!required) return undefined;
+      if (!required) {
+        if (args.value('svega-bin') !== undefined) return undefined;
+        if (mode === 'unit' && (jsStacks.has(repo.stack) || detectPackageManager(repo.root) !== undefined)) {
+          return executeTestMode(args, repo, mode, {
+            resolved, sourceRoot: source.root, nativeLimits: MISSION_PROCESS_LIMITS,
+            ...(nativeEnvironment === undefined ? {} : { nativeEnvironment }),
+          });
+        }
+        return undefined;
+      }
     }
     return executeTestMode(args, repo, mode, { requireConfigured: true, resolved, sourceRoot: source.root });
   };
@@ -4596,7 +4605,8 @@ async function mission(args: Invocation, useCandidates = false): Promise<number>
   const invocation = executable === undefined
     ? { svegaBin: process.execPath, svegaArgs: [fileURLToPath(import.meta.url)] }
     : { svegaBin: executable };
-  const executor = commandExecutor({ ...args.env, HOME: args.home, SVEGA_CACHE_DIR: cacheRoot });
+  const nativeEnvironment = { ...args.env, HOME: args.home, SVEGA_CACHE_DIR: cacheRoot };
+  const executor = commandExecutor(nativeEnvironment);
   if (action === 'gate' || action === 'finalize') {
     const runId = required(args.value('run-id') ?? first, 'Run ID');
     const jobId = required(args.value('job-id') ?? second, 'Job ID');
@@ -4605,7 +4615,7 @@ async function mission(args: Invocation, useCandidates = false): Promise<number>
     if (action === 'gate') {
       const report = await runMissionGate({
         cacheRoot, runId, jobId, ...invocation, executor, gateVerifier: gateVerifier(args, repo.root),
-        runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
+        runTestMode: missionTestRunner(args, repo, nativeEnvironment), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
       });
       args.print(report, `Job checks ${jobId} — ${report.status}
 ${report.checks.map(({ id, status, summary }) =>
@@ -4698,7 +4708,7 @@ ${outcome.summary}`);
     ...settings, ...invocation, executionMode: mode, executor, gateVerifier: gateVerifier(args, repo.root),
     parallel, ...schedule,
     scopeBudget: { jobAllowedPaths: schedule.jobPaths, ...(maxDiffLines === undefined ? {} : { maxDiffLines }) },
-    runTestMode: missionTestRunner(args, repo), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
+    runTestMode: missionTestRunner(args, repo, nativeEnvironment), authorizeWorkflows: missionWorkflowAuthorization(args, repo),
     maxFixRounds: integer(args.value('max-fix-rounds') ?? '1', 'Fix rounds'),
     openDraftPr: args.flag('open-draft-pr'), onTrailEvent: (entry) => appendOutcomeTrail(dir, entry),
   });
@@ -4718,6 +4728,8 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
   readonly requireConfigured?: boolean;
   readonly resolved?: PolicyResolution;
   readonly sourceRoot?: string;
+  readonly nativeEnvironment?: NodeJS.ProcessEnv;
+  readonly nativeLimits?: typeof MISSION_PROCESS_LIMITS;
 } = {}) {
   const resolved = settings.resolved ?? await resolvePolicy(args, repo);
   const { file, isolated = false, dryRun = false } = settings;
@@ -4750,7 +4762,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
     return { mode, command, status: 'pass' as const, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
   }
   await assertOutsideWorktree(repo.root, cacheRoot);
-  return runTsJsTest(options);
+  return runTsJsTest(options, settings.nativeEnvironment, settings.nativeLimits);
 }
 
 async function runTests(args: Invocation): Promise<number> {
