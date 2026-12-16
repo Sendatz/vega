@@ -695,6 +695,12 @@ export interface VerdictAuthPolicy {
   readonly requireSignedReceipts?: boolean;
 }
 
+export interface RejectedChange {
+  readonly headSha: string;
+  readonly treeSha: string;
+  readonly deltaFingerprint: string;
+}
+
 export interface VerdictRecord {
   readonly prRef: string;
   readonly headSha: string;
