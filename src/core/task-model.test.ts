@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { classifyTaskModel, requireTaskModelId } from './task-model.js';
+
+const specified = [
+  'claude-sonnet-5-5', 'gpt-6.2-sol', 'gpt-6-luna', 'openai/gpt-5-codex', 'vendor/series-2.1',
+  'qwen3:8b', 'o3', 'SWE-2.1', 'vendor-large', 'local-model', 'swe-2-1-high',
+  'OpenAI/GPT-6-Luna', 'a/b/model-v1+build_2', 'codex/gpt-6-luna',
+];
+
+const ambiguous: unknown[] = [
+  null, {}, [], 0, 42, true, { id: 'o3' },
+  '', ' ', ' o3', 'o3 ', 'gpt 6', 'o3\n', 'o3\u0000', 'modèle-1',
+  'model', 'high', '42', '4-5', '2.1',
+  '/o3', 'openai/', 'openai//o3', '-o3', 'o3-', 'gpt--6', 'qwen3::8b', '.hidden/o3',
+  'auto', 'default', 'unknown', 'latest', 'Vendor/AUTO', 'qwen3:latest', 'gpt-6-latest',
+  'gpt-6-latest:high', 'qwen3:default',
+  'codex', 'codex-cli', 'claude-code', 'devin', 'github-copilot', 'cursor', 'vendor/Codex-CLI',
+  'openai/codex', 'claude_code', 'gemini-cli', 'codex-high',
+  'sonnet', 'opus', 'haiku', 'claude-sonnet', 'claude-opus', 'gpt', 'gemini',
+  'anthropic/Claude-Sonnet', 'sonnet-high', 'claude-opus:xhigh', 'gpt-low', 'gemini-medium-max',
+];
+
+test('classifyTaskModel preserves specific model IDs exactly', () => {
+  for (const id of specified) {
+    assert.deepEqual(classifyTaskModel(id), { kind: 'specified', id }, id);
+    assert.equal(requireTaskModelId(id), id);
+  }
+});
+
+test('classifyTaskModel marks unusable input ambiguous', () => {
+  for (const value of ambiguous) {
+    assert.deepEqual(classifyTaskModel(value), { kind: 'ambiguous' }, JSON.stringify(value));
+  }
+});
+
+test('classifyTaskModel reports only undefined as missing', () => {
+  assert.deepEqual(classifyTaskModel(undefined), { kind: 'missing' });
+});
+
+test('requireTaskModelId rejects with an actionable message that omits the input', () => {
+  const expected = { message: 'Pass --model with a full model ID, not a model family or tool name.' };
+  for (const value of [undefined, ...ambiguous]) {
+    assert.throws(() => requireTaskModelId(value), expected);
+  }
+});
