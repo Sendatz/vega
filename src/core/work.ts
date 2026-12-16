@@ -31,6 +31,7 @@ import { mergeHold } from './merge-hold.js';
 import type { MergeHold } from './merge-hold.js';
 import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
+import { isExceptionTarget } from './task-exception-target.js';
 
 export interface NewWork {
   readonly title: string;
@@ -322,7 +323,7 @@ function isScopeReviewRecord(value: unknown): value is ScopeReviewRecord {
 }
 
 function isGateProof(value: unknown): value is GateProof {
-  if (!isRecord(value)) return false;
+  if (!isRecord(value) || Object.hasOwn(value, 'exceptionTarget')) return false;
   const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, reproRerun, scopeReview, ranAt } = value;
   const validChecks = Array.isArray(checks) && checks.every((entry) =>
     isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip')
@@ -360,13 +361,25 @@ export function gateScopeReview(gate: GateProof): ScopeReviewRecord | undefined 
   return isScopeReviewRecord(gate.scopeReview) ? gate.scopeReview : undefined;
 }
 
-function isGateFailure(value: unknown): value is GateFailure {
+interface FailureOwner {
+  readonly id: unknown;
+  readonly ownerId: unknown;
+  readonly baseSha: string;
+}
+
+function isBoundExceptionTarget(value: unknown, headSha: string, task: FailureOwner): boolean {
+  return isExceptionTarget(value) && value.headSha === headSha && value.taskId === task.id
+    && value.ownerId === task.ownerId && value.baseSha === task.baseSha;
+}
+
+function isGateFailure(value: unknown, task: FailureOwner): value is GateFailure {
   if (!isRecord(value)) return false;
   const { headSha, failing, failedTests, models, ranAt } = value;
   const validModels = models === undefined || (Array.isArray(models) && models.every(isFormalModelGateOutcome));
   const validFailedTests = failedTests === undefined || isFailedTestNames(failedTests);
   return isText(headSha) && Array.isArray(failing) && failing.every(isText)
-    && validFailedTests && validModels && isTimestamp(ranAt);
+    && validFailedTests && validModels && isTimestamp(ranAt)
+    && (!Object.hasOwn(value, 'exceptionTarget') || isBoundExceptionTarget(value.exceptionTarget, headSha, task));
 }
 
 function isWorkVerdictRef(value: unknown): value is WorkVerdictRef {
@@ -436,7 +449,7 @@ function isWorkItem(value: unknown): value is WorkItem {
       return kind === 'bug' && isReproProof(repro);
     case 'in-progress':
       return hasValidFramedProof
-        && (lastGate === undefined || isGateFailure(lastGate))
+        && (lastGate === undefined || isGateFailure(lastGate, { id, ownerId, baseSha: binding.baseSha }))
         && (lastVerdict === undefined || (
           isRecord(lastVerdict) && isText(lastVerdict.verifierId)
           && typeof lastVerdict.summary === 'string' && isTimestamp(lastVerdict.at)
