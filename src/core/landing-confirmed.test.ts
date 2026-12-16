@@ -360,3 +360,94 @@ for (const mergeQueue of [false, true]) {
     assert.deepEqual(github.calls[mergeCallIndex], mergeArgs(mergeQueue));
   });
 }
+
+type LooseConfirmationInput = SafeLandingInput & { confirmCandidate?: unknown };
+type LooseMutation = 'delete' | 'replace';
+type LooseGetter = 'executor' | 'requiredChecks' | 'evaluatedRefs';
+
+function mutateLooseConfirmation(input: LooseConfirmationInput, mutation: LooseMutation, count: () => void): void {
+  if (mutation === 'delete') {
+    delete input.confirmCandidate;
+    return;
+  }
+  replaceLooseConfirmation(input, count);
+}
+
+function installLooseMutatingGetter(
+  input: LooseConfirmationInput,
+  getter: LooseGetter,
+  executor: LandingExecutor,
+  mutate: () => void,
+): void {
+  if (getter === 'executor') {
+    Object.defineProperty(input, 'executor', {
+      configurable: true,
+      get() {
+        mutate();
+        return executor;
+      },
+    });
+    return;
+  }
+  if (getter === 'requiredChecks') {
+    Object.defineProperty(input, 'requiredChecks', {
+      configurable: true,
+      get() {
+        mutate();
+        return undefined;
+      },
+    });
+    return;
+  }
+  const hostileImpact: EvaluatedTrunkImpact = { ...impact };
+  Object.defineProperty(hostileImpact, 'evaluatedRefs', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      mutate();
+      return { head: HEAD, trunk: TRUNK };
+    },
+  });
+  Object.defineProperty(input, 'impact', { configurable: true, value: hostileImpact });
+}
+
+for (const mergeQueue of [false, true]) {
+  const mode = mergeQueue ? 'queued' : 'direct';
+  for (const getter of ['executor', 'requiredChecks', 'evaluatedRefs'] as const) {
+    for (const mutation of ['delete', 'replace'] as const) {
+      test(`${mode} reviewed landing uses the explicit rejection when ${getter} ${mutation} loose confirmation`, async () => {
+        const github = fakeGitHub(mergeQueue);
+        const input = inputFor(github.executor, mergeQueue) as LooseConfirmationInput;
+        let looseCalls = 0;
+        const countLoose = () => {
+          looseCalls += 1;
+        };
+        replaceLooseConfirmation(input, countLoose);
+        let getterReads = 0;
+        installLooseMutatingGetter(input, getter, github.executor, () => {
+          getterReads += 1;
+          mutateLooseConfirmation(input, mutation, countLoose);
+        });
+
+        let confirmations = 0;
+        let target: ConfirmationTarget | undefined;
+        const confirm: CandidateConfirmation = async candidate => {
+          confirmations += 1;
+          target = candidate;
+          throw new Error('secret rejection detail');
+        };
+        const result = await executeReviewedLanding(input, confirm);
+        assert.deepEqual(result, { status: 'blocked', reason: CONFIRMATION_BLOCKED });
+        assert.equal(result.reason.includes('secret'), false);
+        assert.ok(getterReads > 0);
+        assert.equal(confirmations, 1);
+        assert.equal(looseCalls, 0);
+        assert.equal(github.writes(), 0);
+        assert.equal(github.calls.some(args => args[0] === 'pr' && args[1] === 'merge'), false);
+        if (target === undefined) assert.fail('confirmation did not run');
+        assert.deepEqual(target, { prNumber: 42, headSha: HEAD, trunkSha: TRUNK, mergeQueue });
+        assert.equal('confirmCandidate' in input, mutation === 'replace');
+      });
+    }
+  }
+}
