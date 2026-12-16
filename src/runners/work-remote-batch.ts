@@ -123,6 +123,24 @@ function parsePullRequest(
   };
 }
 
+export function discoveredPrIndexes(value: unknown, items: readonly WorkItem[]): ReadonlyMap<number, ReadonlySet<number>> {
+  const discoveries = new Map<number, Set<number>>();
+  if (isRecord(value) && isRecord(value.data) && isRecord(value.data.repository)) {
+    const remoteRepository = value.data.repository;
+    for (const [index] of items.entries()) {
+      const group = remoteRepository[`q${index}`];
+      if (!isRecord(group) || !Array.isArray(group.nodes)) continue;
+      for (const node of group.nodes) {
+        if (!isRecord(node) || typeof node.number !== 'number' || !Number.isSafeInteger(node.number) || node.number <= 0) continue;
+        const indexes = discoveries.get(node.number) ?? new Set<number>();
+        indexes.add(index);
+        discoveries.set(node.number, indexes);
+      }
+    }
+  }
+  return discoveries;
+}
+
 export function parseRemoteBatch(
   value: unknown,
   repository: string,
@@ -138,20 +156,7 @@ export function parseRemoteBatch(
     if (indexes.size > 1) for (const reservedIndex of indexes) conflicts.add(reservedIndex);
   }
 
-  const discoveries = new Map<number, Set<number>>();
-  if (isRecord(value) && isRecord(value.data) && isRecord(value.data.repository)) {
-    const remoteRepository = value.data.repository;
-    for (const [index] of items.entries()) {
-      const group = remoteRepository[`q${index}`];
-      if (!isRecord(group) || !Array.isArray(group.nodes)) continue;
-      for (const node of group.nodes) {
-        if (!isRecord(node) || typeof node.number !== 'number' || !Number.isSafeInteger(node.number) || node.number <= 0) continue;
-        const indexes = discoveries.get(node.number) ?? new Set<number>();
-        indexes.add(index);
-        discoveries.set(node.number, indexes);
-      }
-    }
-  }
+  const discoveries = discoveredPrIndexes(value, items);
   for (const [number, indexes] of discoveries) {
     if (indexes.size > 1) for (const index of indexes) conflicts.add(index);
     const reservedIndexes = reservations.get(number);
