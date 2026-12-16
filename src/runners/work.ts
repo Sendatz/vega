@@ -19,6 +19,7 @@ import type {
 import { ensureDir } from '../core/cache.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import { evaluateTrunkImpact } from '../core/landing.js';
+import { taskExceptionTarget } from '../core/task-exception-target.js';
 import {
   checkVerdictValidity,
   computeDeltaFingerprint,
@@ -354,7 +355,23 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     }
   }
 
+  const hasExercisingCheck =
+    testResult !== undefined
+    || reproResult !== undefined
+    || options.hasNonSkipPatternCheck === true
+    || report.checks.some((check) => check.status === 'pass' && !NON_EXERCISING_TOOLS.has(check.tool));
+
   if (failing.length > 0) {
+    const exceptionTarget = failing.length === 1 && hasExercisingCheck && options.baseSha === options.item.binding.baseSha
+      ? taskExceptionTarget({
+          taskId: options.item.id,
+          ownerId: options.item.ownerId,
+          baseSha: options.baseSha,
+          headSha: options.headSha,
+          treeSha: afterTree,
+          policyHash: options.policyHash,
+        }, report)
+      : undefined;
     const failedTests = testResult !== undefined && testResult.status !== 'pass'
       ? failedTestNames(testResult.stdout ?? '')
       : [];
@@ -365,17 +382,12 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
         failing,
         ...(failedTests.length > 0 ? { failedTests } : {}),
         ...(report.models !== undefined && report.models.length > 0 ? { models: report.models } : {}),
+        ...(exceptionTarget === undefined ? {} : { exceptionTarget }),
         ranAt,
       },
       reason: failing.join('; '),
     };
   }
-
-  const hasExercisingCheck =
-    testResult !== undefined
-    || reproResult !== undefined
-    || options.hasNonSkipPatternCheck === true
-    || report.checks.some((check) => check.status === 'pass' && !NON_EXERCISING_TOOLS.has(check.tool));
 
   if (!hasExercisingCheck) {
     const message = 'Nothing exercised this change. Run svega pack generate.';

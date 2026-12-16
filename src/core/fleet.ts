@@ -6,6 +6,7 @@ import type {
 } from '../types.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
+import { requireTaskModelId } from './task-model.js';
 import { verdictMissionJobKey } from './verdict-ledger.js';
 
 export interface FleetStore {
@@ -114,7 +115,7 @@ export async function saveFleetStore(storePath: string, store: FleetStore): Prom
   }
 }
 
-export function upsertFleetItem(store: FleetStore, item: FleetItem): FleetStore {
+function writeFleetItem(store: FleetStore, item: FleetItem): FleetStore {
   const { id } = item;
   if (!isFleetItem(item)) throw new Error(`Invalid fleet item: ${id}`);
   const existing = store.items.find((previous) => previous.id === id);
@@ -123,6 +124,13 @@ export function upsertFleetItem(store: FleetStore, item: FleetItem): FleetStore 
     ? [...store.items, item]
     : store.items.map((previous) => previous.id === id ? item : previous);
   return { ...store, updatedAt: new Date().toISOString(), items };
+}
+
+export function upsertFleetItem(store: FleetStore, item: FleetItem): FleetStore {
+  const existing = store.items.find((previous) => previous.id === item.id);
+  const assigned = existing?.ownerId !== item.ownerId || existing.ownerModel !== item.ownerModel;
+  if (assigned && item.ownerModel !== undefined) requireTaskModelId(item.ownerModel);
+  return writeFleetItem(store, item);
 }
 
 function nextOwnerRunId(item: FleetItem, history: readonly ExecutionCostMetrics[], explicitRunId?: string): string {
@@ -188,9 +196,14 @@ export function transitionFleetStage(
 ): FleetStore {
   const item = store.items.find((candidate) => candidate.id === id);
   if (item === undefined) throw new Error(`Unknown fleet item: ${id}`);
+  if (update.ownerModel !== undefined) requireTaskModelId(update.ownerModel);
   const { stopReason: previousStopReason, ...current } = item;
   const { stopReason, nonBugWork, lastPushedSha, runId: _runId, ...changes } = update;
   let next = applyPushUpdate({ ...current, ...changes }, lastPushedSha, nowIso);
+  if (next.ownerId !== item.ownerId && update.ownerModel === undefined) {
+    const { ownerModel: _previousOwnerModel, ...unknownModel } = next;
+    next = unknownModel;
+  }
   if (next.stage === 'merged') {
     if (current.stage !== 'verify' && current.stage !== 'land' && current.stage !== 'merged') {
       throw new Error(`Fleet item ${id} cannot merge from ${current.stage}`);
@@ -203,12 +216,12 @@ export function transitionFleetStage(
   if (current.stage === 'repro' && next.stage === 'build' && !isText(next.reproEvidence) && nonBugWork !== true) {
     throw new Error(`Fleet item ${id} requires repro evidence or nonBugWork to start building`);
   }
-  if (next.stage !== 'stopped') return upsertFleetItem(store, updateOwnerCost(item, next, update, nowIso));
+  if (next.stage !== 'stopped') return writeFleetItem(store, updateOwnerCost(item, next, update, nowIso));
   const reason = stopReason ?? (current.stage === 'stopped' ? previousStopReason : undefined);
   if (reason === undefined || !stopReasons.has(reason)) {
     throw new Error(`Fleet item ${id} requires a stop reason`);
   }
-  return upsertFleetItem(store, updateOwnerCost(item, { ...next, stopReason: reason }, update, nowIso));
+  return writeFleetItem(store, updateOwnerCost(item, { ...next, stopReason: reason }, update, nowIso));
 }
 
 export interface SideEffectObservation {

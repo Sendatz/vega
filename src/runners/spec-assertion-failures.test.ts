@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { resolveCacheRoot } from '../core/cache.js';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { splitReportLines } from './report-lines.js';
 import { hasSpecAssertionFailures } from './spec-assertion-failures.js';
 
@@ -33,7 +33,9 @@ function accepts(lines: readonly string[], failedRows: readonly string[], root =
 }
 
 async function fixture(context: TestContext): Promise<string> {
-  const directory = await mkdtemp(join(resolveCacheRoot(), 'spec-assertion-failures-'));
+  const root = resolveCacheRoot();
+  await ensureDir(root);
+  const directory = await mkdtemp(join(root, 'spec-assertion-failures-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
 }
