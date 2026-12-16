@@ -43,7 +43,7 @@ function parseNameWithOwner(value: unknown): string | undefined {
   return value;
 }
 
-function parseRepository(value: unknown): RepositoryIdentity | undefined {
+export function parseRepository(value: unknown): RepositoryIdentity | undefined {
   if (!isRecord(value)) return undefined;
   const nameWithOwner = parseNameWithOwner(value.nameWithOwner);
   if (nameWithOwner === undefined) return undefined;

@@ -11,6 +11,7 @@ import type {
   TrustStatus,
 } from '../types.js';
 import { classifyTestExecution } from './test-evidence.js';
+import { regularNodeSpec } from './direct-node-spec.js';
 
 function trustRequiredMessage(trustFix = 'svega trust approve'): string {
   return `Repository-defined commands require approval. Run: ${trustFix}`;
@@ -28,8 +29,9 @@ function runShell(command: string, cwd: string, options: {
   readonly timeoutMs?: number | undefined;
   readonly env?: NodeJS.ProcessEnv;
   readonly sandboxProfile?: string;
+  readonly directNode?: { readonly executable: string; readonly args: readonly string[] };
 } = {}): Promise<ShellResult> {
-  const { timeoutMs, env = process.env, sandboxProfile } = options;
+  const { timeoutMs, env = process.env, sandboxProfile, directNode } = options;
   return new Promise<ShellResult>((resolve) => {
     const spawnOptions = {
       cwd,
@@ -45,7 +47,10 @@ function runShell(command: string, cwd: string, options: {
         resolve({ exitCode: typeof code === 'number' ? code : 0, stdout, stderr });
       }
     };
-    if (sandboxProfile === undefined) exec(command, spawnOptions, collect);
+    if (directNode !== undefined) {
+      if (sandboxProfile === undefined) execFile(directNode.executable, [...directNode.args], spawnOptions, collect);
+      else execFile('/usr/bin/sandbox-exec', ['-p', sandboxProfile, directNode.executable, ...directNode.args], spawnOptions, collect);
+    } else if (sandboxProfile === undefined) exec(command, spawnOptions, collect);
     else execFile('/usr/bin/sandbox-exec', ['-p', sandboxProfile, '/bin/sh', '-c', command], spawnOptions, collect);
   }).catch((error: unknown) => ({
     exitCode: 1, stdout: '', stderr: '', failure: error instanceof Error ? error.message : String(error),
@@ -213,13 +218,19 @@ export async function runGenericTest(options: TestRunOptions & {
       await ensureDir(tmp);
       await ensureDir(cache);
       const { env, scrubbedKeys } = scrubProcessEnv(process.env, scrubbedEnvKeys);
+      const runEnv = { ...env, ...spec.env, TMPDIR: tmp, XDG_CACHE_HOME: cache };
+      const rawCommand = isolated ? spec.isolatedCommand : spec.command;
+      const directNode = rawCommand === command
+        ? await regularNodeSpec(rawCommand, worktreeRoot, withoutReceiptSigningKeys({ ...runEnv, NODE_TEST_CONTEXT: undefined }))
+        : undefined;
       const { exitCode, stdout, stderr, failure } = await runShell(command, worktreeRoot, {
-        ...sandbox, env: { ...env, ...spec.env, TMPDIR: tmp, XDG_CACHE_HOME: cache },
+        ...sandbox, env: runEnv, ...(directNode === undefined ? {} : { directNode }),
       });
       return {
         ...base, exitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
         execution: classifyTestExecution({
           exitCode, stdout, stderr, workspace: { cwd: worktreeRoot, root: worktreeRoot },
+          ...(directNode === undefined ? {} : { nodeSpecFiles: directNode.args.slice(2) }),
           ...(failure === undefined ? {} : { startupFailure: failure }),
         }),
         status: failure !== undefined ? 'error' : exitCode === 0 ? 'pass' : 'fail',

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { GateFinding, GateReport, RatchetedCheckResult } from '../types.js';
-import { formatAgentFixFeedback } from './agent-fix-feedback.js';
+import type { GateFinding, GateReport, RatchetedCheckResult, WorkEvent } from '../types.js';
+import { formatAgentFixFeedback, repeatedReviewAdvice } from './agent-fix-feedback.js';
 
 function finding(overrides: Partial<GateFinding> = {}): GateFinding {
   return {
@@ -152,4 +152,128 @@ test('a non-passing report without findings does not claim that checks passed', 
   assert.equal(result.status, 'fail');
   assert.equal(result.totalFindings, 0);
   assert.equal(result.prompt, 'Checks failed without structured line findings. Inspect the raw check output.');
+});
+
+function review(from: WorkEvent['from'], to: WorkEvent['to'], note: string, at: string): WorkEvent {
+  return { at, from, to, cause: 'verdict', note };
+}
+
+function passedGate(at: string): WorkEvent {
+  return { at, from: 'in-progress', to: 'checks-passed', cause: 'gate' };
+}
+
+const repeatedNotes = 'Invariant: money.rounding\nFeature: billing\nRepro: test/billing.test.ts#rounding';
+
+function repeatedHistory(note = repeatedNotes): WorkEvent[] {
+  return [
+    review('checks-passed', 'in-progress', note, '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', note, '2026-01-01T00:02:00.000Z'),
+  ];
+}
+
+test('repeated review advice requires two identical invariant failures around a passing gate', () => {
+  assert.deepEqual(repeatedReviewAdvice(repeatedHistory()), {
+    invariant: 'money.rounding',
+    counterexample: 'test/billing.test.ts#rounding',
+    proposal: 'Make money.rounding impossible through an API or type boundary, and keep a failing counterexample as a regression test.',
+  });
+});
+
+test('the latest verdict pair controls advice and a later passing verdict resets it', () => {
+  const history = [
+    ...repeatedHistory(),
+    passedGate('2026-01-01T00:03:00.000Z'),
+    review('checks-passed', 'review-passed', '', '2026-01-01T00:04:00.000Z'),
+  ];
+  assert.equal(repeatedReviewAdvice(history), undefined);
+  assert.equal(repeatedReviewAdvice([
+    review('checks-passed', 'in-progress', repeatedNotes, '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', 'Invariant: other.cause', '2026-01-01T00:02:00.000Z'),
+    passedGate('2026-01-01T00:03:00.000Z'),
+    review('checks-passed', 'in-progress', repeatedNotes, '2026-01-01T00:04:00.000Z'),
+  ]), undefined);
+});
+
+test('a later stop or merge supersedes repeated review failures', () => {
+  assert.equal(repeatedReviewAdvice([
+    ...repeatedHistory(),
+    { at: '2026-01-01T00:03:00.000Z', from: 'checks-passed', to: 'stopped', cause: 'stop' },
+  ]), undefined);
+  assert.equal(repeatedReviewAdvice([
+    ...repeatedHistory(),
+    { at: '2026-01-01T00:03:00.000Z', from: 'review-passed', to: 'merged', cause: 'land' },
+  ]), undefined);
+});
+
+test('different feature tags and absent versus present feature do not match', () => {
+  assert.equal(repeatedReviewAdvice([
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nFeature: billing', '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nFeature: checkout', '2026-01-01T00:02:00.000Z'),
+  ]), undefined);
+  assert.equal(repeatedReviewAdvice([
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding', '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nFeature: billing', '2026-01-01T00:02:00.000Z'),
+  ]), undefined);
+});
+
+test('trailer field names are case-insensitive and invariant values are case-sensitive', () => {
+  assert.equal(repeatedReviewAdvice([
+    review('checks-passed', 'in-progress', 'INVARIANT: money.rounding\nfeature: billing', '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nFeature: billing', '2026-01-01T00:02:00.000Z'),
+  ])?.invariant, 'money.rounding');
+  assert.equal(repeatedReviewAdvice([
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nFeature: billing', '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', 'Invariant: Money.rounding\nFeature: billing', '2026-01-01T00:02:00.000Z'),
+  ]), undefined);
+});
+
+test('replayed verdict events and missing intervening passing gates are rejected', () => {
+  const first = review('checks-passed', 'in-progress', repeatedNotes, '2026-01-01T00:00:00.000Z');
+  assert.equal(repeatedReviewAdvice([first, passedGate('2026-01-01T00:01:00.000Z'), first]), undefined);
+  assert.equal(repeatedReviewAdvice([
+    review('checks-passed', 'in-progress', repeatedNotes, '2026-01-01T00:00:00.000Z'),
+    review('checks-passed', 'in-progress', repeatedNotes, '2026-01-01T00:02:00.000Z'),
+  ]), undefined);
+});
+
+test('empty or ambiguous invariant, feature, and repro notes are rejected', () => {
+  for (const note of [
+    '',
+    'Invariant: ',
+    'Invariant: one\nInvariant: two',
+    'Invariant: one\nINVARIANT: one',
+    'Invariant: one\nFeature: a\nfeature: a',
+    'Invariant: one\nFeature: a\nFeature: b',
+    'Invariant: one\nRepro: a\nREPRO: a',
+  ]) assert.equal(repeatedReviewAdvice(repeatedHistory(note)), undefined, note);
+});
+
+test('the latest valid repro is used and missing repro asks for a specific counterexample', () => {
+  const history = [
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nRepro: old-repro', '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nRepro: latest-repro', '2026-01-01T00:02:00.000Z'),
+  ];
+  assert.equal(repeatedReviewAdvice(history)?.counterexample, 'latest-repro');
+  const olderRepro = [
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nRepro: older-valid-repro', '2026-01-01T00:00:00.000Z'),
+    passedGate('2026-01-01T00:01:00.000Z'),
+    review('checks-passed', 'in-progress', 'Invariant: money.rounding\nRepro: ', '2026-01-01T00:02:00.000Z'),
+  ];
+  assert.equal(repeatedReviewAdvice(olderRepro)?.counterexample, 'older-valid-repro');
+  const withoutRepro = repeatedHistory('Invariant: money.rounding');
+  assert.equal(repeatedReviewAdvice(withoutRepro)?.counterexample, 'Capture the violating case for money.rounding.');
+});
+
+test('advice does not mutate frozen input events or the history', () => {
+  const history = Object.freeze(repeatedHistory().map((event) => Object.freeze(event)));
+  assert.ok(repeatedReviewAdvice(history));
+  assert.equal(history.length, 3);
+  assert.equal(history[0]?.note, repeatedNotes);
 });
