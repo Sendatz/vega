@@ -23,6 +23,21 @@ test('syntax checks take precedence over test mode before the script', () => {
   }
 });
 
+test('loading the module and classifying arguments never reads process.stdin', () => {
+  const moduleUrl = new URL('./repro-node-mode.js', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    let reads = 0;
+    Object.defineProperty(process, 'stdin', { configurable: true, get() { reads++; return undefined; } });
+    const { nodeReproMode } = await import(${JSON.stringify(moduleUrl)});
+    const modes = [['--check', 'a.ts'], ['--test', 'a.ts'], ['a.ts', '--test']].map(nodeReproMode);
+    process.stdout.write(JSON.stringify({ modes, reads }));
+  `], { env: {}, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] });
+
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stderr, '');
+  assert.equal(child.stdout, '{"modes":["syntax","test","script"],"reads":0}');
+});
+
 test('script-shaped option values keep subsequent Node options visible', () => {
   for (const option of [
     '--require', '-r', '--import', '-C', '--conditions', '--env-file', '--env-file-if-exists',
