@@ -27,7 +27,11 @@ import type {
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
 import type { LockHandle } from './lock.js';
+import { mergeHold } from './merge-hold.js';
+import type { MergeHold } from './merge-hold.js';
+import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
+import { isExceptionTarget } from './task-exception-target.js';
 
 export interface NewWork {
   readonly title: string;
@@ -74,6 +78,55 @@ export interface NextContext {
   readonly trunkRef?: string;
   readonly verifySurface?: string;
   readonly landingAction?: LandingAction;
+  readonly requiredCi?: RequiredCiVerdict;
+  readonly impactError?: unknown;
+}
+
+const requiredCheckStates: ReadonlySet<RequiredCheckState> = new Set(['passed', 'pending', 'failed', 'unproven', 'missing']);
+
+function isRequiredCiCheck(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  const check = value as Record<string, unknown>;
+  return typeof check.name === 'string' && check.name.trim() !== ''
+    && requiredCheckStates.has(check.state as RequiredCheckState);
+}
+
+function isRequiredCiVerdict(value: unknown): value is RequiredCiVerdict {
+  if (value === null || typeof value !== 'object') return false;
+  const verdict = value as Record<string, unknown>;
+  if (verdict.status === 'none-required') return !('checks' in verdict);
+  if (verdict.status === 'list-unreadable' || verdict.status === 'runs-unreadable') return typeof verdict.reason === 'string';
+  if (!requiredCheckStates.has(verdict.status as RequiredCheckState)) return false;
+  if (!Array.isArray(verdict.checks)) return false;
+  const checks: readonly unknown[] = Array.from(verdict.checks);
+  if (!checks.every(isRequiredCiCheck)) return false;
+  return verdict.status !== 'passed'
+    || (checks.length > 0
+      && checks.every((check) => (check as Record<string, unknown>).state === 'passed')
+      && new Set(checks.map((check) => (check as Record<string, unknown>).name)).size === checks.length);
+}
+
+export function formatTrunkImpactError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const first = message.split('\n')[0] ?? '';
+  return first === '' ? 'unknown error' : first;
+}
+
+function formatMergeHold(hold: MergeHold): string {
+  switch (hold.kind) {
+    case 'ci-unreadable':
+      return hold.reason === '' ? 'required CI data is unreadable' : `required CI data is unreadable (${hold.reason})`;
+    case 'ci-failed':
+      return `required checks failed: ${hold.checks.join(', ')}`;
+    case 'ci-pending':
+      return `required checks are pending: ${hold.checks.join(', ')}`;
+    case 'ci-unconfirmed':
+      return `required checks are unconfirmed: ${hold.checks.join(', ')}`;
+    case 'impact-unresolved':
+      return hold.impact === 'not-evaluated'
+        ? 'trunk impact has not been evaluated'
+        : `trunk impact requires ${hold.impact}`;
+  }
 }
 
 const workStages: ReadonlySet<unknown> = new Set<WorkStage>([
@@ -270,7 +323,7 @@ function isScopeReviewRecord(value: unknown): value is ScopeReviewRecord {
 }
 
 function isGateProof(value: unknown): value is GateProof {
-  if (!isRecord(value)) return false;
+  if (!isRecord(value) || Object.hasOwn(value, 'exceptionTarget')) return false;
   const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, reproRerun, scopeReview, ranAt } = value;
   const validChecks = Array.isArray(checks) && checks.every((entry) =>
     isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip')
@@ -308,13 +361,25 @@ export function gateScopeReview(gate: GateProof): ScopeReviewRecord | undefined 
   return isScopeReviewRecord(gate.scopeReview) ? gate.scopeReview : undefined;
 }
 
-function isGateFailure(value: unknown): value is GateFailure {
+interface FailureOwner {
+  readonly id: unknown;
+  readonly ownerId: unknown;
+  readonly baseSha: string;
+}
+
+function isBoundExceptionTarget(value: unknown, headSha: string, task: FailureOwner): boolean {
+  return isExceptionTarget(value) && value.headSha === headSha && value.taskId === task.id
+    && value.ownerId === task.ownerId && value.baseSha === task.baseSha;
+}
+
+function isGateFailure(value: unknown, task: FailureOwner): value is GateFailure {
   if (!isRecord(value)) return false;
   const { headSha, failing, failedTests, models, ranAt } = value;
   const validModels = models === undefined || (Array.isArray(models) && models.every(isFormalModelGateOutcome));
   const validFailedTests = failedTests === undefined || isFailedTestNames(failedTests);
   return isText(headSha) && Array.isArray(failing) && failing.every(isText)
-    && validFailedTests && validModels && isTimestamp(ranAt);
+    && validFailedTests && validModels && isTimestamp(ranAt)
+    && (!Object.hasOwn(value, 'exceptionTarget') || isBoundExceptionTarget(value.exceptionTarget, headSha, task));
 }
 
 function isWorkVerdictRef(value: unknown): value is WorkVerdictRef {
@@ -384,7 +449,7 @@ function isWorkItem(value: unknown): value is WorkItem {
       return kind === 'bug' && isReproProof(repro);
     case 'in-progress':
       return hasValidFramedProof
-        && (lastGate === undefined || isGateFailure(lastGate))
+        && (lastGate === undefined || isGateFailure(lastGate, { id, ownerId, baseSha: binding.baseSha }))
         && (lastVerdict === undefined || (
           isRecord(lastVerdict) && isText(lastVerdict.verifierId)
           && typeof lastVerdict.summary === 'string' && isTimestamp(lastVerdict.at)
@@ -1287,6 +1352,16 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
           command: `gh pr create --head ${item.binding.branch}`,
         };
       }
+      if ('impactError' in context) {
+        return {
+          id: item.id,
+          title: item.title,
+          stage: item.stage,
+          stageLabel,
+          actor: 'none',
+          action: `hold merge: trunk impact could not be computed (${formatTrunkImpactError(context.impactError)})`,
+        };
+      }
       if (context.landingAction === 'rebase-required') {
         const trunk = context.trunkRef ?? item.binding.baseRef;
         return {
@@ -1341,6 +1416,25 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
           stageLabel,
           actor: 'owner',
           action: 'check merge result against target branch before merging',
+          command: `svega task check-merge ${displayId}`,
+        };
+      }
+      const requiredCi = context.requiredCi;
+      const validCi = requiredCi !== undefined && isRequiredCiVerdict(requiredCi);
+      const ciHold = validCi ? mergeHold(requiredCi, context.landingAction) : undefined;
+      if (context.landingAction !== 'merge' || !validCi || ciHold !== undefined) {
+        const mergeHoldReason = requiredCi === undefined
+          ? 'required CI verdict was not supplied'
+          : !validCi
+            ? 'required CI verdict is invalid'
+            : formatMergeHold(ciHold ?? { kind: 'impact-unresolved', impact: 'not-evaluated' });
+        return {
+          id: item.id,
+          title: item.title,
+          stage: item.stage,
+          stageLabel,
+          actor: 'none',
+          action: `hold merge: ${mergeHoldReason}`,
           command: `svega task check-merge ${displayId}`,
         };
       }

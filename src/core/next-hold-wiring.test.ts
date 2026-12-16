@@ -48,6 +48,16 @@ const held: WorkNext = {
 test('W1 no evaluation gives the plain next action (the merge suggestion today)', () => {
   const result = nextActionAfterImpact(reviewed, seen, context, undefined);
   assert.deepStrictEqual(result, nextAction(reviewed, seen, context));
+  assert.equal(result.command, 'svega task check-merge task-1');
+  assert.match(result.action, /required CI verdict was not supplied/);
+});
+
+test('W1 an explicit merge impact with passed required CI offers the merge', () => {
+  const result = nextActionAfterImpact(reviewed, seen, {
+    ...context,
+    requiredCi: { status: 'passed', checks: [{ name: 'check', state: 'passed' }] },
+  }, { action: 'merge' });
+  assert.equal(result.actor, 'lander');
   assert.equal(result.command, 'svega task merge task-1');
 });
 
@@ -68,6 +78,14 @@ test('W4 a failed evaluation with an undefined error is still held', () => {
   assert.deepStrictEqual(nextActionAfterImpact(reviewed, seen, context, { error: undefined }), {
     ...held, action: 'hold merge: trunk impact could not be computed (undefined)',
   });
+});
+
+test('W4 a failed evaluation overrides an earlier successful merge clearance', () => {
+  assert.deepStrictEqual(nextActionAfterImpact(reviewed, seen, {
+    ...context,
+    landingAction: 'merge',
+    requiredCi: { status: 'passed', checks: [{ name: 'check', state: 'passed' }] },
+  }, { error: new Error(TRUNK_ERROR) }), held);
 });
 
 test('W5 a failed evaluation does not change a suggestion that is not a merge (landing already pending)', () => {
@@ -106,4 +124,11 @@ test('W7 the text keeps the other task and points "next" at its command, not at 
 test('W8 a held merge alone points "next" at task status', () => {
   const text = formatWorkNextText([nextActionAfterImpact(reviewed, seen, context, { error: new Error(TRUNK_ERROR) })]);
   assert.equal(text.split('\n').at(-1), 'next: svega task status');
+});
+
+test('W9 a blocked review outcome keeps its record-review fallback', () => {
+  const result = nextActionAfterImpact(reviewed, seen, context, { action: 'blocked-no-verdict' });
+  assert.equal(result.actor, 'verifier');
+  assert.equal(result.command, undefined);
+  assert.match(result.action, /fresh independent review/);
 });

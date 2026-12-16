@@ -173,6 +173,54 @@ async function readRegularFile(path: string): Promise<{ bytes: Buffer; executabl
   }
 }
 
+type ArtifactContent =
+  | { readonly gzip: true; readonly sha256: string; readonly executable: number }
+  | { readonly gzip: false; readonly sha256: string; readonly executable: number; readonly bytes: Buffer };
+
+async function readArtifactContent(path: string): Promise<ArtifactContent> {
+  const { handle, executable } = await openRegularFile(path);
+  try {
+    const prefix = Buffer.alloc(2);
+    await handle.read(prefix, 0, prefix.length, 0);
+    const gzip = isGzip(prefix);
+    const hash = createHash('sha256');
+    const chunks: Buffer[] = [];
+    for await (const chunk of handle.createReadStream({ autoClose: false, start: 0 })) {
+      if (Buffer.isBuffer(chunk)) {
+        hash.update(chunk);
+        if (!gzip) chunks.push(chunk);
+      }
+    }
+    const sha256 = hash.digest('hex');
+    return gzip
+      ? { gzip: true, sha256, executable }
+      : { gzip: false, sha256, executable, bytes: Buffer.concat(chunks) };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readVerifiedArtifact(
+  path: string,
+  registration: PackRegistration,
+  indexedSha256?: string,
+): Promise<ArtifactContent> {
+  const artifact = await readArtifactContent(path);
+  if (indexedSha256 !== undefined && artifact.sha256 !== indexedSha256) throw new Error('Cached pack SHA-256 mismatch');
+  verifyPin(registration, artifact.sha256);
+  return artifact;
+}
+
+function hashFileBytes(hash: Hash, name: string, executable: number, bytes: Buffer): void {
+  hash.update(JSON.stringify(['file', name, executable, bytes.length]) + '\n').update(bytes);
+}
+
+function singleFileSnapshotSha256(bytes: Buffer, executable: number): string {
+  const hash = createHash('sha256');
+  hashFileBytes(hash, manifestFile, executable, bytes);
+  return hash.digest('hex');
+}
+
 async function hashDirectory(hash: Hash, dir: string, prefix = '', destination?: string): Promise<void> {
   const entries = await readdir(dir, { withFileTypes: true });
   entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -186,7 +234,7 @@ async function hashDirectory(hash: Hash, dir: string, prefix = '', destination?:
       await hashDirectory(hash, path, name + '/', target);
     } else if (entry.isFile()) {
       const { bytes, executable } = await readRegularFile(path);
-      hash.update(JSON.stringify(['file', name, executable, bytes.length]) + '\n').update(bytes);
+      hashFileBytes(hash, name, executable, bytes);
       if (target !== undefined) {
         await writeFile(target, bytes, { flag: 'wx', mode: 0o600 });
         if (executable) await chmod(target, 0o600 | executable);
@@ -549,6 +597,17 @@ function sourceIndexPath(cache: string, registration: PackRegistration): string 
   return join(cache, 'sources', id + '.json');
 }
 
+function remoteCachePayloadKind(source: RemotePackSource): PackPayload['kind'] {
+  switch (source.kind) {
+    case 'custom':
+    case 'git': return 'directory';
+    case 'https':
+    case 'npm':
+    case 's3':
+    case 'gs': return 'artifact';
+  }
+}
+
 async function cachedPayload(cache: string, index: string): Promise<{
   payload: PackPayload; sha256: string; fetchedAtMs: number;
 } | undefined> {
@@ -593,6 +652,14 @@ async function storeArchiveTree(cache: string, sha256: string, treeSha256: strin
   await atomicWrite(path, JSON.stringify({ version: 1, sha256, treeSha256, checksum: archiveTreeChecksum(sha256, treeSha256) }) + '\n');
 }
 
+async function verifiedSnapshot(cache: string, treeSha256: string): Promise<string> {
+  const parent = join(cache, 'snapshots');
+  await requireRealDirectory(parent);
+  const snapshot = join(parent, treeSha256);
+  if (await computeDirectorySha256(snapshot) !== treeSha256) throw new Error('Cached pack snapshot has changed');
+  return snapshot;
+}
+
 async function archiveSnapshot(cache: string, sha256: string): Promise<string> {
   const path = archiveTreePath(cache, sha256);
   await requireRealDirectory(dirname(path));
@@ -600,11 +667,7 @@ async function archiveSnapshot(cache: string, sha256: string): Promise<string> {
   if (!isRecord(entry) || entry.version !== 1 || entry.sha256 !== sha256
     || typeof entry.treeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.treeSha256)
     || entry.checksum !== archiveTreeChecksum(sha256, entry.treeSha256)) throw new Error('Invalid archive cache entry');
-  const parent = join(cache, 'snapshots');
-  await requireRealDirectory(parent);
-  const snapshot = join(parent, entry.treeSha256);
-  if (await computeDirectorySha256(snapshot) !== entry.treeSha256) throw new Error('Cached pack snapshot has changed');
-  return snapshot;
+  return verifiedSnapshot(cache, entry.treeSha256);
 }
 
 async function fetchHttpsPack(
@@ -796,6 +859,7 @@ export async function resolvePackSource(
         const packDir = await publishSnapshot(cache, fresh.folder, fresh.treeSha256);
         if (inspectAssets) inspectPackAssets(fresh.manifest, packDir, registration.source, fresh.manifestOnly);
         else inspectFormalDirAsset(fresh.manifest, packDir, registration.source, fresh.manifestOnly);
+        if (fresh.artifact !== undefined && !fresh.manifestOnly) await storeArchiveTree(cache, fresh.sha256, fresh.treeSha256);
         return { packDir, manifest: fresh.manifest, sha256: fresh.sha256, cached: true, fromCache: true };
       }
       ({ payload, cachedSha256 } = await locateRemotePack(location.remote, stage, cache, index, options, registration));
@@ -805,16 +869,44 @@ export async function resolvePackSource(
     const packDir = await publishSnapshot(cache, prepared.folder, prepared.treeSha256);
     if (inspectAssets) inspectPackAssets(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
     else inspectFormalDirAsset(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
+    if (prepared.artifact !== undefined && !prepared.manifestOnly) await storeArchiveTree(cache, prepared.sha256, prepared.treeSha256);
     if (index !== undefined && cachedSha256 === undefined) await storeSource(prepared, cache, index, options.nowMs);
-    if ('local' in location && prepared.artifact !== undefined && !prepared.manifestOnly) {
-      await storeArchiveTree(cache, prepared.sha256, prepared.treeSha256);
-    }
     const cached = cachedSha256 !== undefined;
     return { packDir, manifest: prepared.manifest, sha256: prepared.sha256, cached,
       ...(ttlSeconds === undefined && forceRefresh === undefined ? {} : { fromCache: cached }) };
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
+}
+
+async function resolveGzipArtifactSnapshot(
+  registration: PackRegistration,
+  cache: string,
+  sha256: string,
+): Promise<ResolvedPackSource> {
+  const snapshot = await archiveSnapshot(cache, sha256).catch((cause: unknown) => {
+    throw new Error(`Cached snapshot unavailable for archive pack ${registration.id}`, { cause });
+  });
+  const manifest = await readPackManifest(snapshot);
+  inspectFormalDirAsset(manifest, snapshot, registration.source, false);
+  return { packDir: snapshot, manifest, sha256, cached: true };
+}
+
+async function resolveCachedRemoteArtifact(
+  registration: PackRegistration,
+  cache: string,
+  artifactPath: string,
+  indexedSha256: string,
+): Promise<ResolvedPackSource> {
+  const artifact = await readVerifiedArtifact(artifactPath, registration, indexedSha256);
+  if (artifact.gzip) return resolveGzipArtifactSnapshot(registration, cache, artifact.sha256);
+  const manifest = validatePolicyPack(JSON.parse(artifact.bytes.toString('utf8')));
+  inspectFormalDirAsset(manifest, dirname(artifactPath), registration.source, true);
+  const treeSha256 = singleFileSnapshotSha256(artifact.bytes, artifact.executable);
+  const snapshot = await verifiedSnapshot(cache, treeSha256).catch((cause: unknown) => {
+    throw new Error(`Cached snapshot unavailable for JSON pack ${registration.id}`, { cause });
+  });
+  return { packDir: snapshot, manifest, sha256: artifact.sha256, cached: true };
 }
 
 export async function resolvePackSourceReadOnly(
@@ -838,29 +930,20 @@ export async function resolvePackSourceReadOnly(
       inspectFormalDirAsset(manifest, local, registration.source, false);
       return { packDir: local, manifest, sha256, cached: true };
     }
-    if (local.toLowerCase().endsWith('.json')) {
-      const { bytes } = await readRegularFile(local);
-      if (!isGzip(bytes)) {
-        const sha256 = createHash('sha256').update(bytes).digest('hex');
-        verifyPin(registration, sha256);
-        const manifest = validatePolicyPack(JSON.parse(bytes.toString('utf8')));
-        inspectFormalDirAsset(manifest, dirname(local), registration.source, true);
-        return { packDir: dirname(local), manifest, sha256, cached: true };
-      }
+    const artifact = await readVerifiedArtifact(local, registration);
+    if (!artifact.gzip) {
+      const manifest = validatePolicyPack(JSON.parse(artifact.bytes.toString('utf8')));
+      inspectFormalDirAsset(manifest, dirname(local), registration.source, true);
+      return { packDir: dirname(local), manifest, sha256: artifact.sha256, cached: true };
     }
-    const sha256 = await computeFileSha256(local);
-    verifyPin(registration, sha256);
-    const snapshot = await archiveSnapshot(cache, sha256).catch((cause: unknown) => {
-      throw new Error(`Cached snapshot unavailable for archive pack ${registration.id}`, { cause });
-    });
-    const manifest = await readPackManifest(snapshot);
-    inspectFormalDirAsset(manifest, snapshot, registration.source, false);
-    return { packDir: snapshot, manifest, sha256, cached: true };
+    return resolveGzipArtifactSnapshot(registration, cache, artifact.sha256);
   }
   const index = sourceIndexPath(cache, registration);
   const cached = await cachedPayload(cache, index);
-  if (cached === undefined || cached.payload.kind !== 'directory') {
-    throw new Error(`Pack ${registration.id} is not available in offline read-only cache.`);
+  if (cached === undefined) throw new Error(`Pack ${registration.id} is not available in offline read-only cache.`);
+  if (cached.payload.kind !== remoteCachePayloadKind(source)) throw new Error('Invalid pack cache entry');
+  if (cached.payload.kind === 'artifact') {
+    return resolveCachedRemoteArtifact(registration, cache, cached.payload.path, cached.sha256);
   }
   const sha256 = await computeDirectorySha256(cached.payload.path);
   verifyPin(registration, sha256);

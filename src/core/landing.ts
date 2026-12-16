@@ -7,6 +7,7 @@ import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
 import { classifyRequiredCi, type RequiredCheckList } from './required-ci.js';
+import { readTargetRequiredCi } from './pr-required-ci.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -188,6 +189,19 @@ export interface SafeLandingInput {
   readonly requiredChecks?: RequiredCheckList;
 }
 
+export type CandidateConfirmation = (target: {
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly trunkSha: string;
+  readonly mergeQueue: boolean;
+}) => Promise<boolean>;
+
+type LandingConfirmation =
+  | { readonly kind: 'manual' }
+  | { readonly kind: 'reviewed'; readonly confirm: CandidateConfirmation };
+
+const reviewedConfirmationBlockedReason = 'Reviewed landing requires explicit confirmation of the pinned merge target.';
+
 export type SafeLandingResult = {
   readonly status: 'blocked' | 'verified' | 'unconfirmed' | 'dry-run';
   readonly reason: string;
@@ -238,10 +252,19 @@ async function hasActiveMergeQueueEntry(repoRoot: string, executor: LandingExecu
     && isGitHubObject(headCommit) && headCommit.oid === head;
 }
 
-export async function executeSafeLanding({
+export async function executeSafeLanding(input: SafeLandingInput): Promise<SafeLandingResult> {
+  return executeLanding(input, { kind: 'manual' });
+}
+
+export async function executeReviewedLanding(input: SafeLandingInput, confirm: CandidateConfirmation): Promise<SafeLandingResult> {
+  if (typeof confirm !== 'function') return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
+  return executeLanding(input, { kind: 'reviewed', confirm });
+}
+
+async function executeLanding({
   repoRoot, prNumber, mode, impact, executor = execute, dryRun = false, mergeQueue = false,
   riskAutoOnly = false, riskVerdict, requiredChecks,
-}: SafeLandingInput): Promise<SafeLandingResult> {
+}: SafeLandingInput, approval: LandingConfirmation): Promise<SafeLandingResult> {
   if (impact.action === 'blocked-no-verdict' || impact.action === 'blocked-unverified-loosening') {
     return { status: 'blocked', reason: impact.reasons.join(' ') };
   }
@@ -262,8 +285,13 @@ export async function executeSafeLanding({
       };
     }
   }
-  const refs = impact.evaluatedRefs;
-  if (refs === undefined || !isCommitSha(refs.head) || !isCommitSha(refs.trunk)) {
+  const evaluatedRefs = impact.evaluatedRefs;
+  if (evaluatedRefs === undefined) {
+    return { status: 'blocked', reason: 'Full landing requires evaluated head and trunk commit SHAs.' };
+  }
+  const evaluatedHead = evaluatedRefs.head;
+  const evaluatedTrunk = evaluatedRefs.trunk;
+  if (!isCommitSha(evaluatedHead) || !isCommitSha(evaluatedTrunk)) {
     return { status: 'blocked', reason: 'Full landing requires evaluated head and trunk commit SHAs.' };
   }
   if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return { status: 'blocked', reason: 'A positive PR number is required.' };
@@ -281,12 +309,16 @@ export async function executeSafeLanding({
     if (!isGitHubObject(defaultBranchRef) || typeof defaultBranchRef.name !== 'string' || !defaultBranchRef.name.trim()) {
       return { status: 'blocked', reason: 'GitHub did not identify the repository default branch.' };
     }
+    const hasTarget = Object.hasOwn(defaultBranchRef, 'target');
+    if (hasTarget && (!isGitHubObject(defaultBranchRef.target) || !isCommitSha(defaultBranchRef.target.oid))) {
+      return { status: 'blocked', reason: 'GitHub did not identify the default branch commit.' };
+    }
     const trunk = defaultBranchRef.name;
     const preflightFields = 'state,mergedAt,baseRefName,headRefOid,baseRefOid'
       + (requiredChecks === undefined ? '' : ',statusCheckRollup');
     const before = await githubJson(repoRoot, executor, ['pr', 'view', pr, '--json', preflightFields]);
     if (before.baseRefName !== trunk) return { status: 'blocked', reason: `PR #${pr} must target ${trunk}.` };
-    if (before.headRefOid !== refs.head) return { status: 'blocked', reason: 'PR head changed. Evaluate trunk impact again.' };
+    if (before.headRefOid !== evaluatedHead) return { status: 'blocked', reason: 'PR head changed. Evaluate trunk impact again.' };
     const targetOid = isGitHubObject(defaultBranchRef.target) ? defaultBranchRef.target.oid : undefined;
     let liveTrunk = typeof targetOid === 'string' ? targetOid : before.baseRefOid;
     if (typeof targetOid !== 'string' && typeof nameWithOwner === 'string') {
@@ -297,28 +329,47 @@ export async function executeSafeLanding({
       liveTrunk = isGitHubObject(object) ? object.sha : undefined;
       if (!isCommitSha(liveTrunk)) return { status: 'blocked', reason: 'GitHub did not identify the live trunk commit.' };
     }
-    if (liveTrunk !== refs.trunk) {
+    if (liveTrunk !== evaluatedTrunk) {
       return { status: 'blocked', reason: 'Trunk advanced since impact evaluation. Evaluate trunk impact again.' };
     }
     if (before.state !== 'OPEN') return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
+    if (before.mergedAt !== undefined && before.mergedAt !== null) {
+      return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
+    }
     if (requiredChecks !== undefined) {
-      const ci = classifyRequiredCi(requiredChecks, rollupRequiredCiRead(before.statusCheckRollup, refs.head), refs.head);
+      const ci = classifyRequiredCi(requiredChecks, rollupRequiredCiRead(before.statusCheckRollup, evaluatedHead), evaluatedHead);
       if (ci.status !== 'passed' && ci.status !== 'none-required') {
-        return { status: 'blocked', reason: `Required CI for ${refs.head} is ${ci.status}. Read CI again before landing.` };
+        return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${ci.status}. Read CI again before landing.` };
       }
     }
-    const merge = ['pr', 'merge', pr, '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', refs.head];
+    const liveCi = await readTargetRequiredCi({
+      repoRoot, nameWithOwner, url, branch: trunk, headSha: evaluatedHead, trunkSha: evaluatedTrunk, executor,
+    });
+    if (liveCi.status !== 'passed' && liveCi.status !== 'none-required') {
+      return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${liveCi.status}. Read CI again before landing.` };
+    }
+    if (approval.kind === 'reviewed') {
+      const confirm = approval.confirm;
+      let approved: unknown;
+      try {
+        approved = await confirm({ prNumber, headSha: evaluatedHead, trunkSha: evaluatedTrunk, mergeQueue });
+      } catch {
+        return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
+      }
+      if (approved !== true) return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
+    }
+    const merge = ['pr', 'merge', pr, '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', evaluatedHead];
     await executor('gh', merge, { cwd: repoRoot });
     const { state, mergedAt, baseRefName, headRefOid, mergeCommit, autoMergeRequest } = await githubJson(
       repoRoot, executor, ['pr', 'view', pr, '--json', viewFields],
     );
-    if (state === 'MERGED' && baseRefName === trunk && headRefOid === refs.head
+    if (state === 'MERGED' && baseRefName === trunk && headRefOid === evaluatedHead
       && isMergeTimestamp(mergedAt) && isGitHubObject(mergeCommit) && isCommitSha(mergeCommit.oid)) {
       return { status: 'merged', reason: `GitHub confirmed that PR #${pr} merged into ${trunk}.`, mergedAt, baseRefName };
     }
-    if (mergeQueue && state === 'OPEN' && baseRefName === trunk && headRefOid === refs.head) {
+    if (mergeQueue && state === 'OPEN' && baseRefName === trunk && headRefOid === evaluatedHead) {
       const queued = await hasActiveMergeQueueEntry(repoRoot, executor, {
-        nameWithOwner, url, pr, trunk, head: refs.head,
+        nameWithOwner, url, pr, trunk, head: evaluatedHead,
       }).catch(() => false);
       if (queued) {
         return { status: 'queued', reason: `PR #${pr} is queued for merge into ${trunk}.`, baseRefName, headRefOid };

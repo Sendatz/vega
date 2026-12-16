@@ -4,7 +4,7 @@ export type SpecSpan = readonly [start: number, end: number];
 
 export const MAX_SPAN_NAME_LENGTH = 4096;
 const MAX_SPANS_PER_BLOCK = 4096;
-const LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
+const LABEL_END = /^([^\r\n]*) \(\d+(?:\.\d+)?ms\)$/;
 
 export interface SpanContext {
   readonly lines: readonly string[];
@@ -56,7 +56,7 @@ export function isFeasibleSpan(context: SpanContext, start: number, end: number)
 }
 
 // Spans that cross the block at `position`, shortest first. Starts and ends are tried nearest the block first.
-export function crossingSpans(context: SpanContext, position: number): SpecSpan[] {
+export function crossingSpans(context: SpanContext, position: number, requireFeasible = true): SpecSpan[] {
   const { runs } = context;
   const block = runs.blocks[position];
   const last = runs.blocks.at(-1);
@@ -73,7 +73,7 @@ export function crossingSpans(context: SpanContext, position: number): SpecSpan[
   for (const start of starts) {
     for (const end of ends) {
       if (context.chars(start, end) > MAX_SPAN_NAME_LENGTH + 64 || spans.length >= MAX_SPANS_PER_BLOCK) break;
-      if (isFeasibleSpan(context, start, end)) spans.push([start, end]);
+      if (!requireFeasible || isFeasibleSpan(context, start, end)) spans.push([start, end]);
     }
   }
   return spans.sort((a, b) => a[1] - a[0] - (b[1] - b[0]) || a[0] - b[0]);

@@ -3,18 +3,26 @@ import type { splitReportLines } from './report-lines.js';
 import { possibleSplitLoads, unresolvedLoadLimits } from './possible-split-loads.js';
 import { specPassingPoint } from './report-points.js';
 import { SPEC_POINT_LINE, printedSpecName, specCloserIndexes, summarizedPoints, surplusPointLines } from './spec-shape.js';
-import { crossingSpans, spanContext, spanName, type SpecSpan } from './spec-span-candidates.js';
+import { crossingSpans, MAX_SPAN_NAME_LENGTH, spanContext, spanName, type SpecSpan } from './spec-span-candidates.js';
+import { relevantSpans, type SpecPointKind } from './spec-span-relevance.js';
 import { specRuns, specSummaryBlocks } from './spec-summary-blocks.js';
 
 type ReportLines = ReturnType<typeof splitReportLines>;
 
 const MAX_SPLIT_NAME_LENGTH = 4096;
 const MAX_SPLIT_CROSSING_PROBES = 32;
-const SPEC_LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
+const SPEC_LABEL_END = /^([^\r\n]*) \(\d+(?:\.\d+)?ms\)$/;
 const LOAD_MARK = '﹣ \u0000';
 const MAX_ROUNDS = 64;
 
 type Outcome = 'found' | 'absent' | 'refused';
+type NamesFileWithMultilineScan = NamesFile & { readonly noMultilineChildren: () => boolean };
+
+function hasNoMultilineChildren(namesFile: NamesFile): namesFile is NamesFileWithMultilineScan {
+  return 'noMultilineChildren' in namesFile
+    && typeof namesFile.noMultilineChildren === 'function'
+    && namesFile.noMultilineChildren();
+}
 
 export interface FoldedLines {
   readonly lines: readonly string[];
@@ -100,6 +108,33 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
       break;
     }
     let refused = false;
+    const final = runs.blocks.at(-1);
+    if (final !== undefined) {
+      const before = foldSplitLabels(view, source, namesFile, { left: 0, spent: new Set(budget.spent) }, loads.size > 0);
+      const kinds = pointKinds(view, source, namesFile, runs.closers, covered, new Set([...loads, ...before.fileLoads]));
+      const relevance = final.framed ? context : {
+        ...context,
+        runs: {
+          ...runs,
+          blocks: runs.blocks.map((block, position) => position === runs.blocks.length - 1 ? { ...block, framed: true } : block),
+        },
+      };
+      const candidates = relevantSpans(relevance, kinds, before.loadLimits, true);
+      const pointCount = runs.points(0, lines.length);
+      const possiblePairs = pointCount * (pointCount - 1) / 2;
+      const candidateSearchExceedsBudget = candidates.length > budget.left
+        || (candidates.length > 0 && possiblePairs > budget.left);
+      const candidateWindow = candidateSearchExceedsBudget && aligned && candidates.length > 0
+        ? candidateSeparatorWindow(context, runs.blocks)
+        : undefined;
+      const clearWorkspace = candidateWindow !== undefined
+        && hasNoSeparators(lines, source.lines, candidateWindow[0], candidateWindow[1])
+        && hasNoMultilineChildren(namesFile);
+      const outcome = search(clearWorkspace ? [] : candidates.toSorted((left, right) =>
+        right[1] - right[0] - (left[1] - left[0]) || left[0] - right[0]));
+      if (outcome === 'found') continue;
+      refused = outcome === 'refused';
+    }
     if (runs.deficit.some(Boolean)) {
       const outcome = explain(runs.deficit);
       if (outcome === 'found') continue;
@@ -115,6 +150,58 @@ export function foldSplitFileLoads(lines: readonly string[], source: ReportLines
     fileLoads: new Set([...rest.fileLoads, ...loads]),
     loadLimits: unproven ? folded.map(() => Number.MAX_SAFE_INTEGER) : rest.loadLimits,
   };
+}
+
+function candidateSeparatorWindow(
+  context: ReturnType<typeof spanContext>,
+  blocks: ReturnType<typeof specRuns>['blocks'],
+): readonly [start: number, end: number] | undefined {
+  const final = blocks.at(-1);
+  if (final === undefined) return undefined;
+  let first = context.lines.length;
+  let last = -1;
+  for (let position = 0; position < blocks.length - 1; position += 1) {
+    const block = blocks[position];
+    if (block === undefined) continue;
+    for (let start = block.index - 1; start >= 0 && context.chars(start, block.end) <= MAX_SPAN_NAME_LENGTH; start -= 1) {
+      if (context.isStart(start)) first = Math.min(first, start);
+    }
+    for (let end = block.end + 1; end < final.index && context.chars(block.index, end) <= MAX_SPAN_NAME_LENGTH; end += 1) {
+      if (context.isEnd(end)) last = Math.max(last, end);
+    }
+  }
+  return first <= last ? [first, last] : undefined;
+}
+
+function hasNoSeparators(
+  lines: readonly string[],
+  rawLines: readonly string[],
+  start: number,
+  end: number,
+): boolean {
+  const separators = new Int32Array(end - start + 2);
+  for (let index = start; index <= end; index += 1) {
+    separators[index - start + 1] = (separators[index - start] ?? 0)
+      + Number(/[\\/]/.test(lines[index] ?? '') || /[\\/]/.test(rawLines[index] ?? ''));
+  }
+  return separators[end - start + 1] === 0;
+}
+
+function pointKinds(
+  view: readonly string[],
+  source: ReportLines,
+  namesFile: NamesFile,
+  closers: ReadonlySet<number>,
+  covered: readonly boolean[],
+  loads: ReadonlySet<number>,
+): (SpecPointKind | undefined)[] {
+  const last = specSummaryBlocks(view).at(-1)?.index ?? 0;
+  return view.map((line, index) => {
+    if (loads.has(index)) return 'load';
+    if (index >= last || covered[index] === true || closers.has(index) || !/^\s*✔ /.test(line)) return undefined;
+    const point = specPassingPoint(view, index, namesFile, source.lines[index] ?? '');
+    return point === 'test' ? 'test' : point === 'file-load' ? 'load' : undefined;
+  });
 }
 
 function lookUpShortRecords(lines: readonly string[], source: ReportLines, namesFile: NamesFile): void {
