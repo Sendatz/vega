@@ -29,8 +29,9 @@ function parseBundle(raw: string): { readonly receipt: unknown; readonly observa
   let value: unknown;
   try {
     value = JSON.parse(raw);
-  } catch {
-    throw new InvalidStoredEvidence('Stored receipt is malformed.');
+  } catch (error: unknown) {
+    if (error instanceof SyntaxError) throw new InvalidStoredEvidence('Stored receipt is malformed.');
+    throw error;
   }
   if (typeof value !== 'object' || value === null || !('receipt' in value)
     || !('observations' in value) || !Array.isArray(value.observations)) {

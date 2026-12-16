@@ -46,6 +46,21 @@ test('reload classifies malformed bundle JSON and shape', async (context) => {
   }
 });
 
+test('reload propagates unexpected receipt parsing errors unchanged', async (context) => {
+  const store = await freshStore(context);
+  await publishCandidateReceipt(store, input, [record]);
+  const storedEnvelope = await readFile(join(store.directory, 'receipt.json'), 'utf8');
+  const fault = new RangeError('Injected receipt parser failure.');
+  const parse = JSON.parse;
+  context.mock.method(JSON, 'parse', (...args: Parameters<typeof JSON.parse>): ReturnType<typeof JSON.parse> => {
+    const [text, reviver] = args;
+    if (text === storedEnvelope) throw fault;
+    return parse(text, reviver);
+  });
+
+  await assert.rejects(reloadCandidateReceipt(store.directory, input), (error: unknown) => error === fault);
+});
+
 test('reload classifies malformed nested baselines and wrong feature identity', async (context) => {
   const store = await freshStore(context);
   await publishCandidateReceipt(store, input, [record]);
