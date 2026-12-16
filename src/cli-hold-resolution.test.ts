@@ -28,6 +28,14 @@ test('parses explicit hold resolutions and preserves accepted values', () => {
     reason: 'ok',
     recheckRef: 'https://example.com/path?q=1',
   });
+  const benignQuery = 'https://example.com/path?tokenization=ok&author=docs#section=tokenization';
+  assert.equal(parseHoldResolution(['resolve-hold', id, '--by', 'alice', '--reason', 'ok', '--recheck-ref', benignQuery]).recheckRef, benignQuery);
+  for (const ref of [
+    'https://example.com/log/%70roof',
+    'https://example.com/log/%E6%A4%9C%E6%9F%BB',
+  ]) {
+    assert.equal(parseHoldResolution(['resolve-hold', id, '--by', 'alice', '--reason', 'ok', '--recheck-ref', ref]).recheckRef, ref);
+  }
 });
 
 test('rejects invalid actions, IDs, options, duplicates, and positional extras', () => {
@@ -73,8 +81,18 @@ test('rejects malformed and credential-bearing HTTPS evidence references', () =>
     'https://example.com/path?key=secret',
     'https://example.com/a b',
     'https://example.com/path%0A',
+    'https://example.com/%7F',
+    'https://example.com/%C2%85',
+    'https://example.com/%zz',
+    'https://example.com/%',
     'https://example.com/%2e%2e/secret',
     'https://example.com:443/path',
+    'https://127.0.0.1/path?token=secret',
+    'https://[::1]/path?access_token=secret',
+    'https://example.com/path?to%6Ben=secret',
+    'https://example.com/path?x=ok&token=secret',
+    'https://example.com/path?x=%0A',
+    'https://example.com/path#access_token=secret',
   ];
   for (const ref of invalidRefs) {
     assert.throws(() => parseHoldResolution(['resolve-hold', id, '--by', 'alice', '--reason', 'ok', '--recheck-ref', ref]));

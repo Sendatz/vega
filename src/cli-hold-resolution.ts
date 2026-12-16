@@ -8,6 +8,15 @@ const resolutionOptions = {
   cwd: { type: 'string' },
   json: { type: 'boolean' },
 } as const;
+const sensitiveReferenceKeys = new Set([
+  'token', 'accesstoken', 'refreshtoken', 'idtoken', 'secret', 'password', 'credential',
+  'credentials', 'auth', 'authorization', 'apikey', 'key', 'sig', 'signature', 'jwt', 'bearer',
+]);
+
+function sensitiveReferenceKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[-_]/gu, '');
+  return sensitiveReferenceKeys.has(normalized) || /(?:token|secret|password|credential|auth|apikey|signature|sig|jwt|bearer)$/u.test(normalized);
+}
 
 function parseResolutionTokens(tokens: readonly string[]) {
   return parseArgs({
@@ -75,7 +84,13 @@ function validOptionalValue(value: string | undefined): boolean {
 }
 
 function validEvidenceUrl(value: string): boolean {
-  if (/\s/u.test(value) || /%(?:0[0-9a-f]|1[0-9a-f]|[7-9][0-9a-f])/iu.test(value)) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    return false;
+  }
+  if (/[\s\u0000-\u001f\u007f-\u009f]/u.test(decoded)) return false;
   let url: URL;
   try {
     url = new URL(value);
@@ -86,12 +101,16 @@ function validEvidenceUrl(value: string): boolean {
   const authority = value.slice('https://'.length).split(/[/?#]/u, 1)[0];
   if (authority === undefined || authority.length === 0 || authority.includes('@')) return false;
   const hostname = url.hostname;
-  if (hostname.startsWith('[')) return /^\[[0-9a-f:]+\]$/iu.test(hostname);
-  if (/^[0-9.]+$/u.test(hostname)) return /^\d{1,3}(?:\.\d{1,3}){3}$/u.test(hostname) && hostname.split('.').every((part) => Number(part) <= 255);
-  if (hostname.length > 253 || hostname.includes('_')) return false;
-  if (!hostname.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu.test(label))) return false;
-  for (const key of url.searchParams.keys()) {
-    if (/(?:token|secret|password|credential|auth|api[-_]?key|^(?:key|sig(?:nature)?|jwt|bearer)$)/iu.test(key)) return false;
+  let validHost: boolean;
+  if (hostname.startsWith('[')) {
+    validHost = /^\[[0-9a-f:]+\]$/iu.test(hostname);
+  } else if (/^[0-9.]+$/u.test(hostname)) {
+    validHost = /^\d{1,3}(?:\.\d{1,3}){3}$/u.test(hostname) && hostname.split('.').every((part) => Number(part) <= 255);
+  } else {
+    validHost = hostname.length <= 253 && !hostname.includes('_') && hostname.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu.test(label));
   }
-  return true;
+  if (!validHost) return false;
+  if ([...url.searchParams.keys()].some(sensitiveReferenceKey)) return false;
+  const fragment = decodeURIComponent(url.hash.slice(1));
+  return ![...new URLSearchParams(fragment).keys()].some(sensitiveReferenceKey);
 }
