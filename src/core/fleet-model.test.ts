@@ -71,8 +71,36 @@ test('an old alias survives replays and updates that do not specify a model', ()
   assert.equal(upsertFleetItem(store, { ...stored, title: 'Renamed' }).items[0]?.ownerModel, 'sonnet');
   assert.equal(transitionFleetStage(store, 'one', { stage: 'build' }), store);
   assert.equal(transitionFleetStage(store, 'one', { stage: 'verify' }).items[0]?.ownerModel, 'sonnet');
-  assert.partialDeepStrictEqual(
-    transitionFleetStage(store, 'one', { stage: 'build', ownerId: 'second' }).items[0],
-    { ownerId: 'second', ownerModel: 'sonnet' },
-  );
+  assert.equal(transitionFleetStage(store, 'one', { stage: 'build', ownerId: 'one' }), store);
+});
+
+for (const ownerModel of ['sonnet', 'codex', 'claude-sonnet-5-5']) {
+  test(`a transition to a new owner without a model does not inherit ${ownerModel}`, () => {
+    const store = fleet(item('one', { ownerId: 'alice', ownerModel, estimatedCostUsd: 2 }));
+    const next = transitionFleetStage(store, 'one', { stage: 'build', ownerId: 'bob', estimatedCostUsd: 3 });
+    const replaced = next.items[0];
+    assert.equal(replaced?.ownerId, 'bob');
+    assert.equal(Object.hasOwn(replaced ?? {}, 'ownerModel'), false);
+    assert.deepEqual(replaced?.costHistory?.map(({ model, estimatedCostUsd }) => [model, estimatedCostUsd]), [
+      [ownerModel, 2], [undefined, 3],
+    ]);
+    assert.equal(Object.hasOwn(replaced?.costHistory?.at(-1) ?? {}, 'model'), false);
+    assert.equal(transitionFleetStage(next, 'one', { stage: 'build', ownerId: 'bob', estimatedCostUsd: 3 }), next);
+  });
+}
+
+test('a transition to a new owner keeps recorded history and accepts an explicit model', () => {
+  const costHistory = [{
+    role: 'owner' as const, runId: 'first', durationMs: 0, attempts: 1, model: 'sonnet', estimatedCostUsd: 2,
+  }];
+  const store = fleet(item('one', { ownerId: 'alice', ownerModel: 'sonnet', estimatedCostUsd: 2, costHistory }));
+  const unknown = transitionFleetStage(store, 'one', { stage: 'build', ownerId: 'bob', estimatedCostUsd: 3 }).items[0];
+  assert.deepEqual(unknown?.costHistory?.[0], costHistory[0]);
+  assert.equal(unknown?.ownerModel, undefined);
+  assert.equal(unknown?.costHistory?.at(-1)?.model, undefined);
+  const explicit = transitionFleetStage(
+    store, 'one', { stage: 'build', ownerId: 'bob', ownerModel: 'gpt-5.2', estimatedCostUsd: 3 },
+  ).items[0];
+  assert.equal(explicit?.ownerModel, 'gpt-5.2');
+  assert.equal(explicit?.costHistory?.at(-1)?.model, 'gpt-5.2');
 });

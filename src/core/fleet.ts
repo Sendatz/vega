@@ -200,6 +200,10 @@ export function transitionFleetStage(
   const { stopReason: previousStopReason, ...current } = item;
   const { stopReason, nonBugWork, lastPushedSha, runId: _runId, ...changes } = update;
   let next = applyPushUpdate({ ...current, ...changes }, lastPushedSha, nowIso);
+  if (next.ownerId !== item.ownerId && update.ownerModel === undefined) {
+    const { ownerModel: _previousOwnerModel, ...unknownModel } = next;
+    next = unknownModel;
+  }
   if (next.stage === 'merged') {
     if (current.stage !== 'verify' && current.stage !== 'land' && current.stage !== 'merged') {
       throw new Error(`Fleet item ${id} cannot merge from ${current.stage}`);
