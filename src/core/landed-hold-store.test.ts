@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -28,6 +30,12 @@ async function diskIds(dir: string): Promise<string[]> {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
     throw error;
   }
+}
+
+function holdId(value: AutomationIncident): string {
+  return createHash('sha256').update(JSON.stringify([
+    value.featureId, value.revision, value.reason, value.policyDigest,
+  ])).digest('hex');
 }
 
 test('an empty plan verifies the store without creating it', async (t) => {
@@ -100,6 +108,53 @@ test('resolved replay is reported without restoring the hold', async (t) => {
   assert.deepEqual(await listAutomationHolds(dir), result.holds);
   assert.deepEqual((await readdir(join(dir, 'resolutions'))), [`${original.id}.json`]);
   assert.deepEqual((await diskIds(dir)).sort(), [original.id, result.holds[0]?.id].map((id) => `${id}.json`).sort());
+});
+
+test('corrupt hold contents that mention resolution are not reported as resolved', async (t) => {
+  const dir = await store(t);
+  await mkdir(join(dir, 'holds'), { recursive: true });
+  await writeFile(join(dir, 'holds', `${holdId(incident)}.json`), 'Automation hold already resolved');
+  const result = await recordLandedHolds(dir, [incident]);
+  assert.deepEqual(result, {
+    holds: [], holdErrors: ['Hold 1 could not be recorded.', 'Active holds could not be verified.'],
+  });
+  assert.deepEqual(await diskIds(dir), [`${holdId(incident)}.json`]);
+});
+
+test('a filesystem error path that mentions resolution is not reported as resolved', async (t) => {
+  const parent = await store(t);
+  const dir = join(parent, 'already resolved');
+  await mkdir(parent, { recursive: true });
+  await writeFile(dir, 'not a directory');
+  const result = await recordLandedHolds(dir, [incident]);
+  assert.deepEqual(result, {
+    holds: [], holdErrors: ['Hold 1 could not be recorded.', 'Active holds could not be verified.'],
+  });
+  assert.equal(await readFile(dir, 'utf8'), 'not a directory');
+});
+
+test('a retry success keeps the first planned occurrence order', async (t) => {
+  const dir = await store(t);
+  const first = incident;
+  const middle = { ...incident, featureId: 'search' };
+  const original = fsPromises.link as (...args: unknown[]) => Promise<unknown>;
+  let shouldFail = true;
+  const mocked = t.mock.method(fsPromises, 'link', (async (...args: unknown[]) => {
+    if (shouldFail && String(args[1]).endsWith(`${holdId(first)}.json`)) {
+      shouldFail = false;
+      throw Object.assign(new Error('temporary publication failure'), { code: 'EIO' });
+    }
+    return original(...args);
+  }) as typeof fsPromises.link);
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const result = await recordLandedHolds(dir, [first, middle, first]);
+  assert.deepEqual(result.holds.map((hold) => hold.featureId), ['checkout', 'search']);
+  assert.deepEqual(result.holdErrors, ['Hold 1 could not be recorded.']);
+  assert.deepEqual((await diskIds(dir)).sort(), [`${holdId(first)}.json`, `${holdId(middle)}.json`].sort());
 });
 
 test('wildcard and release holds remain distinct active records', async (t) => {
