@@ -172,7 +172,7 @@ test('plan-next stdin probe detects a valid request reading stdin', (t) => {
   const result = stdinProbe(['task', 'plan-next', '--json'], JSON.stringify(snapshot()));
   assert.notEqual(result.code, 0);
   assert.equal(result.stdout, '');
-  assert.match(result.stderr, /PLAN_NEXT_STDIN_PROBE_FIRED/);
+  assert.equal(result.stderr, 'svega: PLAN_NEXT_STDIN_PROBE_FIRED\n');
 });
 
 test('plan-next preserves waiting and held states and carries notification receipts forward', (t) => {
