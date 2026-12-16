@@ -12,8 +12,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isDnsHost(host: string): boolean {
-  return host.length <= 253 && host.split('.').every(label =>
-    label.length > 0 && label.length <= 63 && /^[a-z\d](?:[a-z\d-]*[a-z\d])?$/i.test(label));
+  if (host.length > 253 || !host.split('.').every(label =>
+    label.length > 0 && label.length <= 63 && /^[a-z\d](?:[a-z\d-]*[a-z\d])?$/i.test(label))) return false;
+  const labels = host.split('.');
+  const topLevelLabel = labels.at(-1);
+  if (topLevelLabel === undefined || /^\d+$/.test(topLevelLabel)) return false;
+  try {
+    const normalizedHost = new URL(`http://${host}`).hostname;
+    return !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(normalizedHost);
+  } catch {
+    return false;
+  }
 }
 
 function isAccountLogin(login: string): boolean {

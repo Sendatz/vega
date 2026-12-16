@@ -55,6 +55,21 @@ test('accepts enterprise HTTPS and SSH remote forms', async () => {
   }
 });
 
+test('accepts DNS labels containing digits and a valid non-default HTTPS port', async () => {
+  const remotes: Array<[string, string]> = [
+    ['https://123.github.example:8443/acme/widget', '123.github.example:8443'],
+    ['git@gh1.example:acme/widget', 'gh1.example'],
+  ];
+  for (const [remote, authority] of remotes) {
+    const calls: string[][] = [];
+    await assertHoldOperator(remote, 'alice', async (...args: string[]) => {
+      calls.push(args);
+      return payload();
+    });
+    assert.equal(calls[0]?.[3], authority);
+  }
+});
+
 test('normalizes the default HTTPS port', async () => {
   const calls: string[][] = [];
   await assertHoldOperator('https://ghe.example.com:443/acme/widget', 'alice', async (...args: string[]) => {
@@ -119,6 +134,23 @@ test('rejects malformed remotes and operators before invoking gh', async () => {
   for (const operator of ['', '-alice', 'alice!', 'alice with spaces', 'a'.repeat(40), 'alice--bob']) {
     await assert.rejects(assertHoldOperator('https://github.com/acme/widget', operator, gh), { message: 'Hold operator verification failed' });
   }
+  assert.equal(calls, 0);
+});
+
+test('rejects IPv4 literal and numeric host forms before invoking gh', async () => {
+  const remotes = [
+    'https://192.0.2.4/acme/widget',
+    'git@192.0.2.4:acme/widget',
+    'ssh://git@192.0.2.4/acme/widget',
+    'https://192.0.2/acme/widget',
+    'https://3232235777/acme/widget',
+    'https://0300.0000.0002.0004/acme/widget',
+    'https://0xc0.0x00.0x02.0x04/acme/widget',
+    'https://acme.123/widget/repo',
+  ];
+  let calls = 0;
+  const gh = async () => { calls += 1; return payload(); };
+  for (const remote of remotes) await assert.rejects(assertHoldOperator(remote, 'alice', gh), { message: 'Hold operator verification failed' });
   assert.equal(calls, 0);
 });
 
