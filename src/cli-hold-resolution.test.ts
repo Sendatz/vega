@@ -30,6 +30,8 @@ test('parses explicit hold resolutions and preserves accepted values', () => {
   });
   const benignQuery = 'https://example.com/path?tokenization=ok&author=docs#section=tokenization';
   assert.equal(parseHoldResolution(['resolve-hold', id, '--by', 'alice', '--reason', 'ok', '--recheck-ref', benignQuery]).recheckRef, benignQuery);
+  const signatureAnchor = 'https://evidence.example.test/log#signature';
+  assert.equal(parseHoldResolution(['resolve-hold', id, '--by', 'alice', '--reason', 'ok', '--recheck-ref', signatureAnchor]).recheckRef, signatureAnchor);
   for (const ref of [
     'https://example.com/log/%70roof',
     'https://example.com/log/%E6%A4%9C%E6%9F%BB',
@@ -45,6 +47,9 @@ test('rejects invalid actions, IDs, options, duplicates, and positional extras',
     ['resolve-hold', 'a'.repeat(63), ...valid.slice(2)],
     ['resolve-hold', '0'.repeat(64), ...valid.slice(2)],
     ['resolve-hold', 'A'.repeat(64), ...valid.slice(2)],
+    ['resolve-hold', new String(id), ...valid.slice(2)] as unknown as string[],
+    ['resolve-hold', [id], ...valid.slice(2)] as unknown as string[],
+    ['resolve-hold', { toString: () => id }, ...valid.slice(2)] as unknown as string[],
     ['close-hold', id, ...valid.slice(2)],
     ['resolve-hold', id, id, ...valid.slice(2)],
     ['resolve-hold', id, ...valid.slice(2), 'extra'],
@@ -93,6 +98,7 @@ test('rejects malformed and credential-bearing HTTPS evidence references', () =>
     'https://example.com/path?x=ok&token=secret',
     'https://example.com/path?x=%0A',
     'https://example.com/path#access_token=secret',
+    'https://example.com/log#signature=SYNTHETIC_REF',
   ];
   for (const ref of invalidRefs) {
     assert.throws(() => parseHoldResolution(['resolve-hold', id, '--by', 'alice', '--reason', 'ok', '--recheck-ref', ref]));

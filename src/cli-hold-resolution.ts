@@ -34,7 +34,7 @@ export function parseHoldResolution(tokens: readonly string[]): {
   readonly reason: string;
   readonly recheckRef: string;
 } {
-  if (tokens.some((token) => /[\u0000-\u001f\u007f-\u009f]/u.test(token))) {
+  if (tokens.some((token) => typeof token !== 'string' || /[\u0000-\u001f\u007f-\u009f]/u.test(token))) {
     throw new Error('Invalid hold resolution arguments');
   }
   let parsed: ReturnType<typeof parseResolutionTokens>;
@@ -112,5 +112,5 @@ function validEvidenceUrl(value: string): boolean {
   if (!validHost) return false;
   if ([...url.searchParams.keys()].some(sensitiveReferenceKey)) return false;
   const fragment = decodeURIComponent(url.hash.slice(1));
-  return ![...new URLSearchParams(fragment).keys()].some(sensitiveReferenceKey);
+  return !fragment.includes('=') || ![...new URLSearchParams(fragment).keys()].some(sensitiveReferenceKey);
 }
