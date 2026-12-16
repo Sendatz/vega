@@ -66,3 +66,26 @@ test('classifyTaskModel keeps concrete neighbors of rejected names', () => {
     assert.deepEqual(classifyTaskModel(id), { kind: 'specified', id }, id);
   }
 });
+
+test('classifyTaskModel ignores fast, effort and cli qualifiers when naming a family', () => {
+  const rejected = [
+    'sonnet-xhigh-fast', 'claude-sonnet-fast', 'vendor/codex-fast', 'codex-fast-high',
+    'SONNET_FAST', 'claude.opus.fast', 'gpt:fast', 'gemini+fast+max', 'codex-cli-fast',
+    'codex-fast-cli', 'sonnet-fast-fast', 'opus:high_fast',
+    'latest-fast', 'default-high', 'codex-auto', 'gpt-6-latest-fast',
+  ];
+  for (const value of rejected) {
+    assert.deepEqual(classifyTaskModel(value), { kind: 'ambiguous' }, value);
+  }
+});
+
+test('classifyTaskModel preserves specific model IDs that carry fast or effort', () => {
+  const kept = [
+    'claude-sonnet-5-5-fast', 'Vendor/Claude-Opus-5-5-xhigh-fast', 'a/b/gpt-6-luna:fast',
+    'swe-2-1-fast', 'grok-4_fast_high', 'vendor/codex-mini-fast', 'vendor-large-fast',
+  ];
+  for (const id of kept) {
+    assert.deepEqual(classifyTaskModel(id), { kind: 'specified', id }, id);
+    assert.equal(requireTaskModelId(id), id);
+  }
+});

@@ -4,7 +4,7 @@ export type TaskModel = Readonly<
 
 const ID_COMPONENT = /^[a-z0-9]+(?:[._:+-][a-z0-9]+)*$/i;
 const IMPLICIT_SELECTORS = new Set(['auto', 'default', 'unknown', 'latest']);
-const QUALIFIER_SUFFIX = /-(?:cli|minimal|low|medium|high|xhigh|max)$/;
+const QUALIFIER_SUFFIX = /-(?:cli|fast|minimal|low|medium|high|xhigh|max)$/;
 const GENERIC_NAMES = new Set([
   'codex', 'claude', 'claude-code', 'devin', 'copilot', 'github-copilot', 'cursor', 'cursor-agent',
   'sonnet', 'opus', 'haiku', 'claude-sonnet', 'claude-opus', 'claude-haiku', 'gpt', 'gemini',
