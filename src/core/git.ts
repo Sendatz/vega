@@ -21,6 +21,15 @@ const failedRead = 'fatal: failed to read ';
 const failedReadStart = /(?<![^\n])fatal: failed to read /g;
 const diagnosticInPath = /\n(?:fatal|error|warning|hint): /;
 const unfinishedCommondirPath = /(?:^|\/)worktrees\/[^/]+\/commondir$/;
+const missingLockedRead = /^fatal: failed to read '(.+)\/worktrees\/([^/]+)\/locked': No such file or directory\n$/;
+
+function readsMissingWorktreeLock(stderr: string): boolean {
+  const match = missingLockedRead.exec(stderr);
+  const commonDirectory = match?.[1];
+  const worktreeId = match?.[2];
+  return (commonDirectory === '.git' || commonDirectory?.startsWith('/') === true)
+    && worktreeId !== undefined && worktreeId !== '.' && worktreeId !== '..';
+}
 
 function isDirectory(path: string): Promise<boolean> {
   return lstat(path).then((stats) => stats.isDirectory(), () => false);
@@ -46,7 +55,8 @@ async function readsUnfinishedCommondir(cwd: string, stderr: string): Promise<bo
 
 async function isUnfinishedWorktreeRead(cwd: string, error: unknown): Promise<boolean> {
   return error instanceof Error && 'code' in error && error.code === 128
-    && 'stderr' in error && typeof error.stderr === 'string' && readsUnfinishedCommondir(cwd, error.stderr);
+    && 'stderr' in error && typeof error.stderr === 'string'
+    && (readsMissingWorktreeLock(error.stderr) || await readsUnfinishedCommondir(cwd, error.stderr));
 }
 
 export async function execGit(cwd: string, callerArgs: readonly string[]): Promise<string> {
