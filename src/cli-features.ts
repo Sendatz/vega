@@ -1,20 +1,23 @@
 import type { FeatureReviewInput } from './cli-feature-current.js';
 import { currentFeatureReview } from './cli-feature-current.js';
+import { candidateVerdict } from './core/candidate-verdict.js';
+import { decideReviewedCandidate } from './cli-feature-decision.js';
 import { assertReviewedFeaturePatch, type ReviewedFeaturePatch } from './cli-feature-patch.js';
 import { verifierCredentials } from './cli-feature-reviewer.js';
 import { unattendedDeployment, unattendedDigest } from './cli-feature-settings.js';
-import type { VerdictRecord } from './types.js';
+import { assessPatchRisk } from './cli-patch-risk.js';
+import type { ResolvedPolicySet, VerdictRecord } from './types.js';
 import { testedTreeChanged } from './runners/feature-tree-state.js';
-import { issueVerifiedCandidate, type VerifiedCandidateOptions, type VerifiedCandidateResult } from './runners/verified-candidate.js';
+import { checkVerifiedCandidate, issueVerifiedCandidate, type VerifiedCandidateOptions, type VerifiedCandidateResult } from './runners/verified-candidate.js';
 
 export type IssueRequest = FeatureReviewInput & { readonly cacheRoot: string; readonly trunkSha: string };
 
 export type FeaturePatch = ReviewedFeaturePatch & Pick<VerifiedCandidateOptions, 'featureMap' | 'drivers' | 'isTrusted'>;
 
-export async function issueReviewedCandidate(
+async function prepareReviewedCandidate<TPatch extends FeaturePatch>(
   input: IssueRequest,
-  loadPatch: (record: VerdictRecord) => Promise<FeaturePatch>,
-): Promise<VerifiedCandidateResult> {
+  loadPatch: (record: VerdictRecord) => Promise<TPatch>,
+): Promise<{ readonly deployment: ReturnType<typeof unattendedDeployment>; readonly options: VerifiedCandidateOptions; readonly patch: TPatch }> {
   const credentials = verifierCredentials(input.env);
   const deployment = unattendedDeployment(input.env, credentials.roster);
   const review = await currentFeatureReview(input);
@@ -26,11 +29,39 @@ export async function issueReviewedCandidate(
   if (await testedTreeChanged(input.repoRoot, input.headSha)) {
     throw new Error('The repository root must remain a clean checkout at the expected head before candidate issuance.');
   }
-  return issueVerifiedCandidate({
+  const options: VerifiedCandidateOptions = {
     repoRoot: input.repoRoot, cacheRoot: input.cacheRoot, baseSha: patch.baseSha,
     headSha: input.headSha, trunkSha: input.trunkSha,
     ownerId: review.record.ownerId, verifierId: review.record.verifierId, signingKey: credentials.signingKey,
     policyDigest: unattendedDigest(deployment, patch.policyHash), featureMap: patch.featureMap,
     drivers: patch.drivers, isTrusted: patch.isTrusted, bug: review.bug,
+  };
+  return { deployment, options, patch };
+}
+
+export async function issueReviewedCandidate(
+  input: IssueRequest,
+  loadPatch: (record: VerdictRecord) => Promise<FeaturePatch>,
+): Promise<VerifiedCandidateResult> {
+  const prepared = await prepareReviewedCandidate(input, loadPatch);
+  return issueVerifiedCandidate(prepared.options);
+}
+
+export async function checkReviewedCandidate(
+  input: Omit<IssueRequest, 'caller'> & { readonly holdDir: string },
+  loadPatch: (record: VerdictRecord) => Promise<FeaturePatch & { readonly protectedPaths: ResolvedPolicySet['protectedPaths'] }>,
+): Promise<VerifiedCandidateResult & {
+  readonly risk: Awaited<ReturnType<typeof assessPatchRisk>>;
+  readonly eligible: boolean;
+}> {
+  const record = candidateVerdict(input.records, input.items, input.prNumber, input.headSha);
+  if (record === undefined) throw new Error('No unambiguous current review candidate exists.');
+  const prepared = await prepareReviewedCandidate({ ...input, caller: record.verifierId.trim() }, loadPatch);
+  const verification = await checkVerifiedCandidate(prepared.options, 'throw');
+  const risk = await assessPatchRisk({
+    worktreeRoot: input.repoRoot, baseSha: prepared.patch.baseSha, headSha: prepared.patch.headSha,
+    gateLoosening: prepared.patch.gateLoosening, protectedPaths: prepared.patch.protectedPaths,
   });
+  const decision = await decideReviewedCandidate({ deployment: prepared.deployment, holdDir: input.holdDir, risk, verification });
+  return { ...verification, risk, eligible: decision.eligible, reasons: [...verification.reasons, ...decision.reasons] };
 }

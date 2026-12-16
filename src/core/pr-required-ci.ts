@@ -1,5 +1,5 @@
 import type { RequiredCiVerdict } from './required-ci.js';
-import { readRequiredCi, type RequiredCiExecutor } from './read-required-ci.js';
+import { readLandingPolicy, type LandingPolicy, type RequiredCiExecutor } from './read-required-ci.js';
 
 export interface ReadPrRequiredCiInput {
   readonly repoRoot: string;
@@ -92,13 +92,17 @@ function targetExecutor(executor: RequiredCiExecutor, host: string | undefined):
 }
 
 export async function readTargetRequiredCi(input: ReadTargetRequiredCiInput): Promise<RequiredCiVerdict> {
+  return (await readTargetLandingPolicy(input)).ci;
+}
+
+export async function readTargetLandingPolicy(input: ReadTargetRequiredCiInput): Promise<LandingPolicy> {
   const nameWithOwner = parseNameWithOwner(input.nameWithOwner);
   if (nameWithOwner === undefined || !isCommitSha(input.headSha) || !isCommitSha(input.trunkSha)) {
-    return unreadable(INVALID_IDENTITY);
+    return { ci: unreadable(INVALID_IDENTITY), queue: 'unknown' };
   }
   const repository = parseRepository({ nameWithOwner, url: input.url });
-  if (repository === undefined) return unreadable(INVALID_REPOSITORY);
-  return readRequiredCi({
+  if (repository === undefined) return { ci: unreadable(INVALID_REPOSITORY), queue: 'unknown' };
+  return readLandingPolicy({
     repoRoot: input.repoRoot,
     nameWithOwner,
     branch: input.branch,

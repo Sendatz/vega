@@ -1,21 +1,7 @@
-import type { GateReport, RatchetedCheckResult } from '../types.js';
+import type { ExceptionBinding, ExceptionTarget, GateReport, RatchetedCheckResult } from '../types.js';
 import { computeConfigHash } from './trust.js';
 
-export interface ExceptionBinding {
-  readonly taskId: string;
-  readonly ownerId: string;
-  readonly baseSha: string;
-  readonly headSha: string;
-  readonly treeSha: string;
-  readonly policyHash: string;
-}
-
-export interface ExceptionTarget extends ExceptionBinding {
-  readonly ruleId: 'ts/no-non-null-assertion';
-  readonly file: string;
-  readonly line: number;
-  readonly column: number;
-}
+export type { ExceptionBinding, ExceptionTarget } from '../types.js';
 
 const TARGET_KEYS: readonly (keyof ExceptionTarget)[] = [
   'taskId', 'ownerId', 'baseSha', 'headSha', 'treeSha', 'policyHash', 'ruleId', 'file', 'line', 'column',

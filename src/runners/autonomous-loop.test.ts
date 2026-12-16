@@ -807,7 +807,8 @@ test('gates and commits same-size changes even when Git stat metadata matches th
 test('cleans up a wide parallel dispatch after its gates finish together', { timeout: 5000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const jobs = Array.from({ length: 12 }, (_, index) => ({ id: `parallel-${index}`, role: 'implement' }));
-  let gateCount = 0;
+  const requestedJobIds = jobs.map(({ id }) => id);
+  const gateJobIds: string[] = [];
   let release: (() => void) | undefined;
   const allGates = new Promise<void>((resolve) => { release = resolve; });
   const fallback = setTimeout(() => release?.(), 1000);
@@ -815,28 +816,54 @@ test('cleans up a wide parallel dispatch after its gates finish together', { tim
   const report = await dispatchAgentJobs({
     repoRoot, cacheRoot, routing, jobs, parallel: true,
     executor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
-    gateVerifier: async () => {
-      gateCount++;
-      if (gateCount === jobs.length) release?.();
+    gateVerifier: async ({ jobId }) => {
+      gateJobIds.push(jobId);
+      if (gateJobIds.length === jobs.length) release?.();
       await allGates;
       return { passed: true };
     },
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs.filter(({ status }) => status !== 'pass')));
+  assert.equal(gateJobIds.length, jobs.length);
+  assert.equal(new Set(gateJobIds).size, jobs.length);
+  assert.deepEqual([...gateJobIds].sort(), [...requestedJobIds].sort());
+  const dispatchOutcomes = report.jobs.map(({ jobId, status }) => ({ jobId, status })).sort((left, right) => left.jobId.localeCompare(right.jobId));
+  assert.equal(new Set(report.jobs.map(({ jobId }) => jobId)).size, jobs.length);
+  assert.deepEqual(dispatchOutcomes, [...requestedJobIds].map((jobId) => ({ jobId, status: 'pass' }))
+    .sort((left, right) => left.jobId.localeCompare(right.jobId)));
   assert.equal(await execGit(repoRoot, ['branch', '--list', 'svega/dispatch/*']), '');
 });
 
 test('allows independent native sessions to finalize jobs concurrently', { timeout: 10000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const jobs = Array.from({ length: 12 }, (_, index) => ({ id: `native-${index}`, role: 'implement' }));
+  const requestedJobIds = jobs.map(({ id }) => id);
   const run = await prepareMission({ repoRoot, cacheRoot, routing, jobs, executionMode: 'orchestrator-native' });
+  const preparedJobIds = run.jobs.map(({ jobId }) => jobId);
+  assert.equal(preparedJobIds.length, jobs.length);
+  assert.equal(new Set(preparedJobIds).size, jobs.length);
+  assert.deepEqual([...preparedJobIds].sort(), [...requestedJobIds].sort());
   const results = await Promise.allSettled(run.jobs.map(({ jobId }) => finalizeMissionJob({
     runId: run.runId, cacheRoot, jobId, verdict: 'reject', summary: 'Reviewed',
   })));
+  const fulfilled = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
   const failures = results.flatMap((result) => result.status === 'rejected' ? [String(result.reason)] : []);
   assert.deepEqual(failures, []);
+  assert.equal(fulfilled.length, jobs.length);
+  assert.equal(new Set(fulfilled.map(({ jobId }) => jobId)).size, jobs.length);
+  assert.deepEqual(fulfilled.map(({ runId, jobId, verdict }) => ({ runId, jobId, verdict }))
+    .sort((left, right) => left.jobId.localeCompare(right.jobId)),
+  [...requestedJobIds].map((jobId) => ({ runId: run.runId, jobId, verdict: 'reject' }))
+    .sort((left, right) => left.jobId.localeCompare(right.jobId)));
   assert.equal(await execGit(repoRoot, ['branch', '--list', 'svega/mission/*']), '');
-  assert.equal((await readOutcomeTrail(join(cacheRoot, 'runs', run.runId, 'outcomes'))).length, jobs.length);
+  for (const { worktreePath } of run.jobs) await assert.rejects(realpath(worktreePath), { code: 'ENOENT' });
+  const outcomes = await readOutcomeTrail(join(cacheRoot, 'runs', run.runId, 'outcomes'));
+  assert.equal(outcomes.length, jobs.length);
+  assert.equal(new Set(outcomes.map(({ jobId }) => jobId)).size, jobs.length);
+  assert.deepEqual(outcomes.map(({ runId, jobId, status }) => ({ runId, jobId, status }))
+    .sort((left, right) => left.jobId.localeCompare(right.jobId)),
+  [...requestedJobIds].map((jobId) => ({ runId: run.runId, jobId, status: 'failed' }))
+    .sort((left, right) => left.jobId.localeCompare(right.jobId)));
 });
 
 test('default agent dispatcher strips receipt signing keys from child environments', async (t) => {

@@ -1,15 +1,30 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { VerdictRecord, WorkItem } from './types.js';
+import type { ResolvedPolicySet, VerdictRecord, WorkItem } from './types.js';
 import { computeDeltaFingerprint, computeGitPatchId, computeVerdictReceiptDigest, signReceiptDigest } from './core/verdict-ledger.js';
 import { unattendedDeployment, unattendedDigest } from './cli-feature-settings.js';
-import { checkVerifiedCandidate } from './runners/verified-candidate.js';
+import { recordAutomationHold } from './core/automation-hold.js';
+import { checkVerifiedCandidate, type VerifiedCandidateResult } from './runners/verified-candidate.js';
+import type { LandingRiskVerdict } from './core/risk-policy.js';
 import { fixture, signingKey, spawns, untrusted, type Driver, type Feature } from './runners/verified-candidate.test.fixture.js';
 import { issueReviewedCandidate, type FeaturePatch, type IssueRequest } from './cli-features.js';
+
+type ReviewedReload = (input: Omit<IssueRequest, 'caller'> & { readonly holdDir: string }, loadPatch: (
+  record: VerdictRecord,
+) => Promise<FeaturePatch & { readonly protectedPaths: ResolvedPolicySet['protectedPaths'] }>) => Promise<
+  VerifiedCandidateResult & { readonly risk: LandingRiskVerdict; readonly eligible: boolean }
+>;
+
+async function reviewedCandidateChecker(): Promise<ReviewedReload> {
+  const features = await import('./cli-features.js');
+  const check = Reflect.get(features, 'checkReviewedCandidate');
+  assert.equal(typeof check, 'function', 'checkReviewedCandidate is not exported');
+  return check as ReviewedReload;
+}
 
 const reviewer = 'Reviewer';
 const prNumber = 599;
@@ -59,6 +74,11 @@ function request(options: Awaited<ReturnType<typeof fixture>>['options'], record
     },
     prNumber, caller: reviewer, headSha: options.headSha, records: [record], items,
   };
+}
+
+function reloadRequest(input: IssueRequest, holdDir: string): Omit<IssueRequest, 'caller'> & { readonly holdDir: string } {
+  const { repoRoot, env, prNumber, headSha, records, items, cacheRoot, trunkSha } = input;
+  return { repoRoot, env, prNumber, headSha, records, items, cacheRoot, trunkSha, holdDir };
 }
 
 async function patchFor(options: Awaited<ReturnType<typeof fixture>>['options'], record: VerdictRecord): Promise<FeaturePatch> {
@@ -184,6 +204,99 @@ test('issues a reviewed work candidate through its actual driver and reloads the
   assert.deepEqual(await checkVerifiedCandidate({ ...options, ownerId: record.ownerId, verifierId: record.verifierId, signingKey, policyDigest }), result);
   assert.equal((await spawns(value.spawnLog)).length, beforeReload.length);
   assert.equal((await spawns(value.spawnLog)).length, 1);
+});
+
+test('reloads signed reviewed evidence into a low-risk decision without another driver launch', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  const value = await fixture({ 'src/app.txt': 'fixed\n', 'src/app.test.ts': "import './app.js';\n" });
+  await checkout(value.root, 'reviewed-topic');
+  const options = value.options;
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record);
+  const issued = await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  assert.equal(issued.valid, true, issued.reasons.join('\n'));
+  const beforeReload = await spawns(value.spawnLog);
+  const result = await checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')),
+    async (selected) => ({ ...(await patchFor(options, selected)), protectedPaths: [] }));
+  assert.equal(result.valid, true, result.reasons.join('\n'));
+  assert.equal(result.risk.tier, 'low');
+  assert.equal(result.eligible, true, result.reasons.join('\n'));
+  assert.deepEqual(result.reasons, []);
+  assert.equal((await spawns(value.spawnLog)).length, beforeReload.length);
+  assert.equal((await spawns(value.spawnLog)).length, 1);
+
+  const protectedResult = await checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')),
+    async (selected) => ({ ...(await patchFor(options, selected)), protectedPaths: [{
+    id: 'app-source', pattern: 'src/app.txt', matchMode: 'exact', reason: 'Source changes need a review.',
+    suggestedCommand: 'review', enforce: 'default', origin: { packId: 'fixture', scope: 'repo' },
+  }] }));
+  assert.equal(protectedResult.valid, true);
+  assert.equal(protectedResult.risk.tier, 'high');
+  assert.equal(protectedResult.eligible, false);
+  assert.ok(protectedResult.reasons.includes('risk-not-low'));
+  assert.equal((await spawns(value.spawnLog)).length, beforeReload.length);
+});
+
+test('reviewed candidate reload denies missing evidence and honors a matching feature hold', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  const value = await fixture({ 'src/app.txt': 'fixed\n', 'src/app.test.ts': "import './app.js';\n" });
+  await checkout(value.root, 'reviewed-topic');
+  const options = value.options;
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record);
+  const holdDir = join(value.parent, 'holds');
+  const denied = await checkReviewedCandidate(reloadRequest(input, holdDir), async (selected) => ({
+    ...(await patchFor(options, selected)), protectedPaths: [],
+  }));
+  assert.equal(denied.valid, false);
+  assert.equal(denied.eligible, false);
+  assert.equal(await hasReceipt(options), false);
+  assert.equal((await spawns(value.spawnLog)).length, 0);
+
+  await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  const deployment = unattendedDeployment(input.env, [reviewer]);
+  await recordAutomationHold(holdDir, {
+    revision: options.headSha, policyDigest: unattendedDigest(deployment, 'policy-599'), featureId: 'app', reason: 'ci',
+  });
+  const held = await checkReviewedCandidate(reloadRequest(input, holdDir), async (selected) => ({
+    ...(await patchFor(options, selected)), protectedPaths: [],
+  }));
+  assert.equal(held.valid, true);
+  assert.equal(held.eligible, false);
+  assert.deepEqual(held.reasons, ['feature-held']);
+  assert.equal((await spawns(value.spawnLog)).length, 1);
+});
+
+test('reviewed candidate reload throws on dirty or ambiguous reviews before loading and propagates loader failures', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  const value = await fixture();
+  await checkout(value.root, 'reviewed-topic');
+  const options = value.options;
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record);
+  let loads = 0;
+  const load = async (selected: VerdictRecord) => {
+    loads += 1;
+    return { ...(await patchFor(options, selected)), protectedPaths: [] };
+  };
+  await writeFile(join(value.root, 'dirty.txt'), 'dirty');
+  await assert.rejects(checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')), load), /clean checkout/);
+  await rm(join(value.root, 'dirty.txt'));
+  const ambiguous = { ...record, verifierId: 'Different Reviewer' };
+  await assert.rejects(checkReviewedCandidate(reloadRequest({ ...input, records: [record, ambiguous] }, join(value.parent, 'holds')), load), /No unambiguous current review candidate/);
+  assert.equal(loads, 0);
+  let dirtyLoads = 0;
+  await assert.rejects(checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')), async (selected) => {
+    dirtyLoads += 1;
+    await writeFile(join(value.root, 'dirty.txt'), 'loader dirtied checkout');
+    return { ...(await patchFor(options, selected)), protectedPaths: [] };
+  }), /remain a clean checkout/);
+  assert.equal(dirtyLoads, 1);
+  await rm(join(value.root, 'dirty.txt'));
+  await assert.rejects(checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')), async () => {
+    throw new Error('loader failed');
+  }), /loader failed/);
+  assert.equal(loads, 0);
 });
 
 test('rejects invalid source and unauthorized caller before loading a patch', async () => {

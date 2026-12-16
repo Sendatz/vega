@@ -984,11 +984,28 @@ export interface GateProof {
   readonly ranAt: string;
 }
 
+export interface ExceptionBinding {
+  readonly taskId: string;
+  readonly ownerId: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly treeSha: string;
+  readonly policyHash: string;
+}
+
+export interface ExceptionTarget extends ExceptionBinding {
+  readonly ruleId: 'ts/no-non-null-assertion';
+  readonly file: string;
+  readonly line: number;
+  readonly column: number;
+}
+
 export interface GateFailure {
   readonly headSha: string;
   readonly failing: readonly string[];
   readonly failedTests?: readonly string[];
   readonly models?: readonly FormalModelGateOutcome[];
+  readonly exceptionTarget?: ExceptionTarget;
   readonly ranAt: string;
 }
 
