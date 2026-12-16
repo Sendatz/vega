@@ -4,7 +4,7 @@ import { evaluateCandidate, type VerifiedCandidateOptions, type VerifiedCandidat
 import { observeCandidate } from './candidate-observation.js';
 import { publishCandidateReceipt, reloadCandidateReceipt, type CandidateReceiptInput } from './candidate-receipt.js';
 import { runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
-import { openReceiptDirectory, receiptDirectory } from './receipt-files.js';
+import { InvalidStoredEvidence, openReceiptDirectory, receiptDirectory } from './receipt-files.js';
 
 export type { VerifiedCandidateOptions, VerifiedCandidateResult } from './candidate-evaluation.js';
 
@@ -27,10 +27,18 @@ export async function issueVerifiedCandidate(options: VerifiedCandidateOptions):
   });
 }
 
-export async function checkVerifiedCandidate(options: VerifiedCandidateOptions): Promise<VerifiedCandidateResult> {
+export async function checkVerifiedCandidate(
+  options: VerifiedCandidateOptions,
+  errorMode: 'report' | 'throw' = 'report',
+): Promise<VerifiedCandidateResult> {
   const { materialize: _materialize, ...metadata } = options;
   return evaluateCandidate(metadata, async (candidate, plan) => {
-    const directory = await receiptDirectory(options);
-    return reloadCandidateReceipt(directory, receiptInput(candidate, plan, options));
-  });
+    try {
+      const directory = await receiptDirectory(options);
+      return await reloadCandidateReceipt(directory, receiptInput(candidate, plan, options));
+    } catch (error) {
+      if (errorMode === 'throw' && error instanceof InvalidStoredEvidence) return { reasons: [error.message] };
+      throw error;
+    }
+  }, errorMode);
 }
