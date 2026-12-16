@@ -7,6 +7,7 @@ module TaskLifecycle {
   var reviewer: int
   var failedVerdicts: int
   var protectedMergeAllowed: bool
+  var matchesRejection: bool
   var isBug: bool
 
   action initTask(bug: bool): bool = all {
@@ -19,6 +20,7 @@ module TaskLifecycle {
     reviewer' = 0,
     failedVerdicts' = 0,
     protectedMergeAllowed' = false,
+    matchesRejection' = false,
   }
 
   action initBug = initTask(true)
@@ -40,16 +42,18 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
-  action commitChange = all {
+  action commitCandidate(known: bool): bool = all {
     (stage == "created" and not(isBug))
       or stage == "base-result-recorded"
       or stage == "in-progress"
       or stage == "checks-passed"
       or stage == "review-passed",
     headSha < 3,
+    known implies failedVerdicts > 0,
     stage' = "in-progress",
     headSha' = headSha + 1,
     gateHeadSha' = gateHeadSha,
@@ -58,8 +62,13 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = known,
     isBug' = isBug,
   }
+
+  action commitChange = commitCandidate(false)
+
+  action resubmitRejected = commitCandidate(true)
 
   action passChecks = all {
     stage == "in-progress" or stage == "checks-passed",
@@ -72,6 +81,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -86,6 +96,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -94,6 +105,7 @@ module TaskLifecycle {
     gateHeadSha == headSha,
     actor != owner,
     actor != 0,
+    not(matchesRejection),
     stage' = "review-passed",
     headSha' = headSha,
     gateHeadSha' = gateHeadSha,
@@ -102,6 +114,7 @@ module TaskLifecycle {
     reviewer' = actor,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = true,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -118,6 +131,7 @@ module TaskLifecycle {
     owner' = owner,
     reviewer' = reviewer,
     protectedMergeAllowed' = false,
+    matchesRejection' = true,
     isBug' = isBug,
   }
 
@@ -136,6 +150,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -150,6 +165,7 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = false,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
@@ -162,12 +178,14 @@ module TaskLifecycle {
     reviewer' = reviewer,
     failedVerdicts' = failedVerdicts,
     protectedMergeAllowed' = protectedMergeAllowed,
+    matchesRejection' = matchesRejection,
     isBug' = isBug,
   }
 
   action step = any {
     recordRepro,
     commitChange,
+    resubmitRejected,
     passChecks,
     failChecks,
     { nondet actor = oneOf(Set(1, 2)); recordReviewPass(actor) },
@@ -199,10 +217,14 @@ module TaskLifecycle {
         and reviewer != owner
     )
 
+  val knownRejectionCannotBeApproved =
+    (stage == "review-passed" or stage == "merged") implies not(matchesRejection)
+
   val safetyInvariant = all {
     mergeRequiresFreshIndependentReview,
     threeFailuresStopTask,
     reviewPassedRequiresFreshChecksAndIndependentReviewer,
+    knownRejectionCannotBeApproved,
   }
 
   run fullLifecycleWitnessTest =
@@ -244,4 +266,47 @@ module TaskLifecycle {
 
   run bugTaskCannotCommitBeforeBaseResultTest =
     initBug.then(commitChange).fail()
+
+  run rejectedRecheckCannotPassReviewWitnessTest =
+    initChange
+      .then(commitChange)
+      .then(passChecks)
+      .then(recordReviewFail(2))
+      .then(passChecks)
+      .then(recordReviewPass(2))
+      .fail()
+
+  run resubmittedRejectionCannotPassReviewWitnessTest =
+    initChange
+      .then(commitChange)
+      .then(passChecks)
+      .then(recordReviewFail(2))
+      .then(resubmitRejected)
+      .then(passChecks)
+      .then(recordReviewPass(2))
+      .fail()
+
+  run freshContentAfterRejectionCanMergeWitnessTest =
+    initChange
+      .then(commitChange)
+      .then(passChecks)
+      .then(recordReviewFail(2))
+      .then(commitChange)
+      .then(passChecks)
+      .then(recordReviewPass(2))
+      .then(mergeProtected)
+      .expect(stage == "merged" and headSha == 2 and matchesRejection == false and safetyInvariant)
+
+  run threeRejectedAttemptsStopWitnessTest =
+    initChange
+      .then(commitChange)
+      .then(passChecks)
+      .then(recordReviewFail(2))
+      .then(commitChange)
+      .then(passChecks)
+      .then(recordReviewFail(2))
+      .then(commitChange)
+      .then(passChecks)
+      .then(recordReviewFail(2))
+      .expect(stage == "stopped" and failedVerdicts == 3 and matchesRejection == true and safetyInvariant)
 }
