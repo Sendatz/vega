@@ -796,6 +796,7 @@ export async function resolvePackSource(
         const packDir = await publishSnapshot(cache, fresh.folder, fresh.treeSha256);
         if (inspectAssets) inspectPackAssets(fresh.manifest, packDir, registration.source, fresh.manifestOnly);
         else inspectFormalDirAsset(fresh.manifest, packDir, registration.source, fresh.manifestOnly);
+        if (fresh.artifact !== undefined && !fresh.manifestOnly) await storeArchiveTree(cache, fresh.sha256, fresh.treeSha256);
         return { packDir, manifest: fresh.manifest, sha256: fresh.sha256, cached: true, fromCache: true };
       }
       ({ payload, cachedSha256 } = await locateRemotePack(location.remote, stage, cache, index, options, registration));
@@ -805,10 +806,8 @@ export async function resolvePackSource(
     const packDir = await publishSnapshot(cache, prepared.folder, prepared.treeSha256);
     if (inspectAssets) inspectPackAssets(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
     else inspectFormalDirAsset(prepared.manifest, packDir, registration.source, prepared.manifestOnly);
+    if (prepared.artifact !== undefined && !prepared.manifestOnly) await storeArchiveTree(cache, prepared.sha256, prepared.treeSha256);
     if (index !== undefined && cachedSha256 === undefined) await storeSource(prepared, cache, index, options.nowMs);
-    if ('local' in location && prepared.artifact !== undefined && !prepared.manifestOnly) {
-      await storeArchiveTree(cache, prepared.sha256, prepared.treeSha256);
-    }
     const cached = cachedSha256 !== undefined;
     return { packDir, manifest: prepared.manifest, sha256: prepared.sha256, cached,
       ...(ttlSeconds === undefined && forceRefresh === undefined ? {} : { fromCache: cached }) };
