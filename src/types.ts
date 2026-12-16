@@ -1000,6 +1000,17 @@ export interface ExceptionTarget extends ExceptionBinding {
   readonly column: number;
 }
 
+export interface ExceptionReceipt {
+  readonly target: ExceptionTarget;
+  readonly signedBy: string;
+  readonly reason: string;
+  readonly proof: string;
+  readonly signedAt: string;
+  readonly expiresAt: string;
+  readonly digest: string;
+  readonly signature: string;
+}
+
 export interface GateFailure {
   readonly headSha: string;
   readonly failing: readonly string[];
