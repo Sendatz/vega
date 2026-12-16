@@ -5,7 +5,7 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test, type TestContext } from 'node:test';
-import { resolveCacheRoot } from '../core/cache.js';
+import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import type { TestExecutionEvidence } from '../types.js';
 import { workspaceFiles } from './report-files.js';
 import { classifyTestExecution } from './test-evidence.js';
@@ -113,7 +113,9 @@ async function digestWorkspace(root: string): Promise<string> {
 }
 
 async function fixture(context: TestContext, files: Readonly<Record<string, string>>): Promise<string> {
-  const directory = await mkdtemp(join(resolveCacheRoot(), 'repro-spec-targets-'));
+  const root = resolveCacheRoot();
+  await ensureDir(root);
+  const directory = await mkdtemp(join(root, 'repro-spec-targets-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
   for (const [name, source] of Object.entries(files)) await writeFile(join(directory, name), source, { flag: 'wx' });
   return directory;
