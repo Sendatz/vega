@@ -9,7 +9,7 @@ import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '
 import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
 import { dependencyCruiserConfigs, detectPackageManager } from '../core/stack-detector.js';
 import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../core/typecheck-config.js';
-import type { CheckSkip, GateFinding, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
+import type { CheckSkip, GateFinding, LineRange, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
 import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
 import { classifyTestExecution } from './test-evidence.js';
 
@@ -325,9 +325,22 @@ function policyFiles(root: string, workspaceRoots: readonly string[], files?: re
   return [...new Set(paths)].sort();
 }
 
-function auditTypeScript(file: string, source: string, strict: boolean): GateFinding[] {
+function auditTypeScript(
+  file: string, source: string, strict: boolean, changedLines: readonly LineRange[],
+): GateFinding[] {
   const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest);
   const findings: GateFinding[] = [];
+  const lineOf = (position: number) => parsed.getLineAndCharacterOfPosition(position).line;
+  function assertionPosition(node: ts.NonNullExpression): number {
+    const postfix = node.getEnd() - 1;
+    const changed = (line: number) => changedLines.some(({ start, end }) => line + 1 >= start && line + 1 <= end);
+    if (!strict || changed(lineOf(postfix))) return postfix;
+    const start = node.getStart(parsed);
+    for (let line = lineOf(start); line < lineOf(postfix); line += 1) {
+      if (changed(line)) return Math.max(start, parsed.getPositionOfLineAndCharacter(line, 0));
+    }
+    return postfix;
+  }
   function visit(node: ts.Node): void {
     const rule = strict && node.kind === ts.SyntaxKind.AnyKeyword ? {
       ruleId: 'ts/no-explicit-any', message: 'Use a specific type or narrow unknown.',
@@ -335,7 +348,8 @@ function auditTypeScript(file: string, source: string, strict: boolean): GateFin
       ruleId: 'ts/no-non-null-assertion', message: 'Check for null or undefined before using this value.',
     } : undefined;
     if (rule !== undefined) {
-      const { line, character } = parsed.getLineAndCharacterOfPosition(node.getStart(parsed));
+      const position = ts.isNonNullExpression(node) ? assertionPosition(node) : node.getStart(parsed);
+      const { line, character } = parsed.getLineAndCharacterOfPosition(position);
       findings.push({ tool: 'policy', ...rule, file, line: line + 1, column: character + 1, severity: 'error' });
     }
     ts.forEachChild(node, visit);
@@ -363,7 +377,9 @@ export async function runTsJsPolicyAudit(options: StaticCheckOptions): Promise<R
     for (const path of policyFiles(root, options.profile.workspaceRoots, options.targetFiles)) {
       try {
         if (!(await lstat(path)).isFile() || !isInside(canonicalRoot, await realpath(path))) continue;
-        findings.push(...auditTypeScript(findingPath(root, path), await readFile(path, 'utf8'), strict));
+        const file = findingPath(root, path);
+        const changedLines = options.profile.scope.changedLines.get(file) ?? [];
+        findings.push(...auditTypeScript(file, await readFile(path, 'utf8'), strict, changedLines));
       } catch (cause) {
         if (!isMissing(cause)) throw cause;
       }
