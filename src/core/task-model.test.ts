@@ -44,3 +44,25 @@ test('requireTaskModelId rejects with an actionable message that omits the input
     assert.throws(() => requireTaskModelId(value), expected);
   }
 });
+
+test('classifyTaskModel rejects delimited selectors, harness wrappers and unversioned efforts', () => {
+  const rejected = [
+    'opencode-cli', 'build-cli', 'grok-cli', 'windsurf-cli', 't3-cli', 'opencode', 'build-high', 't3',
+    'openai/gpt-5-latest-high', 'default-high', 'qwen3:default-high', 'model-default', 'gpt-6_auto',
+    'claude.sonnet.latest', 'model+unknown+v1', 'auto.model-1',
+    'swe-high', 'SWE_xhigh', 'grok-high', 'fable-high', 'claude-fable:max',
+  ];
+  for (const value of rejected) {
+    assert.deepEqual(classifyTaskModel(value), { kind: 'ambiguous' }, value);
+  }
+});
+
+test('classifyTaskModel keeps concrete neighbors of rejected names', () => {
+  const kept = [
+    'grok-4-high', 'swe-2-high', 'claude-fable-5-2', 'autocomplete-2', 'model-defaults-1',
+    'vendor/build-model-2',
+  ];
+  for (const id of kept) {
+    assert.deepEqual(classifyTaskModel(id), { kind: 'specified', id }, id);
+  }
+});

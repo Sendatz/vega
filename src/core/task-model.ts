@@ -3,22 +3,23 @@ export type TaskModel = Readonly<
 >;
 
 const ID_COMPONENT = /^[a-z0-9]+(?:[._:+-][a-z0-9]+)*$/i;
-const IMPLICIT_SELECTOR = /(?:^|:)(?:auto|default|unknown)$|(?:^|[:-])latest(?:$|:)/;
+const IMPLICIT_SELECTORS = new Set(['auto', 'default', 'unknown', 'latest']);
 const QUALIFIER_SUFFIX = /-(?:cli|minimal|low|medium|high|xhigh|max)$/;
 const GENERIC_NAMES = new Set([
   'codex', 'claude', 'claude-code', 'devin', 'copilot', 'github-copilot', 'cursor', 'cursor-agent',
   'sonnet', 'opus', 'haiku', 'claude-sonnet', 'claude-opus', 'claude-haiku', 'gpt', 'gemini',
+  'opencode', 'build', 'grok', 'windsurf', 't3', 'swe', 'fable', 'claude-fable',
 ]);
 
-function genericName(leaf: string): string {
-  let name = leaf.replace(/[._:+]/g, '-');
+function genericName(name: string): string {
   while (QUALIFIER_SUFFIX.test(name)) name = name.replace(QUALIFIER_SUFFIX, '');
   return name;
 }
 
 function isConcrete(leaf: string): boolean {
   if (!/[a-z]/.test(leaf) || !/[0-9-]/.test(leaf)) return false;
-  return !IMPLICIT_SELECTOR.test(leaf) && !GENERIC_NAMES.has(genericName(leaf));
+  const name = leaf.replace(/[._:+]/g, '-');
+  return !name.split('-').some((token) => IMPLICIT_SELECTORS.has(token)) && !GENERIC_NAMES.has(genericName(name));
 }
 
 export function classifyTaskModel(value: unknown): TaskModel {
