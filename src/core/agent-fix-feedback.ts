@@ -1,4 +1,5 @@
-import type { GateFinding, GateReport } from '../types.js';
+import type { GateFinding, GateReport, WorkEvent } from '../types.js';
+import { parseCorrectionTrailers } from './correction-evidence.js';
 
 const defaultMaxFindings = 25;
 
@@ -23,6 +24,62 @@ export interface AgentFixFeedback {
   readonly truncated: boolean;
   readonly files: readonly AgentFixFile[];
   readonly prompt: string;
+}
+
+export function repeatedReviewAdvice(events: readonly WorkEvent[]): {
+  readonly invariant: string;
+  readonly counterexample: string;
+  readonly proposal: string;
+} | undefined {
+  const verdicts = events.flatMap((event, index) => event.cause === 'verdict' ? [{ event, index }] : []);
+  const latestPair = verdicts.slice(-2);
+  const first = latestPair[0];
+  const second = latestPair[1];
+  if (first === undefined || second === undefined) return undefined;
+  if (events.some((event, index) => index !== events.findIndex((candidate) => sameEventIdentity(event, candidate)))) return undefined;
+  if (events.at(-1)?.to === 'stopped' || events.at(-1)?.to === 'merged') return undefined;
+  if (!isReviewFailure(first.event) || !isReviewFailure(second.event)) return undefined;
+  if (!events.slice(first.index + 1, second.index).some((event) =>
+    event.cause === 'gate' && event.from === 'in-progress' && event.to === 'checks-passed')) {
+    return undefined;
+  }
+  const firstFields = parseReviewNote(first.event.note);
+  const secondFields = parseReviewNote(second.event.note);
+  if (firstFields === undefined || secondFields === undefined) return undefined;
+  const invariant = firstFields.invariant;
+  if (invariant === undefined || invariant !== secondFields.invariant || firstFields.feature !== secondFields.feature) return undefined;
+  const repro = secondFields.repro ?? firstFields.repro;
+  return {
+    invariant,
+    counterexample: repro ?? `Capture the violating case for ${invariant}.`,
+    proposal: `Make ${invariant} impossible through an API or type boundary, and keep a failing counterexample as a regression test.`,
+  };
+}
+
+function isReviewFailure(event: WorkEvent): boolean {
+  return event.from === 'checks-passed' && event.to === 'in-progress' && event.cause === 'verdict';
+}
+
+function sameEventIdentity(left: WorkEvent, right: WorkEvent): boolean {
+  return left.at === right.at
+    && left.from === right.from
+    && left.to === right.to
+    && left.note === right.note;
+}
+
+function parseReviewNote(note: string | undefined): ReturnType<typeof parseCorrectionTrailers> | undefined {
+  if (note === undefined) return undefined;
+  const counts = new Map<string, number>();
+  for (const line of note.split(/\r?\n/)) {
+    const key = /^(Invariant|Feature|Repro):[ \t]*(.*?)\s*$/i.exec(line)?.[1]?.toLowerCase();
+    if (key !== undefined) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (counts.get('invariant') !== 1 || (counts.get('feature') ?? 0) > 1 || (counts.get('repro') ?? 0) > 1) {
+    return undefined;
+  }
+  const fields = parseCorrectionTrailers(note);
+  if (fields.invariant === undefined || ((counts.get('feature') ?? 0) > 0 && fields.feature === undefined)) return undefined;
+  return fields;
 }
 
 export function formatAgentFixFeedback(
