@@ -58,6 +58,20 @@ test('supports literals and valid subdirectory depths while rejecting ambiguous 
     'file:///bad/%2Fname',
     `file://${root}/A%23/same.mjs`,
   ]) assert.equal(matchesSpecLocation('same.mjs', invalidFrame, rootDigest), false, invalidFrame);
+  for (const invalidFrame of [
+    'file:///data/drop/../test.mjs',
+    'file:///data/%2e/test.mjs',
+    'file:///data/test.mjs#',
+    'file:///data/test.mjs?',
+    'file:data/test.mjs',
+    'file:///data/test.mjs\n',
+  ]) assert.equal(matchesSpecLocation('test.mjs', invalidFrame, digest('/data')), false, invalidFrame);
+  const invalidValues: readonly unknown[] = [null, undefined, 0, {}, [], Symbol('path')];
+  for (const value of invalidValues) {
+    assert.equal(matchesSpecLocation(value as string, 'file:///data/test.mjs', digest('/data')), false);
+    assert.equal(matchesSpecLocation('test.mjs', value as string, digest('/data')), false);
+    assert.equal(matchesSpecLocation('test.mjs', 'file:///data/test.mjs', value as string), false);
+  }
 });
 
 test('requires exact absolute headers and bounds deep paths', async (context) => {

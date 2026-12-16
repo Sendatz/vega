@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DIGEST = /^[0-9a-f]{64}$/;
 const MAX_COMPONENTS = 256;
@@ -12,7 +12,8 @@ function filePath(frame: string): string | undefined {
   try {
     const url = new URL(frame);
     if (url.protocol !== 'file:' || url.search !== '' || url.hash !== '' || url.username !== '' || url.password !== '') return undefined;
-    return fileURLToPath(url);
+    const localPath = fileURLToPath(url);
+    return pathToFileURL(localPath).href === frame ? localPath : undefined;
   } catch {
     return undefined;
   }
@@ -32,6 +33,7 @@ function digest(value: string): string {
 }
 
 export function matchesSpecLocation(location: string, frame: string, workspaceDigest: string): boolean {
+  if (typeof location !== 'string' || typeof frame !== 'string' || typeof workspaceDigest !== 'string') return false;
   if (!DIGEST.test(workspaceDigest) || location === '' || location.includes('\0')) return false;
   const actual = filePath(frame);
   if (actual === undefined) return false;
