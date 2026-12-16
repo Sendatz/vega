@@ -838,18 +838,28 @@ export async function resolvePackSourceReadOnly(
       inspectFormalDirAsset(manifest, local, registration.source, false);
       return { packDir: local, manifest, sha256, cached: true };
     }
-    if (local.toLowerCase().endsWith('.json')) {
-      const { bytes } = await readRegularFile(local);
-      if (!isGzip(bytes)) {
-        const sha256 = createHash('sha256').update(bytes).digest('hex');
+    let sha256: string;
+    const { handle } = await openRegularFile(local);
+    try {
+      const prefix = Buffer.alloc(2);
+      await handle.read(prefix, 0, prefix.length, 0);
+      if (!isGzip(prefix)) {
+        const bytes = await handle.readFile();
+        sha256 = createHash('sha256').update(bytes).digest('hex');
         verifyPin(registration, sha256);
         const manifest = validatePolicyPack(JSON.parse(bytes.toString('utf8')));
         inspectFormalDirAsset(manifest, dirname(local), registration.source, true);
         return { packDir: dirname(local), manifest, sha256, cached: true };
       }
+      const hash = createHash('sha256');
+      for await (const chunk of handle.createReadStream({ autoClose: false, start: 0 })) {
+        if (Buffer.isBuffer(chunk)) hash.update(chunk);
+      }
+      sha256 = hash.digest('hex');
+      verifyPin(registration, sha256);
+    } finally {
+      await handle.close();
     }
-    const sha256 = await computeFileSha256(local);
-    verifyPin(registration, sha256);
     const snapshot = await archiveSnapshot(cache, sha256).catch((cause: unknown) => {
       throw new Error(`Cached snapshot unavailable for archive pack ${registration.id}`, { cause });
     });
