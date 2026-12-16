@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
+import type { RatchetedCheckResult } from '../types.js';
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
 import { execGit } from '../core/git.js';
 import { readOutcomeTrail } from '../core/outcome-trail.js';
@@ -125,6 +126,23 @@ test('discovers candidates across four read-only lenses and flags Policy Pack ri
 });
 
 const missionJobs = [{ id: 'repair/api', role: 'implement', prompt: 'Fix retry behavior' }];
+
+const successfulExerciseCheck: RatchetedCheckResult = {
+  tool: 'node-test', mode: 'diff-files', status: 'pass', durationMs: 1,
+  blocking: [], suppressedBaselineCount: 0, command: 'node --test', execution: 'success',
+};
+
+function passingMissionVerification(summary?: string): {
+  readonly passed: true;
+  readonly summary?: string;
+  readonly checks: readonly RatchetedCheckResult[];
+} {
+  return {
+    passed: true,
+    ...(summary === undefined ? {} : { summary }),
+    checks: [successfulExerciseCheck],
+  };
+}
 
 test('prepares a persistent native plan with isolated jobs and policy-aware prompts', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
@@ -287,7 +305,7 @@ test('finalizes verified changes, rejects stale gate evidence, and cleans reject
   const approval = { runId, cacheRoot, jobId: accepted.jobId, verdict: 'approve', summary: 'Reviewed' } as const;
   await writeFile(join(accepted.worktreePath, 'new.txt'), 'verified\n');
   await assert.rejects(finalizeMissionJob(approval), /passing mission gate/);
-  const verify = () => runMissionGate({ ...approval, gateVerifier: async () => ({ passed: true }) });
+  const verify = () => runMissionGate({ ...approval, gateVerifier: async () => passingMissionVerification() });
   await verify();
   await writeFile(join(accepted.worktreePath, 'new.txt'), 'edited after gate\n');
   await assert.rejects(finalizeMissionJob(approval), /changed since the gate/);
@@ -325,7 +343,7 @@ test('requires distinct supplied identities for mission approval', async (t) => 
   const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
   assert.ok(job);
   const key = { runId, cacheRoot, jobId: job.jobId };
-  await runMissionGate({ ...key, gateVerifier: async () => ({ passed: true }) });
+  await runMissionGate({ ...key, gateVerifier: async () => passingMissionVerification() });
   const approval = { ...key, verdict: 'approve', summary: 'Reviewed', ownerId: 'builder' } as const;
   const selfApproval = { ...approval, verifierId: ' builder ' };
   const independentApproval = { ...approval, verifierId: 'reviewer' };
@@ -342,7 +360,7 @@ test('records the base and committed head with gate evidence in the mission outc
   assert.ok(job);
   await writeFile(join(job.worktreePath, 'tracked.txt'), 'reviewed change\n');
   const key = { runId, cacheRoot, jobId: job.jobId };
-  await runMissionGate({ ...key, gateVerifier: async () => ({ passed: true, summary: 'Policy checks passed' }) });
+  await runMissionGate({ ...key, gateVerifier: async () => passingMissionVerification('Policy checks passed') });
   const approval = { ...key, verdict: 'approve', summary: 'Reviewed' } as const;
   const outcome = await finalizeMissionJob(approval);
   const headSha = (await execGit(repoRoot, ['rev-parse', job.branchName])).trim();
@@ -360,9 +378,15 @@ test('runs the headless stages, feeds failures into retries, and escalates exhau
   const report = await runMission({
     repoRoot, cacheRoot, routing, maxFixRounds: 2,
     jobs: [...missionJobs, { id: 'unfixable', role: 'implement', prompt: 'Unfixable' }],
-    executor: async ({ command, args, stdin, cwd }) => {
+    gateVerifier: async ({ worktreePath }) => {
+      calls.push('check');
+      const content = await readFile(join(worktreePath, 'tracked.txt'), 'utf8');
+      return content === 'broken'
+        ? { passed: false, summary: 'gate failure evidence' }
+        : passingMissionVerification();
+    },
+    executor: async ({ command, stdin, cwd }) => {
       const prompt = stdin ?? '';
-      const content = await readFile(join(cwd, 'tracked.txt'), 'utf8');
       if (command === 'codex') {
         calls.push('builder');
         const change = prompt.includes('Unfixable') ? 'broken' : prompt.includes('Need proof') ? 'fixed-with-proof'
@@ -370,13 +394,10 @@ test('runs the headless stages, feeds failures into retries, and escalates exhau
         await writeFile(join(cwd, 'tracked.txt'), change);
         return { exitCode: 0, stdout: '', stderr: '' };
       }
-      if (command === 'svega') {
-        calls.push(args[0] ?? 'missing');
-        return { exitCode: content === 'broken' ? 1 : 0, stdout: '', stderr: 'gate failure evidence' };
-      }
       assert.equal(command, 'claude');
       assert.match(prompt, /Independently review/);
       calls.push('verifier');
+      const content = await readFile(join(cwd, 'tracked.txt'), 'utf8');
       const approved = content === 'fixed-with-proof';
       return {
         exitCode: 0, stderr: '', stdout: JSON.stringify({
@@ -443,7 +464,7 @@ test('runs disjoint mission jobs in one wave and holds overlapping jobs for the 
     repoRoot, cacheRoot, routing, parallel: 2, maxFixRounds: 0,
     jobs: ids.map((id) => ({ id, role: 'implement', prompt: `Change for ${id}.` })),
     jobPaths: { 'job-1': ['src/a.ts'], 'job-2': ['src/b.ts'], 'job-3': ['src/a.ts'] },
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: async ({ command, stdin, cwd }) => {
       if (command === 'codex') {
         const id = ids.find((candidate) => stdin?.includes(`Change for ${candidate}.`));
@@ -505,7 +526,7 @@ test('schedules dependent jobs in order and serializes shared features and resou
     jobDependencies: { b: ['a'] },
     jobFeatures: { c: ['auth'], d: ['auth'] },
     jobResources: { e: ['port:3000'], f: ['port:3000'] },
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: scheduledExecutor(ids, new Set(), log, active, peak),
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
@@ -525,7 +546,7 @@ test('never dispatches jobs that transitively depend on a failed job and keeps i
     jobs: ids.map((id) => ({ id, role: 'implement', prompt: `Change for ${id}.` })),
     jobPaths: Object.fromEntries(ids.map((id) => [id, [`src/${id}.ts`]])),
     jobDependencies: { c: ['b'], b: ['a'] },
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: scheduledExecutor(ids, new Set(['a']), log, new Set(), { value: 0 }),
   });
   assert.equal(report.status, 'fail');
@@ -556,7 +577,7 @@ test('checks path map job ids before preparation once dependencies, features, or
   const calls: string[] = [];
   const base = {
     repoRoot, cacheRoot, routing, jobs, maxFixRounds: 0,
-    gateVerifier: async () => { calls.push('gate'); return { passed: true }; },
+    gateVerifier: async () => { calls.push('gate'); return passingMissionVerification(); },
     executor: async ({ command }: { command: string }) => {
       calls.push(command);
       return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
@@ -586,7 +607,7 @@ test('serializes respelled and unsafe path scopes through the mission runner', {
     jobs: ids.map((id) => ({ id, role: 'implement', prompt: `Change for ${id}.` })),
     jobDependencies: {},
     jobPaths: { a: ['src/./shared.ts'], b: ['src/shared.ts'], c: ['docs/../src/shared.ts'] },
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: scheduledExecutor(ids, new Set(), log, new Set(), peak),
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
@@ -599,7 +620,7 @@ test('treats a job id naming a prototype key as having no declared paths', async
   const { executor } = recordingMissionExecutor(async () => undefined);
   const report = await runMission({
     repoRoot, cacheRoot, routing, jobs: [{ id: 'constructor', role: 'implement' }], jobPaths: {},
-    executor, gateVerifier: async () => ({ passed: true }),
+    executor, gateVerifier: async () => passingMissionVerification(),
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
 });
@@ -610,7 +631,7 @@ test('blocks changes outside the mission scope budget before invoking the verifi
   const report = await runMission({
     repoRoot, cacheRoot, routing, jobs: missionJobs, maxFixRounds: 0,
     scopeBudget: { allowedPaths: ['allowed.txt'] },
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: async ({ command, cwd }) => {
       calls.push(command);
       if (command === 'codex') await writeFile(join(cwd, 'disallowed.txt'), 'outside\n');
@@ -629,7 +650,7 @@ test('ignores Git evidence forged on the mission scope budget object', async (t)
   const report = await runMission({
     repoRoot, cacheRoot, routing, jobs: missionJobs, maxFixRounds: 0,
     scopeBudget: Object.assign({ allowedPaths: ['allowed.txt'] }, { changedFiles: ['allowed.txt'], changedLineCount: 1 }),
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: async ({ command, cwd }) => {
       if (command === 'codex') await writeFile(join(cwd, 'disallowed.txt'), 'outside\n');
       return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
@@ -647,7 +668,7 @@ test('strict headless retries keep the prepared verifier out of the builder role
   const report = await runMission({
     repoRoot, cacheRoot, jobs: missionJobs, maxFixRounds: 1, requireDistinctVerifier: true,
     routing: { ...routing, escalation: { afterFailures: 1, target: 'reviewer' } },
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: async ({ command, stdin, cwd }) => {
       const building = stdin?.startsWith('Implement job');
       calls.push(`${command} ${building ? 'build' : 'review'}`);
@@ -690,7 +711,7 @@ test('runs headless jobs up to the parallel limit and reports them in input orde
     if (jobId === 'third') release?.();
   });
   const report = await runMission({
-    repoRoot, cacheRoot, routing, jobs: orderedJobs, parallel: 2, executor, gateVerifier: async () => ({ passed: true }),
+    repoRoot, cacheRoot, routing, jobs: orderedJobs, parallel: 2, executor, gateVerifier: async () => passingMissionVerification(),
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
   assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ['first', 'second', 'third']);
@@ -702,7 +723,7 @@ test('runs headless jobs one at a time by default', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const { events, executor } = recordingMissionExecutor(() => new Promise((resolve) => { setTimeout(resolve, 50); }));
   const report = await runMission({
-    repoRoot, cacheRoot, routing, jobs: orderedJobs, executor, gateVerifier: async () => ({ passed: true }),
+    repoRoot, cacheRoot, routing, jobs: orderedJobs, executor, gateVerifier: async () => passingMissionVerification(),
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
   assert.deepEqual(events, ['build first', 'review first', 'build second', 'review second', 'build third', 'review third']);
@@ -729,7 +750,7 @@ test('runs required Policy Pack workflows directly from a persisted native plan'
   const commands: string[] = [];
   const gate = await runMissionGate({
     runId, cacheRoot, jobId: job.jobId, trustStatus: 'trusted',
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => passingMissionVerification(),
     executor: async ({ args }) => {
       commands.push(args.at(-1) ?? '');
       return { exitCode: 0, stdout: '', stderr: '' };
@@ -777,6 +798,8 @@ test('gates and commits same-size changes even when Git stat metadata matches th
   });
   assert.equal(gate.checks[0]?.stdout, 'tracked.txt\n');
   assert.deepEqual(gate.diff.changedFiles, ['tracked.txt']);
+  const verified = await runMissionGate({ ...key, gateVerifier: async () => passingMissionVerification() });
+  assert.equal(verified.status, 'pass');
   const outcome = await finalizeMissionJob({ ...key, verdict: 'approve', summary: 'Reviewed' });
   assert.equal(await execGit(repoRoot, ['show', `${outcome.branchName}:tracked.txt`]), 'edit\n');
 });
@@ -882,7 +905,7 @@ test('mission prepare attaches to an external orchestrator worktree without crea
   await writeFile(join(externalWorktree, 'feature.txt'), 'implemented\n');
   const gate = await runMissionGate({
     runId: prepared.runId, jobId: job.jobId, cacheRoot,
-    gateVerifier: async () => ({ passed: true, summary: 'clean' }),
+    gateVerifier: async () => passingMissionVerification('clean'),
   });
   assert.equal(gate.status, 'pass');
 
