@@ -223,6 +223,29 @@ for (const [name, failure] of [
   });
 }
 
+for (const [name, separator] of [
+  ['carriage return', '\r'],
+  ['line feed', '\n'],
+  ['vertical tab', '\v'],
+  ['form feed', '\f'],
+  ['next line', '\u0085'],
+  ['line separator', '\u2028'],
+  ['paragraph separator', '\u2029'],
+  ['NUL', '\0'],
+] as const) {
+  for (const [location, directory] of [
+    ['worktree identifier', `.git/worktrees/task-3${separator}warning`],
+    ['common directory', `/srv/repo${separator}/common.git/worktrees/task-3`],
+  ] as const) {
+    test(`worktree list does not retry a locked path with ${name} in the ${location}`, { skip }, async (t) => {
+      const failure = lockedFailure(directory);
+      const fx = makeFixture(t, [failure]);
+      await assertFails(fx.repo, listArgs, failure);
+      assert.equal(fx.calls().length, 1);
+    });
+  }
+}
+
 for (const args of [
   ['worktree', 'add', '-q', '--detach', '../second'],
   ['worktree', 'remove', '../peer'],
