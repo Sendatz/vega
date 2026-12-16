@@ -719,6 +719,7 @@ export interface VerdictRecord {
   readonly countersign?: CountersignRecord;
   readonly metrics?: ExecutionCostMetrics;
   readonly attemptsHistory?: readonly ExecutionCostMetrics[];
+  readonly rejectionHistory?: readonly RejectedChange[];
   readonly receiptDigest?: string;
   readonly signature?: string;
   readonly recordedAt: string;
@@ -998,6 +999,17 @@ export interface ExceptionTarget extends ExceptionBinding {
   readonly file: string;
   readonly line: number;
   readonly column: number;
+}
+
+export interface ExceptionReceipt {
+  readonly target: ExceptionTarget;
+  readonly signedBy: string;
+  readonly reason: string;
+  readonly proof: string;
+  readonly signedAt: string;
+  readonly expiresAt: string;
+  readonly digest: string;
+  readonly signature: string;
 }
 
 export interface GateFailure {
