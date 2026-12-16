@@ -24,6 +24,7 @@ import type {
   WorkStore,
   WorkVerdictRef,
 } from '../types.js';
+import { isAgentHarness } from './agent-router.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
 import type { LockHandle } from './lock.js';
@@ -32,6 +33,7 @@ import type { MergeHold } from './merge-hold.js';
 import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
 import { isExceptionTarget } from './task-exception-target.js';
+import { classifyTaskModel, requireTaskIdentity } from './task-model.js';
 
 export interface NewWork {
   readonly title: string;
@@ -39,6 +41,7 @@ export interface NewWork {
   readonly contract?: string;
   readonly ownerId: string;
   readonly model?: string;
+  readonly harness?: string;
   readonly binding: WorkBinding;
 }
 
@@ -422,13 +425,14 @@ function isWorkActiveRun(value: unknown): value is WorkActiveRun {
 function isWorkItem(value: unknown): value is WorkItem {
   if (!isRecord(value)) return false;
   const {
-    id, title, contract, ownerId, model, binding, pr, rebases, failedVerdicts, reproAttempts,
+    id, title, contract, ownerId, model, harness, binding, pr, rebases, failedVerdicts, reproAttempts,
     activeRun, createdAt, updatedAt, history, stage, kind, repro, lastGate, lastVerdict,
     gate, verdict, landingPending, landing, stoppedFrom, stop,
   } = value;
   if (![id, title, ownerId].every(isText)
     || (contract !== undefined && typeof contract !== 'string')
     || (model !== undefined && !isText(model))
+    || (harness !== undefined && (!isAgentHarness(harness) || classifyTaskModel(model).kind !== 'specified'))
     || !isWorkBinding(binding)
     || (pr !== undefined && (!isCount(pr) || pr <= 0))
     || !isCount(rebases) || !isCount(failedVerdicts) || !isCount(reproAttempts)
@@ -626,6 +630,7 @@ function coreFields(item: WorkItem) {
     ...(item.contract === undefined ? {} : { contract: item.contract }),
     ownerId: item.ownerId,
     ...(item.model === undefined ? {} : { model: item.model }),
+    ...(item.harness === undefined ? {} : { harness: item.harness }),
     binding: item.binding,
     ...(item.pr === undefined ? {} : { pr: item.pr }),
     rebases: item.rebases,
@@ -691,7 +696,7 @@ export function createWork(input: NewWork, id: string, now: string): WorkItem {
     title: input.title.trim(),
     ...(input.contract === undefined ? {} : { contract: input.contract }),
     ownerId: input.ownerId.trim(),
-    ...(input.model === undefined ? {} : { model: input.model.trim() }),
+    ...requireTaskIdentity(input),
     binding: input.binding,
     rebases: 0,
     failedVerdicts: 0,
