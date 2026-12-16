@@ -2,7 +2,8 @@ import { crossingSpans, isFeasibleSpan, MAX_SPAN_NAME_LENGTH, type SpanContext, 
 
 export type SpecPointKind = 'test' | 'load';
 
-const LABEL_END = /^(.*) \(\d+(?:\.\d+)?ms\)$/;
+const LABEL_END = /^([^\r\n]*) \(\d+(?:\.\d+)?ms\)$/;
+const MAX_RELEVANT_CROSSINGS = 33;
 
 // Spans whose load could leave no report with proof, shortest first. `kinds` marks each line that is a test point
 // or a known file load; `limits` are the unresolved load counts by line. Only agreeing reports in a stream that ends
@@ -11,6 +12,7 @@ export function relevantSpans(
   context: SpanContext,
   kinds: readonly (SpecPointKind | undefined)[],
   limits: readonly number[],
+  allowDisjoint = false,
 ): SpecSpan[] {
   const { lines, runs } = context;
   const { blocks } = runs;
@@ -42,6 +44,12 @@ export function relevantSpans(
     const first = runs.blockAfter(start);
     const closingAt = runs.blockAfter(end);
     const closing = blocks[closingAt];
+    if (allowDisjoint && firstProof >= 0) {
+      const block = blocks[firstProof];
+      const from = runs.runStart(firstProof);
+      if (block !== undefined && start < block.index && end > block.end
+        && count(tests, from, Math.max(from, start)) === 0) return true;
+    }
     if (closing === undefined || (firstProof >= 0 && (firstProof < first || lastProof > closingAt))) return false;
     const tail = lastLine(closing.index);
     if (tail < 0 || (!context.covered(tail, tail) && tail !== end && !LABEL_END.test(lines[tail] ?? ''))) return false;
@@ -52,11 +60,36 @@ export function relevantSpans(
     return closing.pass <= 1 + count(loads, from, closing.index) - count(loads, start, end + 1) + extra;
   };
   const found = new Map<string, SpecSpan>();
+  const addCrossings = (position: number, include: (span: SpecSpan) => boolean, bounded: boolean) => {
+    for (const span of crossingSpans(context, position, false)) {
+      if (include(span)) found.set(`${span[0]}:${span[1]}`, span);
+      if (bounded && found.size >= MAX_RELEVANT_CROSSINGS) return;
+    }
+  };
   const anchor = blocks[Math.min(firstProof, blocks.length - 2)];
   if (firstProof < 0) {
-    for (const position of blocks.keys()) for (const span of crossingSpans(context, position)) if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
+    if (allowDisjoint) {
+      for (const position of blocks.keys()) {
+        addCrossings(position, () => true, true);
+        if (found.size >= MAX_RELEVANT_CROSSINGS) break;
+      }
+    } else {
+      for (const position of blocks.keys()) {
+        for (const span of crossingSpans(context, position)) if (relevant(span)) found.set(`${span[0]}:${span[1]}`, span);
+      }
+    }
+  } else if (anchor !== undefined && allowDisjoint) {
+    const proofBlock = blocks[firstProof];
+    const proofStart = runs.runStart(firstProof);
+    const previous = firstProof - 1;
+    if (previous >= 0 && proofBlock !== undefined) {
+      addCrossings(previous, ([start, end]) =>
+        start < proofBlock.index && end >= proofStart
+        && count(tests, Math.max(start, proofStart), Math.min(end + 1, proofBlock.index)) > 0, false);
+    }
+    const boundary = Math.min(firstProof, blocks.length - 2);
+    addCrossings(boundary, relevant, false);
   } else if (anchor !== undefined) {
-    // The span merges every run with proof: it starts before the first one closes and ends in or after the last.
     const latestStart = anchor.index - 1;
     const earliestEnd = Math.max(anchor.end + 1, lastProof > 0 ? (blocks[lastProof - 1]?.end ?? 0) + 1 : 0);
     const reach = MAX_SPAN_NAME_LENGTH + 64;

@@ -1,6 +1,9 @@
 import { appendFile, readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { basename, dirname, join } from 'node:path';
 import { ensureDir } from './cache.js';
+import { acquireLock, releaseLock } from './lock.js';
+import type { LockHandle } from './lock.js';
 import { latestPerRun, type ModelRunSample } from './routing-economics.js';
 
 const repoIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -60,12 +63,41 @@ export function economicsSamplesPath(cacheRoot: string, repoId?: string): string
   return join(cacheRoot, 'economics', `${repoId ?? 'global'}.jsonl`);
 }
 
+async function acquireEconomicsLock(filePath: string): Promise<LockHandle> {
+  const lockDir = dirname(filePath);
+  const name = basename(filePath);
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      return await acquireLock(lockDir, name);
+    } catch (error) {
+      const held = error instanceof Error && error.message.startsWith(`Lock ${name} is held by PID `);
+      if (!held || Date.now() >= deadline) throw error;
+      await delay(Math.min(deadline - Date.now(), 15 + Math.floor(Math.random() * 25)));
+    }
+  }
+}
+
+async function appendValidatedSample(filePath: string, sample: ModelRunSample): Promise<void> {
+  await ensureDir(dirname(filePath));
+  try {
+    const content = await readFile(filePath, 'utf8');
+    if (content !== '' && !content.endsWith('\n')) await appendFile(filePath, '\n', 'utf8');
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+  }
+  await appendFile(filePath, `${JSON.stringify(sample)}\n`, 'utf8');
+}
+
 export async function appendModelRunSample(filePath: string, sample: ModelRunSample): Promise<void> {
   const validated = parseSample(sample);
   if (!validated) throw new Error('Invalid model run sample');
-  const line = `${JSON.stringify(validated)}\n`;
-  await ensureDir(dirname(filePath));
-  await appendFile(filePath, line, 'utf8');
+  const lock = await acquireEconomicsLock(filePath);
+  try {
+    await appendValidatedSample(filePath, validated);
+  } finally {
+    await releaseLock(lock);
+  }
 }
 
 export async function readModelRunSamples(filePath: string): Promise<readonly ModelRunSample[]> {
@@ -93,22 +125,25 @@ export interface MeasuredCost {
 export async function recordMeasuredCost(filePath: string, measured: MeasuredCost): Promise<'recorded' | 'unchanged'> {
   const { runId, jobId, attempt, costUsd } = measured;
   if (!Number.isFinite(costUsd) || costUsd < 0) throw new Error('Cost must be a finite nonnegative number');
-  const matches = (await readModelRunSamples(filePath))
-    .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
-  const facts = ({ targetId, passed, escalatedFromTargetId }: ModelRunSample) =>
-    JSON.stringify([targetId, passed, escalatedFromTargetId]);
-  const [model, ...otherModels] = new Set(matches.map((sample) => sample.model).filter(isNonBlank));
-  if (new Set(matches.map(facts)).size > 1 || otherModels.length > 0) {
-    throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} is ambiguous: its rows disagree`);
+  const lock = await acquireEconomicsLock(filePath);
+  try {
+    const matches = (await readModelRunSamples(filePath))
+      .filter((sample) => sample.runId === runId && sample.jobId === jobId && sample.attempt === attempt);
+    const facts = ({ targetId, passed, escalatedFromTargetId }: ModelRunSample) =>
+      JSON.stringify([targetId, passed, escalatedFromTargetId]);
+    const [model, ...otherModels] = new Set(matches.map((sample) => sample.model).filter(isNonBlank));
+    if (new Set(matches.map(facts)).size > 1 || otherModels.length > 0) {
+      throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} is ambiguous: its rows disagree`);
+    }
+    if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
+      throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} already has a different cost`);
+    }
+    const [current] = latestPerRun(matches);
+    if (!current) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
+    if (current.costUsd === costUsd) return 'unchanged';
+    await appendValidatedSample(filePath, { ...current, ...(model === undefined ? {} : { model }), costUsd });
+    return 'recorded';
+  } finally {
+    await releaseLock(lock);
   }
-  if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
-    throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} already has a different cost`);
-  }
-  const [current] = latestPerRun(matches);
-  if (!current) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
-  if (current.costUsd === costUsd) return 'unchanged';
-  const content = await readFile(filePath, 'utf8');
-  if (!content.endsWith('\n')) await appendFile(filePath, '\n', 'utf8');
-  await appendModelRunSample(filePath, { ...current, ...(model === undefined ? {} : { model }), costUsd });
-  return 'recorded';
 }
