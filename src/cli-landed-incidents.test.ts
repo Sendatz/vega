@@ -72,19 +72,33 @@ test('records missing CI proof and release proof independently', () => {
   ]);
 });
 
-test('allows an absent policy digest only for an unscoped failure', () => {
-  const features: LandedRecheck = { ...featureScope, selected: [], unscoped: true, reasons: [] };
-  const ci: LandedChecks = { status: 'failed', failedChecks: ['build'], unprovenChecks: [] };
+test('uses a fallback digest for an unscoped runner failure independent of CI', () => {
+  const features: LandedRecheck = {
+    status: 'not-proven', selected: [], regressed: [], unproven: [], unscoped: true, reasons: ['runner unavailable'],
+  };
+  const ci: LandedChecks = { status: 'passed', failedChecks: [], unprovenChecks: [] };
   const release: LandedChecks = { status: 'failed', failedChecks: ['publish'], unprovenChecks: [] };
   assert.deepEqual(landedIncidents(12, success, { ci, release, features }), [
-    { featureId: '*', revision, reason: 'ci', policyDigest: computeConfigHash({ unresolvedPolicyAt: revision }) },
+    { featureId: '*', revision, reason: 'missing-proof', policyDigest: computeConfigHash({ unresolvedPolicyAt: revision }) },
+    { featureId: '@release', revision, reason: 'release', policyDigest: computeConfigHash({ unresolvedPolicyAt: revision }) },
+  ]);
+  const unprovenCi: LandedChecks = { status: 'not-proven', failedChecks: [], unprovenChecks: ['build'] };
+  assert.deepEqual(landedIncidents(12, success, { ci: unprovenCi, release, features }), [
+    { featureId: '*', revision, reason: 'missing-proof', policyDigest: computeConfigHash({ unresolvedPolicyAt: revision }) },
     { featureId: '@release', revision, reason: 'release', policyDigest: computeConfigHash({ unresolvedPolicyAt: revision }) },
   ]);
 });
 
-test('rejects a missing policy digest when a feature is scoped or attributed', () => {
+test('rejects a missing policy digest for passed, scoped, or attributed feature evidence', () => {
   const features: LandedRecheck = { ...featureScope, status: 'regressed', regressed: ['alpha'], reasons: [] };
-  assert.throws(() => landedIncidents(12, success, { ci: passed, release: { ...passed, status: 'not-required' }, features }), /policy digest/i);
+  const failed: LandedChecks = { status: 'failed', failedChecks: ['build'], unprovenChecks: [] };
+  assert.throws(() => landedIncidents(12, success, {
+    ci: failed, release: { ...passed, status: 'not-required' }, features,
+  }), /policy digest/i);
+  const inheritedPassed: LandedRecheck = { ...features, status: 'passed', regressed: [], selected: [], unscoped: true };
+  assert.throws(() => landedIncidents(12, success, {
+    ci: failed, release: { ...passed, status: 'not-required' }, features: inheritedPassed,
+  }), /policy digest/i);
 });
 
 test('rejects malformed merge revisions and policy digests', () => {
@@ -94,6 +108,12 @@ test('rejects malformed merge revisions and policy digests', () => {
   for (const policyDigest of ['A'.repeat(64), '0'.repeat(64), 'd'.repeat(63)]) {
     assert.throws(() => landedIncidents(12, success, evidence({ policyDigest })), /policy digest/i);
   }
+  assert.throws(() => landedIncidents(
+    12, { ...success, mergeCommitSha: [revision] } as unknown as Landing, evidence(),
+  ), /revision|SHA/i);
+  assert.throws(() => landedIncidents(
+    12, success, evidence({ policyDigest: [digest] as unknown as string }),
+  ), /policy digest/i);
 });
 
 test('uses the requested PR number and merge revision in stable identities', () => {

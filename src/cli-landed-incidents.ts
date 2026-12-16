@@ -21,13 +21,9 @@ function fallbackIncident(revision: string): AutomationIncident {
   return { featureId: '*', revision, reason: 'missing-proof', policyDigest: unresolvedDigest(revision) };
 }
 
-function isUnscopedFailure(
-  ci: LandedChecks, features: LandedRecheck,
-  holds: ReturnType<typeof planLandedHolds>,
-): boolean {
-  return ci.status === 'failed' && features.unscoped &&
-    holds.every(({ featureId }) => featureId === '*' || featureId === '@release') &&
-    holds.some(({ featureId, reason }) => featureId === '*' && reason === 'ci');
+function isUnscopedRunnerFailure(features: LandedRecheck): boolean {
+  return features.status === 'not-proven' && features.unscoped &&
+    features.selected.length === 0 && features.regressed.length === 0 && features.unproven.length === 0;
 }
 
 export function landedIncidents(
@@ -47,7 +43,7 @@ export function landedIncidents(
     }];
   }
   const { mergeCommitSha: revision, branch } = landing;
-  if (!MERGE_REVISION.test(revision) || /^0+$/.test(revision)) {
+  if (typeof revision !== 'string' || !MERGE_REVISION.test(revision) || /^0+$/.test(revision)) {
     throw new Error(`Merged landing revision must be a lower-case nonzero 40 or 64 character SHA, got ${revision}`);
   }
   if (branch === undefined || branch.trim() === '' || assessment === undefined) return [fallbackIncident(revision)];
@@ -55,7 +51,7 @@ export function landedIncidents(
   const holds = planLandedHolds(assessment.ci, assessment.release, assessment.features);
   const policyDigest = assessment.features.policyDigest;
   if (policyDigest === undefined) {
-    if (!isUnscopedFailure(assessment.ci, assessment.features, holds)) {
+    if (!isUnscopedRunnerFailure(assessment.features)) {
       throw new Error('A policy digest is required for passed, scoped, or attributed landed evidence.');
     }
     const fallbackDigest = unresolvedDigest(revision);
@@ -63,7 +59,7 @@ export function landedIncidents(
       featureId, revision, reason, policyDigest: fallbackDigest,
     }));
   }
-  if (!POLICY_DIGEST.test(policyDigest) || /^0+$/.test(policyDigest)) {
+  if (typeof policyDigest !== 'string' || !POLICY_DIGEST.test(policyDigest) || /^0+$/.test(policyDigest)) {
     throw new Error(`Landed policy digest must be a lower-case nonzero 64 character SHA-256, got ${policyDigest}`);
   }
   return holds.map(({ featureId, reason }) => ({ featureId, revision, reason, policyDigest }));
