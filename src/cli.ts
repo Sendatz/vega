@@ -92,6 +92,7 @@ import { runTerraformStaticChecks } from './runners/terraform.js';
 import { previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
+import type { WorkExecResult, WorkExecutor } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
@@ -3333,6 +3334,45 @@ async function resolveVerifySurface(args: Invocation, worktreeRoot: string): Pro
   }
 }
 
+function isGhUnusable(result: WorkExecResult): boolean {
+  if (result.timedOut || result.signal !== null || result.stdout.length > 0) return false;
+  if (result.exitCode === 126 || result.exitCode === 127) return true;
+  return result.exitCode === 1
+    && /^(?:error connecting to \S+$|(?:Get|Post) "https?:\/\/[^"]+": .*(?:connection refused|no such host|network is unreachable|no route to host)$)/m
+      .test(result.stderr.toString('utf8'));
+}
+
+async function observeGroupedTasks(
+  items: readonly WorkItem[],
+  options: Parameters<typeof observeTaskPool>[1],
+): Promise<Readonly<Record<string, WorkObservation>>> {
+  const locals = new Map<string, WorkObservation>();
+  let ghUnusable = false;
+  const executor: WorkExecutor = async (command, commandArgs, execOptions) => {
+    const result = await defaultWorkExecutor(command, commandArgs, execOptions);
+    if (commandArgs[0] === 'repo' && result.durationMs < execOptions.timeoutMs && Date.now() < options.deadlineMs) {
+      ghUnusable = isGhUnusable(result);
+    }
+    return result;
+  };
+  const pooled = await observeTaskPool(items, {
+    ...options,
+    executor,
+    local: async (item) => {
+      const observation = await options.local(item);
+      locals.set(item.id, observation);
+      return observation;
+    },
+  });
+  if (!ghUnusable) return pooled;
+  return Object.fromEntries(Object.entries(pooled).map(([id, observation]) => {
+    const local = locals.get(id);
+    const pr = items.find((item) => item.id === id)?.pr;
+    const sharedPr = pr !== undefined && items.some((item) => item.id !== id && item.pr === pr);
+    return [id, local === undefined || sharedPr ? observation : { ...local, remote: observation.remote }];
+  }));
+}
+
 async function observeAndReconcileAll(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
@@ -3369,12 +3409,12 @@ async function observeAndReconcileAll(
   const grouped = options.skipRemote !== true && target === undefined && openItems.length >= 2;
   let observed: Readonly<Record<string, WorkObservation>>;
   if (grouped) {
-    observed = await observeTaskPool(openItems, {
-        cwd: state.root,
-        env: args.env,
-        deadlineMs: remoteDeadlineMs,
-        local: (item) => observe(item, true),
-      })
+    observed = await observeGroupedTasks(openItems, {
+      cwd: state.root,
+      env: args.env,
+      deadlineMs: remoteDeadlineMs,
+      local: (item) => observe(item, true),
+    });
   } else {
     const serial: Record<string, WorkObservation> = {};
     for (const item of openItems) serial[item.id] = await observe(item, options.skipRemote);
