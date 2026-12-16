@@ -53,6 +53,8 @@ import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, rep
 import { loadBaseline } from './ratchet.js';
 import { auditRepoHygiene } from './repo-hygiene-audit.js';
 import { SETUP_NEXT_STEP } from './readiness.js';
+import { inspectRuntimeIdentity } from './runtime-identity.js';
+import type { RuntimeIdentity } from './runtime-identity.js';
 import { discoverSkillEcosystem } from './skill-ecosystem.js';
 import { computeWorktreeId, detectStack } from './stack-detector.js';
 import { auditTsconfigStrictness } from './tsconfig-audit.js';
@@ -70,6 +72,7 @@ export interface DoctorReport {
   readonly worktreeRoot: string;
   readonly status: DoctorCheck['status'];
   readonly checks: readonly DoctorCheck[];
+  readonly runtime: RuntimeIdentity;
 }
 
 export interface DoctorOptions {
@@ -622,6 +625,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const configDir = defaultSvegaConfigDir(options.homeDir ?? (env.XDG_CONFIG_HOME ? undefined : homeDir), env);
   const worktree = await gitWorktreeRoot(cwd).then((root) => realpath(root)).catch(() => undefined);
   const worktreeRoot = worktree ?? await realpath(cwd);
+  const runtime: RuntimeIdentity = process.argv[1] === undefined
+    ? { entryRealpath: null, status: 'unavailable', build: null }
+    : await inspectRuntimeIdentity(svegaRoot, process.argv[1]);
   const overlay = worktree === undefined ? undefined : await readRepoOverlayConfig(worktree).catch(() => undefined);
   const [projectConfig, remoteUrl] = await Promise.all([
     loadProjectScopeConfig(join(configDir, 'projects.json')).catch(() => undefined),
@@ -865,7 +871,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const checks = [...baseChecks, modelCheck, tsconfigCheck, hygieneCheck].filter((result) => result !== undefined);
   const status = checks.some((result) => result.status === 'error') ? 'error'
     : checks.some((result) => result.status === 'warn') ? 'warn' : 'ok';
-  return { worktreeRoot, checks, status };
+  return { worktreeRoot, checks, status, runtime };
 }
 
 async function inspectDoctorModels(params: {
