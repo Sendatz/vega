@@ -20,6 +20,7 @@ export interface VerifiedCandidateResult extends CandidateOutcome {
 export async function evaluateCandidate(
   options: VerifiedCandidateOptions,
   use: (candidate: Candidate, plan: CandidatePlan) => Promise<CandidateOutcome>,
+  errorMode: 'report' | 'throw' = 'report',
 ): Promise<VerifiedCandidateResult> {
   let candidateTreeSha = '';
   let plan: CandidatePlan = { features: [], requiredFeatures: [], uncoveredPaths: [], reasons: [] };
@@ -36,6 +37,7 @@ export async function evaluateCandidate(
       return plan.reasons.length > 0 ? { reasons: plan.reasons } : use(candidate, plan);
     });
   } catch (error) {
+    if (errorMode === 'throw') throw error;
     outcome = { reasons: [error instanceof Error ? error.message : String(error)] };
   }
   const valid = outcome.reasons.length === 0;

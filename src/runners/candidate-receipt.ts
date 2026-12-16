@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import {
   createFeatureReceipt, hashFeatureArtifacts, verifyFeatureReceipt, type FeatureReceiptExpectation, type FeatureRecord,
 } from '../core/feature-receipt.js';
-import { readReceipt, writeReceipt, type ReceiptStore } from './receipt-files.js';
+import { InvalidStoredEvidence, readReceipt, writeReceipt, type ReceiptStore } from './receipt-files.js';
 import { loadRecord, storeObservation } from './receipt-observation.js';
 
 export type CandidateReceiptInput = Omit<FeatureReceiptExpectation, 'records' | 'unattended'>;
@@ -29,12 +29,13 @@ function parseBundle(raw: string): { readonly receipt: unknown; readonly observa
   let value: unknown;
   try {
     value = JSON.parse(raw);
-  } catch {
-    throw new Error('Stored receipt is malformed.');
+  } catch (error: unknown) {
+    if (error instanceof SyntaxError) throw new InvalidStoredEvidence('Stored receipt is malformed.');
+    throw error;
   }
   if (typeof value !== 'object' || value === null || !('receipt' in value)
     || !('observations' in value) || !Array.isArray(value.observations)) {
-    throw new Error('Stored receipt is malformed.');
+    throw new InvalidStoredEvidence('Stored receipt is malformed.');
   }
   return { receipt: value.receipt, observations: value.observations };
 }
