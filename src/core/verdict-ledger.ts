@@ -963,7 +963,7 @@ function retainVerificationAttempts(record: VerdictRecord, previous: VerdictReco
   return { ...record, metrics, attemptsHistory: [...attempts.values()] };
 }
 
-type RejectionScope = {
+export type RejectionScope = {
   readonly candidate: RejectedChange;
   readonly taskId: string;
   readonly linkedPr?: number;
@@ -1000,6 +1000,13 @@ function hasRejectedIdentity(record: VerdictRecord, candidate: RejectedChange): 
     || record.rejectionHistory?.some((rejected) => matchesRejectedChange(candidate, rejected)) === true;
 }
 
+export function hasRejectedTaskChange(
+  records: readonly VerdictRecord[], prRef: string, scope: RejectionScope,
+): boolean {
+  const keys = rejectionScopeKeys(prRef, scope);
+  return records.some((prior) => keys.has(verdictPrKey(prior.prRef)) && hasRejectedIdentity(prior, scope.candidate));
+}
+
 async function persistVerdict(
   ledgerPath: string, record: VerdictInput, authPolicy: VerdictAuthPolicy | undefined, rejectionScope?: RejectionScope,
 ): Promise<VerdictRecord> {
@@ -1014,11 +1021,9 @@ async function persistVerdict(
   const countersign = record.countersign === undefined ? {} : { countersign: bindCountersign(record, record.countersign, authPolicy) };
   return withLedgerLock(ledgerPath, async () => {
     const records = await loadVerdictLedger(ledgerPath);
-    if (rejectionScope !== undefined && record.decision !== 'fail') {
-      const keys = rejectionScopeKeys(record.prRef, rejectionScope);
-      const rejected = records.some((prior) => keys.has(verdictPrKey(prior.prRef))
-        && hasRejectedIdentity(prior, rejectionScope.candidate));
-      if (rejected) throw new Error('This change was already rejected. Modify the change and run checks again.');
+    if (rejectionScope !== undefined && record.decision !== 'fail'
+      && hasRejectedTaskChange(records, record.prRef, rejectionScope)) {
+      throw new Error('This change was already rejected. Modify the change and run checks again.');
     }
     const sealed = sealReceipt(
       { ...record, ...countersign, recordedAt: new Date().toISOString() }, computeVerdictReceiptDigest(record), 'verifier', authPolicy,
