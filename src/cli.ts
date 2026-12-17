@@ -22,12 +22,15 @@ import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resol
 import { automationHoldDir } from './cli-feature-decision.js';
 import { reconcileObservedSnapshot } from './cli-work-snapshot.js';
 import { parseFeatureArguments } from './cli-feature-arguments.js';
+import { assertHoldRecordingOptions } from './cli-hold-options.js';
+import { landedIncidents } from './cli-landed-incidents.js';
 import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch } from './cli-features.js';
 import { assertFeatureSources } from './cli-feature-sources.js';
 import { prepareLandedSources } from './cli-feature-sources.js';
 import { toLandedPolicy } from './cli-landed-policy.js';
 import { assessLandedResult } from './cli-landed-result.js';
 import { listAutomationHolds } from './core/automation-hold.js';
+import { recordLandedHolds } from './core/landed-hold-store.js';
 import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
 import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
@@ -59,6 +62,7 @@ import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRe
   resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch } from './core/post-merge-watch.js';
+import type { LandedChecks } from './core/post-merge-watch.js';
 import { readCheckRuns, readLanding } from './cli-post-merge.js';
 import { recheckLandedFeatures } from './runners/post-merge-recheck.js';
 import type { LandedPolicy, LandedRecheck } from './runners/post-merge-recheck.js';
@@ -414,7 +418,7 @@ const commands = {
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
-      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--json]\n'
+      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--record-holds] [--json]\n'
       + '       svega pr list-holds [--json]\n'
       + '       svega pr verify-features --pr <n> --by <reviewer> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
@@ -2993,8 +2997,11 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
 
 async function watchPostMerge(args: Invocation): Promise<number> {
   const recheckFeatures = args.flag('recheck-features');
+  const recordHolds = args.flag('record-holds');
   if (recheckFeatures && args.positionals.length !== 2) throw new Error('--recheck-features does not accept extra operands');
-  if (args.flag('record-holds')) throw new Error('--record-holds is not supported');
+  if (recordHolds && (!recheckFeatures || args.positionals.length !== 2)) {
+    throw new Error('--record-holds requires pr watch-post-merge <pr> --recheck-features');
+  }
   const prNumber = integer(required(args.positionals[1], 'PR number'), 'PR number', 1);
   const expectedChecks = args.list('expected-check');
   const releaseChecks = args.list('release-check');
@@ -3004,15 +3011,40 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const executor = makeGhExecutor(args.env);
   const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
   const landing = await readLanding(gh, prNumber);
+  const record = async (assessment?: { readonly ci: LandedChecks; readonly release: LandedChecks; readonly features: LandedRecheck }) => {
+    if (!recordHolds) return undefined;
+    try {
+      return await recordLandedHolds(
+        automationHoldDir((await autopilotState(args)).evidenceDir), landedIncidents(prNumber, landing, assessment),
+      );
+    } catch {
+      return { holds: [], holdErrors: ['Holds could not be recorded.'] };
+    }
+  };
+  const printWithHolds = <T extends object>(
+    result: T, summary: string, stored: Awaited<ReturnType<typeof recordLandedHolds>> | undefined, healthy?: boolean,
+  ): boolean => {
+    const output = stored === undefined ? result : {
+      ...result, holds: stored.holds, holdErrors: stored.holdErrors,
+      ...(stored.holdErrors.length === 0 ? {} : { error: stored.holdErrors.join(' ') }),
+      ...(healthy === undefined ? {} : { healthy: healthy && stored.holdErrors.length === 0 }),
+    };
+    const holdText = stored === undefined ? ''
+      : ` Holds: ${stored.holds.map(({ id }) => id).join(', ') || 'none'}.${stored.holdErrors.length > 0 ? ` ${stored.holdErrors.join(' ')}` : ''}`;
+    args.print(output, `${summary}${holdText}`);
+    return stored !== undefined && stored.holdErrors.length > 0;
+  };
   if (landing.kind === 'open') {
     const summary = `PR #${prNumber} is not merged yet (state: ${landing.state}).`;
-    args.print({ prNumber, status: 'pending', summary }, summary);
-    return 2;
+    const stored = await record();
+    const recordingFailed = printWithHolds({ prNumber, status: 'pending', summary }, summary, stored, false);
+    return recordingFailed ? 1 : 2;
   }
   if (landing.kind === 'unknown' || landing.branch === undefined) {
     const summary = `PR #${prNumber} landing state could not be verified.`;
-    args.print({ prNumber, status: 'pending', summary }, summary);
-    return 2;
+    const stored = await record();
+    const recordingFailed = printWithHolds({ prNumber, status: 'pending', summary }, summary, stored, false);
+    return recordingFailed ? 1 : 2;
   }
   const { mergeCommitSha, branch } = landing;
   const { checks, problems } = await readCheckRuns(gh, mergeCommitSha);
@@ -3054,8 +3086,9 @@ async function watchPostMerge(args: Invocation): Promise<number> {
     const featureReasons = result.features.reasons.length > 0 ? ` Feature reasons: ${result.features.reasons.join('; ')}.` : '';
     const lookupReasons = result.problems.length > 0 ? ` ${result.problems.join('; ')}.` : '';
     const summary = `${assessed.verdict.summary}${featureReasons}${lookupReasons}`;
-    args.print(result, summary);
-    return changedConfiguration ? 1 : assessed.exitCode;
+    const stored = await record({ ci: assessed.ci, release: assessed.release, features: result.features });
+    const recordingFailed = printWithHolds(result, summary, stored, result.healthy);
+    return recordingFailed ? 1 : changedConfiguration ? 1 : assessed.exitCode;
   }
   const verdict = evaluatePostMergeWatch({
     mergeCommitSha, prNumber, branch, checks: problems.length === 0 ? checks : [],
@@ -6856,7 +6889,10 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       throw new Error('--recheck-features is only valid for pr watch-post-merge');
     }
     if (recheckCount > 1) throw new Error('--recheck-features may be given only once');
-    if (recordHolds) throw new Error('--record-holds is not supported');
+    if (recordHolds) {
+      if (invokedAs !== 'pr') throw new Error('--record-holds is only valid for pr watch-post-merge');
+      assertHoldRecordingOptions(parsed.options);
+    }
     if (values.help) {
       write(stdout, values.json ? JSON.stringify(helpJson(), null, 2) : formatCommandUsage(canonical));
       return 0;
