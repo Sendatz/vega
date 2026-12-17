@@ -863,6 +863,9 @@ function exceptionBindingError(record: VerdictInput): string | undefined {
     || record.ownerId !== ownerId || (record.prRef.startsWith('work:') && record.prRef !== `work:${taskId}`)) {
     return 'Policy exception belongs to another task, commit or policy.';
   }
+  if (foldIdentity(record.verifierId) === foldIdentity(record.ownerId)) {
+    return 'Policy exception requires a verifier other than its owner.';
+  }
   if (foldIdentity(record.verifierId) === foldIdentity(exception.signedBy)) {
     return 'Policy exception requires a verifier other than its signer.';
   }
