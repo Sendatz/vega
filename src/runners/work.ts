@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   GateProof,
   GateReport,
@@ -566,6 +567,17 @@ async function directoryExists(path: string): Promise<boolean> {
   }
 }
 
+function agreesOnException(
+  item: Extract<WorkItem, { readonly stage: 'review-passed' }>, record: VerdictRecord | undefined,
+): boolean {
+  const { exception, summary } = item.gate;
+  if (!isDeepStrictEqual(exception, record?.exception)) return false;
+  if (exception !== undefined && exception.target.taskId !== item.id) return false;
+  const expected = exception === undefined ? [] : [exceptionSummary(exception)];
+  return [summary, ...(record === undefined ? [] : [record.gateSummary])].every((text) =>
+    isDeepStrictEqual(text.split(', ').filter((entry) => entry.startsWith('policy:exception')), expected));
+}
+
 export async function observeWork(options: ObserveWorkOptions): Promise<WorkObservation> {
   const executor = options.executor ?? defaultWorkExecutor;
   const env = options.env ?? process.env;
@@ -578,6 +590,14 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
   let verdictValid: WorkObservation['verdictValid'];
   const exceptionReview = options.item.stage === 'review-passed'
     && (options.item.gate.exception !== undefined || options.ledgerRecord?.exception !== undefined);
+
+  if (options.item.stage === 'review-passed' && !agreesOnException(options.item, options.ledgerRecord)) {
+    verdictValid = {
+      valid: false,
+      carriedByPatchId: false,
+      reason: 'The task check and the recorded review disagree on the policy exception. Run new checks and a fresh independent review.',
+    };
+  }
 
   if (gitCwd !== undefined) {
     const rev = await execLocal(
