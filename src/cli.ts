@@ -66,7 +66,7 @@ import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprin
 import type { BaselineSnapshot } from './core/ratchet.js';
 import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
-import { formatAgentFixFeedback } from './core/agent-fix-feedback.js';
+import { formatAgentFixFeedback, repeatedReviewAdvice } from './core/agent-fix-feedback.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
@@ -2268,6 +2268,18 @@ function quoteShellArg(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+function safeReviewAdvice(advice: NonNullable<ReturnType<typeof repeatedReviewAdvice>>) {
+  const clean = (value: string) => value
+    .replace(/\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001B\\)|[@-_])/g, '')
+    .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g, ' ')
+    .trim();
+  return {
+    invariant: clean(advice.invariant),
+    counterexample: clean(advice.counterexample),
+    proposal: 'Change the API or type so that the invariant cannot be violated. Keep the failing example as a regression test.',
+  };
+}
+
 function executableOriginTrust(
   origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root,
 ): OriginTrust {
@@ -4192,9 +4204,25 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   );
   const nextLine = next.command ?? next.action;
   const note = updated.stage === 'stopped' ? ` (stopped: ${updated.stop.reason})` : '';
+  const reviewAdvice = decision === 'fail' && updated.stage !== 'stopped'
+    ? repeatedReviewAdvice(updated.history)
+    : undefined;
+  const safeAdvice = reviewAdvice === undefined ? undefined : safeReviewAdvice(reviewAdvice);
+  const adviceText = safeAdvice === undefined
+    ? []
+    : [
+        'Review advice:',
+        `  invariant: ${JSON.stringify(safeAdvice.invariant)}`,
+        `  counterexample: ${JSON.stringify(safeAdvice.counterexample)}`,
+        `  proposal: ${JSON.stringify(safeAdvice.proposal)}`,
+      ];
   args.print(
-    { item: updated, verdict: record, next },
-    `${formatTaskLabel(updated)} · ${formatTaskStageLabel(updated)}${note} (${decision} by ${verifierId})\nnext: ${nextLine}`,
+    { item: updated, verdict: record, next, ...(safeAdvice === undefined ? {} : { reviewAdvice: safeAdvice }) },
+    [
+      `${formatTaskLabel(updated)} · ${formatTaskStageLabel(updated)}${note} (${decision} by ${verifierId})`,
+      ...adviceText,
+      `next: ${nextLine}`,
+    ].join('\n'),
   );
   return 0;
 }
