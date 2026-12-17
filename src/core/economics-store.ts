@@ -63,7 +63,7 @@ export function economicsSamplesPath(cacheRoot: string, repoId?: string): string
   return join(cacheRoot, 'economics', `${repoId ?? 'global'}.jsonl`);
 }
 
-async function acquireEconomicsLock(filePath: string): Promise<LockHandle> {
+export async function acquireEconomicsLock(filePath: string): Promise<LockHandle> {
   const lockDir = dirname(filePath);
   const name = basename(filePath);
   const deadline = Date.now() + 5000;
