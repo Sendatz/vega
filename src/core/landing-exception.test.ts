@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import type { ExceptionTarget, VerdictAuthPolicy, VerdictRecord } from '../types.js';
+import {
+  evaluateTrunkImpact, executeReviewedLanding, executeSafeLanding, formatLandingReportText,
+  type EvaluatedTrunkImpact, type LandingExecutor, type SafeLandingInput,
+} from './landing.js';
+import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
+import { requiredCiFixture } from './required-ci.test.fixture.js';
+import { exceptionSummary } from './task-exception-text.js';
+import { createTaskException } from './task-exception.js';
+import { computeVerdictReceiptDigest, signReceiptDigest } from './verdict-ledger.js';
+
+const SIGNED = '2020-01-02T00:00:00.000Z';
+const NOW = '2020-01-02T00:30:00.000Z';
+const LAST = '2020-01-02T00:59:59.999Z';
+const EXPIRES = '2020-01-02T01:00:00.000Z';
+const POLICY = 'e'.repeat(64);
+const MERGED = 'd'.repeat(40);
+const APP = 'owner/repo';
+
+const auth: VerdictAuthPolicy = {
+  rootSigningKey: 'synthetic-root-key', verifierSigningKey: 'synthetic-verifier-key',
+  authorizedRoots: ['root-r'], requireSignedReceipts: true,
+};
+
+function clock(t: TestContext): void {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(NOW) });
+}
+
+async function fixture(t: TestContext) {
+  const parent = await mkdtemp(join(tmpdir(), 'svega landing ü '));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, 'a dir ü');
+  await mkdir(join(root, 'src'), { recursive: true });
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const commit = async (file: string, content: string) => {
+    await writeFile(join(root, file), content);
+    git('add', '.');
+    git('commit', '-q', '-m', file);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@example.test');
+  const base = await commit('src/index.ts', 'export const value = 1;\n');
+  git('checkout', '-q', '-b', 'change');
+  const head = await commit('src/index.ts', 'export const value = 2;\n');
+  git('checkout', '-q', 'main');
+  const moved = await commit('unrelated.md', 'trunk moved\n');
+  const tree = git('rev-parse', `${head}^{tree}`);
+  return { root, git, base, head, moved, tree };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+function record(repo: Fixture, change: Partial<ExceptionTarget> | 'none' = {}): VerdictRecord {
+  const plain = {
+    prRef: '42', baseSha: repo.base, headSha: repo.head, patchId: 'patch', deltaFingerprint: 'delta', policyHash: POLICY,
+    ownerId: 'ana', verifierId: 'ben', decision: 'pass' as const, summary: 'Exercised.', liveEvidence: ['synthetic run'],
+    gateSummary: 'tsc:pass', gateLoosening: [], recordedAt: NOW,
+  };
+  let unsigned: VerdictRecord = plain;
+  if (change !== 'none') {
+    const exception = createTaskException(
+      {
+        taskId: 'task-1', ownerId: 'ana', baseSha: repo.base, headSha: repo.head, treeSha: repo.tree,
+        policyHash: POLICY, ruleId: 'ts/no-non-null-assertion', file: 'src/index.ts', line: 1, column: 1, ...change,
+      },
+      { signedBy: 'root-r', reason: 'Checked twice.', proof: 'synthetic proof', expiresAt: EXPIRES },
+      auth, SIGNED,
+    );
+    unsigned = { ...plain, gateSummary: `tsc:pass, ${exceptionSummary(exception)}`, exception };
+  }
+  const receiptDigest = computeVerdictReceiptDigest(unsigned);
+  return { ...unsigned, receiptDigest, signature: signReceiptDigest(receiptDigest, 'synthetic-verifier-key') };
+}
+
+function evaluate(repo: Fixture, verdictRecord: VerdictRecord, trunkRef: string): Promise<EvaluatedTrunkImpact> {
+  return evaluateTrunkImpact({
+    worktreeRoot: repo.root, baseRef: repo.base, headRef: repo.head, trunkRef, rebasedCount: 0, verdictRecord,
+    currentHeadSha: repo.head, currentPatchId: 'patch', currentBaseSha: repo.base, currentDeltaFingerprint: 'delta',
+    currentPolicyHash: POLICY, authPolicy: auth,
+  });
+}
+
+function github(repo: Fixture, onCiRead: () => void = () => {}, rules: readonly { readonly type: string }[] = []) {
+  let writes = 0;
+  let calls = 0;
+  const executor: LandingExecutor = async (command, args) => {
+    assert.equal(command, 'gh');
+    calls += 1;
+    const requiredCi = requiredCiFixture(args, { repo: APP, branch: 'main', head: repo.head, trunk: repo.base });
+    if (requiredCi !== undefined) {
+      if (args[1] === 'graphql') onCiRead();
+      const rulesRead = args[1]?.includes('/rules/branches/') === true;
+      return { stdout: JSON.stringify(rulesRead ? [rules] : requiredCi) };
+    }
+    if (isLandingRepoView(args)) {
+      return { stdout: JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: repo.base } }, nameWithOwner: APP }) };
+    }
+    if (isLandingPrView(args, 42, ['before', 'after', 'auto'])) {
+      return { stdout: JSON.stringify({
+        state: writes > 0 ? 'MERGED' : 'OPEN', mergedAt: writes > 0 ? NOW : null, baseRefName: 'main',
+        headRefOid: repo.head, baseRefOid: repo.base, mergeCommit: writes > 0 ? { oid: MERGED } : null,
+      }) };
+    }
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      writes += 1;
+      return { stdout: '' };
+    }
+    throw new Error(`unexpected gh ${args.join(' ')}`);
+  };
+  return { executor, calls: () => calls, writes: () => writes };
+}
+
+function landing(impact: EvaluatedTrunkImpact, executor: LandingExecutor): SafeLandingInput {
+  return { repoRoot: '/fixture', prNumber: 42, mode: 'full', impact, executor };
+}
+
+async function authorized(t: TestContext) {
+  clock(t);
+  const repo = await fixture(t);
+  const impact = await evaluate(repo, record(repo), repo.base);
+  return { repo, impact };
+}
+
+test('the authorized version merges once by a fresh manual landing and reports its expiry', async (t) => {
+  const { repo, impact } = await authorized(t);
+  assert.equal(impact.action, 'merge', impact.reasons.join(' '));
+  assert.deepEqual(impact.evaluatedRefs, { head: repo.head, trunk: repo.base, exceptionExpiresAt: EXPIRES });
+  assert.match(formatLandingReportText(impact), /policy exception .*2020-01-02T01:00:00\.000Z/i);
+  const output = JSON.stringify(impact);
+  for (const secret of ['synthetic-root-key', 'synthetic-verifier-key', 'signature', 'digest', 'synthetic proof']) {
+    assert.equal(output.includes(secret), false, secret);
+  }
+  t.mock.timers.setTime(Date.parse(LAST));
+  const fake = github(repo);
+  const result = await executeSafeLanding(landing(impact, fake.executor));
+  assert.equal(result.status, 'merged', result.reason);
+  assert.equal(fake.writes(), 1);
+});
+
+test('a moved trunk or another tree requires a fresh review', async (t) => {
+  clock(t);
+  const repo = await fixture(t);
+  for (const [label, verdict, trunk] of [
+    ['moved trunk', record(repo), repo.moved],
+    ['trunk at head', record(repo), repo.head],
+    ['another tree', record(repo, { treeSha: repo.git('rev-parse', `${repo.base}^{tree}`) }), repo.base],
+  ] as const) {
+    const impact = await evaluate(repo, verdict, trunk);
+    assert.equal(impact.action, 'blocked-no-verdict', label);
+    assert.equal(impact.evaluatedRefs, undefined, label);
+    assert.match(impact.reasons.join(' '), /policy exception.*fresh review/i, label);
+  }
+});
+
+test('exception evidence is captured before the first await', async (t) => {
+  clock(t);
+  const repo = await fixture(t);
+  const verdict: { -readonly [K in keyof VerdictRecord]: VerdictRecord[K] } = record(repo);
+  const pending = evaluate(repo, verdict, repo.base);
+  delete verdict.exception;
+  Object.assign(verdict, record(repo, 'none'));
+  const impact = await pending;
+  assert.equal(impact.action, 'merge', impact.reasons.join(' '));
+  assert.equal(impact.evaluatedRefs?.exceptionExpiresAt, EXPIRES);
+});
+
+test('automatic, queued and reviewed landing never write under an exception', async (t) => {
+  const { repo, impact } = await authorized(t);
+  const autoMerge = { decision: 'auto-merge', tier: 'low', reasons: [] } as const;
+  let confirmations = 0;
+  const confirm = async () => {
+    confirmations += 1;
+    return true;
+  };
+  for (const [label, land] of [
+    ['risk auto', (input: SafeLandingInput) => executeSafeLanding({ ...input, riskAutoOnly: true, riskVerdict: autoMerge })],
+    ['queue', (input: SafeLandingInput) => executeSafeLanding({ ...input, mergeQueue: true })],
+    ['queue dry run', (input: SafeLandingInput) => executeSafeLanding({ ...input, mergeQueue: true, dryRun: true })],
+    ['reviewed', (input: SafeLandingInput) => executeReviewedLanding(input, confirm)],
+  ] as const) {
+    const fake = github(repo);
+    const result = await land(landing(impact, fake.executor));
+    assert.equal(result.status, 'blocked', label);
+    assert.match(result.reason, /policy exception.*manual/i, label);
+    assert.equal(fake.writes(), 0, label);
+    assert.equal(fake.calls(), 0, label);
+  }
+  assert.equal(confirmations, 0);
+});
+
+test('an expired or malformed expiry blocks before any call', async (t) => {
+  const { repo, impact } = await authorized(t);
+  const refs = { head: repo.head, trunk: repo.base };
+  t.mock.timers.setTime(Date.parse(EXPIRES));
+  for (const exceptionExpiresAt of [
+    EXPIRES, '', 'tomorrow', '2030', '2030-01-01', '2030-02-30T00:00:00.000Z', '2030-01-01T00:00:00+00:00',
+  ]) {
+    const fake = github(repo);
+    const changed = { ...impact, evaluatedRefs: { ...refs, exceptionExpiresAt } };
+    const result = await executeSafeLanding(landing(changed, fake.executor));
+    assert.equal(result.status, 'blocked', exceptionExpiresAt);
+    assert.match(result.reason, /policy exception.*expired/i, exceptionExpiresAt);
+    assert.equal(fake.calls(), 0, exceptionExpiresAt);
+  }
+});
+
+test('an exception that expires while CI is read is never written', async (t) => {
+  const { repo, impact } = await authorized(t);
+  let ciReads = 0;
+  const fake = github(repo, () => {
+    ciReads += 1;
+    t.mock.timers.setTime(Date.parse(EXPIRES));
+  });
+  const result = await executeSafeLanding(landing(impact, fake.executor));
+  assert.equal(ciReads, 1);
+  assert.equal(result.status, 'blocked', result.reason);
+  assert.match(result.reason, /policy exception.*expired/i);
+  assert.equal(fake.writes(), 0);
+});
+
+test('a verdict without an exception keeps its refs and can still be auto-merged', async (t) => {
+  clock(t);
+  const repo = await fixture(t);
+  const impact = await evaluate(repo, record(repo, 'none'), repo.base);
+  assert.deepEqual(impact.evaluatedRefs, { head: repo.head, trunk: repo.base });
+  assert.equal((await evaluate(repo, record(repo, 'none'), repo.moved)).action, 'merge');
+  const fake = github(repo);
+  const result = await executeSafeLanding({
+    ...landing(impact, fake.executor), riskAutoOnly: true,
+    riskVerdict: { decision: 'auto-merge', tier: 'low', reasons: [] },
+  });
+  assert.equal(result.status, 'merged', result.reason);
+  assert.equal(fake.writes(), 1);
+});
+
+test('a merge queue on the target branch blocks a manual landing under an exception before any write', async (t) => {
+  const { repo, impact } = await authorized(t);
+  const fake = github(repo, undefined, [{ type: 'merge_queue' }]);
+  const result = await executeSafeLanding(landing(impact, fake.executor));
+  assert.equal(result.status, 'blocked', result.reason);
+  assert.match(result.reason, /policy exception.*merge queue/i);
+  assert.equal(fake.writes(), 0);
+});
+
+test('a merge queue on the target branch keeps the ordinary manual write without an exception', async (t) => {
+  clock(t);
+  const repo = await fixture(t);
+  const impact = await evaluate(repo, record(repo, 'none'), repo.base);
+  const fake = github(repo, undefined, [{ type: 'merge_queue' }]);
+  const result = await executeSafeLanding(landing(impact, fake.executor));
+  assert.equal(result.status, 'merged', result.reason);
+  assert.equal(fake.writes(), 1);
+});
