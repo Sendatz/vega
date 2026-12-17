@@ -41,6 +41,7 @@ import { parseWaveTasks } from './cli-wave-tasks.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
 import type { ResolvedPullRequest } from './core/landing-guard.js';
+import { readPrRequiredCi } from './core/pr-required-ci.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { discoverModelCatalog, matchCoveredPaths } from './core/model-catalog.js';
 import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, formatMorningDigestText,
@@ -3331,6 +3332,10 @@ function makeGhExecutor(env: NodeJS.ProcessEnv) {
   };
 }
 
+function readWorkPrRequiredCi(repoRoot: string, prNumber: number, headSha: string, trunkSha: string, env: NodeJS.ProcessEnv) {
+  return readPrRequiredCi({ repoRoot, prNumber, headSha, trunkSha, executor: makeGhExecutor(env) });
+}
+
 function scopedInvocation(args: Invocation, overrides: Readonly<Record<string, string | undefined>>): Invocation {
   return {
     ...args,
@@ -4583,6 +4588,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
     }
     const verifySurface = item.stage === 'checks-passed' ? await resolveVerifySurface(args, item.binding.worktreeRoot) : undefined;
     let outcome: { readonly action: LandingAction } | { readonly error: unknown } | undefined;
+    let requiredCi: Awaited<ReturnType<typeof readPrRequiredCi>> | undefined;
     if (
       item.stage === 'review-passed'
       && item.landingPending === undefined
@@ -4616,6 +4622,11 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
           stackMode: false,
         });
         outcome = { action: impact.action };
+        const prNumber = item.pr ?? (seen.remote.available ? seen.remote.pr?.number : undefined);
+        const refs = impact.evaluatedRefs;
+        if (impact.action === 'merge' && prNumber !== undefined && refs !== undefined && refs.head.length > 0 && refs.trunk.length > 0) {
+          requiredCi = await readWorkPrRequiredCi(wtRoot, prNumber, refs.head, refs.trunk, args.env);
+        }
       } catch (error) {
         outcome = { error };
       }
@@ -4624,6 +4635,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
       svegaRoot,
       ...(discoveredTrunk === undefined || discoveredTrunk === `refs/heads/${item.binding.branch}` ? {} : { trunkRef: discoveredTrunk }),
       ...(verifySurface === undefined ? {} : { verifySurface }),
+      ...(requiredCi === undefined ? {} : { requiredCi }),
     }, outcome);
     const createsPr = grouped && item.stage === 'review-passed' && item.landingPending === undefined && item.pr === undefined;
     actions.push((action.actor === 'lander' || createsPr) && !seen.remote.available
