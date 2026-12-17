@@ -711,6 +711,7 @@ export interface VerdictRecord {
   readonly runId?: string;
   readonly ownerId: string;
   readonly verifierId: string;
+  readonly exception?: ExceptionReceipt;
   readonly decision: VerdictDecision;
   readonly summary: string;
   readonly liveEvidence: readonly string[];
@@ -972,7 +973,7 @@ export interface GateProof {
   readonly summary: string;
   readonly checks: readonly {
     readonly tool: string;
-    readonly status: 'pass' | 'skip';
+    readonly status: 'pass' | 'skip' | 'exception';
     readonly customCheckId?: string;
     readonly evidence?: CustomCheckEvidence;
     readonly execution?: CheckExecutionStatus;
@@ -982,6 +983,7 @@ export interface GateProof {
   readonly testMode?: string;
   readonly testExecution?: TestExecutionEvidence;
   readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
+  readonly exception?: ExceptionReceipt;
   readonly ranAt: string;
 }
 
@@ -1042,8 +1044,9 @@ export interface WorkEvent {
   readonly at: string;
   readonly from: WorkStage | 'none';
   readonly to: WorkStage;
-  readonly cause: 'add' | 'repro' | 'gate' | 'verdict' | 'land' | 'stop' | 'observed';
+  readonly cause: 'add' | 'repro' | 'gate' | 'verdict' | 'land' | 'stop' | 'observed' | 'exception';
   readonly note?: string;
+  readonly exception?: ExceptionReceipt;
 }
 
 export interface WorkActiveRun {

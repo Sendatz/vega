@@ -2,6 +2,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type {
+  ExceptionReceipt,
   GateFailure,
   GateProof,
   LandingAction,
@@ -33,6 +34,7 @@ import type { MergeHold } from './merge-hold.js';
 import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
 import { isExceptionTarget } from './task-exception-target.js';
+import { isExceptionReceipt } from './task-exception.js';
 import { classifyTaskModel, requireTaskIdentity } from './task-model.js';
 
 export interface NewWork {
@@ -142,7 +144,7 @@ const stopReasons: ReadonlySet<unknown> = new Set<StopTheLineReason>([
   'cannot-reproduce', 'expected-behavior', 'high-risk', 'user-requested-stop', 'retry-limit-reached',
 ]);
 const eventCauses: ReadonlySet<unknown> = new Set<WorkEvent['cause']>([
-  'add', 'repro', 'gate', 'verdict', 'land', 'stop', 'observed',
+  'add', 'repro', 'gate', 'verdict', 'land', 'stop', 'observed', 'exception',
 ]);
 
 const legacyStageMap: Readonly<Record<string, WorkStage>> = {
@@ -325,11 +327,21 @@ function isScopeReviewRecord(value: unknown): value is ScopeReviewRecord {
     && isCount(changedLineCount) && changedLineCount > maxDiffLines;
 }
 
+function hasMatchingExceptionCheck(proof: Record<string, unknown>, checks: readonly Record<string, unknown>[]): boolean {
+  const excepted = checks.filter((check) => check.status === 'exception');
+  if (!Object.hasOwn(proof, 'exception')) return excepted.length === 0;
+  const policies = checks.filter((check) => check.tool === 'policy');
+  const [policy] = policies;
+  return isExceptionReceipt(proof.exception)
+    && policies.length === 1 && excepted.length === 1 && excepted[0] === policy
+    && policy !== undefined && !Object.hasOwn(policy, 'customCheckId');
+}
+
 function isGateProof(value: unknown): value is GateProof {
   if (!isRecord(value) || Object.hasOwn(value, 'exceptionTarget')) return false;
   const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, reproRerun, scopeReview, ranAt } = value;
   const validChecks = Array.isArray(checks) && checks.every((entry) =>
-    isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip')
+    isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip' || entry.status === 'exception')
     && (entry.customCheckId === undefined || isText(entry.customCheckId))
     && (entry.execution === undefined || entry.execution === 'success' || entry.execution === 'failure' || entry.execution === 'not-run')
     && (entry.evidence === undefined || entry.evidence === 'static' || entry.evidence === 'exercise'));
@@ -341,6 +353,7 @@ function isGateProof(value: unknown): value is GateProof {
   );
   return [headSha, treeSha, baseSha, policyHash, summary].every(isText)
     && validChecks
+    && hasMatchingExceptionCheck(value, checks)
     && validModels
     && validWarnings
     && (testMode === undefined || isText(testMode))
@@ -382,6 +395,7 @@ function isGateFailure(value: unknown, task: FailureOwner): value is GateFailure
   const validFailedTests = failedTests === undefined || isFailedTestNames(failedTests);
   return isText(headSha) && Array.isArray(failing) && failing.every(isText)
     && validFailedTests && validModels && isTimestamp(ranAt)
+    && !Object.hasOwn(value, 'exception')
     && (!Object.hasOwn(value, 'exceptionTarget') || isBoundExceptionTarget(value.exceptionTarget, headSha, task));
 }
 
@@ -410,7 +424,40 @@ function isWorkEvent(value: unknown): value is WorkEvent {
     && (from === 'none' || workStages.has(from))
     && workStages.has(to)
     && eventCauses.has(cause)
-    && (note === undefined || typeof note === 'string');
+    && (note === undefined || typeof note === 'string')
+    && hasMatchingExceptionCause(value);
+}
+
+function hasMatchingExceptionCause(event: Record<string, unknown>): boolean {
+  if (event.cause !== 'exception') return !Object.hasOwn(event, 'exception');
+  return event.from === 'in-progress' && event.to === 'in-progress'
+    && isExceptionReceipt(event.exception) && event.at === event.exception.signedAt;
+}
+
+function isIssuedForTask(receipt: ExceptionReceipt, task: FailureOwner): boolean {
+  const { taskId, ownerId, baseSha } = receipt.target;
+  return taskId === task.id && ownerId === task.ownerId && baseSha === task.baseSha;
+}
+
+function followsItsException(receipt: ExceptionReceipt, history: readonly WorkEvent[]): boolean {
+  const index = history.findLastIndex((event) => event.to === 'checks-passed');
+  const gate = history[index];
+  return gate?.cause === 'gate' && gate.from === 'in-progress'
+    && isDeepStrictEqual(history[index - 1]?.exception, receipt)
+    && history.slice(index + 1).every((event) => event.to === 'review-passed' || event.to === 'merged');
+}
+
+function isTaskGateProof(value: unknown, task: FailureOwner, history: readonly WorkEvent[]): value is GateProof {
+  if (!isGateProof(value)) return false;
+  const receipt = value.exception;
+  if (receipt === undefined) return true;
+  const { headSha, treeSha, baseSha, policyHash } = receipt.target;
+  const ranAt = Date.parse(value.ranAt);
+  return isIssuedForTask(receipt, task)
+    && headSha === value.headSha && treeSha === value.treeSha
+    && baseSha === value.baseSha && policyHash === value.policyHash
+    && ranAt >= Date.parse(receipt.signedAt) && ranAt < Date.parse(receipt.expiresAt)
+    && followsItsException(receipt, history);
 }
 
 function isWorkActiveRun(value: unknown): value is WorkActiveRun {
@@ -443,6 +490,8 @@ function isWorkItem(value: unknown): value is WorkItem {
     || !workStages.has(stage)) {
     return false;
   }
+  const task = { id, ownerId, baseSha: binding.baseSha };
+  if (!history.every((event) => event.exception === undefined || isIssuedForTask(event.exception, task))) return false;
   const hasValidFramedProof = kind === 'bug'
     ? isReproProof(repro)
     : (repro === undefined || isReproProof(repro));
@@ -453,22 +502,22 @@ function isWorkItem(value: unknown): value is WorkItem {
       return kind === 'bug' && isReproProof(repro);
     case 'in-progress':
       return hasValidFramedProof
-        && (lastGate === undefined || isGateFailure(lastGate, { id, ownerId, baseSha: binding.baseSha }))
+        && (lastGate === undefined || isGateFailure(lastGate, task))
         && (lastVerdict === undefined || (
           isRecord(lastVerdict) && isText(lastVerdict.verifierId)
           && typeof lastVerdict.summary === 'string' && isTimestamp(lastVerdict.at)
         ));
     case 'checks-passed':
-      return hasValidFramedProof && isGateProof(gate);
+      return hasValidFramedProof && isTaskGateProof(gate, task, history);
     case 'review-passed':
-      return hasValidFramedProof && isGateProof(gate) && isWorkVerdictRef(verdict)
+      return hasValidFramedProof && isTaskGateProof(gate, task, history) && isWorkVerdictRef(verdict)
         && (landingPending === undefined || (
           isRecord(landingPending)
           && (landingPending.status === 'queued' || landingPending.status === 'pending-auto-merge')
           && isTimestamp(landingPending.at)
         ));
     case 'merged':
-      return hasValidFramedProof && isGateProof(gate) && isWorkVerdictRef(verdict) && isWorkLanding(landing);
+      return hasValidFramedProof && isTaskGateProof(gate, task, history) && isWorkVerdictRef(verdict) && isWorkLanding(landing);
     case 'stopped':
       return openWorkStages.has(stoppedFrom)
         && isRecord(stop) && stopReasons.has(stop.reason) && typeof stop.note === 'string' && isTimestamp(stop.at);
