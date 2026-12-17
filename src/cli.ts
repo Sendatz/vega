@@ -3817,6 +3817,9 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     const testMode = explicitTestMode ?? (Object.hasOwn(resolved.policy.tests, 'unit') ? 'unit' : undefined);
 
     const reproProof = 'repro' in claimed ? claimed.repro : undefined;
+    const recordedBaseIsAncestor = reproProof === undefined || reproProof.baseSha === gateBaseSha
+      ? undefined
+      : await isAncestor(reproProof.baseSha, gateBaseSha);
     const rerunRepro = reproProof === undefined
       ? undefined
       : async () => {
@@ -3838,7 +3841,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
                 isolated: true,
               }),
             );
-            return output.run;
+            return output;
           }
           const output = await runReproCommand({
             argv: reproProof.command,
@@ -3849,7 +3852,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
             baseSha: gateBaseSha,
             isolated: false,
           });
-          return output.run;
+          return output;
         };
 
     let gateReport: GateReport | undefined;
@@ -3857,6 +3860,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       item: claimed,
       headSha,
       baseSha: gateBaseSha,
+      ...(recordedBaseIsAncestor === undefined ? {} : { recordedBaseIsAncestor }),
       policyHash,
       authPolicy: verdictAuthPolicy(args.env),
       snapshot: () => snapshotTreeSha(worktreeRoot, join(scratchRoot, 'snapshot')),

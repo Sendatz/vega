@@ -3,10 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import type { ReproRerun } from '../core/repro-proof.js';
 import { exceptionTargetId } from '../core/task-exception-target.js';
 import { exceptionSummary } from '../core/task-exception-text.js';
 import { appendTaskException } from '../core/work-exception.js';
-import { applyGate, defaultWorkStorePath, loadWorkStore, updateWorkStore } from '../core/work.js';
+import {
+  applyGate, applyRepro, defaultWorkStorePath, loadWorkStore, updateWorkStore, type ReproRun,
+} from '../core/work.js';
 import type {
   ExceptionReceipt, ExceptionTarget, GateFinding, GateReport, RatchetedCheckResult, TestRunResult, VerdictAuthPolicy, WorkItem,
 } from '../types.js';
@@ -50,10 +53,13 @@ const testRun: TestRunResult = {
   tool: 'node-test', mode: 'unit', status: 'pass', exitCode: 0, durationMs: 1, command: 'node --test',
   stdout: '', stderr: '', execution: { status: 'success' },
 };
-const repro = {
+const repro: ReproRun = {
   command: ['node', 'repro.js'], exitCode: 0, timedOut: false, stdoutDigest: '1'.repeat(64),
   stderrDigest: '2'.repeat(64), baseSha: BASE, isolated: true, durationMs: 1,
 };
+const rerun = (change: Partial<ReproRun> = {}): ReproRerun => ({
+  run: { ...repro, ...change }, execution: { status: 'success' }, stdoutTruncated: false, stderrTruncated: false,
+});
 const target: ExceptionTarget = {
   taskId: 'task-1', ownerId: 'ana', baseSha: BASE, headSha: HEAD, treeSha: TREE, policyHash: POLICY_HASH,
   ruleId: 'ts/no-non-null-assertion', file: finding.file, line: 3, column: 7,
@@ -61,18 +67,21 @@ const target: ExceptionTarget = {
 const auth: VerdictAuthPolicy = { rootSigningKey: 'synthetic-root-key', authorizedRoots: ['root-r'] };
 const approval = { signedBy: 'root-r', reason: 'Narrowed, upstream.', proof: 'synthetic proof', expiresAt: EXPIRES };
 
-const start: WorkItem = {
+const unrecorded = {
   id: 'task-1', title: 'Add flag', ownerId: 'ana', kind: 'change', stage: 'in-progress',
   binding: { ownership: 'vega', worktreeRoot: '/repo', branch: 'topic', baseRef: 'main', baseSha: BASE },
   rebases: 0, failedVerdicts: 0, reproAttempts: 0, createdAt: CREATED, updatedAt: CREATED,
   history: [{ at: CREATED, from: 'none', to: 'created', cause: 'add' }],
-};
+} satisfies WorkItem;
+const recorded = applyRepro({ ...unrecorded, stage: 'created' }, repro, true, CREATED);
+assert.ok(recorded.stage === 'created' && 'repro' in recorded && recorded.repro);
+const start: WorkItem = { ...unrecorded, reproAttempts: recorded.reproAttempts, repro: recorded.repro };
 
 function options(item: WorkItem, overrides: Partial<RunWorkGateOptions> = {}): RunWorkGateOptions {
   return {
     item, headSha: HEAD, baseSha: BASE, policyHash: POLICY_HASH, now: LATER, authPolicy: auth,
     snapshot: async () => TREE, check: async () => report,
-    test: async () => testRun, testModeName: 'unit', rerunRepro: async () => repro,
+    test: async () => testRun, testModeName: 'unit', rerunRepro: async () => rerun(),
     ...overrides,
   };
 }
@@ -138,7 +147,7 @@ test('a stored approval passes the matching fresh recheck and survives the store
   const outcome = await passed(loaded, {
     check: async () => { ran.push('check'); return report; },
     test: async () => { ran.push('test'); return testRun; },
-    rerunRepro: async () => { ran.push('repro'); return repro; },
+    rerunRepro: async () => { ran.push('repro'); return rerun(); },
     snapshot: async () => { ran.push('snapshot'); return TREE; },
   });
   assert.deepEqual(ran, ['snapshot', 'check', 'test', 'repro', 'snapshot']);
@@ -240,15 +249,19 @@ test('a valid approval excuses no second or different failure', async () => {
     'failed test': tested({ status: 'fail', exitCode: 1 }),
     'test not run': tested({ execution: { status: 'not-run' } }),
     'wrong test mode': tested({ mode: 'integration' }),
-    'repro failure': { rerunRepro: async () => ({ ...repro, exitCode: 1 }) },
-    'repro timeout': { rerunRepro: async () => ({ ...repro, timedOut: true }) },
+    'repro failure': { rerunRepro: async () => rerun({ exitCode: 1 }) },
+    'repro timeout': { rerunRepro: async () => rerun({ timedOut: true }) },
     'tree drift during run': { snapshot: async () => (snapshots++ === 0 ? OTHER : TREE) },
-    'task base': { baseSha: OTHER, ...checked({ baseSha: OTHER }) },
+    'task base': {
+      baseSha: OTHER, recordedBaseIsAncestor: true, rerunRepro: async () => rerun({ baseSha: OTHER }),
+      ...checked({ baseSha: OTHER }),
+    },
   };
   for (const [label, overrides] of Object.entries(cases)) {
     await refused(approved, label, overrides);
   }
-  const { test: _test, rerunRepro: _repro, testModeName: _mode, ...bare } = options(approved);
+  const neverRecorded: WorkItem = { ...unrecorded, history: approved.history };
+  const { test: _test, rerunRepro: _repro, testModeName: _mode, ...bare } = options(neverRecorded);
   const nothing = await runWorkGate({ ...bare, check: async () => ({ ...report, checks: [policy], models: [] }) });
   assert.equal(nothing.passed, false, 'non-exercising');
 });

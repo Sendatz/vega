@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyGate, createWork } from '../core/work.js';
+import type { ReproRerun } from '../core/repro-proof.js';
+import { applyGate, applyRepro, createWork, type ReproRun } from '../core/work.js';
 import type { ExceptionTarget, GateFinding, GateReport, RatchetedCheckResult, TestRunResult, WorkItem } from '../types.js';
 import { runWorkGate, type RunWorkGateOptions } from './work.js';
 
@@ -37,7 +38,7 @@ const testRun: TestRunResult = {
   tool: 'node-test', mode: 'unit', status: 'pass', exitCode: 0, durationMs: 1, command: 'node --test',
   stdout: '', stderr: '', execution: { status: 'success' },
 };
-const repro = {
+const repro: ReproRun = {
   command: ['node', 'repro.js'], exitCode: 0, timedOut: false, stdoutDigest: '1'.repeat(64),
   stderrDigest: '2'.repeat(64), baseSha: BASE, isolated: true, durationMs: 1,
 };
@@ -58,8 +59,11 @@ const checked = (change: Partial<GateReport>): Partial<RunWorkGateOptions> => ({
 const withPolicy = (change: Partial<RatchetedCheckResult>, others: readonly RatchetedCheckResult[] = [tsc]) =>
   checked({ checks: [...others, { ...policy, ...change }] });
 const tested = (change: Partial<TestRunResult>): Partial<RunWorkGateOptions> => ({ test: async () => ({ ...testRun, ...change }) });
-const reproduced = (change: Partial<typeof repro> & { signal?: string }): Partial<RunWorkGateOptions> =>
-  ({ rerunRepro: async () => ({ ...repro, ...change }) });
+const rerun = (change: Partial<ReproRun>): ReproRerun => ({
+  run: { ...repro, ...change }, execution: { status: 'success' }, stdoutTruncated: false, stderrTruncated: false,
+});
+const reproduced = (change: Partial<ReproRun>): Partial<RunWorkGateOptions> =>
+  ({ item: applyRepro(work('task-1'), repro, true, NOW), rerunRepro: async () => rerun(change) });
 
 async function failureOf(overrides: Partial<RunWorkGateOptions>) {
   const outcome = await runWorkGate(options(overrides));
