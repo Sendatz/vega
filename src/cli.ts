@@ -24,6 +24,9 @@ import { reconcileObservedSnapshot } from './cli-work-snapshot.js';
 import { parseFeatureArguments } from './cli-feature-arguments.js';
 import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch } from './cli-features.js';
 import { assertFeatureSources } from './cli-feature-sources.js';
+import { prepareLandedSources } from './cli-feature-sources.js';
+import { toLandedPolicy } from './cli-landed-policy.js';
+import { assessLandedResult } from './cli-landed-result.js';
 import { listAutomationHolds } from './core/automation-hold.js';
 import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
@@ -57,6 +60,8 @@ import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRe
 import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch } from './core/post-merge-watch.js';
 import { readCheckRuns, readLanding } from './cli-post-merge.js';
+import { recheckLandedFeatures } from './runners/post-merge-recheck.js';
+import type { LandedPolicy, LandedRecheck } from './runners/post-merge-recheck.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
@@ -409,7 +414,7 @@ const commands = {
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
-      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
+      + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--json]\n'
       + '       svega pr list-holds [--json]\n'
       + '       svega pr verify-features --pr <n> --by <reviewer> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
@@ -421,7 +426,7 @@ const commands = {
       by: option, reason: option, proof: option,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
-      'expected-check': repeated, 'release-check': repeated,
+      'expected-check': repeated, 'release-check': repeated, 'recheck-features': flag, 'record-holds': flag,
     },
     summary: 'Record and check PR reviews, rule-change approvals and merges.',
     group: 'advanced',
@@ -700,8 +705,8 @@ async function repositoryConfigHash(root: string, raw: string | undefined) {
 }
 
 async function repositoryTrust(root: string, inputs: Awaited<ReturnType<typeof repositoryConfigHash>>,
-  store: Awaited<ReturnType<typeof loadTrustStore>>) {
-  const primaryRoot = await gitPrimaryRepoRoot(root);
+  store: Awaited<ReturnType<typeof loadTrustStore>>, identityRoot = root) {
+  const primaryRoot = await gitPrimaryRepoRoot(identityRoot);
   const fallbackRepoRoots = primaryRoot === undefined ? [] : [primaryRoot];
   const hasRecordedTrust = [root, ...fallbackRepoRoots].some((candidate) => Object.hasOwn(store.repos, resolve(candidate)));
   return evaluateRepoTrust({
@@ -823,8 +828,9 @@ function packResolverOptions(args: Invocation, worktreeRoot: string) {
   return { cachePacksDir: join(resolveCacheRoot(args.env), 'packs'), worktreeRoot, env: args.env };
 }
 
-async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string) {
+async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string, identityRoot?: string) {
   const root = await repoRoot(cwd);
+  const identityBase = identityRoot ?? root;
   await assertOutsideWorktree(root, ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json']
     .map((file) => join(args.configDir, file)));
   const [global, raw, store, projects, manifest, remote] = await Promise.all([
@@ -833,13 +839,13 @@ async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: strin
     loadTrustStore(join(args.configDir, 'trust.json')),
     loadProjectScopeConfig(join(args.configDir, 'projects.json')),
     readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
-    execGit(root, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
+    execGit(identityBase, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => ''),
   ]);
   const overlay = raw === undefined ? undefined : parseRepoOverlayConfig(raw, join(root, '.svega.json'));
   const packageName = isRecord(manifest) && typeof manifest.name === 'string' ? manifest.name : undefined;
-  const identity = repoIdentity({ root, remoteUrl: remote, ...(packageName === undefined ? {} : { packageName }) });
+  const identity = repoIdentity({ root: identityBase, remoteUrl: remote, ...(packageName === undefined ? {} : { packageName }) });
   const scope = matchWorkspaceScope({
-    cwd: root, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
+    cwd: identityBase, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
     ...(packageName === undefined ? {} : { packageName }),
   });
   const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(root);
@@ -848,7 +854,8 @@ async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: strin
       .flatMap((key) => isRecord(manifest[key]) ? Object.keys(manifest[key]) : [])
     : [];
   const inputs = await repositoryConfigHash(root, raw);
-  return { root, global, overlay, trust: await repositoryTrust(approvalRoot ?? root, inputs, store), store, projects, scope,
+  return { root, ...(identityRoot === undefined ? {} : { identityRoot: identityBase }), global, overlay,
+    trust: await repositoryTrust(approvalRoot ?? root, inputs, store, identityBase), store, projects, scope,
     stack, name: identity.repoName, org: identity.org, dependencies };
 }
 
@@ -863,7 +870,7 @@ async function missionPackRegistration(registration: PackRegistration, repoRoot:
 
 async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof repository>>, files?: readonly string[],
   mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean },
-  readOnly: boolean | 'feature' = false) {
+  readOnly: boolean | 'feature' | { readonly landedSourceRoot: string } = false) {
   const { root, global, overlay, stack, name, org, dependencies } = repo;
   const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
   if (readOnly === 'feature') await assertFeatureSources({ root, status: repo.trust.status, store: repo.store,
@@ -878,17 +885,27 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
     return { id: source, source, addedAt: '' };
   });
   if (registrations.length || local.length) await assertOutsideWorktree(root, sourceOptions.cachePacksDir);
+  const landedRegistrations = typeof readOnly === 'object'
+    ? await prepareLandedSources({ root, status: repo.trust.status, store: repo.store,
+      overlayPacks: overlay?.packs ?? [], registrations }, readOnly.landedSourceRoot)
+    : undefined;
   const resolved = await Promise.all([...registrations, ...local].map(async (registration) => {
     const repoLocal = !registeredIds.has(registration.id);
     if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
     const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
     const directory = mission?.forPreparation && repoLocal ? await readWorktreeDirectoryPack(source.source, root) : undefined;
-    const resolved = directory ?? await (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions));
+    const landedRegistration = landedRegistrations === undefined ? undefined : landedRegistrations.get(registration.id);
+    if (landedRegistrations !== undefined && !repoLocal && landedRegistration === undefined) {
+      throw new Error(`Landed pack mapping is missing for ${registration.id}.`);
+    }
+    const resolved = directory ?? await (landedRegistration === undefined
+      ? (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions))
+      : resolvePackSourceReadOnly(landedRegistration, sourceOptions));
     return { ...resolved, registration, repoLocal };
   }));
   const matchFiles = files ?? (resolved.some(({ manifest }) => manifest.match?.files?.length)
     ? (await execGit(root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean) : []);
-  const identity = mission?.source ?? { root, name, org };
+  const identity = mission?.source ?? { root: repo.identityRoot ?? root, name, org };
   const context = { cwd: identity.root, stack, repoName: identity.name, dependencies, files: matchFiles,
     ...(identity.org === undefined ? {} : { org: identity.org }) };
   const byId = new Map(resolved.map((entry) => [entry.registration.id, entry]));
@@ -2288,7 +2305,7 @@ function safeReviewAdvice(advice: NonNullable<ReturnType<typeof repeatedReviewAd
 }
 
 function executableOriginTrust(
-  origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root,
+  origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root, containmentRoot = sourceRoot,
 ): OriginTrust {
   if (origin.source === 'repo:overlay') {
     return repo.trust.status === 'trusted' ? { trusted: true } : { trusted: false, fix: 'svega trust approve' };
@@ -2308,13 +2325,16 @@ function executableOriginTrust(
     return repo.trust.status === 'trusted' ? { trusted: true } : { trusted: false, fix: 'svega trust approve' };
   }
   if (parsed.kind !== 'file') return { trusted: true };
-  return !isInside(sourceRoot, realpathSync(parsed.path)) || repo.trust.status === 'trusted'
+  const containedPath = containmentRoot === sourceRoot ? parsed.path : entry.packDir;
+  return !isInside(containmentRoot, realpathSync(containedPath)) || repo.trust.status === 'trusted'
     ? { trusted: true }
     : { trusted: false, fix: 'svega trust approve' };
 }
 
-function isExecutableOriginTrusted(origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root): boolean {
-  return executableOriginTrust(origin, repo, resolved, sourceRoot).trusted;
+function isExecutableOriginTrusted(
+  origin: PackOrigin, repo: Repository, resolved: PolicyResolution, sourceRoot = repo.root, containmentRoot = sourceRoot,
+): boolean {
+  return executableOriginTrust(origin, repo, resolved, sourceRoot, containmentRoot).trusted;
 }
 
 function readinessExecutables(repo: Repository, resolved: PolicyResolution): readonly ReadinessExecutable[] {
@@ -2972,6 +2992,9 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
 }
 
 async function watchPostMerge(args: Invocation): Promise<number> {
+  const recheckFeatures = args.flag('recheck-features');
+  if (recheckFeatures && args.positionals.length !== 2) throw new Error('--recheck-features does not accept extra operands');
+  if (args.flag('record-holds')) throw new Error('--record-holds is not supported');
   const prNumber = integer(required(args.positionals[1], 'PR number'), 'PR number', 1);
   const expectedChecks = args.list('expected-check');
   const releaseChecks = args.list('release-check');
@@ -2993,6 +3016,47 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   }
   const { mergeCommitSha, branch } = landing;
   const { checks, problems } = await readCheckRuns(gh, mergeCommitSha);
+  if (recheckFeatures) {
+    const sourceRoot = await repoRoot(cwd);
+    const cacheRoot = join(resolveCacheRoot(args.env), 'landed-recheck');
+    await assertOutsideWorktree(sourceRoot, cacheRoot);
+    let changedConfiguration = false;
+    const features = await recheckLandedFeatures({
+      repoRoot: sourceRoot, cacheRoot, mergeCommitSha, changedFileCount: landing.changedFiles,
+      loadPolicy: async (tree): Promise<LandedPolicy> => {
+        const repo = await repository(args, tree, sourceRoot, sourceRoot);
+        if (repo.trust.status === 'changed') {
+          changedConfiguration = true;
+          throw new Error('Repository configuration changed since it was approved.');
+        }
+        const snapshot = await resolvePolicy(args, repo, undefined, undefined, { landedSourceRoot: sourceRoot });
+        return toLandedPolicy({
+          sourceRoot, tree: repo.root, entries: snapshot.entries, policy: snapshot.policy,
+          isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, snapshot, sourceRoot, repo.root),
+          merge: mergeResolvedPolicy,
+        });
+      },
+    });
+    const changedFeatures: LandedRecheck = {
+      status: 'not-proven', reasons: ['Repository configuration changed since it was approved.'],
+      selected: [], regressed: [], unproven: [], unscoped: true,
+    };
+    const assessed = assessLandedResult({
+      mergeCommitSha, prNumber, branch, checks: problems.length === 0 ? checks : [],
+      ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
+      ...(releaseChecks.length > 0 ? { releaseChecks } : {}),
+    }, problems, changedConfiguration ? changedFeatures : features);
+    const result = {
+      prNumber, mergeCommitSha, branch, verdict: assessed.verdict, ci: assessed.ci, release: assessed.release,
+      features: changedConfiguration ? changedFeatures : features, healthy: assessed.healthy && !changedConfiguration,
+      problems: changedConfiguration ? ['Repository configuration changed since it was approved.', ...assessed.problems] : assessed.problems,
+    };
+    const featureReasons = result.features.reasons.length > 0 ? ` Feature reasons: ${result.features.reasons.join('; ')}.` : '';
+    const lookupReasons = result.problems.length > 0 ? ` ${result.problems.join('; ')}.` : '';
+    const summary = `${assessed.verdict.summary}${featureReasons}${lookupReasons}`;
+    args.print(result, summary);
+    return changedConfiguration ? 1 : assessed.exitCode;
+  }
   const verdict = evaluatePostMergeWatch({
     mergeCommitSha, prNumber, branch, checks: problems.length === 0 ? checks : [],
     ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
@@ -6780,6 +6844,13 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       args: canonical === 'check' ? expandFileOptions(parsed.options) : parsed.options,
       options, allowPositionals: true,
     });
+    const recheckCount = parsed.options.filter((token) => token === '--recheck-features' || token.startsWith('--recheck-features=')).length;
+    const recordHolds = parsed.options.some((token) => token === '--record-holds' || token.startsWith('--record-holds='));
+    if (recheckCount > 0 && (invokedAs !== 'pr' || positionals[0] !== 'watch-post-merge')) {
+      throw new Error('--recheck-features is only valid for pr watch-post-merge');
+    }
+    if (recheckCount > 1) throw new Error('--recheck-features may be given only once');
+    if (recordHolds) throw new Error('--record-holds is not supported');
     if (values.help) {
       write(stdout, values.json ? JSON.stringify(helpJson(), null, 2) : formatCommandUsage(canonical));
       return 0;
