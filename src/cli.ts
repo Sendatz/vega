@@ -71,6 +71,7 @@ import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
 import { planNextRound } from './core/next-plan.js';
+import { requireTaskIdentity } from './core/task-model.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
@@ -309,7 +310,7 @@ const commands = {
     group: 'checks',
   },
   task: {
-    usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--model <m>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
+    usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--harness <id>] [--model <full-id>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
@@ -321,7 +322,7 @@ const commands = {
       + '       svega task plan-next --json\n'
       + '       svega task plan-waves --tasks <file|->',
     options: {
-      tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
+      tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, harness: option, branch: option, worktree: option,
       base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
       stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, reason: option, note: option,
@@ -3472,6 +3473,11 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
   const kind: WorkKind = args.flag('bug') ? 'bug' : 'change';
   const contract = args.value('expected-result') ?? args.value('contract');
   const model = args.value('model');
+  const harness = args.value('harness');
+  const identity = requireTaskIdentity({
+    ...(model === undefined ? {} : { model }),
+    ...(harness === undefined ? {} : { harness }),
+  });
   const requestedBranch = args.value('branch')?.trim();
   const requestedWorktree = args.value('worktree');
   const [ownerId, { baseRef, baseSha }] = await Promise.all([
@@ -3490,7 +3496,7 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
       const created = createWork({
         title, kind, ownerId, binding,
         ...(contract === undefined ? {} : { contract }),
-        ...(model === undefined ? {} : { model }),
+        ...identity,
       }, id, now);
       return {
         store: { ...store, updatedAt: now, nextSeq, items: [...store.items, created] },
@@ -3531,7 +3537,7 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
         const created = createWork({
           title, kind, ownerId, binding,
           ...(contract === undefined ? {} : { contract }),
-          ...(model === undefined ? {} : { model }),
+          ...identity,
         }, reservedId, now);
         return {
           store: { ...store, updatedAt: now, items: [...store.items, created] },
@@ -6371,10 +6377,12 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
       delete options.input;
     }
-    if (canonical === 'job-run') {
+    const singleUse = canonical === 'job-run' ? { owner: 'run', names: ['parallel', 'max-diff-lines'] }
+      : canonical === 'task' ? { owner: 'add', names: ['model', 'harness'] } : undefined;
+    if (singleUse !== undefined) {
       const { positionals: [action = 'run'], tokens } = parseArgs({ args: parsed.options, options, strict: false, tokens: true });
-      for (const name of ['parallel', 'max-diff-lines']) {
-        if (action !== 'run') delete options[name];
+      for (const name of singleUse.names) {
+        if (action !== singleUse.owner) delete options[name];
         else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
           throw new Error(`--${name} may be given only once`);
         }
