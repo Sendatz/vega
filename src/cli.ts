@@ -66,7 +66,8 @@ import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatAgentFixFeedback } from './core/agent-fix-feedback.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
-import { exceptionSummary } from './core/task-exception-text.js';
+import { exceptionTargetId } from './core/task-exception-target.js';
+import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
 import { appendTaskException } from './core/work-exception.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
@@ -3857,6 +3858,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       headSha,
       baseSha: gateBaseSha,
       policyHash,
+      authPolicy: verdictAuthPolicy(args.env),
       snapshot: () => snapshotTreeSha(worktreeRoot, join(scratchRoot, 'snapshot')),
       check: async () => {
         gateReport = await gate(args, worktreeRoot, gateBaseSha);
@@ -3899,17 +3901,20 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         maxDiffLines,
       });
       const advisory = scopeReview.action === 'needs-ai-scope-review' ? scopeReview : undefined;
+      const excepted = updated.gate.exception !== undefined;
+      const reminder = 'Check the exception yourself and never pass on the approval alone. Its signer cannot review this task.';
+      const reviewerKickoff = excepted ? `${kickoff}\n${reminder}` : kickoff;
       const text = [
-        `${formatTaskLabel(updated)} · Checks passed (${updated.gate.summary})`,
+        `${formatTaskLabel(updated)} · Checks passed${excepted ? ' with an exception' : ''} (${updated.gate.summary})`,
         '',
         `Independent reviewer instructions — paste into a fresh agent that is not ${updated.ownerId}:`,
         '',
-        kickoff,
+        reviewerKickoff,
         '',
         ...(advisory === undefined ? [] : [`Scope review advisory (diff exceeded ${maxDiffLines} lines):`, '', advisory.prompt, '']),
         `next: ${nextLine}`,
       ].join('\n');
-      args.print({ item: updated, outcome, kickoff, next: nextLine, ...(advisory === undefined ? {} : { scopeReview: advisory }) }, text);
+      args.print({ item: updated, outcome, kickoff: reviewerKickoff, next: nextLine, ...(advisory === undefined ? {} : { scopeReview: advisory }) }, text);
       return 0;
     }
 
@@ -3918,10 +3923,15 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     const nextLine = `fix ${failing.join(', ')}, then run svega task run-checks ${displayId}`;
     const fixes = gateReport === undefined ? undefined : formatAgentFixFeedback(gateReport);
     const fixFeedback = fixes !== undefined && fixes.totalFindings > 0 ? fixes : undefined;
+    const target = outcome.passed ? undefined : outcome.failure.exceptionTarget;
     args.print(
-      { item: updated, outcome, ...(fixFeedback === undefined ? {} : { fixFeedback }), next: nextLine },
+      {
+        item: updated, outcome, ...(fixFeedback === undefined ? {} : { fixFeedback }),
+        ...(target === undefined ? {} : { exceptionTargetId: exceptionTargetId(target) }), next: nextLine,
+      },
       [
         `Checks failed for ${formatTaskLabel(updated)}: ${reason}`,
+        ...(target === undefined ? [] : [exceptionFindingText(target)]),
         ...(fixFeedback === undefined ? [] : [fixFeedback.prompt]),
         `next: ${nextLine}`,
       ].join('\n'),
@@ -3990,6 +4000,17 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   const previous = findVerdict(sharedLedger.records, prRef);
   const countersign = previous?.countersign;
   const authPolicy = verdictAuthPolicy(args.env);
+  const { exception } = item.gate;
+  if (exception !== undefined && decision !== 'fail') {
+    const { target } = exception;
+    const { gate, binding } = item;
+    if (target.taskId !== item.id || target.ownerId !== item.ownerId || target.baseSha !== binding.baseSha
+      || target.baseSha !== gate.baseSha || target.headSha !== gate.headSha || target.treeSha !== gate.treeSha
+      || target.policyHash !== gate.policyHash) {
+      throw new Error(`The exception does not belong to the checked version of ${displayId}. Run svega task run-checks ${displayId}.`);
+    }
+    await assertExceptionTargetCurrent(args, state.repoCommonDir, item, target);
+  }
   const input = {
     prRef: previous?.prRef ?? prRef,
     ownerId: item.ownerId,
@@ -3998,6 +4019,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     summary,
     liveEvidence,
     gateSummary: item.gate.summary,
+    ...(exception === undefined ? {} : { exception }),
     ...patch,
   };
   let record: VerdictRecord;
