@@ -1,10 +1,12 @@
 import { appendFile, readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { basename, dirname, join } from 'node:path';
+import { isAgentHarness, type AgentHarness } from './agent-router.js';
 import { ensureDir } from './cache.js';
 import { acquireLock, releaseLock } from './lock.js';
 import type { LockHandle } from './lock.js';
 import { latestPerRun, type ModelRunSample } from './routing-economics.js';
+import { classifyTaskModel } from './task-model.js';
 
 const repoIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
@@ -28,18 +30,23 @@ function isOptionalAttempt(value: unknown): value is number | undefined {
   return value === undefined || (typeof value === 'number' && Number.isInteger(value) && value >= 0);
 }
 
+function isOptionalHarness(harness: unknown, model: unknown): harness is AgentHarness | undefined {
+  return harness === undefined || (isAgentHarness(harness) && classifyTaskModel(model).kind === 'specified');
+}
+
 function parseSample(value: unknown): ModelRunSample | undefined {
   if (!isRecord(value)) return undefined;
-  const { runId, targetId, model, passed, timestamp, costUsd, escalatedFromTargetId, jobId, attempt } = value;
+  const { runId, targetId, model, harness, passed, timestamp, costUsd, escalatedFromTargetId, jobId, attempt } = value;
   if (!isNonBlank(runId) || !isNonBlank(targetId) || !isNonBlank(timestamp) || typeof passed !== 'boolean') {
     return undefined;
   }
-  if (!isOptionalCost(costUsd) || !isOptionalAttempt(attempt)) return undefined;
+  if (!isOptionalCost(costUsd) || !isOptionalAttempt(attempt) || !isOptionalHarness(harness, model)) return undefined;
   if (!isOptionalString(model) || !isOptionalString(jobId) || !isOptionalString(escalatedFromTargetId)) return undefined;
   return {
     runId,
     targetId,
     ...(model === undefined ? {} : { model }),
+    ...(harness === undefined ? {} : { harness }),
     passed,
     timestamp,
     ...(costUsd === undefined ? {} : { costUsd }),
@@ -132,7 +139,8 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
     const facts = ({ targetId, passed, escalatedFromTargetId }: ModelRunSample) =>
       JSON.stringify([targetId, passed, escalatedFromTargetId]);
     const [model, ...otherModels] = new Set(matches.map((sample) => sample.model).filter(isNonBlank));
-    if (new Set(matches.map(facts)).size > 1 || otherModels.length > 0) {
+    const [harness, ...otherHarnesses] = new Set(matches.map((sample) => sample.harness).filter(isAgentHarness));
+    if (new Set(matches.map(facts)).size > 1 || otherModels.length > 0 || otherHarnesses.length > 0) {
       throw new Error(`Run ${runId} job ${jobId} attempt ${attempt} is ambiguous: its rows disagree`);
     }
     if (matches.some((sample) => sample.costUsd !== undefined && sample.costUsd !== costUsd)) {
@@ -141,7 +149,12 @@ export async function recordMeasuredCost(filePath: string, measured: MeasuredCos
     const [current] = latestPerRun(matches);
     if (!current) throw new Error(`No economics sample for run ${runId} job ${jobId} attempt ${attempt}`);
     if (current.costUsd === costUsd) return 'unchanged';
-    await appendValidatedSample(filePath, { ...current, ...(model === undefined ? {} : { model }), costUsd });
+    await appendValidatedSample(filePath, {
+      ...current,
+      ...(model === undefined ? {} : { model }),
+      ...(harness === undefined ? {} : { harness }),
+      costUsd,
+    });
     return 'recorded';
   } finally {
     await releaseLock(lock);

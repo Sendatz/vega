@@ -1,9 +1,10 @@
-import type { AgentTarget, CostTier } from './agent-router.js';
+import type { AgentHarness, AgentTarget, CostTier } from './agent-router.js';
 
 export interface ModelRunSample {
   readonly runId: string;
   readonly targetId: string;
   readonly model?: string;
+  readonly harness?: AgentHarness;
   readonly passed: boolean;
   readonly timestamp: string;
   readonly costUsd?: number;
@@ -103,15 +104,18 @@ export function latestPerRun(samples: readonly ModelRunSample[]): ModelRunSample
     if (rows) rows.push(sample);
     else rowsByIdentity.set(identity, [sample]);
   }
-  return [...rowsByIdentity.values()].flatMap(([winner, ...rest]) => winner ? [withAgreedModel(winner, rest)] : []);
+  return [...rowsByIdentity.values()].flatMap(([winner, ...rest]) => winner ? [withAgreedIdentity(winner, rest)] : []);
 }
 
-function withAgreedModel(winner: ModelRunSample, rest: readonly ModelRunSample[]): ModelRunSample {
-  const tied = [winner, ...rest.filter((row) => comparePrecedence(winner, row) === 0)];
-  const [model, ...others] = new Set(tied.map(actualModel).filter((name) => name !== null));
-  if (others.length === 0) return model === undefined ? winner : { ...winner, model };
-  const { model: _winnerModel, ...unnamed } = winner;
-  return unnamed;
+function withAgreedIdentity(winner: ModelRunSample, rest: readonly ModelRunSample[]): ModelRunSample {
+  const named = [winner, ...rest.filter((row) => comparePrecedence(winner, row) === 0)]
+    .filter((row) => actualModel(row) !== null);
+  const [model, ...otherModels] = new Set(named.map((row) => row.model));
+  if (model === undefined) return winner;
+  const [harness, ...otherHarnesses] = new Set(named.map((row) => row.harness).filter((name) => name !== undefined));
+  const { model: _winnerModel, harness: _winnerHarness, ...unnamed } = winner;
+  if (otherModels.length > 0) return unnamed;
+  return { ...unnamed, model, ...(harness === undefined || otherHarnesses.length > 0 ? {} : { harness }) };
 }
 
 export function summarizeModelEconomics(samples: readonly ModelRunSample[]): readonly ModelEconomicsSummary[] {
