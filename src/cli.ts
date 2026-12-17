@@ -35,6 +35,7 @@ import { computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoR
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
+import { blockingGateDisplayIds } from './core/gate-admission.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { parseWaveTasks } from './cli-wave-tasks.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
@@ -3386,7 +3387,21 @@ async function observeGroupedTasks(
   }));
 }
 
-async function observeAndReconcileAll(
+async function boundBaseBranch(root: string, { baseRef, baseSha, branch }: WorkItem['binding']): Promise<string | undefined> {
+  try {
+    const ref = (await execGit(root, ['rev-parse', '--verify', '--quiet', '--symbolic-full-name', '--end-of-options', baseRef])).trim();
+    const otherBranch = ref === baseRef || ref === `refs/heads/${baseRef}`
+      ? ref.startsWith('refs/heads/') && ref !== `refs/heads/${branch}`
+      : ref === `refs/remotes/${baseRef}`;
+    if (!otherBranch || (ref.startsWith('refs/remotes/') && ref.endsWith(`/${branch}`))) return undefined;
+    await execGit(root, ['merge-base', '--is-ancestor', baseSha, ref]);
+    return ref;
+  } catch {
+    return undefined;
+  }
+}
+
+async function observeSnapshot(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
   options: { readonly skipRemote?: boolean; readonly targetId?: string } = {},
@@ -3395,8 +3410,8 @@ async function observeAndReconcileAll(
   const target = options.targetId === undefined ? undefined : findWorkItemOrThrow(initialStore, options.targetId);
   const candidates = target === undefined ? initialStore.items : [target];
   const openItems = candidates.filter(isOpenWorkItem);
-  const [trunkRefResolved, sharedLedger] = await Promise.all([
-    resolveWorkBase(state.root, undefined).then(({ baseRef }) => baseRef).catch(() => 'HEAD'),
+  const [discoveredTrunk, sharedLedger] = await Promise.all([
+    resolveWorkBase(state.root, undefined).then(({ baseRef }) => baseRef).catch(() => undefined),
     loadSharedVerdictLedger(state.ledger, state.legacy),
   ]);
   const authPolicy = verdictAuthPolicy(args.env);
@@ -3406,9 +3421,12 @@ async function observeAndReconcileAll(
     const currentPolicyHash = item.stage === 'review-passed'
       ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir).catch(() => undefined)
       : undefined;
-    return observeWork({
+    const trunkRef = discoveredTrunk === `refs/heads/${item.binding.branch}` || discoveredTrunk === undefined
+      ? await boundBaseBranch(state.root, item.binding)
+      : discoveredTrunk;
+    const seen = await observeWork({
       item,
-      trunkRef: trunkRefResolved,
+      trunkRef: trunkRef ?? item.binding.baseSha,
       repoRoot: state.root,
       ...(ledgerRecord === undefined ? {} : { ledgerRecord }),
       ...(currentPolicyHash === undefined ? {} : { currentPolicyHash }),
@@ -3418,6 +3436,8 @@ async function observeAndReconcileAll(
       remoteDeadlineMs,
       ...(skipRemote === undefined ? {} : { skipRemote }),
     });
+    const { headIsAncestorOfTrunk, ...withoutAncestry } = seen;
+    return trunkRef === undefined ? withoutAncestry : seen;
   };
   const grouped = options.skipRemote !== true && target === undefined && openItems.length >= 2;
   let observed: Readonly<Record<string, WorkObservation>>;
@@ -3434,6 +3454,15 @@ async function observeAndReconcileAll(
     observed = serial;
   }
 
+  return { initialStore, target, openItems, observed, discoveredTrunk, sharedLedger, grouped };
+}
+
+async function observeAndReconcileAll(
+  args: Invocation,
+  state: Awaited<ReturnType<typeof workState>>,
+  options: { readonly skipRemote?: boolean; readonly targetId?: string } = {},
+) {
+  const { target, openItems, observed, discoveredTrunk, sharedLedger, grouped } = await observeSnapshot(args, state, options);
   const now = new Date().toISOString();
   const snapshot = await updateWorkStore(state.storePath, (current) => {
     const result = reconcileObservedSnapshot(current, openItems, observed, now);
@@ -3450,7 +3479,7 @@ async function observeAndReconcileAll(
   const remote: WorkRemoteObservation = unavailable ?? (hasUnobservedOpen
     ? { available: false, reason: 'task state changed during observation; retry status' }
     : { available: true });
-  return { store: snapshot.store, observations, changes, remote, trunkRef: trunkRefResolved, now, sharedLedger, grouped };
+  return { store: snapshot.store, observations, changes, remote, discoveredTrunk, now, sharedLedger, grouped };
 }
 
 async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<void> {
@@ -3758,8 +3787,9 @@ async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) 
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
-  const { store: reconciledStore } = await observeAndReconcileAll(args, state, { skipRemote: true, targetId: rawId });
-  const preItem = findWorkItemOrThrow(reconciledStore, rawId);
+  const { initialStore, openItems, observed } = await observeSnapshot(args, state, { skipRemote: true, targetId: rawId });
+  const preview = reconcileObservedSnapshot(initialStore, openItems, observed, new Date().toISOString());
+  const preItem = findWorkItemOrThrow(preview.store, rawId);
   const storedId = preItem.id;
   const displayId = formatTaskDisplayId(storedId);
   if (preItem.stage !== 'in-progress' && preItem.stage !== 'checks-passed') {
@@ -3790,15 +3820,32 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
   }
 
   const token = randomUUID();
-  const claimed = await updateWorkStore(state.storePath, (store) => {
-    const current = findWorkItemOrThrow(store, storedId);
+  type GateClaimResult = { readonly blockingTasks: readonly string[] } | { readonly item: WorkItem };
+  const claim = await updateWorkStore<GateClaimResult>(state.storePath, (store) => {
     const now = new Date().toISOString();
-    const updated = claimActiveRun(current, 'gate', process.pid, token, now);
+    const reconciled = reconcileObservedSnapshot(store, openItems, observed, now);
+    const updated = claimActiveRun(findWorkItemOrThrow(reconciled.store, storedId), 'gate', process.pid, token, now);
+    if (reconciled.staleIds.has(storedId)) {
+      throw new Error(`Task ${displayId} changed during observation. Retry the action.`);
+    }
+    const blockingTasks = blockingGateDisplayIds(store, storedId);
+    if (blockingTasks.length > 0) {
+      return { store, result: { blockingTasks } };
+    }
     return {
-      store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? updated : entry) },
-      result: updated,
+      store: { ...reconciled.store, updatedAt: now, items: reconciled.store.items.map((entry) => entry.id === storedId ? updated : entry) },
+      result: { item: updated },
     };
   });
+  if ('blockingTasks' in claim) {
+    const blockers = claim.blockingTasks.join(', ');
+    args.print(
+      { status: 'waiting', retryable: true, reason: 'full-check-capacity', blockingTasks: claim.blockingTasks },
+      `Full check capacity is in use by ${blockers}. Retry svega task run-checks ${displayId} after the active gate finishes.`,
+    );
+    return 1;
+  }
+  const claimed = claim.item;
 
   const scratchRoot = join(state.cacheRoot, 'scratch', `gate-${storedId}-${randomUUID().slice(0, 8)}`);
   try {
@@ -4518,7 +4565,7 @@ async function workStatus(args: Invocation, state: Awaited<ReturnType<typeof wor
 }
 
 async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const { store, observations, trunkRef, sharedLedger, grouped } = await observeAndReconcileAll(args, state);
+  const { store, observations, discoveredTrunk, sharedLedger, grouped } = await observeAndReconcileAll(args, state);
   const open = store.items.filter(isOpenWorkItem);
   const actions: WorkNext[] = [];
   for (const item of open) {
@@ -4575,7 +4622,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
     }
     const action = nextActionAfterImpact(item, seen, {
       svegaRoot,
-      trunkRef,
+      ...(discoveredTrunk === undefined || discoveredTrunk === `refs/heads/${item.binding.branch}` ? {} : { trunkRef: discoveredTrunk }),
       ...(verifySurface === undefined ? {} : { verifySurface }),
     }, outcome);
     const createsPr = grouped && item.stage === 'review-passed' && item.landingPending === undefined && item.pr === undefined;
