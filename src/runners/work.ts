@@ -20,12 +20,14 @@ import { ensureDir } from '../core/cache.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import { evaluateTrunkImpact } from '../core/landing.js';
 import { taskExceptionTarget } from '../core/task-exception-target.js';
+import { exceptionSummary } from '../core/task-exception-text.js';
 import {
   checkVerdictValidity,
   computeDeltaFingerprint,
   computeGitPatchId,
   detectGateLoosening,
 } from '../core/verdict-ledger.js';
+import { pendingTaskException } from '../core/work-exception.js';
 import type { GateOutcome, ReproRun } from '../core/work.js';
 import { failedTestNames } from './failed-test-names.js';
 import { withoutReceiptSigningKeys } from './generic.js';
@@ -87,6 +89,7 @@ export interface RunWorkGateOptions {
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
   readonly hasNonSkipPatternCheck?: boolean;
+  readonly authPolicy?: VerdictAuthPolicy;
 }
 
 export interface ObserveWorkOptions {
@@ -361,17 +364,21 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     || options.hasNonSkipPatternCheck === true
     || report.checks.some((check) => check.status === 'pass' && !NON_EXERCISING_TOOLS.has(check.tool));
 
-  if (failing.length > 0) {
-    const exceptionTarget = failing.length === 1 && hasExercisingCheck && options.baseSha === options.item.binding.baseSha
-      ? taskExceptionTarget({
-          taskId: options.item.id,
-          ownerId: options.item.ownerId,
-          baseSha: options.baseSha,
-          headSha: options.headSha,
-          treeSha: afterTree,
-          policyHash: options.policyHash,
-        }, report)
-      : undefined;
+  const exceptionTarget = failing.length === 1 && hasExercisingCheck && options.baseSha === options.item.binding.baseSha
+    ? taskExceptionTarget({
+        taskId: options.item.id,
+        ownerId: options.item.ownerId,
+        baseSha: options.baseSha,
+        headSha: options.headSha,
+        treeSha: afterTree,
+        policyHash: options.policyHash,
+      }, report)
+    : undefined;
+  const exception = exceptionTarget === undefined
+    ? undefined
+    : pendingTaskException(options.item, exceptionTarget, options.authPolicy, options.now ?? new Date().toISOString());
+
+  if (failing.length > 0 && exception === undefined) {
     const failedTests = testResult !== undefined && testResult.status !== 'pass'
       ? failedTestNames(testResult.stdout ?? '')
       : [];
@@ -403,9 +410,9 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     };
   }
 
-  const checks: readonly { readonly tool: string; readonly status: 'pass' | 'skip' }[] = report.checks.map((check) => ({
+  const checks: GateProof['checks'] = report.checks.map((check) => ({
     tool: check.tool,
-    status: check.status === 'skip' ? 'skip' : 'pass',
+    status: exception !== undefined && check.tool === 'policy' ? 'exception' : check.status === 'skip' ? 'skip' : 'pass',
   }));
   const modelSummaryParts = (report.models ?? []).map((model) => {
     if (model.solverStatus === 'pass' && model.driftStatus === 'current') {
@@ -414,7 +421,10 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     return `model:${model.id}:${model.solverStatus}(${model.policy})`;
   });
   const summaryParts = [
-    ...checks.filter((check) => check.status === 'pass').map((check) => `${check.tool}:pass`),
+    ...checks.flatMap((check) => {
+      if (check.status === 'pass') return [`${check.tool}:pass`];
+      return check.status === 'exception' && exception !== undefined ? [exceptionSummary(exception)] : [];
+    }),
     ...modelSummaryParts,
     ...(testResult === undefined ? [] : [`test:${options.testModeName ?? testResult.mode}:pass`]),
     ...(reproResult === undefined ? [] : ['repro:pass']),
@@ -439,6 +449,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
             stderrDigest: reproResult.stderrDigest,
           },
         }),
+    ...(exception === undefined ? {} : { exception }),
     ranAt,
   };
   return { passed: true, proof };
