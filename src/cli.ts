@@ -6664,7 +6664,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
   const stderr = io.stderr ?? process.stderr;
   try {
     const { command: rawCommand, args } = splitCommand(argv);
-    if (rawCommand === 'pr' && parseArgs({ args, options: commands.pr.options, strict: false }).positionals[0] === 'verify-features') {
+    if (rawCommand === 'pr' && parseArgs({ args, options: { ...globalOptions, ...commands.pr.options }, strict: false }).positionals[0] === 'verify-features') {
       try {
         parseFeatureArguments(args);
       } catch (error) {
