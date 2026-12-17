@@ -5,7 +5,7 @@ import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import type { ParseArgsOptionsConfig } from 'node:util';
 import { ALL_HARNESSES, detectInstalledHarnesses, harnessHookEvents, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent, parseHookPayload, parseSessionStartCwd, renderHookVerdict, renderSessionStart, scopePolicyForHook } from './adapters/hook-bridge.js';
@@ -66,6 +66,8 @@ import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatAgentFixFeedback } from './core/agent-fix-feedback.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
+import { exceptionSummary } from './core/task-exception-text.js';
+import { appendTaskException } from './core/work-exception.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
@@ -103,7 +105,7 @@ import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, compu
   hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordVerdict, resolveCommit, verdictPrKey } from './core/verdict-ledger.js';
 import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
-import type { BootstrapSelection, ChangedScope, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
+import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
   RawCheckOutput, StackId, TestRunMode, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
@@ -314,6 +316,7 @@ const commands = {
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
+      + '       svega task approve-exception <id> --finding <id> --by <id> --reason <text> --proof <text> --expires-at <UTC>\n'
       + '       svega task check-merge <id> [--stacked] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task merge <id> [--auto-merge] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
@@ -325,6 +328,7 @@ const commands = {
       tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, harness: option, branch: option, worktree: option,
       base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
+      finding: option, proof: option, 'expires-at': option,
       stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, reason: option, note: option,
     },
     summary: 'Track a bug fix or change from creation through review and merge.',
@@ -4062,6 +4066,101 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   return 0;
 }
 
+const EXCEPTION_APPROVAL_FLAGS = ['finding', 'by', 'reason', 'proof', 'expires-at'] as const;
+
+function exceptionApprovalArguments(args: Invocation) {
+  const { positionals, tokens } = parseArgs({
+    args: [...args.optionTokens], options: { ...globalOptions, ...commands.task.options },
+    allowPositionals: true, strict: false, tokens: true,
+  });
+  const given = tokens.flatMap((token) => token.kind === 'option' ? [token.name] : []);
+  const allowed: readonly string[] = [...Object.keys(globalOptions), ...EXCEPTION_APPROVAL_FLAGS];
+  const unexpected = given.find((name) => !allowed.includes(name));
+  if (unexpected !== undefined) throw new Error(`svega task approve-exception does not take --${unexpected}.`);
+  if (positionals.length !== 2) throw new Error('svega task approve-exception takes exactly one task ID.');
+  if (args.commandArgs.length > 0) throw new Error('svega task approve-exception does not take a command.');
+  const single = (name: typeof EXCEPTION_APPROVAL_FLAGS[number]): string => {
+    const value = args.value(name);
+    if (value === undefined || value.trim() === '' || given.filter((entry) => entry === name).length !== 1) {
+      throw new Error(`Provide --${name} exactly once with a value.`);
+    }
+    return value;
+  };
+  return {
+    rawId: required(positionals[1], 'Task ID'),
+    targetId: single('finding'),
+    approval: { signedBy: single('by'), reason: single('reason'), proof: single('proof'), expiresAt: single('expires-at') },
+  };
+}
+
+async function assertExceptionTargetCurrent(args: Invocation, repoCommonDir: string, item: WorkItem, target: ExceptionTarget): Promise<void> {
+  const displayId = formatTaskDisplayId(item.id);
+  const { branch, baseRef, worktreeRoot: boundRoot } = item.binding;
+  const worktreeRoot = await realpath(boundRoot);
+  const [topLevel, commonDir, branchRef, dirty] = await Promise.all([
+    gitWorktreeRoot(worktreeRoot).then((root) => realpath(root)),
+    gitCommonDir(worktreeRoot),
+    execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => ''),
+    execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']),
+  ]);
+  if (topLevel !== worktreeRoot || commonDir !== repoCommonDir || branchRef.trimEnd() !== `refs/heads/${branch}`) {
+    throw new Error(`Bound worktree for ${displayId} is not on branch ${branch}.`);
+  }
+  if (dirty.trim().length > 0) throw new Error(`Bound worktree for ${displayId} has uncommitted or untracked changes.`);
+  const headSha = await resolveCommit(worktreeRoot, 'HEAD');
+  if (headSha !== target.headSha) throw new Error(`HEAD changed since the failed check on ${displayId}.`);
+  const treeSha = (await execGit(worktreeRoot, ['rev-parse', '--verify', `${headSha}^{tree}`])).trim();
+  if (treeSha !== target.treeSha) throw new Error(`The tree changed since the failed check on ${displayId}.`);
+  const mergeBase = await resolveCommit(worktreeRoot, baseRef)
+    .then((trunk) => execGit(worktreeRoot, ['merge-base', '--all', headSha, trunk]))
+    .catch(() => '');
+  if (mergeBase.trim() !== target.baseSha) {
+    throw new Error(`The effective base of ${displayId} against ${baseRef} is missing, unprovable or no longer the checked base.`);
+  }
+  if (await computeWorktreePolicyHash(args, worktreeRoot, repoCommonDir) !== target.policyHash) {
+    throw new Error(`The policy changed since the failed check on ${displayId}.`);
+  }
+}
+
+async function workApproveException(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const { rawId, targetId, approval } = exceptionApprovalArguments(args);
+  const auth = verdictAuthPolicy(args.env);
+  const item = findWorkItemOrThrow(await loadWorkStore(state.storePath), rawId);
+  const receiptOf = (approved: WorkItem) => {
+    const receipt = approved.history.at(-1)?.exception;
+    if (receipt === undefined) throw new Error(`No exception was recorded for ${formatTaskDisplayId(approved.id)}.`);
+    return receipt;
+  };
+  const preview = receiptOf(appendTaskException(item, targetId, approval, auth, new Date().toISOString()));
+  await assertExceptionTargetCurrent(args, state.repoCommonDir, item, preview.target);
+
+  const approved = await updateWorkStore(state.storePath, (store) => {
+    const current = findWorkItemOrThrow(store, item.id);
+    if (!isDeepStrictEqual(current, item)) {
+      throw new Error(`${formatTaskDisplayId(item.id)} changed while the exception was being approved. Try again.`);
+    }
+    const now = new Date().toISOString();
+    const next = appendTaskException(current, targetId, approval, auth, now);
+    return {
+      store: next === current ? store : { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === current.id ? next : entry) },
+      result: next,
+    };
+  });
+
+  const displayId = formatTaskDisplayId(approved.id);
+  const exception = exceptionSummary(receiptOf(approved));
+  const next = `svega task run-checks ${displayId}`;
+  args.print(
+    { id: approved.id, stage: approved.stage, recheckRequired: true, targetId, exception, next },
+    [
+      `Exception recorded for ${formatTaskLabel(approved)}. Recheck required. The check has not passed.`,
+      exception,
+      `next: ${next}`,
+    ].join('\n'),
+  );
+  return 0;
+}
+
 async function resolvePrNumberForWork(
   item: WorkItem,
   cwd: string,
@@ -4497,7 +4596,7 @@ async function workPlanNext(args: Invocation): Promise<number> {
 
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next'>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -4505,6 +4604,7 @@ async function work(args: Invocation): Promise<number> {
     gate: 'run-checks',
     'record-review': 'record-review',
     verdict: 'record-review',
+    'approve-exception': 'approve-exception',
     'check-merge': 'check-merge',
     merge: 'merge',
     land: 'land',
@@ -4516,7 +4616,7 @@ async function work(args: Invocation): Promise<number> {
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves, plan-next');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
   if (action === 'plan-next') return workPlanNext(args);
@@ -4526,6 +4626,7 @@ async function work(args: Invocation): Promise<number> {
     case 'reproduce': return workRepro(args, state);
     case 'run-checks': return workGate(args, state);
     case 'record-review': return workVerdict(args, state);
+    case 'approve-exception': return workApproveException(args, state);
     case 'check-merge': return workLand(args, state, 'check-merge');
     case 'merge': return workLand(args, state, 'merge');
     case 'land': return workLand(args, state, 'land');
