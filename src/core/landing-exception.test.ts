@@ -109,6 +109,11 @@ function github(repo: Fixture, onCiRead: () => void = () => {}, rules: readonly 
         headRefOid: repo.head, baseRefOid: repo.base, mergeCommit: writes > 0 ? { oid: MERGED } : null,
       }) };
     }
+    if (args[0] === 'api' && args[1] === 'graphql' && args.includes('qualified=refs/heads/main')) {
+      return { stdout: JSON.stringify({ data: { repository: {
+        nameWithOwner: APP, ref: { name: 'main', target: { oid: repo.base } }, mergeQueue: null,
+      } } }) };
+    }
     if (args[0] === 'pr' && args[1] === 'merge') {
       writes += 1;
       return { stdout: '' };
