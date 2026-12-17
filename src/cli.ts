@@ -72,6 +72,7 @@ import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
 import { appendTaskException } from './core/work-exception.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
+import { recordScopeReview, scopeReviewApplies } from './core/scope-review-record.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
@@ -81,7 +82,7 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
-  verifierKickoff, workArtifactsDir } from './core/work.js';
+  verifierKickoff, workArtifactsDir, gateScopeReview, withScopeReview } from './core/work.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { observeTaskPool } from './runners/work-observation-pool.js';
@@ -3789,6 +3790,42 @@ async function diffSize(worktreeRoot: string, baseSha: string, headSha: string) 
   return { changedFiles, changedLineCount };
 }
 
+async function projectScopeReviewKickoff(
+  item: Extract<WorkItem, { readonly stage: 'checks-passed' }>,
+  kickoff: string,
+): Promise<string | undefined> {
+  const record = gateScopeReview(item.gate);
+  if (record === undefined || !scopeReviewApplies(record, {
+    baseSha: item.gate.baseSha,
+    headSha: item.gate.headSha,
+    policyHash: item.gate.policyHash,
+    maxDiffLines: record.maxDiffLines,
+  })) return undefined;
+  const { changedFiles, changedLineCount } = await diffSize(item.binding.worktreeRoot, record.baseSha, record.headSha);
+  if (changedLineCount !== record.changedLineCount) return undefined;
+  const scopeReview = evaluateScopeReviewTrigger({
+    taskId: formatTaskDisplayId(item.id),
+    title: item.title,
+    ...(item.contract === undefined ? {} : { expectedResult: item.contract }),
+    changedFiles,
+    changedLineCount: record.changedLineCount,
+    maxDiffLines: record.maxDiffLines,
+  });
+  if (scopeReview.action !== 'needs-ai-scope-review') return undefined;
+  return `${kickoff}\n\nScope review advisory (diff exceeded ${record.maxDiffLines} lines):\n\n${scopeReview.prompt}`;
+}
+
+function scopeReviewHold(action: WorkNext): WorkNext {
+  return {
+    id: action.id,
+    title: action.title,
+    stage: action.stage,
+    ...(action.stageLabel === undefined ? {} : { stageLabel: action.stageLabel }),
+    actor: 'none',
+    action: 'hold independent review: persisted scope review evidence is inconsistent or unreadable',
+  };
+}
+
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
@@ -3908,7 +3945,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         };
 
     let gateReport: GateReport | undefined;
-    const outcome = await runWorkGate({
+    let outcome = await runWorkGate({
       item: claimed,
       headSha,
       baseSha: gateBaseSha,
@@ -3928,6 +3965,28 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       ...(rerunRepro === undefined ? {} : { rerunRepro }),
     });
 
+    let scopeReview: ReturnType<typeof evaluateScopeReviewTrigger> | undefined;
+    if (outcome.passed) {
+      const diff = await diffSize(worktreeRoot, outcome.proof.baseSha, outcome.proof.headSha);
+      const target = {
+        baseSha: outcome.proof.baseSha,
+        headSha: outcome.proof.headSha,
+        policyHash: outcome.proof.policyHash,
+        maxDiffLines,
+      };
+      const record = recordScopeReview(target, diff.changedLineCount);
+      scopeReview = evaluateScopeReviewTrigger({
+        taskId: displayId,
+        title: claimed.title,
+        ...(claimed.contract === undefined ? {} : { expectedResult: claimed.contract }),
+        ...diff,
+        maxDiffLines,
+      });
+      const proof = { ...outcome.proof } as typeof outcome.proof & { scopeReview?: unknown };
+      delete proof.scopeReview;
+      outcome = { ...outcome, proof: withScopeReview(proof, record) };
+    }
+
     const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
     await writeJsonAtomic(gateArtifactPath, outcome);
 
@@ -3945,33 +4004,28 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
 
     if (outcome.passed && updated.stage === 'checks-passed') {
       const verifySurface = await resolveVerifySurface(args, worktreeRoot);
-      const kickoff = verifierKickoff(updated, {
+      const baseKickoff = verifierKickoff(updated, {
         svegaRoot,
         ...(verifySurface === undefined ? {} : { verifySurface }),
       });
-      const nextLine = `svega task record-review ${displayId} --pass --by <reviewer-id> --evidence "<observed result>"`;
-      const scopeReview = evaluateScopeReviewTrigger({
-        taskId: displayId,
-        title: updated.title,
-        ...(updated.contract === undefined ? {} : { expectedResult: updated.contract }),
-        ...await diffSize(worktreeRoot, gateBaseSha, headSha),
-        maxDiffLines,
-      });
-      const advisory = scopeReview.action === 'needs-ai-scope-review' ? scopeReview : undefined;
       const excepted = updated.gate.exception !== undefined;
       const reminder = 'Check the exception yourself and never pass on the approval alone. Its signer cannot review this task.';
-      const reviewerKickoff = excepted ? `${kickoff}\n${reminder}` : kickoff;
+      const reviewerKickoff = excepted ? `${baseKickoff}\n${reminder}` : baseKickoff;
+      const advisory = scopeReview?.action === 'needs-ai-scope-review' ? scopeReview : undefined;
+      const kickoff = advisory === undefined
+        ? reviewerKickoff
+        : `${reviewerKickoff}\n\nScope review advisory (diff exceeded ${maxDiffLines} lines):\n\n${advisory.prompt}`;
+      const nextLine = `svega task record-review ${displayId} --pass --by <reviewer-id> --evidence "<observed result>"`;
       const text = [
         `${formatTaskLabel(updated)} · Checks passed${excepted ? ' with an exception' : ''} (${updated.gate.summary})`,
         '',
         `Independent reviewer instructions — paste into a fresh agent that is not ${updated.ownerId}:`,
         '',
-        reviewerKickoff,
+        kickoff,
         '',
-        ...(advisory === undefined ? [] : [`Scope review advisory (diff exceeded ${maxDiffLines} lines):`, '', advisory.prompt, '']),
         `next: ${nextLine}`,
       ].join('\n');
-      args.print({ item: updated, outcome, kickoff: reviewerKickoff, next: nextLine, ...(advisory === undefined ? {} : { scopeReview: advisory }) }, text);
+      args.print({ item: updated, outcome, kickoff, next: nextLine, ...(advisory === undefined ? {} : { scopeReview: advisory }) }, text);
       return 0;
     }
 
@@ -4631,12 +4685,20 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
         outcome = { error };
       }
     }
-    const action = nextActionAfterImpact(item, seen, {
+    let action = nextActionAfterImpact(item, seen, {
       svegaRoot,
       ...(discoveredTrunk === undefined || discoveredTrunk === `refs/heads/${item.binding.branch}` ? {} : { trunkRef: discoveredTrunk }),
       ...(verifySurface === undefined ? {} : { verifySurface }),
       ...(requiredCi === undefined ? {} : { requiredCi }),
     }, outcome);
+    if (item.stage === 'checks-passed' && action.actor === 'verifier' && Object.hasOwn(item.gate, 'scopeReview')) {
+      try {
+        const kickoff = await projectScopeReviewKickoff(item, action.kickoff ?? '');
+        action = kickoff === undefined ? scopeReviewHold(action) : { ...action, kickoff };
+      } catch {
+        action = scopeReviewHold(action);
+      }
+    }
     const createsPr = grouped && item.stage === 'review-passed' && item.landingPending === undefined && item.pr === undefined;
     actions.push((action.actor === 'lander' || createsPr) && !seen.remote.available
       ? { id: item.id, title: item.title, stage: item.stage, stageLabel: formatTaskStageLabel(item), actor: 'none', action: 'remote pull request state is unavailable; retry svega task next' }
