@@ -1059,6 +1059,7 @@ interface WorkCore {
   readonly contract?: string;
   readonly ownerId: string;
   readonly model?: string;
+  readonly harness?: string;
   readonly binding: WorkBinding;
   readonly pr?: number;
   readonly rebases: number;

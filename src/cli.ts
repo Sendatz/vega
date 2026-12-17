@@ -20,6 +20,7 @@ import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaC
 import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
 import { automationHoldDir } from './cli-feature-decision.js';
+import { reconcileObservedSnapshot } from './cli-work-snapshot.js';
 import { listAutomationHolds } from './core/automation-hold.js';
 import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
@@ -69,14 +70,17 @@ import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
+import { planNextRound } from './core/next-plan.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
-  clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
+  clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
-  loadWorkStore, markLandingPending, nextAction, reconcile, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
+  loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir } from './core/work.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
+import { observeTaskPool } from './runners/work-observation-pool.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
+import { ratchetAssertionSites } from './runners/ts-assertion-ratchet.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
@@ -90,6 +94,7 @@ import { runTerraformStaticChecks } from './runners/terraform.js';
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
+import type { WorkExecResult, WorkExecutor } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
@@ -99,7 +104,7 @@ import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
 import type { BootstrapSelection, ChangedScope, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
-  RawCheckOutput, StackId, TestRunMode, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkEvent, WorkItem,
+  RawCheckOutput, StackId, TestRunMode, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
 export function cliVersion(): string {
@@ -313,6 +318,7 @@ const commands = {
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
+      + '       svega task plan-next --json\n'
       + '       svega task plan-waves --tasks <file|->',
     options: {
       tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
@@ -2486,23 +2492,29 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
     return { ...output, baselineKey: JSON.stringify([output.tool, id, origin.packId, origin.source]) };
   });
   const outputs: CheckOutput[] = [...standard, ...customOutputs, ...blocked, suppressions, ...patterns];
-  return { ...options, outputs, repo, resolved, effectivePreset: policyPreset ?? policy.policyPreset };
+  const typescriptPolicy = jsStacks.has(stack) ? standard.find(({ tool }) => tool === 'policy') : undefined;
+  return { ...options, outputs, typescriptPolicy, repo, resolved, effectivePreset: policyPreset ?? policy.policyPreset };
 }
 
 async function runGate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
-  const { profile, cachePaths, outputs, repo, resolved, effectivePreset } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
+  const { profile, cachePaths, outputs, typescriptPolicy, repo, resolved, effectivePreset } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
   const baselinePath = join(cachePaths.baselineDir, `${profile.baseSha}.json`);
   const baseline = full ? undefined : await loadBaseline(baselinePath);
   const scope = profile.scope;
   const selected = new Set(scope.changedFiles);
-  const checks = outputs.map((output) => {
+  const checks = await Promise.all(outputs.map(async (output) => {
     const findings = files.length ? output.findings.filter(({ file }) => selected.has(file)) : output.findings;
+    if (output === typescriptPolicy && baseline !== undefined && output.mode === 'baseline-fingerprint'
+      && output.error === undefined && output.skip === undefined) {
+      const diff = files.length ? await computeChangedScope(repo.root, profile.baseSha) : scope;
+      return ratchetAssertionSites({ ...output, findings }, repo.root, diff);
+    }
     if (!full || files.length) return applyRatchet({ ...output, findings }, scope, checkBaseline({ ...output, findings }, baseline));
     const allPaths = [...new Set([...scope.changedFiles, ...findings.map(({ file }) => file)])];
     return applyRatchet({ ...output, findings }, {
       ...scope, changedFiles: allPaths, changedLines: new Map(allPaths.map((file) => [file, allLines])),
     });
-  });
+  }));
   const baseReport = buildGateReport(profile, checks);
   const triggerPaths = files.length > 0
     ? scope.changedFiles
@@ -3331,15 +3343,51 @@ async function resolveVerifySurface(args: Invocation, worktreeRoot: string): Pro
   }
 }
 
+function isDiscoveryFailure(result: WorkExecResult): boolean {
+  return result.exitCode !== null && result.exitCode !== 0 && result.signal === null && !result.timedOut
+    && result.stdout.length === 0 && result.stdoutTruncated !== true && result.stderrTruncated !== true;
+}
+
+async function observeGroupedTasks(
+  items: readonly WorkItem[],
+  options: Parameters<typeof observeTaskPool>[1],
+): Promise<Readonly<Record<string, WorkObservation>>> {
+  const locals = new Map<string, WorkObservation>();
+  let discoveryFailed = false;
+  const executor: WorkExecutor = async (command, commandArgs, execOptions) => {
+    const result = await defaultWorkExecutor(command, commandArgs, execOptions);
+    if (commandArgs[0] === 'repo' && result.durationMs < execOptions.timeoutMs && Date.now() < options.deadlineMs) {
+      discoveryFailed = isDiscoveryFailure(result);
+    }
+    return result;
+  };
+  const pooled = await observeTaskPool(items, {
+    ...options,
+    executor,
+    local: async (item) => {
+      const observation = await options.local(item);
+      locals.set(item.id, observation);
+      return observation;
+    },
+  });
+  if (!discoveryFailed) return pooled;
+  return Object.fromEntries(Object.entries(pooled).map(([id, observation]) => {
+    const local = locals.get(id);
+    const own = items.find((item) => item.id === id);
+    const duplicate = items.some((item) => item.id !== id
+      && (item.binding.branch === own?.binding.branch || (own?.pr !== undefined && item.pr === own.pr)));
+    return [id, local === undefined || duplicate ? observation : { ...local, remote: observation.remote }];
+  }));
+}
+
 async function observeAndReconcileAll(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
   options: { readonly skipRemote?: boolean; readonly targetId?: string } = {},
 ) {
   const initialStore = await loadWorkStore(state.storePath);
-  const candidates = options.targetId === undefined
-    ? initialStore.items.filter(isOpenWorkItem)
-    : [findWorkItemOrThrow(initialStore, options.targetId)];
+  const target = options.targetId === undefined ? undefined : findWorkItemOrThrow(initialStore, options.targetId);
+  const candidates = target === undefined ? initialStore.items : [target];
   const openItems = candidates.filter(isOpenWorkItem);
   const [trunkRefResolved, sharedLedger] = await Promise.all([
     resolveWorkBase(state.root, undefined).then(({ baseRef }) => baseRef).catch(() => 'HEAD'),
@@ -3347,14 +3395,12 @@ async function observeAndReconcileAll(
   ]);
   const authPolicy = verdictAuthPolicy(args.env);
   const remoteDeadlineMs = Date.now() + 15_000;
-  const observations: Record<string, WorkObservation> = {};
-
-  for (const item of openItems) {
+  const observe = async (item: WorkItem, skipRemote?: boolean): Promise<WorkObservation> => {
     const ledgerRecord = item.stage === 'review-passed' ? findVerdict(sharedLedger.records, item.verdict.prRef) : undefined;
     const currentPolicyHash = item.stage === 'review-passed'
       ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir).catch(() => undefined)
       : undefined;
-    observations[item.id] = await observeWork({
+    return observeWork({
       item,
       trunkRef: trunkRefResolved,
       repoRoot: state.root,
@@ -3364,30 +3410,41 @@ async function observeAndReconcileAll(
       env: args.env,
       remoteTimeoutMs: 5000,
       remoteDeadlineMs,
-      ...(options.skipRemote === undefined ? {} : { skipRemote: options.skipRemote }),
+      ...(skipRemote === undefined ? {} : { skipRemote }),
     });
+  };
+  const grouped = options.skipRemote !== true && target === undefined && openItems.length >= 2;
+  let observed: Readonly<Record<string, WorkObservation>>;
+  if (grouped) {
+    observed = await observeGroupedTasks(openItems, {
+      cwd: state.root,
+      env: args.env,
+      deadlineMs: remoteDeadlineMs,
+      local: (item) => observe(item, true),
+    });
+  } else {
+    const serial: Record<string, WorkObservation> = {};
+    for (const item of openItems) serial[item.id] = await observe(item, options.skipRemote);
+    observed = serial;
   }
 
   const now = new Date().toISOString();
-  const changes: { readonly id: string; readonly event: WorkEvent }[] = [];
-  const store = await updateWorkStore(state.storePath, (current) => {
-    let changed = false;
-    const nextItems = current.items.map((item) => {
-      const seen = observations[item.id];
-      if (seen === undefined || !isOpenWorkItem(item)) return item;
-      const cleaned = clearStaleActiveRun(item);
-      const result = reconcile(cleaned, seen, now);
-      if (result.item !== item) changed = true;
-      for (const event of result.changes) changes.push({ id: item.id, event });
-      return result.item;
-    });
-    const nextStore = changed ? { ...current, updatedAt: now, items: nextItems } : current;
-    return { store: nextStore, result: nextStore };
+  const snapshot = await updateWorkStore(state.storePath, (current) => {
+    const result = reconcileObservedSnapshot(current, openItems, observed, now);
+    if (target !== undefined && result.staleIds.has(target.id)) {
+      throw new Error(`Task ${formatTaskDisplayId(target.id)} changed during observation. Retry the action.`);
+    }
+    return { store: result.store, result };
   });
+  const observations = snapshot.observations;
+  const changes = snapshot.changes;
 
   const unavailable = Object.values(observations).find((obs) => !obs.remote.available)?.remote;
-  const remote: WorkRemoteObservation = unavailable ?? { available: true };
-  return { store, observations, changes, remote, trunkRef: trunkRefResolved, now, sharedLedger };
+  const hasUnobservedOpen = snapshot.staleIds.size > 0 || snapshot.store.items.some((item) => isOpenWorkItem(item) && observations[item.id] === undefined);
+  const remote: WorkRemoteObservation = unavailable ?? (hasUnobservedOpen
+    ? { available: false, reason: 'task state changed during observation; retry status' }
+    : { available: true });
+  return { store: snapshot.store, observations, changes, remote, trunkRef: trunkRefResolved, now, sharedLedger, grouped };
 }
 
 async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<void> {
@@ -4329,11 +4386,22 @@ async function workStatus(args: Invocation, state: Awaited<ReturnType<typeof wor
 }
 
 async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const { store, observations, trunkRef, sharedLedger } = await observeAndReconcileAll(args, state);
+  const { store, observations, trunkRef, sharedLedger, grouped } = await observeAndReconcileAll(args, state);
   const open = store.items.filter(isOpenWorkItem);
   const actions: WorkNext[] = [];
   for (const item of open) {
-    const seen = observations[item.id] ?? { worktreeExists: false, remote: { available: false, reason: 'not observed' } };
+    const seen = observations[item.id];
+    if (seen === undefined) {
+      actions.push({
+        id: item.id,
+        title: item.title,
+        stage: item.stage,
+        stageLabel: formatTaskStageLabel(item),
+        actor: 'none',
+        action: 'task state changed during observation; retry svega task next',
+      });
+      continue;
+    }
     const verifySurface = item.stage === 'checks-passed' ? await resolveVerifySurface(args, item.binding.worktreeRoot) : undefined;
     let outcome: { readonly action: LandingAction } | { readonly error: unknown } | undefined;
     if (
@@ -4373,11 +4441,15 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
         outcome = { error };
       }
     }
-    actions.push(nextActionAfterImpact(item, seen, {
+    const action = nextActionAfterImpact(item, seen, {
       svegaRoot,
       trunkRef,
       ...(verifySurface === undefined ? {} : { verifySurface }),
-    }, outcome));
+    }, outcome);
+    const createsPr = grouped && item.stage === 'review-passed' && item.landingPending === undefined && item.pr === undefined;
+    actions.push((action.actor === 'lander' || createsPr) && !seen.remote.available
+      ? { id: item.id, title: item.title, stage: item.stage, stageLabel: formatTaskStageLabel(item), actor: 'none', action: 'remote pull request state is unavailable; retry svega task next' }
+      : action);
   }
   args.print(actions, formatWorkNextText(actions));
   return 0;
@@ -4394,9 +4466,32 @@ async function workPlanWaves(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function workPlanNext(args: Invocation): Promise<number> {
+  if (args.positionals.length !== 1 || args.positionals[0] !== 'plan-next' || !args.flag('json')) {
+    throw new Error('Usage: svega task plan-next --json');
+  }
+  if (args.io.stdin === undefined && process.stdin.isTTY) throw new Error('plan-next requires JSON on stdin.');
+  const text = await readStreamText(args.io.stdin ?? process.stdin);
+  if (text.trim() === '') throw new Error('Missing JSON on stdin.');
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    throw new Error('Invalid JSON on stdin.');
+  }
+  let plan: ReturnType<typeof planNextRound>;
+  try {
+    plan = planNextRound(value);
+  } catch {
+    throw new Error('Invalid round snapshot.');
+  }
+  args.print(plan);
+  return 0;
+}
+
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next'>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -4411,12 +4506,14 @@ async function work(args: Invocation): Promise<number> {
     status: 'status',
     next: 'next',
     'plan-waves': 'plan-waves',
+    'plan-next': 'plan-next',
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves, plan-next');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
+  if (action === 'plan-next') return workPlanNext(args);
   const state = await workState(args);
   switch (action) {
     case 'add': return workAdd(args, state);
@@ -6188,6 +6285,48 @@ function splitResolverArgs(command: CanonicalCommand, args: readonly string[]) {
   return { options, commandArgs };
 }
 
+function isPlanNextTaskSubcommand(args: readonly string[], options: ParseArgsOptionsConfig): boolean {
+  try {
+    const { positionals } = parseArgs({ args, options, strict: false, allowPositionals: true });
+    return positionals[0] === 'plan-next';
+  } catch {
+    let index = 0;
+    while (index < args.length) {
+      const value = args[index];
+      if (value === undefined || value === '--') return false;
+      if (value.startsWith('--')) {
+        const name = value.slice(2).split('=', 1)[0];
+        const definition = name === undefined ? undefined : options[name];
+        if (!value.includes('=') && definition?.type === 'string') index++;
+        index++;
+        continue;
+      }
+      if (value.startsWith('-')) {
+        index++;
+        continue;
+      }
+      return value === 'plan-next';
+    }
+    return false;
+  }
+}
+
+function validatePlanNextTaskUsage(args: readonly string[], hasSeparator: boolean): void {
+  const usage = 'Usage: svega task plan-next --json';
+  const positionals = args.filter((value) => value === 'plan-next');
+  const flags = args.filter((value) => value !== 'plan-next');
+  const jsonCount = flags.filter((value) => value === '--json').length;
+  const helpCount = flags.filter((value) => value === '--help' || value === '-h').length;
+  const validFlags = flags.every((value) => value === '--json' || value === '--help' || value === '-h');
+  const oneHelpSpelling = helpCount === 0 || (
+    helpCount === 1 && flags.includes('--help') !== flags.includes('-h')
+  );
+  if (hasSeparator || positionals.length !== 1 || !validFlags || jsonCount > 1 || !oneHelpSpelling
+    || (helpCount === 0 && jsonCount !== 1)) {
+    throw new Error(usage);
+  }
+}
+
 export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<number> {
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
@@ -6223,6 +6362,9 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const definition = commands[canonical];
     let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
+    if (canonical === 'task' && isPlanNextTaskSubcommand(parsed.options, options)) {
+      validatePlanNextTaskUsage(parsed.options, args.includes('--'));
+    }
     if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
       options = { ...globalOptions };
     }
