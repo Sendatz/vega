@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createWork } from '../core/work.js';
+import { applyRepro, createWork } from '../core/work.js';
 import type { GateReport, ResolvedPolicySet, WorkItem } from '../types.js';
 import {
   checkReproCommandGuard,
@@ -20,15 +20,14 @@ const BASE_SHA = 'a'.repeat(40);
 const HEAD_SHA = 'b'.repeat(40);
 const TREE_SHA = 'c'.repeat(40);
 const T0 = '2026-01-01T00:00:00.000Z';
-
 function sha256(data: string | Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
-function sampleItem(worktreeRoot: string): WorkItem {
+function sampleItem(worktreeRoot: string, kind: 'change' | 'bug' = 'bug'): WorkItem {
   return createWork({
     title: 'Sample',
-    kind: 'bug',
+    kind,
     ownerId: 'ana',
     binding: { ownership: 'vega', worktreeRoot, branch: 'svega/work-w1', baseRef: 'main', baseSha: BASE_SHA },
   }, 'w1', T0);
@@ -160,7 +159,7 @@ test('runReproCommand captures exit code, uncapped SHA-256 digests, exit 127, ti
 });
 
 test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and repro rerun', async () => {
-  const item = sampleItem('/tmp/wt');
+  const item = sampleItem('/tmp/wt', 'change');
   const vacuousReport: GateReport = {
     stack: 'generic',
     worktreeRoot: '/tmp/wt',
@@ -173,7 +172,6 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
       { tool: 'policy', mode: 'diff-lines', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'policy' },
     ],
   };
-
   const vacuous = await runWorkGate({
     item,
     headSha: HEAD_SHA,
@@ -197,22 +195,40 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
   assert.equal(mutated.passed, false);
   assert.match(mutated.reason ?? '', /The worktree changed during the gate\./);
 
+  const command = ['node', '--test', 'regression.test.js'];
+  const failingTap = 'TAP version 13\n1..1\nnot ok 1 - regression behavior\n  error: expected fixed behavior\n# tests 1\n# pass 0\n# fail 1\n';
+  const passingTap = 'TAP version 13\n1..1\nok 1 - regression behavior\n# tests 1\n# pass 1\n# fail 0\n';
+  const withReproItem = applyRepro(sampleItem('/tmp/wt'), {
+    command,
+    exitCode: 1,
+    timedOut: false,
+    stdoutDigest: sha256(failingTap),
+    stderrDigest: sha256(''),
+    baseSha: BASE_SHA,
+    isolated: false,
+    durationMs: 10,
+  }, false, T0);
   const withRepro = await runWorkGate({
-    item,
+    item: withReproItem,
     headSha: HEAD_SHA,
     baseSha: BASE_SHA,
     policyHash: '1'.repeat(64),
     snapshot: async () => TREE_SHA,
     check: async () => vacuousReport,
     rerunRepro: async () => ({
-      command: ['node', '-e', 'process.exit(0)'],
-      exitCode: 0,
-      timedOut: false,
-      stdoutDigest: 'a'.repeat(64),
-      stderrDigest: 'b'.repeat(64),
-      baseSha: BASE_SHA,
-      isolated: false,
-      durationMs: 10,
+      run: {
+        command,
+        exitCode: 0,
+        timedOut: false,
+        stdoutDigest: sha256(passingTap),
+        stderrDigest: sha256(''),
+        baseSha: BASE_SHA,
+        isolated: false,
+        durationMs: 10,
+      },
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      execution: { status: 'success', format: 'tap', total: 1, passed: 1, failed: 0, skipped: 0, cancelled: 0 },
     }),
   });
   assert.equal(withRepro.passed, true);
@@ -282,7 +298,12 @@ test('observeWork handles offline gh, no PR, PR states with CI rollup, invalid J
 });
 
 test('runWorkGate blocks on failing model outcomes, persists model evidence, and never lets a model alone satisfy exercising checks', async () => {
-  const item = sampleItem('/tmp/wt');
+  const item = createWork({
+    title: 'Sample',
+    kind: 'change',
+    ownerId: 'ana',
+    binding: { ownership: 'vega', worktreeRoot: '/tmp/wt', branch: 'svega/work-w1', baseRef: 'main', baseSha: BASE_SHA },
+  }, 'w1', T0);
   const policyHash = 'a'.repeat(64);
   const baseCheck = {
     tool: 'tsc' as const,
