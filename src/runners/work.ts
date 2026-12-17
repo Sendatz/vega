@@ -576,6 +576,8 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
   let clean: boolean | undefined;
   let headIsAncestorOfTrunk: boolean | undefined;
   let verdictValid: WorkObservation['verdictValid'];
+  const exceptionReview = options.item.stage === 'review-passed'
+    && (options.item.gate.exception !== undefined || options.ledgerRecord?.exception !== undefined);
 
   if (gitCwd !== undefined) {
     const rev = await execLocal(
@@ -633,23 +635,43 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
     }
 
     if (branchHeadSha !== undefined) {
-      const ancestor = await execLocal(
-        executor,
-        'git',
-        ['merge-base', '--is-ancestor', branchHeadSha, options.trunkRef],
-        gitCwd,
-        env,
-        5000,
-      );
-      if (!ancestor.timedOut && (ancestor.exitCode === 0 || ancestor.exitCode === 1)) {
-        headIsAncestorOfTrunk = ancestor.exitCode === 0;
+      if (!exceptionReview || options.trunkRef !== 'HEAD') {
+        const ancestor = await execLocal(
+          executor,
+          'git',
+          ['merge-base', '--is-ancestor', branchHeadSha, options.trunkRef],
+          gitCwd,
+          env,
+          5000,
+        );
+        if (!ancestor.timedOut && (ancestor.exitCode === 0 || ancestor.exitCode === 1)) {
+          headIsAncestorOfTrunk = ancestor.exitCode === 0;
+        }
       }
 
       if (options.item.stage === 'review-passed' && options.ledgerRecord !== undefined) {
         try {
           const moved = branchHeadSha !== options.item.gate.headSha;
           let baseSha = options.item.gate.baseSha;
-          if (moved) {
+          if (exceptionReview) {
+            const comparison = await execLocal(
+              executor,
+              'git',
+              ['merge-base', '--all', '--end-of-options', options.item.binding.baseRef, branchHeadSha],
+              gitCwd,
+              env,
+              5000,
+            );
+            if (comparison.exitCode !== 0 || comparison.signal !== null || comparison.timedOut
+              || comparison.stderr.length !== 0 || comparison.stdoutTruncated === true || comparison.stderrTruncated === true
+              || comparison.stdout.toString('utf8').trim() !== baseSha) {
+              verdictValid = {
+                valid: false,
+                carriedByPatchId: false,
+                reason: 'The exception comparison base is missing, ambiguous or changed. Fresh independent verification is required.',
+              };
+            }
+          } else if (moved) {
             const mergeBase = await execLocal(
               executor,
               'git',
