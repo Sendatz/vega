@@ -17,8 +17,11 @@ import type {
   WorkRemotePr,
 } from '../types.js';
 import { ensureDir } from '../core/cache.js';
+import { hasExercisingCheck } from '../core/check-evidence.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import { evaluateTrunkImpact } from '../core/landing.js';
+import { reproExercises } from '../core/repro-exercise.js';
+import { isDocumentationOnly } from '../core/risk-policy.js';
 import { taskExceptionTarget } from '../core/task-exception-target.js';
 import { exceptionSummary } from '../core/task-exception-text.js';
 import {
@@ -84,14 +87,13 @@ export interface RunWorkGateOptions {
   readonly headSha: string;
   readonly baseSha: string;
   readonly policyHash: string;
-  readonly check: () => Promise<GateReport>;
+  readonly check: () => Promise<GateReport & { readonly changedFiles?: readonly string[] }>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout'>>>;
   readonly testModeName?: string;
   readonly rerunRepro?: () => Promise<ReproRerun>;
   readonly recordedBaseIsAncestor?: boolean;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
-  readonly hasNonSkipPatternCheck?: boolean;
   readonly authPolicy?: VerdictAuthPolicy;
 }
 
@@ -309,8 +311,6 @@ export async function writeReproArtifacts(
   return { stdoutPath, stderrPath };
 }
 
-const NON_EXERCISING_TOOLS = new Set<string>(['suppression', 'policy']);
-
 export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutcome> {
   const ranAt = options.now ?? new Date().toISOString();
   const beforeTree = await options.snapshot();
@@ -377,13 +377,18 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     }
   }
 
-  const hasExercisingCheck =
-    testResult !== undefined
-    || (reproResult !== undefined && recordedRepro !== undefined)
-    || options.hasNonSkipPatternCheck === true
-    || report.checks.some((check) => check.status === 'pass' && !NON_EXERCISING_TOOLS.has(check.tool));
+  const documentationOnly = isDocumentationOnly(report.changedFiles ?? []);
+  const exercised = testResult !== undefined
+    || (reproResult !== undefined
+      && recordedRepro !== undefined
+      && reproExercises(
+        reproResult.run.command,
+        reproResult.execution,
+        recordedRepro.expectation === 'pass' && !documentationOnly,
+      ))
+    || hasExercisingCheck(report.checks, documentationOnly);
 
-  const exceptionTarget = failing.length === 1 && hasExercisingCheck && options.baseSha === options.item.binding.baseSha
+  const exceptionTarget = failing.length === 1 && exercised && options.baseSha === options.item.binding.baseSha
     ? taskExceptionTarget({
         taskId: options.item.id,
         ownerId: options.item.ownerId,
@@ -415,7 +420,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     };
   }
 
-  if (!hasExercisingCheck) {
+  if (!exercised) {
     const message = 'Nothing exercised this change. Run svega pack generate.';
     return {
       passed: false,
@@ -432,6 +437,9 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   const checks: GateProof['checks'] = report.checks.map((check) => ({
     tool: check.tool,
     status: exception !== undefined && check.tool === 'policy' ? 'exception' : check.status === 'skip' ? 'skip' : 'pass',
+    ...(check.customCheckId === undefined ? {} : { customCheckId: check.customCheckId }),
+    ...(check.evidence === undefined ? {} : { evidence: check.evidence }),
+    ...(check.execution === undefined ? {} : { execution: check.execution }),
   }));
   const modelSummaryParts = (report.models ?? []).map((model) => {
     if (model.solverStatus === 'pass' && model.driftStatus === 'current') {
