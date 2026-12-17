@@ -21,6 +21,9 @@ import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
 import { automationHoldDir } from './cli-feature-decision.js';
 import { reconcileObservedSnapshot } from './cli-work-snapshot.js';
+import { parseFeatureArguments } from './cli-feature-arguments.js';
+import { issueReviewedCandidate } from './cli-features.js';
+import { assertFeatureSources } from './cli-feature-sources.js';
 import { listAutomationHolds } from './core/automation-hold.js';
 import { assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
@@ -408,6 +411,7 @@ const commands = {
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--json]\n'
       + '       svega pr list-holds [--json]\n'
+      + '       svega pr verify-features --pr <n> --by <reviewer> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -858,9 +862,11 @@ async function missionPackRegistration(registration: PackRegistration, repoRoot:
 
 async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof repository>>, files?: readonly string[],
   mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean },
-  readOnly = false) {
+  readOnly: boolean | 'feature' = false) {
   const { root, global, overlay, stack, name, org, dependencies } = repo;
   const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
+  if (readOnly === 'feature') await assertFeatureSources({ root, status: repo.trust.status, store: repo.store,
+    overlayPacks: overlay?.packs ?? [], registrations });
   const sourceOptions = { ...packResolverOptions(args, root), offline: true };
   const requested = new Set(overlay?.packs);
   const registeredIds = new Set(registrations.map(({ id }) => id));
@@ -2701,11 +2707,12 @@ async function assertCheckoutMatchesPolicyHead(root: string, headSha: string): P
 async function verdictPatch(
   args: Invocation,
   { root, repoCommonDir, legacy }: Awaited<ReturnType<typeof autopilotState>>,
-  { trunk, mission, recordedPolicyHash, legacyRoots = [] }: {
+  { trunk, mission, recordedPolicyHash, legacyRoots = [], snapshot }: {
     trunk?: string;
     mission?: { headSha: string; baseSha: string; treeSha: string } | undefined;
     recordedPolicyHash?: string | undefined;
     legacyRoots?: readonly string[];
+    snapshot?: PolicyResolution;
   } = {},
 ) {
   const headSha = await resolveCommit(root, args.value('head') ?? mission?.headSha ?? 'HEAD');
@@ -2722,7 +2729,8 @@ async function verdictPatch(
   }
   const [patchId, gateLoosening, deltaFingerprint, { policy, entries }] = await Promise.all([
     computeGitPatchId(root, baseSha, headSha), detectGateLoosening(root, baseSha, headSha),
-    computeDeltaFingerprint(root, baseSha, headSha), repository(args, root).then((repo) => resolvePolicy(args, repo)),
+    computeDeltaFingerprint(root, baseSha, headSha), snapshot === undefined
+      ? repository(args, root).then((repo) => resolvePolicy(args, repo)) : Promise.resolve(snapshot),
   ]);
   const checkoutPolicy = entries.some(({ packDir }) => packDir === root);
   const hashAt = (packDir: string) => computeConfigHash(packDir === root ? policy
@@ -3026,10 +3034,51 @@ async function listHolds(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function verifyFeatures(args: Invocation): Promise<number> {
+  const options = parseFeatureArguments(args.optionTokens);
+  if (options.action !== 'verify-features') throw new Error('Expected verify-features action');
+  try {
+    const state = await autopilotState(args);
+    const [{ records, legacyRoots }, workStore] = await Promise.all([
+      loadSharedVerdictLedgerReadOnly(state.ledger, state.legacy),
+      loadWorkStore(defaultWorkStorePath(state.evidenceDir)),
+    ]);
+    const headSha = await resolveCommit(state.root, args.value('head') ?? 'HEAD');
+    const resolvedTrunkSha = await trunkSha(state.root, args.value('trunk'));
+    const result = await issueReviewedCandidate({
+      repoRoot: state.root, cacheRoot: resolveCacheRoot(args.env), trunkSha: resolvedTrunkSha, env: args.env,
+      prNumber: options.prNumber, caller: options.caller, headSha, records, items: workStore.items,
+    }, async (record) => {
+      const repo = await repository(args, state.root);
+      const snapshot = await resolvePolicy(args, repo, undefined, undefined, 'feature');
+      const patch = await verdictPatch(args, state, {
+        trunk: resolvedTrunkSha, recordedPolicyHash: record.policyHash, legacyRoots, snapshot,
+      });
+      return {
+        ...patch, authPolicy: verdictAuthPolicy(args.env), featureMap: snapshot.policy.verify?.featureMap ?? [],
+        drivers: snapshot.policy.verify?.drivers ?? [],
+        isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, snapshot),
+      };
+    });
+    const report = { pr: options.prNumber, head: headSha, trunk: resolvedTrunkSha,
+      candidateTree: result.candidateTreeSha, valid: result.valid, receiptPath: result.receiptPath ?? null, reasons: result.reasons };
+    args.print(report, `PR #${options.prNumber} candidate tree ${result.candidateTreeSha || 'unavailable'}: ${result.valid ? 'valid' : 'invalid'}`);
+    return result.valid ? 0 : 1;
+  } catch {
+    args.print(
+      { pr: options.prNumber, head: null, trunk: null, candidateTree: null, valid: false,
+        receiptPath: null, reasons: ['Feature verification could not be completed.'] },
+      `PR #${options.prNumber} candidate tree unavailable: invalid`,
+    );
+    return 1;
+  }
+}
+
 async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
   if (invokedAs === 'verdict') return verdict(args);
   if (invokedAs === 'land') return land(args, true);
   const action = args.positionals[0] ?? 'list-reviews';
+  if (action === 'verify-features') return verifyFeatures(args);
   if (action === 'check-merge' || action === 'merge') {
     return land(args, false);
   }
@@ -6615,6 +6664,17 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
   const stderr = io.stderr ?? process.stderr;
   try {
     const { command: rawCommand, args } = splitCommand(argv);
+    if (rawCommand === 'pr' && parseArgs({ args, options: commands.pr.options, strict: false }).positionals[0] === 'verify-features') {
+      try {
+        parseFeatureArguments(args);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Invalid verify-features arguments';
+        if (args.includes('--json')) write(stdout, JSON.stringify({ pr: null, head: null,
+          trunk: null, candidateTree: null, valid: false, receiptPath: null, reasons: [reason] }));
+        else write(stderr, `svega: ${reason}`);
+        return 1;
+      }
+    }
     if (rawCommand === '--version' || rawCommand === '-v') {
       write(stdout, args.includes('--json') ? JSON.stringify({ version: cliVersion() }) : `svega ${cliVersion()}`);
       return 0;
