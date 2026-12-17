@@ -13,6 +13,7 @@ import type { CheckSkip, GateFinding, LineRange, RawCheckOutput, StaticCheckOpti
 import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
 import { classifyTestExecution } from './test-evidence.js';
 
+export const MISSION_PROCESS_LIMITS = { timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024 } as const;
 const runFile = promisify(execFile);
 const requireSvega = createRequire(import.meta.url);
 export { dependencyCruiserConfigs };
@@ -70,10 +71,12 @@ interface CommandOutput {
 
 async function executeFile(
   executable: string, args: readonly string[], cwd: string, env?: NodeJS.ProcessEnv, windowsVerbatimArguments = false,
+  limits?: typeof MISSION_PROCESS_LIMITS,
 ): Promise<CommandOutput> {
   try {
     const output = await runFile(executable, [...args], {
-      cwd, env: withoutReceiptSigningKeys(env ?? process.env), windowsVerbatimArguments, maxBuffer: 16 * 1024 * 1024,
+      cwd, env: withoutReceiptSigningKeys(env ?? process.env), windowsVerbatimArguments,
+      ...(limits === undefined ? { maxBuffer: 16 * 1024 * 1024 } : { ...limits, killSignal: 'SIGKILL' as const }),
     });
     return { ...output, exitCode: 0 };
   } catch (error) {
@@ -90,14 +93,17 @@ async function executeFile(
   }
 }
 
-function executePackageManager(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
-  if (process.platform !== 'win32') return executeFile(executable, args, cwd, env);
+function executePackageManager(
+  executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv,
+  windowsVerbatimArguments = false, limits?: typeof MISSION_PROCESS_LIMITS,
+) {
+  if (process.platform !== 'win32') return executeFile(executable, args, cwd, env, windowsVerbatimArguments, limits);
   const extensions = (windowsEnvironmentValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(delimiter)
     .filter((extension) => ['.com', '.exe', '.bat', '.cmd'].includes(extension));
   const launcher = (windowsEnvironmentValue(env, 'PATH') ?? '').split(delimiter).filter(Boolean)
     .flatMap((directory) => extensions.map((extension) => resolve(cwd, directory.replace(/^"|"$/g, ''), executable + extension)))
     .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile()) ?? executable;
-  if (!/\.(cmd|bat)$/i.test(launcher)) return executeFile(launcher, args, cwd, env);
+  if (!/\.(cmd|bat)$/i.test(launcher)) return executeFile(launcher, args, cwd, env, windowsVerbatimArguments, limits);
 
   const values = [launcher, ...args];
   if (values.some((value) => /["\r\n\0]/.test(value))) throw new Error('Invalid Windows package manager path or argument.');
@@ -105,7 +111,7 @@ function executePackageManager(executable: string, args: readonly string[], cwd:
   // Expand quoted values once in cmd.exe, with delayed expansion disabled.
   const command = '"' + names.map((name) => `"%${name}%"`).join(' ') + '"';
   const batchEnv = { ...env, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
-  return executeFile(windowsEnvironmentValue(env, 'ComSpec') ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true);
+  return executeFile(windowsEnvironmentValue(env, 'ComSpec') ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true, limits);
 }
 
 function windowsEnvironmentValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -494,7 +500,9 @@ export async function previewTsJsTestCommand(options: TestRunOptions): Promise<s
   return displayCommand(executable, args);
 }
 
-export async function runTsJsTest(options: TestRunOptions, environment: NodeJS.ProcessEnv = process.env): Promise<TestRunResult> {
+export async function runTsJsTest(
+  options: TestRunOptions, environment: NodeJS.ProcessEnv = process.env, limits?: typeof MISSION_PROCESS_LIMITS,
+): Promise<TestRunResult> {
   const { mode } = options;
   const start = performance.now();
   const root = resolve(options.worktreeRoot);
@@ -521,7 +529,7 @@ export async function runTsJsTest(options: TestRunOptions, environment: NodeJS.P
         BUN_INSTALL_CACHE_DIR: cache,
       };
       const execute = tool === 'generic-test' ? executePackageManager : executeFile;
-      const output = await execute(resolved.executable, resolved.args, root, env);
+      const output = await execute(resolved.executable, resolved.args, root, env, false, limits);
       return {
         tool, mode, command, durationMs: performance.now() - start, exitCode: output.exitCode,
         status: output.error !== undefined ? 'error' : output.exitCode === 0 ? 'pass' : 'fail',
