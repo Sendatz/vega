@@ -88,7 +88,7 @@ function evaluate(repo: Fixture, verdictRecord: VerdictRecord, trunkRef: string)
   });
 }
 
-function github(repo: Fixture, onCiRead: () => void = () => {}) {
+function github(repo: Fixture, onCiRead: () => void = () => {}, rules: readonly { readonly type: string }[] = []) {
   let writes = 0;
   let calls = 0;
   const executor: LandingExecutor = async (command, args) => {
@@ -97,7 +97,8 @@ function github(repo: Fixture, onCiRead: () => void = () => {}) {
     const requiredCi = requiredCiFixture(args, { repo: APP, branch: 'main', head: repo.head, trunk: repo.base });
     if (requiredCi !== undefined) {
       if (args[1] === 'graphql') onCiRead();
-      return { stdout: JSON.stringify(requiredCi) };
+      const rulesRead = args[1]?.includes('/rules/branches/') === true;
+      return { stdout: JSON.stringify(rulesRead ? [rules] : requiredCi) };
     }
     if (isLandingRepoView(args)) {
       return { stdout: JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: repo.base } }, nameWithOwner: APP }) };
@@ -236,6 +237,25 @@ test('a verdict without an exception keeps its refs and can still be auto-merged
     ...landing(impact, fake.executor), riskAutoOnly: true,
     riskVerdict: { decision: 'auto-merge', tier: 'low', reasons: [] },
   });
+  assert.equal(result.status, 'merged', result.reason);
+  assert.equal(fake.writes(), 1);
+});
+
+test('a merge queue on the target branch blocks a manual landing under an exception before any write', async (t) => {
+  const { repo, impact } = await authorized(t);
+  const fake = github(repo, undefined, [{ type: 'merge_queue' }]);
+  const result = await executeSafeLanding(landing(impact, fake.executor));
+  assert.equal(result.status, 'blocked', result.reason);
+  assert.match(result.reason, /policy exception.*merge queue/i);
+  assert.equal(fake.writes(), 0);
+});
+
+test('a merge queue on the target branch keeps the ordinary manual write without an exception', async (t) => {
+  clock(t);
+  const repo = await fixture(t);
+  const impact = await evaluate(repo, record(repo, 'none'), repo.base);
+  const fake = github(repo, undefined, [{ type: 'merge_queue' }]);
+  const result = await executeSafeLanding(landing(impact, fake.executor));
   assert.equal(result.status, 'merged', result.reason);
   assert.equal(fake.writes(), 1);
 });

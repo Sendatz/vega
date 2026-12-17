@@ -7,7 +7,7 @@ import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
 import { classifyRequiredCi, type RequiredCheckList } from './required-ci.js';
-import { readTargetRequiredCi } from './pr-required-ci.js';
+import { readTargetLandingPolicy } from './pr-required-ci.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -369,11 +369,14 @@ async function executeLanding({
         return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${ci.status}. Read CI again before landing.` };
       }
     }
-    const liveCi = await readTargetRequiredCi({
+    const { ci: liveCi, queue } = await readTargetLandingPolicy({
       repoRoot, nameWithOwner, url, branch: trunk, headSha: evaluatedHead, trunkSha: evaluatedTrunk, executor,
     });
     if (liveCi.status !== 'passed' && liveCi.status !== 'none-required') {
       return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${liveCi.status}. Read CI again before landing.` };
+    }
+    if (exceptionExpiresAt !== undefined && queue !== 'absent') {
+      return { status: 'blocked', reason: `Policy exception cannot land through a merge queue, and ${trunk} requires or may use one.` };
     }
     if (approval.kind === 'reviewed') {
       const confirm = approval.confirm;
