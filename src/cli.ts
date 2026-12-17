@@ -80,6 +80,7 @@ import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { observeTaskPool } from './runners/work-observation-pool.js';
 import { formatContractReportText, runContractCheck } from './runners/contract.js';
+import { ratchetAssertionSites } from './runners/ts-assertion-ratchet.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
@@ -2491,23 +2492,29 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
     return { ...output, baselineKey: JSON.stringify([output.tool, id, origin.packId, origin.source]) };
   });
   const outputs: CheckOutput[] = [...standard, ...customOutputs, ...blocked, suppressions, ...patterns];
-  return { ...options, outputs, repo, resolved, effectivePreset: policyPreset ?? policy.policyPreset };
+  const typescriptPolicy = jsStacks.has(stack) ? standard.find(({ tool }) => tool === 'policy') : undefined;
+  return { ...options, outputs, typescriptPolicy, repo, resolved, effectivePreset: policyPreset ?? policy.policyPreset };
 }
 
 async function runGate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
-  const { profile, cachePaths, outputs, repo, resolved, effectivePreset } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
+  const { profile, cachePaths, outputs, typescriptPolicy, repo, resolved, effectivePreset } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
   const baselinePath = join(cachePaths.baselineDir, `${profile.baseSha}.json`);
   const baseline = full ? undefined : await loadBaseline(baselinePath);
   const scope = profile.scope;
   const selected = new Set(scope.changedFiles);
-  const checks = outputs.map((output) => {
+  const checks = await Promise.all(outputs.map(async (output) => {
     const findings = files.length ? output.findings.filter(({ file }) => selected.has(file)) : output.findings;
+    if (output === typescriptPolicy && baseline !== undefined && output.mode === 'baseline-fingerprint'
+      && output.error === undefined && output.skip === undefined) {
+      const diff = files.length ? await computeChangedScope(repo.root, profile.baseSha) : scope;
+      return ratchetAssertionSites({ ...output, findings }, repo.root, diff);
+    }
     if (!full || files.length) return applyRatchet({ ...output, findings }, scope, checkBaseline({ ...output, findings }, baseline));
     const allPaths = [...new Set([...scope.changedFiles, ...findings.map(({ file }) => file)])];
     return applyRatchet({ ...output, findings }, {
       ...scope, changedFiles: allPaths, changedLines: new Map(allPaths.map((file) => [file, allLines])),
     });
-  });
+  }));
   const baseReport = buildGateReport(profile, checks);
   const triggerPaths = files.length > 0
     ? scope.changedFiles
