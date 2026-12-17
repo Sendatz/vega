@@ -3387,6 +3387,20 @@ async function observeGroupedTasks(
   }));
 }
 
+async function boundBaseBranch(root: string, { baseRef, baseSha, branch }: WorkItem['binding']): Promise<string | undefined> {
+  try {
+    const ref = (await execGit(root, ['rev-parse', '--verify', '--quiet', '--symbolic-full-name', '--end-of-options', baseRef])).trim();
+    const otherBranch = ref === baseRef || ref === `refs/heads/${baseRef}`
+      ? ref.startsWith('refs/heads/') && ref !== `refs/heads/${branch}`
+      : ref === `refs/remotes/${baseRef}`;
+    if (!otherBranch || (ref.startsWith('refs/remotes/') && ref.endsWith(`/${branch}`))) return undefined;
+    await execGit(root, ['merge-base', '--is-ancestor', baseSha, ref]);
+    return ref;
+  } catch {
+    return undefined;
+  }
+}
+
 async function observeSnapshot(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
@@ -3396,8 +3410,8 @@ async function observeSnapshot(
   const target = options.targetId === undefined ? undefined : findWorkItemOrThrow(initialStore, options.targetId);
   const candidates = target === undefined ? initialStore.items : [target];
   const openItems = candidates.filter(isOpenWorkItem);
-  const [trunkRefResolved, sharedLedger] = await Promise.all([
-    resolveWorkBase(state.root, undefined).then(({ baseRef }) => baseRef).catch(() => 'HEAD'),
+  const [discoveredTrunk, sharedLedger] = await Promise.all([
+    resolveWorkBase(state.root, undefined).then(({ baseRef }) => baseRef).catch(() => undefined),
     loadSharedVerdictLedger(state.ledger, state.legacy),
   ]);
   const authPolicy = verdictAuthPolicy(args.env);
@@ -3407,9 +3421,12 @@ async function observeSnapshot(
     const currentPolicyHash = item.stage === 'review-passed'
       ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir).catch(() => undefined)
       : undefined;
-    return observeWork({
+    const trunkRef = discoveredTrunk === `refs/heads/${item.binding.branch}` || discoveredTrunk === undefined
+      ? await boundBaseBranch(state.root, item.binding)
+      : discoveredTrunk;
+    const seen = await observeWork({
       item,
-      trunkRef: trunkRefResolved,
+      trunkRef: trunkRef ?? item.binding.baseSha,
       repoRoot: state.root,
       ...(ledgerRecord === undefined ? {} : { ledgerRecord }),
       ...(currentPolicyHash === undefined ? {} : { currentPolicyHash }),
@@ -3419,6 +3436,8 @@ async function observeSnapshot(
       remoteDeadlineMs,
       ...(skipRemote === undefined ? {} : { skipRemote }),
     });
+    const { headIsAncestorOfTrunk, ...withoutAncestry } = seen;
+    return trunkRef === undefined ? withoutAncestry : seen;
   };
   const grouped = options.skipRemote !== true && target === undefined && openItems.length >= 2;
   let observed: Readonly<Record<string, WorkObservation>>;
@@ -3435,7 +3454,7 @@ async function observeSnapshot(
     observed = serial;
   }
 
-  return { initialStore, target, openItems, observed, trunkRef: trunkRefResolved, sharedLedger, grouped };
+  return { initialStore, target, openItems, observed, discoveredTrunk, sharedLedger, grouped };
 }
 
 async function observeAndReconcileAll(
@@ -3443,7 +3462,7 @@ async function observeAndReconcileAll(
   state: Awaited<ReturnType<typeof workState>>,
   options: { readonly skipRemote?: boolean; readonly targetId?: string } = {},
 ) {
-  const { target, openItems, observed, trunkRef, sharedLedger, grouped } = await observeSnapshot(args, state, options);
+  const { target, openItems, observed, discoveredTrunk, sharedLedger, grouped } = await observeSnapshot(args, state, options);
   const now = new Date().toISOString();
   const snapshot = await updateWorkStore(state.storePath, (current) => {
     const result = reconcileObservedSnapshot(current, openItems, observed, now);
@@ -3460,7 +3479,7 @@ async function observeAndReconcileAll(
   const remote: WorkRemoteObservation = unavailable ?? (hasUnobservedOpen
     ? { available: false, reason: 'task state changed during observation; retry status' }
     : { available: true });
-  return { store: snapshot.store, observations, changes, remote, trunkRef, now, sharedLedger, grouped };
+  return { store: snapshot.store, observations, changes, remote, discoveredTrunk, now, sharedLedger, grouped };
 }
 
 async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<void> {
@@ -4546,7 +4565,7 @@ async function workStatus(args: Invocation, state: Awaited<ReturnType<typeof wor
 }
 
 async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
-  const { store, observations, trunkRef, sharedLedger, grouped } = await observeAndReconcileAll(args, state);
+  const { store, observations, discoveredTrunk, sharedLedger, grouped } = await observeAndReconcileAll(args, state);
   const open = store.items.filter(isOpenWorkItem);
   const actions: WorkNext[] = [];
   for (const item of open) {
@@ -4603,7 +4622,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
     }
     const action = nextActionAfterImpact(item, seen, {
       svegaRoot,
-      trunkRef,
+      ...(discoveredTrunk === undefined || discoveredTrunk === `refs/heads/${item.binding.branch}` ? {} : { trunkRef: discoveredTrunk }),
       ...(verifySurface === undefined ? {} : { verifySurface }),
     }, outcome);
     const createsPr = grouped && item.stage === 'review-passed' && item.landingPending === undefined && item.pr === undefined;
