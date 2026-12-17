@@ -266,6 +266,14 @@ svega task add "検索結果が0件のときの表示を修正" --bug --owner im
 svega task reproduce task-1 -- node --test test/search.test.js
 ```
 
+タスクを実装するハーネス（実行ツール）とモデルを記録するには、作成時に両方を指定します。`--owner` はそれとは別の値です。次は一例で、既定値ではありません。
+
+```sh
+svega task add "検索フィルターを追加" --change --owner implementer --harness claude --model claude-sonnet-5-5
+```
+
+`--model` には完全なモデル ID を指定し、単独でも使えます。`--harness` には `--model` が必要です。分からない場合は両方とも省略してください。詳しくは [CLI リファレンス](skills/svega/references/cli.md#implementation-harness-and-model)を参照してください。
+
 実装担当者は作成された作業ツリーとブランチ（`svega/task-1`）で不具合を修正してコミットします。続いてタスクのチェックを実行し、別の担当者がその作業ツリーでテストを実行して実際の結果を記録します。
 
 ```sh
