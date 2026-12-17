@@ -85,7 +85,7 @@ import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
 import { planNextRound } from './core/next-plan.js';
-import { requireTaskIdentity } from './core/task-model.js';
+import { classifyTaskModel, requireTaskIdentity } from './core/task-model.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
@@ -4347,7 +4347,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     jobId: updated.id,
     attempt: updated.history.filter(({ cause }) => cause === 'verdict').length,
     targetId: updated.ownerId,
-    ...(updated.model === undefined ? {} : { model: updated.model }),
+    ...declaredSampleIdentity(updated),
     passed: decision !== 'fail',
     timestamp: now,
     ...(updated.stage === 'stopped' ? { escalatedFromTargetId: updated.ownerId } : {}),
@@ -4476,6 +4476,12 @@ async function workApproveException(args: Invocation, state: Awaited<ReturnType<
     ].join('\n'),
   );
   return 0;
+}
+
+function declaredSampleIdentity({ model, harness }: WorkItem): Pick<ModelRunSample, 'model' | 'harness'> {
+  const declared = classifyTaskModel(model);
+  if (declared.kind !== 'specified') return {};
+  return { model: declared.id, ...(isAgentHarness(harness) ? { harness } : {}) };
 }
 
 async function resolvePrNumberForWork(
