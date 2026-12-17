@@ -13,6 +13,8 @@ import { execGit } from './git.js';
 import { acquireLock, releaseLock } from './lock.js';
 import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
 import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
+import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
+import { isExceptionReceipt, taskExceptionValid } from './task-exception.js';
 import { computeConfigHash } from './trust.js';
 import { parseTaskId } from './work.js';
 
@@ -669,6 +671,7 @@ function isVerdict(value: unknown): value is VerdictRecord {
     && isDecision(value.decision)
     && Array.isArray(value.liveEvidence) && value.liveEvidence.every(isString)
     && Array.isArray(value.gateLoosening) && value.gateLoosening.every(isFinding)
+    && (value.exception === undefined || isExceptionReceipt(value.exception))
     && (value.countersign === undefined || isCountersign(value.countersign))
     && (value.attemptsHistory === undefined || (Array.isArray(value.attemptsHistory) && value.attemptsHistory.every(isMetrics)))
     && (value.rejectionHistory === undefined || isRejectionHistory(value.rejectionHistory))
@@ -782,11 +785,12 @@ type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
 
 export function computeVerdictReceiptDigest({
   prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
-  decision, summary, liveEvidence, gateSummary, gateLoosening,
+  decision, summary, liveEvidence, gateSummary, gateLoosening, exception,
 }: VerdictInput): string {
   return computeConfigHash({
     prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
     decision, summary, liveEvidence, gateSummary, gateLoosening,
+    ...(exception === undefined ? {} : { exception }),
   });
 }
 
@@ -838,6 +842,41 @@ function verdictEvidenceError(record: VerdictInput): string | undefined {
   if (record.liveEvidence.some((entry) => entry.trim().length === 0)) return 'Verdict live evidence entries must be non-empty.';
   if (record.decision !== 'fail' && record.liveEvidence.length === 0) return 'A passing verdict requires live evidence.';
   return undefined;
+}
+
+function foldIdentity(id: string): string {
+  return id.trim().toUpperCase().toLowerCase();
+}
+
+function exceptionBindingError(record: VerdictInput): string | undefined {
+  const { exception } = record;
+  const entries = record.gateSummary.split(',').map((entry) => entry.trim())
+    .filter((entry) => entry.startsWith('policy:exception'));
+  if (exception === undefined) return entries.length === 0 ? undefined : 'Policy exception has no receipt.';
+  if (!isExceptionReceipt(exception)) return 'Policy exception receipt is invalid.';
+  const summary = exceptionSummary(exception);
+  if (!hasExceptionSummary(record.gateSummary, exception) || entries.some((entry) => entry !== summary)) {
+    return 'Gate summary does not match the policy exception.';
+  }
+  const { taskId, ownerId, baseSha, headSha, policyHash } = exception.target;
+  if (record.baseSha !== baseSha || record.headSha !== headSha || record.policyHash !== policyHash
+    || record.ownerId !== ownerId || (record.prRef.startsWith('work:') && record.prRef !== `work:${taskId}`)) {
+    return 'Policy exception belongs to another task, commit or policy.';
+  }
+  if (foldIdentity(record.verifierId) === foldIdentity(exception.signedBy)) {
+    return 'Policy exception requires a verifier other than its signer.';
+  }
+  return undefined;
+}
+
+function exceptionError(
+  record: VerdictInput, authPolicy: VerdictAuthPolicy | undefined, now: string,
+): string | undefined {
+  const bindingError = exceptionBindingError(record);
+  const { exception, decision } = record;
+  if (bindingError !== undefined || exception === undefined || decision === 'fail') return bindingError;
+  return taskExceptionValid(exception, exception.target, authPolicy, now)
+    ? undefined : 'Policy exception is expired or lacks current Root authorization.';
 }
 
 function canCountersign(record: VerdictInput, countersign: CountersignInput): boolean {
@@ -892,6 +931,8 @@ export function checkVerdictValidity({
   if (evidenceError !== undefined) return invalid(evidenceError);
   const verdictReceiptError = receiptError(record, computeVerdictReceiptDigest(record), 'verifier', authPolicy);
   if (verdictReceiptError !== undefined) return invalid(`Verdict: ${verdictReceiptError}`);
+  const policyExceptionError = exceptionError(record, authPolicy, new Date().toISOString());
+  if (policyExceptionError !== undefined) return invalid(policyExceptionError);
   if (currentPolicyHash !== undefined && record.policyHash !== currentPolicyHash) {
     return invalid('Policy changed since verification. Fresh independent verification is required.');
   }
@@ -906,6 +947,10 @@ export function checkVerdictValidity({
     if (!isAuthorized(countersign.signedBy, authPolicy?.authorizedRoots)) return invalid('Countersign requires an authorized Root.');
     const countersignReceiptError = receiptError(countersign, computeCountersignReceiptDigest(countersign), 'root', authPolicy);
     if (countersignReceiptError !== undefined) return invalid(`Countersign: ${countersignReceiptError}`);
+  }
+  if (record.exception !== undefined && (!sameHead || currentBaseSha !== record.baseSha
+    || currentPolicyHash !== record.policyHash || currentPatchId !== record.patchId)) {
+    return invalid('A policy exception never carries. Fresh independent verification is required.');
   }
   if (sameHead) {
     return { valid: true, carriedByPatchId: false, reason: 'Verdict matches the current head.' };
@@ -1025,8 +1070,11 @@ async function persistVerdict(
       && hasRejectedTaskChange(records, record.prRef, rejectionScope)) {
       throw new Error('This change was already rejected. Modify the change and run checks again.');
     }
+    const recordedAt = new Date().toISOString();
+    const policyExceptionError = exceptionError(record, authPolicy, recordedAt);
+    if (policyExceptionError !== undefined) throw new Error(policyExceptionError);
     const sealed = sealReceipt(
-      { ...record, ...countersign, recordedAt: new Date().toISOString() }, computeVerdictReceiptDigest(record), 'verifier', authPolicy,
+      { ...record, ...countersign, recordedAt }, computeVerdictReceiptDigest(record), 'verifier', authPolicy,
     );
     const previous = records.find(({ prRef }) => prRef === record.prRef);
     const stored = retainRejectionHistory(retainVerificationAttempts(sealed, previous), previous, rejectionScope);
@@ -1064,7 +1112,8 @@ export async function attachCountersign(
     const record = records.find((entry) => entry.prRef === prRef);
     if (record === undefined) throw new Error(`No verdict for ${prRef}`);
     if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
-    const error = verdictEvidenceError(record) ?? receiptError(record, computeVerdictReceiptDigest(record), 'verifier', authPolicy);
+    const error = verdictEvidenceError(record) ?? receiptError(record, computeVerdictReceiptDigest(record), 'verifier', authPolicy)
+      ?? exceptionError(record, authPolicy, new Date().toISOString());
     if (error !== undefined) throw new Error(error);
     const signed = bindCountersign(record, { ...countersign, signedAt: new Date().toISOString() }, authPolicy);
     const stored = { ...record, countersign: signed };
