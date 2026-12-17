@@ -1024,6 +1024,16 @@ export function stopWork(item: WorkItem, reason: StopTheLineReason, note: string
   };
 }
 
+function staleCheckNote(gate: GateProof, seen: WorkObservation, now: string): string | undefined {
+  if (seen.branchHeadSha !== undefined && seen.branchHeadSha !== gate.headSha) return 'checks stale';
+  const { exception } = gate;
+  if (exception === undefined) return undefined;
+  const time = Date.parse(now);
+  if (time >= Date.parse(exception.signedAt) && time < Date.parse(exception.expiresAt)) return undefined;
+  const merged = seen.remote.available ? seen.remote.pr?.state === 'merged' : seen.headIsAncestorOfTrunk === true;
+  return merged ? undefined : 'Policy exception is expired or not yet valid. Run new checks.';
+}
+
 export function reconcile(
   item: WorkItem,
   seen: WorkObservation,
@@ -1065,12 +1075,9 @@ export function reconcile(
       continue;
     }
 
-    if (
-      current.stage === 'checks-passed'
-      && seen.branchHeadSha !== undefined
-      && seen.branchHeadSha !== current.gate.headSha
-    ) {
-      const event: WorkEvent = { at: now, from: 'checks-passed', to: 'in-progress', cause: 'observed', note: 'checks stale' };
+    const staleNote = current.stage === 'checks-passed' ? staleCheckNote(current.gate, seen, now) : undefined;
+    if (current.stage === 'checks-passed' && staleNote !== undefined) {
+      const event: WorkEvent = { at: now, from: 'checks-passed', to: 'in-progress', cause: 'observed', note: staleNote };
       current = {
         ...coreFields(current),
         ...proofFields(current),
