@@ -2,9 +2,14 @@ export type ObservationJson =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly problem: 'syntax' | 'number' };
 
+export type UniqueObservationJson =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly problem: 'syntax' | 'number' | 'duplicate' };
+
 export const INEXACT_NUMBER = 'has a number that cannot be compared exactly; use a string.';
 
 const NUMBER_TOKEN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const STRING_TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?/g;
 
 function decimalForm(text: string): string {
   const [mantissa = '', exponent = '0'] = text.toLowerCase().split('e');
@@ -57,4 +62,16 @@ export function parseObservationJson(raw: string): ObservationJson {
     return { ok: false, problem: 'syntax' };
   }
   return hasOnlyExactNumbers(raw) ? { ok: true, value } : { ok: false, problem: 'number' };
+}
+
+function countKeys(value: unknown): number {
+  if (typeof value !== 'object' || value === null) return 0;
+  return Object.values(value).reduce<number>((total, child) => total + countKeys(child), Array.isArray(value) ? 0 : Object.keys(value).length);
+}
+
+export function parseUniqueObservationJson(raw: string): UniqueObservationJson {
+  const parsed = parseObservationJson(raw);
+  if (!parsed.ok) return parsed;
+  const writtenKeys = [...raw.matchAll(STRING_TOKEN)].filter((token) => token[1] !== undefined).length;
+  return writtenKeys === countKeys(parsed.value) ? parsed : { ok: false, problem: 'duplicate' };
 }
