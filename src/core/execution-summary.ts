@@ -14,10 +14,35 @@ export type ExecutionCostSummary = Readonly<{
   totalMeasuredUsd: number | null;
 }>;
 
+type Decimal = Readonly<{ coefficient: bigint; exponent: number }>;
+
+function decimal(value: number): Decimal {
+  const [mantissa = '', power = '0'] = String(value).split('e');
+  const [whole = '', fraction = ''] = mantissa.split('.');
+  return normalize(BigInt(whole + fraction), Number(power) - fraction.length);
+}
+
+function normalize(coefficient: bigint, exponent: number): Decimal {
+  if (coefficient === 0n) return { coefficient, exponent: 0 };
+  return coefficient % 10n === 0n ? normalize(coefficient / 10n, exponent + 1) : { coefficient, exponent };
+}
+
+function add(left: Decimal, right: Decimal): Decimal {
+  const exponent = Math.min(left.exponent, right.exponent);
+  const scaled = (term: Decimal): bigint => term.coefficient * 10n ** BigInt(term.exponent - exponent);
+  return normalize(scaled(left) + scaled(right), exponent);
+}
+
 function usdTotal(amounts: readonly number[]): number | null {
   if (amounts.length === 0) return null;
-  const total = amounts.toSorted((a, b) => a - b).reduce((sum, usd) => sum + usd, 0);
+  const sum = amounts.map(decimal).reduce(add);
+  const total = Number(`${sum.coefficient}e${sum.exponent}`);
   if (!Number.isFinite(total)) throw new Error('Execution cost overflow');
+  if (Number.isInteger(total) && !Number.isSafeInteger(total)) throw new Error('Execution cost exceeds safe integer precision');
+  const reported = decimal(total);
+  if (reported.coefficient !== sum.coefficient || reported.exponent !== sum.exponent) {
+    throw new Error('Execution cost total cannot be represented exactly');
+  }
   return total;
 }
 
