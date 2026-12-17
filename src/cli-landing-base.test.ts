@@ -133,8 +133,8 @@ async function reviewedTask(t: test.TestContext, overlap = false) {
   assert.ok(worktree, added.stdout);
   const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
   writeFileSync(join(root, 'branch'), branch);
-  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--input-type=module', '-e',
-    "const m = await import('./lib.mjs'); if (typeof m.value !== 'function') process.exit(1);");
+  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e',
+    "import test from 'node:test'; import assert from 'node:assert/strict'; import * as lib from './lib.mjs'; test('value', () => { assert.equal(typeof lib.value, 'function'); assert.ok([1, 2].includes(lib.value())); });");
 
   write(worktree, 'lib.mjs', lib(2));
   write(worktree, 'lib.test.mjs', libTest);

@@ -366,7 +366,10 @@ test('runWorkGate blocks on failing model outcomes, persists model evidence, and
       worktreeRoot: item.binding.worktreeRoot,
       baseSha: BASE_SHA,
       status: 'pass',
-      checks: [baseCheck],
+      checks: [
+        baseCheck,
+        { ...baseCheck, tool: 'node-test', execution: 'success' },
+      ],
       models: [advisoryModel],
       modelWarnings: ['Model retry-once (advisory): Quint did not run. Run `svega doctor`.'],
       totalDurationMs: 15,

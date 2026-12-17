@@ -97,7 +97,12 @@ test('P6 a failing test still fails with the same message and no proof', async (
 
 test('P7 without a test option the proof has neither testMode nor testExecution', async () => {
   const tsc = { tool: 'tsc', mode: 'diff-files', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'tsc' } as const;
-  const outcome = await gate(undefined, undefined, { ...report, checks: [...report.checks, tsc] });
+  const staticOnly = await gate(undefined, undefined, { ...report, checks: [...report.checks, tsc] });
+  assert.equal(staticOnly.passed, false);
+  assert.equal('proof' in staticOnly, false);
+
+  const nodeTest = { tool: 'node-test', mode: 'diff-files', status: 'pass', durationMs: 1, blocking: [], suppressedBaselineCount: 0, command: 'node --test', execution: 'success' } as const;
+  const outcome = await gate(undefined, undefined, { ...report, checks: [...report.checks, tsc, nodeTest] });
   assert.equal(outcome.passed, true);
   if (!outcome.passed) return;
   assert.equal('testMode' in outcome.proof, false);

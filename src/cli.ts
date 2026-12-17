@@ -3865,8 +3865,9 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       authPolicy: verdictAuthPolicy(args.env),
       snapshot: () => snapshotTreeSha(worktreeRoot, join(scratchRoot, 'snapshot')),
       check: async () => {
-        gateReport = await gate(args, worktreeRoot, gateBaseSha);
-        return gateReport;
+        const result = await runGate(args, worktreeRoot, gateBaseSha);
+        gateReport = result.report;
+        return { ...result.report, changedFiles: result.changedFiles };
       },
       ...(testMode === undefined ? {} : {
         testModeName: testMode,
