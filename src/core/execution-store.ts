@@ -7,8 +7,8 @@ import { releaseLock } from './lock.js';
 
 const STRING_TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?/g;
 
-function reject(): never {
-  throw new Error('Invalid execution cost store');
+function reject(message = 'Invalid execution cost store'): never {
+  throw new Error(message);
 }
 
 function countKeys(value: unknown): number {
@@ -20,18 +20,27 @@ function identity({ runId, jobId, attempt, phase, executionId }: ExecutionCost):
   return JSON.stringify([runId, jobId, attempt, phase, executionId]);
 }
 
-function parseStore(content: string): readonly ExecutionCost[] {
+function decode<T>(content: string, parse: (value: unknown) => T, invalid: string): T {
   let value: unknown;
   try {
     value = JSON.parse(content);
   } catch {
-    return reject();
+    return reject(invalid);
   }
-  if (!Array.isArray(value)) return reject();
-  const rows = value.map(parseExecutionCost);
+  const parsed = parse(value);
   const writtenKeys = [...content.matchAll(STRING_TOKEN)].filter((token) => token[1] !== undefined).length;
-  if (writtenKeys !== countKeys(value) || new Set(rows.map(identity)).size !== rows.length) return reject();
+  if (writtenKeys !== countKeys(value)) return reject(invalid);
+  return parsed;
+}
+
+function parseStore(content: string): readonly ExecutionCost[] {
+  const rows = decode(content, (value) => Array.isArray(value) ? value.map(parseExecutionCost) : reject(), 'Invalid execution cost store');
+  if (new Set(rows.map(identity)).size !== rows.length) return reject();
   return rows;
+}
+
+export function parseExecutionRecord(content: string): ExecutionCost {
+  return decode(content, parseExecutionCost, 'Invalid execution cost');
 }
 
 export async function readExecutionCosts(filePath: string): Promise<readonly ExecutionCost[]> {
