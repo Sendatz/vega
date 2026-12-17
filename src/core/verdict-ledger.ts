@@ -14,6 +14,7 @@ import { acquireLock, releaseLock } from './lock.js';
 import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
 import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
 import { computeConfigHash } from './trust.js';
+import { parseTaskId } from './work.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -656,6 +657,10 @@ function isDecision(value: unknown): value is VerdictRecord['decision'] {
   return value === 'pass' || value === 'pass-notes' || value === 'fail';
 }
 
+function isRejectionHistory(value: unknown): value is readonly RejectedChange[] {
+  return Array.isArray(value) && value.length > 0 && value.every(isRejectedChange);
+}
+
 function isVerdict(value: unknown): value is VerdictRecord {
   return isObject(value)
     && [value.prRef, value.headSha, value.baseSha, value.patchId, value.ownerId, value.verifierId,
@@ -666,6 +671,7 @@ function isVerdict(value: unknown): value is VerdictRecord {
     && Array.isArray(value.gateLoosening) && value.gateLoosening.every(isFinding)
     && (value.countersign === undefined || isCountersign(value.countersign))
     && (value.attemptsHistory === undefined || (Array.isArray(value.attemptsHistory) && value.attemptsHistory.every(isMetrics)))
+    && (value.rejectionHistory === undefined || isRejectionHistory(value.rejectionHistory))
     && (value.metrics === undefined || isMetrics(value.metrics));
 }
 
@@ -771,7 +777,7 @@ export async function loadSharedVerdictLedger(ledgerPath: string, legacyPaths: r
   });
 }
 
-type VerdictInput = Omit<VerdictRecord, 'recordedAt'>;
+type VerdictInput = Omit<VerdictRecord, 'recordedAt' | 'rejectionHistory'>;
 type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
 
 export function computeVerdictReceiptDigest({
@@ -957,14 +963,54 @@ function retainVerificationAttempts(record: VerdictRecord, previous: VerdictReco
   return { ...record, metrics, attemptsHistory: [...attempts.values()] };
 }
 
-type RejectionScope = {
+export type RejectionScope = {
   readonly candidate: RejectedChange;
   readonly taskId: string;
+  readonly linkedPr?: number;
 };
+
+function rejectionHistoryKey(change: RejectedChange): string {
+  return JSON.stringify([change.headSha, change.treeSha, change.deltaFingerprint]);
+}
+
+function retainRejectionHistory(
+  record: VerdictRecord, previous: VerdictRecord | undefined, rejectionScope: RejectionScope | undefined,
+): VerdictRecord {
+  const entries = new Map<string, RejectedChange>();
+  previous?.rejectionHistory?.forEach((entry) => entries.set(rejectionHistoryKey(entry), entry));
+  if (rejectionScope !== undefined && record.decision === 'fail') {
+    entries.set(rejectionHistoryKey(rejectionScope.candidate), rejectionScope.candidate);
+  }
+  return entries.size === 0 ? record : { ...record, rejectionHistory: [...entries.values()] };
+}
+
+function rejectionScopeKeys(prRef: string, rejectionScope: RejectionScope): Set<string> {
+  const keys = new Set([verdictPrKey(prRef), `work:${rejectionScope.taskId}`]);
+  const parsed = parseTaskId(rejectionScope.taskId);
+  if (parsed !== undefined) {
+    keys.add(`work:task-${parsed.seq}`);
+    keys.add(`work:w${parsed.seq}`);
+  }
+  if (rejectionScope.linkedPr !== undefined) keys.add(String(rejectionScope.linkedPr));
+  return keys;
+}
+
+function hasRejectedIdentity(record: VerdictRecord, candidate: RejectedChange): boolean {
+  return (record.decision === 'fail' && matchesRejectedChange(candidate, record))
+    || record.rejectionHistory?.some((rejected) => matchesRejectedChange(candidate, rejected)) === true;
+}
+
+export function hasRejectedTaskChange(
+  records: readonly VerdictRecord[], prRef: string, scope: RejectionScope,
+): boolean {
+  const keys = rejectionScopeKeys(prRef, scope);
+  return records.some((prior) => keys.has(verdictPrKey(prior.prRef)) && hasRejectedIdentity(prior, scope.candidate));
+}
 
 async function persistVerdict(
   ledgerPath: string, record: VerdictInput, authPolicy: VerdictAuthPolicy | undefined, rejectionScope?: RejectionScope,
 ): Promise<VerdictRecord> {
+  if (Object.hasOwn(record, 'rejectionHistory')) throw new TypeError('rejectionHistory is derived and cannot be supplied.');
   if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);
@@ -975,18 +1021,15 @@ async function persistVerdict(
   const countersign = record.countersign === undefined ? {} : { countersign: bindCountersign(record, record.countersign, authPolicy) };
   return withLedgerLock(ledgerPath, async () => {
     const records = await loadVerdictLedger(ledgerPath);
-    if (rejectionScope !== undefined && record.decision !== 'fail') {
-      const keys = new Set([verdictPrKey(record.prRef), `work:${rejectionScope.taskId}`]);
-      const rejected = records.some((prior) => prior.decision === 'fail'
-        && keys.has(verdictPrKey(prior.prRef))
-        && matchesRejectedChange(rejectionScope.candidate, prior));
-      if (rejected) throw new Error('This change was already rejected. Modify the change and run checks again.');
+    if (rejectionScope !== undefined && record.decision !== 'fail'
+      && hasRejectedTaskChange(records, record.prRef, rejectionScope)) {
+      throw new Error('This change was already rejected. Modify the change and run checks again.');
     }
     const sealed = sealReceipt(
       { ...record, ...countersign, recordedAt: new Date().toISOString() }, computeVerdictReceiptDigest(record), 'verifier', authPolicy,
     );
     const previous = records.find(({ prRef }) => prRef === record.prRef);
-    const stored = retainVerificationAttempts(sealed, previous);
+    const stored = retainRejectionHistory(retainVerificationAttempts(sealed, previous), previous, rejectionScope);
     await writeJsonAtomic(ledgerPath, [...records.filter((entry) => entry !== previous), stored]);
     return stored;
   });
@@ -1001,12 +1044,16 @@ export async function recordVerdict(
 export async function recordTaskVerdict(
   ledgerPath: string,
   record: VerdictInput & { readonly deltaFingerprint: string },
-  context: { readonly taskId: string; readonly treeSha: string },
+  context: { readonly taskId: string; readonly treeSha: string; readonly linkedPr?: number },
   authPolicy?: VerdictAuthPolicy,
 ): Promise<VerdictRecord> {
   const candidate = { headSha: record.headSha, treeSha: context.treeSha, deltaFingerprint: record.deltaFingerprint };
   if (!isRejectedChange(candidate)) throw new TypeError('Invalid rejected change');
-  return persistVerdict(ledgerPath, record, authPolicy, { candidate, taskId: context.taskId });
+  if (context.linkedPr !== undefined && (!Number.isSafeInteger(context.linkedPr) || context.linkedPr < 1)) {
+    throw new TypeError('Invalid linked PR');
+  }
+  const linked = context.linkedPr === undefined ? {} : { linkedPr: context.linkedPr };
+  return persistVerdict(ledgerPath, record, authPolicy, { candidate, taskId: context.taskId, ...linked });
 }
 
 export async function attachCountersign(

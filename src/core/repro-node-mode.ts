@@ -1,5 +1,3 @@
-import { allowedNodeEnvironmentFlags } from 'node:process';
-
 // Node exposes switch pairs but no arity metadata for unpaired CLI flags, aliases or V8 flags.
 const bareOptions = new Set([
   '--abort-on-uncaught-exception', '--build-snapshot', '--completion-bash',
@@ -19,10 +17,10 @@ const bareOptions = new Set([
   '--trace-events-enabled', '--trace-gc', '--no-trace-gc', '--v8-options', '--version', '-v',
 ]);
 
-for (const option of allowedNodeEnvironmentFlags) {
+for (const option of process.allowedNodeEnvironmentFlags) {
   if (!option.startsWith('--no-')) continue;
   const positive = '--' + option.slice(5);
-  if (!allowedNodeEnvironmentFlags.has(positive)) continue;
+  if (!process.allowedNodeEnvironmentFlags.has(positive)) continue;
   bareOptions.add(positive);
   bareOptions.add(option);
 }
