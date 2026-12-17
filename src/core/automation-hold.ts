@@ -171,7 +171,9 @@ export async function recordAutomationHold(dir: string, incident: AutomationInci
   return hold;
 }
 
-export async function listAutomationHolds(dir: string): Promise<readonly AutomationHold[]> {
+export async function readAutomationHoldSnapshot(
+  dir: string,
+): Promise<{ readonly active: readonly AutomationHold[]; readonly resolved: readonly AutomationHold[] }> {
   await isStoreDirectory(dir);
   // One snapshot, resolutions first: a later resolution must not hide a hold whose successor was not enumerated.
   // Each resolution is written after its hold, so this order also cannot make a concurrent writer look orphaned.
@@ -181,7 +183,14 @@ export async function listAutomationHolds(dir: string): Promise<readonly Automat
   const held = new Set(holds.map((hold) => hold.id));
   const orphan = [...resolved].find((id) => !held.has(id));
   if (orphan !== undefined) throw corruptStore(`no hold for resolution ${orphan}`);
-  return holds.filter((hold) => !resolved.has(hold.id));
+  return {
+    active: holds.filter((hold) => !resolved.has(hold.id)),
+    resolved: holds.filter((hold) => resolved.has(hold.id)),
+  };
+}
+
+export async function listAutomationHolds(dir: string): Promise<readonly AutomationHold[]> {
+  return (await readAutomationHoldSnapshot(dir)).active;
 }
 
 export async function resolveAutomationHold(dir: string, id: string, operator: string, note: string): Promise<void> {
