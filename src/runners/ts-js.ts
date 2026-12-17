@@ -1,13 +1,14 @@
 import { execFile } from 'node:child_process';
-import { globSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, globSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, readFile, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
+import { delimiter, dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import ts from 'typescript';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
 import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
-import { dependencyCruiserConfigs, detectPackageManager } from '../core/stack-detector.js';
+import { execGit } from '../core/git.js';
+import { dependencyCruiserConfigs, detectPackageManager, isInferredWorkspaceRoots } from '../core/stack-detector.js';
 import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../core/typecheck-config.js';
 import type { CheckSkip, GateFinding, LineRange, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
 import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
@@ -321,11 +322,41 @@ export async function runTsJsDepcruise(options: TsJsCheckOptions): Promise<RawCh
   };
 }
 
-function policyFiles(root: string, workspaceRoots: readonly string[], files?: readonly string[]): string[] {
-  const candidates = files ?? (workspaceRoots.length === 0 ? [root] : workspaceDirectories(root, workspaceRoots))
-    .flatMap((directory) => globSync('**/*', {
-      cwd: directory, exclude: isIgnoredPath,
-    }).filter((entry) => !isIgnoredPath(entry)).map((entry) => join(directory, entry)));
+function globFiles(directory: string): string[] {
+  return globSync('**/*', { cwd: directory, exclude: isIgnoredPath })
+    .filter((entry) => !isIgnoredPath(entry)).map((entry) => join(directory, entry));
+}
+
+async function gitFiles(directory: string): Promise<string[]> {
+  const listing = await execGit(directory, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+  const canonicalDirectory = realpathSync(directory);
+  const files: string[] = [];
+  for (const entry of listing.split('\0').filter((name) => name !== '' && !isIgnoredPath(normalize(name)))) {
+    const path = join(directory, entry);
+    const submodule = !entry.endsWith('/') && hasDirectParent(directory, canonicalDirectory, path)
+      && lstatSync(path, { throwIfNoEntry: false })?.isDirectory();
+    if (submodule && existsSync(join(path, '.git'))) files.push(...await gitFiles(path));
+    else files.push(path);
+  }
+  return files;
+}
+
+function hasDirectParent(root: string, canonicalRoot: string, path: string): boolean {
+  const parent = dirname(path);
+  return existsSync(parent) && statSync(parent).isDirectory()
+    && realpathSync(parent) === join(canonicalRoot, relative(root, parent));
+}
+
+async function projectFiles(root: string): Promise<string[]> {
+  const files = existsSync(join(root, '.git')) ? await gitFiles(root) : globFiles(root);
+  const canonicalRoot = realpathSync(root);
+  return files.filter((path) => hasDirectParent(root, canonicalRoot, path));
+}
+
+async function policyFiles(root: string, workspaceRoots: readonly string[], files?: readonly string[]): Promise<string[]> {
+  const candidates = files ?? (isInferredWorkspaceRoots(root, workspaceRoots)
+    ? await projectFiles(root)
+    : workspaceDirectories(root, workspaceRoots).flatMap(globFiles));
   const paths = candidates.map((entry) => resolve(root, entry))
     .filter((path) => isInside(root, path) && /\.(?:ts|tsx|mts|cts)$/.test(path));
   return [...new Set(paths)].sort();
@@ -380,7 +411,7 @@ export async function runTsJsPolicyAudit(options: StaticCheckOptions): Promise<R
   let error: string | undefined;
   try {
     const canonicalRoot = await realpath(root);
-    for (const path of policyFiles(root, options.profile.workspaceRoots, options.targetFiles)) {
+    for (const path of await policyFiles(root, options.profile.workspaceRoots, options.targetFiles)) {
       try {
         if (!(await lstat(path)).isFile() || !isInside(canonicalRoot, await realpath(path))) continue;
         const file = findingPath(root, path);
