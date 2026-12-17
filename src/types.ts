@@ -1014,6 +1014,32 @@ export interface ExceptionReceipt {
   readonly signature: string;
 }
 
+export interface GateRuntimeReceipt {
+  readonly schemaVersion: 1;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly policyHash: string;
+  readonly checkPolicyHash: string;
+  readonly cli: GateRuntimeCliReceipt;
+  readonly bundledSkills: GateRuntimeSkillsReceipt | null;
+}
+
+export type GateRuntimeCliReceipt =
+  | {
+      readonly status: 'matches';
+      readonly entry: 'bin/svega' | 'dist/cli.js';
+      readonly buildId: string;
+      readonly modulesSha256: string;
+    }
+  | {
+      readonly status: 'missing' | 'mismatch' | 'invalid' | 'unavailable' | 'changed';
+    };
+
+export interface GateRuntimeSkillsReceipt {
+  readonly sha256: string;
+  readonly files: number;
+}
+
 export interface GateFailure {
   readonly headSha: string;
   readonly failing: readonly string[];
