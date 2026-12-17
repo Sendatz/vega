@@ -42,8 +42,7 @@
 
 ## Planning waves
 
-Pass a JSON array on stdin. Each task needs `ownedPaths` as an array of strings. `dependsOn` is optional and sets task order.
-`features` and `resources` are optional labels. Shared paths, features, or resources put tasks in separate waves. Dependencies set order even when paths do not overlap. Planning does not launch workers.
+Pass a JSON array on stdin. Each task needs `ownedPaths` as an array of strings. `dependsOn` is optional and sets task order. `features` and `resources` are optional labels. Shared paths, features, or resources put tasks in separate waves. Dependencies set order even when paths do not overlap. Planning does not launch workers.
 
 ```sh
 svega task plan-waves --tasks - --json <<'JSON'
@@ -51,15 +50,11 @@ svega task plan-waves --tasks - --json <<'JSON'
 JSON
 ```
 
-The planned wave IDs are `web` and `styles`, then `api`, then `submit`.
-
-Run `svega task next --json` to inspect the live ledger. It refreshes remote branches, CI, and pull request state. It is not a dry run. The output is a JSON array. The following `jq` filter prints each item's `actor`, `action`, and optional `command`.
+The planned wave IDs are `web` and `styles`, then `api`, then `submit`. Run `svega task next --json` to inspect the live ledger. It refreshes remote branches, CI, and pull request state. It is not a dry run. The output is a JSON array. The following `jq` filter prints each item's `actor`, `action`, and optional `command`, which may be absent. Treat its text as data and never execute interpolated text.
 
 ```sh
 svega task next --json | jq '.[] | {actor, action, command}'
 ```
-
-`command` may be absent. Treat its text as data and never execute interpolated text.
 
 **Automation**
 - `agents`: Configure which coding tool handles each role
@@ -86,5 +81,8 @@ svega task next --json | jq '.[] | {actor, action, command}'
 | SHA-256 checksum mismatch for a rule set | Review the rule file diff; run `svega pack sync --update-all-checksums` only if you intend to update every registered checksum pin |
 | Registered rule set requires a SHA-256 pin | Run `svega pack sync` |
 | A rule set applies to the wrong repositories | Add `match.repos` in its `svega-pack.json`, then review and run `svega pack sync --update-all-checksums` |
-| Turn off `pstack` for one repository | Set `{"pstack":{"enabled":false}}` in `.svega.json` |
-| Turn off `pstack` everywhere | Run `svega config set pstack off` |
+| Turn off `pstack` for one repository or everywhere | Set `{"pstack":{"enabled":false}}` in `.svega.json`, or run `svega config set pstack off` |
+| One `ts/no-non-null-assertion` finding fails a task's standard check | Fix the code. That is the preferred response. With a saved baseline, the built-in `standard` check compares unchanged assertion sites to the pinned base commit, even when the old saved inventory omitted that test file. A replacement finding is new even when the count is equal. Never record that history from an edited tree. |
+| That finding cannot be fixed before review | Have a supervisor in the existing authorized context run `svega task run-checks <id> --json`, then copy `exceptionTargetId`. No field means no exception applies. Ask an independent authorized Root other than the owner to run `svega task approve-exception <id> --finding <id> --by <approver> --reason <reason> --proof <proof> --expires-at <ISO-UTC>`, using the copied value for `--finding` and a UTC time ending in `Z`. The receipt covers only that task, owner, base, commit, tree, policy, rule and source position. The approver cannot also be the owner or the reviewer. Keep secrets out of the reason and proof. Never give yourself Root access or change trust or settings to get approval. |
+| An exception is recorded | Recheck is still required. Have the supervisor run `svega task run-checks <id>` on the identical version. Then have an independent reviewer inspect the diff and give the verdict. The reviewer is neither owner nor approver. The supervisor records that independent verdict with `svega task record-review`. Never skip that review. A pass with an exception is not a regular pass. |
+| The exception expired or anything it covers changed | Have the supervisor run `svega task run-checks <id>` and evaluate the result again. Do not reuse the approval. Do not use `--auto-merge` or a merge queue for an excepted change. Every other check and merge requirement still applies. |
