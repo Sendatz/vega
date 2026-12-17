@@ -3,7 +3,7 @@
 **You own the expected result and recorded review. One implementer owns the diff. A different reviewer who did not write it owns the review.**
 
 1. Write the expected result: the entry point a user runs, the observable result, and the evidence the reviewer will collect. For two or more deliverables, use `playbooks/parallel-tasks.md`. Define a closed contract (exact types, inputs, outputs, and boundary rules) for one responsibility.
-2. Register the task: `svega task add "<title>" --change --expected-result "<expected result>" --owner <implementer>`.
+2. Register the task: `svega task add "<title>" --change --expected-result "<expected result>" --owner <implementer>`. If you know the implementer's harness and full model ID, you may add `--harness <harness> --model <full-id>` (see `references/cli.md`); never guess them.
 3. Plan the change using `pstack.skillPath` (when active) or `discipline.md`. Name the rule and the sequence that can break it. For mapped paths or a concrete sequence, follow `references/model-checks.md`.
 4. Start one implementer per Worker delegation with the worktree, branch, base, expected result, and scope. The implementer implements the change, runs local checks, and commits on the task branch.
 5. Run checks on the committed change: `svega task run-checks <id>`, and close or release the finished implementer worker through the orchestrator. On failure, start a fresh implementer with the failure output. After three failed implementation attempts, run `svega task stop <id> --reason high-risk --note "implementation retry limit reached"`, close any remaining orchestrator worker for the task, report, and stop.

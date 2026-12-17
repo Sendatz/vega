@@ -266,6 +266,14 @@ svega task add "Fix empty search results" --bug --owner implementer
 svega task reproduce task-1 -- node --test test/search.test.js
 ```
 
+To record which harness and model implement a task, add both when you create it. `--owner` stays a separate value. This is an example, not a default:
+
+```sh
+svega task add "Add a search filter" --change --owner implementer --harness claude --model claude-sonnet-5-5
+```
+
+`--model` takes a full model ID and may be used alone. `--harness` requires `--model`. If you do not know them, omit both. See [the CLI reference](skills/svega/references/cli.md#implementation-harness-and-model).
+
 The implementer fixes the bug and commits the change on the printed branch (`svega/task-1`) in its worktree. Next, run the task checks and have an independent reviewer exercise the change in that worktree and record the actual result:
 
 ```sh
