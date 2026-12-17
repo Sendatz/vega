@@ -31,6 +31,17 @@ export function detectPackageManager(worktreeRoot: string): PackageManager | und
 }
 
 export function detectWorkspaceRoots(worktreeRoot: string): readonly string[] {
+  return declaredWorkspaceRoots(worktreeRoot) ?? inferredSourceRoots(worktreeRoot);
+}
+
+export function isInferredWorkspaceRoots(worktreeRoot: string, workspaceRoots: readonly string[]): boolean {
+  if (workspaceRoots.length === 0) return true;
+  if (declaredWorkspaceRoots(worktreeRoot) !== undefined) return false;
+  const inferred = inferredSourceRoots(worktreeRoot);
+  return inferred.length === workspaceRoots.length && inferred.every((name, index) => name === workspaceRoots[index]);
+}
+
+function declaredWorkspaceRoots(worktreeRoot: string): readonly string[] | undefined {
   const workspaceFile = join(worktreeRoot, 'pnpm-workspace.yaml');
   if (isFile(workspaceFile)) {
     const packages = readPnpmPackages(readFileSync(workspaceFile, 'utf8'));
@@ -43,7 +54,10 @@ export function detectWorkspaceRoots(worktreeRoot: string): readonly string[] {
     const values: readonly unknown[] = packages;
     return values.filter((value): value is string => typeof value === 'string' && value.trim() !== '');
   }
+  return undefined;
+}
 
+function inferredSourceRoots(worktreeRoot: string): readonly string[] {
   const nextRoots = ['app', 'pages'].filter((name) => isDirectory(join(worktreeRoot, name)));
   if (nextRoots.length > 0) return nextRoots;
   return isDirectory(join(worktreeRoot, 'src')) ? ['src'] : [];
