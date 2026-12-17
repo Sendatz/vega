@@ -11,7 +11,7 @@ function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
     executionId: 'exec-1',
     source: 'harness',
     durationMs: 1500,
-    model: { observed: 'model-a' },
+    model: { observed: 'model-a', harness: 'claude' },
     charge: { kind: 'measured', usd: 0.25 },
     ...overrides,
   };
@@ -91,7 +91,7 @@ test('accepts parsed JSON and never reflects rejected input', () => {
 });
 
 test('returns a fresh value detached from the original', () => {
-  const model = { observed: 'model-a' };
+  const model = { observed: 'model-a', harness: 'claude' };
   const charge = { kind: 'measured', usd: 1 };
   const input = row({ model, charge });
   const parsed = parseExecutionCost(input);
@@ -99,4 +99,41 @@ test('returns a fresh value detached from the original', () => {
   model.observed = 'changed';
   charge.usd = 9;
   assert.deepEqual(parsed, row({ charge: { kind: 'measured', usd: 1 } }));
+});
+
+test('rejects an observation that is not a harness and model pair', () => {
+  for (const model of [
+    { observed: 'model-a' }, { harness: 'claude' },
+    { observed: 'model-a', harness: 'claude', missing: 'also' }, { missing: 'unreported', harness: 'claude' },
+    { observed: 'model-a', missing: 'also' }, { observed: 'model-a', harness: 'claude', extra: 'x' },
+    Object.defineProperty({ observed: 'model-a' }, 'harness', { value: 'claude' }),
+    Object.defineProperty({ observed: 'model-a' }, 'harness', { enumerable: true, get: () => 'claude' }),
+  ]) rejects(row({ model }));
+});
+
+test('rejects an unknown harness', () => {
+  for (const harness of ['', 'Claude', ' claude', 'claude-code', 'cursor-agent', 'grok', 'toString', 7, null, undefined]) {
+    rejects(row({ model: { observed: 'model-a', harness } }));
+  }
+});
+
+test('rejects a model that is not a concrete ID', () => {
+  for (const observed of [
+    '', ' model-a', 'model-a ', 'sonnet', 'codex', 'claude-sonnet', 'gpt', 'auto', 'anthropic/sonnet',
+    'openai/codex', 'claude-sonnet-latest', 7, null, undefined,
+  ]) rejects(row({ model: { observed, harness: 'claude' } }));
+});
+
+test('keeps the exact model ID with each harness that observed it', () => {
+  for (const harness of ['claude', 'cursor']) {
+    const observation = row({ model: { observed: 'anthropic/Claude-Sonnet-5-5', harness } });
+    assert.deepEqual(parseExecutionCost(observation), observation);
+  }
+});
+
+test('keeps a missing model missing in every phase', () => {
+  for (const phase of ['implementation', 'verification', 'review', 'ci']) {
+    const unobserved = row({ phase, model: { missing: 'runtime did not report it' } });
+    assert.deepEqual(parseExecutionCost(unobserved), unobserved);
+  }
 });

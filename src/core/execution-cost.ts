@@ -1,10 +1,13 @@
+import { type AgentHarness, isAgentHarness } from './agent-router.js';
+import { classifyTaskModel } from './task-model.js';
+
 const PHASES = ['implementation', 'verification', 'review', 'ci'] as const;
 
 export type ExecutionPhase = (typeof PHASES)[number];
 
 export type ExecutionModel =
-  | Readonly<{ observed: string; missing?: never }>
-  | Readonly<{ missing: string; observed?: never }>;
+  | Readonly<{ observed: string; harness: AgentHarness; missing?: never }>
+  | Readonly<{ missing: string; observed?: never; harness?: never }>;
 
 export type ExecutionCharge =
   | Readonly<{ kind: 'measured' | 'estimated'; usd: number; reason?: never }>
@@ -62,8 +65,12 @@ function phase(value: unknown): ExecutionPhase {
 
 function model(value: unknown): ExecutionModel {
   const fields = jsonFields(value);
-  if (fields.has('observed')) return { observed: text(exactFields(fields, ['observed']).get('observed')) };
-  return { missing: text(exactFields(fields, ['missing']).get('missing')) };
+  if (fields.has('missing')) return { missing: text(exactFields(fields, ['missing']).get('missing')) };
+  const pair = exactFields(fields, ['observed', 'harness']);
+  const observed = classifyTaskModel(pair.get('observed'));
+  const harness = pair.get('harness');
+  if (observed.kind !== 'specified' || !isAgentHarness(harness)) return reject();
+  return { observed: observed.id, harness };
 }
 
 function charge(value: unknown): ExecutionCharge {
