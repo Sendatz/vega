@@ -45,7 +45,6 @@ import {
   computeDirectorySha256,
   loadPackRegistry,
   parsePackSource,
-  resolvePackSource,
   resolvePackSourceReadOnly,
 } from './pack-sources.js';
 import { assertMinVegaVersion, matchesPack, validatePolicyPack } from './policy-pack.js';
@@ -749,7 +748,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       const resolvedPacks = await Promise.all(registrations.map(async (registration) => {
         try {
           if (registration.sha256 === undefined) throw new Error('Missing SHA-256 pin. Run: svega pack sync');
-          const { manifest } = await resolvePackSource(registration, { cachePacksDir: cache.packsDir, worktreeRoot, env, offline: true });
+          const { manifest } = await resolvePackSourceReadOnly(registration, { cachePacksDir: cache.packsDir, worktreeRoot });
           if (currentVersion !== undefined) assertMinVegaVersion(manifest, currentVersion);
           return { id: registration.id, valid: true as const, manifestId: manifest.id, manifest };
         } catch (error) {

@@ -70,6 +70,7 @@ import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
+import { planNextRound } from './core/next-plan.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
@@ -316,6 +317,7 @@ const commands = {
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
+      + '       svega task plan-next --json\n'
       + '       svega task plan-waves --tasks <file|->',
     options: {
       tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, branch: option, worktree: option,
@@ -4457,9 +4459,32 @@ async function workPlanWaves(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function workPlanNext(args: Invocation): Promise<number> {
+  if (args.positionals.length !== 1 || args.positionals[0] !== 'plan-next' || !args.flag('json')) {
+    throw new Error('Usage: svega task plan-next --json');
+  }
+  if (args.io.stdin === undefined && process.stdin.isTTY) throw new Error('plan-next requires JSON on stdin.');
+  const text = await readStreamText(args.io.stdin ?? process.stdin);
+  if (text.trim() === '') throw new Error('Missing JSON on stdin.');
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    throw new Error('Invalid JSON on stdin.');
+  }
+  let plan: ReturnType<typeof planNextRound>;
+  try {
+    plan = planNextRound(value);
+  } catch {
+    throw new Error('Invalid round snapshot.');
+  }
+  args.print(plan);
+  return 0;
+}
+
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next'>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -4474,12 +4499,14 @@ async function work(args: Invocation): Promise<number> {
     status: 'status',
     next: 'next',
     'plan-waves': 'plan-waves',
+    'plan-next': 'plan-next',
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, check-merge, merge, stop, status, next, plan-waves, plan-next');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
+  if (action === 'plan-next') return workPlanNext(args);
   const state = await workState(args);
   switch (action) {
     case 'add': return workAdd(args, state);
@@ -6239,6 +6266,48 @@ function splitResolverArgs(command: CanonicalCommand, args: readonly string[]) {
   return { options, commandArgs };
 }
 
+function isPlanNextTaskSubcommand(args: readonly string[], options: ParseArgsOptionsConfig): boolean {
+  try {
+    const { positionals } = parseArgs({ args, options, strict: false, allowPositionals: true });
+    return positionals[0] === 'plan-next';
+  } catch {
+    let index = 0;
+    while (index < args.length) {
+      const value = args[index];
+      if (value === undefined || value === '--') return false;
+      if (value.startsWith('--')) {
+        const name = value.slice(2).split('=', 1)[0];
+        const definition = name === undefined ? undefined : options[name];
+        if (!value.includes('=') && definition?.type === 'string') index++;
+        index++;
+        continue;
+      }
+      if (value.startsWith('-')) {
+        index++;
+        continue;
+      }
+      return value === 'plan-next';
+    }
+    return false;
+  }
+}
+
+function validatePlanNextTaskUsage(args: readonly string[], hasSeparator: boolean): void {
+  const usage = 'Usage: svega task plan-next --json';
+  const positionals = args.filter((value) => value === 'plan-next');
+  const flags = args.filter((value) => value !== 'plan-next');
+  const jsonCount = flags.filter((value) => value === '--json').length;
+  const helpCount = flags.filter((value) => value === '--help' || value === '-h').length;
+  const validFlags = flags.every((value) => value === '--json' || value === '--help' || value === '-h');
+  const oneHelpSpelling = helpCount === 0 || (
+    helpCount === 1 && flags.includes('--help') !== flags.includes('-h')
+  );
+  if (hasSeparator || positionals.length !== 1 || !validFlags || jsonCount > 1 || !oneHelpSpelling
+    || (helpCount === 0 && jsonCount !== 1)) {
+    throw new Error(usage);
+  }
+}
+
 export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<number> {
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
@@ -6274,6 +6343,9 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const definition = commands[canonical];
     let options: ParseArgsOptionsConfig = { ...globalOptions, ...definition.options };
     const parsed = splitResolverArgs(canonical, args);
+    if (canonical === 'task' && isPlanNextTaskSubcommand(parsed.options, options)) {
+      validatePlanNextTaskUsage(parsed.options, args.includes('--'));
+    }
     if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
       options = { ...globalOptions };
     }
