@@ -1072,6 +1072,21 @@ export interface WorkEvent {
   readonly to: WorkStage;
   readonly cause: 'add' | 'repro' | 'gate' | 'verdict' | 'land' | 'stop' | 'observed' | 'exception';
   readonly note?: string;
+  readonly scopeDecision?: {
+    readonly target: {
+      readonly taskId: string;
+      readonly ownerId: string;
+      readonly baseSha: string;
+      readonly headSha: string;
+      readonly policyHash: string;
+      readonly maxDiffLines: number;
+      readonly changedLineCount: number;
+      readonly ranAt: string;
+    };
+    readonly verifierId: string;
+    readonly decision: 'approve' | 'split';
+    readonly reason: string;
+  };
   readonly exception?: ExceptionReceipt;
 }
 

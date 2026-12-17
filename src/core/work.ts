@@ -33,6 +33,8 @@ import { mergeHold } from './merge-hold.js';
 import type { MergeHold } from './merge-hold.js';
 import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
+import { scopeDecisionApplies } from './scope-decision.js';
+import type { ScopeDecision, ScopeTarget } from './scope-decision.js';
 import { isExceptionTarget } from './task-exception-target.js';
 import { isExceptionReceipt } from './task-exception.js';
 import { classifyTaskModel, requireTaskIdentity } from './task-model.js';
@@ -71,12 +73,16 @@ export type WorkVerdictInput =
       readonly headSha: string;
       readonly patchId: string;
       readonly recordedAt: string;
+      readonly scopeDecision?: ScopeDecision;
     }
   | {
       readonly decision: 'fail';
       readonly verifierId: string;
       readonly summary: string;
+      readonly scopeDecision?: ScopeDecision;
     };
+
+type ReviewScopeInput = Pick<WorkVerdictInput, 'decision' | 'verifierId' | 'scopeDecision'>;
 
 export interface NextContext {
   readonly svegaRoot: string;
@@ -377,6 +383,80 @@ export function gateScopeReview(gate: GateProof): ScopeReviewRecord | undefined 
   return isScopeReviewRecord(gate.scopeReview) ? gate.scopeReview : undefined;
 }
 
+export function scopeTargetForReview(item: WorkItem): ScopeTarget | undefined {
+  if (!('gate' in item) || !Object.hasOwn(item.gate, 'scopeReview')) return undefined;
+  const record = gateScopeReview(item.gate);
+  if (record === undefined || record.baseSha !== item.gate.baseSha
+    || record.headSha !== item.gate.headSha || record.policyHash !== item.gate.policyHash) return undefined;
+  return {
+    taskId: item.id,
+    ownerId: item.ownerId,
+    ranAt: item.gate.ranAt,
+    baseSha: item.gate.baseSha,
+    headSha: item.gate.headSha,
+    policyHash: item.gate.policyHash,
+    maxDiffLines: record.maxDiffLines,
+    changedLineCount: record.changedLineCount,
+  };
+}
+
+export function validateReviewScope(item: WorkItem, input: ReviewScopeInput): boolean {
+  const hasRecord = 'gate' in item && Object.hasOwn(item.gate, 'scopeReview');
+  const target = scopeTargetForReview(item);
+  const decision = input.scopeDecision;
+  if (!hasRecord) return decision === undefined;
+  if (target === undefined) return false;
+  const verifierId = input.verifierId.trim();
+  if (decision === undefined) return input.decision === 'fail';
+  if (!scopeDecisionApplies(decision, target) || decision.verifierId.trim() !== verifierId) return false;
+  return input.decision === 'fail'
+    ? decision.decision === 'split'
+    : decision.decision === 'approve';
+}
+
+export function latestScopeDecision(item: WorkItem): ScopeDecision | undefined {
+  for (let index = item.history.length - 1; index >= 0; index -= 1) {
+    const event = item.history[index];
+    if (event?.cause !== 'verdict') continue;
+    if (event.scopeDecision === undefined) return undefined;
+    const decision = event.scopeDecision;
+    if (!isRecord(decision) || !isRecord(decision.target)) return undefined;
+    const target = decision.target;
+    if (!scopeDecisionApplies(decision, target)) return undefined;
+    if (target.taskId !== item.id || target.ownerId !== item.ownerId
+      || decision.verifierId.trim() === item.ownerId.trim()) return undefined;
+    return {
+      target: {
+        taskId: target.taskId,
+        ownerId: target.ownerId,
+        baseSha: target.baseSha,
+        headSha: target.headSha,
+        policyHash: target.policyHash,
+        maxDiffLines: target.maxDiffLines,
+        changedLineCount: target.changedLineCount,
+        ranAt: target.ranAt,
+      },
+      verifierId: decision.verifierId.trim(),
+      decision: decision.decision,
+      reason: decision.reason.trim(),
+    };
+  }
+  return undefined;
+}
+
+export function reviewScopeAllowsLanding(item: WorkItem): boolean {
+  if (item.stage !== 'review-passed') return false;
+  const hasRecord = Object.hasOwn(item.gate, 'scopeReview');
+  if (!hasRecord) return true;
+  const target = scopeTargetForReview(item);
+  if (target === undefined) return false;
+  if (item.verdict.headSha !== item.gate.headSha) return false;
+  const decision = latestScopeDecision(item);
+  return decision !== undefined && decision.decision === 'approve'
+    && decision.verifierId === item.verdict.verifierId.trim()
+    && scopeDecisionApplies(decision, target);
+}
+
 interface FailureOwner {
   readonly id: unknown;
   readonly ownerId: unknown;
@@ -460,6 +540,19 @@ function isTaskGateProof(value: unknown, task: FailureOwner, history: readonly W
     && followsItsException(receipt, history);
 }
 
+function isWorkEventForItem(value: unknown, itemId: unknown, ownerId: unknown): value is WorkEvent {
+  if (!isWorkEvent(value) || value.scopeDecision === undefined) return isWorkEvent(value);
+  const decision = value.scopeDecision;
+  if (!isRecord(decision) || !isRecord(decision.target)) return false;
+  if (!scopeDecisionApplies(decision, decision.target)) return false;
+  return value.cause === 'verdict' && value.from === 'checks-passed'
+    && ((decision.decision === 'approve' && value.to === 'review-passed')
+      || (decision.decision === 'split' && (value.to === 'in-progress' || value.to === 'stopped')))
+    && decision.target.taskId === itemId
+    && decision.target.ownerId === ownerId
+    && decision.verifierId.trim() !== ownerId.trim();
+}
+
 function isWorkActiveRun(value: unknown): value is WorkActiveRun {
   if (!isRecord(value)) return false;
   const { kind, pid, token, startedAt } = value;
@@ -485,7 +578,7 @@ function isWorkItem(value: unknown): value is WorkItem {
     || !isCount(rebases) || !isCount(failedVerdicts) || !isCount(reproAttempts)
     || (activeRun !== undefined && !isWorkActiveRun(activeRun))
     || !isTimestamp(createdAt) || !isTimestamp(updatedAt)
-    || !Array.isArray(history) || !history.every(isWorkEvent)
+    || !Array.isArray(history) || !history.every((event: unknown) => isWorkEventForItem(event, id, ownerId))
     || (kind !== 'bug' && kind !== 'change')
     || !workStages.has(stage)) {
     return false;
@@ -894,15 +987,36 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
           : `Run svega task run-checks ${displayId} first.`;
     throw new Error(`Cannot record review on ${displayId} in stage ${item.stage}. ${fix}`);
   }
+  if (!validateReviewScope(item, verdict)) {
+    throw new Error(`Review scope decision is missing or invalid for ${displayId}.`);
+  }
   if (verdict.verifierId.trim() === item.ownerId.trim()) {
     throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
   }
   const core = coreFields(item);
   const proof = proofFields(item);
+  const scopeDecision = verdict.scopeDecision === undefined ? undefined : {
+    target: {
+      taskId: verdict.scopeDecision.target.taskId,
+      ownerId: verdict.scopeDecision.target.ownerId,
+      baseSha: verdict.scopeDecision.target.baseSha,
+      headSha: verdict.scopeDecision.target.headSha,
+      policyHash: verdict.scopeDecision.target.policyHash,
+      maxDiffLines: verdict.scopeDecision.target.maxDiffLines,
+      changedLineCount: verdict.scopeDecision.target.changedLineCount,
+      ranAt: verdict.scopeDecision.target.ranAt,
+    },
+    verifierId: verdict.scopeDecision.verifierId.trim(),
+    decision: verdict.scopeDecision.decision,
+    reason: verdict.scopeDecision.reason.trim(),
+  };
   if (verdict.decision === 'fail') {
     const failedVerdicts = item.failedVerdicts + 1;
     if (failedVerdicts >= 3) {
-      const event: WorkEvent = { at: now, from: 'checks-passed', to: 'stopped', cause: 'verdict', note: 'retry-limit-reached' };
+      const event: WorkEvent = {
+        at: now, from: 'checks-passed', to: 'stopped', cause: 'verdict', note: 'retry-limit-reached',
+        ...(scopeDecision === undefined ? {} : { scopeDecision }),
+      };
       return {
         ...core,
         stage: 'stopped',
@@ -914,7 +1028,10 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
         history: [...item.history, event],
       };
     }
-    const event: WorkEvent = { at: now, from: 'checks-passed', to: 'in-progress', cause: 'verdict', note: verdict.summary };
+    const event: WorkEvent = {
+      at: now, from: 'checks-passed', to: 'in-progress', cause: 'verdict', note: verdict.summary,
+      ...(scopeDecision === undefined ? {} : { scopeDecision }),
+    };
     return {
       ...core,
       ...proof,
@@ -936,7 +1053,10 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
     patchId: verdict.patchId,
     recordedAt: verdict.recordedAt,
   };
-  const event: WorkEvent = { at: now, from: 'checks-passed', to: 'review-passed', cause: 'verdict' };
+  const event: WorkEvent = {
+    at: now, from: 'checks-passed', to: 'review-passed', cause: 'verdict',
+    ...(scopeDecision === undefined ? {} : { scopeDecision }),
+  };
   return {
     ...core,
     ...proof,
@@ -1138,6 +1258,32 @@ export function reconcile(
         changes.push(event);
         mutated = true;
         break;
+      }
+
+      if (
+        Object.hasOwn(current.gate, 'scopeReview')
+        && (
+          !reviewScopeAllowsLanding(current)
+          || (seen.branchHeadSha !== undefined && seen.branchHeadSha !== current.gate.headSha)
+        )
+      ) {
+        const event: WorkEvent = {
+          at: now,
+          from: 'review-passed',
+          to: 'in-progress',
+          cause: 'observed',
+          note: 'scope review stale',
+        };
+        current = {
+          ...coreFields(current),
+          ...proofFields(current),
+          stage: 'in-progress',
+          updatedAt: now,
+          history: [...current.history, event],
+        };
+        changes.push(event);
+        mutated = true;
+        continue;
       }
 
       if (seen.verdictValid !== undefined) {
