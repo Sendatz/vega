@@ -31,8 +31,10 @@ const tsc: RatchetedCheckResult = {
   tool: 'tsc', mode: 'baseline-fingerprint', status: 'pass', command: 'tsc --noEmit',
   durationMs: 1, blocking: [], suppressedBaselineCount: 0,
 };
+const nodeTest: RatchetedCheckResult = { ...tsc, tool: 'node-test', command: 'node --test', execution: 'success' };
+const pattern: RatchetedCheckResult = { ...tsc, tool: 'pattern', command: 'pattern' };
 const report: GateReport = {
-  stack: 'node-ts', worktreeRoot: '/repo', baseSha: BASE, status: 'fail', checks: [tsc, policy], totalDurationMs: 2,
+  stack: 'node-ts', worktreeRoot: '/repo', baseSha: BASE, status: 'fail', checks: [tsc, nodeTest, policy], totalDurationMs: 2,
 };
 const testRun: TestRunResult = {
   tool: 'node-test', mode: 'unit', status: 'pass', exitCode: 0, durationMs: 1, command: 'node --test',
@@ -56,7 +58,7 @@ function options(overrides: Partial<RunWorkGateOptions> = {}): RunWorkGateOption
 }
 
 const checked = (change: Partial<GateReport>): Partial<RunWorkGateOptions> => ({ check: async () => ({ ...report, ...change }) });
-const withPolicy = (change: Partial<RatchetedCheckResult>, others: readonly RatchetedCheckResult[] = [tsc]) =>
+const withPolicy = (change: Partial<RatchetedCheckResult>, others: readonly RatchetedCheckResult[] = [tsc, nodeTest]) =>
   checked({ checks: [...others, { ...policy, ...change }] });
 const tested = (change: Partial<TestRunResult>): Partial<RunWorkGateOptions> => ({ test: async () => ({ ...testRun, ...change }) });
 const rerun = (change: Partial<ReproRun>): ReproRerun => ({
@@ -87,10 +89,32 @@ test('passing test, reproduction and pattern evidence keep the target', async ()
     { ...tested({}), testModeName: 'unit', ...reproduced({}) },
     { ...policyOnly, ...tested({}) },
     { ...policyOnly, ...reproduced({}) },
-    { ...policyOnly, hasNonSkipPatternCheck: true },
+    { ...checked({ checks: [pattern, policy] }), ...tested({}) },
+    checked({ checks: [pattern, nodeTest, policy] }),
   ];
   for (const overrides of cases) {
     assert.deepEqual((await failureOf(overrides)).failure.exceptionTarget, target);
+  }
+});
+
+test('evidence that exercises nothing never offers an exception target', async () => {
+  const rawPatternFlag = { hasNonSkipPatternCheck: true };
+  const policyOnly = checked({ checks: [policy] });
+  const { execution: _execution, ...unverified } = nodeTest;
+  const cases: Readonly<Record<string, Partial<RunWorkGateOptions>>> = {
+    'raw pattern flag alone': { ...policyOnly, ...rawPatternFlag },
+    'pattern report alone': checked({ checks: [pattern, policy] }),
+    'tsc alone': checked({ checks: [tsc, policy] }),
+    'skipped node test': checked({ checks: [{ ...nodeTest, status: 'skip', execution: 'not-run' }, policy] }),
+    'unverified node test': checked({ checks: [unverified, policy] }),
+    'failed node test execution': checked({ checks: [{ ...nodeTest, execution: 'failure' }, policy] }),
+  };
+  for (const [name, overrides] of Object.entries(cases)) {
+    assert.deepEqual(await failureOf(overrides), {
+      passed: false,
+      failure: { headSha: HEAD, failing: [POLICY_REASON], ranAt: NOW },
+      reason: POLICY_REASON,
+    }, name);
   }
 });
 
@@ -115,7 +139,7 @@ test('no other failure gains an exception target', async () => {
     'snapshot drift': { snapshot: async () => (snapshots++ === 0 ? OTHER : TREE) },
     'second tool fails': withPolicy({}, [failedTsc]),
     'other tool alone': checked({ checks: [failedTsc] }),
-    'custom check alone': checked({ checks: [tsc, { ...policy, tool: 'custom', customCheckId: 'c1' }] }),
+    'custom check alone': checked({ checks: [tsc, nodeTest, { ...policy, tool: 'custom', customCheckId: 'c1' }] }),
     'custom policy': withPolicy({ customCheckId: 'c1' }),
     'policy disabled': withPolicy({ status: 'skip', blocking: [], skip: { kind: 'disabled', reason: 'off' } }),
     'strict mode': withPolicy({ mode: 'diff-lines' }),
