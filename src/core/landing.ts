@@ -30,7 +30,7 @@ export interface TrunkImpactInput {
 }
 
 export interface EvaluatedTrunkImpact extends TrunkImpactVerdict {
-  readonly evaluatedRefs?: { readonly head: string; readonly trunk: string };
+  readonly evaluatedRefs?: { readonly head: string; readonly trunk: string; readonly exceptionExpiresAt?: string };
 }
 
 const lockfiles = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']);
@@ -68,6 +68,8 @@ export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<Eval
     return { ...noImpact, action: 'blocked-no-verdict', reasons: ['No independent verdict was recorded.'] };
   }
 
+  const exception = verdictRecord.exception === undefined ? undefined
+    : { ...verdictRecord.exception.target, expiresAt: verdictRecord.exception.expiresAt };
   const [base, head, trunk] = await Promise.all([
     resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef), resolveCommit(worktreeRoot, trunkRef),
   ]);
@@ -87,6 +89,16 @@ export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<Eval
   });
   const impact = { ...noImpact, reasons: [validity.reason], carriedByPatchId: validity.carriedByPatchId };
   if (!validity.valid) return { ...impact, action: 'blocked-no-verdict' };
+  if (exception !== undefined) {
+    const tree = (await execGit(worktreeRoot, ['--no-replace-objects', 'rev-parse', '--verify', `${head}^{tree}`])).trim();
+    if (base !== exception.baseSha || head !== exception.headSha || trunk !== base || tree !== exception.treeSha) {
+      return {
+        ...noImpact, action: 'blocked-no-verdict',
+        reasons: ['Policy exception covers only its authorized base, head and tree. A fresh review is required.'],
+      };
+    }
+    impact.reasons.push(`Policy exception expires at ${exception.expiresAt}. Only a fresh manual landing is allowed.`);
+  }
 
   const trunkBase = input.stackMode ? (await execGit(worktreeRoot, ['merge-base', head, trunk])).trim() : base;
   const [prChanges, trunkChanges] = await Promise.all([
@@ -133,7 +145,8 @@ export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<Eval
     if (callerFilesChanged.length > 0) reasons.push(`Trunk changed callers: ${callerFilesChanged.join(', ')}.`);
     return { ...changes, action: 'check-merge-result', reasons };
   }
-  return { ...changes, action: 'merge', evaluatedRefs: { head, trunk } };
+  const expiry = exception === undefined ? {} : { exceptionExpiresAt: exception.expiresAt };
+  return { ...changes, action: 'merge', evaluatedRefs: { head, trunk, ...expiry } };
 }
 
 export interface LandingDiffFile extends DiffFile {
@@ -201,6 +214,15 @@ type LandingConfirmation =
   | { readonly kind: 'reviewed'; readonly confirm: CandidateConfirmation };
 
 const reviewedConfirmationBlockedReason = 'Reviewed landing requires explicit confirmation of the pinned merge target.';
+
+const expiredExceptionReason = 'Policy exception is expired or has an invalid expiry. A fresh review is required.';
+
+function isUnexpired(expiresAt: string): boolean {
+  const time = Date.parse(expiresAt);
+  if (!Number.isFinite(time)) return false;
+  const canonical = new Date(time).toISOString();
+  return (expiresAt === canonical || expiresAt === canonical.replace('.000Z', 'Z')) && Date.now() < time;
+}
 
 export type SafeLandingResult = {
   readonly status: 'blocked' | 'verified' | 'unconfirmed' | 'dry-run';
@@ -289,12 +311,17 @@ async function executeLanding({
   if (evaluatedRefs === undefined) {
     return { status: 'blocked', reason: 'Full landing requires evaluated head and trunk commit SHAs.' };
   }
-  const evaluatedHead = evaluatedRefs.head;
-  const evaluatedTrunk = evaluatedRefs.trunk;
+  const { head: evaluatedHead, trunk: evaluatedTrunk, exceptionExpiresAt } = evaluatedRefs;
   if (!isCommitSha(evaluatedHead) || !isCommitSha(evaluatedTrunk)) {
     return { status: 'blocked', reason: 'Full landing requires evaluated head and trunk commit SHAs.' };
   }
   if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return { status: 'blocked', reason: 'A positive PR number is required.' };
+  if (exceptionExpiresAt !== undefined) {
+    if (riskAutoOnly || mergeQueue || approval.kind === 'reviewed') {
+      return { status: 'blocked', reason: 'Policy exception allows only a fresh manual landing, not automatic, queued or reviewed landing.' };
+    }
+    if (!isUnexpired(exceptionExpiresAt)) return { status: 'blocked', reason: expiredExceptionReason };
+  }
   if (dryRun) {
     const action = mergeQueue ? 'request an automatic squash merge for' : 'squash merge';
     return { status: 'dry-run', reason: `Would ${action} PR #${prNumber} and verify GitHub's response.` };
@@ -357,6 +384,9 @@ async function executeLanding({
         return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
       }
       if (approved !== true) return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
+    }
+    if (exceptionExpiresAt !== undefined && !isUnexpired(exceptionExpiresAt)) {
+      return { status: 'blocked', reason: expiredExceptionReason };
     }
     const merge = ['pr', 'merge', pr, '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', evaluatedHead];
     await executor('gh', merge, { cwd: repoRoot });
