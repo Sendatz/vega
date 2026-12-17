@@ -7,7 +7,7 @@ import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
 import { classifyRequiredCi, type RequiredCheckList } from './required-ci.js';
-import { readTargetLandingPolicy } from './pr-required-ci.js';
+import { parseRepository, readTargetLandingPolicy } from './pr-required-ci.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -274,6 +274,32 @@ async function hasActiveMergeQueueEntry(repoRoot: string, executor: LandingExecu
     && isGitHubObject(headCommit) && headCommit.oid === head;
 }
 
+const queueAbsenceQuery = 'query($owner:String!,$name:String!,$branch:String!,$qualified:String!)'
+  + '{repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$qualified){name target{oid}} mergeQueue(branch:$branch){id}}}';
+
+type QueueAnswer = 'absent' | 'required' | 'unknown';
+
+async function readRepositoryQueue(repoRoot: string, executor: LandingExecutor, {
+  nameWithOwner, url, branch, trunkSha,
+}: { nameWithOwner: unknown; url: unknown; branch: string; trunkSha: string }): Promise<QueueAnswer> {
+  const identity = parseRepository({ nameWithOwner, url });
+  if (identity === undefined) return 'unknown';
+  const [owner, name] = identity.nameWithOwner.split('/');
+  const args = [
+    'api', 'graphql', '-f', `query=${queueAbsenceQuery}`, '-f', `owner=${owner}`, '-f', `name=${name}`,
+    '-f', `branch=${branch}`, '-f', `qualified=refs/heads/${branch}`,
+  ];
+  if (identity.host !== undefined) args.push('--hostname', identity.host);
+  const { data, errors } = await githubJson(repoRoot, executor, args);
+  if (errors !== undefined && !(Array.isArray(errors) && errors.length === 0)) return 'unknown';
+  if (!isGitHubObject(data) || !isGitHubObject(data.repository)) return 'unknown';
+  const { nameWithOwner: answeredName, ref, mergeQueue } = data.repository;
+  if (answeredName !== identity.nameWithOwner || !isGitHubObject(ref) || ref.name !== branch
+    || !isGitHubObject(ref.target) || ref.target.oid !== trunkSha) return 'unknown';
+  if (mergeQueue === null) return 'absent';
+  return isGitHubObject(mergeQueue) && typeof mergeQueue.id === 'string' && mergeQueue.id.trim() !== '' ? 'required' : 'unknown';
+}
+
 export async function executeSafeLanding(input: SafeLandingInput): Promise<SafeLandingResult> {
   return executeLanding(input, { kind: 'manual' });
 }
@@ -375,8 +401,16 @@ async function executeLanding({
     if (liveCi.status !== 'passed' && liveCi.status !== 'none-required') {
       return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${liveCi.status}. Read CI again before landing.` };
     }
-    if (exceptionExpiresAt !== undefined && queue !== 'absent') {
-      return { status: 'blocked', reason: `Policy exception cannot land through a merge queue, and ${trunk} requires or may use one.` };
+    if (exceptionExpiresAt !== undefined) {
+      const confirmedQueue = queue !== 'absent' ? queue : await readRepositoryQueue(repoRoot, executor, {
+        nameWithOwner, url, branch: trunk, trunkSha: evaluatedTrunk,
+      }).catch((): QueueAnswer => 'unknown');
+      if (confirmedQueue !== 'absent') {
+        const unknownCause = queue === 'absent'
+          ? `GitHub did not confirm that ${trunk} has no merge queue` : `merge queue rules for ${trunk} are unknown`;
+        const cause = confirmedQueue === 'required' ? `${trunk} requires a merge queue` : unknownCause;
+        return { status: 'blocked', reason: `Policy exception allows only a direct manual landing, but ${cause}. Fix the finding, then run fresh checks and review without the exception.` };
+      }
     }
     if (approval.kind === 'reviewed') {
       const confirm = approval.confirm;
