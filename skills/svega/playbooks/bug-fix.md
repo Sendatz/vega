@@ -2,7 +2,7 @@
 
 **You own the reproduction and recorded review. One implementer owns the fix. A different reviewer who did not write the fix owns the review.**
 
-1. Register the task: `svega task add "<title>" --bug --owner <implementer>`.
+1. Register the task: `svega task add "<title>" --bug --owner <implementer>`. If you know the implementer's harness and full model ID, you may add `--harness <harness> --model <full-id>` (see `references/cli.md`); never guess them.
 2. First reproduce the failure on the base revision through the real entry point: `svega task reproduce <id> -- <command...>`. Not reproduced → run `svega task stop <id> --reason cannot-reproduce`, report, and stop.
 3. Find the root cause using `pstack.skillPath` (when active) or `discipline.md`. When a retry, race, permission change, transfer, or interrupted migration caused the bug, name the forbidden outcome and follow `references/model-checks.md`.
 4. Start one implementer per Worker delegation with the worktree, branch, base, reproduction command, root cause, and scope. The implementer writes a failing regression test, implements the fix, and commits both on the task branch.

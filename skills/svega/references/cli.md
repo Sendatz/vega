@@ -36,6 +36,10 @@
 - `run-summary`: Summarize past runs and suggested tasks since a date
 - `check-history`: Show recent static check runs
 
+## Implementation harness and model
+
+`svega task add` (alias `svega work add`) records the identity you supply, separately from `--owner`, for example `--harness claude --model claude-sonnet-5-5` (not a default). Use the full model ID actually used: the family alias `sonnet` and the tool name `codex` are rejected. `--model` alone is valid, `--harness` requires `--model`, and each may be given once. When unknown, omit both; never infer them from the owner, an alias, or today's default. This is not proof of which model ran, and labels on existing tasks remain unverified.
+
 ## Planning waves
 
 Pass a JSON array on stdin. Each task needs `ownedPaths` as an array of strings. `dependsOn` is optional and sets task order.
