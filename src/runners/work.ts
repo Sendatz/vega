@@ -29,6 +29,8 @@ import {
 } from '../core/verdict-ledger.js';
 import { pendingTaskException } from '../core/work-exception.js';
 import type { GateOutcome, ReproRun } from '../core/work.js';
+import { reproProofGap } from '../core/repro-proof.js';
+import type { ReproRerun } from '../core/repro-proof.js';
 import { failedTestNames } from './failed-test-names.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 import { classifyTestExecution } from './test-evidence.js';
@@ -85,7 +87,8 @@ export interface RunWorkGateOptions {
   readonly check: () => Promise<GateReport>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout'>>>;
   readonly testModeName?: string;
-  readonly rerunRepro?: () => Promise<ReproRun>;
+  readonly rerunRepro?: () => Promise<ReproRerun>;
+  readonly recordedBaseIsAncestor?: boolean;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
   readonly hasNonSkipPatternCheck?: boolean;
@@ -348,19 +351,35 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push(`test:${mode} (execution ${testResult.execution?.status ?? 'missing'})`);
     }
   }
-  if (reproResult !== undefined) {
-    if (reproResult.timedOut) {
+  const recordedRepro = 'repro' in options.item ? options.item.repro : undefined;
+  const requiresRepro = options.item.kind === 'bug' || recordedRepro !== undefined || reproResult !== undefined;
+  if (requiresRepro && recordedRepro === undefined) {
+    failing.push('repro: recorded proof missing');
+  }
+  if (requiresRepro && reproResult === undefined) {
+    failing.push('repro: rerun missing');
+  }
+  if (recordedRepro !== undefined && reproResult !== undefined) {
+    const gap = reproProofGap(recordedRepro, reproResult, false, {
+      kind: options.item.kind,
+      ...(options.recordedBaseIsAncestor === undefined ? {} : { recordedBaseIsAncestor: options.recordedBaseIsAncestor }),
+    });
+    if (gap === 'timed-out' || reproResult.run.timedOut) {
       failing.push('repro: timed out');
-    } else if (reproResult.signal !== undefined && reproResult.signal !== null) {
-      failing.push(`repro: terminated by signal ${reproResult.signal}`);
-    } else if (reproResult.exitCode !== 0) {
-      failing.push(`repro: exited ${reproResult.exitCode ?? 'unknown'} (expected 0)`);
+    } else if (gap === 'signal' || (reproResult.run.signal !== undefined && reproResult.run.signal !== null)) {
+      failing.push(`repro: terminated by signal ${reproResult.run.signal}`);
+    } else if (gap === 'exit' || reproResult.run.exitCode !== 0) {
+      failing.push(`repro: exited ${reproResult.run.exitCode ?? 'unknown'} (expected 0)`);
+    } else if (reproResult.run.baseSha !== options.baseSha) {
+      failing.push('repro: base');
+    } else if (gap !== undefined) {
+      failing.push(`repro: ${gap}`);
     }
   }
 
   const hasExercisingCheck =
     testResult !== undefined
-    || reproResult !== undefined
+    || (reproResult !== undefined && recordedRepro !== undefined)
     || options.hasNonSkipPatternCheck === true
     || report.checks.some((check) => check.status === 'pass' && !NON_EXERCISING_TOOLS.has(check.tool));
 
@@ -440,13 +459,13 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     ...(report.modelWarnings !== undefined && report.modelWarnings.length > 0 ? { modelWarnings: report.modelWarnings } : {}),
     ...(testResult === undefined ? {} : { testMode: options.testModeName ?? testResult.mode }),
     ...(testResult?.execution === undefined ? {} : { testExecution: testResult.execution }),
-    ...(reproResult === undefined
+    ...(reproResult === undefined || recordedRepro === undefined
       ? {}
       : {
           reproRerun: {
             exitCode: 0,
-            stdoutDigest: reproResult.stdoutDigest,
-            stderrDigest: reproResult.stderrDigest,
+            stdoutDigest: reproResult.run.stdoutDigest,
+            stderrDigest: reproResult.run.stderrDigest,
           },
         }),
     ...(exception === undefined ? {} : { exception }),
