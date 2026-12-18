@@ -330,7 +330,7 @@ const commands = {
   task: {
     usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--harness <id>] [--model <full-id>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
-      + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>]\n'
+      + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>] [--harness <id> --model <full-id>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
       + '       svega task approve-exception <id> --finding <id> --by <id> --reason <text> --proof <text> --expires-at <UTC>\n'
       + '       svega task check-merge <id> [--stacked] [--risk-auto] [--trunk <ref>]\n'
@@ -4028,8 +4028,23 @@ function scopeReviewHold(action: WorkNext): WorkNext {
   };
 }
 
+function declaredRetryIdentity(args: Invocation) {
+  const model = args.value('model');
+  const harness = args.value('harness');
+  if (model === undefined && harness === undefined) return undefined;
+  if (model === undefined || harness === undefined) throw new Error('Pass --harness and --model together.');
+  return requireTaskIdentity({ model, harness });
+}
+
+function assertRedeclarable(item: WorkItem, identity: ReturnType<typeof declaredRetryIdentity>): void {
+  if (identity === undefined || item.stage === 'in-progress') return;
+  const displayId = formatTaskDisplayId(item.id);
+  throw new Error(`Pass --harness and --model only while ${displayId} is in progress, not in stage ${item.stage}.`);
+}
+
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
+  const identity = declaredRetryIdentity(args);
   const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
   const { initialStore, openItems, observed } = await observeSnapshot(args, state, { skipRemote: true, targetId: rawId });
   const preview = reconcileObservedSnapshot(initialStore, openItems, observed, new Date().toISOString());
@@ -4046,6 +4061,8 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
           : 'Add a new task with svega task add.';
     throw new Error(`Cannot run checks on ${displayId} in stage ${preItem.stage}. ${fix}`);
   }
+
+  assertRedeclarable(preItem, identity);
 
   const worktreeRoot = await realpath(preItem.binding.worktreeRoot);
   const [branchRef, dirty, headSha] = await Promise.all([
@@ -4068,7 +4085,9 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
   const claim = await updateWorkStore<GateClaimResult>(state.storePath, (store) => {
     const now = new Date().toISOString();
     const reconciled = reconcileObservedSnapshot(store, openItems, observed, now);
-    const updated = claimActiveRun(findWorkItemOrThrow(reconciled.store, storedId), 'gate', process.pid, token, now);
+    const current = findWorkItemOrThrow(reconciled.store, storedId);
+    assertRedeclarable(current, identity);
+    const updated = claimActiveRun(current, 'gate', process.pid, token, now);
     if (reconciled.staleIds.has(storedId)) {
       throw new Error(`Task ${displayId} changed during observation. Retry the action.`);
     }
@@ -4195,9 +4214,10 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     const updated = await updateWorkStore(state.storePath, (store) => {
       const current = findWorkItemOrThrow(store, storedId);
       assertActiveRunToken(current, token);
+      assertRedeclarable(current, identity);
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
-      const nextItem = applyGate(cleaned, outcome, now);
+      const nextItem = applyGate({ ...cleaned, ...identity }, outcome, now);
       return {
         store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
@@ -6869,12 +6889,12 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
       delete options.input;
     }
-    const singleUse = canonical === 'job-run' ? { owner: 'run', names: ['parallel', 'max-diff-lines'] }
-      : canonical === 'task' ? { owner: 'add', names: ['model', 'harness'] } : undefined;
+    const singleUse = canonical === 'job-run' ? { owners: ['run'], names: ['parallel', 'max-diff-lines'] }
+      : canonical === 'task' ? { owners: ['add', 'run-checks', 'gate'], names: ['model', 'harness'] } : undefined;
     if (singleUse !== undefined) {
       const { positionals: [action = 'run'], tokens } = parseArgs({ args: parsed.options, options, strict: false, tokens: true });
       for (const name of singleUse.names) {
-        if (action !== singleUse.owner) delete options[name];
+        if (!singleUse.owners.includes(action)) delete options[name];
         else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
           throw new Error(`--${name} may be given only once`);
         }
