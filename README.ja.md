@@ -274,6 +274,44 @@ svega task add "検索フィルターを追加" --change --owner implementer --h
 
 `--model` には完全なモデル ID を指定し、単独でも使えます。`--harness` には `--model` が必要です。分からない場合は両方とも省略してください。詳しくは [CLI リファレンス](skills/svega/references/cli.md#implementation-harness-and-model)を参照してください。
 
+<details>
+<summary><strong>1 回の実行にかかった費用を記録する</strong></summary>
+
+1 件の記録を JSON ファイル（例: `execution.json`）に書きます。次の値は架空の例です。
+
+```json
+{
+  "runId": "run-1",
+  "jobId": "job-1",
+  "attempt": 0,
+  "phase": "implementation",
+  "executionId": "exec-1",
+  "source": "manual-entry",
+  "durationMs": 90000,
+  "model": { "observed": "claude-sonnet-5-5", "harness": "claude" },
+  "charge": { "kind": "estimated", "usd": 0.25 }
+}
+```
+
+```sh
+svega agents record-execution execution.json
+svega agents executions
+```
+
+`record-execution` は書かれた内容を保存するだけです。エージェントの起動、作業の検証、料金の計算はしません。9 個の項目はすべて必須で、それ以外の項目は指定できません。`phase` は `implementation`、`verification`、`review`、`ci` のいずれかです。`attempt` は 0 以上の整数、`durationMs` はミリ秒単位の整数です。モデルが分からない場合や使っていない場合は `"model": { "missing": "<理由>" }` と書きます。
+
+`charge.kind` は、米ドルの金額（`usd`）の出どころを表します。
+
+- `measured`: この実行に対して実際に報告された請求額。
+- `estimated`: 自分で計算した見積額。
+- `missing`: 金額が分からない。0 を書かず、`{ "kind": "missing", "reason": "<理由>" }` と書きます。
+
+`runId`、`jobId`、`attempt`、`phase`、`executionId` の組み合わせが 1 回の実行を表します。同じファイルをもう一度記録しても何も変わりません。組み合わせが同じで他の値が違う記録は拒否されます。再試行は、`attempt` を 1 などの新しい値にして別の記録を書きます。これは別の実行として数えられます。過去の記録を訂正する目的で `attempt` を変えないでください。二重に数えられます。
+
+`agents executions` は別に表示する集計で、このリポジトリが対象です（リンクされた作業ツリーでも共有します）。フェーズごとに、実行数、合計時間（ミリ秒）、実測と見積それぞれの件数と米ドル合計、金額がない件数を表示します。`total measured (USD)` は、そのフェーズの全実行が `measured` でない限り `missing` になります。`--json` を付けると機械で読める形式になり、金額がない欄は `null` になります。
+
+</details>
+
 実装担当者は作成された作業ツリーとブランチ（`svega/task-1`）で不具合を修正してコミットします。続いてタスクのチェックを実行し、別の担当者がその作業ツリーでテストを実行して実際の結果を記録します。
 
 ```sh

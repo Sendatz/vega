@@ -274,6 +274,44 @@ svega task add "Add a search filter" --change --owner implementer --harness clau
 
 `--model` takes a full model ID and may be used alone. `--harness` requires `--model`. If you do not know them, omit both. See [the CLI reference](skills/svega/references/cli.md#implementation-harness-and-model).
 
+<details>
+<summary><strong>Record what one execution cost</strong></summary>
+
+Write one observation to a JSON file, for example `execution.json`. The values below are made up:
+
+```json
+{
+  "runId": "run-1",
+  "jobId": "job-1",
+  "attempt": 0,
+  "phase": "implementation",
+  "executionId": "exec-1",
+  "source": "manual-entry",
+  "durationMs": 90000,
+  "model": { "observed": "claude-sonnet-5-5", "harness": "claude" },
+  "charge": { "kind": "estimated", "usd": 0.25 }
+}
+```
+
+```sh
+svega agents record-execution execution.json
+svega agents executions
+```
+
+`record-execution` only saves what you wrote. It does not launch an agent, verify its work, or calculate a price. All nine fields are required and no others are accepted. `phase` is `implementation`, `verification`, `review`, or `ci`. `attempt` is a whole number from 0, and `durationMs` is whole milliseconds. If the model is unknown or none ran, use `"model": { "missing": "<reason>" }`.
+
+`charge.kind` says where the amount in US dollars (`usd`) came from:
+
+- `measured`: the actual charge reported for this execution.
+- `estimated`: an amount you calculated.
+- `missing`: no amount. Write `{ "kind": "missing", "reason": "<reason>" }` instead of using 0.
+
+`runId`, `jobId`, `attempt`, `phase`, and `executionId` together identify one execution. Recording the same file again changes nothing. The same identity with any other value changed is rejected. For a retry, write a new observation with a new `attempt`, such as 1; it is counted as another execution. Do not change `attempt` to correct an earlier record, because that counts it twice.
+
+`agents executions` is a separate report for this repository, shared by its linked worktrees. For each phase it shows the execution count, total duration in milliseconds, measured and estimated counts and US dollar sums, and the missing count. `total measured (USD)` reads `missing` unless every execution in that phase is `measured`. Add `--json` for machine-readable output, where an unavailable amount is `null`.
+
+</details>
+
 The implementer fixes the bug and commits the change on the printed branch (`svega/task-1`) in its worktree. Next, run the task checks and have an independent reviewer exercise the change in that worktree and record the actual result:
 
 ```sh
