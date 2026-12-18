@@ -81,7 +81,7 @@ import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
 import { executionCostsPath } from './core/execution-path.js';
-import { readExecutionCosts } from './core/execution-store.js';
+import { parseExecutionRecord, readExecutionCosts, recordExecutionCost } from './core/execution-store.js';
 import { summarizeExecutionCosts } from './core/execution-summary.js';
 import { summarizeHarnessModels } from './core/harness-economics.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
@@ -398,7 +398,7 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path> | identities [--samples <path>] [--json] | executions [--json]',
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path> | identities [--samples <path>] [--json] | executions [--json] | record-execution <file> [--json]',
     options: { samples: option, recommend: flag, input: option },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
@@ -6395,13 +6395,31 @@ async function reportAgentIdentities(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function executionStore(args: Invocation): Promise<{ readonly root: string; readonly path: string }> {
+  const { root } = await repository(args);
+  const repoId = economicsRepoId(await gitCommonDir(root), args.env);
+  return { root, path: resolve(executionCostsPath(resolveCacheRoot(args.env), repoId)) };
+}
+
+async function recordAgentExecution(args: Invocation): Promise<number> {
+  const [, file, ...extra] = args.positionals;
+  if (extra.length > 0) throw new Error('agents record-execution takes exactly one file');
+  if (args.value('samples') !== undefined) throw new Error('agents record-execution does not accept --samples');
+  if (args.flag('recommend')) throw new Error('agents record-execution does not accept --recommend');
+  if (!file?.trim()) throw new Error('Execution record file is required');
+  const cost = parseExecutionRecord(await readFile(resolve(args.cwd, file), 'utf8'));
+  const { root, path } = await executionStore(args);
+  await assertOutsideWorktree(root, path);
+  const status = await recordExecutionCost(path, cost);
+  args.print({ status }, status === 'recorded' ? 'Execution cost recorded' : 'Execution cost already recorded');
+  return 0;
+}
+
 async function reportAgentExecutions(args: Invocation): Promise<number> {
   if (args.positionals.length > 1) throw new Error('agents executions takes no other arguments');
   if (args.value('samples') !== undefined) throw new Error('agents executions does not accept --samples');
   if (args.flag('recommend')) throw new Error('agents executions does not accept --recommend');
-  const { root } = await repository(args);
-  const repoId = economicsRepoId(await gitCommonDir(root), args.env);
-  const path = resolve(executionCostsPath(resolveCacheRoot(args.env), repoId));
+  const { path } = await executionStore(args);
   const phases = summarizeExecutionCosts(await readExecutionCosts(path));
   const usd = (value: number | null) => value === null ? 'missing' : reportDollars(value);
   args.print({ phases }, phases.length === 0 ? 'No execution costs recorded for this repository' : [
@@ -6417,6 +6435,7 @@ async function agents(args: Invocation): Promise<number> {
   if (action === 'compare') return compareAgents(args);
   if (action === 'identities') return reportAgentIdentities(args);
   if (action === 'executions') return reportAgentExecutions(args);
+  if (action === 'record-execution') return recordAgentExecution(args);
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');

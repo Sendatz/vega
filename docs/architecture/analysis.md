@@ -1,6 +1,6 @@
 # Architecture analysis contributor guide
 
-This guide describes the TypeScript and JavaScript architecture analysis in [`src/core/`](../../src/core/). It is a set of library functions covered by tests, plus readers in [`src/runners/`](../../src/runners/) that load a snapshot from Git. There is no public architecture CLI and nothing edits files automatically yet.
+This guide describes the TypeScript and JavaScript architecture analysis in [`src/core/`](../../src/core/). You can use it through library functions or the standalone `svega audit-architecture` command. The command compares two committed snapshots with an external policy. It does not run as part of `svega check` and does not edit files.
 
 It is separate from the layer rules for this repository. Those live in [`.dependency-cruiser.cjs`](../../.dependency-cruiser.cjs) and are described in the [contributing guide](../../CONTRIBUTING.md#architecture).
 
@@ -28,14 +28,72 @@ A snapshot is a map from a repository-relative path with `/` separators to the t
 
 ## Reading from Git
 
-The analysis works on the in-memory map. The Git readers are separate from it, and nothing connects them to `collectSnapshotFacts` yet.
+The core analysis works on an in-memory map. The standalone runner reads committed files from Git and passes each map to `analyzeArchitectureSnapshot`.
 
-A caller reads a snapshot in this order.
+The command follows this call chain.
 
-1. [`resolveArchitectureCommit`](../../src/runners/architecture-revision.ts) takes a repository path and a revision, such as a branch, tag or short ID. It returns the full ID of the commit, and throws when the revision does not resolve to one.
-2. [`listArchitectureBlobs`](../../src/runners/architecture-tree.ts) takes the repository path and that commit ID. It lists the path and object ID of each committed regular file, executable or not, that has one of the extensions above. Symlinks and submodules are left out. It does not read file contents.
-3. [`readArchitectureBatch`](../../src/runners/architecture-cat-file.ts) takes the repository path and the listed object IDs. It runs `git cat-file --batch` and returns the output as bytes.
-4. [`decodeArchitectureBatch`](../../src/runners/architecture-batch.ts) takes the list from step 2 and those bytes. It returns the map from path to UTF-8 text, and throws when the output does not match the list. It does not run Git.
+1. [`auditArchitecture`](../../src/cli-main.ts) reads and validates the external policy JSON, finds the Git worktree for `--cwd`, and calls [`runArchitectureAudit`](../../src/runners/architecture.ts).
+2. `runArchitectureAudit` uses [`resolveArchitectureCommit`](../../src/runners/architecture-revision.ts) to resolve `--base` and `--head` to full commit IDs. It calls [`readArchitectureSources`](../../src/runners/architecture-sources.ts) for each commit.
+3. `readArchitectureSources` uses [`listArchitectureBlobs`](../../src/runners/architecture-tree.ts) to list committed regular files and executables with one of the extensions above. It skips symlinks and submodules. [`readArchitectureBatch`](../../src/runners/architecture-cat-file.ts) reads the listed objects with `git cat-file --batch`, and [`decodeArchitectureBatch`](../../src/runners/architecture-batch.ts) returns a map from repository-relative paths to UTF-8 text.
+4. [`analyzeArchitectureSnapshot`](../../src/core/architecture-audit.ts) analyzes each map. [`compareArchitectureReports`](../../src/core/architecture-comparison.ts) marks findings already present in the base as grandfathered and returns the comparison report.
+
+The Git reader uses committed objects. It does not read uncommitted file contents or modify the worktree. The policy contains declarative module boundaries and retired exports. It is not a command trust approval, and the report does not turn on unattended enforcement.
+
+## Run a standalone audit
+
+From a Vega checkout, build the CLI first. The following example creates a temporary Git repository and policy under the SVEGA cache, outside that repository. Its first commit has no dependency violations. Its second commit adds a forbidden import.
+
+`--head` defaults to `HEAD` when you omit it. The example passes both commit IDs to make the compared snapshots explicit.
+
+```sh
+set -eu
+
+VEGA_CLI="$(pwd)/dist/cli.js"
+CACHE_ROOT="${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}"
+mkdir -p "$CACHE_ROOT"
+AUDIT_ROOT="$(mktemp -d "$CACHE_ROOT/architecture-audit.XXXXXX")"
+REPO="$AUDIT_ROOT/repo"
+POLICY="$AUDIT_ROOT/policy.json"
+mkdir -p "$REPO/ui" "$REPO/db"
+git -C "$REPO" init -q
+
+cat > "$POLICY" <<'JSON'
+{
+  "modules": [
+    { "id": "ui", "root": "ui", "allow": [] },
+    { "id": "db", "root": "db", "allow": [] }
+  ],
+  "retired": []
+}
+JSON
+
+printf 'export const value = 1;\n' > "$REPO/ui/view.ts"
+printf 'export const value = 2;\n' > "$REPO/db/query.ts"
+git -C "$REPO" add ui db
+git -C "$REPO" -c user.name=Example -c user.email=example@example.test -c commit.gpgsign=false commit -qm 'Add clean snapshot'
+BASE="$(git -C "$REPO" rev-parse HEAD)"
+
+printf "import '../db/query.js';\nexport const value = 1;\n" > "$REPO/ui/view.ts"
+git -C "$REPO" add ui/view.ts
+git -C "$REPO" -c user.name=Example -c user.email=example@example.test -c commit.gpgsign=false commit -qm 'Add forbidden dependency'
+VIOLATION="$(git -C "$REPO" rev-parse HEAD)"
+
+BEFORE="$(git -C "$REPO" status --short)"
+set +e
+node "$VEGA_CLI" audit-architecture --cwd "$REPO" --policy "$POLICY" --base "$BASE" --head "$BASE" --json
+CLEAN_EXIT=$?
+node "$VEGA_CLI" audit-architecture --cwd "$REPO" --policy "$POLICY" --base "$BASE" --head "$VIOLATION" --json
+VIOLATION_EXIT=$?
+node "$VEGA_CLI" audit-architecture --cwd "$REPO" --policy "$POLICY" --base missing-revision --head "$VIOLATION" --json
+INVALID_EXIT=$?
+set -e
+AFTER="$(git -C "$REPO" status --short)"
+printf 'exit codes: clean=%s violation=%s invalid=%s\n' "$CLEAN_EXIT" "$VIOLATION_EXIT" "$INVALID_EXIT"
+printf 'worktree status: before=%s after=%s\n' "${BEFORE:-clean}" "${AFTER:-clean}"
+node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true, force: true })' "$AUDIT_ROOT"
+```
+
+The clean comparison reports `status: "pass"` and exits with code 0. The second comparison reports `status: "fail"` with an introduced finding and exits with code 1. The invalid revision prints an error to stderr and exits with code 1. Both worktree status values are `clean`; the command reads the selected commits and makes no automatic edits. A failing standalone audit is a report result. It does not block `svega check` or run automatically in a harness.
 
 ## Deterministic ordering
 
@@ -49,7 +107,7 @@ The same snapshot and policy give the same order.
 
 A finding is a policy violation with a rule ID. A proposal is advice that needs human judgment, such as an export that looks unused but belongs to a public package API.
 
-No command or hook calls this analysis, so it does not block a change today and `svega check` does not report these results.
+The standalone command prints these results. No hook invokes the command, and `svega check` does not report them.
 
 Findings carry an `introduced` flag that a caller could use to decide what blocks. `buildArchitectureReport` sets it to `true` on every finding. [`ratchetFindings`](../../src/core/architecture-ratchet.ts) compares head findings with base findings and sets it to `false` for those already present in the base. Matching uses the rule ID, file and message, counts repeats and ignores line numbers.
 
@@ -67,7 +125,7 @@ Findings carry an `introduced` flag that a caller could use to decide what block
 - `modules`, `proposals`, `migrationPreview` and `sourceFiles` come from the head report.
 - `baseSha` and `headSha` are the IDs you passed in. The function does not read or verify them.
 
-The caller decides what to do with a `fail` status.
+The library caller decides what to do with a `fail` status. The CLI exits with code 1 when `blocking` has entries.
 
 ## Type-only limits
 
