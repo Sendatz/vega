@@ -267,8 +267,11 @@ function runBundledTypecheckInProcess(
     const diags = fatalDiag === undefined ? [] : [fatalDiag];
     return { formatted: tsCompiler.formatDiagnostics(diags, formatHost), exitCode: 1 };
   }
+  const effectiveOptions = parsed.options.skipDefaultLibCheck === undefined
+    ? { ...parsed.options, skipDefaultLibCheck: true }
+    : parsed.options;
   const libDir = bundledTypeScriptLibDir();
-  const baseHost = tsCompiler.createCompilerHost(parsed.options);
+  const baseHost = tsCompiler.createCompilerHost(effectiveOptions);
   baseHost.getCurrentDirectory = () => root;
   const origGetSourceFile = baseHost.getSourceFile.bind(baseHost);
   baseHost.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
@@ -288,7 +291,7 @@ function runBundledTypecheckInProcess(
   };
   const program = tsCompiler.createProgram({
     rootNames: parsed.fileNames,
-    options: parsed.options,
+    options: effectiveOptions,
     configFileParsingDiagnostics: parsed.errors,
     host: baseHost,
   });

@@ -1,13 +1,30 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+
+type ProducerRunner = (input: {
+  readonly argv: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
+}) => Promise<{ readonly status: number; readonly stdout: string; readonly stderr: string }>;
+
+let cachedProducerRunner: Promise<ProducerRunner> | undefined;
+
+function loadProducerRunner(): Promise<ProducerRunner> {
+  cachedProducerRunner ??= import(pathToFileURL(producerScript).href).then((m: unknown) => {
+    const fn = isRecord(m) ? m.runCiApprovalProducer : undefined;
+    if (typeof fn !== 'function') throw new Error('runCiApprovalProducer export missing');
+    return fn as ProducerRunner;
+  });
+  return cachedProducerRunner;
+}
 
 const project = fileURLToPath(new URL('..', import.meta.url));
 const producerScript = join(project, 'scripts', 'ci-approval-producer.mjs');
@@ -132,6 +149,7 @@ interface ProducerOptions {
   readonly files?: ReadonlyMap<string, string>;
   readonly parents?: readonly [string, string];
   readonly includeMergeRef?: boolean;
+  readonly subprocess?: boolean;
 }
 
 async function fixtureDirectory(t: TestContext, prefix: string): Promise<string> {
@@ -167,26 +185,31 @@ async function runProducer(t: TestContext, options: ProducerOptions = {}): Promi
     GITHUB_WORKFLOW_SHA: workflowSha,
   };
   if (options.authorization !== undefined) env[approvalVariable] = options.authorization;
-  const child = spawn(process.execPath, [
-    producerScript,
-    '--event-path', eventPath,
-    '--out', outPath,
-    '--github-output', outputPath,
-  ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const cliArgs = ['--event-path', eventPath, '--out', outPath, '--github-output', outputPath];
+  let status: number;
   let stdout = '';
   let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.on('data', (chunk: string) => {
-    stderr += chunk;
-  });
-  const status = await new Promise<number>((resolve, reject) => {
-    child.on('error', reject);
-    child.on('close', (code) => resolve(code ?? 1));
-  });
+  if (options.subprocess === true) {
+    const child = spawn(process.execPath, [producerScript, ...cliArgs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    status = await new Promise<number>((resolveExit, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolveExit(code ?? 1));
+    });
+  } else {
+    const runProducerInProcess = await loadProducerRunner();
+    const res = await runProducerInProcess({ argv: cliArgs, env });
+    status = res.status;
+    stdout = res.stdout;
+    stderr = res.stderr;
+  }
   assert.equal(existsSync(outPath), true, stderr);
   const parsed: unknown = JSON.parse(readFileSync(outPath, 'utf8'));
   return {
@@ -213,11 +236,9 @@ async function vegaConfigDigest(t: TestContext, files: ReadonlyMap<string, strin
     PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: home, TMPDIR: root,
     GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
   };
-  execFileSync('git', ['init', '-q', '--template='], { cwd, env });
+  initEmptyMainGitRepo(cwd);
   for (const [path, content] of files) writeFileSync(join(cwd, path), content);
-  const result = spawnSync(process.execPath, [
-    join(project, 'bin', 'svega'), 'trust', 'status', '--cwd', cwd, '--home', home, '--json',
-  ], { cwd, env, encoding: 'utf8' });
+  const result = await runCliInProcess(['trust', 'status', '--cwd', cwd, '--home', home, '--json'], { cwd, env });
   assert.equal(result.status, 0, result.stderr);
   const status = requireRecord(JSON.parse(result.stdout), 'trust status');
   const currentHash = status.currentHash;
@@ -226,7 +247,7 @@ async function vegaConfigDigest(t: TestContext, files: ReadonlyMap<string, strin
 }
 
 test('producer writes a positively authorized same-repository approval record', async (t) => {
-  const result = await runProducer(t, { fork: false, authorization: fixtureDigest });
+  const result = await runProducer(t, { fork: false, authorization: fixtureDigest, subprocess: true });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.record.schema, approvalSchema);
   assert.equal(result.record.decision, 'approved');
