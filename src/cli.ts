@@ -3146,6 +3146,7 @@ async function verifyFeatures(args: Invocation): Promise<number> {
     const result = await issueReviewedCandidate({
       repoRoot: state.root, cacheRoot: resolveCacheRoot(args.env), trunkSha: resolvedTrunkSha, env: args.env,
       prNumber: options.prNumber, caller: options.caller, headSha, records, items: workStore.items,
+      holdDir: automationHoldDir(state.evidenceDir),
     }, (record) => loadReviewedFeaturePatch(args, state, resolvedTrunkSha, legacyRoots, record));
     const report = { pr: options.prNumber, head: headSha, trunk: resolvedTrunkSha,
       candidateTree: result.candidateTreeSha, valid: result.valid, receiptPath: result.receiptPath ?? null, reasons: result.reasons };
