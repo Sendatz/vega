@@ -84,6 +84,7 @@ import type { BaselineSnapshot } from './core/ratchet.js';
 import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatAgentFixFeedback, repeatedReviewAdvice } from './core/agent-fix-feedback.js';
+import { resolveEffectiveModeBudgets, runStructuralTestBudgetGate } from './core/test-budget.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
@@ -130,7 +131,7 @@ import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
 import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
-  RawCheckOutput, StackId, TestRunMode, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
+  RatchetedCheckResult, RawCheckOutput, StackId, TestBudgetReadinessSummary, TestRunMode, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
 export function cliVersion(): string {
@@ -2427,12 +2428,32 @@ function modelReadinessFor(
   };
 }
 
+function testBudgetReadinessFor(resolved: PolicyResolution, effectivePreset: PolicyPreset): TestBudgetReadinessSummary | undefined {
+  if (resolved.policy.testBudget === undefined) return undefined;
+  const effectiveModes = resolveEffectiveModeBudgets(resolved.policy, effectivePreset);
+  const modeEntries = Object.entries(effectiveModes);
+  let lockedModes = 0;
+  let runtimeRequiredModes = 0;
+  for (const [modeName, budget] of modeEntries) {
+    if (resolved.policy.testBudget.modes[modeName]?.locked === true) lockedModes += 1;
+    const reqKeys = Object.keys(budget.require ?? {}).filter((k) => k !== 'units' && k !== 'sourceBytes');
+    if (reqKeys.length > 0) runtimeRequiredModes += 1;
+  }
+  return {
+    modes: modeEntries.length,
+    lockedModes,
+    runtimeRequiredModes,
+    structuralOnlyModes: modeEntries.length - runtimeRequiredModes,
+  };
+}
+
 function readinessFor(
   repo: Repository,
   resolved: PolicyResolution,
   explicitPreset?: PolicyPreset,
   changedFiles?: readonly string[],
 ) {
+  const effectivePreset = explicitPreset ?? resolved.policy.policyPreset;
   const packs: ReadinessPack[] = resolved.entries.map((entry) => ({
     id: entry.manifest.id,
     layer: entry.layer ?? entry.manifest.scope,
@@ -2440,15 +2461,17 @@ function readinessFor(
     lockedRules: countLockedManifestRules(entry.manifest),
   }));
   const models = modelReadinessFor(repo, resolved, changedFiles ?? []);
+  const testBudget = testBudgetReadinessFor(resolved, effectivePreset);
   return inspectReadiness({
     worktreeRoot: repo.root,
     stack: repo.stack,
     workspaceRoots: detectWorkspaceRoots(repo.root),
-    policyPreset: explicitPreset ?? resolved.policy.policyPreset,
+    policyPreset: effectivePreset,
     executables: readinessExecutables(repo, resolved),
     packs,
     ...(changedFiles === undefined ? {} : { changedFiles }),
     ...(models === undefined ? {} : { models }),
+    ...(testBudget === undefined ? {} : { testBudget }),
   });
 }
 
@@ -2581,32 +2604,59 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
     : files.length > 0
       ? scope.changedFiles
       : await computeModelTriggerPaths(repo.root, profile.baseSha);
-  const formalResult = await runFormalGateChecks({
-    worktreeRoot: repo.root,
-    baseSha: profile.baseSha,
-    changedPaths: triggerPaths,
-    full,
-    explicitFiles: files.length > 0,
-    repositoryModelDirs,
-    packFormalDirs,
-    requiredModelChecks: resolved.policy.requiredModelChecks,
-    env: args.env,
-  });
+  const [formalResult, budgetResult] = await Promise.all([
+    runFormalGateChecks({
+      worktreeRoot: repo.root,
+      baseSha: profile.baseSha,
+      changedPaths: triggerPaths,
+      full,
+      explicitFiles: files.length > 0,
+      repositoryModelDirs,
+      packFormalDirs,
+      requiredModelChecks: resolved.policy.requiredModelChecks,
+      env: args.env,
+    }),
+    runStructuralTestBudgetGate({
+      worktreeRoot: repo.root,
+      baseSha: profile.baseSha,
+      ...(full ? {} : { changedFiles: scope.changedFiles }),
+      policy: resolved.policy,
+      effectivePreset,
+    }),
+  ]);
 
+  const budgetCheck: RatchetedCheckResult | undefined = budgetResult.blockingFindings.length === 0
+    ? undefined
+    : {
+        tool: 'test-budget',
+        mode: 'diff-files',
+        status: 'fail',
+        evidence: 'static',
+        execution: 'failure',
+        durationMs: budgetResult.totalDurationMs,
+        blocking: budgetResult.blockingFindings,
+        suppressedBaselineCount: 0,
+        command: 'svega check (test-budget)',
+      };
+
+  const mergedChecks = budgetCheck === undefined ? baseReport.checks : [...baseReport.checks, budgetCheck];
   const mergedStatus: GateReport['status'] = baseReport.status === 'error' || formalResult.status === 'error'
     ? 'error'
-    : baseReport.status === 'fail' || formalResult.status === 'fail'
+    : baseReport.status === 'fail' || formalResult.status === 'fail' || budgetCheck !== undefined
       ? 'fail'
       : 'pass';
 
-  const report: GateReport = formalResult.outcomes.length === 0
+  const includeTestBudget = resolved.policy.testBudget !== undefined || budgetCheck !== undefined;
+  const report: GateReport = formalResult.outcomes.length === 0 && !includeTestBudget
     ? baseReport
     : {
         ...baseReport,
+        checks: mergedChecks,
         status: mergedStatus,
-        models: formalResult.outcomes,
+        ...(formalResult.outcomes.length === 0 ? {} : { models: formalResult.outcomes }),
         ...(formalResult.warnings.length > 0 ? { modelWarnings: formalResult.warnings } : {}),
-        totalDurationMs: baseReport.totalDurationMs + formalResult.totalDurationMs,
+        ...(includeTestBudget ? { testBudget: budgetResult.outcomes } : {}),
+        totalDurationMs: baseReport.totalDurationMs + formalResult.totalDurationMs + (includeTestBudget ? budgetResult.totalDurationMs : 0),
       };
 
   if (formalResult.outcomes.length > 0) {
@@ -5494,11 +5544,18 @@ async function runTests(args: Invocation): Promise<number> {
   const mode = required(args.value('mode'), '--mode');
   const file = args.value('file');
   const dryRun = args.flag('dry-run');
-  const report = await executeTestMode(args, await repository(args), mode, {
-    dryRun, isolated: args.flag('isolated'), ...(file === undefined ? {} : { file }),
+  const repo = await repository(args);
+  const resolved = await resolvePolicy(args, repo);
+  const report = await executeTestMode(args, repo, mode, {
+    dryRun, isolated: args.flag('isolated'), resolved, ...(file === undefined ? {} : { file }),
   });
+  const effectiveBudgets = dryRun ? resolveEffectiveModeBudgets(resolved.policy, resolved.policy.policyPreset) : undefined;
+  const activeModeBudget = effectiveBudgets !== undefined && Object.hasOwn(effectiveBudgets, mode) ? effectiveBudgets[mode] : undefined;
+  const budgetAttach = dryRun && activeModeBudget !== undefined && resolved.policy.testBudget !== undefined
+    ? { testBudget: activeModeBudget }
+    : {};
   const scrubbed = dryRun && report.scrubbedEnvKeys?.length ? `Scrubbed environment keys: ${report.scrubbedEnvKeys.join(', ')}` : '';
-  args.print(dryRun && report.status === 'pass' ? { ...report, status: 'dry-run', dryRun } : report,
+  args.print(dryRun && report.status === 'pass' ? { ...report, ...budgetAttach, status: 'dry-run', dryRun } : { ...report, ...budgetAttach },
     [report.command, scrubbed, report.stdout.trim(), report.stderr.trim()].filter(Boolean).join('\n'));
   return report.exitCode;
 }

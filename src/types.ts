@@ -177,6 +177,87 @@ export interface TestModeSpec {
   readonly disabled?: boolean;
 }
 
+export type CostMetric =
+  | 'units'
+  | 'cases'
+  | 'sourceBytes'
+  | 'spawnAttempts'
+  | 'workerStarts'
+  | 'realTimerRequests'
+  | 'requestedDelayMs'
+  | 'blockingWaits'
+  | 'networkAttempts'
+  | 'fsOps'
+  | 'fixtureBytes'
+  | 'moduleBytes'
+  | 'fuel';
+
+export type Assurance = 'observed' | 'enforced';
+
+export type CostLimits = Readonly<Partial<Record<CostMetric, number>>>;
+
+export type TestBudgetAdapter =
+  | 'auto'
+  | 'node-test'
+  | 'jest'
+  | 'vitest'
+  | 'pytest'
+  | 'go-test'
+  | 'libtest'
+  | 'dart-test'
+  | 'generic';
+
+export interface ModeBudget {
+  readonly adapter?: TestBudgetAdapter;
+  readonly existingCases?: 'capped' | 'nonincreasing';
+  readonly require?: Readonly<Partial<Record<CostMetric, Assurance>>>;
+  readonly unit?: CostLimits;
+  readonly suite?: CostLimits;
+}
+
+export interface TestBudgetSpec {
+  readonly version: 1;
+  readonly enforce?: EnforcementLevel;
+  readonly modes: Readonly<Record<string, ModeBudget>>;
+}
+
+export interface ResolvedModeBudget extends ModeBudget {
+  readonly origins: readonly PackOrigin[];
+  readonly locked: boolean;
+}
+
+export interface ResolvedTestBudget {
+  readonly version: 1;
+  readonly enforce: EnforcementLevel;
+  readonly modes: Readonly<Record<string, ResolvedModeBudget>>;
+  readonly origins: readonly PackOrigin[];
+}
+
+export type MetricReading =
+  | { readonly kind: 'known'; readonly assurance: Assurance; readonly value: number; readonly boundary: string }
+  | { readonly kind: 'partial' | 'unsupported'; readonly reason: string };
+
+export type BudgetDecision =
+  | {
+      readonly kind: 'pass';
+      readonly evidenceDigest: string;
+      readonly scope: 'structural' | 'affected' | 'review' | 'candidate';
+      readonly coverage: 'structural-only' | 'observed' | 'enforced';
+    }
+  | { readonly kind: 'violation'; readonly findings: readonly GateFinding[] }
+  | { readonly kind: 'incomplete'; readonly reasons: readonly string[] };
+
+export interface TestBudgetGateOutcome {
+  readonly mode: string;
+  readonly adapter: TestBudgetAdapter;
+  readonly decision: BudgetDecision;
+  readonly baseUnits: number;
+  readonly headUnits: number;
+  readonly headSourceBytes: number;
+  readonly provisional: boolean;
+  readonly durationMs: number;
+}
+
 export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
 export type VerifySurfaceKind = VerifyTargetKind;
 export type VerifyDriverKind = 'cli' | 'web' | 'api' | 'mobile' | 'custom';
@@ -367,6 +448,13 @@ export interface ModelReadinessSummary {
   readonly diagnostics: number;
 }
 
+export interface TestBudgetReadinessSummary {
+  readonly modes: number;
+  readonly lockedModes: number;
+  readonly runtimeRequiredModes: number;
+  readonly structuralOnlyModes: number;
+}
+
 export interface PolicyPackManifest {
   readonly version: 1;
   readonly minVegaVersion?: string;
@@ -385,6 +473,7 @@ export interface PolicyPackManifest {
   readonly filePatternChecks?: readonly PatternCheckDefinition[];
   readonly checks?: readonly CustomCheckDefinition[];
   readonly tests?: Readonly<Record<string, TestModeSpec>>;
+  readonly testBudget?: TestBudgetSpec;
   readonly verify?: VerifyPackConfig;
   readonly contract?: ContractPackConfig;
   readonly workflows?: readonly WorkflowHookDefinition[];
@@ -433,6 +522,7 @@ export interface ResolvedPolicySet {
   }>;
   readonly checks: readonly WithOrigin<CustomCheckDefinition>[];
   readonly tests: Readonly<Record<string, WithOrigin<TestModeSpec>>>;
+  readonly testBudget?: ResolvedTestBudget;
   readonly verify?: WithOrigin<ResolvedVerifyPackConfig>;
   readonly contract?: WithOrigin<ContractPackConfig>;
   readonly workflows: readonly WithOrigin<WorkflowHookDefinition>[];
@@ -474,7 +564,8 @@ export type GateTool =
   | 'jest'
   | 'vitest'
   | 'node-test'
-  | 'generic-test';
+  | 'generic-test'
+  | 'test-budget';
 
 export type GateSeverity = 'error' | 'warn';
 
@@ -533,6 +624,7 @@ export interface ReadinessReport {
     readonly ungated: readonly UngatedCommand[];
   };
   readonly models?: ModelReadinessSummary;
+  readonly testBudget?: TestBudgetReadinessSummary;
   readonly gaps: readonly ReadinessGap[];
   readonly next?: string;
 }
@@ -573,6 +665,7 @@ export interface GateReport {
   readonly checks: readonly RatchetedCheckResult[];
   readonly models?: readonly FormalModelGateOutcome[];
   readonly modelWarnings?: readonly string[];
+  readonly testBudget?: readonly TestBudgetGateOutcome[];
   readonly totalDurationMs: number;
 }
 
