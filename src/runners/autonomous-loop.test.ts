@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
-import { copyDirSync } from '../core/cache.js';
+import { copyTemplateDirSync } from '../core/cache.js';
 import type { RatchetedCheckResult } from '../types.js';
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
 import { execGit } from '../core/git.js';
@@ -85,7 +85,7 @@ async function fixture(t: TestContext) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const repoRoot = join(directory, 'repo');
   const cacheRoot = join(directory, 'cache');
-  copyDirSync(ensureLoopRepoTemplate(), repoRoot);
+  copyTemplateDirSync(ensureLoopRepoTemplate(), repoRoot);
   return { repoRoot, cacheRoot };
 }
 

@@ -399,10 +399,20 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
   }
   const fastMeta = await resolveCandidateSourceMetadata(input.repoRoot);
   const canFastVerify = fastMeta !== undefined && fastMeta.objectFormat === 'sha1';
+  const canFastRejectNonCommit = canFastVerify
+    && !fastMeta.hasPackFiles
+    && !fastMeta.hasPromisor
+    && statSync(join(fastMeta.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) === undefined;
   const canFastAncestry = canFastVerify
     && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined;
   for (const sha of new Set([baseSha, headSha, trunkSha])) {
     if (canFastVerify && tryReadLooseSha1CommitInfo(fastMeta.objectsChain, sha) !== undefined) continue;
+    if (canFastRejectNonCommit) {
+      const raw = tryInflateLooseSha1(fastMeta.objectsChain, sha);
+      if (raw === undefined || (raw.subarray(0, 7).toString('latin1') !== 'commit ' && raw.subarray(0, 4).toString('latin1') !== 'tag ')) {
+        throw new Error(`Not a commit in the target repository: ${sha}`);
+      }
+    }
     const commit = await read('rev-parse', '--verify', '--end-of-options', `${sha}^{commit}`).catch(() => undefined);
     if (commit !== sha) throw new Error(`Not a commit in the target repository: ${sha}`);
   }

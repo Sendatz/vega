@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +9,7 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cliVersion, runCli } from './cli.js';
 import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
-import { copyDirSync } from './core/cache.js';
+import { copyDirSync, resolveCacheRoot } from './core/cache.js';
 import { tryExecGitSyncInProcess } from './core/git.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { computeDirectorySha256 } from './core/pack-sources.js';
@@ -49,6 +49,7 @@ test('doctor reports readiness through the installed entrypoint', (t) => {
   mkdirSync(join(home, '.claude'));
   const result = spawnSync(process.execPath, ['bin/svega', 'doctor', '--cwd', cwd, '--home', home, '--json'], {
     encoding: 'utf8',
+    env: { ...process.env, NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache') },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /"id": "baseline"/);
@@ -162,7 +163,7 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
       const s = join(srcDir, entry.name);
       const d = join(dstDir, entry.name);
       if (entry.isDirectory()) copyProdDist(s, d);
-      else if (entry.isFile() && entry.name.endsWith('.js') && !entry.name.includes('.test.')) cpSync(s, d);
+      else if (entry.isFile() && entry.name.endsWith('.js') && !entry.name.includes('.test.')) copyFileSync(s, d, constants.COPYFILE_FICLONE);
     }
   };
   copyProdDist('dist', join(installation, 'dist'));
@@ -170,7 +171,10 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
   writeFileSync(join(cwd, 'index.ts'), 'export const answer: number = 42;');
   writeFileSync(join(cwd, 'tsconfig.json'), '{}');
   const result = spawnSync(process.execPath, [join(installation, 'dist', 'cli.js'),
-    'check', '--full', '--cwd', cwd, '--home', home, '--json'], { encoding: 'utf8' });
+    'check', '--full', '--cwd', cwd, '--home', home, '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache') },
+  });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /typescript(?:\\\\|\/)bin(?:\\\\|\/)tsc/);
 });

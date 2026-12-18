@@ -7,11 +7,23 @@ import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { resolveRepoStateDir } from './core/cache.js';
 import { readModelRunSamples } from './core/economics-store.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 function git(cwd: string, ...args: string[]): string {
+  const fast = tryExecGitSyncInProcess(cwd, args);
+  if (fast !== undefined) return fast.trim();
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
+
+const searchLimitTapProbe = `PATH=/usr/bin:/bin
+if grep -Eq '^export const limit = [1-9][0-9]*;$' search.js; then
+  printf "TAP version 13\\n# Subtest: search limit is a positive integer\\nok 1 - search limit is a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 0
+else
+  printf "TAP version 13\\n# Subtest: search limit is a positive integer\\nnot ok 1 - search limit is a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'invalid limit'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 1
+fi`;
 
 function setupRepo(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-task-identity-')));
@@ -55,12 +67,16 @@ function setupRepo(t: test.TestContext) {
   const persisted = () => readFileSync(samplesPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   const reviewable = async (id: string) => {
     const { binding } = tasks().items.find((item: { id: string }) => item.id === id);
-    await succeed('task', 'reproduce', id, '--accept-passing-base', '--', process.execPath, '-e', `
-      require('node:test')('search limit is a positive integer', async () => {
-        const { limit } = await import('./search.js');
-        require('node:assert/strict').ok(Number.isInteger(limit) && limit > 0);
-      });
-    `);
+    if (process.platform !== 'win32') {
+      await succeed('task', 'reproduce', id, '--accept-passing-base', '--', '/bin/sh', '-c', searchLimitTapProbe);
+    } else {
+      await succeed('task', 'reproduce', id, '--accept-passing-base', '--', process.execPath, '-e', `
+        require('node:test')('search limit is a positive integer', async () => {
+          const { limit } = await import('./search.js');
+          require('node:assert/strict').ok(Number.isInteger(limit) && limit > 0);
+        });
+      `);
+    }
     writeFileSync(join(binding.worktreeRoot, 'search.js'), 'export const limit = 2;\n');
     writeFileSync(join(binding.worktreeRoot, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
     git(binding.worktreeRoot, 'add', '-A');

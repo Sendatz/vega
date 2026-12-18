@@ -18,6 +18,14 @@ async function seed(t: TestContext) {
   const baseSha = tryResolveLooseHeadSync(fx.repo) ?? fx.git(fx.repo, 'rev-parse', 'HEAD');
   const add = await fx.run(['task', 'add', 'Add flag', '--change', '--owner', 'ana'], { env });
   assert.equal(add.code, 0, add.stderr);
+  const shellProbe = `PATH=/usr/bin:/bin
+if grep -Eq '^export const v = 1;$' app.js; then
+  printf "TAP version 13\\n# Subtest: app.js exports the expected v\\nok 1 - app.js exports the expected v\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 0
+else
+  printf "TAP version 13\\n# Subtest: app.js exports the expected v\\nnot ok 1 - app.js exports the expected v\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'unexpected v'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 1
+fi`;
   const probe = `
     import assert from 'node:assert/strict';
     import test from 'node:test';
@@ -28,7 +36,9 @@ async function seed(t: TestContext) {
   `;
   const reproduced = await fx.run([
     'task', 'reproduce', 'task-1', '--accept-passing-base', '--',
-    process.execPath, '--test-reporter=tap', '--input-type=module', '-e', probe,
+    ...(process.platform !== 'win32'
+      ? ['/bin/sh', '-c', shellProbe]
+      : [process.execPath, '--test-reporter=tap', '--input-type=module', '-e', probe]),
   ], { env });
   assert.equal(reproduced.code, 0, reproduced.stderr + reproduced.stdout);
   const storePath = defaultWorkStorePath(fx.stateDir());

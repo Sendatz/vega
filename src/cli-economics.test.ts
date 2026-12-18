@@ -8,7 +8,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { resolveRepoStateDir } from './core/cache.js';
+import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { defaultWorkStorePath } from './core/work.js';
@@ -121,7 +121,11 @@ function setupRepo(t: test.TestContext) {
     return result.stdout;
   };
   const start = (...args: string[]) => new Promise<{ status: number | null; stderr: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 });
+    const child = spawn(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], {
+      cwd: repo,
+      env: { ...env, NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache') },
+      timeout: 60_000,
+    });
     let stderr = '';
     child.stdout.resume();
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
@@ -214,7 +218,20 @@ test('select-agent --economics uses samples only when opted in without an explic
   assert.equal(explicit.target.id, 'strong');
 });
 
+const searchLimitTapProbe = `PATH=/usr/bin:/bin
+if grep -Eq '^export const limit = [1-9][0-9]*;$' search.js; then
+  printf "TAP version 13\\n# Subtest: search limit is a positive integer\\nok 1 - search limit is a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 0
+else
+  printf "TAP version 13\\n# Subtest: search limit is a positive integer\\nnot ok 1 - search limit is a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'invalid limit'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 1
+fi`;
+
 async function registerSearchLimitProbe(succeed: (...args: string[]) => Promise<string>, id: string) {
+  if (process.platform !== 'win32') {
+    await succeed('task', 'reproduce', id, '--accept-passing-base', '--', '/bin/sh', '-c', searchLimitTapProbe);
+    return;
+  }
   await succeed('task', 'reproduce', id, '--accept-passing-base', '--', process.execPath, '-e', `
     require('node:test')('search limit is a positive integer', async () => {
       const { limit } = await import('./search.js');

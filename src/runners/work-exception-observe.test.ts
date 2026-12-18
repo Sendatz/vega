@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { exceptionTargetId } from '../core/task-exception-target.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { exceptionSummary } from '../core/task-exception-text.js';
 import { computeDeltaFingerprint, computeGitPatchId, recordVerdict } from '../core/verdict-ledger.js';
 import { appendTaskException } from '../core/work-exception.js';
@@ -34,9 +35,12 @@ type Reviewed = Extract<WorkItem, { readonly stage: 'review-passed' }>;
 function repository(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'svega observe ü '));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args: string[]): string => execFileSync('git', [
-    '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args,
-  ], { cwd: root, encoding: 'utf8' }).trim();
+  const git = (...args: string[]): string => {
+    const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args];
+    const fast = tryExecGitSyncInProcess(root, full);
+    if (fast !== undefined) return fast.trim();
+    return execFileSync('git', full, { cwd: root, encoding: 'utf8' }).trim();
+  };
   const commit = (file: string, text: string): string => {
     writeFileSync(join(root, file), text);
     git('add', file);

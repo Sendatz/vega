@@ -4,10 +4,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { readArchitectureSources } from './architecture-sources.js';
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
     cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
   }).trim();
 }
