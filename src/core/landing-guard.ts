@@ -142,6 +142,25 @@ function findWorkItemForSelector(
   return currentBranch === undefined ? undefined : findWorkItemForBranch(workItems, currentBranch);
 }
 
+function exceptionLandingBlock(
+  rule: NonNullable<ResolvedPolicySet['landing']>,
+  prNumber: number,
+  workItem: WorkItem | undefined,
+): GuardVerdict {
+  const cause = `PR #${prNumber} relies on a policy exception that a direct merge cannot re-check at write time.`;
+  if (workItem === undefined) {
+    return landingBlock(
+      rule,
+      `${cause} Run svega task status from the original workspace to locate the reviewed task. `
+        + 'If it cannot be found, run a fresh check without the exception.',
+      'svega task status',
+    );
+  }
+  const task = formatTaskDisplayId(workItem.id);
+  const check = `svega task check-merge ${task}`;
+  return landingBlock(rule, `${cause} Use ${check}, then svega task merge ${task}.`, check);
+}
+
 function findVerdictForPr(
   ledger: readonly VerdictRecord[],
   prNumber: number,
@@ -281,6 +300,9 @@ async function evaluatePrMerge(
   });
 
   if (impact.action === 'merge') {
+    const excepted = verdictRecord?.exception !== undefined
+      || (workItem !== undefined && 'gate' in workItem && workItem.gate.exception !== undefined);
+    if (excepted) return exceptionLandingBlock(rule, pr.number, workItem);
     if (input.verifyTestBudget !== undefined && verdictRecord !== undefined) {
       const budgetVerdict = await input.verifyTestBudget({
         baseSha,
@@ -428,7 +450,7 @@ async function evaluatePush(
       detectGateLoosening(repoRoot, baseSha, sourceSha, { verifiedCommits: true }),
     ]);
 
-    const candidates = ledger.filter((record) => record.patchId === patchId);
+    const candidates = ledger.filter((record) => record.patchId === patchId && record.exception === undefined);
     const matchingRecord = candidates.find((record) => {
       if (record.decision !== 'pass' && record.decision !== 'pass-notes') return false;
       const requireCountersign = gateLoosening.length > 0 || record.gateLoosening.length > 0;
