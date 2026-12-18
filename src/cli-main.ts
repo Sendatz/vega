@@ -133,6 +133,9 @@ import { formatScoutReportText, runScout } from './runners/scout.js';
 import type { ScoutLens, ScoutSuggestion } from './runners/scout.js';
 import { readTrackerTickets } from './runners/tracker-tickets.js';
 import { runTerraformStaticChecks } from './runners/terraform.js';
+import { runArchitectureAudit } from './runners/architecture.js';
+import { formatArchitectureAuditText } from './core/architecture-audit-text.js';
+import { parseArchitecturePolicy } from './core/architecture-policy.js';
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
@@ -282,6 +285,12 @@ const commands = {
     summary: 'Run static checks on the current changes.',
     group: 'checks',
     primary: true,
+  },
+  'audit-architecture': {
+    usage: '--policy <json-file> --base <rev> [--head <rev>]',
+    options: { policy: option, base: option, head: option },
+    summary: 'Audit architecture rules between two committed revisions.',
+    group: 'checks',
   },
   pack: {
     usage: 'list | generate [--apply] [--include <id,...>] [--exclude <id,...>] [--id <rule-set-id>] [--no-baseline] [--skip-history] [--model-hints]\n'
@@ -2701,6 +2710,30 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
 
 async function gate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
   return (await runGate(args, cwd, base, full, files, policyPreset, approvalRoot)).report;
+}
+
+async function auditArchitecture(args: Invocation): Promise<number> {
+  if (args.positionals.length > 0) throw new Error(`Unexpected argument: ${args.positionals[0]}`);
+  const policyPath = args.value('policy');
+  const baseSha = args.value('base');
+  const headSha = args.value('head');
+  if (policyPath === undefined) throw new Error('--policy is required');
+  if (baseSha === undefined) throw new Error('--base is required');
+  if (policyPath === '') throw new Error('--policy must not be empty');
+  if (baseSha === '') throw new Error('--base must not be empty');
+  if (headSha === '') throw new Error('--head must not be empty');
+  const resolvedPolicyPath = resolve(args.cwd, policyPath);
+  let policyInput: unknown;
+  try {
+    policyInput = JSON.parse(await readFile(resolvedPolicyPath, 'utf8'));
+  } catch (error) {
+    throw new Error(`Cannot read architecture policy ${resolvedPolicyPath}: ${error instanceof SyntaxError ? 'invalid JSON' : 'read failed'}`);
+  }
+  const policy = parseArchitecturePolicy(policyInput);
+  const repoRoot = await gitWorktreeRoot(args.cwd);
+  const report = await runArchitectureAudit({ repoRoot, baseSha, headSha: headSha ?? 'HEAD', policy });
+  args.print(report, formatArchitectureAuditText(report));
+  return report.blocking.length === 0 ? 0 : 1;
 }
 
 async function check(args: Invocation, full = args.flag('full')): Promise<number> {
@@ -7448,6 +7481,7 @@ async function runCommand(command: CanonicalCommand, args: Invocation, invokedAs
     case 'pack': return pack(args, invokedAs === 'evolve' ? 'find-recurring-issues' : 'list');
     case 'context': return context(args);
     case 'check': return check(args, invokedAs === 'nightly-audit');
+    case 'audit-architecture': return auditArchitecture(args);
     case 'job-run': return mission(args);
     case 'test': return runTests(args);
     case 'test-ui': return verify(args);
@@ -7639,6 +7673,14 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       for (const name of singleUse.names) {
         if (!singleUse.owners.includes(action)) delete options[name];
         else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
+          throw new Error(`--${name} may be given only once`);
+        }
+      }
+    }
+    if (canonical === 'audit-architecture') {
+      const { tokens } = parseArgs({ args: parsed.options, options, strict: false, tokens: true });
+      for (const name of ['policy', 'base', 'head']) {
+        if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
           throw new Error(`--${name} may be given only once`);
         }
       }
