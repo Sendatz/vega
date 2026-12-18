@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -156,6 +156,17 @@ test('fails with BUDGET EXCEEDED when a new test file overruns SVEGA_NEW_TEST_BU
       SVEGA_DISABLE_TEST_BUDGET: '1',
     });
     assert.equal(disabled.status, 0, `${disabled.stdout}\n${disabled.stderr}`);
+    const ci = runRunner(workspace, isolatedCache, ['--workers=2'], { CI: '1', SVEGA_NEW_TEST_BUDGET_MS: '10' });
+    assert.notEqual(ci.status, 0);
+    assert.match(ci.stderr, /BUDGET EXCEEDED dist\/slow-new\.test\.js: \d+ms > 10ms/);
+    const ciDisabled = runRunner(workspace, isolatedCache, ['--workers=2'], {
+      CI: '1',
+      SVEGA_NEW_TEST_BUDGET_MS: '10',
+      SVEGA_DISABLE_TEST_BUDGET: '1',
+    });
+    assert.equal(ciDisabled.status, 0, `${ciDisabled.stdout}\n${ciDisabled.stderr}`);
+    const runnerSource = await readFile(runnerScript, 'utf8');
+    assert.doesNotMatch(runnerSource, /darwin/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
