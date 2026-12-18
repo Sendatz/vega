@@ -115,7 +115,7 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir, gateScopeReview, withScopeReview } from './core/work.js';
-import type { WorkVerdictInput } from './core/work.js';
+import type { GateOutcome, WorkVerdictInput } from './core/work.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { loadDispatch, updateDispatch } from './core/dispatch-store.js';
@@ -4427,6 +4427,29 @@ function assertRedeclarable(item: WorkItem, identity: ReturnType<typeof declared
   throw new Error(`Pass --harness and --model only while ${displayId} is in progress, not in stage ${item.stage}.`);
 }
 
+class WorktreeSnapshotError extends Error {}
+
+async function assertBoundWorktreeIdentity(worktreeRoot: string, branch: string, headSha: string, displayId: string): Promise<void> {
+  let branchRef: string;
+  try {
+    branchRef = await execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']);
+  } catch {
+    throw new WorktreeSnapshotError(`Could not verify the bound worktree branch for ${displayId} during the gate.`);
+  }
+  if (branchRef.trimEnd() !== `refs/heads/${branch}`) {
+    throw new WorktreeSnapshotError(`Bound worktree for ${displayId} changed branches during the gate; expected ${branch}.`);
+  }
+  let currentHead: string;
+  try {
+    currentHead = await resolveCommit(worktreeRoot, 'HEAD');
+  } catch {
+    throw new WorktreeSnapshotError(`Could not verify the bound worktree HEAD for ${displayId} during the gate.`);
+  }
+  if (currentHead !== headSha) {
+    throw new WorktreeSnapshotError(`Bound worktree for ${displayId} changed HEAD during the gate.`);
+  }
+}
+
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const identity = declaredRetryIdentity(args);
@@ -4560,25 +4583,44 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         };
 
     let gateReport: GateReport | undefined;
-    let outcome = await runWorkGate({
-      item: claimed,
-      headSha,
-      baseSha: gateBaseSha,
-      ...(recordedBaseIsAncestor === undefined ? {} : { recordedBaseIsAncestor }),
-      policyHash,
-      authPolicy: verdictAuthPolicy(args.env),
-      snapshot: () => snapshotTreeSha(worktreeRoot, join(scratchRoot, 'snapshot')),
-      check: async () => {
-        const result = await runGate(args, worktreeRoot, gateBaseSha);
-        gateReport = result.report;
-        return { ...result.report, changedFiles: result.changedFiles };
-      },
-      ...(testMode === undefined ? {} : {
-        testModeName: testMode,
-        test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
-      }),
-      ...(rerunRepro === undefined ? {} : { rerunRepro }),
-    });
+    let outcome: GateOutcome;
+    try {
+      outcome = await runWorkGate({
+        item: claimed,
+        headSha,
+        baseSha: gateBaseSha,
+        ...(recordedBaseIsAncestor === undefined ? {} : { recordedBaseIsAncestor }),
+        policyHash,
+        authPolicy: verdictAuthPolicy(args.env),
+        snapshot: async () => {
+          try {
+            await assertBoundWorktreeIdentity(worktreeRoot, claimed.binding.branch, headSha, displayId);
+            return await snapshotTreeSha(worktreeRoot, join(scratchRoot, 'snapshot'));
+          } catch (error) {
+            if (error instanceof WorktreeSnapshotError) throw error;
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new WorktreeSnapshotError(`Could not snapshot the bound worktree for ${displayId} during the gate: ${detail}`);
+          }
+        },
+        check: async () => {
+          const result = await runGate(args, worktreeRoot, gateBaseSha);
+          gateReport = result.report;
+          return { ...result.report, changedFiles: result.changedFiles };
+        },
+        ...(testMode === undefined ? {} : {
+          testModeName: testMode,
+          test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
+        }),
+        ...(rerunRepro === undefined ? {} : { rerunRepro }),
+      });
+    } catch (error) {
+      if (!(error instanceof WorktreeSnapshotError)) throw error;
+      outcome = {
+        passed: false,
+        failure: { headSha, failing: [error.message], ranAt: new Date().toISOString() },
+        reason: error.message,
+      };
+    }
 
     let scopeReview: ReturnType<typeof evaluateScopeReviewTrigger> | undefined;
     if (outcome.passed) {
