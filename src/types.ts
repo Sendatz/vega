@@ -1240,6 +1240,7 @@ export interface WorkEvent {
   readonly cause: 'add' | 'repro' | 'gate' | 'verdict' | 'land' | 'stop' | 'observed' | 'exception';
   readonly note?: string;
   readonly implementation?: WorkImplementation;
+  readonly rejectedChange?: RejectedChange;
   readonly scopeDecision?: {
     readonly target: {
       readonly taskId: string;
