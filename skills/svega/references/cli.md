@@ -40,6 +40,46 @@
 
 `svega task add` (alias `svega work add`) records the identity you supply, separately from `--owner`, for example `--harness claude --model claude-sonnet-5-5` (not a default). Use the full model ID actually used: the family alias `sonnet` and the tool name `codex` are rejected. `--model` alone is valid, `--harness` requires `--model`, and each may be given once. When unknown, omit both; never infer them from the owner, an alias, or today's default. This is not proof of which model ran, and labels on existing tasks remain unverified.
 
+When a different implementer takes over, pass both `--harness` and `--model` on that attempt. Use the task ID and the pair you know:
+
+```sh
+svega task run-checks task-1 --harness claude --model claude-opus-5-5
+```
+
+Both options are accepted only while the task is in progress. The new pair replaces the stored one and is recorded on that attempt, whether checks pass or fail. Earlier history entries do not change, and a later review records the new pair. Omit both options to keep the stored pair, which the attempt is then recorded under. Never guess a pair for an implementer you cannot identify.
+
+To compare what you observed about one worker with the pair stored on a task, write an observation file:
+
+```json
+{
+  "harness": "claude",
+  "workerId": "worker-1",
+  "worktree": "/path/to/task-worktree",
+  "display": "Sonnet 5.5",
+  "catalog": [
+    { "id": "claude-sonnet-5-5", "resolvedModel": "claude-sonnet-5-5", "label": "Sonnet 5.5" }
+  ]
+}
+```
+
+The operands are the task ID, the worker ID, and the file path, in that order:
+
+```sh
+svega task check-worker task-1 worker-1 observation.json
+```
+
+The example matches a task that stores `claude` and `claude-sonnet-5-5` with that worktree. Add `--json` for structured output.
+
+- `harness` must equal the task's stored harness, and `workerId` must equal the worker ID operand. Vega does not store worker IDs, so this does not tie the worker to the task.
+- `worktree` must be the same string as the task's `binding.worktreeRoot`, shown by `svega task status --json`.
+- `catalog` lists models with non-empty `id`, `resolvedModel`, and `label` strings. Exactly one entry has the stored model as its `id`, and its `resolvedModel` is that same ID. An alias that resolves elsewhere does not match.
+- `display` must equal that entry's `label`, and no entry for another resolved model may share the label.
+- The file must be JSON without duplicate keys or numbers that lose precision.
+
+A match exits 0. A mismatch exits 1 and prints `unverified:` with one reason: `request` (the task lacks a harness and full model ID, or an ID is blank), `binding` (`harness`, `workerId`, or `worktree` differs, or `display` or `catalog` is missing), `catalog`, or `display`. Usage errors, unknown tasks, and unreadable or invalid files also exit 1, with an error instead of a result.
+
+The command changes no task or history. It reads only the task record and your file. It does not collect the observation or contact a coding tool, so a match shows that the file agrees with the task, not which model is running.
+
 ## Planning waves
 
 Pass a JSON array on stdin. Each task needs `ownedPaths` as an array of strings. `dependsOn` is optional and sets task order. `features` and `resources` are optional labels. Shared paths, features, or resources put tasks in separate waves. Dependencies set order even when paths do not overlap. Planning does not launch workers.
