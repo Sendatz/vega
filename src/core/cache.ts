@@ -110,13 +110,18 @@ export function resolveCachePaths(stack: StackId, worktreeId: string, env?: Node
   };
 }
 
-export function copyDirSync(sourceDir: string, destinationDir: string): void {
+export function copyDirSync(
+  sourceDir: string,
+  destinationDir: string,
+  insideGitDir = /(?:^|[/\\])\.git(?:[/\\]|$)/.test(sourceDir),
+): void {
   mkdirSync(destinationDir, { recursive: true });
   for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    if (insideGitDir && entry.name.endsWith('.lock')) continue;
     const srcPath = join(sourceDir, entry.name);
     const destPath = join(destinationDir, entry.name);
     if (entry.isDirectory()) {
-      copyDirSync(srcPath, destPath);
+      copyDirSync(srcPath, destPath, insideGitDir || entry.name === '.git');
     } else if (entry.isSymbolicLink()) {
       const target = readlinkSync(srcPath);
       try {
@@ -148,14 +153,15 @@ function indexTemplateTree(rootDir: string): CachedTemplateTree {
   const leafDirs: string[] = [];
   const files: string[] = [];
   const symlinks: (readonly [string, string])[] = [];
-  const walk = (dir: string, relPrefix: string): boolean => {
+  const walk = (dir: string, relPrefix: string, insideGitDir: boolean): boolean => {
     let hasChildDir = false;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (insideGitDir && entry.name.endsWith('.lock')) continue;
       const rel = relPrefix === '' ? entry.name : join(relPrefix, entry.name);
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         hasChildDir = true;
-        walk(full, rel);
+        walk(full, rel, insideGitDir || entry.name === '.git');
       } else if (entry.isSymbolicLink()) {
         symlinks.push([rel, readlinkSync(full)]);
       } else if (entry.isFile()) {
@@ -165,7 +171,7 @@ function indexTemplateTree(rootDir: string): CachedTemplateTree {
     if (!hasChildDir && relPrefix !== '') leafDirs.push(relPrefix);
     return hasChildDir;
   };
-  walk(rootDir, '');
+  walk(rootDir, '', /(?:^|[/\\])\.git(?:[/\\]|$)/.test(rootDir));
   return { leafDirs, files, symlinks };
 }
 
