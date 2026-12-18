@@ -600,6 +600,7 @@ export interface TestRunOptions {
   readonly packageManager?: PackageManager;
   readonly spec?: TestModeSpec;
   readonly packDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 export interface TestRunResult {
@@ -641,6 +642,7 @@ export interface StaticCheckOptions {
   readonly svegaRoot: string;
   readonly targetFiles?: readonly string[];
   readonly policy?: ResolvedPolicySet;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 export type VerdictDecision = 'pass' | 'pass-notes' | 'fail';

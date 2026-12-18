@@ -1,11 +1,22 @@
 import { join } from 'node:path';
-import { execGit } from './core/git.js';
+import { execGit, tryDiffLooseRawEntries, tryDiffLooseTreeNumstat } from './core/git.js';
 import { assessLandingRiskFromDiff, type LandingDiffFile } from './core/landing.js';
 import { matchesProtectedPath } from './core/policy-pack.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 import type { GateLooseningFinding, ResolvedPolicySet } from './types.js';
 
 async function collectLandingDiffStats(worktreeRoot: string, baseSha: string, headSha: string) {
+  const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, baseSha, headSha);
+  if (fastRaw !== undefined && (!fastRaw.some((e) => e.status === 'D') || !fastRaw.some((e) => e.status === 'A'))) {
+    const fastNumstat = await tryDiffLooseTreeNumstat(worktreeRoot, baseSha, headSha);
+    if (fastNumstat !== undefined) {
+      const fastFiles: LandingDiffFile[] = fastRaw.map((entry) => ({
+        path: entry.path,
+        status: entry.status === 'A' ? 'added' : entry.status === 'D' ? 'deleted' : 'modified',
+      }));
+      return { files: fastFiles, addedLines: fastNumstat.addedLines, deletedLines: fastNumstat.deletedLines };
+    }
+  }
   const [nameStatus, numstat] = await Promise.all([
     execGit(worktreeRoot, ['diff', '--name-status', '-z', '-M', `${baseSha}..${headSha}`]),
     execGit(worktreeRoot, ['diff', '--numstat', '-z', '-M', `${baseSha}..${headSha}`]),

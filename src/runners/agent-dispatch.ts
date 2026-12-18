@@ -5,7 +5,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { buildHarnessCommand, resolveCommandLaunch, routeJobs } from '../core/agent-router.js';
 import type { AgentJobSpec, AgentRoutingConfig, HarnessCommandSpec, ResolvedAgentAssignment, RoutingOverrides } from '../core/agent-router.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit, gitWorktreeRoot } from '../core/git.js';
+import {
+  execGit, gitWorktreeRoot, tryAddLinkedWorktreeInProcess, tryListWorktreeRecordsFast,
+  tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit,
+} from '../core/git.js';
+import { ambientEnv } from '../core/signing-env.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 
@@ -121,7 +125,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const executeCommand: CommandExecutor = ({ command, args, cwd, stdin }) => new Promise((resolveResult) => {
-  const env = withoutReceiptSigningKeys(process.env);
+  const env = withoutReceiptSigningKeys(ambientEnv());
   const launch = resolveCommandLaunch(command, args, env, cwd);
   const options = { cwd, env, timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024,
     windowsVerbatimArguments: launch.windowsVerbatimArguments ?? false };
@@ -170,7 +174,11 @@ async function runAssignment(
     const sourceCwd = await realpath(resolve(repoRoot, job.cwd ?? '.'));
     if (!isWithin(sourceCwd, repoRoot)) throw new Error(`Job ${job.id} cwd is outside the repository`);
     if (branchName !== undefined) {
-      await mutateWorktrees(() => execGit(repoRoot, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-b', branchName, worktreePath, baseSha]));
+      await mutateWorktrees(async () => {
+        if (!await tryAddLinkedWorktreeInProcess(repoRoot, worktreePath, branchName, baseSha)) {
+          await execGit(repoRoot, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-b', branchName, worktreePath, baseSha]);
+        }
+      });
       created = true;
     }
     const cwd = await realpath(join(worktreePath, relative(repoRoot, sourceCwd)));
@@ -211,8 +219,14 @@ async function runAssignment(
         }
       }
       await mutateWorktrees(async () => {
-        await execGit(repoRoot, ['worktree', 'remove', '--force', '--', worktreePath]);
-        if (!branchRetained) await execGit(repoRoot, ['branch', '-D', '--', branchName]);
+        const fastRemoved = await tryRemoveLinkedWorktreeInProcess(repoRoot, worktreePath, {
+          force: true,
+          ...(!branchRetained ? { forceDeleteBranch: branchName } : {}),
+        });
+        if (!fastRemoved) {
+          await execGit(repoRoot, ['worktree', 'remove', '--force', '--', worktreePath]);
+          if (!branchRetained) await execGit(repoRoot, ['branch', '-D', '--', branchName]);
+        }
       });
     } catch (cause) {
       status = 'error';
@@ -233,12 +247,18 @@ export async function dispatchAgentJobs(options: DispatchAgentJobsOptions): Prom
   }
   const assignments = routeJobs(routing, jobs, routingOverrides);
   const repoRoot = await realpath(await gitWorktreeRoot(options.repoRoot));
-  const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
+  const fastBase = await tryResolveLooseCommit(repoRoot, baseRef);
+  const baseSha = typeof fastBase === 'string'
+    ? fastBase
+    : (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
   const worktreeDirectory = isolateWorktrees
     ? await canonicalPath(resolve(options.cacheRoot ?? resolveCacheRoot(), 'worktrees', 'dispatch')) : undefined;
   if (worktreeDirectory !== undefined) {
-    const registered = await execGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
-    const paths = registered.split('\0').filter((item) => item.startsWith('worktree ')).map((item) => item.slice(9));
+    const fastRecords = await tryListWorktreeRecordsFast(repoRoot);
+    const paths = fastRecords !== undefined
+      ? fastRecords.map((r) => r.worktreePath)
+      : (await execGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']))
+          .split('\0').filter((item) => item.startsWith('worktree ')).map((item) => item.slice(9));
     if (paths.some((path) => isWithin(worktreeDirectory, path))) throw new Error('Dispatch cache must be outside the repository worktrees');
     await ensureDir(worktreeDirectory);
   }

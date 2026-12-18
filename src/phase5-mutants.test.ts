@@ -1,6 +1,7 @@
 import { missionTestBinary } from './mission-exercise.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFile, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -38,24 +39,12 @@ async function fixture(t: TestContext) {
     NODE_TEST_CONTEXT: undefined, SVEGA_CACHE_DIR: cache, SVEGA_PSTACK: undefined,
   };
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
-  git('init', '--quiet');
-  git('config', 'user.name', 'Vega Fixture');
-  git('config', 'user.email', 'fixture@example.test');
-  git('commit', '--quiet', '--allow-empty', '-m', 'Initial commit');
+  initCommittedGitRepo(repo, {}, 'Initial commit');
 
   async function run(args: readonly string[], code = 0, overrides: NodeJS.ProcessEnv = {}) {
-    return new Promise<string>((resolve, reject) => {
-      execFile(process.execPath, [cli, ...args], { cwd: repo, env: { ...env, ...overrides }, timeout: 30_000 },
-        (error, stdout, stderr) => {
-          const actual = error === null ? 0 : error.code;
-          try {
-            assert.equal(actual, code, `${args.join(' ')}\n${stderr}\n${stdout}`);
-            resolve(stdout);
-          } catch (failure) {
-            reject(failure);
-          }
-        });
-    });
+    const result = await runCliInProcess(args, { cwd: repo, env: { ...env, ...overrides }, timeoutMs: 30_000 });
+    assert.equal(result.status, code, `${args.join(' ')}\n${result.stderr}\n${result.stdout}`);
+    return result.stdout;
   }
 
   async function json(args: readonly string[], code = 0, overrides?: NodeJS.ProcessEnv) {

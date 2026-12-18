@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 const mergeSha = 'a'.repeat(40);
 const merged = { state: 'MERGED', mergeCommit: { oid: mergeSha }, baseRefName: 'main', changedFiles: 3 };
 const passed = { name: 'build', status: 'completed', conclusion: 'success' };
@@ -24,6 +20,70 @@ interface SetupOptions {
   readonly repoError?: string;
 }
 
+let sharedWatchGhShim: string | undefined;
+
+function ensureSharedWatchGhShim(): string {
+  if (sharedWatchGhShim === undefined) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'svega-watch-gh-tpl-')));
+    process.once('exit', () => {
+      try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    });
+    const shim = join(dir, 'gh');
+    writeFileSync(shim, `#!/bin/sh
+set -eu
+dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+awk '
+function esc(s) {
+  gsub(/\\\\/, "\\\\\\\\", s); gsub(/"/, "\\\\\\"", s); gsub(/\\r/, "\\\\r", s); gsub(/\\n/, "\\\\n", s); gsub(/\\t/, "\\\\t", s);
+  return "\\"" s "\\"";
+}
+BEGIN {
+  printf "["
+  for (i = 1; i < ARGC; i++) printf "%s%s", (i > 1 ? "," : ""), esc(ARGV[i])
+  printf "]\\n"
+  exit 0
+}' "$@" >> "$dir/../gh.log"
+if [ "\${1-}" = pr ]; then
+  if [ -f "$dir/pr.err" ]; then cat "$dir/pr.err" >&2; exit 1; fi
+  cat "$dir/pr.out"
+  exit 0
+fi
+if [ "\${1-}" = repo ]; then
+  if [ -f "$dir/repo.err" ]; then cat "$dir/repo.err" >&2; exit 1; fi
+  cat "$dir/repo.out"
+  exit 0
+fi
+if [ "\${1-}" = api ]; then
+  has_commits=0; has_jobs=0; has_ann=0; is_proj=0; prev_jq=0
+  for a in "$@"; do
+    if [ "$prev_jq" = 1 ]; then
+      [ "$a" = '${projection}' ] && is_proj=1
+      prev_jq=0
+    fi
+    [ "$a" = --jq ] && prev_jq=1
+    case "$a" in
+      */commits/*) has_commits=1 ;;
+      */actions/jobs/*) has_jobs=1 ;;
+      */annotations\?*) has_ann=1 ;;
+    esac
+  done
+  if [ "$has_commits" = 1 ]; then
+    if [ -f "$dir/api.err" ]; then cat "$dir/api.err" >&2; exit 1; fi
+    if [ "$is_proj" = 1 ]; then cat "$dir/commits.proj.out"; else cat "$dir/commits.raw.out"; fi
+    exit 0
+  fi
+  if [ "$has_jobs" = 1 ]; then cat "$dir/job.out"; exit 0; fi
+  if [ "$has_ann" = 1 ]; then cat "$dir/ann.out"; exit 0; fi
+fi
+printf 'unexpected gh call' >&2
+exit 1
+`);
+    chmodSync(shim, 0o755);
+    sharedWatchGhShim = shim;
+  }
+  return sharedWatchGhShim;
+}
+
 function setup(t: test.TestContext, pr: object, pages: readonly (readonly object[])[], options: SetupOptions = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-watch-post-merge-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -35,37 +95,39 @@ function setup(t: test.TestContext, pr: object, pages: readonly (readonly object
   const annotations = options.annotations ?? [];
   const totalCount = options.totalCount ?? pages.reduce((total, page) => total + page.length, 0);
   for (const dir of [repo, home, bin]) mkdirSync(dir);
-  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
-  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
-const args = process.argv.slice(2);
-const fs = require('node:fs');
-fs.appendFileSync(${JSON.stringify(ghLog)}, JSON.stringify(args) + '\\n');
-const fail = (body) => { process.stderr.write(body); process.exit(1); };
-if (args[0] === 'pr') ${options.prError === undefined
-    ? `process.stdout.write(${JSON.stringify(JSON.stringify(pr))});`
-    : `fail(${JSON.stringify(options.prError)});`}
-else if (args[0] === 'repo') ${options.repoError === undefined
-    ? "process.stdout.write(JSON.stringify({ nameWithOwner: 'owner/repo' }));"
-    : `fail(${JSON.stringify(options.repoError)});`}
-else if (args[0] === 'api' && args.some((part) => part.includes('/commits/'))) {
-  ${options.apiError === undefined ? '' : `fail(${JSON.stringify(options.apiError)});`}
-  const projected = args[args.indexOf('--jq') + 1] === ${JSON.stringify(projection)};
-  const pages = ${JSON.stringify(pages)};
-  let id = 1;
+  initEmptyMainGitRepo(repo);
+  if (options.prError !== undefined) writeFileSync(join(bin, 'pr.err'), options.prError);
+  else writeFileSync(join(bin, 'pr.out'), JSON.stringify(pr));
+  if (options.repoError !== undefined) writeFileSync(join(bin, 'repo.err'), options.repoError);
+  else writeFileSync(join(bin, 'repo.out'), JSON.stringify({ nameWithOwner: 'owner/repo' }));
+  if (options.apiError !== undefined) writeFileSync(join(bin, 'api.err'), options.apiError);
+  let nextId = 1;
+  const projLines: string[] = [];
+  const rawLines: string[] = [];
   for (const page of pages) {
-    const checkRuns = page.map((run) => ({
-      id: run.id ?? id++, head_sha: run.head_sha ?? ${JSON.stringify(mergeSha)}, name: run.name,
-      status: run.status, conclusion: run.conclusion, details_url: run.details_url ?? null,
-    }));
-    const output = projected ? { total_count: ${totalCount}, check_runs: checkRuns } : page;
-    process.stdout.write(JSON.stringify(output) + '\\n');
+    const checkRuns = page.map((item) => {
+      const rec = item as Record<string, unknown>;
+      return {
+        id: rec.id ?? nextId++,
+        head_sha: rec.head_sha ?? mergeSha,
+        name: rec.name,
+        status: rec.status,
+        conclusion: rec.conclusion,
+        details_url: rec.details_url ?? null,
+      };
+    });
+    projLines.push(JSON.stringify({ total_count: totalCount, check_runs: checkRuns }) + '\n');
+    rawLines.push(JSON.stringify(page) + '\n');
   }
-} else if (args[0] === 'api' && args.some((part) => part.includes('/actions/jobs/'))) {
-  process.stdout.write(JSON.stringify(${JSON.stringify(job)}));
-} else if (args[0] === 'api' && args.some((part) => part.includes('/annotations?'))) {
-  process.stdout.write(JSON.stringify(${JSON.stringify(annotations)}));
-} else fail('unexpected gh call');
-`, { mode: 0o755 });
+  writeFileSync(join(bin, 'commits.proj.out'), projLines.join(''));
+  writeFileSync(join(bin, 'commits.raw.out'), rawLines.join(''));
+  writeFileSync(join(bin, 'job.out'), JSON.stringify(job));
+  writeFileSync(join(bin, 'ann.out'), JSON.stringify(annotations));
+  if (process.platform !== 'win32') {
+    symlinkSync(ensureSharedWatchGhShim(), join(bin, 'gh'));
+  } else {
+    writeFileSync(join(bin, 'gh'), '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+  }
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -77,16 +139,10 @@ else if (args[0] === 'api' && args.some((part) => part.includes('/commits/'))) {
   };
   const assertReadOnly = () => assert.equal(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: repo, encoding: 'utf8' }), '');
   const run = async (...args: string[]) => {
-    let result: { readonly code: number | string; readonly stdout: string; readonly stderr: string };
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        process.execPath, [cli, '--cwd', repo, '--home', home, 'pr', 'watch-post-merge', ...args], { cwd: repo, env, timeout: 60_000 },
-      );
-      result = { code: 0, stdout, stderr };
-    } catch (error) {
-      const failed = error as { code?: number; stdout?: string; stderr?: string };
-      result = { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
-    }
+    const result = await runCliInProcess(
+      ['--cwd', repo, '--home', home, 'pr', 'watch-post-merge', ...args],
+      { cwd: repo, env, timeoutMs: 60_000 },
+    );
     assertReadOnly();
     return result;
   };

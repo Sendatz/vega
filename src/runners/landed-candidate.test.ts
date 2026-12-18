@@ -3,11 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { after, before, test, type TestContext } from 'node:test';
+import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { withLandedCandidate } from './landed-candidate.js';
 
+describe('landed candidate', () => {
 const inherited = process.env;
 before(() => {
   process.env = {
@@ -159,4 +160,5 @@ test('uses the literal first parent of a grafted SHA-256 merge and rejects its 4
   assert.equal(git(repoRoot, 'rev-parse', 'HEAD^1'), feature);
   const base = await withLandedCandidate({ repoRoot, cacheRoot, mergeCommitSha }, async (candidate) => candidate.baseSha);
   assert.equal(base, parent);
+});
 });

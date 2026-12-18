@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from 'node:fs';
-import { readFile, realpath } from 'node:fs/promises';
+import { readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectHarnessStatuses } from '../adapters/harness-installer.js';
 import { detectOrchestrators } from '../adapters/orchestrators.js';
@@ -24,9 +24,10 @@ import type {
 } from '../types.js';
 import { readJsonIfExists, resolveCachePaths } from './cache.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
-import { execGit, gitPrimaryRepoRoot, gitWorktreeRoot } from './git.js';
+import { execGit, gitPrimaryRepoRoot, gitWorktreeRoot, readRemoteOriginUrlFast, resolveLocalGitDirs, tryListWorktreeFilesFast, tryResolveLooseCommit } from './git.js';
 import { listStaleLocks } from './lock.js';
 import { discoverModelCatalog } from './model-catalog.js';
+import { ambientEnv } from './signing-env.js';
 import {
   buildBootstrapManifest,
   isExclusiveRepoBinding,
@@ -176,7 +177,30 @@ function isPathInsideRoot(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-async function listWorktreeRoots(root: string): Promise<readonly string[]> {
+export async function listWorktreeRoots(root: string): Promise<readonly string[]> {
+  const dirs = await resolveLocalGitDirs(root);
+  if (dirs !== undefined && basename(dirs.commonDir) === '.git') {
+    const primaryRoot = dirname(dirs.commonDir);
+    if (statSync(join(primaryRoot, '.git'), { throwIfNoEntry: false })?.isDirectory()) {
+      const candidates = new Set<string>([root, primaryRoot]);
+      const wtBase = join(dirs.commonDir, 'worktrees');
+      if (!statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
+        return Promise.all([...candidates].map((path) => prospectivePath(resolve(path))));
+      }
+      try {
+        const entries = await readdir(wtBase, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const entryDir = join(wtBase, entry.name);
+          const gitdirText = await readFile(join(entryDir, 'gitdir'), 'utf8');
+          const wtDotGit = resolve(entryDir, gitdirText.replace(/\r?\n$/, ''));
+          candidates.add(basename(wtDotGit) === '.git' ? dirname(wtDotGit) : wtDotGit);
+        }
+        return Promise.all([...candidates].map((path) => prospectivePath(resolve(path))));
+      } catch {
+      }
+    }
+  }
   const registered = await execGit(root, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
   const worktrees = new Set([root, ...registered.split('\0').filter((row) => row.startsWith('worktree '))
     .map((row) => row.slice('worktree '.length))]);
@@ -190,9 +214,8 @@ export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolea
   return wt !== undefined;
 }
 
-export async function assertOutsideWorktree(root: string, ...paths: readonly string[]): Promise<void> {
+export async function assertOutsideResolvedWorktrees(roots: readonly string[], ...paths: readonly string[]): Promise<void> {
   if (paths.length === 0) return;
-  const roots = await listWorktreeRoots(root);
   for (const path of paths) {
     const resolvedPath = await prospectivePath(resolve(path));
     if (roots.some((worktree) => isPathInsideRoot(worktree, resolvedPath))) {
@@ -201,9 +224,15 @@ export async function assertOutsideWorktree(root: string, ...paths: readonly str
   }
 }
 
+export async function assertOutsideWorktree(root: string, ...paths: readonly string[]): Promise<void> {
+  if (paths.length === 0) return;
+  const roots = await listWorktreeRoots(root);
+  await assertOutsideResolvedWorktrees(roots, ...paths);
+}
+
 export async function inspectUpgradeState(options: InspectUpgradeOptions): Promise<UpgradeInspectionState> {
   const cwd = resolve(options.cwd ?? process.cwd());
-  const env = environmentForHome(options.homeDir, options.env ?? process.env);
+  const env = environmentForHome(options.homeDir, options.env ?? ambientEnv());
   const homeDir = options.homeDir ?? env.HOME ?? homedir();
   const svegaRoot = options.svegaRoot ?? fileURLToPath(new URL('../../', import.meta.url));
   const configDir = defaultSvegaConfigDir(options.homeDir ?? (env.XDG_CONFIG_HOME ? undefined : homeDir), env);
@@ -217,7 +246,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
   const [global, overlay, remoteUrl, pkgRaw] = await Promise.all([
     loadSvegaConfig(configPath),
     worktree === undefined ? undefined : readRepoOverlayConfig(worktree).catch(() => undefined),
-    worktree === undefined ? '' : execGit(worktree, ['config', '--get', 'remote.origin.url']).then((url) => url.trim()).catch(() => ''),
+    worktree === undefined ? '' : readRemoteOriginUrlFast(worktree, homeDir, env),
     worktree === undefined ? undefined : readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined),
   ]);
   try {
@@ -281,8 +310,9 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     if (cachedMatchFiles !== undefined) return cachedMatchFiles;
     cachedMatchFiles = worktree === undefined
       ? []
-      : (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => ''))
-        .split('\0').filter(Boolean);
+      : (await tryListWorktreeFilesFast(worktree, 'cached-and-others'))
+        ?? (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => ''))
+          .split('\0').filter(Boolean);
     return cachedMatchFiles;
   };
 
@@ -617,7 +647,7 @@ async function inspectRepoHygiene(worktreeRoot: string): Promise<DoctorCheck> {
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const cwd = resolve(options.cwd ?? process.cwd());
-  const env = environmentForHome(options.homeDir, options.env ?? process.env);
+  const env = environmentForHome(options.homeDir, options.env ?? ambientEnv());
   const homeDir = options.homeDir ?? env.HOME ?? homedir();
   const svegaRoot = options.svegaRoot ?? fileURLToPath(new URL('../../', import.meta.url));
   const currentVersion = options.currentVersion ?? resolvePackageVersion(svegaRoot);
@@ -630,7 +660,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const overlay = worktree === undefined ? undefined : await readRepoOverlayConfig(worktree).catch(() => undefined);
   const [projectConfig, remoteUrl] = await Promise.all([
     loadProjectScopeConfig(join(configDir, 'projects.json')).catch(() => undefined),
-    worktree === undefined ? '' : execGit(worktree, ['config', '--get', 'remote.origin.url']).then((url) => url.trim()).catch(() => ''),
+    worktree === undefined ? '' : readRemoteOriginUrlFast(worktree, homeDir, env),
   ]);
   const scope = matchWorkspaceScope({
     cwd: worktreeRoot, remoteUrl, hasOverlayFile: overlay !== undefined,
@@ -648,7 +678,10 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const baseChecks = await Promise.all([
     check('baseline', async () => {
       if (worktree === undefined) return { status: 'warn', message: 'Run inside a Git worktree to check baseline readiness.' };
-      const sha = await execGit(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim()).catch(() => undefined);
+      const fastHead = await tryResolveLooseCommit(worktree, 'HEAD');
+      const sha = typeof fastHead === 'string'
+        ? fastHead
+        : await execGit(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim()).catch(() => undefined);
       if (sha === undefined) return { status: 'warn', message: 'Create an initial Git commit to establish a baseline.' };
       const path = join(cache.baselineDir, `${sha}.json`);
       const baseline = await loadBaseline(path);
@@ -779,7 +812,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         });
       const needsFiles = resolvedPacks.some((pack) => pack.valid && pack.manifest.match?.files?.length);
       const matchFiles = needsFiles
-        ? (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => '')).split('\0').filter(Boolean)
+        ? (await tryListWorktreeFilesFast(worktree, 'cached-and-others'))
+          ?? (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => '')).split('\0').filter(Boolean)
         : [];
       const identity = repoIdentity({
         root: worktree, remoteUrl, ...(packageName === undefined ? {} : { packageName }),
@@ -910,8 +944,9 @@ async function inspectDoctorModels(params: {
       if (resolved === undefined) continue;
       if (worktree !== undefined && identity !== undefined) {
         if (resolved.manifest.match?.files?.length && matchFiles === undefined) {
-          matchFiles = (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => ''))
-            .split('\0').filter(Boolean);
+          matchFiles = (await tryListWorktreeFilesFast(worktree, 'cached-and-others'))
+            ?? (await execGit(worktree, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).catch(() => ''))
+              .split('\0').filter(Boolean);
         }
         const matchContext = {
           cwd: worktree,

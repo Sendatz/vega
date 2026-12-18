@@ -23,7 +23,10 @@ async function createPackage(target: string): Promise<void> {
   await mkdir(target, { recursive: true });
   await Promise.all([
     cp(join(projectRoot, 'bin'), join(target, 'bin'), { recursive: true }),
-    cp(join(projectRoot, 'dist'), join(target, 'dist'), { recursive: true }),
+    cp(join(projectRoot, 'dist'), join(target, 'dist'), {
+      recursive: true,
+      filter: (src) => !/(?:\.test\.|\.(?:d\.ts|map)$)/i.test(src),
+    }),
     cp(join(projectRoot, 'package.json'), join(target, 'package.json')),
     symlink(join(projectRoot, 'node_modules'), join(target, 'node_modules')),
   ]);

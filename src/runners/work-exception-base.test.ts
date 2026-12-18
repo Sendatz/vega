@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { copyDirSync } from '../core/cache.js';
+import { tryCommitAllLooseSync } from '../core/git.js';
 import { exceptionTargetId } from '../core/task-exception-target.js';
 import { computeDeltaFingerprint, computeGitPatchId, recordVerdict } from '../core/verdict-ledger.js';
 import { appendTaskException } from '../core/work-exception.js';
@@ -15,10 +17,49 @@ const POLICY_HASH = 'e'.repeat(64);
 const UNPROVEN = /comparison base/;
 const auth: VerdictAuthPolicy = { rootSigningKey: 'synthetic-root-key', authorizedRoots: ['root-r'] };
 
+let cachedWorkExcBaseTpl: {
+  readonly repoDir: string;
+  readonly a: string;
+  readonly b: string;
+  readonly c: string;
+  readonly tree: string;
+} | undefined;
+
+function getWorkExcBaseTemplate() {
+  if (cachedWorkExcBaseTpl !== undefined) return cachedWorkExcBaseTpl;
+  const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-exc-base-tpl-')));
+  process.once('exit', () => {
+    try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+  });
+  const repoDir = join(tplRoot, 'repo');
+  const tplEnv = {
+    PATH: process.env.PATH, HOME: tplRoot, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_AUTHOR_NAME: 'ana', GIT_AUTHOR_EMAIL: 'ana@example.invalid',
+    GIT_COMMITTER_NAME: 'ana', GIT_COMMITTER_EMAIL: 'ana@example.invalid',
+  };
+  const g = (...args: string[]) => execFileSync('git', args, { cwd: repoDir, env: tplEnv, encoding: 'utf8' }).trim();
+  const cm = (name: string) => {
+    writeFileSync(join(repoDir, name), `${name}\n`);
+    g('add', name);
+    g('commit', '-qm', name);
+    return g('rev-parse', 'HEAD');
+  };
+  execFileSync('git', ['init', '--template=', '-q', '-b', 'main', repoDir], { env: tplEnv });
+  const a = cm('a');
+  g('checkout', '-qb', 'topic');
+  const b = cm('b.ts');
+  const c = cm('c');
+  const tree = g('rev-parse', `${c}^{tree}`);
+  cachedWorkExcBaseTpl = { repoDir, a, b, c, tree };
+  return cachedWorkExcBaseTpl;
+}
+
 async function scenario(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'svega-exception-base-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo ü');
+  const tpl = getWorkExcBaseTemplate();
+  copyDirSync(tpl.repoDir, repo);
   const env = {
     PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_AUTHOR_NAME: 'ana', GIT_AUTHOR_EMAIL: 'ana@example.invalid',
@@ -27,16 +68,13 @@ async function scenario(t: TestContext) {
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
   const commit = (name: string) => {
     writeFileSync(join(repo, name), `${name}\n`);
+    const fast = tryCommitAllLooseSync(repo, { message: name, authorName: 'ana', authorEmail: 'ana@example.invalid' });
+    if (fast !== undefined) return fast;
     git('add', name);
     git('commit', '-qm', name);
     return git('rev-parse', 'HEAD');
   };
-  execFileSync('git', ['init', '-q', '-b', 'main', repo], { env });
-  const a = commit('a');
-  git('checkout', '-qb', 'topic');
-  const b = commit('b.ts');
-  const c = commit('c');
-  const tree = git('rev-parse', `${c}^{tree}`);
+  const { a, b, c, tree } = tpl;
 
   const now = new Date().toISOString();
   const target: ExceptionTarget = {

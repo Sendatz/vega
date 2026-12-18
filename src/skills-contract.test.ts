@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const project = fileURLToPath(new URL('..', import.meta.url));
 const skillsRoot = join(project, 'skills');
 const routerRoot = join(skillsRoot, 'svega');
@@ -251,15 +249,17 @@ test('skills contract: every svega <command> mention under skills/ is a valid CL
   assert.ok(commands.size > 0, 'Expected at least one svega <command> mention');
 
   for (const command of [...commands].sort()) {
-    await execFileAsync(process.execPath, [cli, command, '--help'], { cwd: project, timeout: 30_000 });
+    const help = await runCliInProcess([command, '--help'], { cwd: project, timeoutMs: 30_000 });
+    assert.equal(help.code, 0, `${command} --help failed: ${help.stderr}`);
   }
 });
 
 test('skills contract: references/cli.md primary table matches svega help --all --json primary commands', async () => {
-  const { stdout } = await execFileAsync(process.execPath, [cli, 'help', '--all', '--json'], {
+  const { code, stdout, stderr } = await runCliInProcess(['help', '--all', '--json'], {
     cwd: project,
-    timeout: 30_000,
+    timeoutMs: 30_000,
   });
+  assert.equal(code, 0, stderr);
   const parsed: unknown = JSON.parse(stdout);
   assert.ok(typeof parsed === 'object' && parsed !== null && 'primary' in parsed && Array.isArray(parsed.primary));
   const expectedPrimary = parsed.primary.filter((entry): entry is string => typeof entry === 'string');

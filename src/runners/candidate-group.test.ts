@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { after, before, test, type TestContext } from 'node:test';
+import { after, before, describe, test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 
 type ObjectFormat = 'sha1' | 'sha256';
@@ -28,6 +28,7 @@ function replaceGitVariables(next: NodeJS.ProcessEnv): void {
   Object.assign(process.env, Object.fromEntries(Object.entries(next).filter(([name]) => name.startsWith('GIT_'))));
 }
 
+describe('candidate group', () => {
 const inheritedEnvironment = { ...process.env };
 before(() => replaceGitVariables(fixtureEnvironment()));
 after(() => replaceGitVariables(inheritedEnvironment));
@@ -131,3 +132,4 @@ for (const objectFormat of ['sha1', 'sha256'] as const) {
     assert.equal(await state(f.repo), before);
   });
 }
+});

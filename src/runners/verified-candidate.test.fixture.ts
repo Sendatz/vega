@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryCommitAllLooseSync } from '../core/git.js';
 import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { PackOrigin } from '../types.js';
 import type { VerifiedCandidateOptions } from './verified-candidate.js';
@@ -52,6 +54,97 @@ test.after(async () => {
   await Promise.all(parents.map((parent) => rm(parent, { recursive: true, force: true })));
 });
 
+interface CachedRepoTemplate {
+  readonly dir: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+}
+
+let templateContainer: string | undefined;
+const repoTemplates = new Map<string, CachedRepoTemplate>();
+
+function getRepoTemplate(headFiles: Readonly<Record<string, string>>): CachedRepoTemplate | undefined {
+  const key = JSON.stringify(Object.entries(headFiles).sort(([a], [b]) => a.localeCompare(b)));
+  const hit = repoTemplates.get(key);
+  if (hit !== undefined) return hit;
+  if (repoTemplates.size >= 16) return undefined;
+  if (templateContainer === undefined) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'svega-vc-tpl-')));
+    templateContainer = dir;
+    process.once('exit', () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    });
+  }
+  const tplRepo = join(templateContainer, `repo-${repoTemplates.size}`);
+  git(templateContainer, 'init', '-q', '--template=', '-b', 'main', tplRepo);
+  git(tplRepo, 'config', 'user.email', 'test@example.com');
+  git(tplRepo, 'config', 'user.name', 'Test');
+  const writeAndCommitSync = (branch: string, files: Readonly<Record<string, string>>): string => {
+    if (git(tplRepo, 'branch', '--show-current') !== branch) git(tplRepo, 'checkout', '-q', branch);
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(tplRepo, path)), { recursive: true });
+      writeFileSync(join(tplRepo, path), content);
+    }
+    git(tplRepo, 'add', '.');
+    git(tplRepo, 'commit', '-q', '-m', 'change');
+    return git(tplRepo, 'rev-parse', 'HEAD');
+  };
+  const baseSha = writeAndCommitSync('main', { 'src/app.txt': 'broken\n', 'README.md': 'readme\n' });
+  git(tplRepo, 'branch', 'reviewed-topic');
+  const headSha = writeAndCommitSync('reviewed-topic', headFiles);
+  git(tplRepo, 'checkout', '-q', 'main');
+  const created = { dir: tplRepo, baseSha, headSha };
+  repoTemplates.set(key, created);
+  return created;
+}
+
+let sharedDriverShimPath: string | undefined;
+
+function getSharedDriverShim(): string {
+  if (sharedDriverShimPath !== undefined) return sharedDriverShimPath;
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'svega-vc-driver-')));
+  process.once('exit', () => {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
+  const shim = join(dir, 'driver.sh');
+  writeFileSync(shim, `#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin:\${PATH-}"
+script_mjs="\${0%/*}/driver.mjs"
+if grep -q 'label:' "$script_mjs" 2>/dev/null; then
+  exec '${process.execPath}' "$script_mjs" "$@"
+fi
+log="$1"
+state="$(tr -d '\\r\\n ' < "$SVEGA_REPO_ROOT/src/app.txt")"
+STATE_VAL="$state" awk '
+function esc(s) {
+  gsub(/\\\\/, "\\\\\\\\", s)
+  gsub(/"/, "\\\\\\"", s)
+  gsub(/\\r/, "\\\\r", s)
+  gsub(/\\n/, "\\\\n", s)
+  gsub(/\\t/, "\\\\t", s)
+  return "\\"" s "\\""
+}
+BEGIN {
+  printf "{\\"state\\":%s,\\"env\\":{", esc(ENVIRON["STATE_VAL"])
+  sep = ""
+  for (k in ENVIRON) {
+    if (k == "STATE_VAL") continue
+    printf "%s%s:%s", sep, esc(k), esc(ENVIRON[k])
+    sep = ","
+  }
+  printf "}}\\n"
+}' >> "$log"
+printf 'screen: %s' "$state" > "$SVEGA_EVIDENCE_DIR/screen.txt"
+printf '{"state":"%s","extra":true}' "$state" > "$SVEGA_OBSERVED_JSON"
+[ "$state" != broken ]
+`, { mode: 0o755 });
+  sharedDriverShimPath = shim;
+  return shim;
+}
+
 export async function fixture(headFiles: Readonly<Record<string, string>> = { 'src/app.txt': 'fixed\n' }): Promise<Fixture> {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
@@ -59,31 +152,48 @@ export async function fixture(headFiles: Readonly<Record<string, string>> = { 's
   parents.push(parent);
   const root = join(parent, 'repo');
   const script = join(parent, 'driver.mjs');
+  const shellScript = join(parent, 'driver.sh');
   const spawnLog = join(parent, 'spawns.log');
   await writeFile(script, driverScript);
-  git(parent, 'init', '-q', '--template=', '-b', 'main', root);
-  git(root, 'config', 'user.email', 'test@example.com');
-  git(root, 'config', 'user.name', 'Test');
+  if (process.platform !== 'win32') {
+    symlinkSync(getSharedDriverShim(), shellScript);
+  }
   const commit = async (branch: string, files: Readonly<Record<string, string>>): Promise<string> => {
     if (git(root, 'branch', '--show-current') !== branch) git(root, 'checkout', '-q', branch);
     for (const [path, content] of Object.entries(files)) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(join(root, path), content);
     }
+    const fast = tryCommitAllLooseSync(root, { message: 'change' });
+    if (fast !== undefined) return fast;
     git(root, 'add', '.');
     git(root, 'commit', '-q', '-m', 'change');
     return git(root, 'rev-parse', 'HEAD');
   };
-  const baseSha = await commit('main', { 'src/app.txt': 'broken\n', 'README.md': 'readme\n' });
-  git(root, 'branch', 'reviewed-topic');
-  const headSha = await commit('reviewed-topic', headFiles);
-  git(root, 'checkout', '-q', 'main');
+  const tpl = getRepoTemplate(headFiles);
+  let baseSha: string;
+  let headSha: string;
+  if (tpl !== undefined) {
+    copyDirSync(tpl.dir, root);
+    baseSha = tpl.baseSha;
+    headSha = tpl.headSha;
+  } else {
+    git(parent, 'init', '-q', '--template=', '-b', 'main', root);
+    git(root, 'config', 'user.email', 'test@example.com');
+    git(root, 'config', 'user.name', 'Test');
+    baseSha = await commit('main', { 'src/app.txt': 'broken\n', 'README.md': 'readme\n' });
+    git(root, 'branch', 'reviewed-topic');
+    headSha = await commit('reviewed-topic', headFiles);
+    git(root, 'checkout', '-q', 'main');
+  }
   const feature: Feature = {
     id: 'app', coveredFiles: ['src'], driverId: 'cli', scenario: 'app starts', required: true, origin: trusted,
   };
   const driver: Driver = {
     id: 'cli', kind: 'cli',
-    exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(spawnLog)}`,
+    exercise: process.platform !== 'win32'
+      ? `${JSON.stringify(shellScript)} ${JSON.stringify(spawnLog)}`
+      : `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(spawnLog)}`,
     evidenceGlob: ['screen.txt'],
     envTemplate: { SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed"}' },
     origin: trusted,

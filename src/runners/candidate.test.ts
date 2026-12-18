@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import { withLandedCandidate } from './landed-candidate.js';
 
@@ -25,6 +26,34 @@ async function commit(cwd: string, files: Readonly<Record<string, string>>): Pro
   return git(cwd, 'rev-parse', 'HEAD');
 }
 
+let cachedCandidateTestTpl: { readonly dir: string; readonly base: string; readonly head: string } | undefined;
+
+function getCandidateTestTemplate(): { readonly dir: string; readonly base: string; readonly head: string } {
+  if (cachedCandidateTestTpl === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-cand-test-tpl-')));
+    process.once('exit', () => {
+      try {
+        rmSync(tplRoot, { recursive: true, force: true });
+      } catch {}
+    });
+    const tplRepo = join(tplRoot, 'Repo');
+    mkdirSync(tplRepo);
+    git(tplRepo, 'init', '--template=', '-q', '-b', 'main');
+    writeFileSync(join(tplRepo, 'a.txt'), 'a\n');
+    git(tplRepo, 'add', '-A');
+    git(tplRepo, 'commit', '-q', '--allow-empty', '-m', 'c');
+    const base = git(tplRepo, 'rev-parse', 'HEAD');
+    git(tplRepo, 'checkout', '-q', '-b', 'topic');
+    writeFileSync(join(tplRepo, 'b.txt'), 'b\n');
+    git(tplRepo, 'add', '-A');
+    git(tplRepo, 'commit', '-q', '--allow-empty', '-m', 'c');
+    const head = git(tplRepo, 'rev-parse', 'HEAD');
+    git(tplRepo, 'checkout', '-q', 'main');
+    cachedCandidateTestTpl = { dir: tplRepo, base, head };
+  }
+  return cachedCandidateTestTpl;
+}
+
 async function fixture(t: TestContext): Promise<{ root: string; repo: string; cache: string; base: string; head: string; input: CandidateInput }> {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
@@ -32,13 +61,9 @@ async function fixture(t: TestContext): Promise<{ root: string; repo: string; ca
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'Repo');
   const cache = join(root, 'cache');
-  await mkdir(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  const base = await commit(repo, { 'a.txt': 'a\n' });
-  git(repo, 'checkout', '-q', '-b', 'topic');
-  const head = await commit(repo, { 'b.txt': 'b\n' });
-  git(repo, 'checkout', '-q', 'main');
-  return { root, repo, cache, base, head, input: { repoRoot: repo, cacheRoot: cache, baseSha: base, headSha: head, trunkSha: base } };
+  const tpl = getCandidateTestTemplate();
+  copyDirSync(tpl.dir, repo);
+  return { root, repo, cache, base: tpl.base, head: tpl.head, input: { repoRoot: repo, cacheRoot: cache, baseSha: tpl.base, headSha: tpl.head, trunkSha: tpl.base } };
 }
 
 async function snapshot(repo: string): Promise<string> {

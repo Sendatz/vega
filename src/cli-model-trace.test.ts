@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual, promisify } from 'node:util';
+import { isDeepStrictEqual } from 'node:util';
+import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
+import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import type { WorkStage, WorkStore } from './types.js';
-
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 
 interface ModelState {
   readonly stage: WorkStage;
@@ -34,6 +33,90 @@ interface SavedState {
 interface Step<State> {
   readonly action: string;
   readonly state: State;
+}
+
+let sharedModelTraceGhShim: string | undefined;
+
+function getSharedModelTraceGhShim(): string {
+  if (sharedModelTraceGhShim !== undefined) return sharedModelTraceGhShim;
+  const dir = mkdtempSync(join(tmpdir(), 'svega-model-trace-gh-'));
+  process.once('exit', () => {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
+  const shim = join(dir, 'gh');
+  writeFileSync(shim, `#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin:\${PATH-}"
+bin_dir="\${0%/*}"
+{
+  read -r trunk || [ -n "$trunk" ]
+  read -r expected_head || [ -n "$expected_head" ]
+} < "$bin_dir/gh-state"
+head=''
+if [ -f .git ]; then
+  IFS=' ' read -r _ gd < .git || true
+  if [ -n "$gd" ] && [ -f "$gd/HEAD" ]; then
+    read -r h < "$gd/HEAD" || true
+    case "$h" in
+      'ref: '*)
+        ref="\${h#ref: }"
+        if [ -f "$gd/commondir" ]; then
+          read -r cd < "$gd/commondir" || true
+          rp="$gd/$cd/$ref"
+        else
+          rp="$gd/$ref"
+        fi
+        [ -f "$rp" ] && read -r head < "$rp" || true
+        ;;
+      *) head="$h" ;;
+    esac
+  fi
+fi
+[ -n "$head" ] || head="$(git rev-parse HEAD)"
+[ "$head" = "$expected_head" ] || { echo "head mismatch: $head != $expected_head" >&2; exit 1; }
+if [ "$#" -eq 4 ] && [ "$1" = repo ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = 'defaultBranchRef,nameWithOwner,url' ]; then
+  printf '{"nameWithOwner":"example/repo","defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"url":"https://github.com/example/repo"}\\n' "$trunk"
+  exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 42 ] && [ "$4" = --json ] && [ "$5" = 'state,mergedAt,baseRefName,headRefOid,baseRefOid' ]; then
+  printf '{"state":"OPEN","mergedAt":null,"baseRefName":"main","headRefOid":"%s","baseRefOid":"%s"}\\n' "$head" "$trunk"
+  exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 'svega/task-1' ] && [ "$4" = --json ]; then
+  if [ "$5" = 'number,state,headRefOid' ] || [ "$5" = 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup' ]; then
+    printf '{"number":42,"state":"OPEN","baseRefName":"main","baseRefOid":"%s","headRefName":"svega/task-1","headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}\\n' "$trunk" "$head"
+    exit 0
+  fi
+fi
+if [ "$#" -ge 2 ] && [ "$1" = api ]; then
+  for a in "$@"; do
+    case "$a" in --hostname|--hostname=*) exec '${process.execPath}' "$bin_dir/gh-api.cjs" "$@" ;; esac
+  done
+  if [ "$#" -eq 2 ] && [ "$2" = 'repos/example/repo/branches/main' ]; then
+    printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}\\n' "$trunk"
+    exit 0
+  fi
+  if [ "$#" -eq 4 ] && [ "$2" = 'repos/example/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ]; then
+    printf '[[]]\\n'
+    exit 0
+  fi
+  if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=example' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
+    case "$6" in
+      query=*)
+        norm_q="$(printf '%s' "\${6#query=}" | tr '\\t\\r\\n' '   ' | tr -s ' ' | sed 's/^ //;s/ $//')"
+        if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
+          printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]\\n' "$head"
+          exit 0
+        fi
+        ;;
+    esac
+  fi
+fi
+echo "Unexpected gh invocation: $*" >&2
+exit 1
+`, { mode: 0o755 });
+  sharedModelTraceGhShim = shim;
+  return shim;
 }
 
 const predicted: readonly Step<ModelState>[] = [
@@ -110,9 +193,9 @@ async function makeTaskFixture(t: test.TestContext) {
   const bin = join(root, 'bin');
   const temp = join(root, 'tmp');
   const ghBin = join(root, 'gh-bin');
-  for (const dir of [repo, home, bin, temp, ghBin]) mkdirSync(dir, { recursive: true });
+  for (const dir of [home, bin, temp, ghBin]) mkdirSync(dir, { recursive: true });
 
-  const gitPath = execFileSync('which', ['git'], { env: { PATH: process.env.PATH }, encoding: 'utf8' }).trim();
+  const gitPath = cachedRealGitPath();
   const gitShim = join(bin, 'git');
   writeFileSync(gitShim, `#!/bin/sh\nexec ${JSON.stringify(gitPath)} "$@"\n`);
   chmodSync(gitShim, 0o755);
@@ -128,98 +211,82 @@ async function makeTaskFixture(t: test.TestContext) {
   };
 
   const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
-  git(repo, 'init', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test User');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  writeFileSync(join(repo, 'total.js'), 'exports.total = (items) => items.length;\n');
-  writeFileSync(join(repo, 'total.test.js'), [
-    "const assert = require('node:assert/strict');",
-    "require('node:test')('sums item prices', () => {",
-    "  assert.equal(require('./total.js').total([2, 3]), 5);",
-    '});',
-    '',
-  ].join('\n'));
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-m', 'init');
+  initCommittedGitRepo(repo, {
+    'total.js': 'exports.total = (items) => items.length;\n',
+    'total.test.js': [
+      "const assert = require('node:assert/strict');",
+      "require('node:test')('sums item prices', () => {",
+      "  assert.equal(require('./total.js').total([2, 3]), 5);",
+      '});',
+      '',
+    ].join('\n'),
+  }, 'init');
 
-  const run = (args: readonly string[], runEnv: NodeJS.ProcessEnv) =>
-    execFileAsync(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env: runEnv, timeout: 60_000 });
+  const run = async (args: readonly string[], runEnv: NodeJS.ProcessEnv) => {
+    const res = await runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env: runEnv, timeoutMs: 60_000 });
+    if (res.code !== 0) {
+      throw Object.assign(new Error(`svega exited with ${res.code}: ${res.stderr}`), res);
+    }
+    return res;
+  };
 
   const svega = async (...args: string[]) => {
     await run(args, env);
   };
 
   const probeEnv: NodeJS.ProcessEnv = { ...env, PATH: `${ghBin}:${env.PATH}` };
+  symlinkSync(getSharedModelTraceGhShim(), join(ghBin, 'gh'));
+  writeFileSync(join(ghBin, 'gh-api.cjs'), `const fs = require('node:fs');
+const { join } = require('node:path');
+const requiredCiFixture = ${requiredCiFixture.toString()};
+const [trunk, head] = fs.readFileSync(join(__dirname, 'gh-state'), 'utf8').trim().split('\\n');
+const args = process.argv.slice(2);
+const fixture = requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head });
+if (fixture === undefined) throw new Error('Unexpected gh invocation: ' + args.join(' '));
+process.stdout.write(JSON.stringify(fixture) + '\\n');
+`);
   const checkMergeAction = (stdout: string) => (JSON.parse(stdout) as { readonly impact?: { readonly action: string } }).impact?.action;
   let numericProjectionChecked = false;
+  const cachedCommonDir = realpathSync(join(repo, '.git'));
+  const cachedStorePath = defaultWorkStorePath(resolveRepoStateDir(cachedCommonDir, env));
 
   const mergeAllowed = async (headSha: string) => {
-    const requiredCi = requiredCiFixture.toString();
-    writeFileSync(join(ghBin, 'gh'), `#!/usr/bin/env node
-const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const { writeSync } = require('node:fs');
-const requiredCiFixture = ${requiredCi};
-const args = process.argv.slice(2);
-const trunk = execFileSync('git', ['rev-parse', 'main'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
-const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
-assert.equal(head, ${JSON.stringify(headSha)});
-const respond = value => writeSync(1, JSON.stringify(value) + '\\n');
-const repo = 'example/repo';
-if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' &&
-    args[3] === 'defaultBranchRef,nameWithOwner,url') {
-  respond({ nameWithOwner: repo, defaultBranchRef: { name: 'main', target: { oid: trunk } }, url: 'https://github.com/example/repo' });
-} else if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' &&
-    args[3] === '--json' && args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid') {
-  respond({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
-} else if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === 'svega/task-1' &&
-    args[3] === '--json' && (args[4] === 'number,state,headRefOid' ||
-      args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
-  respond({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefName: 'svega/task-1', headRefOid: head,
-    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
-} else if (args[0] === 'api') {
-  const fixture = requiredCiFixture(args, { repo, branch: 'main', trunk, head });
-  if (fixture === undefined) throw new Error('Unexpected gh invocation: ' + args.join(' '));
-  respond(fixture);
-} else {
-  throw new Error('Unexpected gh invocation: ' + args.join(' '));
-}
-`);
-    chmodSync(join(ghBin, 'gh'), 0o755);
+    const trunkShaForGh = tryResolveLooseHeadSync(repo) ?? git(repo, 'rev-parse', 'main');
+    writeFileSync(join(ghBin, 'gh-state'), `${trunkShaForGh}\n${headSha}\n`);
     const ghCwd = savedItem().binding.worktreeRoot;
-    const trunk = git(ghCwd, 'rev-parse', 'main');
-    assert.equal(git(ghCwd, 'rev-parse', 'HEAD'), headSha);
-    assert.deepEqual(JSON.parse(execFileSync('gh', ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8',
-    })), { nameWithOwner: 'example/repo', defaultBranchRef: { name: 'main', target: { oid: trunk } },
-      url: 'https://github.com/example/repo' });
-    assert.throws(() => execFileSync('gh', ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url', '--repo', 'wrong/repo'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
-    assert.deepEqual(JSON.parse(execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8',
-    })), { number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk,
-      headRefName: 'svega/task-1', headRefOid: headSha,
-      statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
-    const observedPr = JSON.parse(execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json',
-      'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8',
-    })) as { number: number; state: string; headRefOid: string; mergedAt?: string | null; mergeCommit?: unknown;
-      statusCheckRollup: readonly { __typename: string; name: string; status: string; conclusion: string }[] };
-    assert.equal(observedPr.number, 42);
-    assert.equal(observedPr.state, 'OPEN');
-    assert.equal(observedPr.headRefOid, headSha);
-    assert.equal(observedPr.mergedAt, undefined);
-    assert.equal(observedPr.mergeCommit, undefined);
-    assert.deepEqual(observedPr.statusCheckRollup, [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }]);
-    assert.throws(() => execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json',
-      'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup,url'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
-    assert.throws(() => execFileSync('gh', ['pr', 'view', '42', '--json', 'number,state,headRefOid'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
+    assert.equal(tryResolveLooseHeadSync(ghCwd) ?? git(ghCwd, 'rev-parse', 'HEAD'), headSha);
     if (!numericProjectionChecked) {
+      const trunk = trunkShaForGh;
+      assert.deepEqual(JSON.parse(execFileSync('gh', ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'], {
+        cwd: ghCwd, env: probeEnv, encoding: 'utf8',
+      })), { nameWithOwner: 'example/repo', defaultBranchRef: { name: 'main', target: { oid: trunk } },
+        url: 'https://github.com/example/repo' });
+      assert.throws(() => execFileSync('gh', ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url', '--repo', 'wrong/repo'], {
+        cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      }));
+      assert.deepEqual(JSON.parse(execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid'], {
+        cwd: ghCwd, env: probeEnv, encoding: 'utf8',
+      })), { number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk,
+        headRefName: 'svega/task-1', headRefOid: headSha,
+        statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+      const observedPr = JSON.parse(execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json',
+        'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup'], {
+        cwd: ghCwd, env: probeEnv, encoding: 'utf8',
+      })) as { number: number; state: string; headRefOid: string; mergedAt?: string | null; mergeCommit?: unknown;
+        statusCheckRollup: readonly { __typename: string; name: string; status: string; conclusion: string }[] };
+      assert.equal(observedPr.number, 42);
+      assert.equal(observedPr.state, 'OPEN');
+      assert.equal(observedPr.headRefOid, headSha);
+      assert.equal(observedPr.mergedAt, undefined);
+      assert.equal(observedPr.mergeCommit, undefined);
+      assert.deepEqual(observedPr.statusCheckRollup, [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }]);
+      assert.throws(() => execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json',
+        'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup,url'], {
+        cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      }));
+      assert.throws(() => execFileSync('gh', ['pr', 'view', '42', '--json', 'number,state,headRefOid'], {
+        cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      }));
       assert.deepEqual(JSON.parse(execFileSync('gh', ['pr', 'view', '42', '--json',
         'state,mergedAt,baseRefName,headRefOid,baseRefOid'], {
         cwd: ghCwd, env: probeEnv, encoding: 'utf8',
@@ -229,6 +296,11 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
         ['pr', 'view', 'svega/task-1', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid'],
         ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid', '--repo', 'example/repo'],
         ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid,url'],
+        ['pr', 'view', '43', '--json', 'number,state,headRefOid'],
+        ['pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid', '--repo', 'wrong/repo'],
+        ['api', 'repos/wrong/repo/branches/main'],
+        ['api', 'repos/svega/task-1/branches/main', 'extra'],
+        ['pr', 'merge', '42', '--squash'],
       ]) {
         assert.throws(() => execFileSync('gh', args, {
           cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
@@ -236,21 +308,6 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
       }
       numericProjectionChecked = true;
     }
-    assert.throws(() => execFileSync('gh', ['pr', 'view', '43', '--json', 'number,state,headRefOid'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
-    assert.throws(() => execFileSync('gh', ['pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid', '--repo', 'wrong/repo'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
-    assert.throws(() => execFileSync('gh', ['api', 'repos/wrong/repo/branches/main'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
-    assert.throws(() => execFileSync('gh', ['api', 'repos/svega/task-1/branches/main', 'extra'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
-    assert.throws(() => execFileSync('gh', ['pr', 'merge', '42', '--squash'], {
-      cwd: ghCwd, env: probeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }));
     try {
       const { stdout } = await run(['task', 'check-merge', 'task-1', '--json'], probeEnv);
       assert.equal(checkMergeAction(stdout), 'merge');
@@ -264,10 +321,7 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
     }
   };
 
-  const storePath = () => {
-    const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-    return defaultWorkStorePath(resolveRepoStateDir(commonDir, env));
-  };
+  const storePath = () => cachedStorePath;
 
   const savedItem = () => {
     const store = JSON.parse(readFileSync(storePath(), 'utf8')) as WorkStore;
@@ -287,7 +341,7 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
   const observe = async (action: string) => {
     const item = savedItem();
     if (heads.length === 0) heads.push(item.binding.baseSha);
-    const headSha = git(item.binding.worktreeRoot, 'rev-parse', 'HEAD');
+    const headSha = tryResolveLooseHeadSync(item.binding.worktreeRoot) ?? git(item.binding.worktreeRoot, 'rev-parse', 'HEAD');
     trace.push({
       action,
       state: {
@@ -304,6 +358,11 @@ if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] ===
   const commit = (file: string, source: string) => {
     const worktree = savedItem().binding.worktreeRoot;
     writeFileSync(join(worktree, file), source);
+    const fast = tryCommitAllLooseSync(worktree, { message: `change ${file}` });
+    if (fast !== undefined) {
+      heads.push(fast);
+      return;
+    }
     git(worktree, 'commit', '-am', `change ${file}`);
     heads.push(git(worktree, 'rev-parse', 'HEAD'));
   };

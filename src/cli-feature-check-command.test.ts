@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { driverScript, fixture as candidateFixture, git as fixtureGit, spawns } from './runners/verified-candidate.test.fixture.js';
-
-const cliPath = fileURLToPath(new URL('../bin/svega', import.meta.url));
 
 function repository() {
   const root = mkdtempSync(join(tmpdir(), 'svega-feature-check-'));
@@ -15,17 +12,12 @@ function repository() {
   const home = join(root, 'home');
   mkdirSync(cwd);
   mkdirSync(home);
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
-  git('init', '-q');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'Initial');
+  initCommittedGitRepo(cwd, {}, 'Initial');
   return { root, cwd, home };
 }
 
-function invoke(args: readonly string[], env: NodeJS.ProcessEnv = {}) {
-  const result = spawnSync(process.execPath, [cliPath, ...args], {
-    encoding: 'utf8', env: { ...process.env, ...env },
-  });
-  return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+async function invoke(args: readonly string[], env: NodeJS.ProcessEnv = {}) {
+  return runCliInProcess(args, { env: { ...process.env, ...env } });
 }
 
 function snapshot(directory: string): readonly string[] {
@@ -47,14 +39,14 @@ function snapshot(directory: string): readonly string[] {
   return entries;
 }
 
-test('check-features rejects malformed arguments before repository discovery', () => {
+test('check-features rejects malformed arguments before repository discovery', async () => {
   const root = mkdtempSync(join(tmpdir(), 'svega-feature-check-invalid-'));
   try {
-    const result = invoke(['pr', 'check-features', '--pr', '2', '--mode', 'audit', '--cwd', join(root, 'missing')]);
+    const result = await invoke(['pr', 'check-features', '--pr', '2', '--mode', 'audit', '--cwd', join(root, 'missing')]);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /--mode must be shadow or enforce/u);
     assert.doesNotMatch(result.stderr, /not a git repository/u);
-    const json = invoke(['pr', 'check-features', '--pr', '2', '--mode', 'shadow', '--mode', 'enforce', '--json', '--cwd', join(root, 'missing')]);
+    const json = await invoke(['pr', 'check-features', '--pr', '2', '--mode', 'shadow', '--mode', 'enforce', '--json', '--cwd', join(root, 'missing')]);
     assert.equal(json.code, 1);
     assert.match(json.stdout, /Duplicate --mode option/u);
     assert.doesNotMatch(json.stdout, /not a git repository/u);
@@ -63,7 +55,7 @@ test('check-features rejects malformed arguments before repository discovery', (
   }
 });
 
-test('check-features stays strict when global options precede the action', () => {
+test('check-features stays strict when global options precede the action', async () => {
   const root = mkdtempSync(join(tmpdir(), 'svega-feature-check-leading-'));
   const missing = join(root, 'missing');
   const action = ['check-features', '--pr', '2', '--mode', 'shadow'];
@@ -72,7 +64,7 @@ test('check-features stays strict when global options precede the action', () =>
     for (const name of ['--cwd', '--home']) {
       for (const prefix of [[name, missing, 'pr'], ['pr', name, missing]]) {
         for (const extra of invalid) {
-          const result = invoke([...prefix, ...action, ...extra, '--json']);
+          const result = await invoke([...prefix, ...action, ...extra, '--json']);
           const label = [...prefix, ...extra].join(' ');
           assert.equal(result.code, 1, label);
           const report: unknown = JSON.parse(result.stdout);
@@ -82,7 +74,7 @@ test('check-features stays strict when global options precede the action', () =>
         }
       }
     }
-    const text = invoke(['--cwd', missing, 'pr', ...action, '--dry-run']);
+    const text = await invoke(['--cwd', missing, 'pr', ...action, '--dry-run']);
     assert.equal(text.code, 1);
     assert.match(text.stderr, /Unsupported feature option --dry-run/u);
   } finally {
@@ -90,13 +82,13 @@ test('check-features stays strict when global options precede the action', () =>
   }
 });
 
-test('check-features fails closed for an absent review in both modes', () => {
+test('check-features fails closed for an absent review in both modes', async () => {
   const value = repository();
   const cache = join(value.root, 'private-cache');
   mkdirSync(cache);
   try {
     for (const mode of ['shadow', 'enforce'] as const) {
-      const result = invoke(['pr', 'check-features', '--pr', '2', '--mode', mode, '--json', '--cwd', value.cwd, '--home', value.home], {
+      const result = await invoke(['pr', 'check-features', '--pr', '2', '--mode', mode, '--json', '--cwd', value.cwd, '--home', value.home], {
         SVEGA_CACHE_DIR: cache,
         SVEGA_VERIFIER_SIGNING_KEY: 'private-test-key',
       });
@@ -134,7 +126,7 @@ test('shadow and enforce compare the same reviewed candidate without issuing evi
     SVEGA_UNATTENDED_FEATURES: 'app',
     SVEGA_AUDIT_PERCENT: '0',
   };
-  const recorded = invoke(['pr', 'record-review', '--pr', '599', '--owner', 'Builder', '--verifier', 'Reviewer',
+  const recorded = await invoke(['pr', 'record-review', '--pr', '599', '--owner', 'Builder', '--verifier', 'Reviewer',
     '--decision', 'pass', '--summary', 'Synthetic review', '--evidence', 'Synthetic evidence', '--base', baseSha,
     '--head', headSha, '--cwd', value.root, '--home', home], env);
   assert.equal(recorded.code, 0, recorded.stderr);
@@ -142,7 +134,7 @@ test('shadow and enforce compare the same reviewed candidate without issuing evi
   const beforeHome = snapshot(home);
   const reports: unknown[] = [];
   for (const mode of ['shadow', 'enforce'] as const) {
-    const result = invoke(['pr', 'check-features', '--pr', '599', '--mode', mode, '--head', headSha,
+    const result = await invoke(['pr', 'check-features', '--pr', '599', '--mode', mode, '--head', headSha,
       '--trunk', baseSha, '--json', '--cwd', value.root, '--home', home], env);
     assert.equal(result.code, mode === 'shadow' ? 0 : 1, result.stderr);
     const report: unknown = JSON.parse(result.stdout);
@@ -191,18 +183,18 @@ test('check-features reports a verified candidate in both modes with leading glo
   };
   const globals = ['--cwd', value.root, '--home', home];
   const refs = ['--head', headSha, '--trunk', baseSha, '--json'];
-  const approved = invoke(['trust', 'approve', ...globals], env);
+  const approved = await invoke(['trust', 'approve', ...globals], env);
   assert.equal(approved.code, 0, approved.stderr);
-  const recorded = invoke(['pr', 'record-review', '--pr', '599', '--owner', 'Builder', '--verifier', 'Reviewer',
+  const recorded = await invoke(['pr', 'record-review', '--pr', '599', '--owner', 'Builder', '--verifier', 'Reviewer',
     '--decision', 'pass', '--summary', 'Synthetic review', '--evidence', 'Synthetic evidence', '--base', baseSha,
     '--head', headSha, ...globals], env);
   assert.equal(recorded.code, 0, recorded.stderr);
-  const verified = invoke([...globals, 'pr', 'verify-features', '--pr', '599', '--by', 'Reviewer', ...refs], env);
+  const verified = await invoke([...globals, 'pr', 'verify-features', '--pr', '599', '--by', 'Reviewer', ...refs], env);
   assert.equal(verified.code, 0, verified.stdout + verified.stderr);
   const before = snapshot(cache);
   const beforeHome = snapshot(home);
   for (const mode of ['shadow', 'enforce'] as const) {
-    const result = invoke([...globals, 'pr', 'check-features', '--pr', '599', '--mode', mode, ...refs], env);
+    const result = await invoke([...globals, 'pr', 'check-features', '--pr', '599', '--mode', mode, ...refs], env);
     const report: unknown = JSON.parse(result.stdout);
     assert.ok(report && typeof report === 'object' && 'valid' in report && report.valid === true, result.stdout);
     assert.ok('eligible' in report && typeof report.eligible === 'boolean');
@@ -212,8 +204,8 @@ test('check-features reports a verified candidate in both modes with leading glo
   assert.equal(snapshot(home).join('\n'), beforeHome.join('\n'));
 });
 
-test('pr help lists check-features usage', () => {
-  const result = invoke(['pr', '--help']);
+test('pr help lists check-features usage', async () => {
+  const result = await invoke(['pr', '--help']);
   assert.equal(result.code, 0);
   assert.match(result.stdout, /svega pr check-features --pr <n> --mode <shadow\|enforce>/u);
 });

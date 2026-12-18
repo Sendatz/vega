@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { GateLooseningFinding, VerdictAuthPolicy, VerdictRecord } from './types.js';
-import { execGit } from './core/git.js';
+import { copyDirSync } from './core/cache.js';
+import { execGit, tryCommitAllLooseSync } from './core/git.js';
 import {
   computeCountersignReceiptDigest, computeDeltaFingerprint, computeGitPatchId, computeVerdictReceiptDigest,
   signReceiptDigest,
@@ -15,19 +19,69 @@ const signingKey = 'synthetic-verifier-signing-key';
 const rootSigningKey = 'synthetic-root-signing-key';
 const credentials: VerifierCredentials = { signingKey, roster: ['reviewer'] };
 
+interface FeaturePatchTemplate {
+  readonly repoDir: string;
+  readonly commonBase: string;
+  readonly actualBase: string;
+  readonly headSha: string;
+  readonly trunkSha: string;
+}
+
+const featurePatchTemplates = new Map<boolean, FeaturePatchTemplate>();
+
+function getFeaturePatchTemplate(emptyCommonCommit: boolean): FeaturePatchTemplate {
+  const existing = featurePatchTemplates.get(emptyCommonCommit);
+  if (existing !== undefined) return existing;
+  const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-feature-patch-tpl-')));
+  process.once('exit', () => {
+    try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+  });
+  const repoDir = join(tplRoot, 'repo');
+  mkdirSync(repoDir);
+  const g = (...args: string[]) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' }).trim();
+  g('init', '--template=', '-qb', 'trunk');
+  g('config', 'user.name', 'Feature Patch Test');
+  g('config', 'user.email', 'feature-patch@example.test');
+  g('config', 'commit.gpgSign', 'false');
+  g('config', 'core.hooksPath', '/dev/null');
+  writeFileSync(join(repoDir, 'common.txt'), 'same tree\n');
+  const commonBase = tryCommitAllLooseSync(repoDir, { message: 'fixture' }) ?? (() => {
+    g('add', '-A');
+    g('commit', '-qm', 'fixture');
+    return g('rev-parse', 'HEAD');
+  })();
+  if (emptyCommonCommit) {
+    tryCommitAllLooseSync(repoDir, { message: 'empty common commit', allowEmpty: true }) ?? g('commit', '--allow-empty', '-qm', 'empty common commit');
+  }
+  const actualBase = g('rev-parse', 'HEAD');
+  g('checkout', '-qb', 'feature');
+  writeFileSync(join(repoDir, 'feature.txt'), 'feature change\n');
+  const headSha = tryCommitAllLooseSync(repoDir, { message: 'fixture' }) ?? (() => {
+    g('add', '-A');
+    g('commit', '-qm', 'fixture');
+    return g('rev-parse', 'HEAD');
+  })();
+  g('checkout', '-q', 'trunk');
+  writeFileSync(join(repoDir, 'trunk.txt'), 'trunk change\n');
+  const trunkSha = tryCommitAllLooseSync(repoDir, { message: 'fixture' }) ?? (() => {
+    g('add', '-A');
+    g('commit', '-qm', 'fixture');
+    return g('rev-parse', 'HEAD');
+  })();
+  const created: FeaturePatchTemplate = { repoDir, commonBase, actualBase, headSha, trunkSha };
+  featurePatchTemplates.set(emptyCommonCommit, created);
+  return created;
+}
+
 async function fixture(t: TestContext, emptyCommonCommit = false) {
   const cache = process.env.SVEGA_CACHE_DIR ?? join(process.env.HOME ?? '.', '.cache', 'svega');
   await mkdir(cache, { recursive: true });
   const directory = await mkdtemp(join(cache, 'feature-patch-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const repoRoot = join(directory, 'repo');
-  await mkdir(repoRoot);
+  const tpl = getFeaturePatchTemplate(emptyCommonCommit);
+  copyDirSync(tpl.repoDir, repoRoot);
   const git = (...args: string[]) => execGit(repoRoot, args);
-  await git('init', '-b', 'trunk');
-  await git('config', 'user.name', 'Feature Patch Test');
-  await git('config', 'user.email', 'feature-patch@example.test');
-  await git('config', 'commit.gpgSign', 'false');
-  await git('config', 'core.hooksPath', join(directory, 'no-hooks'));
   const commit = async (files: Readonly<Record<string, string | null>> = {}) => {
     for (const [path, contents] of Object.entries(files)) {
       const file = join(repoRoot, path);
@@ -37,20 +91,19 @@ async function fixture(t: TestContext, emptyCommonCommit = false) {
         await writeFile(file, contents);
       }
     }
+    const fast = tryCommitAllLooseSync(repoRoot, { message: 'fixture' });
+    if (fast !== undefined) return fast;
     await git('add', '-A');
     await git('commit', '-m', 'fixture');
     return (await git('rev-parse', 'HEAD')).trim();
   };
-  const commonBase = await commit({ 'common.txt': 'same tree\n' });
-  if (emptyCommonCommit) {
-    await git('commit', '--allow-empty', '-m', 'empty common commit');
-  }
-  const actualBase = (await git('rev-parse', 'HEAD')).trim();
-  await git('checkout', '-b', 'feature');
-  const headSha = await commit({ 'feature.txt': 'feature change\n' });
-  await git('checkout', 'trunk');
-  const trunkSha = await commit({ 'trunk.txt': 'trunk change\n' });
-  return { repoRoot, git, commit, commonBase, actualBase, headSha, trunkSha };
+  return {
+    repoRoot, git, commit,
+    commonBase: tpl.commonBase,
+    actualBase: tpl.actualBase,
+    headSha: tpl.headSha,
+    trunkSha: tpl.trunkSha,
+  };
 }
 
 function omitReceipt(record: VerdictRecord): VerdictRecord {

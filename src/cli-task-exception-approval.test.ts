@@ -3,6 +3,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { exceptionTargetId } from './core/task-exception-target.js';
+import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { exceptionSummary } from './core/task-exception-text.js';
 import { applyGate, defaultWorkStorePath, loadWorkStore, updateWorkStore } from './core/work.js';
 import type { ExceptionTarget, WorkItem } from './types.js';
@@ -14,7 +15,7 @@ const EXPIRES = '2099-01-01T00:00:00Z';
 async function seed(t: TestContext) {
   const fx = makeFixture(t, { 'app.js': 'export const v = 1;\n' });
   const env = { ...fx.env, SVEGA_ROOT_SIGNING_KEY: ROOT_KEY, SVEGA_AUTHORIZED_ROOTS: 'root-r,root-s,ana' };
-  const baseSha = fx.git(fx.repo, 'rev-parse', 'HEAD');
+  const baseSha = tryResolveLooseHeadSync(fx.repo) ?? fx.git(fx.repo, 'rev-parse', 'HEAD');
   const add = await fx.run(['task', 'add', 'Add flag', '--change', '--owner', 'ana'], { env });
   assert.equal(add.code, 0, add.stderr);
   const probe = `
@@ -39,6 +40,8 @@ async function seed(t: TestContext) {
   const worktree = (await stored()).binding.worktreeRoot;
   const commit = (name: string): string => {
     writeFileSync(join(worktree, name), 'export const added = true;\n');
+    const fast = tryCommitAllLooseSync(worktree, { message: name });
+    if (fast !== undefined) return fast;
     fx.git(worktree, 'add', name);
     fx.git(worktree, 'commit', '-m', name);
     return fx.git(worktree, 'rev-parse', 'HEAD');

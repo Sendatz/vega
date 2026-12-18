@@ -6,6 +6,7 @@ import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
 import { testedTreeChanged, worktreeState } from './feature-tree-state.js';
 
+describe('testedTreeChanged', () => {
 let scratch = '';
 let count = 0;
 
@@ -56,8 +57,6 @@ async function assertStableVerdict(tree: string, revision: string, changed: bool
   assert.equal(await testedTreeChanged(tree, revision), changed);
   assert.deepEqual(await snapshot(tree), before);
 }
-
-describe('testedTreeChanged', () => {
   test('accepts a clean checkout on a branch', async () => {
     const { tree, revision } = await project();
     assert.equal(await worktreeState(tree), '');

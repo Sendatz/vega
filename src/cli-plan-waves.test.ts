@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 function sandbox(t: test.TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'svega-plan-waves-'));
@@ -18,11 +15,8 @@ function sandbox(t: test.TestContext) {
     XDG_CACHE_HOME: join(root, 'xdg-cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
-  const run = (args: readonly string[], stdin = '') => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [cli, 'task', 'plan-waves', ...args],
-      { cwd: root, env, input: stdin, encoding: 'utf8' });
-    return { code: status, stdout, stderr };
-  };
+  const run = (args: readonly string[], stdin = '') =>
+    runCliInProcess(['task', 'plan-waves', ...args], { cwd: root, env, input: stdin });
   const plan = (input: unknown, ...flags: string[]) => {
     writeFileSync(join(root, 'tasks.json'), typeof input === 'string' ? input : JSON.stringify(input));
     return run(['--tasks', 'tasks.json', ...flags]);
@@ -30,9 +24,9 @@ function sandbox(t: test.TestContext) {
   return { root, run, plan };
 }
 
-test('plan-waves places non-overlapping tasks in the first wave', (t) => {
+test('plan-waves places non-overlapping tasks in the first wave', async (t) => {
   const { plan } = sandbox(t);
-  const result = plan([
+  const result = await plan([
     { id: 'task-a', ownedPaths: ['src/core'] },
     { id: 'task-b', ownedPaths: ['src/runners'] },
   ]);
@@ -40,9 +34,9 @@ test('plan-waves places non-overlapping tasks in the first wave', (t) => {
   assert.equal(result.stdout, 'Wave 1: task-a, task-b\n');
 });
 
-test('plan-waves splits a directory and a file inside it across waves', (t) => {
+test('plan-waves splits a directory and a file inside it across waves', async (t) => {
   const { plan } = sandbox(t);
-  const result = plan([
+  const result = await plan([
     { id: 'task-a', ownedPaths: ['src/core'] },
     { id: 'task-b', ownedPaths: ['src/core/landing.ts'] },
   ]);
@@ -50,9 +44,9 @@ test('plan-waves splits a directory and a file inside it across waves', (t) => {
   assert.equal(result.stdout, 'Wave 1: task-a\nWave 2: task-b\n');
 });
 
-test('plan-waves orders dependent tasks after their dependencies', (t) => {
+test('plan-waves orders dependent tasks after their dependencies', async (t) => {
   const { plan } = sandbox(t);
-  const result = plan({
+  const result = await plan({
     tasks: [
       { id: 'task-c', ownedPaths: ['c.ts'], dependsOn: ['task-b'] },
       { id: 'task-b', ownedPaths: ['b.ts'], dependsOn: ['task-a'] },
@@ -63,9 +57,9 @@ test('plan-waves orders dependent tasks after their dependencies', (t) => {
   assert.equal(result.stdout, 'Wave 1: task-a\nWave 2: task-b\nWave 3: task-c\n');
 });
 
-test('plan-waves isolates a task with no owned paths', (t) => {
+test('plan-waves isolates a task with no owned paths', async (t) => {
   const { plan } = sandbox(t);
-  const result = plan([
+  const result = await plan([
     { id: 'task-a', ownedPaths: ['a.ts'] },
     { id: 'unknown-scope', ownedPaths: [] },
     { id: 'task-b', ownedPaths: ['b.ts'] },
@@ -74,9 +68,9 @@ test('plan-waves isolates a task with no owned paths', (t) => {
   assert.equal(result.stdout, 'Wave 1: task-a, task-b\nWave 2: unknown-scope\n');
 });
 
-test('plan-waves --json prints the planner waves', (t) => {
+test('plan-waves --json prints the planner waves', async (t) => {
   const { plan } = sandbox(t);
-  const result = plan([
+  const result = await plan([
     { id: 'task-a', ownedPaths: ['a.ts'] },
     { id: 'task-b', ownedPaths: ['b.ts'], dependsOn: ['task-a'] },
   ], '--json');
@@ -89,23 +83,23 @@ test('plan-waves --json prints the planner waves', (t) => {
   });
 });
 
-test('plan-waves reads stdin outside a Git repository without writing state', (t) => {
+test('plan-waves reads stdin outside a Git repository without writing state', async (t) => {
   const { root, run } = sandbox(t);
-  const result = run(['--tasks', '-'], JSON.stringify([{ id: 'task-a', ownedPaths: ['a.ts'] }]));
+  const result = await run(['--tasks', '-'], JSON.stringify([{ id: 'task-a', ownedPaths: ['a.ts'] }]));
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout, 'Wave 1: task-a\n');
   assert.deepEqual(readdirSync(root), []);
   assert.equal(existsSync(join(root, 'cache')), false);
 });
 
-test('plan-waves reports an empty task list', (t) => {
+test('plan-waves reports an empty task list', async (t) => {
   const { plan } = sandbox(t);
-  const result = plan([]);
+  const result = await plan([]);
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout, 'No tasks to plan\n');
 });
 
-test('plan-waves fails with a clear message on invalid input', (t) => {
+test('plan-waves fails with a clear message on invalid input', async (t) => {
   const { plan, run } = sandbox(t);
   const cases: readonly (readonly [unknown, RegExp])[] = [
     ['{not json', /Invalid JSON in --tasks input/],
@@ -123,11 +117,11 @@ test('plan-waves fails with a clear message on invalid input', (t) => {
     ], /Task dependency cycle blocks: task-a, task-b/],
   ];
   for (const [input, message] of cases) {
-    const result = plan(input);
+    const result = await plan(input);
     assert.notEqual(result.code, 0, String(message));
     assert.match(result.stderr, message);
   }
-  const missingFlag = run([]);
+  const missingFlag = await run([]);
   assert.notEqual(missingFlag.code, 0);
   assert.match(missingFlag.stderr, /--tasks/);
 });

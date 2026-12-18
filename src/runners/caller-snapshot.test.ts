@@ -2,16 +2,39 @@ import assert from 'node:assert/strict';
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { after, before, describe, test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
 import { callerSnapshot } from './caller-snapshot.js';
 
-for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-Object.assign(process.env, {
-  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
-  GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.excludesFile', GIT_CONFIG_VALUE_0: '/dev/null',
-  GIT_CONFIG_KEY_1: 'core.attributesFile', GIT_CONFIG_VALUE_1: '/dev/null',
+describe('caller snapshot', () => {
+const savedGitEnv = new Map<string, string | undefined>();
+before(() => {
+  savedGitEnv.clear();
+  for (const name of Object.keys(process.env)) {
+    if (name.startsWith('GIT_')) {
+      savedGitEnv.set(name, process.env[name]);
+      delete process.env[name];
+    }
+  }
+  const overrides = {
+    GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.excludesFile', GIT_CONFIG_VALUE_0: '/dev/null',
+    GIT_CONFIG_KEY_1: 'core.attributesFile', GIT_CONFIG_VALUE_1: '/dev/null',
+  };
+  for (const [k, v] of Object.entries(overrides)) {
+    if (!savedGitEnv.has(k)) savedGitEnv.set(k, process.env[k]);
+    process.env[k] = v;
+  }
+});
+after(() => {
+  for (const name of Object.keys(process.env)) {
+    if (name.startsWith('GIT_') && !savedGitEnv.has(name)) delete process.env[name];
+  }
+  for (const [k, v] of savedGitEnv) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
 });
 
 async function fixture(t: TestContext) {
@@ -177,4 +200,5 @@ test('rejects a missing submodule and unavailable Git state', async (t) => {
   await assert.rejects(callerSnapshot(join(root, 'missing')));
   await writeFile(join(root, '.git'), 'gitdir: unavailable\n');
   await assert.rejects(callerSnapshot(root));
+});
 });

@@ -7,7 +7,7 @@ import {
   type ReplayDetector, type ReplayExample,
 } from './correction-evidence.js';
 import { discoverRepoConventions } from './extensions.js';
-import { execGit } from './git.js';
+import { execGit, tryResolveLooseCommit } from './git.js';
 import { evaluateBashCommand, evaluateWritePath } from './guard-engine.js';
 import { resolveOutcomeDir } from './outcome-trail.js';
 import { assertPolicyPackCapabilities, matchesProtectedPath, validatePolicyPack } from './policy-pack.js';
@@ -40,7 +40,11 @@ async function readGitHistory(worktreeRoot: string, lookbackCommits: number) {
     throw new Error('Lookback commits must be a non-negative integer');
   }
   try {
-    const head = (await execGit(worktreeRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim();
+    const fastHead = await tryResolveLooseCommit(worktreeRoot, 'HEAD');
+    if (fastHead === null) return [];
+    const head = typeof fastHead === 'string'
+      ? fastHead
+      : (await execGit(worktreeRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim();
     const log = await execGit(worktreeRoot, ['log', '-z',
       '--format=%H%x00%s%x00%b%x00%(trailers:only=true,unfold=true)',
       `--max-count=${lookbackCommits}`, head, '--']);

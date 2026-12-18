@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { after, before, test, type TestContext } from 'node:test';
+import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit } from '../core/git.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { execGit, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
 import { recheckLandedFeatures, type LandedPolicy, type LandedRecheckOptions } from './post-merge-recheck.js';
 
+describe('post-merge recheck', () => {
 const inherited = process.env;
 before(() => {
   process.env = {
@@ -23,6 +25,49 @@ const origin = { packId: 'approved', scope: 'project' } as const;
 const entry = { id: 'rename', driverId: 'reader', coveredFiles: ['old.txt', 'new.txt'], required: true, origin };
 const policyDigest = 'a'.repeat(64);
 
+interface PostMergeTemplatePair {
+  readonly baseDir: string;
+  readonly mergedDir: string;
+  readonly mergeCommitSha: string;
+}
+
+const postMergeTemplates = new Map<'sha1' | 'sha256', PostMergeTemplatePair>();
+
+function getPostMergeTemplatePair(format: 'sha1' | 'sha256'): PostMergeTemplatePair {
+  const existing = postMergeTemplates.get(format);
+  if (existing !== undefined) return existing;
+  const tplCache = resolveCacheRoot();
+  mkdirSync(tplCache, { recursive: true });
+  const tplRoot = realpathSync(mkdtempSync(join(tplCache, `svega-pmr-tpl-${format}-`)));
+  process.once('exit', () => {
+    try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+  });
+  const baseDir = join(tplRoot, 'base');
+  const mergedDir = join(tplRoot, 'merged');
+  const g = (cwd: string, ...args: string[]) => execFileSync('git', [
+    '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', ...args,
+  ], { cwd, encoding: 'utf8' }).trim();
+  g(tplRoot, 'init', '--template=', '-qb', 'main', `--object-format=${format}`, baseDir);
+  g(baseDir, 'config', 'uploadpack.allowFilter', 'true');
+  writeFileSync(join(baseDir, 'old.txt'), 'true');
+  g(baseDir, 'add', 'old.txt');
+  g(baseDir, 'commit', '-qm', 'initial');
+  copyDirSync(baseDir, mergedDir);
+  g(mergedDir, 'switch', '-qc', 'feature');
+  g(mergedDir, 'mv', 'old.txt', 'new.txt');
+  g(mergedDir, 'commit', '-qm', 'rename');
+  g(mergedDir, 'switch', '-q', 'main');
+  writeFileSync(join(mergedDir, 'main.txt'), 'trunk');
+  g(mergedDir, 'add', 'main.txt');
+  g(mergedDir, 'commit', '-qm', 'advance main');
+  g(mergedDir, 'merge', '-q', '--no-ff', '-m', 'merge', 'feature');
+  const mergeCommitSha = g(mergedDir, 'rev-parse', 'HEAD');
+  const pair: PostMergeTemplatePair = { baseDir, mergedDir, mergeCommitSha };
+  postMergeTemplates.set(format, pair);
+  return pair;
+}
+
 async function fixture(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
   const cache = resolveCacheRoot();
   await ensureDir(cache);
@@ -31,14 +76,11 @@ async function fixture(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
   const repoRoot = join(root, 'caller');
   const cacheRoot = join(root, 'external');
   const calls = join(root, 'calls');
+  const tplPair = getPostMergeTemplatePair(format);
+  copyDirSync(tplPair.baseDir, repoRoot);
   const git = async (...args: string[]) => (await execGit(repoRoot, [
     '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args,
   ])).trim();
-  await execGit(root, ['init', '--template=', '-b', 'main', `--object-format=${format}`, repoRoot]);
-  await git('config', 'uploadpack.allowFilter', 'true');
-  await writeFile(join(repoRoot, 'old.txt'), 'true');
-  await git('add', 'old.txt');
-  await git('commit', '-qm', 'initial');
   const clone = async (name: string, ...args: string[]) => {
     await execGit(root, ['clone', '-q', '--template=', ...args, pathToFileURL(repoRoot).href, name]);
     return join(root, name);
@@ -60,22 +102,18 @@ async function fixture(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
   };
   const loaded: string[] = [];
   const merge = async (): Promise<LandedRecheckOptions> => {
-    await git('switch', '-qc', 'feature');
-    await git('mv', 'old.txt', 'new.txt');
-    await git('commit', '-qm', 'rename');
-    await git('switch', '-q', 'main');
-    await writeFile(join(repoRoot, 'main.txt'), 'trunk');
-    await git('add', 'main.txt');
-    await git('commit', '-qm', 'advance main');
-    await git('merge', '-q', '--no-ff', '-m', 'merge', 'feature');
-    const mergeCommitSha = await git('rev-parse', 'HEAD');
+    rmSync(repoRoot, { recursive: true, force: true });
+    copyDirSync(tplPair.mergedDir, repoRoot);
+    const mergeCommitSha = tplPair.mergeCommitSha;
     return {
       repoRoot, cacheRoot, mergeCommitSha, changedFileCount: 1,
       loadPolicy: async (tree) => {
         loaded.push(tree);
         assert.equal(dirname(tree), cacheRoot);
-        assert.equal((await execGit(tree, ['rev-parse', 'HEAD'])).trim(), mergeCommitSha);
-        assert.equal(await execGit(tree, ['status', '--porcelain']), '');
+        const fastHead = await tryResolveLooseCommit(tree, 'HEAD');
+        assert.equal(typeof fastHead === 'string' ? fastHead : (await execGit(tree, ['rev-parse', 'HEAD'])).trim(), mergeCommitSha);
+        const fastClean = await tryIsWorktreeCleanAtHead(tree);
+        assert.equal(fastClean === true ? '' : await execGit(tree, ['status', '--porcelain']), '');
         assert.equal(await readFile(join(tree, 'new.txt'), 'utf8'), 'true');
         assert.equal(await readFile(join(tree, 'main.txt'), 'utf8'), 'trunk');
         return policy;
@@ -97,8 +135,8 @@ test('runs both names of a rename on the local merge and leaves the dirty caller
   const { repoRoot, cacheRoot, mergeCommitSha } = options;
   await git('switch', '-q', '--detach', 'HEAD^1');
   const parent = await git('rev-parse', 'HEAD');
-  await writeFile(join(repoRoot, 'old.txt'), 'dirty');
-  await writeFile(join(repoRoot, 'new.txt'), 'false');
+  writeFileSync(join(repoRoot, 'old.txt'), 'dirty');
+  writeFileSync(join(repoRoot, 'new.txt'), 'false');
   const before = await gitFiles(repoRoot);
   const result = await recheckLandedFeatures({
     ...options,
@@ -247,4 +285,5 @@ test('a shallow parent, a SHA-256 prefix and an internal cache all fail before p
   assert.deepEqual(result.selected, ['rename']);
   assert.deepEqual(result.reasons, ['The first-parent diff (1 files) does not account for the pull request (unknown files).']);
   assert.deepEqual(await readdir(options.cacheRoot), []);
+});
 });

@@ -2,12 +2,13 @@ import { execFile } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import type { GateLooseningFinding, TrunkImpactVerdict, VerdictAuthPolicy, VerdictRecord } from '../types.js';
-import { execGit } from './git.js';
+import { execGit, tryFindUniqueLooseMergeBase, tryReadLooseCommitTree } from './git.js';
 import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
 import { classifyRequiredCi, type RequiredCheckList } from './required-ci.js';
 import { parseRepository, readTargetLandingPolicy } from './pr-required-ci.js';
+import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
 } from './verdict-ledger.js';
@@ -90,7 +91,8 @@ export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<Eval
   const impact = { ...noImpact, reasons: [validity.reason], carriedByPatchId: validity.carriedByPatchId };
   if (!validity.valid) return { ...impact, action: 'blocked-no-verdict' };
   if (exception !== undefined) {
-    const tree = (await execGit(worktreeRoot, ['--no-replace-objects', 'rev-parse', '--verify', `${head}^{tree}`])).trim();
+    const tree = await tryReadLooseCommitTree(worktreeRoot, head)
+      ?? (await execGit(worktreeRoot, ['--no-replace-objects', 'rev-parse', '--verify', `${head}^{tree}`])).trim();
     if (base !== exception.baseSha || head !== exception.headSha || trunk !== base || tree !== exception.treeSha) {
       return {
         ...noImpact, action: 'blocked-no-verdict',
@@ -100,7 +102,10 @@ export async function evaluateTrunkImpact(input: TrunkImpactInput): Promise<Eval
     impact.reasons.push(`Policy exception expires at ${exception.expiresAt}. Only a fresh manual landing is allowed.`);
   }
 
-  const trunkBase = input.stackMode ? (await execGit(worktreeRoot, ['merge-base', head, trunk])).trim() : base;
+  const trunkBase = input.stackMode
+    ? await tryFindUniqueLooseMergeBase(worktreeRoot, head, trunk)
+      ?? (await execGit(worktreeRoot, ['merge-base', head, trunk])).trim()
+    : base;
   const [prChanges, trunkChanges] = await Promise.all([
     changedPaths(worktreeRoot, `${base}..${head}`),
     changedPaths(worktreeRoot, `${trunkBase}..${trunk}`),
@@ -241,6 +246,9 @@ export type SafeLandingResult = {
 
 const execute = promisify(execFile);
 
+const defaultLandingExecutor: LandingExecutor = (command, args, options) =>
+  execute(command, [...args], { ...options, env: withoutReceiptSigningKeys(ambientEnv()) });
+
 async function githubJson(root: string, executor: LandingExecutor, args: readonly string[]): Promise<Record<string, unknown>> {
   const { stdout } = await executor('gh', args, { cwd: root });
   const result: unknown = JSON.parse(stdout);
@@ -310,7 +318,7 @@ export async function executeReviewedLanding(input: SafeLandingInput, confirm: C
 }
 
 async function executeLanding({
-  repoRoot, prNumber, mode, impact, executor = execute, dryRun = false, mergeQueue = false,
+  repoRoot, prNumber, mode, impact, executor = defaultLandingExecutor, dryRun = false, mergeQueue = false,
   riskAutoOnly = false, riskVerdict, requiredChecks,
 }: SafeLandingInput, approval: LandingConfirmation): Promise<SafeLandingResult> {
   if (impact.action === 'blocked-no-verdict' || impact.action === 'blocked-unverified-loosening') {
