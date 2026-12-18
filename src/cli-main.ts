@@ -52,6 +52,7 @@ import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from
 import { blockingGateDisplayIds } from './core/gate-admission.js';
 import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
+import { rejectedLinkedWorkReason } from './cli-review-read.js';
 import { resolveLinkedWorkItem } from './cli-review-task.js';
 import { parseWaveTasks } from './cli-wave-tasks.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
@@ -3059,8 +3060,14 @@ async function verdict(args: Invocation): Promise<number> {
         currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
         requireCountersign: patch.gateLoosening.length > 0, authPolicy,
       });
-      args.print(result, result.reason);
-      return result.valid ? 0 : 1;
+      const rejectionReason = await rejectedLinkedWorkReason({
+        root, evidenceDir: state.evidenceDir, records, prRef, patch,
+      });
+      const checked = result.valid && rejectionReason !== undefined
+        ? { valid: false, carriedByPatchId: false, reason: rejectionReason }
+        : result;
+      args.print(checked, checked.reason);
+      return checked.valid ? 0 : 1;
     }
     case 'countersign': {
       if (previous === undefined) throw new Error(`No verdict for ${prRef}`);
@@ -3100,13 +3107,22 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
     if (patch.baseSha !== mergeBase) throw new Error('--base must match the merge base of the PR head and trunk');
   }
-  let impact = await evaluateTrunkImpact({
+  const rejectionReason = await rejectedLinkedWorkReason({
+    root, evidenceDir: state.evidenceDir, records, prRef, patch,
+  });
+  const evaluated = await evaluateTrunkImpact({
     worktreeRoot: root, baseRef: patch.baseSha, headRef: patch.headSha, trunkRef: trunk, rebasedCount,
     verdictRecord: previous, gateLoosening: patch.gateLoosening,
     currentHeadSha: patch.headSha, currentPatchId: patch.patchId, currentBaseSha: patch.baseSha,
     currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
     authPolicy: verdictAuthPolicy(args.env), stackMode: mode === 'stack',
   });
+  let impact = rejectionReason !== undefined && evaluated.action === 'merge'
+    ? {
+      overlappingFiles: [], lockfileChangedOnBoth: false, callerFilesChanged: [], carriedByPatchId: false,
+      action: 'blocked-no-verdict' as const, reasons: [rejectionReason],
+    }
+    : evaluated;
   if (mode === 'full' && impact.action === 'merge' && previous !== undefined) {
     const repo = await repository(args, root);
     const resolved = await resolvePolicy(args, repo);
