@@ -16,6 +16,8 @@ import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../c
 import type { CheckSkip, GateFinding, LineRange, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
 import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
 import { classifyTestExecution } from './test-evidence.js';
+import { runObservedNodeTestPlan } from './test-budget-node.js';
+import { evaluateOpaqueCommandBudgetBoundary } from './test-plan.js';
 
 export const MISSION_PROCESS_LIMITS = { timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024 } as const;
 const runFile = promisify(execFile);
@@ -830,7 +832,7 @@ export async function runTsJsTest(
       const temporary = join(scratch, 'tmp');
       const cache = join(scratch, 'cache');
       await Promise.all([ensureDir(temporary), ensureDir(cache)]);
-      const env = {
+      const env: NodeJS.ProcessEnv = {
         ...environment,
         NODE_TEST_CONTEXT: undefined,
         TMPDIR: temporary,
@@ -841,20 +843,57 @@ export async function runTsJsTest(
         YARN_CACHE_FOLDER: cache,
         BUN_INSTALL_CACHE_DIR: cache,
       };
+      const plan = options.budgetPlan;
+      const canObserveNode = plan !== undefined
+        && tool === 'node-test'
+        && (plan.budget.adapter === undefined || plan.budget.adapter === 'auto' || plan.budget.adapter === 'node-test')
+        && (!env.NODE_OPTIONS || env.NODE_OPTIONS.trim() === '');
+      if (canObserveNode && plan !== undefined) {
+        const observed = await runObservedNodeTestPlan({
+          worktreeRoot: root,
+          scratchDir: scratch,
+          executable: resolved.executable,
+          nodeArgs: ['--test'],
+          explicitFiles: options.file === undefined ? [] : [options.file],
+          stdoutReporter: 'tap',
+          env,
+          plan,
+          ...(limits?.timeout === undefined ? {} : { timeoutMs: limits.timeout }),
+        });
+        return {
+          tool,
+          mode,
+          command,
+          durationMs: performance.now() - start,
+          exitCode: observed.exitCode,
+          status: observed.exitCode === 0 ? 'pass' : 'fail',
+          stdout: observed.stdout,
+          stderr: observed.stderr,
+          execution: observed.execution,
+          budget: observed.budget,
+        };
+      }
       const execute = tool === 'generic-test' ? executePackageManager : executeFile;
       const execArgs = tool === 'node-test' && (options.file !== undefined || hasAtMostOneDiscoveredNodeTestFile(root))
         ? ['--test', '--experimental-test-isolation=none', ...resolved.args.slice(1)]
         : resolved.args;
       const output = await execute(resolved.executable, execArgs, root, env, false, limits);
+      const boundary = plan !== undefined ? await evaluateOpaqueCommandBudgetBoundary(root, plan, command) : undefined;
+      const rawStderr = output.error === undefined ? output.stderr : output.error;
+      const mergedStderr = boundary?.blockingMessage === undefined
+        ? rawStderr
+        : [rawStderr, boundary.blockingMessage].filter(Boolean).join('\n');
+      const finalExitCode = boundary?.blockingMessage !== undefined && output.exitCode === 0 ? 1 : output.exitCode;
       return {
-        tool, mode, command, durationMs: performance.now() - start, exitCode: output.exitCode,
-        status: output.error !== undefined ? 'error' : output.exitCode === 0 ? 'pass' : 'fail',
-        stdout: output.stdout, stderr: output.error === undefined ? output.stderr : output.error,
+        tool, mode, command, durationMs: performance.now() - start, exitCode: finalExitCode,
+        status: output.error !== undefined ? 'error' : finalExitCode === 0 ? 'pass' : 'fail',
+        stdout: output.stdout, stderr: mergedStderr,
         execution: classifyTestExecution({
           exitCode: output.exitCode, stdout: output.stdout, stderr: output.stderr,
           workspace: { cwd: root, root },
           ...(output.error !== undefined ? { startupFailure: output.error } : {}),
         }),
+        ...(boundary === undefined ? {} : { budget: boundary.budget }),
       };
     } finally {
       await rm(scratch, { recursive: true, force: true });

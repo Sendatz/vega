@@ -258,6 +258,29 @@ export interface TestBudgetGateOutcome {
   readonly durationMs: number;
 }
 
+export interface TestBudgetPlan {
+  readonly mode: string;
+  readonly budget: ModeBudget;
+  readonly explicit: boolean;
+  readonly baseSha?: string;
+}
+
+export interface TestBudgetFirstEffect {
+  readonly metric: CostMetric;
+  readonly detail: string;
+  readonly callerLocation?: string;
+}
+
+export interface TestBudgetRunReport {
+  readonly mode: string;
+  readonly adapter: TestBudgetAdapter;
+  readonly observed: boolean;
+  readonly decision: BudgetDecision;
+  readonly totalUnits: number;
+  readonly totalCases?: number;
+  readonly firstEffects?: Readonly<Record<string, readonly TestBudgetFirstEffect[]>>;
+}
+
 export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
 export type VerifySurfaceKind = VerifyTargetKind;
 export type VerifyDriverKind = 'cli' | 'web' | 'api' | 'mobile' | 'custom';
@@ -694,6 +717,7 @@ export interface TestRunOptions {
   readonly spec?: TestModeSpec;
   readonly packDir?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly budgetPlan?: TestBudgetPlan;
 }
 
 export interface TestRunResult {
@@ -701,6 +725,7 @@ export interface TestRunResult {
   readonly mode: TestRunMode;
   readonly status: 'pass' | 'fail' | 'error';
   readonly execution?: TestExecutionEvidence;
+  readonly budget?: TestBudgetRunReport;
   readonly exitCode: number;
   readonly durationMs: number;
   readonly command: string;

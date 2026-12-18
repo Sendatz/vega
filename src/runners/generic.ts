@@ -12,6 +12,8 @@ import type {
 } from '../types.js';
 import { classifyTestExecution } from './test-evidence.js';
 import { regularNodeSpec } from './direct-node-spec.js';
+import { runObservedNodeTestPlan } from './test-budget-node.js';
+import { evaluateOpaqueCommandBudgetBoundary, parseDirectNodeTestInvocation } from './test-plan.js';
 
 function trustRequiredMessage(trustFix = 'svega trust approve'): string {
   return `Repository-defined commands require approval. Run: ${trustFix}`;
@@ -214,6 +216,35 @@ export async function runGenericTest(options: TestRunOptions & {
       await ensureDir(cache);
       const { env, scrubbedKeys } = scrubProcessEnv(options.env ?? ambientEnv(), scrubbedEnvKeys);
       const runEnv = { ...env, ...spec.env, TMPDIR: tmp, XDG_CACHE_HOME: cache };
+      const plan = options.budgetPlan;
+      const budgetedNode = plan !== undefined
+        && sandbox.sandboxProfile === undefined
+        && (plan.budget.adapter === undefined || plan.budget.adapter === 'auto' || plan.budget.adapter === 'node-test')
+        ? parseDirectNodeTestInvocation(command, runEnv)
+        : undefined;
+      if (plan !== undefined && budgetedNode !== undefined) {
+        const observed = await runObservedNodeTestPlan({
+          worktreeRoot,
+          scratchDir: scratch,
+          executable: budgetedNode.executable,
+          nodeArgs: budgetedNode.nodeArgs,
+          explicitFiles: budgetedNode.explicitFiles,
+          stdoutReporter: budgetedNode.stdoutReporter,
+          env: runEnv,
+          plan,
+        });
+        return {
+          ...base,
+          exitCode: observed.exitCode,
+          status: observed.exitCode === 0 ? 'pass' : 'fail',
+          stdout: observed.stdout,
+          stderr: observed.stderr,
+          scrubbedEnvKeys: scrubbedKeys,
+          execution: observed.execution,
+          budget: observed.budget,
+          durationMs: performance.now() - start,
+        };
+      }
       const rawCommand = isolated ? spec.isolatedCommand : spec.command;
       const directNode = rawCommand === command
         ? await regularNodeSpec(rawCommand, worktreeRoot, withoutReceiptSigningKeys({ ...runEnv, NODE_TEST_CONTEXT: undefined }))
@@ -221,16 +252,23 @@ export async function runGenericTest(options: TestRunOptions & {
       const { exitCode, stdout, stderr, failure } = await runShell(command, worktreeRoot, {
         ...sandbox, env: runEnv, ...(directNode === undefined ? {} : { directNode }),
       });
+      const boundary = plan !== undefined ? await evaluateOpaqueCommandBudgetBoundary(worktreeRoot, plan, command) : undefined;
+      const baseStderr = failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n');
+      const mergedStderr = boundary?.blockingMessage === undefined
+        ? baseStderr
+        : [baseStderr, boundary.blockingMessage].filter(Boolean).join('\n');
+      const finalExitCode = boundary?.blockingMessage !== undefined && exitCode === 0 ? 1 : exitCode;
       return {
-        ...base, exitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
+        ...base, exitCode: finalExitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
         execution: classifyTestExecution({
           exitCode, stdout, stderr, workspace: { cwd: worktreeRoot, root: worktreeRoot },
           ...(directNode === undefined ? {} : { nodeSpecFiles: directNode.args.slice(2) }),
           ...(failure === undefined ? {} : { startupFailure: failure }),
         }),
-        status: failure !== undefined ? 'error' : exitCode === 0 ? 'pass' : 'fail',
-        stderr: failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n'),
+        status: failure !== undefined ? 'error' : finalExitCode === 0 ? 'pass' : 'fail',
+        stderr: mergedStderr,
         durationMs: performance.now() - start,
+        ...(boundary === undefined ? {} : { budget: boundary.budget }),
       };
     } finally {
       await rm(scratch, { recursive: true, force: true });
