@@ -4659,6 +4659,9 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       outcome = { ...outcome, proof: withScopeReview(proof, record) };
     }
 
+    if (outcome.passed && outcome.proof.exception !== undefined) {
+      await assertExceptionTargetCurrent(args, state.repoCommonDir, claimed, outcome.proof.exception.target);
+    }
     const updated = await updateWorkStore(state.storePath, async (store) => {
       const current = findWorkItemOrThrow(store, storedId);
       assertActiveRunToken(current, token);
