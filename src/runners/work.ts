@@ -24,6 +24,7 @@ import { hasExercisingCheck } from '../core/check-evidence.js';
 import { tryFindUniqueLooseMergeBase, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import { evaluateTrunkImpact } from '../core/landing.js';
+import { rejectedLinkedWorkChangeReason } from '../core/review-history.js';
 import { reproExercises } from '../core/repro-exercise.js';
 import { isDocumentationOnly } from '../core/risk-policy.js';
 import { ambientEnv, withAmbientEnv } from '../core/signing-env.js';
@@ -108,6 +109,7 @@ export interface ObserveWorkOptions {
   readonly trunkRef: string;
   readonly repoRoot?: string;
   readonly ledgerRecord?: VerdictRecord;
+  readonly ledgerRecords?: readonly VerdictRecord[];
   readonly currentPolicyHash?: string;
   readonly authPolicy?: VerdictAuthPolicy;
   readonly executor?: WorkExecutor;
@@ -666,6 +668,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
       reason: 'The task check and the recorded review disagree on the policy exception. Run new checks and a fresh independent review.',
     };
   }
+  let validCurrentDeltaFingerprint: string | undefined;
 
   if (gitCwd !== undefined) {
     const canFastGit = options.executor === undefined;
@@ -839,7 +842,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
             }
           }
           if (verdictValid?.valid === false) throw new Error(verdictValid.reason);
-          const [currentPatchId, currentDeltaFingerprint, gateLoosening] = await Promise.all([
+          const [currentPatchId, computedDeltaFingerprint, gateLoosening] = await Promise.all([
             computeGitPatchId(gitCwd, baseSha, branchHeadSha),
             computeDeltaFingerprint(gitCwd, baseSha, branchHeadSha),
             detectGateLoosening(gitCwd, baseSha, branchHeadSha),
@@ -849,12 +852,13 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
             currentHeadSha: branchHeadSha,
             currentPatchId,
             currentBaseSha: baseSha,
-            currentDeltaFingerprint,
+            currentDeltaFingerprint: computedDeltaFingerprint,
             ...(options.currentPolicyHash === undefined ? {} : { currentPolicyHash: options.currentPolicyHash }),
             ...(options.authPolicy === undefined ? {} : { authPolicy: options.authPolicy }),
             requireCountersign: gateLoosening.length > 0,
           });
           verdictValid = validity;
+          if (validity.valid) validCurrentDeltaFingerprint = computedDeltaFingerprint;
           if (validity.valid) {
             const gate = options.item.gate;
             const record = options.ledgerRecord;
@@ -973,6 +977,35 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
       }
     } else {
       remote = parseRemotePr(ghResult.stdout.toString('utf8'));
+    }
+  }
+
+  if (
+    gitCwd !== undefined
+    && options.ledgerRecords !== undefined
+    && options.item.stage === 'review-passed'
+    && verdictValid?.valid === true
+    && branchHeadSha !== undefined
+    && validCurrentDeltaFingerprint !== undefined
+  ) {
+    try {
+      const rejectionReason = await rejectedLinkedWorkChangeReason({
+        root: gitCwd,
+        item: options.item,
+        records: options.ledgerRecords,
+        prRef: options.item.verdict.prRef,
+        patch: { headSha: branchHeadSha, deltaFingerprint: validCurrentDeltaFingerprint },
+        ...(remote.available && remote.pr !== undefined ? { discoveredPr: remote.pr.number } : {}),
+      });
+      if (rejectionReason !== undefined) {
+        verdictValid = { valid: false, carriedByPatchId: false, reason: rejectionReason };
+      }
+    } catch {
+      verdictValid = {
+        valid: false,
+        carriedByPatchId: false,
+        reason: 'Git could not prove whether this change was already rejected. Fresh independent verification is required.',
+      };
     }
   }
 

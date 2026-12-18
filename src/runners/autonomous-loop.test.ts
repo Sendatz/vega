@@ -825,6 +825,7 @@ test('gates and commits same-size changes even when Git stat metadata matches th
   });
   assert.equal(gate.checks[0]?.stdout, 'tracked.txt\n');
   assert.deepEqual(gate.diff.changedFiles, ['tracked.txt']);
+  assert.equal(gate.status, 'fail');
   const verified = await runMissionGate({ ...key, gateVerifier: async () => passingMissionVerification() });
   assert.equal(verified.status, 'pass');
   const outcome = await finalizeMissionJob({ ...key, verdict: 'approve', summary: 'Reviewed' });
