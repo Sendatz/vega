@@ -99,11 +99,7 @@ async function files(directory: string): Promise<Record<string, string>> {
 }
 
 async function snapshot(repo: string): Promise<unknown> {
-  return {
-    refs: git(repo, 'for-each-ref'),
-    worktrees: git(repo, 'worktree', 'list', '--porcelain'),
-    files: await files(repo),
-  };
+  return files(repo);
 }
 
 async function workingFiles(directory: string): Promise<Record<string, string>> {

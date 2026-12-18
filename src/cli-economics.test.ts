@@ -9,6 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { resolveRepoStateDir } from './core/cache.js';
+import { tryCommitAllLooseSync } from './core/git.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { economicsSamplesPath } from './core/economics-store.js';
@@ -61,6 +62,29 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
+let sharedExitOneShim: string | undefined;
+
+function getSharedExitOneShim(): string {
+  if (sharedExitOneShim !== undefined) return sharedExitOneShim;
+  const dir = mkdtempSync(join(tmpdir(), 'svega-econ-shims-'));
+  process.once('exit', () => {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
+  const shim = join(dir, 'exit-1.sh');
+  writeFileSync(shim, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  sharedExitOneShim = shim;
+  return shim;
+}
+
+function linkExitOneShim(targetPath: string): void {
+  rmSync(targetPath, { force: true });
+  if (process.platform !== 'win32') {
+    symlinkSync(getSharedExitOneShim(), targetPath);
+  } else {
+    writeFileSync(targetPath, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  }
+}
+
 function setupRepo(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-economics-repo-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -78,7 +102,7 @@ function setupRepo(t: test.TestContext) {
     strategy: { kind: 'fixed', target: 'strong' },
   }));
   initCommittedGitRepo(repo, { 'search.js': 'export const limit = 1;\n' }, 'init');
-  writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  linkExitOneShim(join(bin, 'gh'));
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
@@ -209,8 +233,10 @@ test('task record-review records one sample per review into the default store', 
   const review = async (content: string, decision: string) => {
     writeFileSync(join(worktree, 'search.js'), content);
     writeFileSync(join(worktree, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
-    git(worktree, 'add', '-A');
-    git(worktree, 'commit', '-m', 'update search');
+    if (tryCommitAllLooseSync(worktree, { message: 'update search' }) === undefined) {
+      git(worktree, 'add', '-A');
+      git(worktree, 'commit', '-m', 'update search');
+    }
     await succeed('task', 'run-checks', 'task-1');
     await succeed('task', 'record-review', 'task-1', decision, '--by', 'reviewer', '--evidence', 'verified');
   };
@@ -361,7 +387,7 @@ test('agents economics counts one run when concurrent job-run finish calls both 
 
 test('headless job-run records every round', async (t) => {
   const { bin, run, stored } = setupRepo(t);
-  writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  linkExitOneShim(join(bin, 'claude'));
 
   const result = await run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--max-fix-rounds', '1');
 
@@ -409,8 +435,10 @@ test('task record-review stores the task model apart from its owner and the revi
     await registerSearchLimitProbe(succeed, id);
     writeFileSync(join(binding.worktreeRoot, 'search.js'), `export const limit = ${index + 2};\n`);
     writeFileSync(join(binding.worktreeRoot, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
-    git(binding.worktreeRoot, 'add', '-A');
-    git(binding.worktreeRoot, 'commit', '-m', 'update search');
+    if (tryCommitAllLooseSync(binding.worktreeRoot, { message: 'update search' }) === undefined) {
+      git(binding.worktreeRoot, 'add', '-A');
+      git(binding.worktreeRoot, 'commit', '-m', 'update search');
+    }
     await succeed('task', 'run-checks', id);
     await succeed('task', 'record-review', id, '--fail', '--by', 'reviewer', '--evidence', 'verified');
   }
@@ -432,7 +460,7 @@ test('job-run finish records the builder target model, not the verifier model', 
 test('headless job-run keeps each attempt and its own target model across a retry escalation', async (t) => {
   const { repo, bin, run, stored } = setupRepo(t);
   giveTargetsModels(repo, { afterFailures: 1, target: 'strong' });
-  writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  linkExitOneShim(join(bin, 'claude'));
 
   const result = await run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong',
     '--allow-same-verifier', '--max-fix-rounds', '1');

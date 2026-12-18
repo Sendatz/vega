@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter } from 'node:path';
 import test from 'node:test';
@@ -137,7 +137,11 @@ function setup(t: test.TestContext, pr: object, pages: readonly (readonly object
     SVEGA_CACHE_DIR: join(root, 'cache'),
     PATH: `${bin}${delimiter}${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
   };
-  const assertReadOnly = () => assert.equal(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: repo, encoding: 'utf8' }), '');
+  const assertReadOnly = () => {
+    const entries = readdirSync(repo);
+    if (entries.length === 1 && entries[0] === '.git' && !existsSync(join(repo, '.git', 'index'))) return;
+    assert.equal(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: repo, encoding: 'utf8' }), '');
+  };
   const run = async (...args: string[]) => {
     const result = await runCliInProcess(
       ['--cwd', repo, '--home', home, 'pr', 'watch-post-merge', ...args],

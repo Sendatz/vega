@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, sep } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { resolveCacheRoot } from './core/cache.js';
 import { resolvePackSource } from './core/pack-sources.js';
 import { runStep } from './runners/feature-step.js';
 import type { PackScope } from './types.js';
@@ -341,6 +342,7 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
     npm_config_fetch_retries: '0',
     TMPDIR: temporary,
     TEMP: temporary,
+    NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache'),
     PATH: [nodeDirectory, process.env.PATH].filter((entry): entry is string => entry !== undefined && entry !== '').join(delimiter),
   };
   assert.equal(env.PATH?.split(delimiter)[0], nodeDirectory);

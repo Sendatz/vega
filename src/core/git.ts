@@ -2105,6 +2105,7 @@ export function tryResolveLooseHeadSync(worktreeRoot: string): string | undefine
 export interface FastCommitOptions {
   readonly message: string;
   readonly allowEmpty?: boolean;
+  readonly onlyTracked?: boolean;
   readonly authorName?: string;
   readonly authorEmail?: string;
   readonly expectedTreeSha?: string;
@@ -2263,12 +2264,16 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
     if (parentTreeSha === undefined) return undefined;
   }
   const indexPath = join(dirs.gitDir, 'index');
+  let existingIndexEntries: ReadonlyMap<string, DiskFileEntry> | undefined;
   if (statSync(indexPath, { throwIfNoEntry: false })?.isFile()) {
     try {
-      if (parseDircV2RegularEntries(readFileSync(indexPath)) === undefined) return undefined;
+      existingIndexEntries = parseDircV2RegularEntries(readFileSync(indexPath));
+      if (existingIndexEntries === undefined) return undefined;
     } catch {
       return undefined;
     }
+  } else if (options.onlyTracked === true) {
+    return undefined;
   }
   const authorName = options.authorName ?? env.GIT_AUTHOR_NAME ?? 'Test User';
   const authorEmail = options.authorEmail ?? env.GIT_AUTHOR_EMAIL ?? 'test@example.com';
@@ -2285,6 +2290,12 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   } = { filesSeen: 0, aborted: false, payloads: [], indexFiles: [] };
   const rootOid = collectDiskCommitTreeSync(worktreeRoot, '', true, state);
   if (state.aborted || rootOid === null) return undefined;
+  if (options.onlyTracked === true) {
+    if (existingIndexEntries === undefined) return undefined;
+    for (const file of state.indexFiles) {
+      if (!existingIndexEntries.has(file.pathBuf.toString('utf8'))) return undefined;
+    }
+  }
   const rootTreeHex = rootOid.toString('hex');
   if (options.expectedTreeSha !== undefined && rootTreeHex !== options.expectedTreeSha) return undefined;
   if (parentTreeSha !== undefined && rootTreeHex === parentTreeSha && options.allowEmpty !== true) return undefined;

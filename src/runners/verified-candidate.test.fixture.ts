@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -158,8 +158,16 @@ export async function fixture(headFiles: Readonly<Record<string, string>> = { 's
   if (process.platform !== 'win32') {
     symlinkSync(getSharedDriverShim(), shellScript);
   }
+  const currentBranch = (): string | undefined => {
+    try {
+      const headText = readFileSync(join(root, '.git', 'HEAD'), 'utf8').replace(/\r?\n$/, '');
+      return headText.startsWith('ref: refs/heads/') ? headText.slice('ref: refs/heads/'.length) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const commit = async (branch: string, files: Readonly<Record<string, string>>): Promise<string> => {
-    if (git(root, 'branch', '--show-current') !== branch) git(root, 'checkout', '-q', branch);
+    if ((currentBranch() ?? git(root, 'branch', '--show-current')) !== branch) git(root, 'checkout', '-q', branch);
     for (const [path, content] of Object.entries(files)) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(join(root, path), content);
