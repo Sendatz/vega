@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
-import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
 import { runMission } from './mission.js';
 import type { MissionReport, MissionScopeBudget } from './mission.js';
@@ -74,7 +74,7 @@ async function mission(t: TestContext, { jobIds = ['fix'], base = [], prepare, b
   t.after(() => rm(directory, { recursive: true, force: true }));
   process.env['XDG_CONFIG_HOME'] = join(directory, 'config');
   const repoRoot = join(directory, 'repo');
-  copyDirSync(getScopeBaseTemplate(), repoRoot);
+  copyTemplateDirSync(getScopeBaseTemplate(), repoRoot);
   if (base.length > 0) {
     for (const file of base) await write(repoRoot, file);
     await execGit(repoRoot, ['add', '.']);

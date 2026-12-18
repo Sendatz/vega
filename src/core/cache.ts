@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { constants, copyFileSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, copyFileSync, mkdirSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { CachePaths, StackId } from '../types.js';
@@ -19,6 +19,7 @@ export async function ensureDir(path: string): Promise<void> {
 }
 
 export async function readJsonIfExists(path: string): Promise<unknown> {
+  if (statSync(path, { throwIfNoEntry: false }) === undefined) return undefined;
   try {
     const data: unknown = JSON.parse(await readFile(path, 'utf8'));
     return data;
@@ -28,18 +29,20 @@ export async function readJsonIfExists(path: string): Promise<unknown> {
   }
 }
 
+let atomicWriteCounter = 0;
+
 export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
   const json = JSON.stringify(value, null, 2);
   if (json === undefined) throw new TypeError('Value cannot be serialized as JSON');
   const parent = dirname(path);
-  await ensureDir(parent);
-  const temporary = await mkdtemp(join(parent, '.svega-json-'));
-  const file = join(temporary, 'value.json');
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const file = join(parent, `.svega-json-${process.pid}-${++atomicWriteCounter}-${randomUUID().slice(0, 8)}.tmp`);
   try {
-    await writeFile(file, `${json}\n`, { mode: 0o600 });
+    await writeFile(file, `${json}\n`, { mode: 0o600, flag: 'wx' });
     await rename(file, path);
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
+  } catch (error) {
+    await unlink(file).catch(() => undefined);
+    throw error;
   }
 }
 

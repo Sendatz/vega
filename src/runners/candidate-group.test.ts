@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node
 import { join } from 'node:path';
 import { after, before, describe, test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 
 type ObjectFormat = 'sha1' | 'sha256';
 type MergeGroupInput = {
@@ -34,8 +35,12 @@ before(() => replaceGitVariables(fixtureEnvironment()));
 after(() => replaceGitVariables(inheritedEnvironment));
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
-    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: fixtureEnvironment(),
+  const env = fixtureEnvironment();
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full, env);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env,
   }).trim();
 }
 

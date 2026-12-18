@@ -255,8 +255,20 @@ async function buildBaseReviewedTemplate(cacheRoot: string, overlap: boolean): P
   assert.ok(worktree, added.stdout);
   const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
   writeFileSync(join(root, 'branch'), branch);
-  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e',
-    "import test from 'node:test'; import assert from 'node:assert/strict'; import * as lib from './lib.mjs'; test('value', () => { assert.equal(typeof lib.value, 'function'); assert.ok([1, 2].includes(lib.value())); });");
+  const valueTapProbe = `PATH=/usr/bin:/bin
+if grep -Eq '^  return [12];$' lib.mjs; then
+  printf "TAP version 13\\n# Subtest: value\\nok 1 - value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 0
+else
+  printf "TAP version 13\\n# Subtest: value\\nnot ok 1 - value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'unexpected value'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 1
+fi`;
+  if (process.platform !== 'win32') {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', '/bin/sh', '-c', valueTapProbe);
+  } else {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e',
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import * as lib from './lib.mjs'; test('value', () => { assert.equal(typeof lib.value, 'function'); assert.ok([1, 2].includes(lib.value())); });");
+  }
   write(worktree, 'lib.mjs', lib(2));
   write(worktree, 'lib.test.mjs', libTest);
   if (overlap) write(worktree, 'notes.txt', notes({ 2: ' (task)' }));

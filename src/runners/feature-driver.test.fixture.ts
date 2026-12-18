@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import type { VerifyDriverSpec } from '../types.js';
 import type { FeatureDriverOptions } from './feature-driver.js';
 
@@ -56,11 +57,14 @@ function ensureDriverTemplate(): CachedDriverRepoTemplate {
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_ATTR_NOSYSTEM: '1',
     };
-    execFileSync('git', ['init', '--template=', '-qb', 'main', repoDir], { env: gitEnv });
+    const git = (...a: string[]) => (tryExecGitSyncInProcess(repoDir, a, gitEnv) ?? execFileSync('git', a, { cwd: repoDir, env: gitEnv, encoding: 'utf8' })).trim();
+    if (tryExecGitSyncInProcess(tplRoot, ['init', '--template=', '-qb', 'main', repoDir], gitEnv) === undefined) {
+      execFileSync('git', ['init', '--template=', '-qb', 'main', repoDir], { env: gitEnv });
+    }
     const commit = (message: string): string => {
-      execFileSync('git', ['add', '--all'], { cwd: repoDir, env: gitEnv });
-      execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message], { cwd: repoDir, env: gitEnv });
-      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' }).trim();
+      git('add', '--all');
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message);
+      return git('rev-parse', 'HEAD');
     };
     const original = join(repoDir, 'src', 'old', 'pay.ts');
     mkdirSync(join(repoDir, 'src', 'old'), { recursive: true });
@@ -83,7 +87,7 @@ export async function featureDriverFixture(t: TestContext): Promise<FeatureDrive
   t.after(() => rm(root, { recursive: true, force: true }));
   const repoRoot = join(root, 'target repo');
   const tpl = ensureDriverTemplate();
-  copyDirSync(tpl.repoDir, repoRoot);
+  copyTemplateDirSync(tpl.repoDir, repoRoot);
   const { baseSha, headSha } = tpl;
 
   const web: VerifyDriverSpec = {

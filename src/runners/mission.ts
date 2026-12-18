@@ -12,8 +12,9 @@ import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '
 import { resolveRepoExtensions, type ExtensionsConfig } from '../core/extensions.js';
 import {
   execGit, gitWorktreeRoot, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryCommitAllLooseSync,
-  tryDiffLooseTreeNumstat, tryIsLooseCommitAncestor, tryReadLooseCommitTree, tryRemoveLinkedWorktreeInProcess,
-  tryResolveLooseCommit, tryResolveSymbolicRef, tryWriteSnapshotTreeAndIndexInProcess, tryWriteSnapshotTreeInProcess,
+  tryDiffLooseTreeNumstat, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryReadLooseCommitTree,
+  tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit, tryResolveSymbolicRef,
+  tryWriteSnapshotTreeAndIndexInProcess, tryWriteSnapshotTreeInProcess,
 } from '../core/git.js';
 import { acquireLock, releaseLock } from '../core/lock.js';
 import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
@@ -964,6 +965,10 @@ async function commitApprovedJob(
   if (await missionTreeSha(worktreePath, directory) !== gate.treeSha) throw new Error('The worktree changed since the gate');
   const fastBeforeHead = await tryResolveLooseCommit(worktreePath, 'HEAD');
   const fastBeforeTree = typeof fastBeforeHead === 'string' ? await tryReadLooseCommitTree(worktreePath, fastBeforeHead) : undefined;
+  if (options.committer === undefined && fastBeforeTree !== undefined && fastBeforeTree === gate.treeSha
+    && typeof fastBeforeHead === 'string' && await tryIsWorktreeCleanAtHead(worktreePath) === true) {
+    return fastBeforeHead;
+  }
   if (options.committer === undefined && fastBeforeTree !== undefined && fastBeforeTree !== gate.treeSha) {
     const fastCommitted = tryCommitAllLooseSync(worktreePath, { message, expectedTreeSha: gate.treeSha });
     if (fastCommitted !== undefined) {

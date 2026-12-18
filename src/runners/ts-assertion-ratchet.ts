@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { readCommittedSources } from '../core/committed-sources.js';
-import { execGit } from '../core/git.js';
+import { computeUniqueAnchorDiffHunks, execGit } from '../core/git.js';
 import { applyRatchet } from '../core/ratchet.js';
 import type { ChangedScope, GateFinding, RatchetedCheckResult, RawCheckOutput } from '../types.js';
 import { isInside } from './generic.js';
@@ -27,41 +27,26 @@ function trySynthesizeSingleHunkDiff(
   if (curText.includes('\ufffd')) return undefined;
   const oldLines = base.match(/[^\n]*\n/g) ?? [];
   const newLines = curText.match(/[^\n]*\n/g) ?? [];
-  let prefix = 0;
-  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix += 1;
-  let endOld = oldLines.length - 1;
-  let endNew = newLines.length - 1;
-  while (endOld >= prefix && endNew >= prefix && oldLines[endOld] === newLines[endNew]) {
-    endOld -= 1;
-    endNew -= 1;
-  }
-  const oldMid = oldLines.slice(prefix, endOld + 1);
-  const newMid = newLines.slice(prefix, endNew + 1);
-  if (oldMid.length === 0 && newMid.length === 0) return '';
-  if (oldMid.length === 0) {
-    if ((prefix > 0 && newMid[newMid.length - 1] === newLines[prefix - 1])
-      || (endNew + 1 < newLines.length && newMid[0] === newLines[endNew + 1])) return undefined;
-  } else if (newMid.length === 0) {
-    if ((prefix > 0 && oldMid[oldMid.length - 1] === oldLines[prefix - 1])
-      || (endOld + 1 < oldLines.length && oldMid[0] === oldLines[endOld + 1])) return undefined;
-  } else {
-    const newSet = new Set(newMid);
-    if (oldMid.some((line) => newSet.has(line))) return undefined;
-  }
-  const oldStart = oldMid.length === 0 ? prefix : prefix + 1;
-  const newStart = newMid.length === 0 ? prefix : prefix + 1;
-  const oldSpan = oldMid.length === 1 ? `${oldStart}` : `${oldStart},${oldMid.length}`;
-  const newSpan = newMid.length === 1 ? `${newStart}` : `${newStart},${newMid.length}`;
+  const hunks = computeUniqueAnchorDiffHunks(oldLines, newLines);
+  if (hunks === undefined) return undefined;
+  if (hunks.length === 0) return '';
   const oldPath = oldLines.length === 0 ? '/dev/null' : `a/${file}`;
   const newPath = newLines.length === 0 ? '/dev/null' : `b/${file}`;
-  return [
+  const out = [
     `diff --git a/${file} b/${file}\n`,
     `--- ${oldPath}\n`,
     `+++ ${newPath}\n`,
-    `@@ -${oldSpan} +${newSpan} @@\n`,
-    ...oldMid.map((line) => `-${line}`),
-    ...newMid.map((line) => `+${line}`),
-  ].join('');
+  ];
+  for (const h of hunks) {
+    const oldStart = h.oldCount === 0 ? h.oldIndex : h.oldIndex + 1;
+    const newStart = h.newCount === 0 ? h.newIndex : h.newIndex + 1;
+    const oldSpan = h.oldCount === 1 ? `${oldStart}` : `${oldStart},${h.oldCount}`;
+    const newSpan = h.newCount === 1 ? `${newStart}` : `${newStart},${h.newCount}`;
+    out.push(`@@ -${oldSpan} +${newSpan} @@\n`);
+    for (let i = 0; i < h.oldCount; i++) out.push(`-${oldLines[h.oldIndex + i] ?? ''}`);
+    for (let j = 0; j < h.newCount; j++) out.push(`+${newLines[h.newIndex + j] ?? ''}`);
+  }
+  return out.join('');
 }
 
 function fileDiff(root: string, baseSha: string, file: string): Promise<string> {

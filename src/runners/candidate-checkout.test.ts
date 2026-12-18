@@ -5,7 +5,8 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, write
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 
 for (const name of Object.keys(process.env)) {
@@ -15,7 +16,10 @@ process.env['GIT_CONFIG_GLOBAL'] = '/dev/null';
 process.env['GIT_CONFIG_NOSYSTEM'] = '1';
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
     cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
@@ -76,7 +80,7 @@ async function fixture(t: TestContext): Promise<Fixture> {
   const repo = join(root, 'target repo');
   const cache = join(root, 'candidate cache');
   const tpl = getCheckoutTemplate();
-  copyDirSync(tpl.dir, repo);
+  copyTemplateDirSync(tpl.dir, repo);
   return { root, repo, cache, base: tpl.base, head: tpl.head, input: { repoRoot: repo, cacheRoot: cache, baseSha: tpl.base, headSha: tpl.head, trunkSha: tpl.base } };
 }
 

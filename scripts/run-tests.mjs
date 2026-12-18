@@ -17,48 +17,48 @@ const unsplitFiles = new Set([
 ]);
 
 const seedWeightsMs = {
-  'dist/phase5-mutants.test.js': 15000,
-  'dist/cli-mission-schedule.test.js': 13000,
-  'dist/cli.test.js': 12500,
-  'dist/ci-approval-consumer.test.js': 11300,
-  'dist/cli-task-observation-pool.test.js': 11100,
-  'dist/cli-landing-base.test.js': 7500,
-  'dist/inverted-pyramid.test.js': 7500,
-  'dist/cli-risk-landing.test.js': 6400,
-  'dist/cli-landing-carry.test.js': 5700,
-  'dist/cli-task-missing-trunk.test.js': 5200,
-  'dist/cli-economics.test.js': 5200,
-  'dist/runners/feature-driver-lifetime.test.js': 5000,
+  'dist/phase5-mutants.test.js': 16500,
+  'dist/cli.test.js': 16500,
+  'dist/cli-task-observation-pool.test.js': 12000,
+  'dist/cli-mission-schedule.test.js': 11600,
+  'dist/ci-approval-consumer.test.js': 11400,
+  'dist/cli-landing-base.test.js': 6900,
+  'dist/runners/autonomous-loop.test.js': 6800,
+  'dist/work-cli.test.js': 6600,
+  'dist/inverted-pyramid.test.js': 6500,
+  'dist/cli-landing-carry.test.js': 5400,
+  'dist/runners/code-runners.test.js': 5200,
+  'dist/cli-risk-landing.test.js': 5200,
+  'dist/runners/mission-scope.test.js': 5200,
+  'dist/runners/feature-driver-lifetime.test.js': 5100,
   'dist/runners/feature-driver-authorization.test.js': 4900,
-  'dist/cli-scope-trigger.test.js': 4600,
-  'dist/runners/autonomous-loop.test.js': 4500,
-  'dist/runners/code-runners.test.js': 4400,
-  'dist/core/git-worktrees.test.js': 4100,
-  'dist/cli-policy-legacy.test.js': 3800,
-  'dist/work-cli.test.js': 3700,
-  'dist/cli-verify-features.test.js': 3400,
-  'dist/cli-next-required-ci.test.js': 3400,
-  'dist/adapters/adapters.test.js': 3200,
-  'dist/runners/local-commit.test.js': 3200,
-  'dist/cli-repeat-review.test.js': 3100,
-  'dist/runners/candidate.test.js': 3000,
-  'dist/cli-economics-task-identity.test.js': 2900,
-  'dist/cli-model-trace.test.js': 2800,
-  'dist/core/verdict-landing.test.js': 2700,
-  'dist/core/doctor-runtime.test.js': 2700,
-  'dist/runners/mission-scope.test.js': 2600,
-  'dist/cli-task-exception-approval.test.js': 2600,
-  'dist/runners/candidate-checkout.test.js': 2600,
+  'dist/cli-task-missing-trunk.test.js': 4900,
+  'dist/cli-policy-legacy.test.js': 4900,
+  'dist/cli-economics.test.js': 4600,
+  'dist/core/git-worktrees.test.js': 4500,
+  'dist/runners/candidate.test.js': 4200,
+  'dist/runners/candidate-checkout.test.js': 4100,
+  'dist/cli-verify-features.test.js': 4000,
+  'dist/runners/generic-entry-evidence.test.js': 3700,
+  'dist/runners/feature-step.test.js': 3600,
+  'dist/adapters/adapters.test.js': 3400,
+  'dist/core/doctor-runtime.test.js': 3300,
+  'dist/cli-scope-trigger.test.js': 3100,
+  'dist/runners/local-commit.test.js': 3100,
+  'dist/cli-repeat-review.test.js': 2900,
+  'dist/runners/post-merge-recheck.test.js': 2700,
+  'dist/cli-next-required-ci.test.js': 2500,
   'dist/capability-contract.test.js': 2500,
   'dist/replay-location.test.js': 2400,
-  'dist/runners/feature-driver-baseline-proof.test.js': 2200,
+  'dist/cli-task-exception-approval.test.js': 2200,
+  'dist/cli-task-exception-lifecycle.test.js': 2100,
   'dist/cli-mission-native.test.js': 2100,
-  'dist/cli-task-model-retry.test.js': 1900,
-  'dist/cli-task-exception-lifecycle.test.js': 1800,
-  'dist/runners/landed-candidate.test.js': 1800,
-  'dist/runners/feature-driver-service.test.js': 1700,
-  'dist/work-proof-custom-mode.test.js': 1700,
-  'dist/runners/post-merge-recheck.test.js': 1500,
+  'dist/core/verdict-landing.test.js': 2100,
+  'dist/runners/landed-candidate.test.js': 2100,
+  'dist/core/repro-node-mode.test.js': 2100,
+  'dist/cli-model-trace.test.js': 2100,
+  'dist/cli-watch-post-merge.test.js': 2000,
+  'dist/runners/verified-candidate-before.test.js': 2000,
 };
 
 function resolveTimingsCachePath() {
@@ -227,7 +227,7 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
     }
     let parts = 1;
     if (binCount >= 8 && weight >= 10000) {
-      const cap = file === 'dist/cli.test.js' || file === 'dist/cli-mission-schedule.test.js' ? 3 : 2;
+      const cap = file === 'dist/cli.test.js' ? 4 : file === 'dist/cli-mission-schedule.test.js' ? 3 : 2;
       const maxParts = Math.min(countShardeableTopLevelTests(file), cap);
       if (maxParts > 1) parts = maxParts;
     }
@@ -655,7 +655,7 @@ for (let i = 0; i < results.length; i++) {
   }
 }
 
-if (hostLoad <= hostCores * 0.7) {
+if (process.env.SVEGA_RESET_TEST_TIMINGS === '1' || hostLoad <= hostCores * 0.9) {
   saveCachedTimings(cachedTimings, measured);
 }
 

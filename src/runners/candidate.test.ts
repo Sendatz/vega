@@ -7,13 +7,16 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { tryCommitAllLooseSync } from '../core/git.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from '../core/git.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import { withLandedCandidate } from './landed-candidate.js';
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
     cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
@@ -66,7 +69,7 @@ async function fixture(t: TestContext): Promise<{ root: string; repo: string; ca
   const repo = join(root, 'Repo');
   const cache = join(root, 'cache');
   const tpl = getCandidateTestTemplate();
-  copyDirSync(tpl.dir, repo);
+  copyTemplateDirSync(tpl.dir, repo);
   return { root, repo, cache, base: tpl.base, head: tpl.head, input: { repoRoot: repo, cacheRoot: cache, baseSha: tpl.base, headSha: tpl.head, trunkSha: tpl.base } };
 }
 

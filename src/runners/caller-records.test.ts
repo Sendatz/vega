@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { decodeCallerRecords } from './caller-records.js';
 
 async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
@@ -15,9 +16,12 @@ async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
     PATH: process.env['PATH'], HOME: cwd, XDG_CONFIG_HOME: cwd,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
   };
-  const git = (...args: string[]): string => execFileSync('git', [
-    '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args,
-  ], { cwd, env, encoding: 'utf8', stdio: 'pipe' });
+  const git = (...args: string[]): string => {
+    const full = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args];
+    const fast = tryExecGitSyncInProcess(cwd, full, env);
+    if (fast !== undefined) return fast;
+    return execFileSync('git', full, { cwd, env, encoding: 'utf8', stdio: 'pipe' });
+  };
   git('init', '-q', '--template=', '--object-format=' + format, '-b', 'main');
   const status = () => decodeCallerRecords(git(
     '--no-optional-locks', 'status', '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all',

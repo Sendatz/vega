@@ -6,7 +6,9 @@ import { createServer } from 'node:net';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit, tryDiffLooseRawEntries, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
+import {
+  execGit, tryDiffLooseRawEntries, tryIsWorktreeCleanAtHead, tryListWorkingChangedFilesFast, tryResolveLooseCommit,
+} from '../core/git.js';
 import { discoverModelCatalog, isDangerousVerificationArg, matchCoveredPaths } from '../core/model-catalog.js';
 import type {
   FormalDriftStatus,
@@ -555,6 +557,8 @@ const nameDiff = ['-c', 'diff.autoRefreshIndex=false', 'diff', '--name-only', '-
 
 async function workingFiles(root: string): Promise<string[]> {
   if (await tryIsWorktreeCleanAtHead(root) === true) return [];
+  const fast = await tryListWorkingChangedFilesFast(root);
+  if (fast !== undefined) return fast;
   const outputs = await Promise.all([
     execGit(root, [...nameDiff, '--cached', 'HEAD', '--']).catch(() => ''),
     execGit(root, [...nameDiff, '--']).catch(() => ''),
