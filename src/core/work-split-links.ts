@@ -1,22 +1,10 @@
-import type { WorkItem } from '../types.js';
+import type { WorkItem, WorkSplitFields } from '../types.js';
 import { scopeDecisionApplies, type ScopeDecision } from './scope-decision.js';
 
-export interface SplitFields {
-  readonly splitFrom?: { readonly parentId: string; readonly position: number; readonly planHash: string };
-  readonly splitInto?: { readonly headSha: string; readonly planHash: string; readonly childIds: readonly string[] };
-}
+export type { WorkSplitFields as SplitFields } from '../types.js';
 
-interface SplitFrom {
-  readonly parentId: string;
-  readonly position: number;
-  readonly planHash: string;
-}
-
-interface SplitInto {
-  readonly headSha: string;
-  readonly planHash: string;
-  readonly childIds: readonly string[];
-}
+type SplitFrom = NonNullable<WorkSplitFields['splitFrom']>;
+type SplitInto = NonNullable<WorkSplitFields['splitInto']>;
 
 const splitFromFields = ['parentId', 'position', 'planHash'] as const;
 const splitIntoFields = ['headSha', 'planHash', 'childIds'] as const;
@@ -76,10 +64,10 @@ function validParentDecision(item: WorkItem, splitInto: SplitInto, latest: (item
 }
 
 export function validSplitLinks(
-  items: readonly (WorkItem & SplitFields)[],
+  items: readonly (WorkItem & WorkSplitFields)[],
   latest: (item: WorkItem) => ScopeDecision | undefined,
 ): boolean {
-  const byId = new Map<string, WorkItem & SplitFields>();
+  const byId = new Map<string, WorkItem & WorkSplitFields>();
   for (const item of items) {
     if (byId.has(item.id)) return false;
     byId.set(item.id, item);
@@ -88,7 +76,7 @@ export function validSplitLinks(
   const splitFromById = new Map<string, SplitFrom>();
   const splitIntoById = new Map<string, SplitInto>();
   for (const item of items) {
-    const record = item as WorkItem & SplitFields & Record<string, unknown>;
+    const record = item as WorkItem & WorkSplitFields & Record<string, unknown>;
     if (('splitFrom' in record && !Object.hasOwn(record, 'splitFrom'))
       || ('splitInto' in record && !Object.hasOwn(record, 'splitInto'))) return false;
     if (Object.hasOwn(record, 'splitFrom')) {

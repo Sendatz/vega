@@ -1267,7 +1267,12 @@ export interface WorkActiveRun {
   readonly startedAt: string;
 }
 
-interface WorkCore {
+export interface WorkSplitFields {
+  readonly splitFrom?: { readonly parentId: string; readonly position: number; readonly planHash: string };
+  readonly splitInto?: { readonly headSha: string; readonly planHash: string; readonly childIds: readonly string[] };
+}
+
+interface WorkCore extends WorkSplitFields {
   readonly id: string;
   readonly title: string;
   readonly contract?: string;

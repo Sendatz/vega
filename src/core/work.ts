@@ -37,6 +37,7 @@ import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
 import { scopeDecisionApplies } from './scope-decision.js';
 import type { ScopeDecision, ScopeTarget } from './scope-decision.js';
+import { validSplitLinks } from './work-split-links.js';
 import { isExceptionTarget } from './task-exception-target.js';
 import { isExceptionReceipt } from './task-exception.js';
 import { isTaskAttribution, snapshotTaskIdentity } from './task-attribution.js';
@@ -701,7 +702,7 @@ export function isWorkStore(value: unknown): value is WorkStore {
     && isTimestamp(updatedAt)
     && isCount(nextSeq) && nextSeq >= 1
     && Array.isArray(items) && items.every(isWorkItem)
-    && new Set(items.map(({ id }) => id)).size === items.length;
+    && validSplitLinks(items as WorkItem[], latestScopeDecision);
 }
 
 export function defaultWorkStorePath(stateDir: string): string {
@@ -817,6 +818,8 @@ function coreFields(item: WorkItem) {
     ...(item.harness === undefined ? {} : { harness: item.harness }),
     binding: item.binding,
     ...(item.pr === undefined ? {} : { pr: item.pr }),
+    ...(item.splitFrom === undefined ? {} : { splitFrom: item.splitFrom }),
+    ...(item.splitInto === undefined ? {} : { splitInto: item.splitInto }),
     rebases: item.rebases,
     failedVerdicts: item.failedVerdicts,
     reproAttempts: item.reproAttempts,
