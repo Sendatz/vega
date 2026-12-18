@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { defaultWorkStorePath } from './core/work.js';
@@ -19,10 +20,32 @@ interface Store {
 const readStore = (fx: RepoFixture): Store =>
   JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8')) as Store;
 
+function hashDirTree(dir: string): string {
+  const hash = createHash('sha256');
+  const walk = (cur: string, prefix: string): void => {
+    for (const name of readdirSync(cur).sort()) {
+      const rel = prefix === '' ? name : `${prefix}/${name}`;
+      const full = join(cur, name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        hash.update(`L:${rel}:${readlinkSync(full)}\0`);
+      } else if (st.isDirectory()) {
+        hash.update(`D:${rel}\0`);
+        walk(full, rel);
+      } else if (st.isFile()) {
+        hash.update(`F:${rel}\0`);
+        hash.update(readFileSync(full));
+        hash.update('\0');
+      }
+    }
+  };
+  walk(dir, '');
+  return hash.digest('hex');
+}
+
 const snapshot = (fx: RepoFixture) => ({
   store: readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'),
-  refs: fx.git(fx.repo, 'for-each-ref'),
-  worktrees: fx.git(fx.repo, 'worktree', 'list', '--porcelain'),
+  gitMetaDigest: hashDirTree(join(fx.repo, '.git')),
 });
 
 async function add(fx: RepoFixture, command: string, ...flags: string[]): Promise<StoredTask> {

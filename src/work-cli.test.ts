@@ -53,7 +53,13 @@ if [ "$#" -ge 2 ] && [ "$1" = api ]; then
   if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=org' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
     case "$6" in
       query=*)
-        norm_q="$(printf '%s' "\${6#query=}" | tr '\\t\\r\\n' '   ' | tr -s ' ' | sed 's/^ //;s/ $//')"
+        set -f
+        old_ifs="$IFS"
+        IFS=' \t\r\n'
+        norm_q=''
+        for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
+        IFS="$old_ifs"
+        set +f
         if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
           printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head"
           exit 0

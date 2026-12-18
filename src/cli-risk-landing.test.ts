@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -22,7 +23,7 @@ async function fixtureDir(t: test.TestContext, prefix: string): Promise<string> 
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
   const root = realpathSync(mkdtempSync(join(cacheRoot, prefix)));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
 
@@ -74,7 +75,13 @@ if [ "$#" -ge 2 ] && [ "$1" = api ]; then
   if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=org' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
     case "$6" in
       query=*)
-        norm_q="$(printf '%s' "\${6#query=}" | tr '\\t\\r\\n' '   ' | tr -s ' ' | sed 's/^ //;s/ $//')"
+        set -f
+        old_ifs="$IFS"
+        IFS=' \t\r\n'
+        norm_q=''
+        for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
+        IFS="$old_ifs"
+        set +f
         if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
           printf '%s %s\\n' "$1" "$2" >> "$log"
           printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head"
@@ -98,8 +105,13 @@ elif [ -f .git/HEAD ]; then
 fi
 [ -n "$branch" ] || branch="$(git rev-parse --abbrev-ref HEAD)"
 state='OPEN'; merged_at='null'; merge_commit='null'
-if [ -f "$log" ] && grep -qx 'pr merge' "$log"; then
-  state='MERGED'; merged_at='"2026-01-01T06:00:00.000Z"'; merge_commit='{"oid":"${'9'.repeat(40)}"}'
+if [ -f "$log" ]; then
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    if [ "$_line" = 'pr merge' ]; then
+      state='MERGED'; merged_at='"2026-01-01T06:00:00.000Z"'; merge_commit='{"oid":"${'9'.repeat(40)}"}'
+      break
+    fi
+  done < "$log"
 fi
 log_call() { printf '%s %s\\n' "$1" "$2" >> "$log"; }
 if [ "$#" -eq 4 ] && [ "$1" = repo ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = 'defaultBranchRef,nameWithOwner,url' ]; then

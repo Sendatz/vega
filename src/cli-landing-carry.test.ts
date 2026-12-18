@@ -60,16 +60,13 @@ PATH="/usr/bin:/bin:\${PATH-}"
 bin_dir="\${0%/*}"
 root_dir="\${bin_dir%/*}"
 read -r branch < "$root_dir/branch" || [ -n "$branch" ]
-fast_ref() {
-  if [ -d .git ]; then gd=.git
-  elif [ -f .git ]; then
-    IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
-    if [ -f "$rawgd/commondir" ]; then read -r cd < "$rawgd/commondir" || [ -n "$cd" ]; gd="$rawgd/$cd"; else gd="$rawgd"; fi
-  else gd=''; fi
-  if [ -n "$gd" ] && [ -f "$gd/$1" ]; then tr -d '\\r\\n' < "$gd/$1"; else git rev-parse "$1"; fi
-}
-head="$(fast_ref "refs/heads/$branch")"
-trunk="$(fast_ref "refs/remotes/origin/main")"
+if [ -d .git ]; then gd=.git
+elif [ -f .git ]; then
+  IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
+  if [ -f "$rawgd/commondir" ]; then read -r cd < "$rawgd/commondir" || [ -n "$cd" ]; gd="$rawgd/$cd"; else gd="$rawgd"; fi
+else gd=''; fi
+if [ -n "$gd" ] && [ -f "$gd/refs/heads/$branch" ]; then read -r head < "$gd/refs/heads/$branch" || [ -n "$head" ]; else head="$(git rev-parse "refs/heads/$branch")"; fi
+if [ -n "$gd" ] && [ -f "$gd/refs/remotes/origin/main" ]; then read -r trunk < "$gd/refs/remotes/origin/main" || [ -n "$trunk" ]; else trunk="$(git rev-parse "refs/remotes/origin/main")"; fi
 if [ "$1" = "repo" ]; then
   printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"lab/repo"}' "$trunk"
 elif [ "$2" = "view" ]; then
