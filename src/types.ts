@@ -1133,6 +1133,7 @@ export interface GateProof {
   readonly treeSha: string;
   readonly baseSha: string;
   readonly policyHash: string;
+  readonly runtime?: GateRuntimeReceipt;
   readonly summary: string;
   readonly checks: readonly {
     readonly tool: string;
@@ -1206,6 +1207,7 @@ export interface GateRuntimeSkillsReceipt {
 
 export interface GateFailure {
   readonly headSha: string;
+  readonly runtime?: GateRuntimeReceipt;
   readonly failing: readonly string[];
   readonly failedTests?: readonly string[];
   readonly models?: readonly FormalModelGateOutcome[];
@@ -1239,6 +1241,7 @@ export interface WorkEvent {
   readonly from: WorkStage | 'none';
   readonly to: WorkStage;
   readonly cause: 'add' | 'repro' | 'gate' | 'verdict' | 'land' | 'stop' | 'observed' | 'exception';
+  readonly runtime?: GateRuntimeReceipt;
   readonly note?: string;
   readonly implementation?: WorkImplementation;
   readonly rejectedChange?: RejectedChange;

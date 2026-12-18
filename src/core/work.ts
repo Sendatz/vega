@@ -5,6 +5,7 @@ import type {
   ExceptionReceipt,
   GateFailure,
   GateProof,
+  GateRuntimeReceipt,
   LandingAction,
   MistakeClass,
   OpenWorkStage,
@@ -28,6 +29,7 @@ import type {
 } from '../types.js';
 import { isAgentHarness } from './agent-router.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
+import { isGateRuntimeReceipt } from './gate-runtime-receipt.js';
 import { acquireLock, releaseLock } from './lock.js';
 import type { LockHandle } from './lock.js';
 import { mergeHold } from './merge-hold.js';
@@ -355,6 +357,11 @@ function hasMatchingExceptionCheck(proof: Record<string, unknown>, checks: reado
     && policy !== undefined && !Object.hasOwn(policy, 'customCheckId');
 }
 
+function hasValidRuntime(value: Record<string, unknown>, match: (receipt: GateRuntimeReceipt) => boolean): boolean {
+  if (!('runtime' in value)) return true;
+  return Object.hasOwn(value, 'runtime') && isGateRuntimeReceipt(value.runtime) && match(value.runtime);
+}
+
 function isGateProof(value: unknown): value is GateProof {
   if (!isRecord(value) || Object.hasOwn(value, 'exceptionTarget')) return false;
   const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, testBudgetDigest, reproRerun, scopeReview, ranAt } = value;
@@ -370,6 +377,7 @@ function isGateProof(value: unknown): value is GateProof {
     && isText(reproRerun.stdoutDigest) && isText(reproRerun.stderrDigest)
   );
   return [headSha, treeSha, baseSha, policyHash, summary].every(isText)
+    && hasValidRuntime(value, (runtime) => runtime.baseSha === baseSha && runtime.headSha === headSha && runtime.policyHash === policyHash)
     && validChecks
     && hasMatchingExceptionCheck(value, checks)
     && validModels
@@ -505,7 +513,8 @@ function isGateFailure(value: unknown, task: FailureOwner): value is GateFailure
   const { headSha, failing, failedTests, models, ranAt } = value;
   const validModels = models === undefined || (Array.isArray(models) && models.every(isFormalModelGateOutcome));
   const validFailedTests = failedTests === undefined || isFailedTestNames(failedTests);
-  return isText(headSha) && Array.isArray(failing) && failing.every(isText)
+  return isText(headSha) && hasValidRuntime(value, (runtime) => runtime.headSha === headSha)
+    && Array.isArray(failing) && failing.every(isText)
     && validFailedTests && validModels && isTimestamp(ranAt)
     && !Object.hasOwn(value, 'exception')
     && (!Object.hasOwn(value, 'exceptionTarget') || isBoundExceptionTarget(value.exceptionTarget, headSha, task));
@@ -537,6 +546,7 @@ function isWorkEvent(value: unknown): value is WorkEvent {
     && workStages.has(to)
     && eventCauses.has(cause)
     && (note === undefined || typeof note === 'string')
+    && hasValidRuntime(value, () => cause === 'gate')
     && hasMatchingExceptionCause(value)
     && (implementation === undefined || ((cause === 'verdict' || cause === 'gate') && isTaskAttribution(implementation)))
     && (rejectedChange === undefined || isRejectedEvent(from, to, cause, rejectedChange));
@@ -998,11 +1008,24 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
           : 'Add a new task with svega task add.';
     throw new Error(`Cannot run checks on ${displayId} in stage ${item.stage}. ${fix}`);
   }
+  const gateData = outcome.passed ? outcome.proof : outcome.failure;
+  if ('runtime' in gateData) {
+    if (!Object.hasOwn(gateData, 'runtime')) throw new Error('Gate runtime receipt must be an own field.');
+    const runtime = gateData.runtime;
+    if (!isGateRuntimeReceipt(runtime)
+      || runtime.headSha !== gateData.headSha
+      || (outcome.passed && (runtime.baseSha !== outcome.proof.baseSha || runtime.policyHash !== outcome.proof.policyHash))) {
+      throw new Error('Gate runtime receipt does not match its gate outcome.');
+    }
+  }
   const core = coreFields(item);
   const proof = proofFields(item);
   const implementation = snapshotTaskIdentity(item);
   if (outcome.passed) {
-    const event: WorkEvent = { at: now, from: item.stage, to: 'checks-passed', cause: 'gate', implementation };
+    const event: WorkEvent = {
+      at: now, from: item.stage, to: 'checks-passed', cause: 'gate', implementation,
+      ...(outcome.proof.runtime === undefined ? {} : { runtime: outcome.proof.runtime }),
+    };
     return {
       ...core,
       ...proof,
@@ -1018,6 +1041,7 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
     to: 'in-progress',
     cause: 'gate',
     implementation,
+    ...(outcome.failure.runtime === undefined ? {} : { runtime: outcome.failure.runtime }),
     ...(outcome.reason === undefined ? {} : { note: outcome.reason }),
   };
   return {
