@@ -66,6 +66,9 @@ import {
   type PreparedUpgradeUnit,
   type UpgradePackSummary,
 } from './upgrade.js';
+import { diagnoseFeatureCoverage } from './doctor-coverage.js';
+import type { FeatureCoverageFinding } from './doctor-coverage.js';
+import type { FeaturePlanOptions } from './feature-plan.js';
 
 export type { DoctorCheck };
 
@@ -130,6 +133,44 @@ export interface UpgradeInspectionState {
   readonly repoIdentity?: string;
   readonly pstackEnabled: boolean;
   readonly registryError?: string;
+}
+
+function safeFeatureCoverageLabel(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, (character) => {
+    const code = character.codePointAt(0);
+    return code === undefined ? '' : `\\u${code.toString(16).padStart(4, '0')}`;
+  });
+}
+
+function formatFeatureCoverageFinding(finding: FeatureCoverageFinding): string {
+  const feature = finding.featureId === undefined ? '' : ` (${safeFeatureCoverageLabel(finding.featureId)})`;
+  return `${safeFeatureCoverageLabel(finding.path)}${feature} — ${finding.reason}`;
+}
+
+export function featureCoverageCheck(
+  paths: readonly string[],
+  options: FeaturePlanOptions,
+): DoctorCheck | undefined {
+  if (paths.length === 0) return undefined;
+  const findings = diagnoseFeatureCoverage(paths, options);
+  if (findings.length === 0) {
+    return {
+      id: 'feature-coverage',
+      status: 'ok',
+      message: 'All changed paths have verification plans; no feature was executed.',
+      details: { findings },
+    };
+  }
+  const count = findings.length;
+  const additionalCount = count - 3;
+  const additional = additionalCount > 0
+    ? `; ${additionalCount} additional ${additionalCount === 1 ? 'finding' : 'findings'}.`
+    : '';
+  const message = [
+    `${count} feature coverage ${count === 1 ? 'gap' : 'gaps'}: ${findings.slice(0, 3).map(formatFeatureCoverageFinding).join('; ')}${additional}`,
+    'Review feature mappings and trusted verification plans.',
+  ].join(' ');
+  return { id: 'feature-coverage', status: 'warn', message, details: { findings } };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
