@@ -492,29 +492,24 @@ async function hasManifest(dir: string): Promise<boolean> {
 
 const tarUtf8 = new TextDecoder('utf-8', { fatal: true });
 
-function resolveTarOnPath(rawPath: string | undefined): string | undefined {
+const trustedSystemTarDirs = new Set(['/usr/bin', '/bin']);
+
+function resolveFirstTarOnPath(rawPath: string | undefined): string | undefined {
   if (!rawPath || process.platform === 'win32') return undefined;
   for (const dir of rawPath.split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, 'tar');
     const st = statSync(candidate, { throwIfNoEntry: false });
     if (st?.isFile() && (st.mode & 0o111) !== 0) {
-      try {
-        return realpathSync(candidate);
-      } catch {
-        return candidate;
-      }
+      return candidate;
     }
   }
   return undefined;
 }
 
-const initialSystemTarPath = resolveTarOnPath(process.env.PATH);
-
 function isSystemTarActive(): boolean {
-  return process.platform !== 'win32'
-    && initialSystemTarPath !== undefined
-    && resolveTarOnPath(ambientEnv().PATH ?? process.env.PATH) === initialSystemTarPath;
+  const firstTar = resolveFirstTarOnPath(ambientEnv().PATH ?? process.env.PATH);
+  return firstTar !== undefined && trustedSystemTarDirs.has(dirname(firstTar));
 }
 
 function readTarFieldUtf8(block: Buffer, start: number, len: number): string | undefined {
@@ -548,7 +543,7 @@ async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string)
     return undefined;
   }
   if (archive.length === 0 || archive.length % 512 !== 0) return undefined;
-  const entries: { readonly relPath: string; readonly isDir: boolean; readonly data: Buffer }[] = [];
+  const entries: { readonly relPath: string; readonly isDir: boolean; readonly exec: boolean; readonly data: Buffer }[] = [];
   let offset = 0;
   while (offset + 512 <= archive.length) {
     const block = archive.subarray(offset, offset + 512);
@@ -564,11 +559,25 @@ async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string)
       signedSum += (b << 24) >> 24;
     }
     if (unsignedSum !== expectedSum && signedSum !== expectedSum) return undefined;
+    const size = parseTarOctalField(block, 124, 12);
+    if (size === undefined || size < 0) return undefined;
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > archive.length) return undefined;
+    const nextOffset = dataStart + ((size + 511) & ~511);
     const typeflag = block[156] ?? 0;
-    if (typeflag === 0x78 || typeflag === 0x67 || typeflag === 0x4c || typeflag === 0x4b) return undefined;
+    if (typeflag === 0x4c || typeflag === 0x4b) return undefined;
+    if (typeflag === 0x78 || typeflag === 0x67) {
+      const paxText = archive.subarray(dataStart, dataEnd).toString('latin1');
+      if (/(?:^|\n)\d+ (?:path|linkpath|size)=/.test(paxText)) return undefined;
+      offset = nextOffset;
+      continue;
+    }
     if (typeflag !== 0 && typeflag !== 0x30 && typeflag !== 0x35) {
       throw new Error('Unsupported archive entry; policy packs may contain only regular files and directories');
     }
+    const tarMode = parseTarOctalField(block, 100, 8);
+    if (tarMode === undefined) return undefined;
     const rawName = readTarFieldUtf8(block, 0, 100);
     if (rawName === undefined || rawName === '') return undefined;
     let fullName = rawName;
@@ -581,21 +590,28 @@ async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string)
     if (posix.isAbsolute(fullName) || fullName.split('/').includes('..')) {
       throw new Error('Archive entry escapes the policy pack directory');
     }
-    const size = parseTarOctalField(block, 124, 12);
-    if (size === undefined || size < 0) return undefined;
-    const dataStart = offset + 512;
-    const dataEnd = dataStart + size;
-    if (dataEnd > archive.length) return undefined;
     const isDir = typeflag === 0x35 || fullName.endsWith('/');
     if (isDir && size !== 0) return undefined;
+    const entryBytes = archive.subarray(dataStart, dataEnd);
+    if (!isDir && posix.basename(fullName).startsWith('._')) {
+      if (
+        process.platform === 'darwin'
+        && entryBytes.length >= 4
+        && entryBytes[0] === 0x00 && entryBytes[1] === 0x05 && entryBytes[2] === 0x16 && entryBytes[3] === 0x07
+      ) {
+        offset = nextOffset;
+        continue;
+      }
+      return undefined;
+    }
     const cleaned = posix.normalize(fullName).replace(/\/+$/, '');
     if (cleaned !== '' && cleaned !== '.') {
       if (posix.isAbsolute(cleaned) || cleaned === '..' || cleaned.startsWith('../')) {
         throw new Error('Archive entry escapes the policy pack directory');
       }
-      entries.push({ relPath: cleaned, isDir, data: archive.subarray(dataStart, dataEnd) });
+      entries.push({ relPath: cleaned, isDir, exec: (tarMode & 0o111) !== 0, data: entryBytes });
     }
-    offset = dataStart + ((size + 511) & ~511);
+    offset = nextOffset;
   }
   const extracted = join(stage, 'extracted');
   await mkdir(extracted, { mode: 0o700 });
@@ -608,7 +624,7 @@ async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string)
       mkdirSync(dest, { recursive: true, mode: 0o700 });
     } else {
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-      writeFileSync(dest, entry.data, { mode: 0o600 });
+      writeFileSync(dest, entry.data, { mode: entry.exec ? 0o700 : 0o600 });
     }
   }
   return extracted;
