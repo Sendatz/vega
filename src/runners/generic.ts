@@ -5,7 +5,7 @@ import { parseEnv } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { TOOL_EVIDENCE } from '../core/check-evidence.js';
 import { parseFindings } from '../core/finding-parsers.js';
-import { withoutReceiptSigningKeys } from '../core/signing-env.js';
+import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type {
   CheckExecutionStatus, CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult,
   TrustStatus,
@@ -31,7 +31,7 @@ function runShell(command: string, cwd: string, options: {
   readonly sandboxProfile?: string;
   readonly directNode?: { readonly executable: string; readonly args: readonly string[] };
 } = {}): Promise<ShellResult> {
-  const { timeoutMs, env = process.env, sandboxProfile, directNode } = options;
+  const { timeoutMs, env = ambientEnv(), sandboxProfile, directNode } = options;
   return new Promise<ShellResult>((resolve) => {
     const spawnOptions = {
       cwd,
@@ -89,7 +89,9 @@ async function resolveWorktreePath(worktreeRoot: string, path: string) {
   return { root, path: resolved };
 }
 
-async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string): Promise<RawCheckOutput> {
+async function runCustomCheck(
+  check: CustomCheckDefinition, worktreeRoot: string, env?: NodeJS.ProcessEnv,
+): Promise<RawCheckOutput> {
   const { command, timeoutMs, tool = 'custom', ratchetMode = 'baseline-fingerprint' } = check;
   const start = performance.now();
   const result = {
@@ -101,7 +103,10 @@ async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string
   };
   try {
     const { root, path: cwd } = await resolveWorktreePath(worktreeRoot, check.cwd ?? '.');
-    const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, { timeoutMs });
+    const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, {
+      timeoutMs,
+      ...(env === undefined ? {} : { env }),
+    });
     const provenPass = TOOL_EVIDENCE[tool] !== 'exercise'
       || classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd, root } }).status === 'success';
     const execution: CheckExecutionStatus = failure !== undefined ? 'not-run'
@@ -132,7 +137,7 @@ export async function runGenericCustomChecks(
     }];
   }
   const results: RawCheckOutput[] = [];
-  for (const check of checks) results.push(await runCustomCheck(check, options.profile.worktreeRoot));
+  for (const check of checks) results.push(await runCustomCheck(check, options.profile.worktreeRoot, options.env));
   return results;
 }
 
@@ -217,7 +222,7 @@ export async function runGenericTest(options: TestRunOptions & {
       const cache = join(scratch, 'cache');
       await ensureDir(tmp);
       await ensureDir(cache);
-      const { env, scrubbedKeys } = scrubProcessEnv(process.env, scrubbedEnvKeys);
+      const { env, scrubbedKeys } = scrubProcessEnv(options.env ?? ambientEnv(), scrubbedEnvKeys);
       const runEnv = { ...env, ...spec.env, TMPDIR: tmp, XDG_CACHE_HOME: cache };
       const rawCommand = isolated ? spec.isolatedCommand : spec.command;
       const directNode = rawCommand === command

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
 import { runMission } from './mission.js';
 import type { MissionReport, MissionScopeBudget } from './mission.js';
@@ -42,6 +44,29 @@ function owning(jobAllowedPaths: Readonly<Record<string, readonly string[]>>, gl
   return { ...global, jobAllowedPaths };
 }
 
+let cachedScopeBaseTpl: string | undefined;
+
+function getScopeBaseTemplate(): string {
+  if (cachedScopeBaseTpl === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-mscope-tpl-')));
+    process.once('exit', () => {
+      try {
+        rmSync(tplRoot, { recursive: true, force: true });
+      } catch {}
+    });
+    const tplRepo = join(tplRoot, 'repo');
+    mkdirSync(tplRepo);
+    execFileSync('git', ['init', '--template=', '-q', '-b', 'main'], { cwd: tplRepo });
+    execFileSync('git', ['config', 'user.name', 'Scope Test'], { cwd: tplRepo });
+    execFileSync('git', ['config', 'user.email', 'scope@example.test'], { cwd: tplRepo });
+    writeFileSync(join(tplRepo, 'tracked.txt'), 'tracked.txt\n');
+    execFileSync('git', ['add', '.'], { cwd: tplRepo });
+    execFileSync('git', ['commit', '-qm', 'Base'], { cwd: tplRepo });
+    cachedScopeBaseTpl = tplRepo;
+  }
+  return cachedScopeBaseTpl;
+}
+
 async function mission(t: TestContext, { jobIds = ['fix'], base = [], prepare, budget, build }: Mission) {
   const cache = resolveCacheRoot();
   await ensureDir(cache);
@@ -49,12 +74,12 @@ async function mission(t: TestContext, { jobIds = ['fix'], base = [], prepare, b
   t.after(() => rm(directory, { recursive: true, force: true }));
   process.env['XDG_CONFIG_HOME'] = join(directory, 'config');
   const repoRoot = join(directory, 'repo');
-  await execGit(directory, ['init', '-q', repoRoot]);
-  await execGit(repoRoot, ['config', 'user.name', 'Scope Test']);
-  await execGit(repoRoot, ['config', 'user.email', 'scope@example.test']);
-  for (const file of ['tracked.txt', ...base]) await write(repoRoot, file);
-  await execGit(repoRoot, ['add', '.']);
-  await execGit(repoRoot, ['commit', '-qm', 'Base']);
+  copyDirSync(getScopeBaseTemplate(), repoRoot);
+  if (base.length > 0) {
+    for (const file of base) await write(repoRoot, file);
+    await execGit(repoRoot, ['add', '.']);
+    await execGit(repoRoot, ['commit', '--amend', '-qm', 'Base']);
+  }
   await prepare?.(repoRoot);
   const reviewed: string[] = [];
   const report = await runMission({

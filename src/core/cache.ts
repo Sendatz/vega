@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { copyFileSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -56,4 +57,21 @@ export function resolveCachePaths(stack: StackId, worktreeId: string, env?: Node
     evidenceDir: join(worktreeDir, 'evidence'),
     packsDir: join(rootDir, 'packs'),
   };
+}
+
+export function copyDirSync(sourceDir: string, destinationDir: string): void {
+  mkdirSync(destinationDir, { recursive: true });
+  for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    const srcPath = join(sourceDir, entry.name);
+    const destPath = join(destinationDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirSync(srcPath, destPath);
+    } else if (entry.isSymbolicLink()) {
+      rmSync(destPath, { force: true });
+      symlinkSync(readlinkSync(srcPath), destPath);
+    } else if (entry.isFile()) {
+      rmSync(destPath, { force: true });
+      copyFileSync(srcPath, destPath);
+    }
+  }
 }

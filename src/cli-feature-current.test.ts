@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import test, { afterEach, beforeEach } from 'node:test';
+import test, { afterEach, beforeEach, describe } from 'node:test';
 import type { VerdictRecord, WorkItem } from './types.js';
 import { currentFeatureReview } from './cli-feature-current.js';
+import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
 
 const cache = join(homedir(), '.cache', 'svega', 'h02-current-review');
 const head = '0123456789abcdef0123456789abcdef01234567';
@@ -19,16 +20,12 @@ const env = {
 let repoRoot = '';
 let gitHead = '';
 
+describe('cli feature current', () => {
 beforeEach(async () => {
   await mkdir(cache, { recursive: true });
   repoRoot = await mkdtemp(join(cache, 'fixture-'));
-  execFileSync('git', ['init', '-q'], { cwd: repoRoot });
-  execFileSync('git', ['config', 'user.email', 'fixture@example.invalid'], { cwd: repoRoot });
-  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repoRoot });
-  await writeFile(join(repoRoot, 'source.txt'), 'fixture\n');
-  execFileSync('git', ['add', 'source.txt'], { cwd: repoRoot });
-  execFileSync('git', ['commit', '-qm', 'fixture'], { cwd: repoRoot });
-  gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+  initCommittedGitRepo(repoRoot, { 'source.txt': 'fixture\n' }, 'fixture');
+  gitHead = (await readFile(join(repoRoot, '.git', 'refs', 'heads', 'main'), 'utf8')).trim();
 });
 
 afterEach(async () => {
@@ -138,4 +135,5 @@ test('rejects a missing or unreadable repository root', async () => {
   const notDirectory = join(repoRoot, 'not-directory');
   await writeFile(notDirectory, 'file');
   await assert.rejects(currentFeatureReview(input({ repoRoot: notDirectory })));
+});
 });

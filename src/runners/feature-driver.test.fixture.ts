@@ -1,9 +1,11 @@
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit } from '../core/git.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import type { VerifyDriverSpec } from '../types.js';
 import type { FeatureDriverOptions } from './feature-driver.js';
 
@@ -14,7 +16,64 @@ function quote(value: string): string {
 }
 
 export function fixtureCommand(mode: 'serve' | 'probe' | 'web' | 'api' | 'cli' | 'teardown'): string {
+  if (process.platform !== 'win32' && mode !== 'serve' && mode !== 'teardown') {
+    if (mode === 'cli') {
+      return 'test -n "$SVEGA_DB_PATH" && test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && printf "42\\n" > "$SVEGA_DB_PATH" && printf \'{"db":"%s","port":"%s"}\' "$SVEGA_DB_PATH" "$SVEGA_PORT" > "$SVEGA_EVIDENCE_DIR/env.json" && printf \'{"answer":"42"}\' > "$SVEGA_EVIDENCE_DIR/observed.json"';
+    }
+    if (mode === 'probe') {
+      return 'test -n "$SVEGA_PORT" && curl -fsS "http://127.0.0.1:$SVEGA_PORT/health" >/dev/null';
+    }
+    if (mode === 'api') {
+      return 'test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && curl -fsS "http://127.0.0.1:$SVEGA_PORT/api/total" > "$SVEGA_EVIDENCE_DIR/api.json" && cp "$SVEGA_EVIDENCE_DIR/api.json" "$SVEGA_EVIDENCE_DIR/observed.json"';
+    }
+    if (mode === 'web') {
+      return 'test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && html="$(curl -fsS "http://127.0.0.1:$SVEGA_PORT/")" && printf "%s" "$html" > "$SVEGA_EVIDENCE_DIR/page.html" && title="$(printf "%s" "$html" | sed -n "s/.*<title>\\([^<]*\\)<\\/title>.*/\\1/p")" && st="$(printf "%s" "$html" | sed -n "s/.*<h1 id=\\"status\\">\\([^<]*\\)<\\/h1>.*/\\1/p")" && printf \'{"title":"%s","status":"%s"}\' "$title" "$st" > "$SVEGA_EVIDENCE_DIR/observed.json"';
+    }
+  }
   return `${quote(process.execPath)} ${quote(script)} ${mode}`;
+}
+
+interface CachedDriverRepoTemplate {
+  readonly repoDir: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+}
+
+let cachedDriverTemplate: CachedDriverRepoTemplate | undefined;
+
+function ensureDriverTemplate(): CachedDriverRepoTemplate {
+  if (cachedDriverTemplate === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-fdriver-tpl-')));
+    process.once('exit', () => {
+      try {
+        rmSync(tplRoot, { recursive: true, force: true });
+      } catch {}
+    });
+    const repoDir = join(tplRoot, 'repo');
+    const gitEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ATTR_NOSYSTEM: '1',
+    };
+    execFileSync('git', ['init', '--template=', '-qb', 'main', repoDir], { env: gitEnv });
+    const commit = (message: string): string => {
+      execFileSync('git', ['add', '--all'], { cwd: repoDir, env: gitEnv });
+      execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message], { cwd: repoDir, env: gitEnv });
+      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' }).trim();
+    };
+    const original = join(repoDir, 'src', 'old', 'pay.ts');
+    mkdirSync(join(repoDir, 'src', 'old'), { recursive: true });
+    writeFileSync(original, 'export const pay = "capture the payment line";\nexport const retry = 3;\n');
+    writeFileSync(join(repoDir, 'README.md'), 'readme\n');
+    const baseSha = commit('base');
+    mkdirSync(join(repoDir, 'src', 'new'));
+    renameSync(original, join(repoDir, 'src', 'new', 'pay.ts'));
+    writeFileSync(join(repoDir, 'README.md'), 'readme changed\n');
+    const headSha = commit('head');
+    cachedDriverTemplate = { repoDir, baseSha, headSha };
+  }
+  return cachedDriverTemplate;
 }
 
 export async function featureDriverFixture(t: TestContext): Promise<FeatureDriverOptions> {
@@ -23,21 +82,9 @@ export async function featureDriverFixture(t: TestContext): Promise<FeatureDrive
   const root = await mkdtemp(join(await realpath(cache), 'feature driver-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repoRoot = join(root, 'target repo');
-  await execGit(root, ['init', '--template=', '-b', 'main', repoRoot]);
-  async function commit(message: string): Promise<string> {
-    await execGit(repoRoot, ['add', '--all']);
-    await execGit(repoRoot, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message]);
-    return (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim();
-  }
-  const original = join(repoRoot, 'src', 'old', 'pay.ts');
-  await mkdir(join(repoRoot, 'src', 'old'), { recursive: true });
-  await writeFile(original, 'export const pay = "capture the payment line";\nexport const retry = 3;\n');
-  await writeFile(join(repoRoot, 'README.md'), 'readme\n');
-  const baseSha = await commit('base');
-  await mkdir(join(repoRoot, 'src', 'new'));
-  await rename(original, join(repoRoot, 'src', 'new', 'pay.ts'));
-  await writeFile(join(repoRoot, 'README.md'), 'readme changed\n');
-  const headSha = await commit('head');
+  const tpl = ensureDriverTemplate();
+  copyDirSync(tpl.repoDir, repoRoot);
+  const { baseSha, headSha } = tpl;
 
   const web: VerifyDriverSpec = {
     id: 'web', kind: 'web', start: fixtureCommand('serve'), diagnose: fixtureCommand('probe'),

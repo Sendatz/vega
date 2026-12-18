@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -7,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
+import { copyDirSync } from '../core/cache.js';
 import type { RatchetedCheckResult } from '../types.js';
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
 import { execGit } from '../core/git.js';
@@ -49,17 +51,41 @@ const routing: AgentRoutingConfig = {
   strategy: { kind: 'by-role', roles: { implement: 'builder', review: 'reviewer' }, fallback: 'builder' },
 };
 
+let cachedLoopRepoTemplate: string | undefined;
+
+function ensureLoopRepoTemplate(): string {
+  if (cachedLoopRepoTemplate === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-loop-tpl-')));
+    process.once('exit', () => {
+      try {
+        rmSync(tplRoot, { recursive: true, force: true });
+      } catch {}
+    });
+    const tplRepo = join(tplRoot, 'repo');
+    mkdirSync(tplRepo);
+    const gitEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ATTR_NOSYSTEM: '1',
+    };
+    execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: tplRepo, env: gitEnv });
+    execFileSync('git', ['config', 'user.name', 'Loop Test'], { cwd: tplRepo, env: gitEnv });
+    execFileSync('git', ['config', 'user.email', 'loop@example.test'], { cwd: tplRepo, env: gitEnv });
+    writeFileSync(join(tplRepo, 'tracked.txt'), 'base\n');
+    execFileSync('git', ['add', '.'], { cwd: tplRepo, env: gitEnv });
+    execFileSync('git', ['commit', '-qm', 'Base'], { cwd: tplRepo, env: gitEnv });
+    cachedLoopRepoTemplate = tplRepo;
+  }
+  return cachedLoopRepoTemplate;
+}
+
 async function fixture(t: TestContext) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'svega-loop-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const repoRoot = join(directory, 'repo');
   const cacheRoot = join(directory, 'cache');
-  await execGit(directory, ['init', '-q', repoRoot]);
-  await execGit(repoRoot, ['config', 'user.name', 'Loop Test']);
-  await execGit(repoRoot, ['config', 'user.email', 'loop@example.test']);
-  await writeFile(join(repoRoot, 'tracked.txt'), 'base\n');
-  await execGit(repoRoot, ['add', '.']);
-  await execGit(repoRoot, ['commit', '-qm', 'Base']);
+  copyDirSync(ensureLoopRepoTemplate(), repoRoot);
   return { repoRoot, cacheRoot };
 }
 

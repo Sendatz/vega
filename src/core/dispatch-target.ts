@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path';
 import type { WorkItem } from '../types.js';
 import { loadWorkStore } from './work.js';
 import type { DispatchRequest } from './dispatch-state.js';
-import { execGit } from './git.js';
+import { execGit, gitWorktreeRoot, resolveLocalGitDirs, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryResolveLooseCommit, tryResolveSymbolicRef } from './git.js';
 
 const TASK_ID = /^task-[1-9][0-9]*$/u;
 const GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
@@ -50,6 +50,8 @@ function stageAllowed(item: WorkItem, request: DispatchRequest): boolean {
 }
 
 async function commonDir(root: string): Promise<string> {
+  const fast = await resolveLocalGitDirs(root);
+  if (fast !== undefined) return fast.commonDir;
   const raw = await execGit(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   return realpath(raw.replace(/\r?\n$/u, ''));
 }
@@ -76,8 +78,8 @@ export async function verifyDispatchTarget(repoRoot: string, storePath: string, 
     reject('registered task worktree path is not its canonical absolute path');
   }
   const [reportedRepoRoot, reportedWorktreeRoot] = await Promise.all([
-    execGit(canonicalRepo, ['rev-parse', '--show-toplevel']),
-    execGit(canonicalWorktree, ['rev-parse', '--show-toplevel']),
+    gitWorktreeRoot(canonicalRepo),
+    gitWorktreeRoot(canonicalWorktree),
   ]);
   if (await realpath(reportedRepoRoot.replace(/\r?\n$/u, '')) !== canonicalRepo
     || await realpath(reportedWorktreeRoot.replace(/\r?\n$/u, '')) !== canonicalWorktree) {
@@ -87,20 +89,39 @@ export async function verifyDispatchTarget(repoRoot: string, storePath: string, 
   if (repoCommon !== worktreeCommon) reject('repository does not share the registered Git common directory');
 
   let branch: string;
-  try {
-    branch = (await execGit(canonicalWorktree, ['symbolic-ref', '--quiet', 'HEAD'])).replace(/\r?\n$/u, '');
-  } catch {
+  const fastBranch = await tryResolveSymbolicRef(canonicalWorktree, 'HEAD');
+  if (fastBranch === null) {
     reject('worktree is detached or branch is unreadable');
+  } else if (typeof fastBranch === 'string') {
+    branch = fastBranch;
+  } else {
+    try {
+      branch = (await execGit(canonicalWorktree, ['symbolic-ref', '--quiet', 'HEAD'])).replace(/\r?\n$/u, '');
+    } catch {
+      reject('worktree is detached or branch is unreadable');
+    }
   }
   if (branch !== `refs/heads/${item.binding.branch}`) reject('checked out branch does not match the task binding');
-  const dirty = await execGit(canonicalWorktree, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all']);
-  if (dirty.length > 0) reject('worktree has tracked or untracked changes');
-  const head = (await execGit(canonicalWorktree, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
+  const fastClean = await tryIsWorktreeCleanAtHead(canonicalWorktree);
+  if (fastClean === false) reject('worktree has tracked or untracked changes');
+  if (fastClean === undefined) {
+    const dirty = await execGit(canonicalWorktree, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all']);
+    if (dirty.length > 0) reject('worktree has tracked or untracked changes');
+  }
+  const fastHead = await tryResolveLooseCommit(canonicalWorktree, 'HEAD');
+  const head = typeof fastHead === 'string'
+    ? fastHead
+    : (await execGit(canonicalWorktree, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
   if (head !== request.observedHead) reject('observed head no longer matches Git HEAD');
   if (!GIT_OID.test(item.binding.baseSha)) reject('task base commit is malformed');
-  try {
-    await execGit(canonicalWorktree, ['merge-base', '--is-ancestor', item.binding.baseSha, head]);
-  } catch {
+  const fastAnc = await tryIsLooseCommitAncestor(canonicalWorktree, item.binding.baseSha, head);
+  if (fastAnc === false) {
     reject('current head is not descended from the task base');
+  } else if (fastAnc === undefined) {
+    try {
+      await execGit(canonicalWorktree, ['merge-base', '--is-ancestor', item.binding.baseSha, head]);
+    } catch {
+      reject('current head is not descended from the task base');
+    }
   }
 }

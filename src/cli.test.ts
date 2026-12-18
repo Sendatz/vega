@@ -8,6 +8,8 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cliVersion, runCli } from './cli.js';
+import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { copyDirSync } from './core/cache.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { computeDirectorySha256 } from './core/pack-sources.js';
 import type { GithubRulesetConfig } from './core/review-proof.js';
@@ -33,9 +35,7 @@ function fixture(t: TestContext) {
   mkdirSync(cwd);
   mkdirSync(home);
   const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
-  git('init', '-q');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Initial commit');
+  initCommittedGitRepo(cwd, {}, 'Initial commit');
   return { cwd, home, root, git };
 }
 
@@ -151,8 +151,8 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
   const installation = join(modules, '@sendatz', 'vega');
   mkdirSync(installation, { recursive: true });
   cpSync('package.json', join(installation, 'package.json'));
-  cpSync('dist', join(installation, 'dist'), { recursive: true });
-  cpSync(join('node_modules', 'typescript'), join(modules, 'typescript'), { recursive: true });
+  copyDirSync('dist', join(installation, 'dist'));
+  copyDirSync(join('node_modules', 'typescript'), join(modules, 'typescript'));
   writeFileSync(join(cwd, 'index.ts'), 'export const answer: number = 42;');
   writeFileSync(join(cwd, 'tsconfig.json'), '{}');
   const result = spawnSync(process.execPath, [join(installation, 'dist', 'cli.js'),

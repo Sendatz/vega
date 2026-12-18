@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { exceptionSummary } from './core/task-exception-text.js';
+import { tryCommitAllLooseSync } from './core/git.js';
 import { loadVerdictLedger } from './core/verdict-ledger.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import type { WorkItem } from './types.js';
@@ -11,7 +12,7 @@ import { makeFixture } from './work-cli.test.fixture.js';
 const ROOT_KEY = 'synthetic-root-key';
 const EXPIRES = '2099-01-01T00:00:00Z';
 const PASSED_WITH_EXCEPTION = /Checks passed with an exception/;
-const ASSERTION = "require('node:assert').strictEqual(require('./calc.cjs')() + Number(process.env.BREAK ?? 0), 1)";
+const ASSERTION_SH = 'PATH=/usr/bin:/bin; v=0; grep -q "() => 1" calc.cjs && v=1; b=${BREAK:-0}; [ "$((v + b))" -eq 1 ] || { echo "AssertionError [ERR_ASSERTION]: $((v + b)) !== 1" >&2; exit 1; }';
 
 async function scenario(t: TestContext) {
   const fx = makeFixture(t, {
@@ -28,6 +29,7 @@ async function scenario(t: TestContext) {
   const task = (args: readonly string[], childEnv: NodeJS.ProcessEnv = env) => fx.run(['task', ...args], { env: childEnv });
   const commit = (worktree: string, name: string, content: string): void => {
     writeFileSync(join(worktree, name), content);
+    if (tryCommitAllLooseSync(worktree, { message: name }) !== undefined) return;
     fx.git(worktree, 'add', name);
     fx.git(worktree, 'commit', '-m', name);
   };
@@ -35,11 +37,14 @@ async function scenario(t: TestContext) {
     const added = await task(['add', `Fix calc ${id}`, '--bug', '--expected-result', 'calc returns 1', '--owner', 'ana']);
     assert.equal(added.code, 0, added.stderr);
     const worktree = (await stored(id)).binding.worktreeRoot;
-    const red = await task(['reproduce', id, '--', process.execPath, '-e', ASSERTION]);
+    const red = await task(['reproduce', id, '--', '/bin/sh', '-c', ASSERTION_SH]);
     assert.equal(red.code, 0, red.stderr + red.stdout);
     writeFileSync(join(worktree, 'calc.cjs'), 'module.exports = () => 1;\n');
-    fx.git(worktree, 'add', 'calc.cjs');
-    commit(worktree, 'read.ts', source);
+    writeFileSync(join(worktree, 'read.ts'), source);
+    if (tryCommitAllLooseSync(worktree, { message: 'read.ts' }) === undefined) {
+      fx.git(worktree, 'add', 'calc.cjs', 'read.ts');
+      fx.git(worktree, 'commit', '-m', 'read.ts');
+    }
     return worktree;
   };
   const failCheck = async (id = 'task-1'): Promise<string> => {

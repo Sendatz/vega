@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { assessPatchRisk } from './cli-patch-risk.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
+import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const fixtureEnv = {
   PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
   TMPDIR: process.env.TMPDIR,
@@ -38,67 +37,122 @@ function writeFiles(root: string, files: Readonly<Record<string, string>>): void
   }
 }
 
-function fakeGhScript(logFile: string, headSha: string, trunkSha: string): string {
-  return `#!/usr/bin/env node
-const fs = require('node:fs');
-const { execFileSync } = require('node:child_process');
+let sharedRiskLandingGhShim: string | undefined;
+
+function ensureSharedRiskLandingGhShim(): string {
+  if (sharedRiskLandingGhShim !== undefined) return sharedRiskLandingGhShim;
+  const dir = mkdtempSync(join(tmpdir(), 'svega-risk-landing-gh-'));
+  process.once('exit', () => {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
+  const shim = join(dir, 'gh');
+  writeFileSync(shim, `#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin:\${PATH-}"
+bin_dir="\${0%/*}"
+[ -f "$bin_dir/gh-state" ] || exit 1
+{
+  read -r log || [ -n "$log" ]
+  read -r head || [ -n "$head" ]
+  read -r trunk || [ -n "$trunk" ]
+} < "$bin_dir/gh-state"
+api_helper="$bin_dir/gh-api.cjs"
+if [ "$#" -ge 2 ] && [ "$1" = api ]; then
+  for a in "$@"; do
+    case "$a" in --hostname|--hostname=*) exec '${process.execPath}' "$api_helper" "$@" ;; esac
+  done
+  if [ "$#" -eq 2 ] && [ "$2" = 'repos/org/repo/branches/main' ]; then
+    printf '%s %s\\n' "$1" "$2" >> "$log"
+    printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}' "$trunk"
+    exit 0
+  fi
+  if [ "$#" -eq 4 ] && [ "$2" = 'repos/org/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ]; then
+    printf '%s %s\\n' "$1" "$2" >> "$log"
+    printf '[[]]'
+    exit 0
+  fi
+  if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=org' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
+    case "$6" in
+      query=*)
+        norm_q="$(printf '%s' "\${6#query=}" | tr '\\t\\r\\n' '   ' | tr -s ' ' | sed 's/^ //;s/ $//')"
+        if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
+          printf '%s %s\\n' "$1" "$2" >> "$log"
+          printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head"
+          exit 0
+        fi
+        ;;
+    esac
+  fi
+  exec '${process.execPath}' "$api_helper" "$@"
+fi
+branch=''
+if [ -f .git ]; then
+  IFS=' ' read -r _ gd < .git || true
+  if [ -n "$gd" ] && [ -f "$gd/HEAD" ]; then
+    read -r h < "$gd/HEAD" || true
+    case "$h" in 'ref: refs/heads/'*) branch="\${h#ref: refs/heads/}" ;; esac
+  fi
+elif [ -f .git/HEAD ]; then
+  read -r h < .git/HEAD || true
+  case "$h" in 'ref: refs/heads/'*) branch="\${h#ref: refs/heads/}" ;; esac
+fi
+[ -n "$branch" ] || branch="$(git rev-parse --abbrev-ref HEAD)"
+state='OPEN'; merged_at='null'; merge_commit='null'
+if [ -f "$log" ] && grep -qx 'pr merge' "$log"; then
+  state='MERGED'; merged_at='"2026-01-01T06:00:00.000Z"'; merge_commit='{"oid":"${'9'.repeat(40)}"}'
+fi
+log_call() { printf '%s %s\\n' "$1" "$2" >> "$log"; }
+if [ "$#" -eq 4 ] && [ "$1" = repo ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = 'defaultBranchRef,nameWithOwner,url' ]; then
+  log_call "$1" "$2"
+  printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}' "$trunk"
+  exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = "$branch" ] && [ "$4" = --json ]; then
+  case "$5" in
+    'number,state,headRefOid')
+      log_call "$1" "$2"; printf '{"number":42,"state":"%s","headRefOid":"%s"}' "$state" "$head"; exit 0 ;;
+    'number,headRefName,baseRefName,headRefOid')
+      log_call "$1" "$2"; printf '{"number":42,"headRefName":"%s","baseRefName":"main","headRefOid":"%s"}' "$branch" "$head"; exit 0 ;;
+    'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')
+      log_call "$1" "$2"; printf '{"number":42,"state":"%s","mergedAt":%s,"mergeCommit":%s,"headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}' "$state" "$merged_at" "$merge_commit" "$head"; exit 0 ;;
+  esac
+fi
+if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 42 ] && [ "$4" = --json ]; then
+  case "$5" in
+    'state,mergedAt,baseRefName,headRefOid,baseRefOid')
+      log_call "$1" "$2"; printf '{"number":42,"state":"%s","mergedAt":%s,"baseRefName":"main","baseRefOid":"%s","headRefOid":"%s"}' "$state" "$merged_at" "$trunk" "$head"; exit 0 ;;
+    'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup')
+      log_call "$1" "$2"; printf '{"number":42,"state":"%s","mergedAt":%s,"baseRefName":"main","baseRefOid":"%s","headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}' "$state" "$merged_at" "$trunk" "$head"; exit 0 ;;
+    'state,mergedAt,baseRefName,headRefOid,mergeCommit')
+      log_call "$1" "$2"; printf '{"number":42,"state":"%s","mergedAt":%s,"mergeCommit":%s,"baseRefName":"main","headRefOid":"%s"}' "$state" "$merged_at" "$merge_commit" "$head"; exit 0 ;;
+    'state,mergedAt,mergeCommit')
+      log_call "$1" "$2"; printf '{"state":"%s","mergedAt":%s,"mergeCommit":%s}' "$state" "$merged_at" "$merge_commit"; exit 0 ;;
+  esac
+fi
+if [ "$#" -eq 6 ] && [ "$1" = pr ] && [ "$2" = merge ] && [ "$3" = 42 ] && [ "$4" = --squash ] && [ "$5" = --match-head-commit ] && [ "$6" = "$head" ]; then
+  log_call "$1" "$2"
+  exit 0
+fi
+exec '${process.execPath}' "$api_helper" "$@"
+`, { mode: 0o755 });
+  sharedRiskLandingGhShim = shim;
+  return shim;
+}
+
+function activateRiskFakeGh(bin: string, logFile: string, headSha: string, trunkSha: string): void {
+  writeFileSync(join(bin, 'gh-api.cjs'), `const fs = require('node:fs');
 const args = process.argv.slice(2);
-const log = ${JSON.stringify(logFile)};
 const requiredCiFixture = (${requiredCiFixture.toString()});
-const requiredCiResponse = requiredCiFixture(args, { repo: 'org/repo', branch: 'main', head: ${JSON.stringify(headSha)}, trunk: ${JSON.stringify(trunkSha)} });
-if (requiredCiResponse !== undefined) {
-  fs.appendFileSync(log, args.slice(0, 2).join(' ') + '\\n');
-  process.stdout.write(JSON.stringify(requiredCiResponse));
+const res = requiredCiFixture(args, { repo: 'org/repo', branch: 'main', head: ${JSON.stringify(headSha)}, trunk: ${JSON.stringify(trunkSha)} });
+if (res !== undefined) {
+  fs.appendFileSync(${JSON.stringify(logFile)}, args.slice(0, 2).join(' ') + '\\n');
+  process.stdout.write(JSON.stringify(res));
   process.exit(0);
 }
-const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim();
-const logCall = () => fs.appendFileSync(log, args.slice(0, 2).join(' ') + '\\n');
-const respond = value => { logCall(); process.stdout.write(JSON.stringify(value)); process.exit(0); };
-const head = ${JSON.stringify(headSha)};
-const trunk = ${JSON.stringify(trunkSha)};
-const merged = fs.existsSync(log) && fs.readFileSync(log, 'utf8').split('\\n').includes('pr merge');
-const mergeProjection = {
-  state: merged ? 'MERGED' : 'OPEN',
-  mergedAt: merged ? '2026-01-01T06:00:00.000Z' : null,
-  mergeCommit: merged ? { oid: '${'9'.repeat(40)}' } : null,
-};
-const mergeArgs = ['pr', 'merge', '42', '--squash', '--match-head-commit', head];
-if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
-  respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' });
-}
-if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,state,headRefOid') {
-  respond({ number: 42, state: mergeProjection.state, headRefOid: head });
-}
-if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,headRefName,baseRefName,headRefOid') {
-  respond({ number: 42, headRefName: branch, baseRefName: 'main', headRefOid: head });
-}
-if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json' && args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup') {
-  respond({ number: 42, ...mergeProjection, headRefOid: head,
-    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
-}
-if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
-    (args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid' || args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup')) {
-  respond({ number: 42, state: mergeProjection.state, mergedAt: mergeProjection.mergedAt,
-    baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
-    ...(args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup'
-      ? { statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] }
-      : {}) });
-}
-if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
-    args[4] === 'state,mergedAt,baseRefName,headRefOid,mergeCommit') {
-  respond({ number: 42, ...mergeProjection, baseRefName: 'main', headRefOid: head });
-}
-if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' &&
-    args[4] === 'state,mergedAt,mergeCommit') {
-  respond(mergeProjection);
-}
-if (args.length === mergeArgs.length && args.every((argument, index) => argument === mergeArgs[index])) {
-  logCall();
-  process.exit(0);
-}
-fs.appendFileSync(log, 'rejected ' + JSON.stringify(args.slice(0, 2)) + '\\n');
+fs.appendFileSync(${JSON.stringify(logFile)}, 'rejected ' + JSON.stringify(args.slice(0, 2)) + '\\n');
 process.exit(1);
-`;
+`);
+  writeFileSync(join(bin, 'gh-state'), `${logFile}\n${headSha}\n${trunkSha}\n`);
 }
 
 function fixtureAssertion(baseFiles: Readonly<Record<string, string>>): string {
@@ -128,6 +182,20 @@ function fixtureAssertion(baseFiles: Readonly<Record<string, string>>): string {
   throw new Error('Missing assertion for landing fixture');
 }
 
+function shellFixtureProbe(baseFiles: Readonly<Record<string, string>>): string | undefined {
+  const tapOk = `printf "TAP version 13\\n# Subtest: landing fixture\\nok 1 - landing fixture\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"`;
+  if ('search.js' in baseFiles) {
+    return `(grep -qx 'export const empty = null;' search.js || grep -qx 'export const empty = \\[\\];' search.js) && ${tapOk}`;
+  }
+  if ('src/secret.ts' in baseFiles) {
+    return `(grep -qx 'export const empty = null;' src/secret.ts || grep -qx 'export const empty = \\[\\];' src/secret.ts) && ${tapOk}`;
+  }
+  if ('large.js' in baseFiles) {
+    return `((test -f large.js && ! test -f moved.js && grep -q 'value150 = 150;' large.js) || (! test -f large.js && test -f moved.js && grep -q 'value150 = 150;' moved.js)) && ${tapOk}`;
+  }
+  return undefined;
+}
+
 async function reviewedTask(
   t: test.TestContext,
   baseFiles: Readonly<Record<string, string>>,
@@ -138,13 +206,8 @@ async function reviewedTask(
   const home = join(root, 'home');
   const bin = join(root, 'bin');
   const ghLog = join(root, 'gh.log');
-  for (const dir of [repo, home, bin]) mkdirSync(dir);
-  git(repo, 'init', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test User');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  writeFiles(repo, baseFiles);
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-m', 'init');
+  for (const dir of [home, bin]) mkdirSync(dir);
+  initCommittedGitRepo(repo, baseFiles, 'init');
 
   const env: NodeJS.ProcessEnv = {
     ...fixtureEnv,
@@ -154,41 +217,44 @@ async function reviewedTask(
     SVEGA_CACHE_DIR: join(root, 'cache'),
     PATH: `${bin}${delimiter}${fixtureEnv.PATH}`,
   };
-  writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  symlinkSync(ensureSharedRiskLandingGhShim(), join(bin, 'gh'));
 
-  const run = async (...args: string[]) => {
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 },
-      );
-      return { code: 0, stdout, stderr };
-    } catch (error) {
-      const failed = error as { code?: number; stdout?: string; stderr?: string };
-      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
-    }
-  };
+  const run = (...args: string[]) =>
+    runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 60_000 });
   const succeed = async (...args: string[]) => {
     const result = await run(...args);
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
   };
 
   await succeed('task', 'add', 'Change search', '--change', '--owner', 'implementer');
-  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '-e', `
-    const assert = require('node:assert/strict');
-    const { existsSync, readFileSync } = require('node:fs');
-    require('node:test')('landing fixture', async () => {
-      ${fixtureAssertion(baseFiles)}
-    });
-  `);
-  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const fastProbe = process.platform !== 'win32' ? shellFixtureProbe(baseFiles) : undefined;
+  if (fastProbe !== undefined) {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', 'sh', '-c', fastProbe);
+  } else {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '-e', `
+      const assert = require('node:assert/strict');
+      const { existsSync, readFileSync } = require('node:fs');
+      require('node:test')('landing fixture', async () => {
+        ${fixtureAssertion(baseFiles)}
+      });
+    `);
+  }
+  const commonDir = join(repo, '.git');
   const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
   const worktree = store.items[0].binding.worktreeRoot as string;
   await change(worktree, succeed);
-  git(worktree, 'add', '-A');
-  git(worktree, 'commit', '-m', 'change search');
+  if (tryCommitAllLooseSync(worktree, { message: 'change search' }) === undefined) {
+    git(worktree, 'add', '-A');
+    git(worktree, 'commit', '-m', 'change search');
+  }
   await succeed('task', 'run-checks', 'task-1');
   await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified');
-  writeFileSync(join(bin, 'gh'), fakeGhScript(ghLog, git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main')), { mode: 0o755 });
+  activateRiskFakeGh(
+    bin,
+    ghLog,
+    tryResolveLooseHeadSync(worktree) ?? git(worktree, 'rev-parse', 'HEAD'),
+    tryResolveLooseHeadSync(repo) ?? git(repo, 'rev-parse', 'main'),
+  );
 
   const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
   return { run, ghCalls };

@@ -1,7 +1,14 @@
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import ts from 'typescript';
+import type ts from 'typescript';
 import { dependencyCruiserConfigs } from './stack-detector.js';
+
+type TypeScriptCompiler = typeof ts;
+let cachedTs: TypeScriptCompiler | undefined;
+async function loadTypeScript(): Promise<TypeScriptCompiler> {
+  cachedTs ??= (await import('typescript')).default;
+  return cachedTs;
+}
 
 export interface OversizedFile {
   readonly file: string;
@@ -55,13 +62,13 @@ function splitLines(source: string): string[] {
   return lines;
 }
 
-function commentRanges(file: string, source: string): ts.CommentRange[] {
-  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+function commentRanges(tsCompiler: TypeScriptCompiler, file: string, source: string): ts.CommentRange[] {
+  const sourceFile = tsCompiler.createSourceFile(file, source, tsCompiler.ScriptTarget.Latest, true);
   const ranges = new Map<number, ts.CommentRange>();
   const jsxTexts: ts.Node[] = [];
   function visit(node: ts.Node): void {
-    if (ts.isJSDoc(node)) return;
-    if (ts.isJsxText(node)) {
+    if (tsCompiler.isJSDoc(node)) return;
+    if (tsCompiler.isJsxText(node)) {
       jsxTexts.push(node);
       return;
     }
@@ -71,8 +78,8 @@ function commentRanges(file: string, source: string): ts.CommentRange[] {
       return;
     }
     for (const range of [
-      ...ts.getLeadingCommentRanges(source, node.pos) ?? [],
-      ...ts.getTrailingCommentRanges(source, node.end) ?? [],
+      ...tsCompiler.getLeadingCommentRanges(source, node.pos) ?? [],
+      ...tsCompiler.getTrailingCommentRanges(source, node.end) ?? [],
     ]) {
       ranges.set(range.pos, range);
     }
@@ -81,8 +88,8 @@ function commentRanges(file: string, source: string): ts.CommentRange[] {
   return [...ranges.values()].filter((range) => !jsxTexts.some((text) => range.pos >= text.pos && range.pos < text.end));
 }
 
-function countSuppressions(file: string, source: string): number {
-  return commentRanges(file, source)
+function countSuppressions(tsCompiler: TypeScriptCompiler, file: string, source: string): number {
+  return commentRanges(tsCompiler, file, source)
     .flatMap((range) => source.slice(range.pos, range.end).split('\n'))
     .filter((line) => suppressionMarker.test(line)).length;
 }
@@ -99,11 +106,14 @@ export async function auditRepoHygiene(
   const sourceFiles = files.filter((file) => !testFile.test(file));
   const oversizedFiles: OversizedFile[] = [];
   let suppressionCount = 0;
-  for (const file of sourceFiles) {
-    const source = await readFile(join(worktreeRoot, file), 'utf8');
-    const lines = splitLines(source);
-    if (lines.length > maxFileLines) oversizedFiles.push({ file, lines: lines.length });
-    suppressionCount += countSuppressions(file, source);
+  if (sourceFiles.length > 0) {
+    const tsCompiler = await loadTypeScript();
+    for (const file of sourceFiles) {
+      const source = await readFile(join(worktreeRoot, file), 'utf8');
+      const lines = splitLines(source);
+      if (lines.length > maxFileLines) oversizedFiles.push({ file, lines: lines.length });
+      suppressionCount += countSuppressions(tsCompiler, file, source);
+    }
   }
   oversizedFiles.sort((a, b) => b.lines - a.lines || (a.file < b.file ? -1 : 1));
 

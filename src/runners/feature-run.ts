@@ -1,4 +1,5 @@
 import type { FeatureOracle } from '../core/feature-oracle.js';
+import { ambientEnv } from '../core/signing-env.js';
 import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
 import { blocked, evidenceOf, type FeatureDriverEvidence } from './driver-evidence.js';
 import { withFeatureCheckout } from './feature-checkout.js';
@@ -18,7 +19,7 @@ export async function runFeature(input: FeatureRunInput): Promise<FeatureDriverE
   const checkout = await withFeatureCheckout(input, async (tree) => {
     const environment = await prepareFeatureWorkspace({
       tree, runDir: input.runDir, baseSha: input.baseSha, headSha: input.headSha,
-      featureId: entry.id, scenario: entry.scenario, envTemplate: driver.envTemplate, path: process.env.PATH,
+      featureId: entry.id, scenario: entry.scenario, envTemplate: driver.envTemplate, path: ambientEnv().PATH,
     });
     const session = await runFeatureSession({ ...input, environment, tree });
     return { session, workdir: environment.featureDir, port: environment.port };

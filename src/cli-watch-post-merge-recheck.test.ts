@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 function git(root: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -21,12 +22,7 @@ function fixture(): { readonly root: string; readonly home: string; readonly cac
 }
 
 function initializeRepository(root: string): string {
-  git(root, 'init', '-q');
-  git(root, 'config', 'user.email', 'test@example.invalid');
-  git(root, 'config', 'user.name', 'Test');
-  writeFileSync(join(root, 'base.txt'), 'base\n');
-  git(root, 'add', 'base.txt');
-  git(root, 'commit', '-qm', 'base');
+  initCommittedGitRepo(root, { 'base.txt': 'base\n' }, 'base');
   const firstParent = git(root, 'rev-parse', 'HEAD');
   writeFileSync(join(root, 'landed.txt'), 'landed\n');
   git(root, 'add', 'landed.txt');
@@ -48,11 +44,10 @@ function gh(root: string, response: string): void {
 }
 
 function run(data: ReturnType<typeof fixture>, argv: readonly string[]) {
-  return spawnSync(process.execPath, [new URL('./cli.js', import.meta.url).pathname, ...argv], {
+  return runCliInProcess(argv, {
     cwd: data.root,
     env: { ...process.env, HOME: data.home, SVEGA_CACHE_DIR: data.cache,
       GH_CALL_LOG: join(data.root, '..', 'gh.calls'), PATH: `${join(data.root, '..', 'bin')}:${process.env.PATH ?? ''}` },
-    encoding: 'utf8',
   });
 }
 
@@ -66,7 +61,7 @@ test('recheck flags are limited to watch-post-merge and reject malformed invocat
     ['pr', 'watch-post-merge', '42', '--recheck-features', 'extra'],
     ['pr', 'list-reviews', '--recheck-features'],
   ]) {
-    calls.push(run(data, argv).stderr);
+    calls.push((await run(data, argv)).stderr);
   }
   assert.equal(calls.length, 4);
   assert.ok(calls.every((result) => result.includes('svega:')));
@@ -80,7 +75,7 @@ test('rechecks a known local landing commit even when check lookup is incomplete
   assert.ok(mergeCommit);
   gh(data.root, JSON.stringify({ state: 'MERGED', mergeCommit: { oid: mergeCommit }, baseRefName: 'main', changedFiles: 1 }));
   const originalStatus = git(data.root, 'status', '--porcelain');
-  const outcome = run(data, ['pr', 'watch-post-merge', '42', '--recheck-features', '--json']);
+  const outcome = await run(data, ['pr', 'watch-post-merge', '42', '--recheck-features', '--json']);
   assert.equal(outcome.status, 2, `${outcome.stdout}\n${outcome.stderr}`);
   const result: unknown = JSON.parse(outcome.stdout);
   assert.equal(typeof result, 'object');
@@ -99,14 +94,9 @@ test('rechecks a known local landing commit even when check lookup is incomplete
 test('keeps an open pull request pending without reading checks or creating a recheck cache', async (t) => {
   const data = fixture();
   t.after(data.cleanup);
-  git(data.root, 'init', '-q');
-  git(data.root, 'config', 'user.email', 'test@example.invalid');
-  git(data.root, 'config', 'user.name', 'Test');
-  writeFileSync(join(data.root, 'base.txt'), 'base\n');
-  git(data.root, 'add', 'base.txt');
-  git(data.root, 'commit', '-qm', 'base');
+  initCommittedGitRepo(data.root, { 'base.txt': 'base\n' }, 'base');
   gh(data.root, JSON.stringify({ state: 'OPEN', mergeCommit: null, baseRefName: 'main', changedFiles: 1 }));
-  const outcome = run(data, ['pr', 'watch-post-merge', '42', '--recheck-features', '--json']);
+  const outcome = await run(data, ['pr', 'watch-post-merge', '42', '--recheck-features', '--json']);
   assert.equal(outcome.status, 2);
   assert.equal(JSON.parse(outcome.stdout).status, 'pending');
   assert.deepEqual(readFileSync(join(data.root, '..', 'gh.calls'), 'utf8').trim().split('\n'), [

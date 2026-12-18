@@ -1,13 +1,16 @@
 import { execFile } from 'node:child_process';
-import { existsSync, globSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, globSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, readFile, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import ts from 'typescript';
+import { Script } from 'node:vm';
+import type ts from 'typescript';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
 import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
-import { execGit } from '../core/git.js';
+import { execGit, tryListWorktreeFilesFast } from '../core/git.js';
+import { ambientEnv } from '../core/signing-env.js';
 import { dependencyCruiserConfigs, detectPackageManager, isInferredWorkspaceRoots } from '../core/stack-detector.js';
 import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../core/typecheck-config.js';
 import type { CheckSkip, GateFinding, LineRange, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
@@ -76,7 +79,7 @@ async function executeFile(
 ): Promise<CommandOutput> {
   try {
     const output = await runFile(executable, [...args], {
-      cwd, env: withoutReceiptSigningKeys(env ?? process.env), windowsVerbatimArguments,
+      cwd, env: withoutReceiptSigningKeys(env ?? ambientEnv()), windowsVerbatimArguments,
       ...(limits === undefined ? { maxBuffer: 16 * 1024 * 1024 } : { ...limits, killSignal: 'SIGKILL' as const }),
     });
     return { ...output, exitCode: 0 };
@@ -139,36 +142,47 @@ function hasDepcruiseReport(output: string): boolean {
   }
 }
 
-const vueExtensions: readonly ts.FileExtensionInfo[] = [
-  { extension: '.vue', isMixedContent: true, scriptKind: ts.ScriptKind.Deferred },
-];
+type TypeScriptCompiler = typeof ts;
+let cachedTs: TypeScriptCompiler | undefined;
+async function loadTypeScript(): Promise<TypeScriptCompiler> {
+  cachedTs ??= (await import('typescript')).default;
+  return cachedTs;
+}
 
-function readTsConfig(config: string, extensions?: readonly ts.FileExtensionInfo[]): ts.ParsedCommandLine {
+function vueExtensions(tsCompiler: TypeScriptCompiler): readonly ts.FileExtensionInfo[] {
+  return [{ extension: '.vue', isMixedContent: true, scriptKind: tsCompiler.ScriptKind.Deferred }];
+}
+
+function readTsConfig(tsCompiler: TypeScriptCompiler, config: string, extensions?: readonly ts.FileExtensionInfo[]): ts.ParsedCommandLine {
   let readError: ts.Diagnostic | undefined;
-  const parsed = ts.getParsedCommandLineOfConfigFile(config, undefined, {
-    ...ts.sys,
+  const parsed = tsCompiler.getParsedCommandLineOfConfigFile(config, undefined, {
+    ...tsCompiler.sys,
     onUnRecoverableConfigFileDiagnostic: (diagnostic) => { readError = diagnostic; },
   }, undefined, undefined, extensions);
   if (parsed !== undefined) return parsed;
   throw new Error(readError === undefined ? `Unable to read ${config}.`
-    : ts.flattenDiagnosticMessageText(readError.messageText, '\n'));
+    : tsCompiler.flattenDiagnosticMessageText(readError.messageText, '\n'));
 }
 
-function typecheckProjects(root: string, workspaces: readonly string[], vue: boolean) {
-  const configurations = new Set(typecheckConfigPaths(root, workspaces, vue));
+async function typecheckProjects(root: string, workspaces: readonly string[], vue: boolean) {
+  const initialConfigs = typecheckConfigPaths(root, workspaces, vue);
+  if (initialConfigs.length === 0) return { projects: [] as { config: string; parsed: ts.ParsedCommandLine }[], tsCompiler: undefined };
+  const tsCompiler = await loadTypeScript();
+  const configurations = new Set(initialConfigs);
   const projects: { config: string; parsed: ts.ParsedCommandLine }[] = [];
   const canonicalRoot = realpathSync(root);
+  const extensions = vue ? vueExtensions(tsCompiler) : undefined;
   for (const config of configurations) {
     if (!isInside(canonicalRoot, realpathSync(config))) throw new Error(`TypeScript config must be inside the target: ${config}`);
-    const parsed = readTsConfig(config, vue ? vueExtensions : undefined);
+    const parsed = readTsConfig(tsCompiler, config, extensions);
     for (const reference of parsed.projectReferences ?? []) {
-      configurations.add(ts.resolveProjectReferencePath(reference));
+      configurations.add(tsCompiler.resolveProjectReferencePath(reference));
     }
     if (parsed.fileNames.length > 0 || !parsed.projectReferences?.length || parsed.errors.length > 0) {
       projects.push({ config, parsed });
     }
   }
-  return projects;
+  return { projects, tsCompiler };
 }
 
 function declaresTypeScript6OrNewer(configDir: string, root: string): boolean {
@@ -201,16 +215,16 @@ function declaresTypeScript6OrNewer(configDir: string, root: string): boolean {
 }
 
 async function writeTypecheckConfig(
-  config: string, parsed: ts.ParsedCommandLine, scratch: string, legacyCompat: boolean,
+  tsCompiler: TypeScriptCompiler, config: string, parsed: ts.ParsedCommandLine, scratch: string, legacyCompat: boolean,
 ): Promise<string> {
   const temporary = join(scratch, 'tsconfig.json');
-  const typeRoots = ts.getEffectiveTypeRoots(parsed.options, { getCurrentDirectory: () => dirname(config) });
+  const typeRoots = tsCompiler.getEffectiveTypeRoots(parsed.options, { getCurrentDirectory: () => dirname(config) });
   await writeJsonAtomic(temporary, {
     extends: config,
     files: parsed.fileNames,
     include: [],
     exclude: [],
-    references: parsed.projectReferences?.map((reference) => ({ path: ts.resolveProjectReferencePath(reference) })),
+    references: parsed.projectReferences?.map((reference) => ({ path: tsCompiler.resolveProjectReferencePath(reference) })),
     compilerOptions: {
       noEmit: true,
       ...(parsed.options.generateTrace ? { generateTrace: null } : {}),
@@ -223,6 +237,64 @@ async function writeTypecheckConfig(
     },
   });
   return temporary;
+}
+
+const cachedBundledLibSourceFiles = new Map<string, ts.SourceFile>();
+let cachedBundledLibDir: string | undefined;
+
+function bundledTypeScriptLibDir(): string {
+  cachedBundledLibDir ??= dirname(requireSvega.resolve('typescript'));
+  return cachedBundledLibDir;
+}
+
+function runBundledTypecheckInProcess(
+  tsCompiler: TypeScriptCompiler,
+  temporaryConfigPath: string,
+  root: string,
+): { readonly formatted: string; readonly exitCode: number } {
+  let fatalDiag: ts.Diagnostic | undefined;
+  const parsed = tsCompiler.getParsedCommandLineOfConfigFile(temporaryConfigPath, undefined, {
+    ...tsCompiler.sys,
+    getCurrentDirectory: () => root,
+    onUnRecoverableConfigFileDiagnostic: (d) => { fatalDiag = d; },
+  });
+  const formatHost: ts.FormatDiagnosticsHost = {
+    getCanonicalFileName: (f) => tsCompiler.sys.useCaseSensitiveFileNames ? f : f.toLowerCase(),
+    getCurrentDirectory: () => root,
+    getNewLine: () => '\n',
+  };
+  if (parsed === undefined) {
+    const diags = fatalDiag === undefined ? [] : [fatalDiag];
+    return { formatted: tsCompiler.formatDiagnostics(diags, formatHost), exitCode: 1 };
+  }
+  const libDir = bundledTypeScriptLibDir();
+  const baseHost = tsCompiler.createCompilerHost(parsed.options);
+  baseHost.getCurrentDirectory = () => root;
+  const origGetSourceFile = baseHost.getSourceFile.bind(baseHost);
+  baseHost.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
+    const resolved = resolve(root, fileName);
+    if (!shouldCreateNewSourceFile && isInside(libDir, resolved)) {
+      const verKey = typeof languageVersionOrOptions === 'number'
+        ? String(languageVersionOrOptions)
+        : `${languageVersionOrOptions.languageVersion}:${languageVersionOrOptions.impliedNodeFormat ?? ''}`;
+      const key = `${resolved}\0${verKey}`;
+      const hit = cachedBundledLibSourceFiles.get(key);
+      if (hit !== undefined) return hit;
+      const created = origGetSourceFile(fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
+      if (created !== undefined) cachedBundledLibSourceFiles.set(key, created);
+      return created;
+    }
+    return origGetSourceFile(fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
+  };
+  const program = tsCompiler.createProgram({
+    rootNames: parsed.fileNames,
+    options: parsed.options,
+    configFileParsingDiagnostics: parsed.errors,
+    host: baseHost,
+  });
+  const diagnostics = tsCompiler.sortAndDeduplicateDiagnostics(tsCompiler.getPreEmitDiagnostics(program));
+  const formatted = diagnostics.length === 0 ? '' : tsCompiler.formatDiagnostics(diagnostics, formatHost);
+  return { formatted, exitCode: diagnostics.length === 0 ? 0 : 2 };
 }
 
 export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCheckOutput> {
@@ -243,8 +315,8 @@ export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCh
       }
     }
     const vue = vueCompiler !== undefined;
-    const projects = typecheckProjects(root, options.profile.workspaceRoots, vue);
-    if (projects.length === 0) {
+    const { projects, tsCompiler } = await typecheckProjects(root, options.profile.workspaceRoots, vue);
+    if (projects.length === 0 || tsCompiler === undefined) {
       skip = {
         kind: 'no-input',
         reason: vue
@@ -260,16 +332,25 @@ export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCh
           const compiler = vueCompiler ?? targetCompiler ?? requireSvega.resolve('typescript/bin/tsc');
           const usingBundledCompiler = vueCompiler === undefined && targetCompiler === undefined;
           const legacyCompat = usingBundledCompiler && !declaresTypeScript6OrNewer(dirname(config), root);
-          const temporary = await writeTypecheckConfig(config, parsed, join(scratch, String(index)), legacyCompat);
+          const temporary = await writeTypecheckConfig(tsCompiler, config, parsed, join(scratch, String(index)), legacyCompat);
           const args = [compiler, '--project', temporary, '--pretty', 'false'];
           commands.push(displayCommand(process.execPath, args));
-          const output = await executeFile(process.execPath, args, root);
-          const diagnostics = parseTscOutput([output.stdout, output.stderr].join('\n'), root, tool);
-          findings.push(...diagnostics);
-          if (output.error !== undefined) {
-            errors.push(output.error);
-          } else if (output.exitCode !== 0 && diagnostics.length === 0) {
-            errors.push(`${tool} exited with code ${output.exitCode}. ${(output.stderr || output.stdout).trim()}`.trim());
+          if (usingBundledCompiler && !parsed.projectReferences?.length && !ambientEnv().NODE_OPTIONS) {
+            const inProc = runBundledTypecheckInProcess(tsCompiler, temporary, root);
+            const diagnostics = parseTscOutput(inProc.formatted, root, tool);
+            findings.push(...diagnostics);
+            if (inProc.exitCode !== 0 && diagnostics.length === 0) {
+              errors.push(`${tool} exited with code ${inProc.exitCode}. ${inProc.formatted.trim()}`.trim());
+            }
+          } else {
+            const output = await executeFile(process.execPath, args, root);
+            const diagnostics = parseTscOutput([output.stdout, output.stderr].join('\n'), root, tool);
+            findings.push(...diagnostics);
+            if (output.error !== undefined) {
+              errors.push(output.error);
+            } else if (output.exitCode !== 0 && diagnostics.length === 0) {
+              errors.push(`${tool} exited with code ${output.exitCode}. ${(output.stderr || output.stdout).trim()}`.trim());
+            }
           }
         }
       } finally {
@@ -328,10 +409,11 @@ function globFiles(directory: string): string[] {
 }
 
 async function gitFiles(directory: string): Promise<string[]> {
-  const listing = await execGit(directory, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+  const fastList = await tryListWorktreeFilesFast(directory, 'cached-and-others');
+  const entries = fastList ?? (await execGit(directory, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'])).split('\0');
   const canonicalDirectory = realpathSync(directory);
   const files: string[] = [];
-  for (const entry of listing.split('\0').filter((name) => name !== '' && !isIgnoredPath(normalize(name)))) {
+  for (const entry of entries.filter((name) => name !== '' && !isIgnoredPath(normalize(name)))) {
     const path = join(directory, entry);
     const submodule = !entry.endsWith('/') && hasDirectParent(directory, canonicalDirectory, path)
       && lstatSync(path, { throwIfNoEntry: false })?.isDirectory();
@@ -363,9 +445,9 @@ async function policyFiles(root: string, workspaceRoots: readonly string[], file
 }
 
 function auditTypeScript(
-  file: string, source: string, strict: boolean, changedLines: readonly LineRange[],
+  tsCompiler: TypeScriptCompiler, file: string, source: string, strict: boolean, changedLines: readonly LineRange[],
 ): GateFinding[] {
-  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest);
+  const parsed = tsCompiler.createSourceFile(file, source, tsCompiler.ScriptTarget.Latest);
   const findings: GateFinding[] = [];
   const lineOf = (position: number) => parsed.getLineAndCharacterOfPosition(position).line;
   function assertionPosition(node: ts.NonNullExpression): number {
@@ -379,17 +461,17 @@ function auditTypeScript(
     return postfix;
   }
   function visit(node: ts.Node): void {
-    const rule = strict && node.kind === ts.SyntaxKind.AnyKeyword ? {
+    const rule = strict && node.kind === tsCompiler.SyntaxKind.AnyKeyword ? {
       ruleId: 'ts/no-explicit-any', message: 'Use a specific type or narrow unknown.',
-    } : ts.isNonNullExpression(node) ? {
+    } : tsCompiler.isNonNullExpression(node) ? {
       ruleId: 'ts/no-non-null-assertion', message: 'Check for null or undefined before using this value.',
     } : undefined;
     if (rule !== undefined) {
-      const position = ts.isNonNullExpression(node) ? assertionPosition(node) : node.getStart(parsed);
+      const position = tsCompiler.isNonNullExpression(node) ? assertionPosition(node) : node.getStart(parsed);
       const { line, character } = parsed.getLineAndCharacterOfPosition(position);
       findings.push({ tool: 'policy', ...rule, file, line: line + 1, column: character + 1, severity: 'error' });
     }
-    ts.forEachChild(node, visit);
+    tsCompiler.forEachChild(node, visit);
   }
   visit(parsed);
   return findings;
@@ -411,14 +493,18 @@ export async function runTsJsPolicyAudit(options: StaticCheckOptions): Promise<R
   let error: string | undefined;
   try {
     const canonicalRoot = await realpath(root);
-    for (const path of await policyFiles(root, options.profile.workspaceRoots, options.targetFiles)) {
-      try {
-        if (!(await lstat(path)).isFile() || !isInside(canonicalRoot, await realpath(path))) continue;
-        const file = findingPath(root, path);
-        const changedLines = options.profile.scope.changedLines.get(file) ?? [];
-        findings.push(...auditTypeScript(file, await readFile(path, 'utf8'), strict, changedLines));
-      } catch (cause) {
-        if (!isMissing(cause)) throw cause;
+    const paths = await policyFiles(root, options.profile.workspaceRoots, options.targetFiles);
+    if (paths.length > 0) {
+      const tsCompiler = await loadTypeScript();
+      for (const path of paths) {
+        try {
+          if (!(await lstat(path)).isFile() || !isInside(canonicalRoot, await realpath(path))) continue;
+          const file = findingPath(root, path);
+          const changedLines = options.profile.scope.changedLines.get(file) ?? [];
+          findings.push(...auditTypeScript(tsCompiler, file, await readFile(path, 'utf8'), strict, changedLines));
+        } catch (cause) {
+          if (!isMissing(cause)) throw cause;
+        }
       }
     }
   } catch (cause) {
@@ -449,6 +535,78 @@ function parseNodeCheckError(stderr: string): { readonly line: number; readonly 
   return { line, message };
 }
 
+function resolveNearestModuleType(filePath: string): 'module' | 'commonjs' {
+  if (filePath.endsWith('.mjs')) return 'module';
+  if (filePath.endsWith('.cjs')) return 'commonjs';
+  let current = dirname(resolve(filePath));
+  for (;;) {
+    const pkgPath = join(current, 'package.json');
+    if (statSync(pkgPath, { throwIfNoEntry: false })?.isFile()) {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(pkgPath, 'utf8'));
+        return isRecord(parsed) && parsed.type === 'module' ? 'module' : 'commonjs';
+      } catch {
+        return 'commonjs';
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) return 'commonjs';
+    current = parent;
+  }
+}
+
+const validJsSyntaxDigests = new Set<string>();
+const jsSyntaxDiskCacheDir = join(resolveCacheRoot(), 'js-syntax-ok-v1');
+
+function hasPersistedValidJsSyntax(digest: string): boolean {
+  if (validJsSyntaxDigests.has(digest)) return true;
+  if (statSync(join(jsSyntaxDiskCacheDir, digest.slice(0, 2), digest), { throwIfNoEntry: false })?.isFile()) {
+    rememberValidJsSyntax(digest, false);
+    return true;
+  }
+  return false;
+}
+
+function rememberValidJsSyntax(digest: string, persistToDisk = true): void {
+  if (validJsSyntaxDigests.size >= 1024) {
+    const oldest = validJsSyntaxDigests.values().next().value;
+    if (oldest !== undefined) validJsSyntaxDigests.delete(oldest);
+  }
+  validJsSyntaxDigests.add(digest);
+  if (persistToDisk) {
+    try {
+      const bucket = join(jsSyntaxDiskCacheDir, digest.slice(0, 2));
+      mkdirSync(bucket, { recursive: true, mode: 0o700 });
+      writeFileSync(join(bucket, digest), '');
+    } catch {}
+  }
+}
+
+function checkJsSyntaxFast(filePath: string): { readonly valid: true } | { readonly valid: false; readonly digest?: string } {
+  if (ambientEnv().NODE_OPTIONS) return { valid: false };
+  const moduleType = resolveNearestModuleType(filePath);
+  let raw: Buffer;
+  try {
+    raw = readFileSync(filePath);
+  } catch {
+    return { valid: false };
+  }
+  const digest = createHash('sha256').update(process.version).update('\0').update(moduleType).update('\0').update(raw).digest('hex');
+  if (hasPersistedValidJsSyntax(digest)) return { valid: true };
+  if (moduleType === 'commonjs') {
+    try {
+      const text = raw.toString('utf8');
+      const body = text.startsWith('#!') ? text.slice(text.indexOf('\n') === -1 ? text.length : text.indexOf('\n')) : text;
+      new Script(`(function (exports, require, module, __filename, __dirname) { ${body}\n});`, { filename: filePath });
+      rememberValidJsSyntax(digest, false);
+      return { valid: true };
+    } catch {
+      return { valid: false };
+    }
+  }
+  return { valid: false, digest };
+}
+
 export async function runGenericJsSyntaxCheck(options: StaticCheckOptions): Promise<RawCheckOutput> {
   const start = performance.now();
   const root = resolve(options.profile.worktreeRoot);
@@ -472,6 +630,8 @@ export async function runGenericJsSyntaxCheck(options: StaticCheckOptions): Prom
       checked++;
       const args = ['--check', path];
       commands.push(displayCommand(process.execPath, args));
+      const fastSyntax = checkJsSyntaxFast(path);
+      if (fastSyntax.valid) continue;
       const output = await executeFile(process.execPath, args, root);
       if (output.error !== undefined) {
         errors.push(output.error);
@@ -480,6 +640,8 @@ export async function runGenericJsSyntaxCheck(options: StaticCheckOptions): Prom
         findings.push({
           tool: 'js-syntax', ruleId: 'js/syntax', file: findingPath(root, path), line, severity: 'error', message,
         });
+      } else if (fastSyntax.digest !== undefined) {
+        rememberValidJsSyntax(fastSyntax.digest);
       }
     }
   } catch (cause) {
@@ -532,7 +694,7 @@ export async function previewTsJsTestCommand(options: TestRunOptions): Promise<s
 }
 
 export async function runTsJsTest(
-  options: TestRunOptions, environment: NodeJS.ProcessEnv = process.env, limits?: typeof MISSION_PROCESS_LIMITS,
+  options: TestRunOptions, environment: NodeJS.ProcessEnv = ambientEnv(), limits?: typeof MISSION_PROCESS_LIMITS,
 ): Promise<TestRunResult> {
   const { mode } = options;
   const start = performance.now();

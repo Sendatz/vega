@@ -5,8 +5,12 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import type { OrchestratorKind } from '../types.js';
 import type { SkillStatus } from '../core/skill-ecosystem.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit, gitWorktreeRoot } from '../core/git.js';
+import {
+  execGit, gitWorktreeRoot, isSimpleValidBranchName, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess,
+  tryIsLooseCommitAncestor, tryListWorktreeRecordsFast, tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit,
+} from '../core/git.js';
 import { releaseLock } from '../core/lock.js';
+import { ambientEnv } from '../core/signing-env.js';
 import { acquireWorkLockWithRetry } from '../core/work.js';
 
 export const ALL_ORCHESTRATORS = [
@@ -187,6 +191,14 @@ async function canonicalPath(path: string, depth = 0): Promise<string> {
 }
 
 async function worktrees(repoRoot: string): Promise<readonly (readonly string[])[]> {
+  const fastRecords = await tryListWorktreeRecordsFast(repoRoot);
+  if (fastRecords !== undefined) {
+    return fastRecords.map((record) => [
+      `worktree ${record.worktreePath}`,
+      `HEAD ${record.headSha}`,
+      ...(record.branchRef === null ? ['detached'] : [`branch ${record.branchRef}`]),
+    ]);
+  }
   const result = await execGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
   return result.trimEnd().split('\0\0').filter(Boolean).map((record) => record.split('\0'));
 }
@@ -201,7 +213,19 @@ function nearestExistingDirectory(path: string): string {
   }
 }
 
+function hasDotGitInAncestors(dir: string): boolean {
+  let current = resolve(dir);
+  for (;;) {
+    if (statSync(join(current, '.git'), { throwIfNoEntry: false }) !== undefined) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
 async function gitCommonDir(dir: string): Promise<string> {
+  const localDirs = await resolveLocalGitDirs(dir);
+  if (localDirs !== undefined) return localDirs.commonDir;
   const raw = (await execGit(dir, ['rev-parse', '--git-common-dir'])).trim();
   return canonicalPath(resolve(dir, raw));
 }
@@ -216,6 +240,10 @@ async function assertPathOutsideRepoWorktrees(
     throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
   }
   const ancestor = nearestExistingDirectory(targetPath);
+  const env = ambientEnv();
+  if (!env.GIT_DIR && !env.GIT_COMMON_DIR && !hasDotGitInAncestors(ancestor)) {
+    return;
+  }
   const ancestorCommonDir = await gitCommonDir(ancestor).catch(() => undefined);
   if (ancestorCommonDir === repoCommonDir) {
     throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
@@ -255,27 +283,47 @@ export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOpti
     const requestedBranch = options.branch?.trim();
     if (options.branch !== undefined) {
       if (!requestedBranch) throw new Error('Branch name must not be empty');
-      await execGit(repoRoot, ['check-ref-format', '--branch', requestedBranch]);
+      if (!isSimpleValidBranchName(requestedBranch)) {
+        await execGit(repoRoot, ['check-ref-format', '--branch', requestedBranch]);
+      }
     }
     const branch = requestedBranch ?? `svega/${jobId}`;
-    const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
+    const fastBase = await tryResolveLooseCommit(repoRoot, baseRef);
+    const baseSha = typeof fastBase === 'string'
+      ? fastBase
+      : (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
     await ensureDir(directory);
     const ref = `refs/heads/${branch}`;
-    const existingRefs = requestedBranch === undefined
-      ? ''
-      : await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
-    const branchExists = requestedBranch !== undefined && existingRefs.split('\n').includes(ref);
+    const fastRefSha = requestedBranch === undefined ? null : await tryResolveLooseCommit(repoRoot, ref);
+    const branchExists = requestedBranch !== undefined && (
+      typeof fastRefSha === 'string'
+        ? true
+        : fastRefSha === null
+          ? false
+          : (await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref])).split('\n').includes(ref)
+    );
     if (branchExists) {
-      await execGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, ref]);
-      await execGit(repoRoot, [
-        '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
-        'worktree', 'add', '--', worktreeRoot, branch,
-      ]);
+      const fastAnc = typeof fastRefSha === 'string'
+        ? await tryIsLooseCommitAncestor(repoRoot, baseSha, fastRefSha)
+        : undefined;
+      if (fastAnc === false) {
+        await execGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, ref]);
+      } else if (fastAnc === undefined) {
+        await execGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, ref]);
+      }
+      if (!await tryAddLinkedWorktreeInProcess(repoRoot, worktreeRoot, branch, baseSha, { existingBranch: true })) {
+        await execGit(repoRoot, [
+          '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+          'worktree', 'add', '--', worktreeRoot, branch,
+        ]);
+      }
     } else {
-      await execGit(repoRoot, [
-        '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
-        'worktree', 'add', '--no-track', '-b', branch, '--', worktreeRoot, baseSha,
-      ]);
+      if (!await tryAddLinkedWorktreeInProcess(repoRoot, worktreeRoot, branch, baseSha)) {
+        await execGit(repoRoot, [
+          '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+          'worktree', 'add', '--no-track', '-b', branch, '--', worktreeRoot, baseSha,
+        ]);
+      }
     }
     return { repoRoot, worktreeRoot, jobId, branch, baseSha };
   });
@@ -295,7 +343,9 @@ export async function removeIsolatedWorktree(
     const ref = `refs/heads/${branch}`;
     if (registered !== undefined) {
       if (!registered.includes(`branch ${ref}`)) throw new Error(`Git worktree ${worktreeRoot} no longer uses ${branch}`);
-      await execGit(repoRoot, ['worktree', 'remove', '--', worktreeRoot]);
+      if (!await tryRemoveLinkedWorktreeInProcess(repoRoot, worktreeRoot, { force: false })) {
+        await execGit(repoRoot, ['worktree', 'remove', '--', worktreeRoot]);
+      }
     }
     if (!deleteBranch) return;
     const refs = await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);

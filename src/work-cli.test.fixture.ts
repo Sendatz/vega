@@ -1,13 +1,10 @@
-import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import type test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+import { tryResolveLooseHeadSync } from './core/git.js';
+import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 export interface RepoFixture {
   readonly root: string;
@@ -32,7 +29,6 @@ export function makeFixture(t: test.TestContext, files: Record<string, string> =
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const cacheDir = join(root, 'cache');
-  mkdirSync(repo, { recursive: true });
   mkdirSync(home, { recursive: true });
 
   const offlineEnv = envWithoutGh({
@@ -50,45 +46,26 @@ export function makeFixture(t: test.TestContext, files: Record<string, string> =
   symlinkSync(process.execPath, join(nodeBin, 'node'));
   const baseEnv = { ...offlineEnv, PATH: `${nodeBin}${delimiter}${offlineEnv.PATH}` };
 
-  const git = (cwd: string, ...args: string[]) =>
-    execFileSync('git', args, { cwd, env: baseEnv, encoding: 'utf8' }).trim();
+  initCommittedGitRepo(repo, files, 'init');
 
-  git(repo, 'init', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test User');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(repo, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content);
-  }
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-m', 'init');
+  const git = (cwd: string, ...args: string[]) => {
+    if (args.length === 2 && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+      const fast = tryResolveLooseHeadSync(cwd);
+      if (fast !== undefined) return fast;
+    }
+    return execFileSync('git', args, { cwd, env: baseEnv, encoding: 'utf8' }).trim();
+  };
 
   const run = async (
     args: readonly string[],
     opts: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv } = {},
-  ) => {
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        process.execPath,
-        [cli, '--cwd', opts.cwd ?? repo, '--home', home, ...args],
-        { cwd: opts.cwd ?? repo, env: opts.env ?? baseEnv, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
-      );
-      return { code: 0, stdout, stderr };
-    } catch (error) {
-      const err = error as { code?: number; stdout?: string; stderr?: string };
-      return {
-        code: typeof err.code === 'number' ? err.code : 1,
-        stdout: err.stdout ?? '',
-        stderr: err.stderr ?? '',
-      };
-    }
-  };
+  ) => runCliInProcess(
+    ['--cwd', opts.cwd ?? repo, '--home', home, ...args],
+    { cwd: opts.cwd ?? repo, env: opts.env ?? baseEnv, timeoutMs: 60_000 },
+  );
 
-  const stateDir = () => {
-    const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-    return resolveRepoStateDir(commonDir, baseEnv);
-  };
+  const commonDir = join(repo, '.git');
+  const stateDir = () => resolveRepoStateDir(commonDir, baseEnv);
 
   return { root, repo, home, cacheDir, env: baseEnv, git, run, stateDir };
 }
@@ -98,8 +75,7 @@ export function envWithoutGh(baseEnv: NodeJS.ProcessEnv, root: string): NodeJS.P
   const git = join(safeBin, 'git');
   if (!existsSync(git)) {
     mkdirSync(safeBin, { recursive: true });
-    const gitPath = execFileSync('which', ['git'], { env: { ...baseEnv, PATH: process.env.PATH }, encoding: 'utf8' }).trim();
-    symlinkSync(gitPath, git);
+    symlinkSync(cachedRealGitPath(), git);
   }
   return { ...baseEnv, PATH: safeBin };
 }

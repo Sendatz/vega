@@ -26,7 +26,25 @@ async function files(directory: string): Promise<readonly string[]> {
 test('O3 writes nothing into a cache directory replaced during observation', async () => {
   const { options, parent, driver, spawnLog } = await fixture();
   const swap = join(parent, 'swap.mjs');
+  const swapSh = join(parent, 'swap.sh');
   await writeFile(swap, swapScript);
+  await writeFile(swapSh, [
+    'PATH=/usr/bin:/bin',
+    'target="$1"; replacement="$2"; link="$3"; shift 3',
+    'mv "$target" "$target.moved"',
+    'kept_first="${1-}"',
+    'rel=""',
+    'for part in "$@"; do rel="${rel:+$rel/}$part"; done',
+    'mkdir -p "$replacement${rel:+/$rel}"',
+    'for item in "$target.moved"/* "$target.moved"/.[!.]* "$target.moved"/..?*; do',
+    '  [ -e "$item" ] || [ -L "$item" ] || continue',
+    '  base="${item##*/}"',
+    '  [ "$base" = "$kept_first" ] && continue',
+    '  mv "$item" "$replacement/$base"',
+    'done',
+    '[ "$link" = link ] && ln -s "$replacement" "$target" || true',
+    '',
+  ].join('\n'));
   const chain = ['verified-candidates', options.headSha, 'blobs'];
   const cases = [
     [0, 'directory'], [1, 'link'], [1, 'directory'], [2, 'link'], [2, 'directory'], [3, 'link'], [3, 'directory'],
@@ -36,8 +54,9 @@ test('O3 writes nothing into a cache directory replaced during observation', asy
     const cacheRoot = join(parent, `cache-${name}`);
     const target = join(cacheRoot, ...chain.slice(0, depth));
     const replacement = link === 'link' ? join(parent, `outside-${name}`) : target;
-    const command = [process.execPath, swap, target, replacement, link, ...chain.slice(depth)]
-      .map((part) => JSON.stringify(part)).join(' ');
+    const command = process.platform !== 'win32'
+      ? ['/bin/sh', swapSh, target, replacement, link, ...chain.slice(depth)].map((part) => JSON.stringify(part)).join(' ')
+      : [process.execPath, swap, target, replacement, link, ...chain.slice(depth)].map((part) => JSON.stringify(part)).join(' ');
     const drivers = [{ ...driver, exercise: `${command} && ${driver.exercise}` }];
     const result = await issueVerifiedCandidate({ ...options, cacheRoot, drivers });
     assert.equal(result.valid, false, name);

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { PackOrigin } from '../types.js';
 import { evaluateCandidate, type VerifiedCandidateOptions } from './candidate-evaluation.js';
@@ -29,6 +30,44 @@ function git(cwd: string, ...args: string[]): string {
   ], { cwd, encoding: 'utf8', env: withoutReceiptSigningKeys(process.env) }).trim();
 }
 
+let cachedEvalTpl: {
+  readonly dir: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly trunkSha: string;
+  readonly candidateTreeSha: string;
+} | undefined;
+
+function getEvalTemplate() {
+  if (cachedEvalTpl === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-cand-eval-tpl-')));
+    process.once('exit', () => {
+      try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+    });
+    const repoRoot = join(tplRoot, 'target');
+    git(tplRoot, 'init', '-q', '--template=', '-b', 'main', repoRoot);
+    const commit = (message: string): string => {
+      git(repoRoot, 'add', '-A');
+      git(repoRoot, 'commit', '-qm', message);
+      return git(repoRoot, 'rev-parse', 'HEAD');
+    };
+    writeFileSync(join(repoRoot, 'flag.txt'), 'disabled\n');
+    writeFileSync(join(repoRoot, 'old.txt'), 'unchanged content\n');
+    const baseSha = commit('base');
+    git(repoRoot, 'checkout', '-qb', 'topic');
+    git(repoRoot, 'mv', 'old.txt', 'new.txt');
+    writeFileSync(join(repoRoot, 'flag.txt'), 'enabled\n');
+    const headSha = commit('rename and enable');
+    git(repoRoot, 'checkout', '-q', 'main');
+    git(repoRoot, 'mv', 'flag.txt', 'live.txt');
+    writeFileSync(join(repoRoot, 'trunk-only.txt'), 'trunk\n');
+    const trunkSha = commit('move flag');
+    const candidateTreeSha = git(repoRoot, 'merge-tree', '--write-tree', trunkSha, headSha);
+    cachedEvalTpl = { dir: repoRoot, baseSha, headSha, trunkSha, candidateTreeSha };
+  }
+  return cachedEvalTpl;
+}
+
 async function fixture(t: TestContext) {
   const cache = resolveCacheRoot();
   await ensureDir(cache);
@@ -36,24 +75,9 @@ async function fixture(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const repoRoot = join(root, 'target');
   const cacheRoot = join(root, 'candidate cache');
-  git(root, 'init', '-q', '--template=', '-b', 'main', repoRoot);
-  const commit = (message: string): string => {
-    git(repoRoot, 'add', '-A');
-    git(repoRoot, 'commit', '-qm', message);
-    return git(repoRoot, 'rev-parse', 'HEAD');
-  };
-  await writeFile(join(repoRoot, 'flag.txt'), 'disabled\n');
-  await writeFile(join(repoRoot, 'old.txt'), 'unchanged content\n');
-  const baseSha = commit('base');
-  git(repoRoot, 'checkout', '-qb', 'topic');
-  git(repoRoot, 'mv', 'old.txt', 'new.txt');
-  await writeFile(join(repoRoot, 'flag.txt'), 'enabled\n');
-  const headSha = commit('rename and enable');
-  git(repoRoot, 'checkout', '-q', 'main');
-  git(repoRoot, 'mv', 'flag.txt', 'live.txt');
-  await writeFile(join(repoRoot, 'trunk-only.txt'), 'trunk\n');
-  const trunkSha = commit('move flag');
-  const candidateTreeSha = git(repoRoot, 'merge-tree', '--write-tree', trunkSha, headSha);
+  const tpl = getEvalTemplate();
+  copyDirSync(tpl.dir, repoRoot);
+  const { baseSha, headSha, trunkSha, candidateTreeSha } = tpl;
   const options: VerifiedCandidateOptions = {
     repoRoot, cacheRoot, baseSha, headSha, trunkSha,
     ownerId: 'owner', verifierId: 'reviewer', policyDigest: 'a'.repeat(64), signingKey: 'test-only', bug: false,

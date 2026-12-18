@@ -1,6 +1,18 @@
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import ts from 'typescript';
+import type ts from 'typescript';
+
+type TypeScriptCompiler = typeof ts;
+const requireTs = createRequire(import.meta.url);
+let cachedTs: TypeScriptCompiler | undefined;
+function loadTypeScript(): TypeScriptCompiler {
+  if (cachedTs === undefined) {
+    const loaded: TypeScriptCompiler = requireTs('typescript');
+    cachedTs = loaded;
+  }
+  return cachedTs;
+}
 
 const STRICT_FLAGS = [
   'strict',
@@ -20,8 +32,9 @@ export interface TsconfigAuditResult {
 }
 
 function effectiveOptions(configPath: string): ts.CompilerOptions {
-  const parsed = ts.getParsedCommandLineOfConfigFile(configPath, undefined, {
-    ...ts.sys,
+  const tsCompiler = loadTypeScript();
+  const parsed = tsCompiler.getParsedCommandLineOfConfigFile(configPath, undefined, {
+    ...tsCompiler.sys,
     readDirectory: () => [],
     onUnRecoverableConfigFileDiagnostic: () => {},
   });

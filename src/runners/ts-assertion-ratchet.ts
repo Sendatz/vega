@@ -5,7 +5,6 @@ import { execGit } from '../core/git.js';
 import { applyRatchet } from '../core/ratchet.js';
 import type { ChangedScope, GateFinding, RatchetedCheckResult, RawCheckOutput } from '../types.js';
 import { isInside } from './generic.js';
-import { matchingAssertionLocations } from './ts-assertion-sites.js';
 
 function fileDiff(root: string, baseSha: string, file: string): Promise<string> {
   return execGit(root, [
@@ -24,6 +23,8 @@ function withoutCheckoutCrlf(base: string, current: string, diff: string): strin
 async function unmatchedFindings(
   root: string, { baseSha, changedLines }: ChangedScope, findings: readonly GateFinding[],
 ): Promise<readonly GateFinding[]> {
+  if (findings.length === 0) return [];
+  const { matchingAssertionLocations } = await import('./ts-assertion-sites.js');
   const files = [...new Set(findings.map(({ file }) => file))];
   const baseSources = await readCommittedSources(root, baseSha, files);
   const canonicalRoot = await realpath(root);
