@@ -7593,7 +7593,7 @@ async function runCommand(command: CanonicalCommand, args: Invocation, invokedAs
     case 'trust': return trust(args);
     case 'pack': return pack(args, invokedAs === 'evolve' ? 'find-recurring-issues' : 'list');
     case 'context': return context(args);
-    case 'check': return check(args, invokedAs === 'nightly-audit');
+    case 'check': return check(args, invokedAs === 'nightly-audit' || args.flag('full'));
     case 'audit-architecture': return auditArchitecture(args);
     case 'job-run': return mission(args);
     case 'test': return runTests(args);
