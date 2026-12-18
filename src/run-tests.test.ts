@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { parseFrameworkReports } from './runners/framework-reports.js';
+import { classifyTestExecution } from './runners/test-evidence.js';
 
 const sourceRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const runnerScript = join(sourceRoot, 'scripts', 'run-tests.mjs');
@@ -61,7 +64,13 @@ test('discovers and executes all tests across workers including sub-file shards'
     });
     const result = runRunner(workspace, isolatedCache, ['--workers=8']);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-    assert.match(result.stdout, /Tests: 19 passed, 0 failed across 3 files/);
+    assert.match(result.stdout, /Test Run: 3 files/);
+    assert.match(result.stdout, /Tests: 19 passed, 0 failed, 19 total/);
+    assert.equal(parseFrameworkReports(result.stdout).malformed, false);
+    assert.deepEqual(
+      classifyTestExecution({ exitCode: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }),
+      { status: 'success', format: 'jest', total: 19, passed: 19, failed: 0, skipped: 0, cancelled: 0 },
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -84,7 +93,12 @@ test('reports failing test file and name on stderr and exits non-zero', async ()
     const result = runRunner(workspace, isolatedCache, ['--workers=2']);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /FAIL dist\/broken\.test\.js:\d+ — deliberate-boom/);
-    assert.match(result.stdout, /Tests: 1 passed, 1 failed across 2 files/);
+    assert.match(result.stdout, /Test Run: 2 files/);
+    assert.match(result.stdout, /Tests: 1 passed, 1 failed, 2 total/);
+    assert.equal(
+      classifyTestExecution({ exitCode: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }).status,
+      'failure',
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -96,7 +110,7 @@ test('selects only reverse-dependent test files in --changed mode', async () => 
   const isolatedCache = join(root, 'cache');
   const workspace = join(root, 'workspace');
   try {
-    await writeFiles(workspace, {
+    initCommittedGitRepo(workspace, {
       'src/math.ts': 'export const add = (a: number, b: number) => a + b;\n',
       'src/text.ts': 'export const upper = (s: string) => s.toUpperCase();\n',
       'src/math.test.ts': '// math test\n',
@@ -107,18 +121,6 @@ test('selects only reverse-dependent test files in --changed mode', async () => 
       'dist/text.test.js': "import test from 'node:test';\nimport { upper } from './text.js';\ntest('upper', () => { if (upper('a') !== 'A') throw new Error('bad'); });\n",
       'dist/phase5-mutants.test.js': "import test from 'node:test';\ntest('p5', () => {});\n",
     });
-    const gitEnv = {
-      ...process.env,
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'test@example.invalid',
-      GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'test@example.invalid',
-    };
-    execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: workspace, env: gitEnv });
-    execFileSync('git', ['add', '.'], { cwd: workspace, env: gitEnv });
-    execFileSync('git', ['commit', '-qm', 'init'], { cwd: workspace, env: gitEnv });
 
     const cleanResult = runRunner(workspace, isolatedCache, ['--changed', '--base=HEAD']);
     assert.equal(cleanResult.status, 0, cleanResult.stderr);
@@ -127,7 +129,8 @@ test('selects only reverse-dependent test files in --changed mode', async () => 
     await writeFile(join(workspace, 'src', 'math.ts'), 'export const add = (a: number, b: number) => a + b + 0;\n');
     const changedResult = runRunner(workspace, isolatedCache, ['--changed', '--base=HEAD', '--workers=2']);
     assert.equal(changedResult.status, 0, `${changedResult.stdout}\n${changedResult.stderr}`);
-    assert.match(changedResult.stdout, /Tests: 1 passed, 0 failed across 1 files/);
+    assert.match(changedResult.stdout, /Test Run: 1 files/);
+    assert.match(changedResult.stdout, /Tests: 1 passed, 0 failed, 1 total/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
