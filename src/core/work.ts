@@ -37,6 +37,7 @@ import { scopeDecisionApplies } from './scope-decision.js';
 import type { ScopeDecision, ScopeTarget } from './scope-decision.js';
 import { isExceptionTarget } from './task-exception-target.js';
 import { isExceptionReceipt } from './task-exception.js';
+import { isTaskAttribution, snapshotTaskIdentity } from './task-attribution.js';
 import { classifyTaskModel, requireTaskIdentity } from './task-model.js';
 
 export interface NewWork {
@@ -499,13 +500,14 @@ function isWorkLanding(value: unknown): value is WorkLanding {
 
 function isWorkEvent(value: unknown): value is WorkEvent {
   if (!isRecord(value)) return false;
-  const { at, from, to, cause, note } = value;
+  const { at, from, to, cause, note, implementation } = value;
   return isTimestamp(at)
     && (from === 'none' || workStages.has(from))
     && workStages.has(to)
     && eventCauses.has(cause)
     && (note === undefined || typeof note === 'string')
-    && hasMatchingExceptionCause(value);
+    && hasMatchingExceptionCause(value)
+    && (implementation === undefined || ((cause === 'verdict' || cause === 'gate') && isTaskAttribution(implementation)));
 }
 
 function hasMatchingExceptionCause(event: Record<string, unknown>): boolean {
@@ -947,8 +949,9 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
   }
   const core = coreFields(item);
   const proof = proofFields(item);
+  const implementation = snapshotTaskIdentity(item);
   if (outcome.passed) {
-    const event: WorkEvent = { at: now, from: item.stage, to: 'checks-passed', cause: 'gate' };
+    const event: WorkEvent = { at: now, from: item.stage, to: 'checks-passed', cause: 'gate', implementation };
     return {
       ...core,
       ...proof,
@@ -963,6 +966,7 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
     from: item.stage,
     to: 'in-progress',
     cause: 'gate',
+    implementation,
     ...(outcome.reason === undefined ? {} : { note: outcome.reason }),
   };
   return {
@@ -995,6 +999,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
   }
   const core = coreFields(item);
   const proof = proofFields(item);
+  const implementation = snapshotTaskIdentity(item);
   const scopeDecision = verdict.scopeDecision === undefined ? undefined : {
     target: {
       taskId: verdict.scopeDecision.target.taskId,
@@ -1014,7 +1019,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
     const failedVerdicts = item.failedVerdicts + 1;
     if (failedVerdicts >= 3) {
       const event: WorkEvent = {
-        at: now, from: 'checks-passed', to: 'stopped', cause: 'verdict', note: 'retry-limit-reached',
+        at: now, from: 'checks-passed', to: 'stopped', cause: 'verdict', note: 'retry-limit-reached', implementation,
         ...(scopeDecision === undefined ? {} : { scopeDecision }),
       };
       return {
@@ -1029,7 +1034,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
       };
     }
     const event: WorkEvent = {
-      at: now, from: 'checks-passed', to: 'in-progress', cause: 'verdict', note: verdict.summary,
+      at: now, from: 'checks-passed', to: 'in-progress', cause: 'verdict', note: verdict.summary, implementation,
       ...(scopeDecision === undefined ? {} : { scopeDecision }),
     };
     return {
@@ -1054,7 +1059,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
     recordedAt: verdict.recordedAt,
   };
   const event: WorkEvent = {
-    at: now, from: 'checks-passed', to: 'review-passed', cause: 'verdict',
+    at: now, from: 'checks-passed', to: 'review-passed', cause: 'verdict', implementation,
     ...(scopeDecision === undefined ? {} : { scopeDecision }),
   };
   return {
