@@ -5164,7 +5164,13 @@ async function assessWorkLanding(
     worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha, gateLoosening: patch.gateLoosening,
     protectedPaths: wtResolved.policy.protectedPaths,
   });
-  return { patch, impact, riskVerdict };
+  if (item.gate.exception === undefined && previous?.exception === undefined) return { patch, impact, riskVerdict };
+  const manualOnly: typeof riskVerdict = {
+    tier: riskVerdict.tier === 'low' ? 'medium' : riskVerdict.tier,
+    decision: riskVerdict.decision === 'auto-merge' ? 'human-review' : riskVerdict.decision,
+    reasons: [...riskVerdict.reasons, 'policy exception allows only manual landing after human review'],
+  };
+  return { patch, impact, riskVerdict: manualOnly };
 }
 
 async function workLand(
