@@ -4008,6 +4008,7 @@ async function observeSnapshot(
       trunkRef: trunkRef ?? item.binding.baseSha,
       repoRoot: state.root,
       ...(ledgerRecord === undefined ? {} : { ledgerRecord }),
+      ledgerRecords: sharedLedger.records,
       ...(currentPolicyHash === undefined ? {} : { currentPolicyHash }),
       authPolicy,
       env: args.env,
