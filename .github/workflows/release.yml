@@ -48,7 +48,7 @@ jobs:
       - env:
           TARBALL: ${{ steps.pack.outputs.tarball }}
         run: node scripts/release-audit.mjs "${TARBALL}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tarball
           path: ${{ steps.pack.outputs.tarball }}
