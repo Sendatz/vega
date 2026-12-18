@@ -212,6 +212,7 @@ export function compareBudgetObservations(input: {
   readonly mode: string;
   readonly budget: ModeBudget;
   readonly scope: 'structural' | 'affected' | 'review' | 'candidate';
+  readonly structuralOnly?: boolean;
   readonly baseInventory: TestInventorySnapshot;
   readonly headInventory: TestInventorySnapshot;
   readonly baseObservation: SuiteBudgetObservation;
@@ -220,13 +221,14 @@ export function compareBudgetObservations(input: {
   const { mode, budget, scope, baseInventory, headInventory, baseObservation, headObservation } = input;
   const findings: GateFinding[] = [];
   const incompleteReasons: string[] = [];
-  const isStructuralOnly = scope === 'structural';
+  const requiredMap = budget.require ?? {};
+  const hasRuntimeRequire = Object.keys(requiredMap).some((k) => k !== 'units' && k !== 'sourceBytes');
+  const isStructuralOnly = scope === 'structural' || (input.structuralOnly === true && !hasRuntimeRequire);
 
   const baseObsByPath = new Map(baseObservation.units.map((u) => [u.path, u]));
   const headObsByPath = new Map(headObservation.units.map((u) => [u.path, u]));
   const pairs = pairTestInventoryUnits(baseInventory, headInventory);
 
-  const requiredMap = budget.require ?? {};
   let sawEnforced = false;
   let sawRuntimeObserved = false;
 

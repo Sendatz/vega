@@ -346,7 +346,7 @@ function hasMatchingExceptionCheck(proof: Record<string, unknown>, checks: reado
 
 function isGateProof(value: unknown): value is GateProof {
   if (!isRecord(value) || Object.hasOwn(value, 'exceptionTarget')) return false;
-  const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, reproRerun, scopeReview, ranAt } = value;
+  const { headSha, treeSha, baseSha, policyHash, summary, checks, models, modelWarnings, testMode, testExecution, testBudgetDigest, reproRerun, scopeReview, ranAt } = value;
   const validChecks = Array.isArray(checks) && checks.every((entry) =>
     isRecord(entry) && isText(entry.tool) && (entry.status === 'pass' || entry.status === 'skip' || entry.status === 'exception')
     && (entry.customCheckId === undefined || isText(entry.customCheckId))
@@ -365,6 +365,7 @@ function isGateProof(value: unknown): value is GateProof {
     && validWarnings
     && (testMode === undefined || isText(testMode))
     && (testExecution === undefined || isTestExecutionEvidence(testExecution))
+    && (testBudgetDigest === undefined || (typeof testBudgetDigest === 'string' && /^[0-9a-f]{64}$/.test(testBudgetDigest)))
     && validRepro
     && (scopeReview === undefined || isScopeReviewRecord(scopeReview))
     && isTimestamp(ranAt);

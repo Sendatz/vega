@@ -27,6 +27,12 @@ export interface LandingGuardInput {
   readonly policyHash: string;
   readonly authPolicy?: VerdictAuthPolicy;
   readonly resolvePullRequest: (selector: PullRequestSelector) => Promise<ResolvedPullRequest | undefined>;
+  readonly verifyTestBudget?: (target: {
+    readonly baseSha: string;
+    readonly headSha: string;
+    readonly trunkSha: string;
+    readonly record: VerdictRecord;
+  }) => Promise<{ readonly valid: true; readonly receiptDigest: string } | { readonly valid: false; readonly reason: string }>;
   readonly deadlineMs: number;
 }
 
@@ -274,7 +280,24 @@ async function evaluatePrMerge(
     gateLoosening,
   });
 
-  if (impact.action === 'merge') return { action: 'allow' };
+  if (impact.action === 'merge') {
+    if (input.verifyTestBudget !== undefined && verdictRecord !== undefined) {
+      const budgetVerdict = await input.verifyTestBudget({
+        baseSha,
+        headSha: localHead.sha,
+        trunkSha: trunk.sha,
+        record: verdictRecord,
+      });
+      if (!budgetVerdict.valid) {
+        return landingBlock(
+          rule,
+          `PR #${pr.number} requires a passing candidate test-budget receipt: ${budgetVerdict.reason}`,
+          `svega pr verify-budget --pr ${pr.number}`,
+        );
+      }
+    }
+    return { action: 'allow' };
+  }
   const { reason, suggestedCommand } = messageForLandingAction(impact.action, pr.number, pr.baseBranch, workItem);
   return landingBlock(rule, reason, suggestedCommand);
 }
@@ -406,7 +429,7 @@ async function evaluatePush(
     ]);
 
     const candidates = ledger.filter((record) => record.patchId === patchId);
-    const verified = candidates.some((record) => {
+    const matchingRecord = candidates.find((record) => {
       if (record.decision !== 'pass' && record.decision !== 'pass-notes') return false;
       const requireCountersign = gateLoosening.length > 0 || record.gateLoosening.length > 0;
       const validity = checkVerdictValidity({
@@ -422,9 +445,26 @@ async function evaluatePush(
       return validity.valid;
     });
 
-    if (!verified) {
+    if (matchingRecord === undefined) {
       const suggested = await pushSuggestion(repoRoot, target.source, workItems);
       return landingBlock(rule, `Pushing to ${target.destination} lands unverified commits.`, suggested);
+    }
+
+    if (input.verifyTestBudget !== undefined) {
+      const budgetVerdict = await input.verifyTestBudget({
+        baseSha,
+        headSha: sourceSha,
+        trunkSha: remoteSha ?? baseSha,
+        record: matchingRecord,
+      });
+      if (!budgetVerdict.valid) {
+        const suggested = await pushSuggestion(repoRoot, target.source, workItems);
+        return landingBlock(
+          rule,
+          `Pushing to ${target.destination} requires a passing candidate test-budget receipt: ${budgetVerdict.reason}`,
+          suggested,
+        );
+      }
     }
   }
 

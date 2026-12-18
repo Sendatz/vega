@@ -281,6 +281,32 @@ export interface TestBudgetRunReport {
   readonly firstEffects?: Readonly<Record<string, readonly TestBudgetFirstEffect[]>>;
 }
 
+export interface TestBudgetModeReceipt {
+  readonly adapter: TestBudgetAdapter;
+  readonly coverage: 'structural-only' | 'observed' | 'enforced';
+  readonly scope: 'candidate';
+  readonly evidenceDigest: string;
+  readonly decision: 'pass';
+  readonly totalUnits: number;
+  readonly totalCases?: number;
+}
+
+export interface TestBudgetReceipt {
+  readonly schema: 'svega-test-budget-receipt-v1';
+  readonly version: 1;
+  readonly policyDigest: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly trunkSha: string;
+  readonly candidateTreeSha: string;
+  readonly ownerId: string;
+  readonly verifierId: string;
+  readonly modes: Readonly<Record<string, TestBudgetModeReceipt>>;
+  readonly issuedAt: string;
+  readonly receiptDigest: string;
+  readonly signature?: string;
+}
+
 export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
 export type VerifySurfaceKind = VerifyTargetKind;
 export type VerifyDriverKind = 'cli' | 'web' | 'api' | 'mobile' | 'custom';
@@ -841,6 +867,7 @@ export interface VerdictRecord {
   readonly metrics?: ExecutionCostMetrics;
   readonly attemptsHistory?: readonly ExecutionCostMetrics[];
   readonly rejectionHistory?: readonly RejectedChange[];
+  readonly testBudgetDigest?: string;
   readonly receiptDigest?: string;
   readonly signature?: string;
   readonly recordedAt: string;
@@ -1102,6 +1129,7 @@ export interface GateProof {
   readonly modelWarnings?: readonly string[];
   readonly testMode?: string;
   readonly testExecution?: TestExecutionEvidence;
+  readonly testBudgetDigest?: string;
   readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
   readonly exception?: ExceptionReceipt;
   readonly ranAt: string;

@@ -71,6 +71,7 @@ import type { LandedChecks } from './core/post-merge-watch.js';
 import { readCheckRuns, readLanding } from './cli-post-merge.js';
 import { recheckLandedFeatures } from './runners/post-merge-recheck.js';
 import type { LandedPolicy, LandedRecheck } from './runners/post-merge-recheck.js';
+import { checkCandidateTestBudget, issueCandidateTestBudget } from './runners/test-budget-candidate.js';
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
@@ -431,6 +432,8 @@ const commands = {
       + '       svega pr list-holds [--json]\n'
       + '       svega pr verify-features --pr <n> --by <reviewer> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
+      + '       svega pr verify-budget --pr <n> [--by <reviewer>] [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
+      + '       svega pr check-budget --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr export-ruleset [--name <name>] [--branch <branch> ...] [--required-check <context> ...] [--required-approvals <0-10>]',
     options: {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
@@ -3057,13 +3060,42 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
     if (patch.baseSha !== mergeBase) throw new Error('--base must match the merge base of the PR head and trunk');
   }
-  const impact = await evaluateTrunkImpact({
+  let impact = await evaluateTrunkImpact({
     worktreeRoot: root, baseRef: patch.baseSha, headRef: patch.headSha, trunkRef: trunk, rebasedCount,
     verdictRecord: previous, gateLoosening: patch.gateLoosening,
     currentHeadSha: patch.headSha, currentPatchId: patch.patchId, currentBaseSha: patch.baseSha,
     currentDeltaFingerprint: patch.deltaFingerprint, currentPolicyHash: patch.policyHash,
     authPolicy: verdictAuthPolicy(args.env), stackMode: mode === 'stack',
   });
+  if (mode === 'full' && impact.action === 'merge' && previous !== undefined) {
+    const repo = await repository(args, root);
+    const resolved = await resolvePolicy(args, repo);
+    if (resolved.policy.testBudget !== undefined) {
+      const auth = verdictAuthPolicy(args.env);
+      const signingKey = auth.verifierSigningKey ?? auth.signingKey;
+      const budgetCheck = await checkCandidateTestBudget({
+        repoRoot: root,
+        cacheRoot: resolveCacheRoot(args.env),
+        baseSha: patch.baseSha,
+        headSha: patch.headSha,
+        trunkSha: trunk,
+        ownerId: previous.ownerId,
+        verifierId: previous.verifierId,
+        ...(signingKey === undefined ? {} : { signingKey }),
+        requireSignature: signingKey !== undefined || auth.requireSignedReceipts === true,
+        policy: resolved.policy,
+        isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
+        env: args.env,
+      });
+      if (!budgetCheck.valid) {
+        impact = {
+          ...impact,
+          action: 'blocked-no-verdict',
+          reasons: [...impact.reasons, `Candidate test-budget receipt required: ${budgetCheck.reasons.join(' ')}`],
+        };
+      }
+    }
+  }
   if (action === 'check') {
     const text = mode === 'stack' && impact.action === 'merge'
       ? `Review valid for dependent PR.\n${formatLandingReportText(impact)}`
@@ -3262,6 +3294,13 @@ async function loadReviewedFeaturePatch(
     drivers: snapshot.policy.verify?.drivers ?? [],
     isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, snapshot),
     protectedPaths: snapshot.policy.protectedPaths,
+    ...(snapshot.policy.testBudget === undefined ? {} : {
+      budgetPolicy: {
+        policyPreset: snapshot.policy.policyPreset,
+        testBudget: snapshot.policy.testBudget,
+        tests: snapshot.policy.tests,
+      },
+    }),
   };
 }
 
@@ -3299,12 +3338,97 @@ async function checkFeatures(args: Invocation): Promise<number> {
   }
 }
 
+async function candidateBudgetAction(args: Invocation, mode: 'issue' | 'check'): Promise<number> {
+  const prNumber = integer(required(args.value('pr'), '--pr'), '--pr', 1);
+  const state = await autopilotState(args);
+  const { root, ledger, legacy } = state;
+  const [trunk, { records, legacyRoots }] = await Promise.all([
+    trunkSha(root, args.value('trunk')),
+    loadSharedVerdictLedgerReadOnly(ledger, legacy),
+  ]);
+  const record = findVerdict(records, String(prNumber));
+  if (record === undefined) {
+    const reason = `No passing review recorded for PR #${prNumber}.`;
+    args.print({ pr: prNumber, valid: false, reasons: [reason] }, reason);
+    return 1;
+  }
+  const caller = args.value('by');
+  if (caller !== undefined && caller.trim().toLowerCase() !== record.verifierId.trim().toLowerCase()) {
+    const reason = `Reviewer "${caller}" does not match recorded verifier "${record.verifierId}".`;
+    args.print({ pr: prNumber, valid: false, reasons: [reason] }, reason);
+    return 1;
+  }
+  const repo = await repository(args, root);
+  const snapshot = await resolvePolicy(args, repo);
+  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, snapshot });
+  const auth = verdictAuthPolicy(args.env);
+  const impact = await evaluateTrunkImpact({
+    worktreeRoot: root,
+    baseRef: patch.baseSha,
+    headRef: patch.headSha,
+    trunkRef: trunk,
+    rebasedCount: integer(args.value('rebased') ?? '0', '--rebased'),
+    verdictRecord: record,
+    gateLoosening: patch.gateLoosening,
+    currentHeadSha: patch.headSha,
+    currentPatchId: patch.patchId,
+    currentBaseSha: patch.baseSha,
+    currentDeltaFingerprint: patch.deltaFingerprint,
+    currentPolicyHash: patch.policyHash,
+    authPolicy: auth,
+  });
+  if (impact.action !== 'merge') {
+    args.print(
+      { pr: prNumber, head: patch.headSha, trunk, valid: false, reasons: impact.reasons },
+      `PR #${prNumber} cannot evaluate candidate test-budget (${impact.action}): ${impact.reasons.join(' ')}`,
+    );
+    return 1;
+  }
+  const signingKey = auth.verifierSigningKey ?? auth.signingKey;
+  const budgetInput = {
+    repoRoot: root,
+    cacheRoot: resolveCacheRoot(args.env),
+    baseSha: patch.baseSha,
+    headSha: patch.headSha,
+    trunkSha: trunk,
+    ownerId: record.ownerId,
+    verifierId: record.verifierId,
+    ...(signingKey === undefined ? {} : { signingKey }),
+    requireSignature: signingKey !== undefined || auth.requireSignedReceipts === true,
+    policy: snapshot.policy,
+    isTrusted: (origin: PackOrigin) => isExecutableOriginTrusted(origin, repo, snapshot),
+    env: args.env,
+  };
+  const outcome = mode === 'issue'
+    ? await issueCandidateTestBudget(budgetInput)
+    : await checkCandidateTestBudget(budgetInput);
+  const report = {
+    pr: prNumber,
+    head: patch.headSha,
+    trunk,
+    candidateTree: outcome.candidateTreeSha || null,
+    policyDigest: outcome.policyDigest,
+    valid: outcome.valid,
+    receiptPath: outcome.receiptPath ?? null,
+    receiptDigest: outcome.receipt?.receiptDigest ?? null,
+    baselineCacheHits: outcome.baselineCacheHits,
+    reasons: outcome.reasons,
+  };
+  args.print(
+    report,
+    `PR #${prNumber} candidate test-budget ${outcome.candidateTreeSha || 'unavailable'}: ${outcome.valid ? 'valid' : `invalid (${outcome.reasons.join('; ')})`}`,
+  );
+  return outcome.valid ? 0 : 1;
+}
+
 async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land'): Promise<number> {
   if (invokedAs === 'verdict') return verdict(args);
   if (invokedAs === 'land') return land(args, true);
   const action = args.positionals[0] ?? 'list-reviews';
   if (action === 'check-features') return checkFeatures(args);
   if (action === 'verify-features') return verifyFeatures(args);
+  if (action === 'verify-budget') return candidateBudgetAction(args, 'issue');
+  if (action === 'check-budget') return candidateBudgetAction(args, 'check');
   if (action === 'check-merge' || action === 'merge') {
     return land(args, false);
   }
@@ -4494,6 +4618,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     summary,
     liveEvidence,
     gateSummary: item.gate.summary,
+    ...(item.gate.testBudgetDigest === undefined ? {} : { testBudgetDigest: item.gate.testBudgetDigest }),
     ...(exception === undefined ? {} : { exception }),
     ...patch,
   };
@@ -4719,7 +4844,7 @@ async function assessWorkLanding(
     wtState,
     { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots: sharedLedger.legacyRoots },
   );
-  const impact = await evaluateTrunkImpact({
+  let impact = await evaluateTrunkImpact({
     worktreeRoot,
     baseRef: patch.baseSha,
     headRef: patch.headSha,
@@ -4735,11 +4860,36 @@ async function assessWorkLanding(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
+  const wtRepo = await repository(args, worktreeRoot);
+  const wtResolved = await resolvePolicy(args, wtRepo);
+  if (mode === 'full' && impact.action === 'merge' && previous !== undefined && wtResolved.policy.testBudget !== undefined) {
+    const auth = verdictAuthPolicy(args.env);
+    const signingKey = auth.verifierSigningKey ?? auth.signingKey;
+    const budgetCheck = await checkCandidateTestBudget({
+      repoRoot: worktreeRoot,
+      cacheRoot: resolveCacheRoot(args.env),
+      baseSha: patch.baseSha,
+      headSha: patch.headSha,
+      trunkSha: trunk,
+      ownerId: previous.ownerId,
+      verifierId: previous.verifierId,
+      ...(signingKey === undefined ? {} : { signingKey }),
+      requireSignature: signingKey !== undefined || auth.requireSignedReceipts === true,
+      policy: wtResolved.policy,
+      isTrusted: (origin) => isExecutableOriginTrusted(origin, wtRepo, wtResolved),
+      env: args.env,
+    });
+    if (!budgetCheck.valid) {
+      impact = {
+        ...impact,
+        action: 'blocked-no-verdict',
+        reasons: [...impact.reasons, `Candidate test-budget receipt required: ${budgetCheck.reasons.join(' ')}`],
+      };
+    }
+  }
   const riskVerdict = await assessPatchRisk({
     worktreeRoot, baseSha: patch.baseSha, headSha: patch.headSha, gateLoosening: patch.gateLoosening,
-    protectedPaths: repository(args, worktreeRoot)
-      .then((repo) => resolvePolicy(args, repo))
-      .then(({ policy }) => policy.protectedPaths),
+    protectedPaths: wtResolved.policy.protectedPaths,
   });
   return { patch, impact, riskVerdict };
 }
@@ -6313,16 +6463,42 @@ async function hook(args: Invocation): Promise<number> {
             return failClosed.exitCode;
           }
           const repoSlug = targetRepo.org === undefined ? undefined : `${targetRepo.org}/${targetRepo.name}`;
+          const hookRepo = targetRepo;
+          const hookResolved = targetResolved;
+          const hookPolicy = targetPolicy;
+          const hookAuth = verdictAuthPolicy(args.env);
           const landingVerdict = await evaluateLandingGuard({
             intent,
-            repoRoot: targetRepo.root,
+            repoRoot: hookRepo.root,
             ...(repoSlug === undefined ? {} : { repoSlug }),
             rule: landingRule,
             ledger,
             workItems,
             policyHash,
-            authPolicy: verdictAuthPolicy(args.env),
-            resolvePullRequest: resolvePullRequestViaGh(targetRepo.root, args.env),
+            authPolicy: hookAuth,
+            resolvePullRequest: resolvePullRequestViaGh(hookRepo.root, args.env),
+            ...(hookPolicy.testBudget === undefined ? {} : {
+              verifyTestBudget: async ({ baseSha, headSha, trunkSha: liveTrunkSha, record }) => {
+                const signingKey = hookAuth.verifierSigningKey ?? hookAuth.signingKey;
+                const checkRes = await checkCandidateTestBudget({
+                  repoRoot: hookRepo.root,
+                  cacheRoot: resolveCacheRoot(args.env),
+                  baseSha,
+                  headSha,
+                  trunkSha: liveTrunkSha,
+                  ownerId: record.ownerId,
+                  verifierId: record.verifierId,
+                  ...(signingKey === undefined ? {} : { signingKey }),
+                  requireSignature: signingKey !== undefined || hookAuth.requireSignedReceipts === true,
+                  policy: hookPolicy,
+                  isTrusted: (origin) => isExecutableOriginTrusted(origin, hookRepo, hookResolved),
+                  env: args.env,
+                });
+                return checkRes.valid && checkRes.receipt !== undefined
+                  ? { valid: true, receiptDigest: checkRes.receipt.receiptDigest }
+                  : { valid: false, reason: checkRes.reasons.join(' ') || 'Missing test-budget receipt.' };
+              },
+            }),
             deadlineMs: LANDING_GUARD_DEADLINE_MS,
           });
           if (landingVerdict.action === 'block') {
