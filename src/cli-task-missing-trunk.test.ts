@@ -22,7 +22,20 @@ async function task(f: RepoFixture, args: readonly string[], env?: NodeJS.Proces
   return result.stdout;
 }
 
+const shellTapProbe = `PATH=/usr/bin:/bin
+if grep -q '()=>1' calc.cjs; then
+  printf "TAP version 13\\n# Subtest: calc returns one\\nok 1 - calc returns one\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 0
+else
+  printf "TAP version 13\\n# Subtest: calc returns one\\nnot ok 1 - calc returns one\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: '0 !== 1'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 1
+fi`;
+
 async function reproduce(f: RepoFixture, id: string): Promise<void> {
+  if (process.platform !== 'win32') {
+    await task(f, ['reproduce', id, '--', '/bin/sh', '-c', shellTapProbe]);
+    return;
+  }
   await task(f, ['reproduce', id, '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e', probe]);
 }
 

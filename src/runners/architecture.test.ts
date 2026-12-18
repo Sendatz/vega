@@ -6,6 +6,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { parseArchitecturePolicy } from '../core/architecture-policy.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { runArchitectureAudit } from './architecture.js';
 
 const policyInput = {
@@ -19,8 +20,12 @@ const policyInput = {
 const isolatedGitEnv = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' } as const;
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], {
-    cwd, encoding: 'utf8', env: { ...process.env, ...isolatedGitEnv }, stdio: ['ignore', 'pipe', 'pipe'],
+  const env = { ...process.env, ...isolatedGitEnv };
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full, env);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
+    cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
 

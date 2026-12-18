@@ -1,14 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
 import { resolveRepoStateDir } from './core/cache.js';
-
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 
 function fixture(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-cli-holds-')));
@@ -20,13 +17,13 @@ function fixture(t: test.TestContext) {
     ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SVEGA_'))),
     HOME: home, SVEGA_CACHE_DIR: cache, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
   };
-  execFileSync('git', ['init', '-q', '-b', 'main', repo], { env });
+  initEmptyMainGitRepo(repo);
   const dir = join(resolveRepoStateDir(join(repo, '.git'), env), 'automation');
-  const run = (args: readonly string[], extra: NodeJS.ProcessEnv = {}) => spawnSync(
-    process.execPath, [cli, '--home', home, ...args], { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8', timeout: 60_000 },
+  const run = (args: readonly string[], extra: NodeJS.ProcessEnv = {}) => runCliInProcess(
+    ['--home', home, ...args], { cwd: repo, env: { ...env, ...extra }, timeoutMs: 60_000 },
   );
-  const list = () => {
-    const result = run(['pr', 'list-holds', '--json']);
+  const list = async () => {
+    const result = await run(['pr', 'list-holds', '--json']);
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout) as unknown;
   };
@@ -47,12 +44,12 @@ function snapshot(dir: string) {
   }).sort(([a], [b]) => a.localeCompare(b));
 }
 
-test('pr list-holds leaves an empty cache absent and rejects unrelated arguments', (t) => {
+test('pr list-holds leaves an empty cache absent and rejects unrelated arguments', async (t) => {
   const task = fixture(t);
-  assert.deepEqual(task.list(), { holds: [] });
-  assert.equal(task.run(['pr', 'list-holds']).stdout.trim(), 'No active automation holds.');
+  assert.deepEqual(await task.list(), { holds: [] });
+  assert.equal((await task.run(['pr', 'list-holds'])).stdout.trim(), 'No active automation holds.');
   for (const arg of ['--pr=42', '--record-holds', '--expected-check=build', '--id=x', 'extra']) {
-    const result = task.run(['pr', 'list-holds', arg]);
+    const result = await task.run(['pr', 'list-holds', arg]);
     assert.equal(result.status, 1, arg);
     assert.match(result.stderr, arg === 'extra' ? /Unexpected argument/ : /Unknown option/);
   }
@@ -64,15 +61,15 @@ test('pr list-holds shows both active records without changing their bytes and r
   const { app, release } = await seed(task.dir);
   const before = snapshot(task.cache);
   const holds = [app, release].sort((a, b) => a.id.localeCompare(b.id));
-  assert.deepEqual(task.list(), { holds });
-  const text = task.run(['pr', 'list-holds']);
+  assert.deepEqual(await task.list(), { holds });
+  const text = await task.run(['pr', 'list-holds']);
   assert.equal(text.status, 0, text.stderr);
   assert.deepEqual(text.stdout.trim().split('\n'), holds.map((h) => [h.id, h.featureId, h.reason, h.revision].join(' ')));
   assert.deepEqual(snapshot(task.cache), before);
 
   writeFileSync(join(task.dir, 'holds', app.id + '.json'), '{}');
   const broken = snapshot(task.cache);
-  const result = task.run(['pr', 'list-holds', '--json']);
+  const result = await task.run(['pr', 'list-holds', '--json']);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Corrupt automation hold/);
   assert.equal(result.stdout, '');
@@ -86,27 +83,27 @@ test('pr list-holds stays read-only when one hold is resolved', async (t) => {
   const before = snapshot(task.cache);
   const expectedText = `${release.id} ${release.featureId} ${release.reason} ${release.revision}`;
 
-  const text = task.run(['pr', 'list-holds']);
+  const text = await task.run(['pr', 'list-holds']);
   assert.equal(text.status, 0, text.stderr);
   assert.equal(text.stdout.trim(), expectedText);
   assert.deepEqual(snapshot(task.cache), before);
 
-  const json = task.run(['pr', 'list-holds', '--json']);
+  const json = await task.run(['pr', 'list-holds', '--json']);
   assert.equal(json.status, 0, json.stderr);
   assert.deepEqual(JSON.parse(json.stdout) as unknown, { holds: [release] });
   assert.deepEqual(snapshot(task.cache), before);
 });
 
-test('pr list-holds leaves an absent empty cache absent in both modes', (t) => {
+test('pr list-holds leaves an absent empty cache absent in both modes', async (t) => {
   const task = fixture(t);
 
-  const text = task.run(['pr', 'list-holds']);
+  const text = await task.run(['pr', 'list-holds']);
   assert.equal(text.status, 0, text.stderr);
   assert.equal(text.stdout.trim(), 'No active automation holds.');
   assert.equal(text.stderr, '');
   assert.equal(existsSync(task.cache), false);
 
-  const json = task.run(['pr', 'list-holds', '--json']);
+  const json = await task.run(['pr', 'list-holds', '--json']);
   assert.equal(json.status, 0, json.stderr);
   assert.deepEqual(JSON.parse(json.stdout) as unknown, { holds: [] });
   assert.equal(json.stderr, '');
@@ -120,7 +117,7 @@ test('pr list-holds rejects unrelated arguments without changing an existing sto
 
   for (const mode of [[], ['--json']]) {
     for (const argument of ['extra', '--record-holds']) {
-      const result = task.run(['pr', 'list-holds', ...mode, argument]);
+      const result = await task.run(['pr', 'list-holds', ...mode, argument]);
       assert.equal(result.status, 1, `${mode.join(' ')} ${argument}`);
       assert.match(result.stderr, argument === 'extra' ? /Unexpected argument/ : /Unknown option/);
       assert.deepEqual(snapshot(task.cache), before);
@@ -135,7 +132,7 @@ test('pr list-holds reports corruption in both modes without changing an existin
   const before = snapshot(task.cache);
 
   for (const mode of [[], ['--json']]) {
-    const result = task.run(['pr', 'list-holds', ...mode]);
+    const result = await task.run(['pr', 'list-holds', ...mode]);
     assert.equal(result.status, 1, mode.join(' '));
     assert.equal(result.stdout, '');
     assert.match(result.stderr, /Corrupt automation hold/);

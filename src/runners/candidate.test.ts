@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from '../core/git.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import { withLandedCandidate } from './landed-candidate.js';
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
     cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
@@ -20,9 +26,39 @@ async function commit(cwd: string, files: Readonly<Record<string, string>>): Pro
     await mkdir(dirname(join(cwd, name)), { recursive: true });
     await writeFile(join(cwd, name), body);
   }
+  const fast = tryCommitAllLooseSync(cwd, { message: 'c', allowEmpty: true, authorName: 't', authorEmail: 't@example.invalid' });
+  if (fast !== undefined) return fast;
   git(cwd, 'add', '-A');
   git(cwd, 'commit', '-q', '--allow-empty', '-m', 'c');
   return git(cwd, 'rev-parse', 'HEAD');
+}
+
+let cachedCandidateTestTpl: { readonly dir: string; readonly base: string; readonly head: string } | undefined;
+
+function getCandidateTestTemplate(): { readonly dir: string; readonly base: string; readonly head: string } {
+  if (cachedCandidateTestTpl === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-cand-test-tpl-')));
+    process.once('exit', () => {
+      try {
+        rmSync(tplRoot, { recursive: true, force: true });
+      } catch {}
+    });
+    const tplRepo = join(tplRoot, 'Repo');
+    mkdirSync(tplRepo);
+    git(tplRepo, 'init', '--template=', '-q', '-b', 'main');
+    writeFileSync(join(tplRepo, 'a.txt'), 'a\n');
+    git(tplRepo, 'add', '-A');
+    git(tplRepo, 'commit', '-q', '--allow-empty', '-m', 'c');
+    const base = git(tplRepo, 'rev-parse', 'HEAD');
+    git(tplRepo, 'checkout', '-q', '-b', 'topic');
+    writeFileSync(join(tplRepo, 'b.txt'), 'b\n');
+    git(tplRepo, 'add', '-A');
+    git(tplRepo, 'commit', '-q', '--allow-empty', '-m', 'c');
+    const head = git(tplRepo, 'rev-parse', 'HEAD');
+    git(tplRepo, 'checkout', '-q', 'main');
+    cachedCandidateTestTpl = { dir: tplRepo, base, head };
+  }
+  return cachedCandidateTestTpl;
 }
 
 async function fixture(t: TestContext): Promise<{ root: string; repo: string; cache: string; base: string; head: string; input: CandidateInput }> {
@@ -32,25 +68,32 @@ async function fixture(t: TestContext): Promise<{ root: string; repo: string; ca
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'Repo');
   const cache = join(root, 'cache');
-  await mkdir(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  const base = await commit(repo, { 'a.txt': 'a\n' });
-  git(repo, 'checkout', '-q', '-b', 'topic');
-  const head = await commit(repo, { 'b.txt': 'b\n' });
-  git(repo, 'checkout', '-q', 'main');
-  return { root, repo, cache, base, head, input: { repoRoot: repo, cacheRoot: cache, baseSha: base, headSha: head, trunkSha: base } };
+  const tpl = getCandidateTestTemplate();
+  copyTemplateDirSync(tpl.dir, repo);
+  return { root, repo, cache, base: tpl.base, head: tpl.head, input: { repoRoot: repo, cacheRoot: cache, baseSha: tpl.base, headSha: tpl.head, trunkSha: tpl.base } };
 }
 
 async function snapshot(repo: string): Promise<string> {
-  const index = (await readFile(join(repo, '.git', 'index'))).toString('base64');
-  return [
-    index,
-    git(repo, '--no-optional-locks', 'status', '--porcelain=v1', '-uall'),
-    git(repo, 'for-each-ref'),
-    git(repo, 'symbolic-ref', 'HEAD'),
-    git(repo, 'count-objects', '-v'),
-    git(repo, 'worktree', 'list', '--porcelain'),
-  ].join('\n');
+  const hash = createHash('sha256');
+  const walk = (dir: string, relPrefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const rel = relPrefix === '' ? name : `${relPrefix}/${name}`;
+      const full = join(dir, name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        hash.update(`L:${rel}:${readlinkSync(full)}\0`);
+      } else if (st.isDirectory()) {
+        hash.update(`D:${rel}\0`);
+        walk(full, rel);
+      } else if (st.isFile()) {
+        hash.update(`F:${rel}:${st.mode & 0o777}\0`);
+        hash.update(readFileSync(full));
+        hash.update('\0');
+      }
+    }
+  };
+  walk(repo, '');
+  return hash.digest('hex');
 }
 
 async function rejectsWithoutUse(input: CandidateInput, message: RegExp): Promise<void> {

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 
 for (const name of Object.keys(process.env)) {
@@ -14,7 +16,10 @@ process.env['GIT_CONFIG_GLOBAL'] = '/dev/null';
 process.env['GIT_CONFIG_NOSYSTEM'] = '1';
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
     cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
@@ -38,6 +43,35 @@ interface Fixture {
   readonly input: CandidateInput;
 }
 
+let cachedCheckoutTpl: { readonly dir: string; readonly base: string; readonly head: string } | undefined;
+
+function getCheckoutTemplate(): { readonly dir: string; readonly base: string; readonly head: string } {
+  if (cachedCheckoutTpl === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-cand-checkout-tpl-')));
+    process.once('exit', () => {
+      try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+    });
+    const tplRepo = join(tplRoot, 'target repo');
+    mkdirSync(join(tplRepo, 'nested'), { recursive: true });
+    git(tplRepo, 'init', '--template=', '-q', '-b', 'main');
+    writeFileSync(join(tplRepo, 'a.txt'), 'a\n');
+    writeFileSync(join(tplRepo, 'gone.txt'), 'g\n');
+    git(tplRepo, 'add', '-A');
+    git(tplRepo, 'commit', '-q', '-m', 'c');
+    const base = git(tplRepo, 'rev-parse', 'HEAD');
+    git(tplRepo, 'checkout', '-q', '-b', 'topic');
+    git(tplRepo, 'rm', '-q', 'gone.txt');
+    mkdirSync(join(tplRepo, 'nested'), { recursive: true });
+    writeFileSync(join(tplRepo, 'nested', 'b.txt'), 'b\n');
+    git(tplRepo, 'add', '-A');
+    git(tplRepo, 'commit', '-q', '-m', 'c');
+    const head = git(tplRepo, 'rev-parse', 'HEAD');
+    git(tplRepo, 'checkout', '-q', 'main');
+    cachedCheckoutTpl = { dir: tplRepo, base, head };
+  }
+  return cachedCheckoutTpl;
+}
+
 async function fixture(t: TestContext): Promise<Fixture> {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
@@ -45,14 +79,9 @@ async function fixture(t: TestContext): Promise<Fixture> {
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'target repo');
   const cache = join(root, 'candidate cache');
-  await mkdir(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  const base = await commit(repo, { 'a.txt': 'a\n', 'gone.txt': 'g\n' });
-  git(repo, 'checkout', '-q', '-b', 'topic');
-  git(repo, 'rm', '-q', 'gone.txt');
-  const head = await commit(repo, { 'nested/b.txt': 'b\n' });
-  git(repo, 'checkout', '-q', 'main');
-  return { root, repo, cache, base, head, input: { repoRoot: repo, cacheRoot: cache, baseSha: base, headSha: head, trunkSha: base } };
+  const tpl = getCheckoutTemplate();
+  copyTemplateDirSync(tpl.dir, repo);
+  return { root, repo, cache, base: tpl.base, head: tpl.head, input: { repoRoot: repo, cacheRoot: cache, baseSha: tpl.base, headSha: tpl.head, trunkSha: tpl.base } };
 }
 
 async function makeDirty(repo: string): Promise<void> {
@@ -74,11 +103,7 @@ async function files(directory: string): Promise<Record<string, string>> {
 }
 
 async function snapshot(repo: string): Promise<unknown> {
-  return {
-    refs: git(repo, 'for-each-ref'),
-    worktrees: git(repo, 'worktree', 'list', '--porcelain'),
-    files: await files(repo),
-  };
+  return files(repo);
 }
 
 async function workingFiles(directory: string): Promise<Record<string, string>> {

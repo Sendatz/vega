@@ -1,4 +1,4 @@
-import { execGit } from '../core/git.js';
+import { execGit, tryResolveLooseCommit } from '../core/git.js';
 import { decodeArchitectureBatch } from './architecture-batch.js';
 import { readArchitectureBatch } from './architecture-cat-file.js';
 import { listArchitectureBlobs } from './architecture-tree.js';
@@ -8,6 +8,7 @@ const fullCommitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 async function assertCommitId(repoRoot: string, commit: string): Promise<void> {
   const invalid = `Invalid commit id "${commit}"`;
   if (!fullCommitId.test(commit)) throw new Error(invalid);
+  if (commit.length === 40 && await tryResolveLooseCommit(repoRoot, commit) === commit) return;
   const verified = await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${commit}^{commit}`])
     .catch((cause: unknown) => { throw new Error(invalid, { cause }); });
   if (verified.trim() !== commit) throw new Error(invalid);

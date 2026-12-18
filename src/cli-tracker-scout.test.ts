@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'svega-tracker-scout-'));
@@ -15,20 +15,17 @@ function fixture() {
   mkdirSync(home);
   mkdirSync(cache);
   const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
-  git('init', '-q');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Initial commit');
+  initCommittedGitRepo(cwd, {}, 'Initial commit');
   return { root, cwd, home, cache, git };
 }
 
 async function invoke(paths: ReturnType<typeof fixture>, args: readonly string[], stdin?: string) {
-  const entrypoint = fileURLToPath(new URL('../bin/svega', import.meta.url));
-  const result = spawnSync(process.execPath, [entrypoint, 'scout', '--cwd', paths.cwd, '--home', paths.home, '--json', ...args], {
+  const result = await runCliInProcess(['scout', '--cwd', paths.cwd, '--home', paths.home, '--json', ...args], {
     cwd: process.cwd(),
-    encoding: 'utf8',
     env: { ...process.env, SVEGA_CACHE_DIR: paths.cache },
     ...(stdin === undefined ? {} : { input: stdin }),
   });
-  return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+  return { code: result.code, stdout: result.stdout, stderr: result.stderr };
 }
 
 function report(result: { readonly stdout: string }): { readonly candidates: readonly Record<string, unknown>[]; readonly lenses: readonly string[] } {

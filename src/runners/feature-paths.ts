@@ -1,8 +1,12 @@
-import { execGit } from '../core/git.js';
+import { execGit, tryDiffLooseRawEntries } from '../core/git.js';
 
 export async function changedPathsWithPreviousNames(
   repoRoot: string, baseSha: string, headSha: string,
 ): Promise<readonly string[]> {
+  const fastEntries = await tryDiffLooseRawEntries(repoRoot, baseSha, headSha);
+  if (fastEntries !== undefined) {
+    return [...new Set(fastEntries.map((entry) => entry.path))].sort();
+  }
   const output = await execGit(repoRoot, [
     '-c', 'diff.autoRefreshIndex=false', 'diff', '--name-status', '-z', '-M', '--no-ext-diff', '--no-textconv',
     baseSha, headSha, '--',

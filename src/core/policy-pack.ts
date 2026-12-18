@@ -1,9 +1,10 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
-  BlockedCommandRule, EnforcementLevel, FeatureMapEntry, LandingVerdictRule, ModelRequirementSelector, PackLayer, PackMatch, PackOrigin,
-  PatternCheckDefinition, PolicyPackManifest, ProtectedPathRule, ResolvedPolicySet, StackId, TestModeSpec, VerifyDriverSpec, VerifyTarget,
-  WithOrigin,
+  Assurance, BlockedCommandRule, CostLimits, CostMetric, EnforcementLevel, FeatureMapEntry, LandingVerdictRule, ModeBudget,
+  ModelRequirementSelector, PackLayer, PackMatch, PackOrigin, PatternCheckDefinition, PolicyPackManifest, ProtectedPathRule,
+  ResolvedModeBudget, ResolvedPolicySet, ResolvedTestBudget, StackId, TestBudgetAdapter, TestBudgetSpec, TestModeSpec,
+  VerifyDriverSpec, VerifyTarget, WithOrigin,
 } from '../types.js';
 import { isStaticCheckTool } from './check-evidence.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
@@ -72,6 +73,12 @@ const boolean: Validator = (value, field) => {
 const positiveInteger: Validator = (value, field) => {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`${field} must be a positive integer`);
+  }
+};
+
+const nonNegativeInteger: Validator = (value, field) => {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${field} must be a non-negative integer`);
   }
 };
 
@@ -227,6 +234,78 @@ const verifyTargetList = arrayOf(object({ kind: oneOf('web', 'api', 'cli', 'libr
   smoke: nonEmpty,
   skill: nonEmpty,
 }));
+const testBudgetAdapters: readonly TestBudgetAdapter[] = [
+  'auto', 'node-test', 'jest', 'vitest', 'pytest', 'go-test', 'libtest', 'dart-test', 'generic',
+];
+
+const positiveCardinalityMetrics: ReadonlySet<CostMetric> = new Set(['units', 'cases', 'sourceBytes']);
+
+const allCostMetrics: readonly CostMetric[] = [
+  'units', 'cases', 'sourceBytes', 'spawnAttempts', 'workerStarts', 'realTimerRequests',
+  'requestedDelayMs', 'blockingWaits', 'networkAttempts', 'fsOps', 'fixtureBytes', 'moduleBytes', 'fuel',
+];
+
+const unitCostMetrics: readonly CostMetric[] = allCostMetrics.filter((metric) => metric !== 'units');
+
+function validateCostLimits(allowedMetrics: readonly CostMetric[]): Validator {
+  const allowed = new Set<string>(allowedMetrics);
+  return (value, field) => {
+    if (!isRecord(value)) throw new Error(`${field} must be an object`);
+    for (const [key, limit] of Object.entries(value)) {
+      if (!allowed.has(key)) throw new Error(`${field}.${key} is not supported`);
+      const metric = key as CostMetric;
+      if (positiveCardinalityMetrics.has(metric)) positiveInteger(limit, `${field}.${key}`);
+      else nonNegativeInteger(limit, `${field}.${key}`);
+    }
+  };
+}
+
+const validateBudgetRequire: Validator = (value, field) => {
+  const allowed = new Set<string>(allCostMetrics);
+  const assuranceValidator = oneOf('observed', 'enforced');
+  if (!isRecord(value)) throw new Error(`${field} must be an object`);
+  for (const [key, req] of Object.entries(value)) {
+    if (!allowed.has(key)) throw new Error(`${field}.${key} is not supported`);
+    assuranceValidator(req, `${field}.${key}`);
+  }
+};
+
+const validateModeBudgetEntry = object({}, {
+  adapter: oneOf(...testBudgetAdapters),
+  existingCases: oneOf('capped', 'nonincreasing'),
+  require: validateBudgetRequire,
+  unit: validateCostLimits(unitCostMetrics),
+  suite: validateCostLimits(allCostMetrics),
+});
+
+const validateModeBudget: Validator = (value, field) => {
+  validateModeBudgetEntry(value, field, []);
+  const mode = value as ModeBudget;
+  if (mode.unit !== undefined && mode.suite !== undefined) {
+    for (const metric of unitCostMetrics) {
+      const unitLimit = mode.unit[metric];
+      const suiteLimit = mode.suite[metric];
+      if (unitLimit !== undefined && suiteLimit !== undefined && suiteLimit < unitLimit) {
+        throw new Error(`${field}.suite.${metric} (${suiteLimit}) cannot be smaller than ${field}.unit.${metric} (${unitLimit})`);
+      }
+    }
+  }
+};
+
+const validateTestBudgetField: Validator = (value, field) => {
+  const validateOuter = object({
+    version: oneOf(1),
+    modes: recordOf(validateModeBudget, nonEmpty),
+  }, {
+    enforce: enforcement,
+  });
+  validateOuter(value, field, []);
+  const spec = value as TestBudgetSpec;
+  if (Object.keys(spec.modes).length === 0) {
+    throw new Error(`${field}.modes must define at least one mode`);
+  }
+};
+
 const capabilityFields = {
   policyPreset: oneOf('strict', 'standard', 'off'),
   guard: object({}, {
@@ -253,6 +332,7 @@ const capabilityFields = {
     requireEnvFile: object({ path: nonEmpty, equals: envVars }),
     readOnlyWorktree: boolean, description: string,
   }), nonEmpty),
+  testBudget: validateTestBudgetField,
   verify: object({}, {
     config: nonEmpty,
     command: nonEmpty,
@@ -788,6 +868,88 @@ function mergeTestModes(
   return Object.fromEntries(merged);
 }
 
+function mergeCostLimits(before: CostLimits | undefined, incoming: CostLimits | undefined): CostLimits | undefined {
+  if (before === undefined) return incoming === undefined ? undefined : { ...incoming };
+  if (incoming === undefined) return before;
+  const merged: Partial<Record<CostMetric, number>> = { ...before };
+  for (const metric of allCostMetrics) {
+    const prev = before[metric];
+    const next = incoming[metric];
+    if (next === undefined) continue;
+    merged[metric] = prev === undefined ? next : Math.min(prev, next);
+  }
+  return merged;
+}
+
+function mergeRequireMap(
+  before: Readonly<Partial<Record<CostMetric, Assurance>>> | undefined,
+  incoming: Readonly<Partial<Record<CostMetric, Assurance>>> | undefined,
+): Readonly<Partial<Record<CostMetric, Assurance>>> | undefined {
+  if (before === undefined) return incoming === undefined ? undefined : { ...incoming };
+  if (incoming === undefined) return before;
+  const merged: Partial<Record<CostMetric, Assurance>> = { ...before };
+  for (const metric of allCostMetrics) {
+    const prev = before[metric];
+    const next = incoming[metric];
+    if (next === undefined) continue;
+    merged[metric] = prev === 'enforced' || next === 'enforced' ? 'enforced' : 'observed';
+  }
+  return merged;
+}
+
+function mergeTestBudget(
+  before: ResolvedTestBudget | undefined,
+  incoming: TestBudgetSpec | undefined,
+  origin: PackOrigin,
+): ResolvedTestBudget | undefined {
+  if (incoming === undefined) return before;
+  const incomingLocked = incoming.enforce === 'locked' && governanceLayers.has(origin.scope);
+  const enforce: EnforcementLevel = before?.enforce === 'locked' || incomingLocked ? 'locked' : (incoming.enforce ?? before?.enforce ?? 'default');
+  const modes = new Map<string, ResolvedModeBudget>(Object.entries(before?.modes ?? {}));
+  for (const [modeName, nextMode] of Object.entries(incoming.modes)) {
+    const prevMode = modes.get(modeName);
+    const prevAdapter = prevMode?.adapter;
+    const nextAdapter = nextMode.adapter;
+    let adapter: TestBudgetAdapter | undefined = prevAdapter ?? nextAdapter;
+    if (prevAdapter !== undefined && prevAdapter !== 'auto' && nextAdapter !== undefined && nextAdapter !== 'auto' && prevAdapter !== nextAdapter) {
+      throw new Error(`Conflicting testBudget adapter for mode "${modeName}": "${prevAdapter}" vs "${nextAdapter}"`);
+    }
+    if ((prevAdapter === undefined || prevAdapter === 'auto') && nextAdapter !== undefined) {
+      adapter = nextAdapter;
+    }
+    const existingCases = prevMode?.existingCases === 'nonincreasing' || nextMode.existingCases === 'nonincreasing'
+      ? 'nonincreasing'
+      : (nextMode.existingCases ?? prevMode?.existingCases);
+    const requireMap = mergeRequireMap(prevMode?.require, nextMode.require);
+    const unit = mergeCostLimits(prevMode?.unit, nextMode.unit);
+    const suite = mergeCostLimits(prevMode?.suite, nextMode.suite);
+    if (unit !== undefined && suite !== undefined) {
+      for (const metric of unitCostMetrics) {
+        const u = unit[metric];
+        const s = suite[metric];
+        if (u !== undefined && s !== undefined && s < u) {
+          throw new Error(`Merged testBudget.modes.${modeName}.suite.${metric} (${s}) is smaller than unit.${metric} (${u})`);
+        }
+      }
+    }
+    modes.set(modeName, {
+      ...(adapter === undefined ? {} : { adapter }),
+      ...(existingCases === undefined ? {} : { existingCases }),
+      ...(requireMap === undefined ? {} : { require: requireMap }),
+      ...(unit === undefined ? {} : { unit }),
+      ...(suite === undefined ? {} : { suite }),
+      origins: [...(prevMode?.origins ?? []), origin],
+      locked: (prevMode?.locked ?? false) || incomingLocked,
+    });
+  }
+  return {
+    version: 1,
+    enforce,
+    modes: Object.fromEntries(modes),
+    origins: [...(before?.origins ?? []), origin],
+  };
+}
+
 function mergeLandingRule(
   before: ResolvedPolicySet['landing'],
   incoming: LandingVerdictRule | undefined,
@@ -978,6 +1140,10 @@ export function mergePolicyPacks(
         ...(check.cwd === undefined ? {} : { cwd: expand(check.cwd) }),
       })), origin),
       tests: mergeTestModes(resolved.tests, manifest.tests, origin),
+      ...(() => {
+        const testBudget = mergeTestBudget(resolved.testBudget, manifest.testBudget, origin);
+        return testBudget === undefined ? {} : { testBudget };
+      })(),
       ...(verify === undefined ? {} : { verify: {
         ...resolved.verify,
         origin,
@@ -1019,8 +1185,11 @@ export function mergePolicyPacks(
   const lockedModes = Object.entries(merged.tests)
     .filter(([, mode]) => mode.enforce === 'locked')
     .map(([name]) => `test:${name}`);
+  const lockedBudgets = Object.entries(merged.testBudget?.modes ?? {})
+    .filter(([, mode]) => mode.locked)
+    .map(([name]) => `test-budget:${name}`);
   const lockedLanding = merged.landing?.enforce === 'locked' ? ['landing/required'] : [];
-  return { ...merged, lockedRuleIds: [...new Set([...lockedRules, ...lockedModes, ...lockedLanding])] };
+  return { ...merged, lockedRuleIds: [...new Set([...lockedRules, ...lockedModes, ...lockedBudgets, ...lockedLanding])] };
 }
 
 export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
@@ -1043,6 +1212,19 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
       mode.readOnlyWorktree && 'read-only',
     ];
     return describe([name, mode.command, ...tags.filter(Boolean)].join(' '), mode);
+  });
+  const testBudgets = Object.entries(resolved.testBudget?.modes ?? {}).map(([name, mode]) => {
+    const formatLimits = (prefix: string, limits: CostLimits | undefined) =>
+      limits === undefined ? [] : Object.entries(limits).map(([k, v]) => `${prefix}.${k}=${v}`);
+    const parts = [
+      name,
+      mode.adapter && `adapter=${mode.adapter}`,
+      mode.existingCases && `existingCases=${mode.existingCases}`,
+      ...formatLimits('unit', mode.unit),
+      ...formatLimits('suite', mode.suite),
+    ].filter(Boolean);
+    const originLabels = mode.origins.map((o) => `${o.scope}/${o.packId}`).join(', ');
+    return `  ${parts.join(' ')} (${originLabels}${mode.locked ? ', locked' : ''})`;
   });
   const { verify, contract } = resolved;
   const verifyFields = verify === undefined ? [] : [
@@ -1094,6 +1276,7 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     })],
     ['Checks:', checks],
     ['Tests:', tests],
+    ['Test budgets:', testBudgets],
     ['Verify:', verifyFields],
     ['Contract:', contractFields],
     ['Workflows:', resolved.workflows.map((hook) => describe(`${hook.id} ${hook.command}`, hook))],
@@ -1133,7 +1316,8 @@ export function countLockedManifestRules(manifest: PolicyPackManifest): number {
     ...(manifest.checks ?? []),
     ...Object.values(manifest.tests ?? {}),
   ];
-  return rules.filter((rule) => rule.enforce === 'locked' && !rule.disabled).length;
+  const budgetLocks = manifest.testBudget?.enforce === 'locked' ? Object.keys(manifest.testBudget.modes).length : 0;
+  return rules.filter((rule) => rule.enforce === 'locked' && !rule.disabled).length + budgetLocks;
 }
 
 export function scaffoldPolicyPack(

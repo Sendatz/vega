@@ -1,17 +1,19 @@
 import { exec, execFile, type ExecFileException } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { ensureDir, prospectivePath, resolveCacheRoot } from '../core/cache.js';
 import { TOOL_EVIDENCE } from '../core/check-evidence.js';
 import { parseFindings } from '../core/finding-parsers.js';
-import { withoutReceiptSigningKeys } from '../core/signing-env.js';
+import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type {
   CheckExecutionStatus, CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult,
   TrustStatus,
 } from '../types.js';
 import { classifyTestExecution } from './test-evidence.js';
 import { regularNodeSpec } from './direct-node-spec.js';
+import { runObservedNodeTestPlan } from './test-budget-node.js';
+import { evaluateOpaqueCommandBudgetBoundary, parseDirectNodeTestInvocation } from './test-plan.js';
 
 function trustRequiredMessage(trustFix = 'svega trust approve'): string {
   return `Repository-defined commands require approval. Run: ${trustFix}`;
@@ -31,7 +33,7 @@ function runShell(command: string, cwd: string, options: {
   readonly sandboxProfile?: string;
   readonly directNode?: { readonly executable: string; readonly args: readonly string[] };
 } = {}): Promise<ShellResult> {
-  const { timeoutMs, env = process.env, sandboxProfile, directNode } = options;
+  const { timeoutMs, env = ambientEnv(), sandboxProfile, directNode } = options;
   return new Promise<ShellResult>((resolve) => {
     const spawnOptions = {
       cwd,
@@ -62,16 +64,6 @@ export function isInside(root: string, path: string): boolean {
   return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`);
 }
 
-async function prospectivePath(path: string): Promise<string> {
-  try {
-    return await realpath(path);
-  } catch (error) {
-    const parent = dirname(path);
-    if (parent === path || !(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    return join(await prospectivePath(parent), basename(path));
-  }
-}
-
 export async function scratchDirectory(root: string, cache: string, prefix: string): Promise<string> {
   const path = await prospectivePath(resolve(cache));
   if (isInside(await realpath(root), path)) throw new Error('Runner cache must be outside the target worktree.');
@@ -89,7 +81,9 @@ async function resolveWorktreePath(worktreeRoot: string, path: string) {
   return { root, path: resolved };
 }
 
-async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string): Promise<RawCheckOutput> {
+async function runCustomCheck(
+  check: CustomCheckDefinition, worktreeRoot: string, env?: NodeJS.ProcessEnv,
+): Promise<RawCheckOutput> {
   const { command, timeoutMs, tool = 'custom', ratchetMode = 'baseline-fingerprint' } = check;
   const start = performance.now();
   const result = {
@@ -101,7 +95,10 @@ async function runCustomCheck(check: CustomCheckDefinition, worktreeRoot: string
   };
   try {
     const { root, path: cwd } = await resolveWorktreePath(worktreeRoot, check.cwd ?? '.');
-    const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, { timeoutMs });
+    const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, {
+      timeoutMs,
+      ...(env === undefined ? {} : { env }),
+    });
     const provenPass = TOOL_EVIDENCE[tool] !== 'exercise'
       || classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd, root } }).status === 'success';
     const execution: CheckExecutionStatus = failure !== undefined ? 'not-run'
@@ -132,7 +129,7 @@ export async function runGenericCustomChecks(
     }];
   }
   const results: RawCheckOutput[] = [];
-  for (const check of checks) results.push(await runCustomCheck(check, options.profile.worktreeRoot));
+  for (const check of checks) results.push(await runCustomCheck(check, options.profile.worktreeRoot, options.env));
   return results;
 }
 
@@ -177,10 +174,18 @@ export function scrubProcessEnv(baseEnv: NodeJS.ProcessEnv, keys: readonly strin
   return { env, scrubbedKeys };
 }
 
-export function previewTestCommand({ spec, mode, isolated = false, file, worktreeRoot }: TestRunOptions) {
-  const command = (isolated ? spec?.isolatedCommand : spec?.command)?.trim() ?? '';
+export function previewTestCommand({ spec, mode, isolated = false, file, files, worktreeRoot, env }: TestRunOptions) {
+  const baseCommand = (isolated ? spec?.isolatedCommand : spec?.command)?.trim() ?? '';
+  const directLaunch = baseCommand !== '' && files !== undefined && files.length > 0
+    ? parseDirectNodeTestInvocation(baseCommand, { ...(env ?? ambientEnv()), NODE_OPTIONS: undefined })
+    : undefined;
+  const command = baseCommand && file !== undefined
+    ? `${baseCommand} ${quoteShellArgument(resolve(worktreeRoot, file))}`
+    : baseCommand && directLaunch !== undefined && directLaunch.explicitFiles.length === 0 && files !== undefined && files.length > 0
+      ? `${baseCommand} ${files.map((f) => quoteShellArgument(resolve(worktreeRoot, f))).join(' ')}`
+      : baseCommand;
   return {
-    command: command && file !== undefined ? `${command} ${quoteShellArgument(resolve(worktreeRoot, file))}` : command,
+    command,
     mode, isolated,
     readOnlyWorktree: spec?.readOnlyWorktree ?? false,
     scrubbedEnvKeys: spec?.scrubEnv ?? [],
@@ -205,6 +210,7 @@ export async function runGenericTest(options: TestRunOptions & {
     if (options.dryRun) {
       return {
         ...base, status: 'pass', execution: { status: 'not-run' }, exitCode: 0, durationMs: 0, stdout: '', stderr: '', scrubbedEnvKeys,
+        ...(options.impact === undefined ? {} : { impact: options.impact }),
       };
     }
     if (requireEnvFile !== undefined) await assertEnvFile(worktreeRoot, requireEnvFile);
@@ -217,25 +223,70 @@ export async function runGenericTest(options: TestRunOptions & {
       const cache = join(scratch, 'cache');
       await ensureDir(tmp);
       await ensureDir(cache);
-      const { env, scrubbedKeys } = scrubProcessEnv(process.env, scrubbedEnvKeys);
+      const { env, scrubbedKeys } = scrubProcessEnv(options.env ?? ambientEnv(), scrubbedEnvKeys);
       const runEnv = { ...env, ...spec.env, TMPDIR: tmp, XDG_CACHE_HOME: cache };
       const rawCommand = isolated ? spec.isolatedCommand : spec.command;
-      const directNode = rawCommand === command
-        ? await regularNodeSpec(rawCommand, worktreeRoot, withoutReceiptSigningKeys({ ...runEnv, NODE_TEST_CONTEXT: undefined }))
+      const trimmedRawCommand = rawCommand?.trim() ?? '';
+      const plan = options.budgetPlan;
+      const budgetedNode = plan !== undefined
+        && sandbox.sandboxProfile === undefined
+        && (plan.budget.adapter === undefined || plan.budget.adapter === 'auto' || plan.budget.adapter === 'node-test')
+        ? parseDirectNodeTestInvocation(trimmedRawCommand, runEnv)
+        : undefined;
+      if (plan !== undefined && budgetedNode !== undefined) {
+        const explicitFiles = options.files !== undefined && options.files.length > 0 && budgetedNode.explicitFiles.length === 0
+          ? options.files
+          : options.file !== undefined && budgetedNode.explicitFiles.length === 0
+            ? [options.file]
+            : budgetedNode.explicitFiles;
+        const observed = await runObservedNodeTestPlan({
+          worktreeRoot,
+          scratchDir: scratch,
+          executable: budgetedNode.executable,
+          nodeArgs: budgetedNode.nodeArgs,
+          explicitFiles,
+          stdoutReporter: budgetedNode.stdoutReporter,
+          env: runEnv,
+          plan,
+        });
+        return {
+          ...base,
+          exitCode: observed.exitCode,
+          status: observed.exitCode === 0 ? 'pass' : 'fail',
+          stdout: observed.stdout,
+          stderr: observed.stderr,
+          scrubbedEnvKeys: scrubbedKeys,
+          execution: observed.execution,
+          budget: observed.budget,
+          ...(options.impact === undefined ? {} : { impact: options.impact }),
+          durationMs: performance.now() - start,
+        };
+      }
+      const hasFilteredFiles = options.files !== undefined && options.files.length > 0 && rawCommand === trimmedRawCommand;
+      const directNode = rawCommand === command || hasFilteredFiles
+        ? await regularNodeSpec(command, worktreeRoot, withoutReceiptSigningKeys({ ...runEnv, NODE_TEST_CONTEXT: undefined }))
         : undefined;
       const { exitCode, stdout, stderr, failure } = await runShell(command, worktreeRoot, {
         ...sandbox, env: runEnv, ...(directNode === undefined ? {} : { directNode }),
       });
+      const boundary = plan !== undefined ? await evaluateOpaqueCommandBudgetBoundary(worktreeRoot, plan, command) : undefined;
+      const baseStderr = failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n');
+      const mergedStderr = boundary?.blockingMessage === undefined
+        ? baseStderr
+        : [baseStderr, boundary.blockingMessage].filter(Boolean).join('\n');
+      const finalExitCode = boundary?.blockingMessage !== undefined && exitCode === 0 ? 1 : exitCode;
       return {
-        ...base, exitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
+        ...base, exitCode: finalExitCode, stdout, scrubbedEnvKeys: scrubbedKeys,
         execution: classifyTestExecution({
           exitCode, stdout, stderr, workspace: { cwd: worktreeRoot, root: worktreeRoot },
           ...(directNode === undefined ? {} : { nodeSpecFiles: directNode.args.slice(2) }),
           ...(failure === undefined ? {} : { startupFailure: failure }),
         }),
-        status: failure !== undefined ? 'error' : exitCode === 0 ? 'pass' : 'fail',
-        stderr: failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n'),
+        status: failure !== undefined ? 'error' : finalExitCode === 0 ? 'pass' : 'fail',
+        stderr: mergedStderr,
         durationMs: performance.now() - start,
+        ...(boundary === undefined ? {} : { budget: boundary.budget }),
+        ...(options.impact === undefined ? {} : { impact: options.impact }),
       };
     } finally {
       await rm(scratch, { recursive: true, force: true });

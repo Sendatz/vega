@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, describe, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execGit } from '../core/git.js';
 import type { VerifyDriverSpec } from '../types.js';
@@ -10,10 +10,29 @@ import { runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
 import type { ReadinessClock } from './feature-ready.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
-for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_NOSYSTEM = '1';
-process.env.GIT_ATTR_NOSYSTEM = '1';
+const savedGitEnv = new Map<string, string | undefined>();
+function enterGitEnv(): void {
+  savedGitEnv.clear();
+  for (const name of Object.keys(process.env)) {
+    if (name.startsWith('GIT_')) {
+      savedGitEnv.set(name, process.env[name]);
+      delete process.env[name];
+    }
+  }
+  for (const [k, v] of [['GIT_CONFIG_GLOBAL', '/dev/null'], ['GIT_CONFIG_NOSYSTEM', '1'], ['GIT_ATTR_NOSYSTEM', '1']] as const) {
+    if (!savedGitEnv.has(k)) savedGitEnv.set(k, process.env[k]);
+    process.env[k] = v;
+  }
+}
+function leaveGitEnv(): void {
+  for (const name of Object.keys(process.env)) {
+    if (name.startsWith('GIT_') && !savedGitEnv.has(name)) delete process.env[name];
+  }
+  for (const [k, v] of savedGitEnv) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+}
 
 type Service = Pick<VerifyDriverSpec, 'diagnose' | 'teardown' | 'timeoutMs'> & { readonly start: string };
 type Scenario = 'cli' | 'change' | 'baseline' | 'web' | 'unready';
@@ -172,6 +191,10 @@ async function checkExit(
   else assert.equal('reproduced' in feature, false);
 }
 
+describe('feature driver service', { concurrency: 6 }, () => {
+before(enterGitEnv);
+after(leaveGitEnv);
+
 test('failed teardown fails the feature and still reaps the service', async (t) => {
   const feature = await runOne(t, 'web', {
     start: `${guardServer}; ${recordPid}; exec ${fixtureCommand('serve')}`,
@@ -276,4 +299,6 @@ test('a service that exits zero before shutdown fails even with a declared teard
   await checkExit(t, 'cli', { ...early, teardown: 'true' }, 0, [earlyZero], 0, true);
   await checkExit(t, 'cli', early, 0, [earlyZero], 0, true);
   await checkExit(t, 'baseline', early, 0, [earlyZero], 0, true);
+});
+
 });

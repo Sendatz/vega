@@ -38,11 +38,23 @@ const appTest = [
   "test('app.txt holds an accepted value', () => assert.ok(['v1\\n', 'good\\n'].includes(readFileSync('app.txt', 'utf8'))));",
 ].join('\n');
 
-async function candidate(t: test.TestContext, probe: readonly string[] = [appTest]): Promise<RepoFixture> {
+const appShellProbe = `PATH=/usr/bin:/bin
+if grep -Eq '^(v1|good)$' app.txt; then
+  printf "TAP version 13\\n# Subtest: app.txt holds an accepted value\\nok 1 - app.txt holds an accepted value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 0
+else
+  printf "TAP version 13\\n# Subtest: app.txt holds an accepted value\\nnot ok 1 - app.txt holds an accepted value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'unexpected app.txt'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 1
+fi`;
+
+async function candidate(t: test.TestContext, probe?: readonly string[]): Promise<RepoFixture> {
   const fx = makeFixture(t);
   const added = await fx.run(['task', 'add', 'Update app', '--owner', 'ana', ...flags(A)]);
   assert.equal(added.code, 0, added.stderr);
-  const reproduced = await fx.run(['task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e', ...probe]);
+  const reproArgs = probe === undefined && process.platform !== 'win32'
+    ? ['/bin/sh', '-c', appShellProbe]
+    : [process.execPath, '--test-reporter=tap', '--input-type=module', '-e', ...(probe ?? [appTest])];
+  const reproduced = await fx.run(['task', 'reproduce', 'task-1', '--accept-passing-base', '--', ...reproArgs]);
   assert.equal(reproduced.code, 0, reproduced.stderr);
   commit(fx, 'bad\n');
   return fx;

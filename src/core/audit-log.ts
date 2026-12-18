@@ -1,7 +1,7 @@
 import { appendFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FormalLastRunSummary, GateReport, StackId } from '../types.js';
-import { ensureDir, readJsonIfExists, writeJsonAtomic } from './cache.js';
+import { ensureDir, isDefinitelyMissingPath, readJsonIfExists, writeJsonAtomic } from './cache.js';
 
 export interface GateLogEntry extends Pick<GateReport, 'stack' | 'worktreeRoot' | 'baseSha' | 'status' | 'totalDurationMs'> {
   readonly timestamp: string;
@@ -44,8 +44,10 @@ function parseRow(row: string, index: number): GateLogEntry {
 }
 
 export async function readGateLog(evidenceDir: string): Promise<GateLogEntry[]> {
+  const path = join(evidenceDir, 'gate-log.tsv');
+  if (isDefinitelyMissingPath(path)) return [];
   try {
-    const text = await readFile(join(evidenceDir, 'gate-log.tsv'), 'utf8');
+    const text = await readFile(path, 'utf8');
     const rows = text.split(/\r?\n/);
     if (rows.at(-1) === '') rows.pop();
     return rows.map(parseRow);

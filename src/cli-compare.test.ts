@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 const arms = [['low', 'legacy'], ['low', 'hardened'], ['reference', 'legacy'], ['reference', 'hardened']] as const;
 
@@ -28,8 +25,8 @@ function setup(t: test.TestContext) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
-  const agents = (...args: string[]) => spawnSync(process.execPath, [cli, 'agents', ...args,
-    '--cwd', root, '--home', home], { env, encoding: 'utf8', timeout: 60_000 });
+  const agents = (...args: string[]) => runCliInProcess(['agents', ...args,
+    '--cwd', root, '--home', home], { cwd: root, env, timeoutMs: 60_000 });
   const writeInput = (input: unknown) => writeFileSync(join(root, 'input.json'), JSON.stringify(input));
   const compare = (input: unknown, ...args: string[]) => {
     writeInput(input);
@@ -39,26 +36,26 @@ function setup(t: test.TestContext) {
   return { root, agents, writeInput, compare, wroteState };
 }
 
-test('agents compare reports every arm as JSON and text without writing state', (t) => {
+test('agents compare reports every arm as JSON and text without writing state', async (t) => {
   const { compare, wroteState } = setup(t);
-  const json = compare({ trials }, '--json');
+  const json = await compare({ trials }, '--json');
   assert.equal(json.status, 0, json.stderr);
   const report = JSON.parse(json.stdout) as {
     pairedTrials: number; arms: readonly { costPerSuccessUsd: number | null }[];
   };
   assert.equal(report.pairedTrials, 1);
   assert.deepEqual(report.arms.map((arm) => arm.costPerSuccessUsd), [3.5, null, 3.5, null]);
-  const text = compare({ trials });
+  const text = await compare({ trials });
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /low\/legacy\tmodel-low\t1\/1\t1\t3\.5000\t-/);
   assert.match(text.stdout, /reference\/hardened\tmodel-reference\t1\/1\t1\tunknown\tciUsd, totalUsd, costPerSuccessUsd/);
   assert.equal(wroteState(), false);
 });
 
-test('agents compare rejects input missing an arm without partial output', (t) => {
+test('agents compare rejects input missing an arm without partial output', async (t) => {
   const { compare, wroteState } = setup(t);
   for (const args of [[], ['--json']]) {
-    const result = compare({ trials: trials.slice(0, 3) }, ...args);
+    const result = await compare({ trials: trials.slice(0, 3) }, ...args);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
     assert.match(result.stderr, /missing arm reference\/hardened/);
@@ -66,16 +63,16 @@ test('agents compare rejects input missing an arm without partial output', (t) =
   assert.equal(wroteState(), false);
 });
 
-test('agents compare accepts --input before the action', (t) => {
+test('agents compare accepts --input before the action', async (t) => {
   const { agents, writeInput, wroteState } = setup(t);
   writeInput({ trials });
-  const result = agents('--input', 'input.json', 'compare', '--json');
+  const result = await agents('--input', 'input.json', 'compare', '--json');
   assert.equal(result.status, 0, result.stderr);
   assert.equal((JSON.parse(result.stdout) as { pairedTrials: number }).pairedTrials, 1);
   assert.equal(wroteState(), false);
 });
 
-test('other agents actions reject --input before writing anything', (t) => {
+test('other agents actions reject --input before writing anything', async (t) => {
   const { root, agents } = setup(t);
   for (const args of [
     ['init', '--input', 'absent.json'],
@@ -90,7 +87,7 @@ test('other agents actions reject --input before writing anything', (t) => {
     ['--input', 'compare'],
     ['--input', 'absent.json', '--help'],
   ]) {
-    const result = agents(...args, '--json');
+    const result = await agents(...args, '--json');
     assert.equal(result.status, 1, args.join(' '));
     assert.equal(result.stdout, '', args.join(' '));
     assert.match(result.stderr, /Unknown option '--input'/, args.join(' '));

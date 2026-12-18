@@ -6,7 +6,9 @@ import { createServer } from 'node:net';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit } from '../core/git.js';
+import {
+  execGit, tryDiffLooseRawEntries, tryIsWorktreeCleanAtHead, tryListWorkingChangedFilesFast, tryResolveLooseCommit,
+} from '../core/git.js';
 import { discoverModelCatalog, isDangerousVerificationArg, matchCoveredPaths } from '../core/model-catalog.js';
 import type {
   FormalDriftStatus,
@@ -554,6 +556,9 @@ function formatCollisionError(id: string, matches: readonly FormalModelCatalogEn
 const nameDiff = ['-c', 'diff.autoRefreshIndex=false', 'diff', '--name-only', '--no-renames', '--no-ext-diff', '-z'];
 
 async function workingFiles(root: string): Promise<string[]> {
+  if (await tryIsWorktreeCleanAtHead(root) === true) return [];
+  const fast = await tryListWorkingChangedFilesFast(root);
+  if (fast !== undefined) return fast;
   const outputs = await Promise.all([
     execGit(root, [...nameDiff, '--cached', 'HEAD', '--']).catch(() => ''),
     execGit(root, [...nameDiff, '--']).catch(() => ''),
@@ -602,11 +607,17 @@ async function evaluateModelDrift(
       detail: `Synced commit ${sha} is not an ancestor of HEAD.`,
     };
   }
-  const [committed, pending] = await Promise.all([
-    execGit(root, [...nameDiff, `${verified}..HEAD`, '--']).catch(() => ''),
+  const headSha = await tryResolveLooseCommit(root, 'HEAD');
+  const fastCommitted = typeof headSha === 'string'
+    ? await tryDiffLooseRawEntries(root, verified, headSha)
+    : undefined;
+  const [committedPaths, pending] = await Promise.all([
+    fastCommitted !== undefined
+      ? Promise.resolve(fastCommitted.map((item) => item.path))
+      : execGit(root, [...nameDiff, `${verified}..HEAD`, '--']).then((out) => out.split('\0').filter(Boolean), () => []),
     working(),
   ]);
-  const driftedFiles = [...new Set([...committed.split('\0').filter(Boolean), ...pending])]
+  const driftedFiles = [...new Set([...committedPaths, ...pending])]
     .filter((file) => covered.some((path) => file === path || file.startsWith(`${path}/`)))
     .sort();
   if (driftedFiles.length > 0) {

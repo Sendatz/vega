@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cliVersion, runCli } from './cli.js';
+import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { copyDirSync, resolveCacheRoot } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { computeDirectorySha256 } from './core/pack-sources.js';
 import type { GithubRulesetConfig } from './core/review-proof.js';
@@ -32,10 +35,12 @@ function fixture(t: TestContext) {
   const home = join(root, 'home');
   mkdirSync(cwd);
   mkdirSync(home);
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
-  git('init', '-q');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Initial commit');
+  const git = (...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(cwd, args);
+    if (fast !== undefined) return Buffer.from(fast, 'utf8');
+    return execFileSync('git', args, { cwd, stdio: 'pipe' });
+  };
+  initCommittedGitRepo(cwd, {}, 'Initial commit');
   return { cwd, home, root, git };
 }
 
@@ -44,6 +49,7 @@ test('doctor reports readiness through the installed entrypoint', (t) => {
   mkdirSync(join(home, '.claude'));
   const result = spawnSync(process.execPath, ['bin/svega', 'doctor', '--cwd', cwd, '--home', home, '--json'], {
     encoding: 'utf8',
+    env: { ...process.env, NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache') },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /"id": "baseline"/);
@@ -151,12 +157,24 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
   const installation = join(modules, '@sendatz', 'vega');
   mkdirSync(installation, { recursive: true });
   cpSync('package.json', join(installation, 'package.json'));
-  cpSync('dist', join(installation, 'dist'), { recursive: true });
-  cpSync(join('node_modules', 'typescript'), join(modules, 'typescript'), { recursive: true });
+  const copyProdDist = (srcDir: string, dstDir: string): void => {
+    mkdirSync(dstDir, { recursive: true });
+    for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+      const s = join(srcDir, entry.name);
+      const d = join(dstDir, entry.name);
+      if (entry.isDirectory()) copyProdDist(s, d);
+      else if (entry.isFile() && entry.name.endsWith('.js') && !entry.name.includes('.test.')) copyFileSync(s, d, constants.COPYFILE_FICLONE);
+    }
+  };
+  copyProdDist('dist', join(installation, 'dist'));
+  copyDirSync(join('node_modules', 'typescript'), join(modules, 'typescript'));
   writeFileSync(join(cwd, 'index.ts'), 'export const answer: number = 42;');
   writeFileSync(join(cwd, 'tsconfig.json'), '{}');
   const result = spawnSync(process.execPath, [join(installation, 'dist', 'cli.js'),
-    'check', '--full', '--cwd', cwd, '--home', home, '--json'], { encoding: 'utf8' });
+    'check', '--full', '--cwd', cwd, '--home', home, '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache') },
+  });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /typescript(?:\\\\|\/)bin(?:\\\\|\/)tsc/);
 });

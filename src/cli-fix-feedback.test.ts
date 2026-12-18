@@ -1,16 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
-
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const suppressed = '// eslint-disable-next-line\nexport const value = 2;\n';
 const finding = {
   line: 1,
@@ -30,12 +26,7 @@ function fixture(t: test.TestContext) {
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   for (const dir of [repo, home, join(home, '.claude'), join(home, '.codex')]) mkdirSync(dir);
-  git(repo, 'init', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test User');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  writeFileSync(join(repo, 'value.js'), 'export const value = 1;\n');
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-m', 'init');
+  initCommittedGitRepo(repo, { 'value.js': 'export const value = 1;\n' }, 'init');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
@@ -43,17 +34,10 @@ function fixture(t: test.TestContext) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
-  const run = async (...args: string[]) => {
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 60_000 },
-      );
-      return { code: 0, stdout, stderr };
-    } catch (error) {
-      const failed = error as { code?: number; stdout?: string; stderr?: string };
-      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
-    }
-  };
+  const run = async (...args: string[]) => runCliInProcess(
+    ['--cwd', repo, '--home', home, ...args],
+    { cwd: repo, env, timeoutMs: 60_000 },
+  );
   const commitTaskChange = (content: string) => {
     const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
     const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));

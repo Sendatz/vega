@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
-
-const entrypoint = fileURLToPath(new URL('../bin/svega', import.meta.url));
+import { tryExecGitSyncInProcess } from './core/git.js';
 
 function fixture(t: TestContext, parent = tmpdir()) {
   const root = realpathSync(mkdtempSync(join(parent, 'svega-capabilities-')));
@@ -15,26 +14,24 @@ function fixture(t: TestContext, parent = tmpdir()) {
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const cache = join(root, 'cache');
-  mkdirSync(repo);
   mkdirSync(home);
   const env = {
     PATH: process.env.PATH, HOME: home, USERPROFILE: home, SVEGA_CACHE_DIR: cache,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
   };
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
-  git('init', '-q');
-  git('config', 'user.name', 'Fixture');
-  git('config', 'user.email', 'fixture@example.test');
-  git('commit', '--allow-empty', '-qm', 'Initial commit');
+  initCommittedGitRepo(repo, {}, 'Initial commit');
+  const git = (...args: string[]) => (tryExecGitSyncInProcess(repo, args, env) ?? execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' })).trim();
 
-  function run(args: readonly string[], code = 0, options: {
+  async function run(args: readonly string[], code = 0, options: {
     readonly input?: string; readonly env?: NodeJS.ProcessEnv; readonly stderr?: RegExp;
   } = {}) {
-    const result = spawnSync(process.execPath, [entrypoint, '--cwd', repo, ...args], {
-      cwd: root, env: { ...env, ...options.env }, input: options.input, encoding: 'utf8', timeout: 30_000,
+    const result = await runCliInProcess(['--cwd', repo, ...args], {
+      cwd: root,
+      env: { ...env, ...options.env },
+      ...(options.input === undefined ? {} : { input: options.input }),
+      timeoutMs: 30_000,
     });
-    assert.ifError(result.error);
-    assert.equal(result.status, code, `${args.join(' ')}\n${result.stderr}${result.stdout}`);
+    assert.equal(result.code, code, `${args.join(' ')}\n${result.stderr}${result.stdout}`);
     if (options.stderr === undefined) assert.equal(result.stderr, '');
     else assert.match(result.stderr, options.stderr);
     return result.stdout;
@@ -43,7 +40,7 @@ function fixture(t: TestContext, parent = tmpdir()) {
   return { root, repo, cache, git, run };
 }
 
-test('a custom test mode checks its env file before spawn and supports isolation and scrubbing', (t) => {
+test('a custom test mode checks its env file before spawn and supports isolation and scrubbing', async (t) => {
   const { root, repo, cache, git, run } = fixture(t);
   const marker = join(root, 'spawned');
   const probe = join(repo, 'probe.cjs');
@@ -64,21 +61,21 @@ test('a custom test mode checks its env file before spawn and supports isolation
   const args = ['test', '--mode', 'migration-check', '--file', file];
   const env = { FIXTURE_TOKEN: 'secret-value' };
 
-  run(['trust', 'approve']);
-  assert.match(run([...args, '--isolated', '--json'], 1, { env }), /does not match the required value/);
+  await run(['trust', 'approve']);
+  assert.match(await run([...args, '--isolated', '--json'], 1, { env }), /does not match the required value/);
   assert.equal(existsSync(marker), false);
   assert.equal(existsSync(cache), false);
 
   writeFileSync(envFile, 'MODE=test\n');
   git('add', '.');
   git('commit', '-qm', 'Configure test mode');
-  const preview = run([...args, '--isolated', '--dry-run'], 0, { env });
+  const preview = await run([...args, '--isolated', '--dry-run'], 0, { env });
   assert.ok(preview.includes(`${probe}" isolated '${file}'`));
   assert.match(preview, /Scrub.*FIXTURE_TOKEN/i);
   assert.doesNotMatch(preview, /secret-value/);
   assert.equal(existsSync(marker), false);
-  assert.ok(run(args, 0, { env }).includes(JSON.stringify(['default', file, 'scrubbed'])));
-  assert.ok(run([...args, '--isolated'], 0, { env }).includes(JSON.stringify(['isolated', file, 'scrubbed'])));
+  assert.ok((await run(args, 0, { env })).includes(JSON.stringify(['default', file, 'scrubbed'])));
+  assert.ok((await run([...args, '--isolated'], 0, { env })).includes(JSON.stringify(['isolated', file, 'scrubbed'])));
   assert.equal(existsSync(marker), true);
   assert.deepEqual(readdirSync(cache), []);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
@@ -106,9 +103,9 @@ test('verify dry-run uses a config bundled with a pack', async (t) => {
     const config = 'throw new Error("dry-run must not load the config");\n';
     writeFileSync(join(pack, 'browser.config.mjs'), config);
     const bundle = join(root, 'pack.tgz');
-    run(['pack', 'bundle', pack, '--out', bundle]);
-    run(['pack', 'add', bundle]);
-    const preview = run(['verify', '--dry-run', '--spec', 'smoke', '--json']);
+    await run(['pack', 'bundle', pack, '--out', bundle]);
+    await run(['pack', 'add', bundle]);
+    const preview = await run(['verify', '--dry-run', '--spec', 'smoke', '--json']);
     assert.match(preview, /"status": "dry-run"/);
     const report: unknown = JSON.parse(preview);
     assert.ok(typeof report === 'object' && report !== null
@@ -125,25 +122,25 @@ test('verify dry-run uses a config bundled with a pack', async (t) => {
   }
 });
 
-test('verify checks the source of an inherited command even when the repo overlay is approved', (t) => {
+test('verify checks the source of an inherited command even when the repo overlay is approved', async (t) => {
   const { root, repo, git, run } = fixture(t);
   const pack = writePack(root, { verify: { command: 'printf "pack verifier ran"' } });
   writeFileSync(join(repo, 'browser.config.mjs'), 'export default {};\n');
   writeFileSync(join(repo, '.svega.json'), JSON.stringify({ verify: { config: './browser.config.mjs' } }));
   git('add', '.');
   git('commit', '-qm', 'Configure verification');
-  run(['pack', 'add', pack]);
-  run(['trust', 'approve']);
+  await run(['pack', 'add', pack]);
+  await run(['trust', 'approve']);
 
-  const blocked = run(['verify', '--json'], 1);
+  const blocked = await run(['verify', '--json'], 1);
   assert.match(blocked, /trust approval/);
   assert.doesNotMatch(blocked, /"stdout"/);
-  run(['trust', 'add-source', pack]);
-  assert.match(run(['verify', '--json']), /"stdout": "pack verifier ran"/);
+  await run(['trust', 'add-source', pack]);
+  assert.match(await run(['verify', '--json']), /"stdout": "pack verifier ran"/);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
 });
 
-test('contract compares requests with a live controller under --api-cwd', (t) => {
+test('contract compares requests with a live controller under --api-cwd', async (t) => {
   const { root, repo, run } = fixture(t);
   const api = join(root, 'api');
   mkdirSync(api);
@@ -152,12 +149,12 @@ test('contract compares requests with a live controller under --api-cwd', (t) =>
   writeFileSync(controller, '@Controller("items")\nclass Items { @Get(":id") show() {} }\n');
 
   const args = ['contract', '--api-cwd', '../api', '--json'];
-  assert.match(run(args), /"checkedCalls": 1/);
+  assert.match(await run(args), /"checkedCalls": 1/);
   writeFileSync(controller, '@Controller("items")\nclass Items { @Post(":id") create() {} }\n');
-  assert.match(run(args, 1), /"kind": "method-not-found"/);
+  assert.match(await run(args, 1), /"kind": "method-not-found"/);
 });
 
-test('contract uses a trusted pack extractor and its bundled OpenAPI spec', (t) => {
+test('contract uses a trusted pack extractor and its bundled OpenAPI spec', async (t) => {
   const { root, repo, git, run } = fixture(t);
   const pack = writePack(root, { contract: {
     openApiSpec: './api.json', routeExtractor: `"${process.execPath}" "\${packDir}/routes.cjs"`,
@@ -172,22 +169,22 @@ test('contract uses a trusted pack extractor and its bundled OpenAPI spec', (t) 
   writeFileSync(join(repo, 'client.js'), 'fetch("/health");\n');
   git('add', '.');
   git('commit', '-qm', 'Add client');
-  run(['pack', 'add', pack]);
+  await run(['pack', 'add', pack]);
 
   const args = ['contract', '--json'];
-  assert.match(run(args, 1), /trust approval/);
+  assert.match(await run(args, 1), /trust approval/);
   assert.equal(existsSync(marker), false);
-  assert.match(run([...args, '--route-extractor', `"${process.execPath}" "${script}"`]), /"specDrift": \[\]/);
+  assert.match(await run([...args, '--route-extractor', `"${process.execPath}" "${script}"`]), /"specDrift": \[\]/);
   rmSync(marker);
-  run(['trust', 'add-source', pack]);
-  const report = run(args);
+  await run(['trust', 'add-source', pack]);
+  const report = await run(args);
   assert.match(report, /"checkedCalls": 1/);
   assert.match(report, /"specDrift": \[\]/);
   assert.equal(existsSync(marker), true);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
 });
 
-test('formal reads a pack array manifest and fails on drift since the synced commit', (t) => {
+test('formal reads a pack array manifest and fails on drift since the synced commit', async (t) => {
   const { root, repo, cache, git, run } = fixture(t);
   const file = join(repo, 'core.txt');
   writeFileSync(file, 'original\n');
@@ -204,14 +201,14 @@ test('formal reads a pack array manifest and fails on drift since the synced com
   mkdirSync(bin);
   writeFileSync(join(bin, 'quint'), '#!/bin/sh\n[ "$1" = verify ] && [ -f "$2" ]\n', { mode: 0o700 });
   const env = { PATH: `${bin}:${process.env.PATH ?? ''}` };
-  run(['pack', 'add', pack]);
+  await run(['pack', 'add', pack]);
 
-  const clean = run(['formal', '--all', '--json'], 0, { env });
+  const clean = await run(['formal', '--all', '--json'], 0, { env });
   assert.match(clean, /"status": "pass"/);
   assert.match(clean, /"id": "core-invariant"/);
   writeFileSync(file, 'changed\n');
   git('commit', '-qam', 'Change covered file');
-  const drift = run(['formal', '--all'], 1, { env });
+  const drift = await run(['formal', '--all'], 1, { env });
   assert.match(drift, /Quint drift/);
   assert.match(drift, /core-invariant drift/);
   assert.match(drift, /Drifted files core\.txt/);
@@ -219,7 +216,7 @@ test('formal reads a pack array manifest and fails on drift since the synced com
   assert.equal(git('status', '--porcelain', '--ignored'), '');
 });
 
-test('Claude hooks block writes under locked directory patterns despite an approved overlay', (t) => {
+test('Claude hooks block writes under locked directory patterns despite an approved overlay', async (t) => {
   const { root, repo, git, run } = fixture(t);
   const rules = [
     { id: 'migrations', pattern: 'db/migrations' },
@@ -231,20 +228,20 @@ test('Claude hooks block writes under locked directory patterns despite an appro
   } }));
   git('add', '.');
   git('commit', '-qm', 'Configure repository overlay');
-  run(['pack', 'add', pack]);
-  run(['trust', 'approve']);
+  await run(['pack', 'add', pack]);
+  await run(['trust', 'approve']);
 
   const hook = (path: string, blocked: boolean) => run(['hook', 'claude', '--json'], blocked ? 2 : 0, {
     input: JSON.stringify({ cwd: repo, tool_name: 'Write', tool_input: { file_path: join(repo, path) } }),
     ...(blocked ? { stderr: /Generated files/ } : {}),
   });
-  assert.match(hook('db/migrations/v1/changes.sql', true), /"ruleId": "migrations"/);
-  assert.match(hook('.synced-mirror/nested/asset.txt', true), /"ruleId": "mirror"/);
-  assert.doesNotMatch(hook('db/migrations-notes.txt', false), /"action": "block"/);
+  assert.match(await hook('db/migrations/v1/changes.sql', true), /"ruleId": "migrations"/);
+  assert.match(await hook('.synced-mirror/nested/asset.txt', true), /"ruleId": "mirror"/);
+  assert.doesNotMatch(await hook('db/migrations-notes.txt', false), /"action": "block"/);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
 });
 
-test('baseline update scopes structured findings to the check that produced them', (t) => {
+test('baseline update scopes structured findings to the check that produced them', async (t) => {
   const { root, git, run } = fixture(t);
   const reports = join(root, 'reports');
   mkdirSync(reports);
@@ -275,31 +272,31 @@ test('baseline update scopes structured findings to the check that produced them
   }] } }));
   writeFileSync(join(reports, 'tsc'), `${file}(1,1): error TS2322: ${message}\n`);
 
-  run(['pack', 'add', pack]);
-  run(['trust', 'add-source', pack]);
+  await run(['pack', 'add', pack]);
+  await run(['trust', 'add-source', pack]);
   const args = ['check', '--json'];
-  assert.equal((run(args, 1).match(/"status": "fail"/g) ?? []).length, parsers.length + 1);
-  assert.match(run(['baseline', '--update']), /5 fingerprints/);
-  const baselined = run(args);
+  assert.equal(((await run(args, 1)).match(/"status": "fail"/g) ?? []).length, parsers.length + 1);
+  assert.match(await run(['baseline', '--update']), /5 fingerprints/);
+  const baselined = await run(args);
   assert.equal((baselined.match(/"suppressedBaselineCount": 1/g) ?? []).length, parsers.length);
 
   vega([finding, { ...finding, line: 2 }]);
-  const rejected = run(args, 1);
+  const rejected = await run(args, 1);
   assert.equal((rejected.match(/"ruleId": "fixture-rule"/g) ?? []).length, 1);
   assert.match(rejected, /"line": 2/);
   assert.equal((rejected.match(/"suppressedBaselineCount": 1/g) ?? []).length, parsers.length);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
 });
 
-test('verify checks trust for the pack environment before running an approved command', (t) => {
+test('verify checks trust for the pack environment before running an approved command', async (t) => {
   const { root, repo, run } = fixture(t);
   const pack = writePack(root, { verify: { env: { FIXTURE_MARKER: 'pack environment' } } });
   writeFileSync(join(repo, '.svega.json'), JSON.stringify({ verify: { command: 'printf "%s" "$FIXTURE_MARKER"' } }));
-  run(['pack', 'add', pack]);
-  run(['trust', 'approve']);
+  await run(['pack', 'add', pack]);
+  await run(['trust', 'approve']);
 
-  assert.match(run(['verify', '--dry-run', '--json']), /"status": "dry-run"/);
-  assert.match(run(['verify', '--json'], 1), /trust approval/);
-  run(['trust', 'add-source', pack]);
-  assert.match(run(['verify', '--json']), /"stdout": "pack environment"/);
+  assert.match(await run(['verify', '--dry-run', '--json']), /"status": "dry-run"/);
+  assert.match(await run(['verify', '--json'], 1), /trust approval/);
+  await run(['trust', 'add-source', pack]);
+  assert.match(await run(['verify', '--json']), /"stdout": "pack environment"/);
 });

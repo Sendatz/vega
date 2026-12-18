@@ -1,12 +1,12 @@
 import type {
   GuardVerdict, LandingAction, ResolvedPolicySet, VerdictAuthPolicy, VerdictRecord, WorkItem,
 } from '../types.js';
-import { execGit } from './git.js';
+import { execGit, tryIsLooseCommitAncestor, tryResolveLooseCommit, tryResolveSymbolicRef } from './git.js';
 import type { LandingIntent, PullRequestSelector, PushTarget } from './guard-engine.js';
 import { evaluateTrunkImpact } from './landing.js';
 import { matchesPolicyPattern } from './policy-pack.js';
 import {
-  checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, detectGateLoosening, resolveCommit, verdictPrKey,
+  checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, detectGateLoosening, resolveCommit, resolveFirstExistingCommitRef, verdictPrKey,
 } from './verdict-ledger.js';
 import { formatTaskDisplayId } from './work.js';
 
@@ -27,6 +27,12 @@ export interface LandingGuardInput {
   readonly policyHash: string;
   readonly authPolicy?: VerdictAuthPolicy;
   readonly resolvePullRequest: (selector: PullRequestSelector) => Promise<ResolvedPullRequest | undefined>;
+  readonly verifyTestBudget?: (target: {
+    readonly baseSha: string;
+    readonly headSha: string;
+    readonly trunkSha: string;
+    readonly record: VerdictRecord;
+  }) => Promise<{ readonly valid: true; readonly receiptDigest: string } | { readonly valid: false; readonly reason: string }>;
   readonly deadlineMs: number;
 }
 
@@ -74,13 +80,23 @@ async function refExists(repoRoot: string, ref: string): Promise<boolean> {
 }
 
 async function currentBranchName(repoRoot: string): Promise<string | undefined> {
+  const fast = await tryResolveSymbolicRef(repoRoot, 'HEAD');
+  if (fast === null) return undefined;
+  if (typeof fast === 'string') {
+    return fast.startsWith('refs/heads/') ? fast.slice('refs/heads/'.length) : fast;
+  }
   return execGit(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
     .then((out) => out.trim() || undefined, () => undefined);
 }
 
 async function resolveDefaultBranch(repoRoot: string): Promise<string | undefined> {
-  const sym = await execGit(repoRoot, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
-    .then((out) => out.trim(), () => '');
+  const fastSym = await tryResolveSymbolicRef(repoRoot, 'refs/remotes/origin/HEAD');
+  const sym = fastSym === null
+    ? ''
+    : typeof fastSym === 'string'
+      ? fastSym
+      : await execGit(repoRoot, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
+        .then((out) => out.trim(), () => '');
   if (sym.startsWith('refs/remotes/origin/')) {
     return sym.slice('refs/remotes/origin/'.length);
   }
@@ -185,11 +201,7 @@ async function resolveFirstExistingRef(
   repoRoot: string,
   candidates: readonly string[],
 ): Promise<{ readonly ref: string; readonly sha: string } | undefined> {
-  for (const ref of candidates) {
-    const sha = await resolveCommit(repoRoot, ref).catch(() => undefined);
-    if (sha !== undefined) return { ref, sha };
-  }
-  return undefined;
+  return resolveFirstExistingCommitRef(repoRoot, candidates);
 }
 
 async function evaluatePrMerge(
@@ -246,9 +258,9 @@ async function evaluatePrMerge(
 
   const baseSha = (await execGit(repoRoot, ['merge-base', trunk.sha, localHead.sha])).trim();
   const [patchId, deltaFingerprint, gateLoosening] = await Promise.all([
-    computeGitPatchId(repoRoot, baseSha, localHead.sha),
-    computeDeltaFingerprint(repoRoot, baseSha, localHead.sha),
-    detectGateLoosening(repoRoot, baseSha, localHead.sha),
+    computeGitPatchId(repoRoot, baseSha, localHead.sha, { verifiedCommits: true }),
+    computeDeltaFingerprint(repoRoot, baseSha, localHead.sha, { verifiedCommits: true }),
+    detectGateLoosening(repoRoot, baseSha, localHead.sha, { verifiedCommits: true }),
   ]);
 
   const verdictRecord = findVerdictForPr(ledger, pr.number, workItem, patchId);
@@ -268,7 +280,24 @@ async function evaluatePrMerge(
     gateLoosening,
   });
 
-  if (impact.action === 'merge') return { action: 'allow' };
+  if (impact.action === 'merge') {
+    if (input.verifyTestBudget !== undefined && verdictRecord !== undefined) {
+      const budgetVerdict = await input.verifyTestBudget({
+        baseSha,
+        headSha: localHead.sha,
+        trunkSha: trunk.sha,
+        record: verdictRecord,
+      });
+      if (!budgetVerdict.valid) {
+        return landingBlock(
+          rule,
+          `PR #${pr.number} requires a passing candidate test-budget receipt: ${budgetVerdict.reason}`,
+          `svega pr verify-budget --pr ${pr.number}`,
+        );
+      }
+    }
+    return { action: 'allow' };
+  }
   const { reason, suggestedCommand } = messageForLandingAction(impact.action, pr.number, pr.baseBranch, workItem);
   return landingBlock(rule, reason, suggestedCommand);
 }
@@ -322,6 +351,14 @@ async function resolvePushTargets(
 }
 
 async function isAncestor(repoRoot: string, ancestor: string, descendant: string): Promise<boolean> {
+  const [shaA, shaB] = await Promise.all([
+    tryResolveLooseCommit(repoRoot, ancestor),
+    tryResolveLooseCommit(repoRoot, descendant),
+  ]);
+  if (typeof shaA === 'string' && typeof shaB === 'string') {
+    const fast = await tryIsLooseCommitAncestor(repoRoot, shaA, shaB);
+    if (fast !== undefined) return fast;
+  }
   return execGit(repoRoot, ['merge-base', '--is-ancestor', ancestor, descendant]).then(() => true, () => false);
 }
 
@@ -386,13 +423,13 @@ async function evaluatePush(
     }
 
     const [patchId, deltaFingerprint, gateLoosening] = await Promise.all([
-      computeGitPatchId(repoRoot, baseSha, sourceSha),
-      computeDeltaFingerprint(repoRoot, baseSha, sourceSha),
-      detectGateLoosening(repoRoot, baseSha, sourceSha),
+      computeGitPatchId(repoRoot, baseSha, sourceSha, { verifiedCommits: true }),
+      computeDeltaFingerprint(repoRoot, baseSha, sourceSha, { verifiedCommits: true }),
+      detectGateLoosening(repoRoot, baseSha, sourceSha, { verifiedCommits: true }),
     ]);
 
     const candidates = ledger.filter((record) => record.patchId === patchId);
-    const verified = candidates.some((record) => {
+    const matchingRecord = candidates.find((record) => {
       if (record.decision !== 'pass' && record.decision !== 'pass-notes') return false;
       const requireCountersign = gateLoosening.length > 0 || record.gateLoosening.length > 0;
       const validity = checkVerdictValidity({
@@ -408,9 +445,26 @@ async function evaluatePush(
       return validity.valid;
     });
 
-    if (!verified) {
+    if (matchingRecord === undefined) {
       const suggested = await pushSuggestion(repoRoot, target.source, workItems);
       return landingBlock(rule, `Pushing to ${target.destination} lands unverified commits.`, suggested);
+    }
+
+    if (input.verifyTestBudget !== undefined) {
+      const budgetVerdict = await input.verifyTestBudget({
+        baseSha,
+        headSha: sourceSha,
+        trunkSha: remoteSha ?? baseSha,
+        record: matchingRecord,
+      });
+      if (!budgetVerdict.valid) {
+        const suggested = await pushSuggestion(repoRoot, target.source, workItems);
+        return landingBlock(
+          rule,
+          `Pushing to ${target.destination} requires a passing candidate test-budget receipt: ${budgetVerdict.reason}`,
+          suggested,
+        );
+      }
     }
   }
 

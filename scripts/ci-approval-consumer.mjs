@@ -1,4 +1,5 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import {
   approvalArtifactName,
@@ -406,21 +407,21 @@ function writeOutput(path, result) {
   appendFileSync(path, `digest=${result.digest}\ndecision=${result.decision}\n`);
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+async function main(argv = process.argv.slice(2), env = process.env, writeOut = (s) => process.stdout.write(s)) {
+  const args = parseArgs(argv);
   const prNumber = integer(args['pr-number'], '--pr-number', 0);
   const headSha = requireSha(args['head-sha'], 'pull request head SHA', 40);
   const mergeSha = requireSha(args['merge-sha'], 'tested merge SHA', 40);
   if (!isCommitSha(headSha) || !isCommitSha(mergeSha)) throw new Error('revision SHAs must use lowercase hexadecimal');
   const timeoutMs = integer(args['timeout-ms'], '--timeout-ms', 600_000);
   const intervalMs = integer(args['interval-ms'], '--interval-ms', 5_000);
-  const repository = process.env.GITHUB_REPOSITORY;
+  const repository = env.GITHUB_REPOSITORY;
   const [owner, repo] = repositoryParts(repository);
   const context = {
-    apiUrl: apiBaseUrl(process.env.GITHUB_API_URL),
+    apiUrl: apiBaseUrl(env.GITHUB_API_URL),
     owner,
     repo,
-    token: process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN,
+    token: env.GITHUB_TOKEN ?? env.GH_TOKEN,
   };
   const actualInputs = executableConfigInputs(args.root);
   const intended = { repository, prNumber, headSha, mergeSha, actualInputs };
@@ -436,7 +437,7 @@ async function main() {
     }
     if (result !== undefined) {
       writeOutput(args.output, result);
-      process.stdout.write(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
+      writeOut(`ci-approval-consumer pass decision=${result.decision} digest=${result.digest} run=${result.runId} attempt=${result.runAttempt} artifact=${result.artifactName} merge=${mergeSha} head=${headSha}\n`);
       return;
     }
     if (args.once || Date.now() + intervalMs >= deadline) break;
@@ -445,9 +446,31 @@ async function main() {
   throw new Error(`independent executable-config approval is absent or still unavailable after bounded waiting: ${lastReason}`);
 }
 
-try {
-  await main();
-} catch (error) {
-  process.stderr.write(`ci-approval-consumer fail: ${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
+export async function runCiApprovalConsumer({ argv, env }) {
+  let stdout = '';
+  let stderr = '';
+  try {
+    await main(argv, env, (s) => { stdout += s; });
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    stderr += `ci-approval-consumer fail: ${error instanceof Error ? error.message : String(error)}\n`;
+    return { status: 1, stdout, stderr };
+  }
+}
+
+const invokedDirectly = process.argv[1] !== undefined && (() => {
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) {
+  try {
+    await main();
+  } catch (error) {
+    process.stderr.write(`ci-approval-consumer fail: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  }
 }

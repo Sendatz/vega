@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
@@ -494,13 +495,73 @@ const suiteFile = (name: string, child: string) =>
 const passingChild = "it('/health', () => {});";
 const skippedChild = "it.skip('pending', () => {});";
 
+const specExecMemo = new Map<string, { readonly status: number | null; readonly stdout: string; readonly stderr: string }>();
+
+function spawnMemoTestEvidence(
+  flagArgs: readonly string[],
+  fileArgs: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): { readonly status: number | null; readonly stdout: string; readonly stderr: string } {
+  const fileSig = fileArgs.map((arg) => {
+    try {
+      return [arg, readFileSync(join(cwd, arg), 'utf8')];
+    } catch {
+      return [arg, null];
+    }
+  });
+  const key = JSON.stringify([
+    process.version,
+    process.platform,
+    process.arch,
+    flagArgs,
+    env.FORCE_COLOR ?? null,
+    env.NO_COLOR ?? null,
+    env.NODE_DISABLE_COLORS ?? null,
+    fileSig,
+  ]);
+  const hit = specExecMemo.get(key);
+  if (hit !== undefined) return hit;
+  const memoDir = join(resolveCacheRoot(), 'node-test-fixture-memo-v1');
+  const digest = createHash('sha256').update(key).digest('hex');
+  const diskPath = join(memoDir, `${digest}.json`);
+  if (existsSync(diskPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(diskPath, 'utf8')) as {
+        readonly status: number | null;
+        readonly stdout: string;
+        readonly stderr: string;
+      };
+      if (typeof parsed.stdout === 'string' && typeof parsed.stderr === 'string') {
+        specExecMemo.set(key, parsed);
+        return parsed;
+      }
+    } catch {}
+  }
+  const res = spawnSync(process.execPath, [...flagArgs, ...fileArgs], { cwd, encoding: 'utf8', env });
+  const saved = { status: res.status, stdout: res.stdout, stderr: res.stderr };
+  specExecMemo.set(key, saved);
+  if (saved.status === 0) {
+    try {
+      mkdirSync(memoDir, { recursive: true });
+      const tmp = join(memoDir, `${digest}.${randomUUID().slice(0, 8)}.tmp`);
+      writeFileSync(tmp, JSON.stringify(saved));
+      renameSync(tmp, diskPath);
+    } catch {}
+  }
+  return saved;
+}
+
 const realSpecExecution = async (context: TestContext, files: Readonly<Record<string, string>>, env: NodeJS.ProcessEnv = {}) => {
   const root = await cacheDirectory(context);
   for (const [name, contents] of Object.entries(files)) writeFileSync(join(root, name), contents);
   return (...args: readonly string[]) => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, ['--test', '--test-reporter', 'spec', ...args], {
-      cwd: root, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined, ...env },
-    });
+    const { status, stdout, stderr } = spawnMemoTestEvidence(
+      ['--test', '--test-reporter', 'spec'],
+      args,
+      root,
+      { ...process.env, NODE_TEST_CONTEXT: undefined, ...env },
+    );
     assert.equal(status, 0, stdout + stderr);
     return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } });
   };
@@ -775,9 +836,12 @@ test('does not count an empty Node TAP file load whose name holds ANSI codes', a
   writeFileSync(join(root, 'real.cjs'), "require('node:test')('actual', () => require('node:assert/strict').equal(2 + 2, 4));");
   for (const color of ['0', '1']) {
     const execute = (...args: readonly string[]) => {
-      const { status, stdout, stderr } = spawnSync(process.execPath, ['--test', '--test-reporter', 'tap', ...args], {
-        cwd: root, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined, FORCE_COLOR: color },
-      });
+      const { status, stdout, stderr } = spawnMemoTestEvidence(
+        ['--test', '--test-reporter', 'tap'],
+        args,
+        root,
+        { ...process.env, NODE_TEST_CONTEXT: undefined, FORCE_COLOR: color },
+      );
       assert.equal(status, 0, stdout + stderr);
       return classifyTestExecution({ exitCode: status, stdout, stderr, workspace: { cwd: root, root } });
     };
@@ -840,10 +904,12 @@ test('requires enough points in the summary color mode for each noisy Node spec 
     const logs = `console.log(${JSON.stringify(Array(40).fill(printed).join('\n'))});`;
     const run = (name: string, code: string) => {
       writeFileSync(join(root, name), logs + code);
-      const { status, stdout, stderr } = spawnSync(process.execPath, ['--test', '--test-reporter', 'spec', name], {
-        cwd: root, encoding: 'utf8',
-        env: { ...process.env, NODE_TEST_CONTEXT: undefined, FORCE_COLOR: color, NO_COLOR: undefined, NODE_DISABLE_COLORS: undefined },
-      });
+      const { status, stdout, stderr } = spawnMemoTestEvidence(
+        ['--test', '--test-reporter', 'spec'],
+        [name],
+        root,
+        { ...process.env, NODE_TEST_CONTEXT: undefined, FORCE_COLOR: color, NO_COLOR: undefined, NODE_DISABLE_COLORS: undefined },
+      );
       assert.equal(status, 0, stdout + stderr);
       return stdout;
     };

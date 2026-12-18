@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -32,14 +34,53 @@ async function fixture(context: TestContext, files: Readonly<Record<string, stri
   return directory;
 }
 
+const nodeReportsMemo = new Map<string, { readonly status: number | null; readonly stdout: string; readonly stderr: string }>();
+
 function runOutput(directory: string, reporter: Reporter, color: '0' | '1', files: readonly string[], exitCode = 0): string {
   const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color };
   for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
-  const result = spawnSync(
-    process.execPath,
-    ['--test', '--test-concurrency=1', `--test-reporter=${reporter}`, ...files],
-    { cwd: directory, env, encoding: 'utf8' },
-  );
+  const fileSig = files.map((file) => {
+    try {
+      return [file, readFileSync(join(directory, file), 'utf8')];
+    } catch {
+      return [file, null];
+    }
+  });
+  const key = JSON.stringify([process.version, process.platform, process.arch, ['--test', '--test-concurrency=1', `--test-reporter=${reporter}`], color, fileSig]);
+  let result = nodeReportsMemo.get(key);
+  if (result === undefined) {
+    const memoDir = join(resolveCacheRoot(), 'node-test-fixture-memo-v1');
+    const digest = createHash('sha256').update(key).digest('hex');
+    const diskPath = join(memoDir, `${digest}.json`);
+    if (existsSync(diskPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(diskPath, 'utf8')) as { readonly status: number | null; readonly stdout: string; readonly stderr: string };
+        if (parsed.status === exitCode && typeof parsed.stdout === 'string' && typeof parsed.stderr === 'string') {
+          result = parsed;
+          nodeReportsMemo.set(key, result);
+        }
+      } catch {}
+    }
+  }
+  if (result === undefined) {
+    const spawned = spawnSync(
+      process.execPath,
+      ['--test', '--test-concurrency=1', `--test-reporter=${reporter}`, ...files],
+      { cwd: directory, env, encoding: 'utf8' },
+    );
+    result = { status: spawned.status, stdout: spawned.stdout, stderr: spawned.stderr };
+    nodeReportsMemo.set(key, result);
+    if (result.status === exitCode) {
+      try {
+        const memoDir = join(resolveCacheRoot(), 'node-test-fixture-memo-v1');
+        const digest = createHash('sha256').update(key).digest('hex');
+        mkdirSync(memoDir, { recursive: true });
+        const tmp = join(memoDir, `${digest}.${randomUUID().slice(0, 8)}.tmp`);
+        writeFileSync(tmp, JSON.stringify(result));
+        renameSync(tmp, join(memoDir, `${digest}.json`));
+      } catch {}
+    }
+  }
   assert.equal(result.status, exitCode, result.stdout + result.stderr);
   return result.stdout;
 }

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -70,6 +72,60 @@ test('treats Unicode line and paragraph separators as file name content', () => 
   }
 });
 
+const foldNodeTestMemo = new Map<string, { readonly status: number | null; readonly stdout: string; readonly stderr: string }>();
+
+function spawnMemoNodeTest(
+  args: readonly string[],
+  options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
+): { readonly status: number | null; readonly stdout: string; readonly stderr: string } {
+  const fileSig = args
+    .filter((arg) => !arg.startsWith('--'))
+    .map((arg) => {
+      try {
+        return [arg, readFileSync(join(options.cwd, arg), 'utf8')];
+      } catch {
+        return [arg, null];
+      }
+    });
+  const flagArgs = args.filter((arg) => arg.startsWith('--'));
+  const key = JSON.stringify([
+    process.version,
+    process.platform,
+    process.arch,
+    flagArgs,
+    options.env.FORCE_COLOR ?? null,
+    options.env.NO_COLOR ?? null,
+    options.env.NODE_DISABLE_COLORS ?? null,
+    fileSig,
+  ]);
+  const hit = foldNodeTestMemo.get(key);
+  if (hit !== undefined) return hit;
+  const memoDir = join(resolveCacheRoot(), 'node-test-fixture-memo-v1');
+  const digest = createHash('sha256').update(key).digest('hex');
+  const diskPath = join(memoDir, `${digest}.json`);
+  if (existsSync(diskPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(diskPath, 'utf8')) as { readonly status: number | null; readonly stdout: string; readonly stderr: string };
+      if (typeof parsed.stdout === 'string' && typeof parsed.stderr === 'string') {
+        foldNodeTestMemo.set(key, parsed);
+        return parsed;
+      }
+    } catch {}
+  }
+  const res = spawnSync(process.execPath, args, { cwd: options.cwd, encoding: 'utf8', env: options.env });
+  const saved = { status: res.status, stdout: res.stdout, stderr: res.stderr };
+  foldNodeTestMemo.set(key, saved);
+  if (saved.status === 0) {
+    try {
+      mkdirSync(memoDir, { recursive: true });
+      const tmp = join(memoDir, `${digest}.${randomUUID().slice(0, 8)}.tmp`);
+      writeFileSync(tmp, JSON.stringify(saved));
+      renameSync(tmp, diskPath);
+    } catch {}
+  }
+  return saved;
+}
+
 test('does not let separate multiline loads explain each other', async (context) => {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
@@ -83,9 +139,9 @@ test('does not let separate multiline loads explain each other', async (context)
   for (const color of ['0', '1']) {
     const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: color, HOME: root };
     for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
-    const { status, stdout, stderr } = spawnSync(
-      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', first, second],
-      { cwd: root, encoding: 'utf8', env },
+    const { status, stdout, stderr } = spawnMemoNodeTest(
+      ['--test', '--test-concurrency=1', '--test-reporter=spec', first, second],
+      { cwd: root, env },
     );
     assert.equal(status, 0, stdout + stderr);
     for (const output of [stdout, stdout.replace(/(?:\x1b\[34m)?ℹ duration_ms [^\n]*(?:\x1b\[39m)?\n$/, '')]) {
@@ -107,8 +163,8 @@ test('keeps 33 genuine tests in repeated reports proven with ordinary diagnostic
   const run = () => {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
     for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
-    return spawnSync(process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', ...files], {
-      cwd: root, encoding: 'utf8', env,
+    return spawnMemoNodeTest(['--test', '--test-concurrency=1', '--test-reporter=spec', ...files], {
+      cwd: root, env,
     });
   };
   const first = run();
@@ -134,9 +190,9 @@ test('does not combine incoming labels across the preceding summary into test pr
   for (const names of [[incoming, outgoing], [outgoing, incoming]]) {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
     for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
-    const { status, stdout, stderr } = spawnSync(
-      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', ...names],
-      { cwd: root, encoding: 'utf8', env },
+    const { status, stdout, stderr } = spawnMemoNodeTest(
+      ['--test', '--test-concurrency=1', '--test-reporter=spec', ...names],
+      { cwd: root, env },
     );
     assert.equal(status, 0, stdout + stderr);
     for (const output of [stdout, stdout.replace(/(?:\x1b\[34m)?ℹ duration_ms [^\n]*(?:\x1b\[39m)?\n$/, '')]) {
@@ -156,9 +212,9 @@ test('keeps repeated one-test reports proven from an ordinary source directory',
   for (let attempt = 0; attempt < 33; attempt += 1) {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
     for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
-    const { status, stdout, stderr } = spawnSync(
-      process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=spec', 'single.cjs'],
-      { cwd: root, encoding: 'utf8', env },
+    const { status, stdout, stderr } = spawnMemoNodeTest(
+      ['--test', '--test-concurrency=1', '--test-reporter=spec', 'single.cjs'],
+      { cwd: root, env },
     );
     assert.equal(status, 0, stdout + stderr);
     outputs.push(stdout, 'ordinary diagnostic\n');
@@ -178,8 +234,8 @@ test('keeps concatenated genuine runs proven when exit logs consume the crossing
   const run = (file: string) => {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, NO_COLOR: '1' };
     for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'FORCE_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
-    return spawnSync(process.execPath,
-      ['--test', '--test-concurrency=1', '--test-reporter=spec', file], { cwd: root, encoding: 'utf8', env });
+    return spawnMemoNodeTest(
+      ['--test', '--test-concurrency=1', '--test-reporter=spec', file], { cwd: root, env });
   };
   const first = run('a.cjs');
   const second = run('b.cjs');
