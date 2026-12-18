@@ -103,6 +103,8 @@ import { appendTaskException } from './core/work-exception.js';
 import { matchesRejectedChange } from './core/review-rejection.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { recordScopeReview, scopeReviewApplies } from './core/scope-review-record.js';
+import { makeScopeDecision, scopeTargetKey } from './core/scope-decision.js';
+import type { ScopeDecision } from './core/scope-decision.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { ambientEnv, withAmbientEnv } from './core/signing-env.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
@@ -115,7 +117,7 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
-  verifierKickoff, workArtifactsDir, gateScopeReview, withScopeReview } from './core/work.js';
+  verifierKickoff, workArtifactsDir, gateScopeReview, scopeTargetForReview, validateReviewScope, withScopeReview } from './core/work.js';
 import type { GateOutcome, WorkVerdictInput } from './core/work.js';
 import { readObservationFile } from './core/observation-file.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
@@ -366,7 +368,7 @@ const commands = {
     usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--harness <id>] [--model <full-id>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>] [--harness <id> --model <full-id>]\n'
-      + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>]\n'
+      + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>] [--scope-target <key> --scope-decision <approve|split> --scope-reason <text>]\n'
       + '       svega task approve-exception <id> --finding <id> --by <id> --reason <text> --proof <text> --expires-at <UTC>\n'
       + '       svega task check-merge <id> [--stacked] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task merge <id> [--auto-merge] [--risk-auto] [--trunk <ref>]\n'
@@ -382,6 +384,7 @@ const commands = {
       base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
       finding: option, proof: option, 'expires-at': option,
+      'scope-target': option, 'scope-decision': option, 'scope-reason': option,
       stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, reason: option, note: option,
     },
     summary: 'Track a bug fix or change from creation through review and merge.',
@@ -4424,7 +4427,19 @@ async function projectScopeReviewKickoff(
     maxDiffLines: record.maxDiffLines,
   });
   if (scopeReview.action !== 'needs-ai-scope-review') return undefined;
-  return `${kickoff}\n\nScope review advisory (diff exceeded ${record.maxDiffLines} lines):\n\n${scopeReview.prompt}`;
+  const target = scopeTargetForReview(item);
+  if (target === undefined) return undefined;
+  const key = scopeTargetKey(target);
+  const displayId = formatTaskDisplayId(item.id);
+  const approval = `svega task record-review ${displayId} --pass-with-notes --by <your-id> --evidence "<what you ran and observed>" --scope-target ${key} --scope-decision approve --scope-reason "<why this is one coherent change>"`;
+  const split = `svega task record-review ${displayId} --fail --by <your-id> --evidence "<what you ran and observed>" --summary "<what should be split>" --scope-target ${key} --scope-decision split --scope-reason "<suggested responsibility split>"`;
+  return `${kickoff}\n\nScope review advisory (diff exceeded ${record.maxDiffLines} lines):\n\n${scopeReview.prompt}\n\nUse the current target key below. A review without valid scope evidence records no verdict. Include commands run and observed results as evidence.\nApprove: ${approval}\nSplit: ${split}`;
+}
+
+function scopeReviewCommand(item: WorkItem): string | undefined {
+  const target = scopeTargetForReview(item);
+  if (target === undefined) return undefined;
+  return `svega task record-review ${formatTaskDisplayId(item.id)} --pass-with-notes --by <reviewer-id> --evidence "<observed result>" --scope-target ${scopeTargetKey(target)} --scope-decision approve --scope-reason "<why this is one coherent change>"`;
 }
 
 function scopeReviewHold(action: WorkNext): WorkNext {
@@ -4709,10 +4724,13 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       const reminder = 'Check the exception yourself and never pass on the approval alone. Its signer cannot review this task.';
       const reviewerKickoff = excepted ? `${baseKickoff}\n${reminder}` : baseKickoff;
       const advisory = scopeReview?.action === 'needs-ai-scope-review' ? scopeReview : undefined;
+      const scopedKickoff = advisory === undefined ? undefined : await projectScopeReviewKickoff(updated, reviewerKickoff);
       const kickoff = advisory === undefined
         ? reviewerKickoff
-        : `${reviewerKickoff}\n\nScope review advisory (diff exceeded ${maxDiffLines} lines):\n\n${advisory.prompt}`;
-      const nextLine = `svega task record-review ${displayId} --pass --by <reviewer-id> --evidence "<observed result>"`;
+        : scopedKickoff ?? `${baseKickoff.split('\n')[0] ?? ''}\nScope review evidence is inconsistent. No review verdict can be recorded. Rerun svega task run-checks ${displayId}.`;
+      const nextLine = advisory === undefined
+        ? `svega task record-review ${displayId} --pass --by <reviewer-id> --evidence "<observed result>"`
+        : (scopedKickoff === undefined ? undefined : scopeReviewCommand(updated)) ?? `svega task run-checks ${displayId}`;
       const text = [
         `${formatTaskLabel(updated)} · Checks passed${excepted ? ' with an exception' : ''} (${updated.gate.summary})`,
         '',
@@ -4764,6 +4782,7 @@ function taskVerdictTransitionInput({
   summary,
   deltaFingerprint,
   positive,
+  scopeDecision,
 }: {
   readonly decision: 'pass' | 'pass-notes' | 'fail';
   readonly verifierId: string;
@@ -4775,9 +4794,11 @@ function taskVerdictTransitionInput({
     readonly patchId: string;
     readonly recordedAt: string;
   };
+  readonly scopeDecision: ScopeDecision | undefined;
 }): WorkVerdictInput {
-  if (decision === 'fail') return { decision, verifierId, summary, deltaFingerprint };
-  return { decision, ...positive, verifierId, deltaFingerprint };
+  const scoped = scopeDecision === undefined ? {} : { scopeDecision };
+  if (decision === 'fail') return { decision, verifierId, summary, deltaFingerprint, ...scoped };
+  return { decision, ...positive, verifierId, deltaFingerprint, ...scoped };
 }
 
 async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
@@ -4809,6 +4830,22 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   }
   if (verifierId.trim() === item.ownerId.trim()) {
     throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
+  }
+
+  const scopeTarget = args.value('scope-target');
+  const scopeDecisionName = args.value('scope-decision');
+  const scopeReason = args.value('scope-reason');
+  const scopeOptionCount = [scopeTarget, scopeDecisionName, scopeReason].filter((value) => value !== undefined).length;
+  let scopeDecision: ScopeDecision | undefined;
+  if (scopeOptionCount > 0) {
+    if (scopeOptionCount !== 3) throw new Error('Use --scope-target, --scope-decision, and --scope-reason together.');
+    const target = scopeTargetForReview(item);
+    if (target === undefined) throw new Error('This task has no current over-budget scope target.');
+    if (scopeTarget !== scopeTargetKey(target)) throw new Error('Scope target is stale or does not match this task and attempt.');
+    scopeDecision = makeScopeDecision(target, scopeTarget, verifierId, scopeDecisionName ?? '', scopeReason ?? '');
+  }
+  if (!validateReviewScope(item, { decision, verifierId, ...(scopeDecision === undefined ? {} : { scopeDecision }) })) {
+    throw new Error('A current over-budget scope review requires --scope-target, a matching --scope-decision, and a substantive --scope-reason. Approval requires approve; rejection requires split.');
   }
 
   const worktreeRoot = await realpath(item.binding.worktreeRoot);
@@ -4893,6 +4930,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
           patchId: input.patchId,
           recordedAt: now,
         },
+        scopeDecision,
       }), now);
 
       let record: VerdictRecord;
@@ -4921,6 +4959,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
           patchId: record.patchId,
           recordedAt: record.recordedAt,
         },
+        scopeDecision,
       }), now);
       return {
         store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
@@ -4931,7 +4970,8 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     if (writtenRecord === undefined) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     const decisionFlag = decision === 'pass-notes' ? '--pass-with-notes' : `--${decision}`;
-    const rerun = `svega task record-review ${displayId} ${decisionFlag} --by ${verifierId} ${liveEvidence.map((e) => `--evidence ${quoteShellArg(e)}`).join(' ')}`;
+    const scopeArgs = scopeDecision === undefined ? '' : ` --scope-target ${quoteShellArg(scopeTargetKey(scopeDecision.target))} --scope-decision ${quoteShellArg(scopeDecision.decision)} --scope-reason ${quoteShellArg(scopeDecision.reason)}`;
+    const rerun = `svega task record-review ${displayId} ${decisionFlag} --by ${quoteShellArg(verifierId)} ${liveEvidence.map((e) => `--evidence ${quoteShellArg(e)}`).join(' ')}${scopeArgs}`;
     throw new Error(`Review recorded in ledger (${writtenRecord.prRef}), but task store update failed: ${detail}. Re-run: ${rerun}`);
   }
   const { item: updated, record } = outcome;
@@ -5528,7 +5568,8 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
     if (item.stage === 'checks-passed' && action.actor === 'verifier' && Object.hasOwn(item.gate, 'scopeReview')) {
       try {
         const kickoff = await projectScopeReviewKickoff(item, action.kickoff ?? '');
-        action = kickoff === undefined ? scopeReviewHold(action) : { ...action, kickoff };
+        const command = scopeReviewCommand(item);
+        action = kickoff === undefined || command === undefined ? scopeReviewHold(action) : { ...action, kickoff, command };
       } catch {
         action = scopeReviewHold(action);
       }
@@ -7779,14 +7820,19 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
       delete options.input;
     }
-    const singleUse = canonical === 'job-run' ? { owners: ['run'], names: ['parallel', 'max-diff-lines'] }
-      : canonical === 'task' ? { owners: ['add', 'run-checks', 'gate'], names: ['model', 'harness'] } : undefined;
-    if (singleUse !== undefined) {
+    const singleUse = canonical === 'job-run' ? [{ owners: ['run'], names: ['parallel', 'max-diff-lines'] }]
+      : canonical === 'task' ? [
+          { owners: ['add', 'run-checks', 'gate'], names: ['model', 'harness'] },
+          { owners: ['record-review', 'verdict'], names: ['scope-target', 'scope-decision', 'scope-reason'] },
+        ] : [];
+    if (singleUse.length > 0) {
       const { positionals: [action = 'run'], tokens } = parseArgs({ args: parsed.options, options, strict: false, tokens: true });
-      for (const name of singleUse.names) {
-        if (!singleUse.owners.includes(action)) delete options[name];
-        else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
-          throw new Error(`--${name} may be given only once`);
+      for (const { owners, names } of singleUse) {
+        for (const name of names) {
+          if (!owners.includes(action)) delete options[name];
+          else if (tokens.filter((token) => token.kind === 'option' && token.name === name).length > 1) {
+            throw new Error(`--${name} may be given only once`);
+          }
         }
       }
     }
