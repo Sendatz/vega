@@ -16,7 +16,7 @@ import { issueReviewedCandidate, type FeaturePatch, type IssueRequest } from './
 type ReviewedReload = (input: Omit<IssueRequest, 'caller'>, loadPatch: (
   record: VerdictRecord,
 ) => Promise<FeaturePatch & { readonly protectedPaths: ResolvedPolicySet['protectedPaths'] }>) => Promise<
-  VerifiedCandidateResult & { readonly risk: LandingRiskVerdict; readonly eligible: boolean }
+  VerifiedCandidateResult & { readonly risk: LandingRiskVerdict; readonly eligible: boolean; readonly confirmationDigest: string }
 >;
 
 async function reviewedCandidateChecker(): Promise<ReviewedReload> {
@@ -223,6 +223,22 @@ test('reloads signed reviewed evidence into a low-risk decision without another 
   assert.equal(result.risk.tier, 'low');
   assert.equal(result.eligible, true, result.reasons.join('\n'));
   assert.deepEqual(result.reasons, []);
+  assert.match(result.confirmationDigest, /^[a-f0-9]{64}$/);
+  const repeated = await checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')),
+    async (selected) => ({ ...(await patchFor(options, selected)), protectedPaths: [] }));
+  assert.equal(repeated.valid, true);
+  assert.equal(repeated.eligible, true);
+  assert.equal(repeated.confirmationDigest, result.confirmationDigest);
+  const changedReviewDraft = { ...record, summary: 'Different reviewed candidate' };
+  const changedReviewDigest = computeVerdictReceiptDigest(changedReviewDraft);
+  const changedReview = { ...changedReviewDraft, receiptDigest: changedReviewDigest,
+    signature: signReceiptDigest(changedReviewDigest, signingKey) };
+  const changedInput = { ...input, records: [changedReview], items: [workItem(options.repoRoot, changedReview)] };
+  const changed = await checkReviewedCandidate(reloadRequest(changedInput, join(value.parent, 'holds')),
+    async (selected) => ({ ...(await patchFor(options, selected)), protectedPaths: [] }));
+  assert.equal(changed.valid, true, changed.reasons.join('\n'));
+  assert.equal(changed.eligible, true, changed.reasons.join('\n'));
+  assert.notEqual(changed.confirmationDigest, result.confirmationDigest);
   assert.equal((await spawns(value.spawnLog)).length, beforeReload.length);
   assert.equal((await spawns(value.spawnLog)).length, 1);
 

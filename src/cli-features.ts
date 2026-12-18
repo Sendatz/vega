@@ -7,6 +7,7 @@ import { verifierCredentials } from './cli-feature-reviewer.js';
 import { unattendedDeployment, unattendedDigest } from './cli-feature-settings.js';
 import { readAutomationHoldSnapshot } from './core/automation-hold.js';
 import { recoveryPolicyDigest } from './core/recovery-policy.js';
+import { computeConfigHash } from './core/trust.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import type { ResolvedPolicySet, VerdictRecord } from './types.js';
 import { testedTreeChanged } from './runners/feature-tree-state.js';
@@ -57,6 +58,7 @@ export async function checkReviewedCandidate(
 ): Promise<VerifiedCandidateResult & {
   readonly risk: Awaited<ReturnType<typeof assessPatchRisk>>;
   readonly eligible: boolean;
+  readonly confirmationDigest: string;
 }> {
   const record = candidateVerdict(input.records, input.items, input.prNumber, input.headSha);
   if (record === undefined) throw new Error('No unambiguous current review candidate exists.');
@@ -74,5 +76,17 @@ export async function checkReviewedCandidate(
     snapshot.resolved,
   );
   if (policyDigest !== prepared.options.policyDigest) throw new Error('Automation hold state changed; recheck is required.');
-  return { ...verification, risk, eligible: decision.eligible, reasons: [...verification.reasons, ...decision.reasons] };
+  const confirmationDigest = computeConfigHash({
+    prNumber: input.prNumber,
+    baseSha: prepared.options.baseSha,
+    headSha: prepared.options.headSha,
+    trunkSha: prepared.options.trunkSha,
+    candidateTreeSha: verification.candidateTreeSha,
+    policyDigest: prepared.options.policyDigest,
+    ownerId: prepared.options.ownerId,
+    verifierId: prepared.options.verifierId,
+    review: record,
+  });
+  return { ...verification, risk, eligible: decision.eligible, confirmationDigest,
+    reasons: [...verification.reasons, ...decision.reasons] };
 }
