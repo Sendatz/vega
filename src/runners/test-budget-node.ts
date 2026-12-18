@@ -30,6 +30,7 @@ export interface ObservedNodeTestInput {
   readonly env: NodeJS.ProcessEnv;
   readonly plan: TestBudgetPlan;
   readonly timeoutMs?: number;
+  readonly concurrency?: number;
 }
 
 export interface ObservedNodeTestOutcome {
@@ -52,6 +53,7 @@ export interface ObservedNodeTreeInput {
   readonly budget: ModeBudget;
   readonly baselineMode?: boolean;
   readonly timeoutMs?: number;
+  readonly concurrency?: number;
 }
 
 export interface ObservedNodeTreeResult {
@@ -533,7 +535,20 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
   const preloadUrl = pathToFileURL(preloadPath).href;
 
   const nonce = randomBytes(16).toString('hex');
-  const concurrency = Math.max(1, Math.min(availableParallelism(), 8, plannedUnits.length));
+  const requestedConcurrency = input.concurrency !== undefined && Number.isSafeInteger(input.concurrency) && input.concurrency >= 1
+    ? input.concurrency
+    : Math.min(availableParallelism(), 8);
+  const concurrency = Math.max(1, Math.min(requestedConcurrency, plannedUnits.length));
+
+  const scheduleOrder = [...plannedUnits.keys()].sort((leftIdx, rightIdx) => {
+    const leftUnit = plannedUnits[leftIdx];
+    const rightUnit = plannedUnits[rightIdx];
+    const byteDiff = (rightUnit?.sourceBytes ?? 0) - (leftUnit?.sourceBytes ?? 0);
+    if (byteDiff !== 0) return byteDiff;
+    const leftPath = leftUnit?.path ?? '';
+    const rightPath = rightUnit?.path ?? '';
+    return leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0;
+  });
 
   interface UnitRunArtifact {
     readonly unit: TestUnitInventoryEntry;
@@ -549,8 +564,10 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
   const artifacts = new Array<UnitRunArtifact>(plannedUnits.length);
   let cursor = 0;
   await Promise.all(Array.from({ length: concurrency }, async () => {
-    while (cursor < plannedUnits.length) {
-      const idx = cursor++;
+    while (cursor < scheduleOrder.length) {
+      const orderSlot = cursor++;
+      const idx = scheduleOrder[orderSlot];
+      if (idx === undefined) continue;
       const unit = plannedUnits[idx];
       if (unit === undefined) continue;
       const preloadLogPath = join(budgetDir, `unit-${idx}.preload.jsonl`);
@@ -826,6 +843,7 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
     mode: plan.mode,
     budget: plan.budget,
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    ...(input.concurrency === undefined ? {} : { concurrency: input.concurrency }),
   });
 
   if (observed.plannedUnits.length === 0) {
@@ -913,7 +931,7 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
   const decision = compareBudgetObservations({
     mode: plan.mode,
     budget: plan.budget,
-    scope: isPartialSelection ? 'affected' : 'review',
+    scope: plan.scopeOverride ?? (isPartialSelection ? 'affected' : 'review'),
     baseInventory: effectiveBaseInventory,
     headInventory: observed.inventory,
     baseObservation: baseWithZeroDefaults,

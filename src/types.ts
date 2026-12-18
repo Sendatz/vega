@@ -263,6 +263,18 @@ export interface TestBudgetPlan {
   readonly budget: ModeBudget;
   readonly explicit: boolean;
   readonly baseSha?: string;
+  readonly scopeOverride?: 'affected' | 'review';
+}
+
+export interface TestImpactSelection {
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly changedFiles: readonly string[];
+  readonly mode: 'empty' | 'subset' | 'widened-full';
+  readonly selectedUnits: readonly string[];
+  readonly totalUnits: number;
+  readonly widenedReason?: string;
+  readonly reasons: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface TestBudgetFirstEffect {
@@ -737,6 +749,7 @@ export interface TestRunOptions {
   readonly worktreeRoot: string;
   readonly mode: TestRunMode;
   readonly file?: string;
+  readonly files?: readonly string[];
   readonly isolated?: boolean;
   readonly cacheRoot?: string;
   readonly packageManager?: PackageManager;
@@ -744,6 +757,7 @@ export interface TestRunOptions {
   readonly packDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly budgetPlan?: TestBudgetPlan;
+  readonly impact?: TestImpactSelection;
 }
 
 export interface TestRunResult {
@@ -752,6 +766,7 @@ export interface TestRunResult {
   readonly status: 'pass' | 'fail' | 'error';
   readonly execution?: TestExecutionEvidence;
   readonly budget?: TestBudgetRunReport;
+  readonly impact?: TestImpactSelection;
   readonly exitCode: number;
   readonly durationMs: number;
   readonly command: string;
