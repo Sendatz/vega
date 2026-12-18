@@ -90,6 +90,8 @@ import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, dete
 import { nextActionAfterImpact } from './core/next-hold.js';
 import { planNextRound } from './core/next-plan.js';
 import { classifyTaskModel, requireTaskIdentity } from './core/task-model.js';
+import { parseUniqueObservationJson } from './core/observation-json.js';
+import { reconcileWorkerIdentity, type WorkerIdentity } from './core/worker-identity.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
@@ -338,6 +340,7 @@ const commands = {
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
+      + '       svega task check-worker <task-id> <worker-id> <observation-file>\n'
       + '       svega task plan-next --json\n'
       + '       svega task plan-waves --tasks <file|->',
     options: {
@@ -4986,9 +4989,34 @@ async function workPlanNext(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function workCheckWorker(args: Invocation): Promise<number> {
+  const [, taskId, workerId, file, ...extra] = args.positionals;
+  if (taskId === undefined || workerId === undefined || file === undefined || extra.length > 0 || args.commandArgs.length > 0) {
+    throw new Error('task check-worker takes exactly three operands: <task-id> <worker-id> <observation-file>');
+  }
+  const { tokens } = parseArgs({ args: [...args.optionTokens], options: globalOptions, allowPositionals: true, tokens: true });
+  const names = tokens.flatMap((token) => token.kind === 'option' ? [token.name] : []);
+  const repeatedName = names.find((name, index) => names.indexOf(name) !== index);
+  if (repeatedName !== undefined) throw new Error(`--${repeatedName} may be given only once`);
+  const { storePath } = await workState(args);
+  const { model, harness, binding } = findWorkItemOrThrow(await loadWorkStore(storePath), taskId);
+  const raw = await readFile(resolve(args.cwd, file), 'utf8').catch(() => {
+    throw new Error('Could not read the observation file.');
+  });
+  const observation = parseUniqueObservationJson(raw);
+  if (!observation.ok) throw new Error('The observation file must be JSON with unique keys and exact numbers.');
+  const identity: WorkerIdentity = model === undefined || harness === undefined || !isAgentHarness(harness)
+    ? { kind: 'unverified', reason: 'request' }
+    : reconcileWorkerIdentity({ harness, model, workerId, worktree: binding.worktreeRoot }, observation.value);
+  args.print(identity, identity.kind === 'matched'
+    ? `matched: ${identity.model} (${identity.harness})`
+    : `unverified: ${identity.reason}`);
+  return identity.kind === 'matched' ? 0 : 1;
+}
+
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next' | 'check-worker'>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -5005,13 +5033,15 @@ async function work(args: Invocation): Promise<number> {
     next: 'next',
     'plan-waves': 'plan-waves',
     'plan-next': 'plan-next',
+    'check-worker': 'check-worker',
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
   if (action === 'plan-next') return workPlanNext(args);
+  if (action === 'check-worker') return workCheckWorker(args);
   const state = await workState(args);
   switch (action) {
     case 'add': return workAdd(args, state);
