@@ -45,12 +45,14 @@ import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from '.
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from './core/landing.js';
 import { blockingGateDisplayIds } from './core/gate-admission.js';
+import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { parseWaveTasks } from './cli-wave-tasks.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
 import type { ResolvedPullRequest } from './core/landing-guard.js';
 import { readPrRequiredCi } from './core/pr-required-ci.js';
+import type { RequiredCiVerdict } from './core/required-ci.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { discoverModelCatalog, matchCoveredPaths } from './core/model-catalog.js';
 import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, formatMorningDigestText,
@@ -3542,6 +3544,37 @@ function readWorkPrRequiredCi(repoRoot: string, prNumber: number, headSha: strin
   return readPrRequiredCi({ repoRoot, prNumber, headSha, trunkSha, executor: makeGhExecutor(env) });
 }
 
+type LandingPreview = Awaited<ReturnType<typeof evaluateTrunkImpact>>;
+type HeldLandingPreview = Omit<LandingPreview, 'action'> & { readonly action: 'hold-required-ci' };
+
+async function previewMergeWithRequiredCi(
+  repoRoot: string,
+  prNumber: number,
+  impact: LandingPreview,
+  env: NodeJS.ProcessEnv,
+): Promise<{ readonly impact: LandingPreview | HeldLandingPreview; readonly hold?: MergeHold }> {
+  if (impact.action !== 'merge') return { impact };
+
+  const refs = impact.evaluatedRefs;
+  const requiredCi: RequiredCiVerdict = refs === undefined
+    ? { status: 'runs-unreadable', reason: 'Required CI refs are unavailable.' }
+    : await readWorkPrRequiredCi(repoRoot, prNumber, refs.head, refs.trunk, env);
+  const hold = mergeHold(requiredCi, impact.action);
+  return hold === undefined
+    ? { impact }
+    : { impact: { ...impact, action: 'hold-required-ci' }, hold };
+}
+
+function mergeHoldMessage(hold: MergeHold): string {
+  switch (hold.kind) {
+    case 'ci-unreadable': return `required CI data is unreadable: ${hold.reason}`;
+    case 'ci-failed': return `required checks failed: ${hold.checks.join(', ')}`;
+    case 'ci-pending': return `required checks are pending: ${hold.checks.join(', ')}`;
+    case 'ci-unconfirmed': return `required checks are unconfirmed: ${hold.checks.join(', ')}`;
+    case 'impact-unresolved': return `landing impact is unresolved: ${hold.impact}`;
+  }
+}
+
 function scopedInvocation(args: Invocation, overrides: Readonly<Record<string, string | undefined>>): Invocation {
   return {
     ...args,
@@ -4675,6 +4708,16 @@ async function workLand(
     const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
     const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
     const riskBlocked = riskAutoOnly && riskVerdict.decision !== 'auto-merge';
+    if (!riskBlocked && mode === 'full' && impact.action === 'merge') {
+      const preview = await previewMergeWithRequiredCi(worktreeRoot, prNumber, impact, args.env);
+      if (preview.hold !== undefined) {
+        const nextLine = `${mergeHoldMessage(preview.hold)}; then run svega task check-merge ${displayId}`;
+        const report = formatLandingReportText(impact).replace(/^Trunk impact: merge$/m, 'Trunk impact: hold-required-ci');
+        args.print({ item, prNumber, impact: preview.impact, risk: riskVerdict, hold: preview.hold, next: nextLine },
+          `${report}\nRisk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}\nRequired CI: ${mergeHoldMessage(preview.hold)}\nnext: ${nextLine}`);
+        return 1;
+      }
+    }
     const nextLine = riskBlocked
       ? `request human review of PR #${prNumber} before merging ${displayId}`
       : mode === 'stack' && impact.action === 'merge'

@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -54,12 +55,27 @@ const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
 const branch = fs.readFileSync(${JSON.stringify(join(root, 'branch'))}, 'utf8').trim();
 const head = git('rev-parse', 'refs/heads/' + branch);
 const trunk = git('rev-parse', 'refs/remotes/origin/main');
-if (args[0] === 'repo') {
-  process.stdout.write(JSON.stringify({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo' }));
-} else if (args[1] === 'view') {
-  process.stdout.write(JSON.stringify({ number: 42, state: 'OPEN', baseRefName: 'main', baseRefOid: trunk, headRefOid: head,
-    mergedAt: null, mergeCommit: null, statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }));
-} else { process.exit(1); }
+const respond = (value) => { process.stdout.write(JSON.stringify(value)); process.exit(0); };
+const is = (...expected) => args.length === expected.length && expected.every((value, index) => args[index] === value);
+if (args[0] === 'api' && args.at(-2) === '--hostname' && args.at(-1) === 'github.com') {
+  const requiredCiFixture = (${requiredCiFixture.toString()});
+  const response = requiredCiFixture(args, { repo: 'lab/repo', branch: 'main', head, trunk });
+  if (response !== undefined) respond(response);
+}
+if (is('repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url')) {
+  respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo', url: 'https://github.com/lab/repo' });
+}
+if (is('pr', 'view', branch, '--json', 'number,state,headRefOid')) {
+  respond({ number: 42, state: 'OPEN', headRefOid: head });
+}
+if (is('pr', 'view', branch, '--json', 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
+  respond({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null,
+    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
+}
+if (is('pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid')) {
+  respond({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
+}
+process.exit(1);
 `;
 }
 
