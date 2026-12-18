@@ -1399,7 +1399,7 @@ export interface HarnessStatus {
 }
 
 export interface DoctorCheck {
-  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs' | 'models' | 'upgrade' | 'tsconfig-strictness' | 'repo-hygiene';
+  readonly id: 'baseline' | 'harnesses' | 'orchestrators' | 'locks' | 'trust' | 'pstack' | 'packs' | 'models' | 'upgrade' | 'tsconfig-strictness' | 'repo-hygiene' | 'feature-coverage';
   readonly status: 'ok' | 'warn' | 'error';
   readonly message: string;
   readonly details?: unknown;
