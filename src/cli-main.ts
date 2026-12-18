@@ -127,7 +127,7 @@ import { loadDispatch, updateDispatch } from './core/dispatch-store.js';
 import { parseDispatchAction } from './core/dispatch-state.js';
 import { verifyDispatchTarget } from './core/dispatch-target.js';
 import { observeTaskPool } from './runners/work-observation-pool.js';
-import { ratchetAssertionSites } from './runners/ts-assertion-ratchet.js';
+import { ratchetAssertionSites, ratchetStrictAssertionSites } from './runners/ts-assertion-ratchet.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
 import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
@@ -2641,6 +2641,11 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
       && output.error === undefined && output.skip === undefined) {
       const diff = files.length ? await computeChangedScope(repo.root, profile.baseSha) : scope;
       return ratchetAssertionSites({ ...output, findings }, repo.root, diff);
+    }
+    if (output === typescriptPolicy && !full && output.mode === 'diff-lines'
+      && output.error === undefined && output.skip === undefined) {
+      return ratchetStrictAssertionSites({ ...output, findings }, repo.root, scope,
+        async () => files.length ? computeChangedScope(repo.root, profile.baseSha) : scope);
     }
     if (!full || files.length) return applyRatchet({ ...output, findings }, scope, checkBaseline({ ...output, findings }, baseline));
     const allPaths = [...new Set([...scope.changedFiles, ...findings.map(({ file }) => file)])];
