@@ -7473,7 +7473,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare' && action !== 'identities' && action !== 'executions';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare' && action !== 'identities' && action !== 'executions' && action !== 'record-execution';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
