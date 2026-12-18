@@ -81,7 +81,23 @@ function getSharedNextReqCiGhShim(): string {
 set -eu
 PATH="/usr/bin:/bin:\${PATH-}"
 dir="\${0%/*}"
-awk '
+emit_file() {
+  IFS= read -r _out < "$1" || [ -n "$_out" ]
+  printf '%s' "$_out"
+}
+nl='
+'
+tb='	'
+simple_json=1
+for _a in "$@"; do
+  case "$_a" in *\\"*|*\\\\*|*"$nl"*|*"$tb"*) simple_json=0; break ;; esac
+done
+if [ "$simple_json" = 1 ]; then
+  _row='['; _sep=''
+  for _a in "$@"; do _row="$_row$_sep\\"$_a\\""; _sep=','; done
+  printf '%s]\\n' "$_row" >> "$dir/calls.jsonl"
+else
+  awk '
 function esc(s) {
   gsub(/\\\\/, "\\\\\\\\", s); gsub(/"/, "\\\\\\"", s); gsub(/\\r/, "\\\\r", s); gsub(/\\n/, "\\\\n", s); gsub(/\\t/, "\\\\t", s);
   return "\\"" s "\\"";
@@ -92,8 +108,9 @@ BEGIN {
   printf "]\\n"
   exit 0
 }' "$@" >> "$dir/calls.jsonl"
+fi
 if [ "\${1-}" = repo ] && [ "\${2-}" = view ]; then
-  cat "$dir/repo.out"
+  emit_file "$dir/repo.out"
   exit 0
 fi
 if [ "\${1-}" = pr ] && [ "\${2-}" = view ]; then
@@ -103,23 +120,23 @@ if [ "\${1-}" = pr ] && [ "\${2-}" = view ]; then
   if [ -f "$dir/pr.unreadable" ]; then
     printf 'no pull requests found' >&2; exit 1
   fi
-  if [ "\${3-}" = 42 ]; then cat "$dir/pr42.out"; else cat "$dir/prBranch.out"; fi
+  if [ "\${3-}" = 42 ]; then emit_file "$dir/pr42.out"; else emit_file "$dir/prBranch.out"; fi
   exit 0
 fi
 if [ "\${1-}" = api ]; then
   shift
   req_key="\${1-}"
   if [ "$req_key" = graphql ]; then
-    cat "$dir/resp_graphql.out"
+    emit_file "$dir/resp_graphql.out"
     exit 0
   fi
   if [ "$req_key" = 'repos/org/repo/branches/main' ]; then
     if [ -f "$dir/branch.unreadable" ]; then printf 'branch unavailable' >&2; exit 1; fi
-    cat "$dir/resp_branch.out"
+    emit_file "$dir/resp_branch.out"
     exit 0
   fi
   if [ "$req_key" = 'repos/org/repo/rules/branches/main?per_page=100' ]; then
-    cat "$dir/resp_rules.out"
+    emit_file "$dir/resp_rules.out"
     exit 0
   fi
   printf 'null'

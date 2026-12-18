@@ -120,6 +120,13 @@ async function tryExecGitReadOnlyInProcess(cwd: string, callerArgs: readonly str
       const mb = await tryFindUniqueLooseMergeBase(cwd, args[1], args[2]);
       return mb !== undefined ? `${mb}\n` : undefined;
     }
+    if (
+      args.length === 4 && args[1] === '--all'
+      && args[2] !== undefined && args[3] !== undefined && !args[2].startsWith('-') && !args[3].startsWith('-')
+    ) {
+      const mb = await tryFindLinearLooseMergeBase(cwd, args[2], args[3]);
+      return mb !== undefined ? `${mb}\n` : undefined;
+    }
     if (args.length === 4 && args[1] === '--is-ancestor' && args[2] !== undefined && args[3] !== undefined) {
       const [anc, desc] = await Promise.all([
         tryResolveLooseCommit(cwd, args[2]),
@@ -144,6 +151,14 @@ async function tryExecGitReadOnlyInProcess(cwd: string, callerArgs: readonly str
     const files = await tryListWorktreeFilesFast(cwd, 'cached-and-others');
     if (files !== undefined) return files.length === 0 ? '' : `${files.join('\0')}\0`;
     return undefined;
+  }
+  if (
+    sub === 'ls-tree' && args.length === 5
+    && args[1] === '-r' && args[2] === '-z'
+    && (args[3] === '--full-tree' || args[3] === '--name-only')
+    && args[4] !== undefined && !args[4].startsWith('-')
+  ) {
+    return tryListLooseTreeRecursive(cwd, args[4], args[3] === '--name-only');
   }
   if (
     sub === 'for-each-ref' && args.length === 4
@@ -2581,4 +2596,137 @@ export async function tryDiffTreeSingleCommitFiles(
     return true;
   };
   return collect(rootTree, '') && paths.length <= 64 ? paths.sort() : undefined;
+}
+
+async function tryFindLinearLooseMergeBase(
+  worktreeRoot: string,
+  refA: string,
+  refB: string,
+): Promise<string | undefined> {
+  const [shaA, shaB] = await Promise.all([
+    tryResolveLooseCommit(worktreeRoot, refA),
+    tryResolveLooseCommit(worktreeRoot, refB),
+  ]);
+  if (typeof shaA !== 'string' || typeof shaB !== 'string') return undefined;
+  if (shaA === shaB) return shaA;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'info', 'grafts'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'shallow'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const ancestorsA = new Set<string>();
+  let curA: string | undefined = shaA;
+  while (curA !== undefined) {
+    if (ancestorsA.size >= 64) return undefined;
+    ancestorsA.add(curA);
+    if (curA === shaB) return shaB;
+    const parents = readLooseCommitParentsInDirs(objectsDirs, curA);
+    if (parents === undefined || parents.length > 1) return undefined;
+    curA = parents[0];
+  }
+  let curB: string | undefined = shaB;
+  let stepsB = 0;
+  while (curB !== undefined) {
+    if (ancestorsA.has(curB)) return curB;
+    stepsB += 1;
+    if (stepsB >= 64) return undefined;
+    const parents = readLooseCommitParentsInDirs(objectsDirs, curB);
+    if (parents === undefined || parents.length > 1) return undefined;
+    curB = parents[0];
+  }
+  return undefined;
+}
+
+async function tryListLooseTreeRecursive(
+  worktreeRoot: string,
+  refOrTree: string,
+  nameOnly: boolean,
+): Promise<string | undefined> {
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (!nameOnly && resolve(worktreeRoot) !== dirname(dirs.commonDir) && dirs.gitDir === dirs.commonDir) {
+    return undefined;
+  }
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  let treeOid: string | undefined;
+  const resolvedCommit = await tryResolveLooseCommit(worktreeRoot, refOrTree);
+  if (typeof resolvedCommit === 'string') {
+    treeOid = readLooseCommitTreeInDirs(objectsDirs, resolvedCommit);
+  } else if (/^[0-9a-f]{40}$/.test(refOrTree)) {
+    const raw = tryReadLooseObjectFromDirs(objectsDirs, refOrTree, 262_144);
+    if (raw !== undefined && raw.subarray(0, 5).toString('latin1') === 'tree ') {
+      treeOid = refOrTree;
+    }
+  }
+  if (treeOid === undefined) return undefined;
+  const out: string[] = [];
+  let visited = 0;
+  const walk = (oid: string, prefix: string): boolean => {
+    visited += 1;
+    if (visited > 128 || out.length > 128) return false;
+    const raw = tryReadLooseObjectFromDirs(objectsDirs, oid, 262_144);
+    if (raw === undefined) return false;
+    const nul = raw.indexOf(0);
+    if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return false;
+    let offset = nul + 1;
+    while (offset < raw.length) {
+      const sp = raw.indexOf(0x20, offset);
+      if (sp < 0) return false;
+      const entryNul = raw.indexOf(0x00, sp + 1);
+      if (entryNul < 0 || entryNul + 21 > raw.length) return false;
+      const rawMode = raw.subarray(offset, sp).toString('latin1');
+      if (rawMode === '160000') return false;
+      const mode = rawMode === '40000' || rawMode === '040000' ? '040000' : rawMode;
+      if (mode !== '040000' && mode !== '100644' && mode !== '100755' && mode !== '120000') return false;
+      const nameBytes = raw.subarray(sp + 1, entryNul);
+      for (const byte of nameBytes) {
+        if (byte < 0x20 || byte === 0x7f) return false;
+      }
+      const name = nameBytes.toString('utf8');
+      if (name.includes('\ufffd')) return false;
+      const childOid = raw.subarray(entryNul + 1, entryNul + 21).toString('hex');
+      offset = entryNul + 21;
+      const full = prefix === '' ? name : `${prefix}/${name}`;
+      if (mode === '040000') {
+        if (!walk(childOid, full)) return false;
+      } else {
+        out.push(nameOnly ? `${full}\0` : `${mode} blob ${childOid}\t${full}\0`);
+        if (out.length > 128) return false;
+      }
+    }
+    return true;
+  };
+  return walk(treeOid, '') && out.length <= 128 ? out.join('') : undefined;
+}
+
+export async function tryReadLooseObjectsBatch(
+  worktreeRoot: string,
+  objectIds: readonly string[],
+): Promise<Buffer | undefined> {
+  if (objectIds.length === 0) return Buffer.alloc(0);
+  if (objectIds.length > 128 || !isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
+    return undefined;
+  }
+  if (!objectIds.every((id) => /^[0-9a-f]{40}$/.test(id))) return undefined;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const lf = Buffer.from('\n', 'latin1');
+  const chunks: Buffer[] = [];
+  for (const id of objectIds) {
+    const raw = tryReadLooseObjectFromDirs(objectsDirs, id, 262_144);
+    if (raw === undefined) return undefined;
+    const nul = raw.indexOf(0);
+    if (nul <= 0) return undefined;
+    const header = raw.subarray(0, nul).toString('latin1');
+    if (!/^(?:blob|tree|commit|tag) \d+$/.test(header)) return undefined;
+    chunks.push(Buffer.from(`${id} ${header}\n`, 'latin1'), raw.subarray(nul + 1), lf);
+  }
+  return Buffer.concat(chunks);
 }

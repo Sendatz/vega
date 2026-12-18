@@ -63,16 +63,13 @@ PATH="/usr/bin:/bin:\${PATH-}"
 bin_dir="\${0%/*}"
 root_dir="\${bin_dir%/*}"
 read -r branch < "$root_dir/branch" || [ -n "$branch" ]
-fast_ref() {
-  if [ -d .git ]; then gd=.git
-  elif [ -f .git ]; then
-    IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
-    if [ -f "$rawgd/commondir" ]; then read -r cd < "$rawgd/commondir" || [ -n "$cd" ]; gd="$rawgd/$cd"; else gd="$rawgd"; fi
-  else gd=''; fi
-  if [ -n "$gd" ] && [ -f "$gd/$1" ]; then tr -d '\\r\\n' < "$gd/$1"; else git rev-parse "$1"; fi
-}
-head="$(fast_ref "refs/heads/$branch")"
-trunk="$(fast_ref "refs/remotes/origin/main")"
+if [ -d .git ]; then gd=.git
+elif [ -f .git ]; then
+  IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
+  if [ -f "$rawgd/commondir" ]; then read -r cd < "$rawgd/commondir" || [ -n "$cd" ]; gd="$rawgd/$cd"; else gd="$rawgd"; fi
+else gd=''; fi
+if [ -n "$gd" ] && [ -f "$gd/refs/heads/$branch" ]; then read -r head < "$gd/refs/heads/$branch" || [ -n "$head" ]; else head="$(git rev-parse "refs/heads/$branch")"; fi
+if [ -n "$gd" ] && [ -f "$gd/refs/remotes/origin/main" ]; then read -r trunk < "$gd/refs/remotes/origin/main" || [ -n "$trunk" ]; else trunk="$(git rev-parse "refs/remotes/origin/main")"; fi
 if [ "$#" -ge 2 ] && [ "$1" = api ]; then
   for a in "$@"; do
     case "$a" in --hostname|--hostname=*) exec '${process.execPath}' "$root_dir/gh-api.cjs" "$@" ;; esac
@@ -88,7 +85,13 @@ if [ "$#" -ge 2 ] && [ "$1" = api ]; then
   if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=lab' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
     case "$6" in
       query=*)
-        norm_q="$(printf '%s' "\${6#query=}" | tr '\\t\\r\\n' '   ' | tr -s ' ' | sed 's/^ //;s/ $//')"
+        set -f
+        old_ifs="$IFS"
+        IFS=' \t\r\n'
+        norm_q=''
+        for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
+        IFS="$old_ifs"
+        set +f
         if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
           printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head"
           exit 0
