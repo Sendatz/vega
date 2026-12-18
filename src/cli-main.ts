@@ -117,6 +117,7 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir, gateScopeReview, withScopeReview } from './core/work.js';
 import type { GateOutcome, WorkVerdictInput } from './core/work.js';
+import { readObservationFile } from './core/observation-file.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { loadDispatch, updateDispatch } from './core/dispatch-store.js';
@@ -5555,7 +5556,7 @@ async function workCheckWorker(args: Invocation): Promise<number> {
   if (repeatedName !== undefined) throw new Error(`--${repeatedName} may be given only once`);
   const { storePath } = await workState(args);
   const { model, harness, binding } = findWorkItemOrThrow(await loadWorkStore(storePath), taskId);
-  const raw = await readFile(resolve(args.cwd, file), 'utf8').catch(() => {
+  const raw = await readObservationFile(resolve(args.cwd, file)).catch(() => {
     throw new Error('Could not read the observation file.');
   });
   const observation = parseUniqueObservationJson(raw);
@@ -6469,7 +6470,7 @@ async function recordAgentExecution(args: Invocation): Promise<number> {
   if (args.value('samples') !== undefined) throw new Error('agents record-execution does not accept --samples');
   if (args.flag('recommend')) throw new Error('agents record-execution does not accept --recommend');
   if (!file?.trim()) throw new Error('Execution record file is required');
-  const cost = parseExecutionRecord(await readFile(resolve(args.cwd, file), 'utf8'));
+  const cost = parseExecutionRecord(await readObservationFile(resolve(args.cwd, file)));
   const { root, path } = await executionStore(args);
   await assertOutsideWorktree(root, path);
   const status = await recordExecutionCost(path, cost);
