@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -123,16 +124,26 @@ async function fixture(t: TestContext, objectFormat: ObjectFormat = 'sha1') {
 }
 
 async function state(repo: string): Promise<string> {
-  const gitDir = join(repo, '.git');
-  return [
-    (await readFile(join(gitDir, 'index'))).toString('base64'),
-    await readFile(join(gitDir, 'config'), 'utf8'),
-    git(repo, '--no-optional-locks', 'status', '--porcelain=v1', '-uall'),
-    git(repo, 'for-each-ref'),
-    git(repo, 'symbolic-ref', 'HEAD'),
-    git(repo, 'worktree', 'list', '--porcelain'),
-    (await readdir(join(gitDir, 'objects'), { recursive: true })).sort().join('\n'),
-  ].join('\n');
+  const hash = createHash('sha256');
+  const walk = (dir: string, relPrefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const rel = relPrefix === '' ? name : `${relPrefix}/${name}`;
+      const full = join(dir, name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        hash.update(`L:${rel}:${readlinkSync(full)}\0`);
+      } else if (st.isDirectory()) {
+        hash.update(`D:${rel}\0`);
+        walk(full, rel);
+      } else if (st.isFile()) {
+        hash.update(`F:${rel}:${st.mode & 0o777}\0`);
+        hash.update(readFileSync(full));
+        hash.update('\0');
+      }
+    }
+  };
+  walk(repo, '');
+  return hash.digest('hex');
 }
 
 async function partialCloneMissingMerge(t: TestContext, objectFormat: ObjectFormat) {

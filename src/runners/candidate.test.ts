@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryCommitAllLooseSync } from '../core/git.js';
 import { withCandidate, type Candidate, type CandidateInput } from './candidate.js';
 import { withLandedCandidate } from './landed-candidate.js';
 
@@ -21,6 +23,8 @@ async function commit(cwd: string, files: Readonly<Record<string, string>>): Pro
     await mkdir(dirname(join(cwd, name)), { recursive: true });
     await writeFile(join(cwd, name), body);
   }
+  const fast = tryCommitAllLooseSync(cwd, { message: 'c', allowEmpty: true, authorName: 't', authorEmail: 't@example.invalid' });
+  if (fast !== undefined) return fast;
   git(cwd, 'add', '-A');
   git(cwd, 'commit', '-q', '--allow-empty', '-m', 'c');
   return git(cwd, 'rev-parse', 'HEAD');
@@ -67,15 +71,26 @@ async function fixture(t: TestContext): Promise<{ root: string; repo: string; ca
 }
 
 async function snapshot(repo: string): Promise<string> {
-  const index = (await readFile(join(repo, '.git', 'index'))).toString('base64');
-  return [
-    index,
-    git(repo, '--no-optional-locks', 'status', '--porcelain=v1', '-uall'),
-    git(repo, 'for-each-ref'),
-    git(repo, 'symbolic-ref', 'HEAD'),
-    git(repo, 'count-objects', '-v'),
-    git(repo, 'worktree', 'list', '--porcelain'),
-  ].join('\n');
+  const hash = createHash('sha256');
+  const walk = (dir: string, relPrefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const rel = relPrefix === '' ? name : `${relPrefix}/${name}`;
+      const full = join(dir, name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        hash.update(`L:${rel}:${readlinkSync(full)}\0`);
+      } else if (st.isDirectory()) {
+        hash.update(`D:${rel}\0`);
+        walk(full, rel);
+      } else if (st.isFile()) {
+        hash.update(`F:${rel}:${st.mode & 0o777}\0`);
+        hash.update(readFileSync(full));
+        hash.update('\0');
+      }
+    }
+  };
+  walk(repo, '');
+  return hash.digest('hex');
 }
 
 async function rejectsWithoutUse(input: CandidateInput, message: RegExp): Promise<void> {

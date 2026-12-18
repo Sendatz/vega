@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync }
 import { delimiter, join } from 'node:path';
 import type test from 'node:test';
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-import { tryResolveLooseHeadSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
+import { withAmbientEnv } from './core/signing-env.js';
 import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 export interface RepoFixture {
@@ -51,6 +52,10 @@ export function makeFixture(t: test.TestContext, files: Record<string, string> =
   const git = (cwd: string, ...args: string[]) => {
     if (args.length === 2 && args[0] === 'rev-parse' && args[1] === 'HEAD') {
       const fast = tryResolveLooseHeadSync(cwd);
+      if (fast !== undefined) return fast;
+    }
+    if (args.length === 3 && args[0] === 'commit' && (args[1] === '-am' || args[1] === '-qam') && args[2] !== undefined) {
+      const fast = withAmbientEnv(baseEnv, () => tryCommitAllLooseSync(cwd, { message: args[2] ?? '', onlyTracked: true }));
       if (fast !== undefined) return fast;
     }
     return execFileSync('git', args, { cwd, env: baseEnv, encoding: 'utf8' }).trim();

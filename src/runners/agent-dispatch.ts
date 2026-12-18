@@ -6,8 +6,8 @@ import { buildHarnessCommand, resolveCommandLaunch, routeJobs } from '../core/ag
 import type { AgentJobSpec, AgentRoutingConfig, HarnessCommandSpec, ResolvedAgentAssignment, RoutingOverrides } from '../core/agent-router.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import {
-  execGit, gitWorktreeRoot, tryAddLinkedWorktreeInProcess, tryListWorktreeRecordsFast,
-  tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit,
+  execGit, gitWorktreeRoot, tryAddLinkedWorktreeInProcess, tryCommitAllLooseSync, tryListWorktreeRecordsFast,
+  tryMatchHeadTreeOnDisk, tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit,
 } from '../core/git.js';
 import { ambientEnv } from '../core/signing-env.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
@@ -213,9 +213,15 @@ async function runAssignment(
       || (options.keepBranches === 'verified-only' && status === 'pass');
     try {
       if (branchRetained && status === 'pass') {
-        await execGit(worktreePath, ['add', '--all']);
-        if (await execGit(worktreePath, ['diff', '--cached', '--name-only', '--'])) {
-          await execGit(worktreePath, ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '-m', `Complete agent job ${job.id}`]);
+        const unchanged = await tryMatchHeadTreeOnDisk(worktreePath);
+        if (unchanged === undefined) {
+          const fastCommit = tryCommitAllLooseSync(worktreePath, { message: `Complete agent job ${job.id}` });
+          if (fastCommit === undefined) {
+            await execGit(worktreePath, ['add', '--all']);
+            if (await execGit(worktreePath, ['diff', '--cached', '--name-only', '--'])) {
+              await execGit(worktreePath, ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '-m', `Complete agent job ${job.id}`]);
+            }
+          }
         }
       }
       await mutateWorktrees(async () => {

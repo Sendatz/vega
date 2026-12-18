@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   GateProof,
@@ -161,11 +162,38 @@ function createStreamCollector() {
   };
 }
 
+const emptySha256 = sha256Hex(Buffer.alloc(0));
+
+function isMissingBareCommandOnPosixPath(command: string, rawPath: string | undefined): boolean {
+  if (process.platform === 'win32' || !command || command.includes('/') || command.includes('\\')) return false;
+  if (!rawPath) return true;
+  for (const dir of rawPath.split(delimiter)) {
+    const candidate = join(dir || '.', command);
+    if (statSync(candidate, { throwIfNoEntry: false }) !== undefined) return false;
+  }
+  return true;
+}
+
 export function defaultWorkExecutor(
   command: string,
   args: readonly string[],
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
 ): Promise<WorkExecResult> {
+  if (isMissingBareCommandOnPosixPath(command, options.env.PATH)) {
+    const errBuf = Buffer.from(`spawn ${command} ENOENT`, 'utf8');
+    return Promise.resolve({
+      exitCode: 127,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.alloc(0),
+      stderr: errBuf,
+      stdoutDigest: emptySha256,
+      stderrDigest: sha256Hex(errBuf),
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      durationMs: 0,
+    });
+  }
   return new Promise<WorkExecResult>((resolve) => {
     const start = performance.now();
     const stdout = createStreamCollector();
