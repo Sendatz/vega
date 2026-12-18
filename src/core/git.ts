@@ -69,7 +69,7 @@ async function isUnfinishedWorktreeRead(cwd: string, error: unknown): Promise<bo
 async function tryExecGitReadOnlyInProcess(cwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) return undefined;
   const env = ambientEnv();
-  if (env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE || env.GIT_INDEX_FILE) return undefined;
+  if (env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE) return undefined;
   const args = callerArgs[0] === '--no-replace-objects' ? callerArgs.slice(1) : callerArgs;
   const sub = args[0];
   if (sub === 'rev-parse') {
@@ -120,6 +120,13 @@ async function tryExecGitReadOnlyInProcess(cwd: string, callerArgs: readonly str
       const mb = await tryFindUniqueLooseMergeBase(cwd, args[1], args[2]);
       return mb !== undefined ? `${mb}\n` : undefined;
     }
+    if (
+      args.length === 4 && args[1] === '--all'
+      && args[2] !== undefined && args[3] !== undefined && !args[2].startsWith('-') && !args[3].startsWith('-')
+    ) {
+      const mb = await tryFindLinearLooseMergeBase(cwd, args[2], args[3]);
+      return mb !== undefined ? `${mb}\n` : undefined;
+    }
     if (args.length === 4 && args[1] === '--is-ancestor' && args[2] !== undefined && args[3] !== undefined) {
       const [anc, desc] = await Promise.all([
         tryResolveLooseCommit(cwd, args[2]),
@@ -132,6 +139,11 @@ async function tryExecGitReadOnlyInProcess(cwd: string, callerArgs: readonly str
     }
     return undefined;
   }
+  if (sub === 'ls-files' && args.length === 2 && args[1] === '-z') {
+    const files = await tryListWorktreeFilesFast(cwd, 'tracked');
+    if (files !== undefined) return files.length === 0 ? '' : `${files.join('\0')}\0`;
+    return undefined;
+  }
   if (
     sub === 'ls-files' && args.length === 5
     && args[1] === '--cached' && args[2] === '--others' && args[3] === '--exclude-standard' && args[4] === '-z'
@@ -139,6 +151,14 @@ async function tryExecGitReadOnlyInProcess(cwd: string, callerArgs: readonly str
     const files = await tryListWorktreeFilesFast(cwd, 'cached-and-others');
     if (files !== undefined) return files.length === 0 ? '' : `${files.join('\0')}\0`;
     return undefined;
+  }
+  if (
+    sub === 'ls-tree' && args.length === 5
+    && args[1] === '-r' && args[2] === '-z'
+    && (args[3] === '--full-tree' || args[3] === '--name-only')
+    && args[4] !== undefined && !args[4].startsWith('-')
+  ) {
+    return tryListLooseTreeRecursive(cwd, args[4], args[3] === '--name-only');
   }
   if (
     sub === 'for-each-ref' && args.length === 4
@@ -244,24 +264,40 @@ function hasBenignGitConfigEnv(env: NodeJS.ProcessEnv = ambientEnv()): boolean {
 
 function resolveObjectsDirs(commonDir: string): readonly string[] | undefined {
   const primary = join(commonDir, 'objects');
-  const altPath = join(primary, 'info', 'alternates');
-  if (statSync(altPath, { throwIfNoEntry: false }) === undefined) return [primary];
-  try {
-    const lines = readFileSync(altPath, 'utf8').split(/\r?\n/);
-    const dirs: string[] = [primary];
-    for (const line of lines) {
-      if (line === '' || line.startsWith('#')) continue;
-      if (dirs.length >= 5) return undefined;
-      const decoded = line.startsWith('"') ? ( line.endsWith('"') ? decodeGitPath(line) : undefined ) : line;
-      if (decoded === undefined) return undefined;
-      const resolved = resolve(primary, decoded);
-      if (!statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return undefined;
-      dirs.push(resolved);
+  if (statSync(join(primary, 'info', 'alternates'), { throwIfNoEntry: false }) === undefined) return [primary];
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  const visit = (objDir: string, depth: number): boolean => {
+    if (depth > 5 || dirs.length >= 8) return false;
+    let canonical: string;
+    try {
+      canonical = realpathSync(objDir);
+    } catch {
+      return false;
     }
-    return dirs;
-  } catch {
-    return undefined;
-  }
+    if (seen.has(canonical)) return true;
+    seen.add(canonical);
+    dirs.push(canonical);
+    const altPath = join(canonical, 'info', 'alternates');
+    if (statSync(altPath, { throwIfNoEntry: false }) === undefined) return true;
+    let rawAlt: string;
+    try {
+      rawAlt = readFileSync(altPath, 'utf8');
+    } catch {
+      return false;
+    }
+    for (const rawLine of rawAlt.split('\n')) {
+      const line = !rawLine.startsWith('"') && rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line === '' || line.startsWith('#')) continue;
+      const decoded = line.startsWith('"') ? (line.endsWith('"') ? decodeGitPath(line) : undefined) : line;
+      if (decoded === undefined) return false;
+      const resolved = resolve(canonical, decoded);
+      if (!statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return false;
+      if (!visit(resolved, depth + 1)) return false;
+    }
+    return true;
+  };
+  return visit(primary, 0) ? dirs : undefined;
 }
 
 function tryReadLooseObjectFromDirs(objectsDirs: readonly string[], sha: string, maxCompressed = 65_536): Buffer | undefined {
@@ -861,7 +897,7 @@ async function inspectWorktreeConfigSafety(
   env: NodeJS.ProcessEnv,
 ): Promise<{ readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean }> {
   const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false };
-  if (process.platform === 'win32' || env.GIT_INDEX_FILE || !hasBenignGitConfigEnv(env)) return unsafe;
+  if (process.platform === 'win32' || env.GIT_INDEX_FILE === '' || !hasBenignGitConfigEnv(env)) return unsafe;
   const home = env.HOME ?? homedir();
   let hasGlobalIgnore = false;
   if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
@@ -921,9 +957,11 @@ async function inspectSmallWorktreeDiskAndIndex(worktreeRoot: string): Promise<{
 } | undefined> {
   const dirs = await resolveLocalGitDirs(worktreeRoot);
   if (dirs === undefined) return undefined;
-  const safety = await inspectWorktreeConfigSafety(dirs, ambientEnv());
+  const env = ambientEnv();
+  const safety = await inspectWorktreeConfigSafety(dirs, env);
   if (!safety.safeForCleanCheck) return undefined;
-  const rawIndex = await readFile(join(dirs.gitDir, 'index')).catch((err: unknown) => {
+  const indexPath = env.GIT_INDEX_FILE !== undefined ? resolve(worktreeRoot, env.GIT_INDEX_FILE) : join(dirs.gitDir, 'index');
+  const rawIndex = await readFile(indexPath).catch((err: unknown) => {
     if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return null;
     return undefined;
   });
@@ -943,6 +981,7 @@ async function inspectSmallWorktreeDiskAndIndex(worktreeRoot: string): Promise<{
       }
     }
   }
+  if (env.GIT_INDEX_FILE !== undefined && !indexMatchesDisk) return undefined;
   if (!indexMatchesDisk && !safety.safeForUntrackedList) return undefined;
   return {
     dirs,
@@ -983,10 +1022,13 @@ export async function tryIsWorktreeCleanAtHead(worktreeRoot: string): Promise<bo
 
 export async function tryListWorktreeFilesFast(
   worktreeRoot: string,
-  mode: 'untracked' | 'cached-and-others',
+  mode: 'tracked' | 'untracked' | 'cached-and-others',
 ): Promise<readonly string[] | undefined> {
   const inspected = await inspectSmallWorktreeDiskAndIndex(worktreeRoot);
   if (inspected === undefined) return undefined;
+  if (mode === 'tracked') {
+    return [...inspected.indexEntries.keys()];
+  }
   if (!inspected.indexMatchesDisk && !inspected.safeForUntrackedList) return undefined;
   if (mode === 'untracked') {
     if (inspected.indexMatchesDisk) return [];
@@ -2352,4 +2394,339 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   } catch {
     return undefined;
   }
+}
+
+export async function tryWriteSnapshotTreeAndIndexInProcess(
+  worktreeRoot: string,
+  indexOutPath: string,
+): Promise<string | undefined> {
+  if (process.platform === 'win32' || !isSystemGitActive()) return undefined;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  const localCfg = await readFile(join(dirs.commonDir, 'config'), 'utf8').catch(() => '');
+  if (localCfg === '' || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(localCfg)) return undefined;
+  const safety = await inspectWorktreeConfigSafety(dirs, ambientEnv());
+  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
+  const rawIndex = await readFile(join(dirs.gitDir, 'index')).catch((err: unknown) => {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return null;
+    return undefined;
+  });
+  if (rawIndex === undefined) return undefined;
+  if (rawIndex !== null && parseDircV2RegularEntries(rawIndex) === undefined) return undefined;
+  const state: {
+    filesSeen: number;
+    aborted: boolean;
+    readonly payloads: Buffer[];
+    readonly indexFiles: PendingCommitIndexFile[];
+  } = { filesSeen: 0, aborted: false, payloads: [], indexFiles: [] };
+  const rootOid = collectDiskCommitTreeSync(worktreeRoot, '', true, state);
+  if (state.aborted || rootOid === null) return undefined;
+  state.indexFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+  const entryBuffers: Buffer[] = [];
+  for (const file of state.indexFiles) {
+    let st;
+    try {
+      st = lstatSync(file.fullPath, { bigint: true });
+    } catch {
+      return undefined;
+    }
+    const entryLen = (62 + file.pathBuf.length + 8) & ~7;
+    const entry = Buffer.alloc(entryLen);
+    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
+    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
+    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
+    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
+    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
+    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
+    entry.writeUInt32BE(file.exec ? 0o100755 : 0o100644, 24);
+    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
+    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
+    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
+    file.oidBuf.copy(entry, 40);
+    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
+    file.pathBuf.copy(entry, 62);
+    entryBuffers.push(entry);
+  }
+  try {
+    for (const payload of state.payloads) {
+      writeLooseSha1ObjectSync(dirs.commonDir, payload);
+    }
+    const header = Buffer.alloc(12);
+    header.write('DIRC', 0, 'latin1');
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(state.indexFiles.length, 8);
+    const indexBody = Buffer.concat([header, ...entryBuffers]);
+    const indexTrailer = createHash('sha1').update(indexBody).digest();
+    writeFileSync(indexOutPath, Buffer.concat([indexBody, indexTrailer]));
+    return rootOid.toString('hex');
+  } catch {
+    return undefined;
+  }
+}
+
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export interface LooseCommitLogEntry {
+  readonly ref: string;
+  readonly subject: string;
+  readonly body: string;
+  readonly trailers: string;
+}
+
+export async function tryReadLinearLooseHistory(
+  worktreeRoot: string,
+  headSha: string,
+  maxCount: number,
+): Promise<readonly LooseCommitLogEntry[] | undefined> {
+  if (!/^[0-9a-f]{40}$/.test(headSha) || !Number.isSafeInteger(maxCount) || maxCount < 0) return undefined;
+  if (maxCount === 0) return [];
+  if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv() || maxCount > 256) return undefined;
+  const env = ambientEnv();
+  if (env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE) return undefined;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'info', 'grafts'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'shallow'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const out: LooseCommitLogEntry[] = [];
+  let cur: string | undefined = headSha;
+  while (cur !== undefined && out.length < maxCount) {
+    const raw = tryReadLooseObjectFromDirs(objectsDirs, cur);
+    if (raw === undefined) return undefined;
+    const nul = raw.indexOf(0);
+    if (nul < 7 || raw.subarray(0, 7).toString('latin1') !== 'commit ') return undefined;
+    const sep = raw.indexOf('\n\n', nul + 1, 'latin1');
+    if (sep < 0) return undefined;
+    const headerText = raw.subarray(nul + 1, sep).toString('latin1');
+    const parents: string[] = [];
+    for (const line of headerText.split('\n')) {
+      if (line.startsWith('encoding ') || line.startsWith('gpgsig ')) return undefined;
+      if (line.startsWith('parent ')) {
+        const p = line.slice('parent '.length);
+        if (!/^[0-9a-f]{40}$/.test(p)) return undefined;
+        parents.push(p);
+      }
+    }
+    if (parents.length > 1) return undefined;
+    let msg: string;
+    try {
+      msg = strictUtf8Decoder.decode(raw.subarray(sep + 2));
+    } catch {
+      return undefined;
+    }
+    if (msg === '' || msg.includes('\0') || msg.includes('\r') || msg.startsWith('\n') || !msg.endsWith('\n') || msg.endsWith('\n\n')) {
+      return undefined;
+    }
+    const trimmed = msg.slice(0, -1);
+    const paraSep = trimmed.indexOf('\n\n');
+    let subject: string;
+    let body: string;
+    let trailers: string;
+    if (paraSep === -1) {
+      if (trimmed.includes('\n')) return undefined;
+      subject = trimmed;
+      body = '';
+      trailers = '';
+    } else {
+      subject = trimmed.slice(0, paraSep);
+      if (subject.includes('\n')) return undefined;
+      const bodyRest = trimmed.slice(paraSep + 2);
+      if (bodyRest === '' || bodyRest.startsWith('\n')) return undefined;
+      body = `${bodyRest}\n`;
+      if (!bodyRest.includes(':')) {
+        trailers = '';
+      } else {
+        const paragraphs = bodyRest.split('\n\n');
+        if (paragraphs.some((p) => p === '' || p.startsWith('\n'))) return undefined;
+        for (let i = 0; i < paragraphs.length - 1; i++) {
+          if ((paragraphs[i] ?? '').includes(':')) return undefined;
+        }
+        const lastPara = paragraphs[paragraphs.length - 1] ?? '';
+        if (!lastPara.split('\n').every((line) => /^[A-Za-z0-9-]+:[ \t]+\S.*$/.test(line))) return undefined;
+        trailers = `${lastPara}\n`;
+      }
+    }
+    out.push({ ref: cur, subject, body, trailers });
+    cur = parents[0];
+  }
+  return out;
+}
+
+export async function tryDiffTreeSingleCommitFiles(
+  worktreeRoot: string,
+  commitSha: string,
+): Promise<readonly string[] | undefined> {
+  if (!/^[0-9a-f]{40}$/.test(commitSha) || !isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
+    return undefined;
+  }
+  const env = ambientEnv();
+  if (env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE) return undefined;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'info', 'grafts'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'shallow'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const parents = readLooseCommitParentsInDirs(objectsDirs, commitSha);
+  if (parents === undefined || parents.length > 1) return undefined;
+  if (parents.length === 1 && parents[0] !== undefined) {
+    const diff = await tryDiffLooseRawEntries(worktreeRoot, parents[0], commitSha);
+    return diff === undefined ? undefined : diff.map((entry) => entry.path);
+  }
+  const rootTree = readLooseCommitTreeInDirs(objectsDirs, commitSha);
+  if (rootTree === undefined) return undefined;
+  const paths: string[] = [];
+  let visited = 0;
+  const collect = (oid: string, prefix: string): boolean => {
+    visited += 1;
+    if (visited > 128 || paths.length > 64) return false;
+    const map = parseLooseTreeMapInDirs(objectsDirs, oid);
+    if (map === undefined) return false;
+    for (const [name, entry] of map) {
+      const full = prefix === '' ? name : `${prefix}/${name}`;
+      if (entry.mode === '040000') {
+        if (!collect(entry.oid, full)) return false;
+      } else {
+        paths.push(full);
+      }
+    }
+    return true;
+  };
+  return collect(rootTree, '') && paths.length <= 64 ? paths.sort() : undefined;
+}
+
+async function tryFindLinearLooseMergeBase(
+  worktreeRoot: string,
+  refA: string,
+  refB: string,
+): Promise<string | undefined> {
+  const [shaA, shaB] = await Promise.all([
+    tryResolveLooseCommit(worktreeRoot, refA),
+    tryResolveLooseCommit(worktreeRoot, refB),
+  ]);
+  if (typeof shaA !== 'string' || typeof shaB !== 'string') return undefined;
+  if (shaA === shaB) return shaA;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'info', 'grafts'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'shallow'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const ancestorsA = new Set<string>();
+  let curA: string | undefined = shaA;
+  while (curA !== undefined) {
+    if (ancestorsA.size >= 64) return undefined;
+    ancestorsA.add(curA);
+    if (curA === shaB) return shaB;
+    const parents = readLooseCommitParentsInDirs(objectsDirs, curA);
+    if (parents === undefined || parents.length > 1) return undefined;
+    curA = parents[0];
+  }
+  let curB: string | undefined = shaB;
+  let stepsB = 0;
+  while (curB !== undefined) {
+    if (ancestorsA.has(curB)) return curB;
+    stepsB += 1;
+    if (stepsB >= 64) return undefined;
+    const parents = readLooseCommitParentsInDirs(objectsDirs, curB);
+    if (parents === undefined || parents.length > 1) return undefined;
+    curB = parents[0];
+  }
+  return undefined;
+}
+
+async function tryListLooseTreeRecursive(
+  worktreeRoot: string,
+  refOrTree: string,
+  nameOnly: boolean,
+): Promise<string | undefined> {
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (!nameOnly && resolve(worktreeRoot) !== dirname(dirs.commonDir) && dirs.gitDir === dirs.commonDir) {
+    return undefined;
+  }
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  let treeOid: string | undefined;
+  const resolvedCommit = await tryResolveLooseCommit(worktreeRoot, refOrTree);
+  if (typeof resolvedCommit === 'string') {
+    treeOid = readLooseCommitTreeInDirs(objectsDirs, resolvedCommit);
+  } else if (/^[0-9a-f]{40}$/.test(refOrTree)) {
+    const raw = tryReadLooseObjectFromDirs(objectsDirs, refOrTree, 262_144);
+    if (raw !== undefined && raw.subarray(0, 5).toString('latin1') === 'tree ') {
+      treeOid = refOrTree;
+    }
+  }
+  if (treeOid === undefined) return undefined;
+  const out: string[] = [];
+  let visited = 0;
+  const walk = (oid: string, prefix: string): boolean => {
+    visited += 1;
+    if (visited > 128 || out.length > 128) return false;
+    const raw = tryReadLooseObjectFromDirs(objectsDirs, oid, 262_144);
+    if (raw === undefined) return false;
+    const nul = raw.indexOf(0);
+    if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return false;
+    let offset = nul + 1;
+    while (offset < raw.length) {
+      const sp = raw.indexOf(0x20, offset);
+      if (sp < 0) return false;
+      const entryNul = raw.indexOf(0x00, sp + 1);
+      if (entryNul < 0 || entryNul + 21 > raw.length) return false;
+      const rawMode = raw.subarray(offset, sp).toString('latin1');
+      if (rawMode === '160000') return false;
+      const mode = rawMode === '40000' || rawMode === '040000' ? '040000' : rawMode;
+      if (mode !== '040000' && mode !== '100644' && mode !== '100755' && mode !== '120000') return false;
+      const nameBytes = raw.subarray(sp + 1, entryNul);
+      for (const byte of nameBytes) {
+        if (byte < 0x20 || byte === 0x7f) return false;
+      }
+      const name = nameBytes.toString('utf8');
+      if (name.includes('\ufffd')) return false;
+      const childOid = raw.subarray(entryNul + 1, entryNul + 21).toString('hex');
+      offset = entryNul + 21;
+      const full = prefix === '' ? name : `${prefix}/${name}`;
+      if (mode === '040000') {
+        if (!walk(childOid, full)) return false;
+      } else {
+        out.push(nameOnly ? `${full}\0` : `${mode} blob ${childOid}\t${full}\0`);
+        if (out.length > 128) return false;
+      }
+    }
+    return true;
+  };
+  return walk(treeOid, '') && out.length <= 128 ? out.join('') : undefined;
+}
+
+export async function tryReadLooseObjectsBatch(
+  worktreeRoot: string,
+  objectIds: readonly string[],
+): Promise<Buffer | undefined> {
+  if (objectIds.length === 0) return Buffer.alloc(0);
+  if (objectIds.length > 128 || !isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
+    return undefined;
+  }
+  if (!objectIds.every((id) => /^[0-9a-f]{40}$/.test(id))) return undefined;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const lf = Buffer.from('\n', 'latin1');
+  const chunks: Buffer[] = [];
+  for (const id of objectIds) {
+    const raw = tryReadLooseObjectFromDirs(objectsDirs, id, 262_144);
+    if (raw === undefined) return undefined;
+    const nul = raw.indexOf(0);
+    if (nul <= 0) return undefined;
+    const header = raw.subarray(0, nul).toString('latin1');
+    if (!/^(?:blob|tree|commit|tag) \d+$/.test(header)) return undefined;
+    chunks.push(Buffer.from(`${id} ${header}\n`, 'latin1'), raw.subarray(nul + 1), lf);
+  }
+  return Buffer.concat(chunks);
 }

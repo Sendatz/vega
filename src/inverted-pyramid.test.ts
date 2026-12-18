@@ -3,6 +3,7 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -91,7 +92,7 @@ test('Windows npm packs use the installed JavaScript CLI and keep the pack spec 
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'svega-pyramid-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const cwd = join(root, 'repo');
   const cache = join(root, 'cache');
   const gitConfig = join(root, 'gitconfig');
@@ -143,24 +144,22 @@ function getSharedPreviewGhShim(): string {
 set -eu
 bin_dir="\${0%/*}"
 read -r expected_pr < "$bin_dir/expected-pr" || [ -n "$expected_pr" ]
-fast_ref() {
-  if [ -d .git ]; then gd=.git; cd=.git
-  elif [ -f .git ]; then
-    IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
-    gd="$rawgd"
-    if [ -f "$rawgd/commondir" ]; then read -r c < "$rawgd/commondir" || [ -n "$c" ]; cd="$rawgd/$c"; else cd="$rawgd"; fi
-  else gd=''; cd=''; fi
-  if [ "$1" = HEAD ] && [ -n "$gd" ] && [ -f "$gd/HEAD" ]; then
-    read -r h < "$gd/HEAD" || [ -n "$h" ]
-    case "$h" in
-      'ref: '*) r="\${h#ref: }"; [ -f "$cd/$r" ] && { tr -d '\\r\\n' < "$cd/$r"; return; } ;;
-      *) printf '%s' "$h"; return ;;
-    esac
-  elif [ -n "$cd" ] && [ -f "$cd/$1" ]; then tr -d '\\r\\n' < "$cd/$1"; return; fi
-  git rev-parse "$1"
-}
-head="$(fast_ref HEAD)"
-trunk="$(fast_ref refs/heads/main)"
+if [ -d .git ]; then gd=.git; cd=.git
+elif [ -f .git ]; then
+  IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
+  gd="$rawgd"
+  if [ -f "$rawgd/commondir" ]; then read -r c < "$rawgd/commondir" || [ -n "$c" ]; cd="$rawgd/$c"; else cd="$rawgd"; fi
+else gd=''; cd=''; fi
+head=''
+if [ -n "$gd" ] && [ -f "$gd/HEAD" ]; then
+  read -r h < "$gd/HEAD" || [ -n "$h" ]
+  case "$h" in
+    'ref: '*) r="\${h#ref: }"; if [ -f "$cd/$r" ]; then read -r head < "$cd/$r" || [ -n "$head" ]; fi ;;
+    *) head="$h" ;;
+  esac
+fi
+[ -n "$head" ] || head="$(git rev-parse HEAD)"
+if [ -n "$cd" ] && [ -f "$cd/refs/heads/main" ]; then read -r trunk < "$cd/refs/heads/main" || [ -n "$trunk" ]; else trunk="$(git rev-parse refs/heads/main)"; fi
 if [ "$#" -eq 4 ] && [ "$1" = repo ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = 'defaultBranchRef,nameWithOwner,url' ]; then
   printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"example/repo"}\\n' "$trunk"
   exit 0
@@ -182,7 +181,13 @@ if [ "$#" -ge 2 ] && [ "$1" = api ]; then
   if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=example' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
     case "$6" in
       query=*)
-        norm_q="$(printf '%s' "\${6#query=}" | tr '\\t\\r\\n' '   ' | tr -s ' ' | sed 's/^ //;s/ $//')"
+        set -f
+        old_ifs="$IFS"
+        IFS=' \t\r\n'
+        norm_q=''
+        for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
+        IFS="$old_ifs"
+        set +f
         if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
           printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]\\n' "$head"
           exit 0

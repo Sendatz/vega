@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { glob, stat } from 'node:fs/promises';
-import { homedir, availableParallelism, loadavg } from 'node:os';
+import { homedir, availableParallelism, loadavg, setPriority } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -390,7 +390,7 @@ function parseCliArgs(argv) {
   return { changed, base, workers, files };
 }
 
-function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
+function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir, lowerPriority = false) {
   return new Promise((resolveShard) => {
     const shardStart = performance.now();
     const hasSubShards = Object.keys(shard.shardSpec).length > 0;
@@ -416,6 +416,11 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
+    if (lowerPriority && typeof child.pid === 'number') {
+      try {
+        setPriority(child.pid, 4);
+      } catch {}
+    }
     const chunks = [];
     const errChunks = [];
     child.stdout.on('data', (chunk) => chunks.push(chunk));
@@ -567,17 +572,27 @@ const reporterPath = ensureWorkerReporterFile();
 const shardFilterPath = ensureShardFilterFile();
 const compileCacheDir = join(dirname(resolveTimingsCachePath()), 'v8-compile-cache');
 
+const hasPhase5PackShard = !isolatePhase5First && hostLoad <= 6
+  && shards.some((s) => s.isPhase5PackShard === true);
+
 async function executeShardsWithPool(allShards, limit) {
   if (allShards.length === 0) return [];
+  const launch = (shard) => runWorkerShard(
+    shard,
+    reporterPath,
+    shardFilterPath,
+    compileCacheDir,
+    hasPhase5PackShard && shard.isPhase5PackShard !== true,
+  );
   if (allShards.length <= limit) {
-    return Promise.all(allShards.map((shard) => runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir)));
+    return Promise.all(allShards.map(launch));
   }
   const out = new Array(allShards.length);
   let cursor = 0;
   await Promise.all(Array.from({ length: limit }, async () => {
     while (cursor < allShards.length) {
       const idx = cursor++;
-      out[idx] = await runWorkerShard(allShards[idx], reporterPath, shardFilterPath, compileCacheDir);
+      out[idx] = await launch(allShards[idx]);
     }
   }));
   return out;
