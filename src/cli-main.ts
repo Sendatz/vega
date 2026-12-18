@@ -32,7 +32,7 @@ import { toLandedPolicy } from './cli-landed-policy.js';
 import { assessLandedResult } from './cli-landed-result.js';
 import { listAutomationHolds } from './core/automation-hold.js';
 import { recordLandedHolds } from './core/landed-hold-store.js';
-import { assertOutsideResolvedWorktrees, assertOutsideWorktree, environmentForHome, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, listWorktreeRoots, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
+import { assertOutsideResolvedWorktrees, assertOutsideWorktree, environmentForHome, featureCoverageCheck, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, listWorktreeRoots, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
 import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
   formatEvolveReportText, mineMistakeClasses } from './core/evolve.js';
@@ -220,8 +220,8 @@ const commands = {
     primary: true,
   },
   doctor: {
-    usage: '[--pstack | --no-pstack] [--svega-bin <path>]',
-    options: { ...pstackOptions, 'svega-bin': option },
+    usage: '[--pstack | --no-pstack] [--svega-bin <path>] [--base <ref>]',
+    options: { ...pstackOptions, 'svega-bin': option, base: option },
     summary: 'Find problems with the installation or this repository’s settings.',
     group: 'setup',
     primary: true,
@@ -761,7 +761,7 @@ async function repositoryTrust(root: string, inputs: Awaited<ReturnType<typeof r
   });
 }
 
-async function inspectDoctor(args: Invocation): Promise<DoctorReport> {
+async function inspectDoctor(args: Invocation, includeFeatureCoverage = false): Promise<DoctorReport> {
   const report = await runDoctor(doctorOptions(args));
   const root = report.worktreeRoot;
   const checks = await Promise.all(report.checks.map(async (check): Promise<DoctorReport['checks'][number]> => {
@@ -775,6 +775,28 @@ async function inspectDoctor(args: Invocation): Promise<DoctorReport> {
       return { id: check.id, status: 'error', message: error instanceof Error ? error.message : String(error) };
     }
   }));
+  if (includeFeatureCoverage) {
+    try {
+      const changedFiles = (await computeChangedScope(root, args.value('base') ?? 'HEAD')).changedFiles;
+      if (changedFiles.length > 0) {
+        const repo = await repository(args, root);
+        const resolved = await resolvePolicy(args, repo, undefined, undefined, true);
+        const coverage = featureCoverageCheck(changedFiles, {
+          featureMap: resolved.policy.verify?.featureMap ?? [],
+          drivers: resolved.policy.verify?.drivers ?? [],
+          isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
+          bug: false,
+        });
+        if (coverage !== undefined) checks.push(coverage);
+      }
+    } catch {
+      checks.push({
+        id: 'feature-coverage',
+        status: 'warn',
+        message: 'Feature coverage could not be checked. Review repository scope and policy configuration, then rerun svega doctor.',
+      });
+    }
+  }
   const status = checks.some((check) => check.status === 'error') ? 'error'
     : checks.some((check) => check.status === 'warn') ? 'warn' : 'ok';
   return { ...report, status, checks };
@@ -7554,7 +7576,7 @@ async function execute(command: CanonicalCommand, args: Invocation, invokedAs: s
 async function runCommand(command: CanonicalCommand, args: Invocation, invokedAs: string): Promise<number> {
   switch (command) {
     case 'doctor': {
-      const report = await inspectDoctor(args);
+      const report = await inspectDoctor(args, true);
       args.print(report, formatDoctorReportText(report));
       return report.status === 'error' ? 1 : 0;
     }
