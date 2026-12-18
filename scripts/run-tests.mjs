@@ -606,6 +606,7 @@ let totalFail = 0;
 let selfUserMs = 0;
 let selfSysMs = 0;
 const measured = new Map();
+const measuredMaxShard = new Map();
 const allFailures = [];
 let hasWorkerError = false;
 let hasBudgetError = false;
@@ -638,6 +639,7 @@ for (let i = 0; i < results.length; i++) {
     for (const [absFile, ms] of parsed.files ?? []) {
       const rel = normalizeReportedFile(absFile);
       measured.set(rel, (measured.get(rel) ?? 0) + ms);
+      measuredMaxShard.set(rel, Math.max(measuredMaxShard.get(rel) ?? 0, ms));
     }
     for (const failure of parsed.failures ?? []) {
       if (failure.nesting === 0 || !(parsed.failures ?? []).some((f) => f.file === failure.file && f.nesting > failure.nesting)) {
@@ -661,11 +663,20 @@ if (hostLoad <= hostCores * 0.7) {
 }
 
 if (process.env.SVEGA_DISABLE_TEST_BUDGET !== '1') {
-  const newBudgetMs = Number(process.env.SVEGA_NEW_TEST_BUDGET_MS || '5000');
-  for (const [rel, ms] of measured) {
-    const limitMs = typeof seedWeightsMs[rel] === 'number'
+  const explicitBudget = process.env.SVEGA_NEW_TEST_BUDGET_MS !== undefined && process.env.SVEGA_NEW_TEST_BUDGET_MS !== '';
+  const newBudgetMs = Number(explicitBudget ? process.env.SVEGA_NEW_TEST_BUDGET_MS : '5000');
+  const endLoad = loadavg()[0] ?? hostLoad;
+  const peakLoad = Math.max(hostLoad, endLoad);
+  const loadScale = explicitBudget
+    ? 1
+    : (process.env.CI || hostCores <= 4)
+      ? 4
+      : Math.max(1, Math.ceil(peakLoad / Math.max(1, hostCores * 0.4)));
+  for (const [rel, ms] of measuredMaxShard) {
+    const baseLimitMs = typeof seedWeightsMs[rel] === 'number'
       ? Math.max(10000, Math.round(seedWeightsMs[rel] * 2.5))
       : newBudgetMs;
+    const limitMs = Math.round(baseLimitMs * loadScale);
     if (Number.isFinite(limitMs) && limitMs > 0 && ms > limitMs) {
       hasBudgetError = true;
       process.stderr.write(`\nBUDGET EXCEEDED ${rel}: ${Math.round(ms)}ms > ${limitMs}ms (split test file or use runCliInProcess / initCommittedGitRepo / shared symlinkSync shims)\n`);
