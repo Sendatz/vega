@@ -1,11 +1,11 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { runCli } from './cli-main.js';
-import { copyDirSync } from './core/cache.js';
+import { copyTemplateDirSync } from './core/cache.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 
 const execFileAsync = promisify(execFile);
@@ -31,6 +31,17 @@ function ensureTemplateRoot(): string {
 
 export function cachedRealGitPath(): string {
   if (cachedGitBinary === undefined) {
+    if (process.platform !== 'win32') {
+      for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+        if (!dir) continue;
+        const candidate = join(dir, 'git');
+        const st = statSync(candidate, { throwIfNoEntry: false });
+        if (st?.isFile() && (st.mode & 0o111) !== 0) {
+          cachedGitBinary = candidate;
+          return cachedGitBinary;
+        }
+      }
+    }
     const cmd = process.platform === 'win32' ? 'where' : 'which';
     const raw = execFileSync(cmd, ['git'], { encoding: 'utf8' }).trim();
     cachedGitBinary = raw.split(/\r?\n/)[0]?.trim() ?? 'git';
@@ -59,15 +70,29 @@ export function initEmptyMainGitRepo(
     && user.email === 'test@example.com'
   ) {
     const tpl = join(ensureTemplateRoot(), 'empty-main');
-    mkdirSync(tpl, { recursive: true });
-    execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: tpl, env: cleanTemplateGitEnv });
-    execFileSync('git', ['config', 'user.name', user.name], { cwd: tpl, env: cleanTemplateGitEnv });
-    execFileSync('git', ['config', 'user.email', user.email], { cwd: tpl, env: cleanTemplateGitEnv });
-    emptyMainGitTemplate = join(tpl, '.git');
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      const dotGit = join(tpl, '.git');
+      for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
+        mkdirSync(join(dotGit, sub), { recursive: true });
+      }
+      writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
+      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+      writeFileSync(
+        join(dotGit, 'config'),
+        `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\tname = ${user.name}\n\temail = ${user.email}\n`,
+      );
+      emptyMainGitTemplate = dotGit;
+    } else {
+      mkdirSync(tpl, { recursive: true });
+      execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: tpl, env: cleanTemplateGitEnv });
+      execFileSync('git', ['config', 'user.name', user.name], { cwd: tpl, env: cleanTemplateGitEnv });
+      execFileSync('git', ['config', 'user.email', user.email], { cwd: tpl, env: cleanTemplateGitEnv });
+      emptyMainGitTemplate = join(tpl, '.git');
+    }
   }
   mkdirSync(targetRepoDir, { recursive: true });
   if (emptyMainGitTemplate !== undefined && user.name === 'Test User' && user.email === 'test@example.com') {
-    copyDirSync(emptyMainGitTemplate, join(targetRepoDir, '.git'));
+    copyTemplateDirSync(emptyMainGitTemplate, join(targetRepoDir, '.git'));
     return;
   }
   execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: targetRepoDir, env: cleanTemplateGitEnv });
@@ -101,7 +126,7 @@ export function initCommittedGitRepo(
     committedRepoTemplates.set(key, tpl);
   }
   if (tpl !== undefined) {
-    copyDirSync(tpl, targetRepoDir);
+    copyTemplateDirSync(tpl, targetRepoDir);
     return;
   }
   initEmptyMainGitRepo(targetRepoDir);

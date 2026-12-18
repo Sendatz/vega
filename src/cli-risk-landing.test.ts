@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -23,7 +22,7 @@ async function fixtureDir(t: test.TestContext, prefix: string): Promise<string> 
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
   const root = realpathSync(mkdtempSync(join(cacheRoot, prefix)));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
 

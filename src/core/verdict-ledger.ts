@@ -95,7 +95,6 @@ async function commitPairCacheKey(worktreeRoot: string, base: string, head: stri
   const dirs = await resolveLocalGitDirs(worktreeRoot);
   if (dirs === undefined) return undefined;
   if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
-  if (statSync(join(dirs.commonDir, 'objects', 'info', 'alternates'), { throwIfNoEntry: false }) !== undefined) return undefined;
   if (statSync(join(worktreeRoot, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return undefined;
   if (statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return undefined;
   const [verifiedBase, verifiedHead] = await Promise.all([
@@ -738,26 +737,26 @@ export async function detectGateLoosening(
     if (cached !== undefined) return [...cached];
   }
   const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, base, head);
+  let knownCleanOfSuppressions = false;
   if (fastRaw !== undefined) {
     if (fastRaw.length === 0) {
       if (cacheKey !== undefined) rememberBounded(gateLooseningCache, cacheKey, []);
       return [];
     }
+    let cleanOfSuppressions = true;
+    for (const entry of fastRaw) {
+      if (entry.status === 'D') continue;
+      const text = await tryReadLooseBlobUtf8ByOid(worktreeRoot, entry.newBlob);
+      if (text === undefined || suppression.test(text)) {
+        cleanOfSuppressions = false;
+        break;
+      }
+    }
+    knownCleanOfSuppressions = cleanOfSuppressions;
     const touchesSensitivePath = fastRaw.some((entry) => testFile.test(entry.path) || isGateConfigPath(entry.path));
-    if (!touchesSensitivePath) {
-      let cleanOfSuppressions = true;
-      for (const entry of fastRaw) {
-        if (entry.status === 'D') continue;
-        const text = await tryReadLooseBlobUtf8ByOid(worktreeRoot, entry.newBlob);
-        if (text === undefined || suppression.test(text)) {
-          cleanOfSuppressions = false;
-          break;
-        }
-      }
-      if (cleanOfSuppressions) {
-        if (cacheKey !== undefined) rememberBounded(gateLooseningCache, cacheKey, []);
-        return [];
-      }
+    if (!touchesSensitivePath && cleanOfSuppressions) {
+      if (cacheKey !== undefined) rememberBounded(gateLooseningCache, cacheKey, []);
+      return [];
     }
   }
   const range = `${base}..${head}`;
@@ -766,7 +765,7 @@ export async function detectGateLoosening(
   const newlyDisabledTests = new Map<string, string[]>();
   let addedTests: string[] = [];
   const changes = await changedPaths(worktreeRoot, range);
-  let mayContainSuppression = changes.some((c) => c.after !== undefined);
+  let mayContainSuppression = !knownCleanOfSuppressions && changes.some((c) => c.after !== undefined);
   if (mayContainSuppression && changes.filter((c) => c.after !== undefined).length > 1) {
     const combinedPatch = await execGit(worktreeRoot, [
       '-c', 'diff.interHunkContext=0', '-c', 'diff.suppressBlankEmpty=false',

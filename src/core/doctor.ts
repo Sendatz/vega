@@ -681,7 +681,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       const fastHead = await tryResolveLooseCommit(worktree, 'HEAD');
       const sha = typeof fastHead === 'string'
         ? fastHead
-        : await execGit(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim()).catch(() => undefined);
+        : fastHead === null
+          ? undefined
+          : await execGit(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']).then((value) => value.trim()).catch(() => undefined);
       if (sha === undefined) return { status: 'warn', message: 'Create an initial Git commit to establish a baseline.' };
       const path = join(cache.baselineDir, `${sha}.json`);
       const baseline = await loadBaseline(path);

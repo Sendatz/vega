@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -15,7 +14,7 @@ function git(cwd: string, ...args: string[]): string {
 
 function setup(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-causes-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   mkdirSync(repo);

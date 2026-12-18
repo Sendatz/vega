@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
-import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { tryCommitAllLooseSync } from '../core/git.js';
 import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { PackOrigin } from '../types.js';
@@ -67,6 +67,20 @@ const repoTemplates = new Map<string, CachedRepoTemplate>();
 function getEmptyRepoGitDir(containerDir: string): string {
   if (emptyRepoGitDir !== undefined) return emptyRepoGitDir;
   const skel = join(containerDir, 'empty-skel');
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    const dotGit = join(skel, '.git');
+    for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
+      mkdirSync(join(dotGit, sub), { recursive: true });
+    }
+    writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
+    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+    writeFileSync(
+      join(dotGit, 'config'),
+      `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\temail = test@example.com\n\tname = Test\n`,
+    );
+    emptyRepoGitDir = dotGit;
+    return emptyRepoGitDir;
+  }
   git(containerDir, 'init', '-q', '--template=', '-b', 'main', skel);
   git(skel, 'config', 'user.email', 'test@example.com');
   git(skel, 'config', 'user.name', 'Test');
@@ -80,7 +94,7 @@ function tryBuildRepoTemplateFast(
   headFiles: Readonly<Record<string, string>>,
 ): CachedRepoTemplate | undefined {
   mkdirSync(tplRepo, { recursive: true });
-  copyDirSync(getEmptyRepoGitDir(containerDir), join(tplRepo, '.git'));
+  copyTemplateDirSync(getEmptyRepoGitDir(containerDir), join(tplRepo, '.git'));
   mkdirSync(join(tplRepo, 'src'), { recursive: true });
   writeFileSync(join(tplRepo, 'src', 'app.txt'), 'broken\n');
   writeFileSync(join(tplRepo, 'README.md'), 'readme\n');
@@ -251,7 +265,7 @@ export async function fixture(headFiles: Readonly<Record<string, string>> = { 's
   let baseSha: string;
   let headSha: string;
   if (tpl !== undefined) {
-    copyDirSync(tpl.dir, root);
+    copyTemplateDirSync(tpl.dir, root);
     baseSha = tpl.baseSha;
     headSha = tpl.headSha;
   } else {

@@ -227,7 +227,7 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
       continue;
     }
     let parts = 1;
-    if (binCount >= 8 && weight >= 8500) {
+    if (binCount >= 8 && weight >= 5500) {
       const cap = file === 'dist/cli.test.js' ? 4 : file === 'dist/cli-mission-schedule.test.js' ? 3 : 2;
       const maxParts = Math.min(countShardeableTopLevelTests(file), cap);
       if (maxParts > 1) parts = maxParts;
@@ -389,7 +389,7 @@ function parseCliArgs(argv) {
   return { changed, base, workers, files };
 }
 
-function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir, lowerPriority = false) {
+function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir, lowerPriority = false, activePids = undefined) {
   return new Promise((resolveShard) => {
     const shardStart = performance.now();
     const hasSubShards = Object.keys(shard.shardSpec).length > 0;
@@ -416,8 +416,9 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir, l
       },
     );
     if (lowerPriority && typeof child.pid === 'number') {
+      activePids?.add(child.pid);
       try {
-        setPriority(child.pid, 4);
+        setPriority(child.pid, 15);
       } catch {}
     }
     const chunks = [];
@@ -425,6 +426,7 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir, l
     child.stdout.on('data', (chunk) => chunks.push(chunk));
     child.stderr.on('data', (chunk) => errChunks.push(chunk));
     child.on('close', (code, signal) => {
+      if (typeof child.pid === 'number') activePids?.delete(child.pid);
       resolveShard({
         code: code ?? 1,
         signal,
@@ -571,18 +573,32 @@ const reporterPath = ensureWorkerReporterFile();
 const shardFilterPath = ensureShardFilterFile();
 const compileCacheDir = join(dirname(resolveTimingsCachePath()), 'v8-compile-cache');
 
-const hasPhase5PackShard = !isolatePhase5First && hostLoad <= 6
+const hasPhase5PackShard = !isolatePhase5First
+  && hostLoad <= 12
   && shards.some((s) => s.isPhase5PackShard === true);
 
 async function executeShardsWithPool(allShards, limit) {
   if (allShards.length === 0) return [];
-  const launch = (shard) => runWorkerShard(
-    shard,
-    reporterPath,
-    shardFilterPath,
-    compileCacheDir,
-    hasPhase5PackShard && shard.isPhase5PackShard !== true,
-  );
+  const loweredPids = new Set();
+  const launch = (shard) => {
+    const promise = runWorkerShard(
+      shard,
+      reporterPath,
+      shardFilterPath,
+      compileCacheDir,
+      hasPhase5PackShard && shard.isPhase5PackShard !== true,
+      loweredPids,
+    );
+    if (shard.isPhase5PackShard === true) {
+      void promise.finally(() => {
+        for (const pid of loweredPids) {
+          try { setPriority(pid, 0); } catch {}
+        }
+        loweredPids.clear();
+      });
+    }
+    return promise;
+  };
   if (allShards.length <= limit) {
     return Promise.all(allShards.map(launch));
   }

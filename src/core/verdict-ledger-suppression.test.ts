@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { copyDirSync, resolveCacheRoot } from './cache.js';
-import { execGit, tryResolveLooseCommit } from './git.js';
+import { copyTemplateDirSync, resolveCacheRoot } from './cache.js';
+import { execGit, tryCommitAllLooseSync, tryResolveLooseCommit } from './git.js';
 import { detectGateLoosening } from './verdict-ledger.js';
 
 let cachedSuppressionGitTemplate: string | undefined;
@@ -40,13 +40,22 @@ async function suppressions(
 ) {
   const cache = resolveCacheRoot();
   await mkdir(cache, { recursive: true });
-  const repo = await mkdtemp(join(cache, 'verdict-suppression-test-'));
+  const repo = await mkdtemp(join(await realpath(cache), 'verdict-suppression-test-'));
   t.after(() => rm(repo, { recursive: true, force: true }));
-  copyDirSync(ensureSuppressionGitTemplate(), join(repo, '.git'));
+  copyTemplateDirSync(ensureSuppressionGitTemplate(), join(repo, '.git'));
   const git = (...args: string[]) => execGit(repo, args);
   for (const [key, value] of config) await git('config', key, value);
   const commit = async (contents: string) => {
     await writeFile(join(repo, path), contents);
+    if (config.length === 0) {
+      const fastCommit = tryCommitAllLooseSync(repo, {
+        message: 'fixture change',
+        allowEmpty: true,
+        authorName: 'Verdict Test',
+        authorEmail: 'verdict@example.test',
+      });
+      if (fastCommit !== undefined) return fastCommit;
+    }
     await git('add', '-A');
     await git('commit', '--allow-empty', '-m', 'fixture change');
     const fast = await tryResolveLooseCommit(repo, 'HEAD');

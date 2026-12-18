@@ -7,7 +7,7 @@ import { basename, dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { copyDirSync } from './core/cache.js';
+import { copyTemplateDirSync } from './core/cache.js';
 import { findingFingerprint } from './core/ratchet.js';
 import type { GateFinding, RatchetedCheckResult } from './types.js';
 
@@ -130,7 +130,7 @@ async function fixture(t: TestContext, specSource: string | Buffer = debt) {
   let base: string;
   if (typeof specSource === 'string') {
     const tpl = getOrCreatePolicyRepoTemplate(specSource);
-    copyDirSync(tpl.dir, cwd);
+    copyTemplateDirSync(tpl.dir, cwd);
     git('status', '--porcelain');
     base = tpl.base;
   } else {

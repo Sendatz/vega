@@ -3,7 +3,6 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -92,7 +91,7 @@ test('Windows npm packs use the installed JavaScript CLI and keep the pack spec 
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'svega-pyramid-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, 'repo');
   const cache = join(root, 'cache');
   const gitConfig = join(root, 'gitconfig');
