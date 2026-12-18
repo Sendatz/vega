@@ -743,7 +743,12 @@ function tryParseCleanMaterializedCheckout(
   return { listing: Buffer.concat(listingChunks), clean };
 }
 
-function resolveExecutableOnPath(binary: string, rawPath: string | undefined): string | undefined {
+const trustedCandidateGitDirs: ReadonlySet<string> = new Set(['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin']);
+
+function resolveExecutableInfoOnPath(
+  binary: string,
+  rawPath: string | undefined,
+): { readonly candidate: string; readonly resolved: string } | undefined {
   if (!rawPath || process.platform === 'win32') return undefined;
   for (const dir of rawPath.split(delimiter)) {
     if (!dir) continue;
@@ -751,21 +756,24 @@ function resolveExecutableOnPath(binary: string, rawPath: string | undefined): s
     const st = statSync(candidate, { throwIfNoEntry: false });
     if (st?.isFile() && (st.mode & 0o111) !== 0) {
       try {
-        return realpathSync(candidate);
+        return { candidate, resolved: realpathSync(candidate) };
       } catch {
-        return candidate;
+        return { candidate, resolved: candidate };
       }
     }
   }
   return undefined;
 }
 
-const initialSystemGitPath = resolveExecutableOnPath('git', process.env.PATH);
+const initialSystemGitPath = resolveExecutableInfoOnPath('git', process.env.PATH)?.resolved;
 
 function isSystemGitCandidateActive(): boolean {
-  return process.platform !== 'win32'
-    && initialSystemGitPath !== undefined
-    && resolveExecutableOnPath('git', ambientEnv().PATH) === initialSystemGitPath;
+  if (process.platform === 'win32') return false;
+  const info = resolveExecutableInfoOnPath('git', ambientEnv().PATH);
+  if (info === undefined) return false;
+  if (initialSystemGitPath !== undefined && info.resolved === initialSystemGitPath) return true;
+  return trustedCandidateGitDirs.has(dirname(info.candidate))
+    && /^(?:\/usr\/|\/bin\/|\/opt\/homebrew\/|\/Library\/|\/Applications\/)/.test(info.resolved);
 }
 
 interface PendingMaterializeFile {
@@ -781,8 +789,7 @@ function tryMaterializeSmallSha1Candidate(
   candidateTreeSha: string,
   objectsDirs: readonly string[],
 ): boolean {
-  if (process.platform === 'win32' || initialSystemGitPath === undefined) return false;
-  if (resolveExecutableOnPath('git', ambientEnv().PATH) !== initialSystemGitPath) return false;
+  if (!isSystemGitCandidateActive()) return false;
   const files: PendingMaterializeFile[] = [];
   const dirsToCreate: string[] = [];
   let visitedTrees = 0;

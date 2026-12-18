@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'node:zlib';
 import type { ChangedScope, LineRange } from '../types.js';
 import { resolveGitCommonDirectory } from './git-common-dir.js';
-import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
+import { ambientEnv, withAmbientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -1779,7 +1779,9 @@ export async function computeModelTriggerPaths(worktreeRoot: string, baseSha: st
   ].sort();
 }
 
-function resolveGitBinaryOnPath(rawPath: string | undefined): string | undefined {
+const trustedSystemGitDirs: ReadonlySet<string> = new Set(['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin']);
+
+function resolveGitBinaryInfo(rawPath: string | undefined): { readonly candidate: string; readonly resolved: string } | undefined {
   if (!rawPath || process.platform === 'win32') return undefined;
   for (const dir of rawPath.split(delimiter)) {
     if (!dir) continue;
@@ -1787,21 +1789,24 @@ function resolveGitBinaryOnPath(rawPath: string | undefined): string | undefined
     const st = statSync(candidate, { throwIfNoEntry: false });
     if (st?.isFile() && (st.mode & 0o111) !== 0) {
       try {
-        return realpathSync(candidate);
+        return { candidate, resolved: realpathSync(candidate) };
       } catch {
-        return candidate;
+        return { candidate, resolved: candidate };
       }
     }
   }
   return undefined;
 }
 
-const initialSystemGitBinary = resolveGitBinaryOnPath(process.env.PATH);
+const initialSystemGitBinary = resolveGitBinaryInfo(process.env.PATH)?.resolved;
 
 function isSystemGitActive(): boolean {
-  return process.platform !== 'win32'
-    && initialSystemGitBinary !== undefined
-    && resolveGitBinaryOnPath(ambientEnv().PATH) === initialSystemGitBinary;
+  if (process.platform === 'win32') return false;
+  const info = resolveGitBinaryInfo(ambientEnv().PATH);
+  if (info === undefined) return false;
+  if (initialSystemGitBinary !== undefined && info.resolved === initialSystemGitBinary) return true;
+  return trustedSystemGitDirs.has(dirname(info.candidate))
+    && /^(?:\/usr\/|\/bin\/|\/opt\/homebrew\/|\/Library\/|\/Applications\/)/.test(info.resolved);
 }
 
 function addPatchIdCarry(sum: Buffer, add: Buffer): void {
@@ -3568,4 +3573,688 @@ async function tryExecGitWriteInProcess(cwd: string, callerArgs: readonly string
   }
 
   return undefined;
+}
+
+export function tryRefreshWorktreeIndexStatCacheSync(worktreeRoot: string): boolean {
+  if (process.platform === 'win32') return false;
+  const dirs = resolveLocalGitDirsSync(worktreeRoot);
+  if (dirs === undefined) return false;
+  if (statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return false;
+  const indexPath = join(dirs.gitDir, 'index');
+  let raw: Buffer;
+  try {
+    raw = readFileSync(indexPath);
+  } catch {
+    return false;
+  }
+  if (raw.length < 32 || raw.subarray(0, 4).toString('latin1') !== 'DIRC' || raw.readUInt32BE(4) !== 2) {
+    return false;
+  }
+  const trailerOffset = raw.length - 20;
+  const count = raw.readUInt32BE(8);
+  if (count > 64) return false;
+  if (!createHash('sha1').update(raw.subarray(0, trailerOffset)).digest().equals(raw.subarray(trailerOffset))) {
+    return false;
+  }
+  const copy = Buffer.from(raw);
+  let offset = 12;
+  for (let i = 0; i < count; i++) {
+    if (offset + 62 >= trailerOffset) return false;
+    const mode = copy.readUInt32BE(offset + 24);
+    if (mode !== 0o100644 && mode !== 0o100755) return false;
+    const flags = copy.readUInt16BE(offset + 60);
+    if ((flags & 0xf000) !== 0) return false;
+    const nulPos = copy.indexOf(0, offset + 62);
+    if (nulPos < 0 || nulPos >= trailerOffset) return false;
+    const relPath = copy.subarray(offset + 62, nulPos).toString('utf8');
+    if (relPath.includes('\ufffd')) return false;
+    const st = lstatSync(join(worktreeRoot, relPath), { bigint: true, throwIfNoEntry: false });
+    if (st === undefined || !st.isFile() || st.isSymbolicLink()) return false;
+    copy.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, offset);
+    copy.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, offset + 4);
+    copy.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, offset + 8);
+    copy.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, offset + 12);
+    copy.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, offset + 16);
+    copy.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, offset + 20);
+    copy.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, offset + 28);
+    copy.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, offset + 32);
+    copy.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, offset + 36);
+    offset += ((nulPos - offset) + 8) & ~7;
+  }
+  if (offset > trailerOffset) return false;
+  createHash('sha1').update(copy.subarray(0, trailerOffset)).digest().copy(copy, trailerOffset);
+  try {
+    writeFileSync(indexPath, copy);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryResolveLooseCommitSync(worktreeRoot: string, ref: string): string | undefined {
+  const dirs = resolveLocalGitDirsSync(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  if (/^[0-9a-f]{40}$/.test(ref)) {
+    return isLooseCommitInDirs(objectsDirs, ref) ? ref : undefined;
+  }
+  const hasPackedRefs = statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined;
+  const normalizedRef = ref === '@' ? 'HEAD' : ref;
+  let current: string | undefined;
+  if (
+    normalizedRef === 'HEAD'
+    || (normalizedRef.startsWith('refs/') && !normalizedRef.includes('..') && !/[~^:@\\*?[{\s]/.test(normalizedRef))
+  ) {
+    current = normalizedRef;
+  } else if (
+    !hasPackedRefs && /^[A-Za-z0-9._/-]+$/.test(normalizedRef) && !normalizedRef.includes('..')
+    && statSync(join(dirs.gitDir, normalizedRef), { throwIfNoEntry: false }) === undefined
+    && statSync(join(dirs.commonDir, normalizedRef), { throwIfNoEntry: false }) === undefined
+    && statSync(join(dirs.commonDir, 'refs', normalizedRef), { throwIfNoEntry: false }) === undefined
+    && statSync(join(dirs.commonDir, 'refs', 'tags', normalizedRef), { throwIfNoEntry: false }) === undefined
+  ) {
+    if (statSync(join(dirs.commonDir, 'refs', 'heads', normalizedRef), { throwIfNoEntry: false })?.isFile()) {
+      current = `refs/heads/${normalizedRef}`;
+    } else if (statSync(join(dirs.commonDir, 'refs', 'remotes', normalizedRef), { throwIfNoEntry: false })?.isFile()) {
+      current = `refs/remotes/${normalizedRef}`;
+    }
+  }
+  if (current === undefined) return undefined;
+  let refToRead = current;
+  for (let depth = 0; depth < 5; depth++) {
+    const refPath = refToRead === 'HEAD' ? join(dirs.gitDir, 'HEAD') : join(dirs.commonDir, refToRead);
+    let raw: string;
+    try {
+      raw = readFileSync(refPath, 'utf8');
+    } catch {
+      return undefined;
+    }
+    const trimmed = raw.replace(/\r?\n$/, '');
+    if (trimmed.startsWith('ref: ')) {
+      const next = trimmed.slice('ref: '.length);
+      if (!next.startsWith('refs/') || next.includes('..')) return undefined;
+      refToRead = next;
+      continue;
+    }
+    return isLooseCommitInDirs(objectsDirs, trimmed) ? trimmed : undefined;
+  }
+  return undefined;
+}
+
+function inspectWorktreeConfigSafetySync(
+  dirs: { readonly gitDir: string; readonly commonDir: string },
+  env: NodeJS.ProcessEnv,
+): { readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean } {
+  const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false };
+  if (process.platform === 'win32' || env.GIT_INDEX_FILE === '' || !hasBenignGitConfigEnv(env)) return unsafe;
+  const home = env.HOME ?? homedir();
+  let hasGlobalIgnore = false;
+  if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
+    if (env.GIT_CONFIG_SYSTEM !== undefined) {
+      if (env.GIT_CONFIG_SYSTEM !== '/dev/null' && env.GIT_CONFIG_SYSTEM !== '') {
+        const sys = inspectGlobalConfigChainSync(env.GIT_CONFIG_SYSTEM, home);
+        if (!sys.safeNoExcludes) return unsafe;
+        if (sys.hasExcludesFile) hasGlobalIgnore = true;
+      }
+    } else {
+      if (cachedSysCfgUnsafeForTree === undefined) {
+        const sys = inspectGlobalConfigChainSync('/etc/gitconfig', home);
+        cachedSysCfgUnsafeForTree = !sys.safeNoExcludes || sys.hasExcludesFile;
+      }
+      if (cachedSysCfgUnsafeForTree) return unsafe;
+    }
+  }
+  let localCfg = '';
+  try {
+    localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+  } catch {
+    return unsafe;
+  }
+  if (localCfg === '' || unsafeLocalTreeConfig.test(localCfg)) return unsafe;
+  if (dirs.gitDir !== dirs.commonDir) {
+    let wtCfg = '';
+    try { wtCfg = readFileSync(join(dirs.gitDir, 'config.worktree'), 'utf8'); } catch {}
+    if (wtCfg !== '' && unsafeLocalTreeConfig.test(wtCfg)) return unsafe;
+  }
+  const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
+    ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
+    : [join(home, '.gitconfig'), join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'config')];
+  for (const gp of globalPaths) {
+    const g = inspectGlobalConfigChainSync(gp, home);
+    if (!g.safeNoExcludes) return unsafe;
+    if (g.hasExcludesFile) hasGlobalIgnore = true;
+  }
+  if (env.GIT_CONFIG_GLOBAL !== '/dev/null' && env.GIT_ATTR_NOSYSTEM !== '1') {
+    const xdgAttr = join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'attributes');
+    if (statSync(xdgAttr, { throwIfNoEntry: false }) !== undefined) return unsafe;
+  }
+  if (env.GIT_CONFIG_GLOBAL !== '/dev/null' && !hasGlobalIgnore) {
+    const xdgIgnore = join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'ignore');
+    if (statSync(xdgIgnore, { throwIfNoEntry: false }) !== undefined) hasGlobalIgnore = true;
+  }
+  if (statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return unsafe;
+  if (statSync(join(dirs.gitDir, 'info', 'sparse-checkout'), { throwIfNoEntry: false }) !== undefined) return unsafe;
+  let excludeRaw = '';
+  try { excludeRaw = readFileSync(join(dirs.commonDir, 'info', 'exclude'), 'utf8'); } catch {}
+  const hasLocalExclude = !excludeRaw.split(/\r?\n/).every((line) => line.trim() === '' || line.startsWith('#'));
+  return {
+    safeForCleanCheck: true,
+    safeForUntrackedList: !hasGlobalIgnore && !hasLocalExclude,
+  };
+}
+
+function tryStageAllSync(worktreeRoot: string, dirs: { readonly gitDir: string; readonly commonDir: string }, env: NodeJS.ProcessEnv): boolean {
+  let localCfg = '';
+  try {
+    localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+  } catch {
+    return false;
+  }
+  if (localCfg === '' || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(localCfg)) return false;
+  const safety = inspectWorktreeConfigSafetySync(dirs, env);
+  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
+  const indexPath = join(dirs.gitDir, 'index');
+  if (statSync(indexPath, { throwIfNoEntry: false })?.isFile()) {
+    try {
+      if (parseDircV2RawEntrySlices(readFileSync(indexPath)) === undefined) return false;
+    } catch {
+      return false;
+    }
+  }
+  const state: {
+    filesSeen: number;
+    aborted: boolean;
+    readonly payloads: Buffer[];
+    readonly indexFiles: PendingCommitIndexFile[];
+  } = { filesSeen: 0, aborted: false, payloads: [], indexFiles: [] };
+  const rootOid = collectDiskCommitTreeSync(worktreeRoot, '', true, state);
+  if (state.aborted || rootOid === null) return false;
+  state.indexFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+  const entryBuffers: Buffer[] = [];
+  for (const file of state.indexFiles) {
+    let st;
+    try {
+      st = lstatSync(file.fullPath, { bigint: true });
+    } catch {
+      return false;
+    }
+    const entryLen = (62 + file.pathBuf.length + 8) & ~7;
+    const entry = Buffer.alloc(entryLen);
+    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
+    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
+    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
+    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
+    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
+    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
+    entry.writeUInt32BE(file.exec ? 0o100755 : 0o100644, 24);
+    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
+    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
+    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
+    file.oidBuf.copy(entry, 40);
+    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
+    file.pathBuf.copy(entry, 62);
+    entryBuffers.push(entry);
+  }
+  try {
+    for (const payload of state.payloads) {
+      writeLooseSha1ObjectSync(dirs.commonDir, payload);
+    }
+    const header = Buffer.alloc(12);
+    header.write('DIRC', 0, 'latin1');
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(state.indexFiles.length, 8);
+    const indexBody = Buffer.concat([header, ...entryBuffers]);
+    const indexTrailer = createHash('sha1').update(indexBody).digest();
+    writeFileSync(indexPath, Buffer.concat([indexBody, indexTrailer]));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryStageRegularFilesSync(
+  worktreeRoot: string,
+  dirs: { readonly gitDir: string; readonly commonDir: string },
+  relPaths: readonly string[],
+  env: NodeJS.ProcessEnv,
+): boolean {
+  let localCfg = '';
+  try {
+    localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+  } catch {
+    return false;
+  }
+  if (localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || unsafeLocalTreeConfig.test(localCfg)) {
+    return false;
+  }
+  const safety = inspectWorktreeConfigSafetySync(dirs, env);
+  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
+  if (statSync(join(worktreeRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
+  if (statSync(join(worktreeRoot, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return false;
+  const indexPath = join(dirs.gitDir, 'index');
+  let entryMap: Map<string, Buffer> | undefined;
+  if (statSync(indexPath, { throwIfNoEntry: false })?.isFile()) {
+    try {
+      entryMap = parseDircV2RawEntrySlices(readFileSync(indexPath));
+    } catch {
+      return false;
+    }
+    if (entryMap === undefined) return false;
+  } else {
+    entryMap = new Map();
+  }
+  const payloads: Buffer[] = [];
+  for (const relPath of relPaths) {
+    const parts = relPath.split('/');
+    let parentCur = worktreeRoot;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const part = parts[i];
+      if (!part) return false;
+      parentCur = join(parentCur, part);
+      const pst = lstatSync(parentCur, { throwIfNoEntry: false });
+      if (pst === undefined || !pst.isDirectory() || pst.isSymbolicLink()) return false;
+      if (statSync(join(parentCur, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
+      if (statSync(join(parentCur, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return false;
+    }
+    const fullPath = join(worktreeRoot, relPath);
+    const st = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
+    if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 524_288n) return false;
+    let content: Buffer;
+    try {
+      content = readFileSync(fullPath);
+    } catch {
+      return false;
+    }
+    const blobPayload = Buffer.concat([Buffer.from(`blob ${content.length}\0`, 'latin1'), content]);
+    const blobOid = createHash('sha1').update(blobPayload).digest();
+    payloads.push(blobPayload);
+    const pathBuf = Buffer.from(relPath, 'utf8');
+    const exec = (Number(st.mode) & 0o111) !== 0;
+    const entryLen = (62 + pathBuf.length + 8) & ~7;
+    const entry = Buffer.alloc(entryLen);
+    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
+    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
+    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
+    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
+    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
+    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
+    entry.writeUInt32BE(exec ? 0o100755 : 0o100644, 24);
+    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
+    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
+    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
+    blobOid.copy(entry, 40);
+    entry.writeUInt16BE(Math.min(pathBuf.length, 0x0fff), 60);
+    pathBuf.copy(entry, 62);
+    entryMap.set(relPath, entry);
+  }
+  if (entryMap.size > 64) return false;
+  const sorted = [...entryMap.entries()]
+    .map(([p, buf]) => ({ path: p, key: Buffer.from(p, 'utf8'), buf }))
+    .sort((a, b) => Buffer.compare(a.key, b.key));
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const cur = sorted[i];
+    const next = sorted[i + 1];
+    if (cur !== undefined && next !== undefined && next.path.startsWith(`${cur.path}/`)) return false;
+  }
+  try {
+    for (const payload of payloads) {
+      writeLooseSha1ObjectSync(dirs.commonDir, payload);
+    }
+    const header = Buffer.alloc(12);
+    header.write('DIRC', 0, 'latin1');
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(sorted.length, 8);
+    const body = Buffer.concat([header, ...sorted.map((s) => s.buf)]);
+    const trailer = createHash('sha1').update(body).digest();
+    writeFileSync(indexPath, Buffer.concat([body, trailer]));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryExecGitSyncBody(cwd: string, callerArgs: readonly string[]): string | undefined {
+  if (process.platform === 'win32' || !isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
+    return undefined;
+  }
+  const env = ambientEnv();
+  if (env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE || env.GIT_INDEX_FILE) return undefined;
+  let inlineName: string | undefined;
+  let inlineEmail: string | undefined;
+  let inlineHooksNull = false;
+  let inlineGpgFalse = false;
+  let idx = 0;
+  while (callerArgs[idx] === '-c' || callerArgs[idx] === '--no-optional-locks' || callerArgs[idx] === '--no-replace-objects') {
+    if (callerArgs[idx] !== '-c') {
+      idx += 1;
+      continue;
+    }
+    const pair = callerArgs[idx + 1];
+    if (pair === undefined) return undefined;
+    const eq = pair.indexOf('=');
+    if (eq <= 0) return undefined;
+    const key = pair.slice(0, eq).toLowerCase();
+    const val = pair.slice(eq + 1);
+    if (key === 'user.name') inlineName = val;
+    else if (key === 'user.email') inlineEmail = val;
+    else if (key === 'commit.gpgsign') {
+      if (val.toLowerCase() !== 'false' && val !== '0') return undefined;
+      inlineGpgFalse = true;
+    } else if (key === 'core.hookspath') {
+      if (val !== '/dev/null' && val !== '') return undefined;
+      inlineHooksNull = val === '/dev/null';
+    } else {
+      return undefined;
+    }
+    idx += 2;
+  }
+  const hasInlineConfig = inlineName !== undefined || inlineEmail !== undefined || inlineHooksNull || inlineGpgFalse;
+  const rest = idx === 0 ? callerArgs : callerArgs.slice(idx);
+  const sub = rest[0];
+
+  if (sub === 'rev-parse' && !hasInlineConfig) {
+    let target: string | undefined;
+    if (rest.length === 2 && rest[1] !== undefined && !rest[1].startsWith('-')) target = rest[1];
+    else if (rest.length === 3 && rest[1] === '--verify' && rest[2] !== undefined && !rest[2].startsWith('-')) target = rest[2];
+    else if (rest.length === 4 && rest[1] === '--verify' && (rest[2] === '--quiet' || rest[2] === '--end-of-options') && rest[3] !== undefined) target = rest[3];
+    if (target !== undefined && !target.endsWith('^{tree}')) {
+      const commitRef = target.endsWith('^{commit}') ? target.slice(0, -'^{commit}'.length) : target;
+      if (!commitRef.includes(':') && !commitRef.includes('^') && !commitRef.includes('~')) {
+        const sha = tryResolveLooseCommitSync(cwd, commitRef);
+        if (sha !== undefined) return `${sha}\n`;
+      }
+    }
+    return undefined;
+  }
+
+  if (sub === 'status' && !hasInlineConfig && rest.length >= 2) {
+    const flags = rest.slice(1);
+    if (
+      (flags.includes('--porcelain') || flags.includes('--porcelain=v1'))
+      && flags.every((f) => f === '--porcelain' || f === '--porcelain=v1' || f === '-z' || f === '--untracked-files=all' || f === '-uall' || f === '-u')
+    ) {
+      const dirs = resolveLocalGitDirsSync(cwd);
+      const headSha = tryResolveLooseCommitSync(cwd, 'HEAD');
+      if (dirs !== undefined && headSha !== undefined && inspectWorktreeConfigSafetySync(dirs, env).safeForCleanCheck) {
+        const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+        const headTree = objectsDirs === undefined ? undefined : readLooseCommitTreeInDirs(objectsDirs, headSha);
+        if (headTree !== undefined) {
+          const indexPath = join(dirs.gitDir, 'index');
+          let indexEntries: Map<string, DiskFileEntry> | undefined;
+          if (statSync(indexPath, { throwIfNoEntry: false })?.isFile()) {
+            try { indexEntries = parseDircV2RegularEntries(readFileSync(indexPath)); } catch {}
+          } else {
+            indexEntries = new Map();
+          }
+          if (indexEntries !== undefined) {
+            const state: DiskTreeWalkState = { filesSeen: 0, aborted: false, files: new Map() };
+            const diskOid = computeDiskTreeOid(cwd, '', true, state);
+            if (!state.aborted && diskOid !== null && diskOid.toString('hex') === headTree && indexEntries.size === state.files.size) {
+              let match = true;
+              for (const [p, d] of state.files) {
+                const ie = indexEntries.get(p);
+                if (ie === undefined || ie.mode !== d.mode || !ie.oid.equals(d.oid)) { match = false; break; }
+              }
+              if (match) return '';
+            }
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  if (sub === 'update-ref' && !hasInlineConfig && rest.length === 3 && rest[1] !== undefined && rest[2] !== undefined) {
+    const ref = rest[1];
+    if (
+      (ref.startsWith('refs/heads/') || ref.startsWith('refs/remotes/'))
+      && !ref.includes('..') && !ref.endsWith('.lock') && !/[~^:@\\*?[{\s]/.test(ref)
+    ) {
+      const dirs = resolveLocalGitDirsSync(cwd);
+      if (dirs !== undefined && statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) === undefined) {
+        const refFile = join(dirs.commonDir, ref);
+        if (statSync(`${refFile}.lock`, { throwIfNoEntry: false }) === undefined) {
+          const sha = tryResolveLooseCommitSync(cwd, rest[2]);
+          if (sha !== undefined) {
+            try {
+              mkdirSync(dirname(refFile), { recursive: true });
+              writeFileSync(refFile, `${sha}\n`);
+              return '';
+            } catch {}
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  if (
+    sub === 'init' && !hasInlineConfig
+    && (process.platform === 'darwin' || process.platform === 'linux')
+    && !env.GIT_TEMPLATE_DIR && !env.GIT_DEFAULT_BRANCH && !env.GIT_DEFAULT_HASH
+  ) {
+    let quiet = false;
+    let branch: string | undefined;
+    let targetArg: string | undefined;
+    for (let i = 1; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === undefined) return undefined;
+      if (arg === '-q' || arg === '--quiet') quiet = true;
+      else if (arg === '--template=' || arg === '--object-format=sha1') continue;
+      else if (arg === '-b' || arg === '-qb' || arg === '--initial-branch') {
+        if (arg === '-qb') quiet = true;
+        branch = rest[++i];
+        if (branch === undefined) return undefined;
+      } else if (arg.startsWith('--initial-branch=')) {
+        branch = arg.slice('--initial-branch='.length);
+      } else if (!arg.startsWith('-') && targetArg === undefined) {
+        targetArg = arg;
+      } else {
+        return undefined;
+      }
+    }
+    if (branch === undefined) {
+      if (env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1') branch = 'master';
+      else return undefined;
+    }
+    if (!isSimpleValidBranchName(branch)) return undefined;
+    const targetDir = targetArg === undefined ? cwd : resolve(cwd, targetArg);
+    if (targetArg === undefined && !statSync(targetDir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+    if (lstatSync(join(targetDir, '.git'), { throwIfNoEntry: false }) !== undefined) return undefined;
+    try {
+      const dotGit = join(targetDir, '.git');
+      for (const dir of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
+        mkdirSync(join(dotGit, dir), { recursive: true });
+      }
+      writeFileSync(join(dotGit, 'HEAD'), `ref: refs/heads/${branch}\n`);
+      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+      writeFileSync(
+        join(dotGit, 'config'),
+        `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}`,
+      );
+      return quiet ? '' : `Initialized empty Git repository in ${realpathSync(dotGit)}/\n`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (sub === 'config' && !hasInlineConfig) {
+    let key: string | undefined;
+    let value: string | undefined;
+    if (rest.length === 3) { key = rest[1]; value = rest[2]; }
+    else if (rest.length === 4 && rest[1] === '--local') { key = rest[2]; value = rest[3]; }
+    if (key === undefined || value === undefined || /[\0\r\n"\\;#]/.test(value) || value !== value.trim()) return undefined;
+    const lower = key.toLowerCase();
+    const dot = lower.indexOf('.');
+    if (dot <= 0 || lower.indexOf('.', dot + 1) !== -1) return undefined;
+    if (
+      lower !== 'user.name' && lower !== 'user.email' && lower !== 'commit.gpgsign'
+      && lower !== 'core.hookspath' && lower !== 'core.precomposeunicode'
+    ) return undefined;
+    if (lower === 'commit.gpgsign' && value.toLowerCase() !== 'false' && value !== '0') return undefined;
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined || dirs.gitDir !== dirs.commonDir) return undefined;
+    const cfgPath = join(dirs.commonDir, 'config');
+    let existing = '';
+    try { existing = readFileSync(cfgPath, 'utf8'); } catch { return undefined; }
+    if (existing === '' || /\[(?:include|includeIf)\b|worktreeConfig/i.test(existing)) return undefined;
+    const prefix = existing.endsWith('\n') ? existing : `${existing}\n`;
+    try {
+      writeFileSync(cfgPath, `${prefix}[${key.slice(0, dot)}]\n\t${key.slice(dot + 1)} = ${value}\n`);
+      return '';
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (sub === 'add' && !hasInlineConfig && rest.length >= 2) {
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined) return undefined;
+    if (statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
+    let canonicalCwd: string;
+    try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
+    const isRoot = dirs.gitDir === dirs.commonDir
+      ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalCwd
+      : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
+    if (!isRoot) return undefined;
+    const isStageAll = (
+      (rest.length === 2 && (rest[1] === '-A' || rest[1] === '.' || rest[1] === '--all'))
+      || (rest.length === 3 && ((rest[1] === '--all' && rest[2] === '--') || (rest[1] === '-A' && rest[2] === '.')))
+    );
+    if (isStageAll) {
+      return tryStageAllSync(canonicalCwd, dirs, env) ? '' : undefined;
+    }
+    const rawFiles = rest[1] === '--' ? rest.slice(2) : rest.slice(1);
+    if (
+      rawFiles.length >= 1 && rawFiles.length <= 8
+      && rawFiles.every((f) => (
+        !f.startsWith('-') && !f.startsWith('/') && !f.endsWith('/')
+        && !/[\0\r\n*?[\\:]/.test(f) && f === f.normalize('NFC')
+        && f.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..' && seg !== '.git' && seg !== '.gitignore' && seg !== '.gitattributes')
+      ))
+    ) {
+      return tryStageRegularFilesSync(canonicalCwd, dirs, rawFiles, env) ? '' : undefined;
+    }
+    return undefined;
+  }
+
+  if (sub === 'commit' && !env.GIT_AUTHOR_DATE && !env.GIT_COMMITTER_DATE) {
+    let quiet = false;
+    let allTracked = false;
+    let allowEmpty = false;
+    let noVerify = false;
+    let message: string | undefined;
+    for (let i = 1; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === undefined) return undefined;
+      if (arg === '-q' || arg === '--quiet') quiet = true;
+      else if (arg === '-a' || arg === '--all') allTracked = true;
+      else if (arg === '--allow-empty') allowEmpty = true;
+      else if (arg === '-n' || arg === '--no-verify') noVerify = true;
+      else if (arg === '-m' || arg === '--message') {
+        if (message !== undefined) return undefined;
+        message = rest[++i];
+      } else if (arg.startsWith('--message=')) {
+        if (message !== undefined) return undefined;
+        message = arg.slice('--message='.length);
+      } else if (/^-[qamn]+$/.test(arg)) {
+        const flags = arg.slice(1);
+        const mPos = flags.indexOf('m');
+        if (mPos !== -1 && mPos !== flags.length - 1) return undefined;
+        if (flags.includes('q')) quiet = true;
+        if (flags.includes('a')) allTracked = true;
+        if (flags.includes('n')) noVerify = true;
+        if (mPos !== -1) {
+          if (message !== undefined) return undefined;
+          message = rest[++i];
+        }
+      } else {
+        return undefined;
+      }
+    }
+    if (message === undefined) return undefined;
+    const cleanMsg = message.endsWith('\n') ? message.slice(0, -1) : message;
+    if (
+      cleanMsg === '' || /[\0\r]/.test(cleanMsg) || cleanMsg.startsWith('\n')
+      || cleanMsg.endsWith('\n') || /[ \t]$/m.test(cleanMsg) || cleanMsg.includes('\n\n\n')
+    ) return undefined;
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined) return undefined;
+    let localCfg: string;
+    try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
+    if (localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(localCfg)) {
+      return undefined;
+    }
+    if (dirs.gitDir !== dirs.commonDir && statSync(join(dirs.gitDir, 'config.worktree'), { throwIfNoEntry: false }) !== undefined) {
+      return undefined;
+    }
+    const parsedLocal = parsePlainLocalCommitConfig(localCfg);
+    if (parsedLocal === undefined) return undefined;
+    let envCfgName: string | undefined;
+    let envCfgEmail: string | undefined;
+    let envHooksNull = false;
+    let envGpgFalse = false;
+    const cfgCount = env.GIT_CONFIG_COUNT ? Number(env.GIT_CONFIG_COUNT) : 0;
+    for (let i = 0; i < cfgCount; i++) {
+      const k = (env[`GIT_CONFIG_KEY_${i}`] ?? '').toLowerCase();
+      const v = env[`GIT_CONFIG_VALUE_${i}`] ?? '';
+      if (k === 'user.name') envCfgName = v;
+      else if (k === 'user.email') envCfgEmail = v;
+      else if (k === 'core.hookspath') {
+        if (v !== '/dev/null' && v !== '') return undefined;
+        if (v === '/dev/null') envHooksNull = true;
+      } else if (k === 'commit.gpgsign') {
+        if (v.toLowerCase() !== 'false' && v !== '0') return undefined;
+        envGpgFalse = true;
+      }
+    }
+    const globalFlags = inspectGlobalHooksOrGpgSync(env);
+    const gpgExplicitFalse = inlineGpgFalse || envGpgFalse
+      || parsedLocal.gpgSign?.toLowerCase() === 'false' || parsedLocal.gpgSign === '0';
+    if (!gpgExplicitFalse && (parsedLocal.gpgSign !== undefined || globalFlags.hasGpgSign)) return undefined;
+    const hooksDisabled = inlineHooksNull || envHooksNull || parsedLocal.hooksPath === '/dev/null';
+    if (!hooksDisabled) {
+      if (parsedLocal.hooksPath !== undefined || globalFlags.hasHooksPath) return undefined;
+      const hooksDir = join(dirs.commonDir, 'hooks');
+      if (statSync(hooksDir, { throwIfNoEntry: false })?.isDirectory()) {
+        const hookNames = noVerify
+          ? ['prepare-commit-msg', 'post-commit']
+          : ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'];
+        if (hookNames.some((h) => statSync(join(hooksDir, h), { throwIfNoEntry: false }) !== undefined)) return undefined;
+      }
+    }
+    const resolvedName = inlineName ?? envCfgName ?? parsedLocal.userName;
+    const resolvedEmail = inlineEmail ?? envCfgEmail ?? parsedLocal.userEmail;
+    const authorName = env.GIT_AUTHOR_NAME ?? resolvedName;
+    const authorEmail = env.GIT_AUTHOR_EMAIL ?? resolvedEmail;
+    const committerName = env.GIT_COMMITTER_NAME ?? resolvedName;
+    const committerEmail = env.GIT_COMMITTER_EMAIL ?? resolvedEmail;
+    if (
+      !authorName || !authorEmail || !committerName || !committerEmail
+      || [authorName, authorEmail, committerName, committerEmail].some((v) => /[\r\n<>]/.test(v))
+    ) return undefined;
+    const sha = allTracked
+      ? tryCommitAllLooseSync(cwd, {
+        message: cleanMsg, allowEmpty, onlyTracked: true, authorName, authorEmail, committerName, committerEmail,
+      })
+      : tryCommitStagedIndexLooseSync(dirs, {
+        message: cleanMsg, allowEmpty, authorName, authorEmail, committerName, committerEmail,
+      });
+    if (sha === undefined) return undefined;
+    return quiet ? '' : `[commit ${sha.slice(0, 7)}] ${cleanMsg.split('\n', 1)[0] ?? ''}\n`;
+  }
+
+  return undefined;
+}
+
+export function tryExecGitSyncInProcess(
+  cwd: string,
+  callerArgs: readonly string[],
+  envOverride?: NodeJS.ProcessEnv,
+): string | undefined {
+  return envOverride !== undefined
+    ? withAmbientEnv(envOverride, () => tryExecGitSyncBody(cwd, callerArgs))
+    : tryExecGitSyncBody(cwd, callerArgs);
 }

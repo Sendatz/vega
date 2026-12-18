@@ -5,18 +5,19 @@ import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { defaultWorkStorePath, workArtifactsDir } from './core/work.js';
+import { envWithoutGh } from './work-cli.test.fixture.js';
 
 async function makeCheckedTask(t: test.TestContext) {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
   const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-scope-trigger-')));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   mkdirSync(home);
-  const env: NodeJS.ProcessEnv = {
-    PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+  const offline = envWithoutGh({
     HOME: home,
     TMPDIR: root,
     XDG_CONFIG_HOME: join(home, '.config'),
@@ -24,8 +25,16 @@ async function makeCheckedTask(t: test.TestContext) {
     SVEGA_CACHE_DIR: join(root, 'cache'),
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
+  }, root);
+  const env: NodeJS.ProcessEnv = {
+    ...offline,
+    PATH: [dirname(process.execPath), offline.PATH ?? '', '/usr/bin', '/bin'].join(delimiter),
   };
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
+  const git = (cwd: string, ...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(cwd, args, env);
+    if (fast !== undefined) return fast.trim();
+    return execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
+  };
   const svega = async (...args: string[]) => {
     const res = await runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 60_000 });
     assert.equal(res.code, 0, `${args.join(' ')}\n${res.stdout}\n${res.stderr}`);

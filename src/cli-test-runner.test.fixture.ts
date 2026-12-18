@@ -18,7 +18,7 @@ const committedRepoTemplates = new Map<string, string>();
 
 function ensureTemplateRoot(): string {
   if (templateRootDir === undefined) {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'svega-git-tpl-')));
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'svega-git-tpl.noindex-')));
     templateRootDir = dir;
     process.once('exit', () => {
       try {

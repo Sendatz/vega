@@ -7,7 +7,7 @@ import test from 'node:test';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 
@@ -27,6 +27,8 @@ async function fixtureDir(t: test.TestContext, prefix: string): Promise<string> 
 }
 
 function git(cwd: string, ...args: string[]): string {
+  const fast = tryExecGitSyncInProcess(cwd, args, fixtureEnv);
+  if (fast !== undefined) return fast.trim();
   return execFileSync('git', args, { cwd, env: fixtureEnv, encoding: 'utf8' }).trim();
 }
 

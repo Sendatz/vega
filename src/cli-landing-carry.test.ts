@@ -7,7 +7,7 @@ import { basename, delimiter, dirname, join, relative } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { copyDirSync, ensureDir, resolveCacheRoot } from './core/cache.js';
-import { tryCommitAllLooseSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
 
 const gitEnv = {
   PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
@@ -21,6 +21,8 @@ const gitEnv = {
 };
 
 function git(cwd: string, ...args: string[]): string {
+  const fast = tryExecGitSyncInProcess(cwd, args, gitEnv);
+  if (fast !== undefined) return fast.trim();
   return execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
 }
 
