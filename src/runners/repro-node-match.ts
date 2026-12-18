@@ -1,0 +1,111 @@
+import { createHash } from 'node:crypto';
+import { basename } from 'node:path/win32';
+import type { ReproProof, TestExecutionEvidence } from '../types.js';
+import { nodeReproMode } from '../core/repro-node-mode.js';
+import { readReproBaseline } from './repro-baseline-report.js';
+import { nodeReproSpecTargets } from './repro-spec-targets.js';
+import { nodeReproTapTargets } from './repro-tap-targets.js';
+import { workspaceFiles } from './report-files.js';
+import { classifyTestExecution } from './test-evidence.js';
+import type { ReproCommandOutput } from './work.js';
+
+interface NodeReproMatchInput {
+  readonly recorded: ReproProof;
+  readonly artifactsDir: string;
+  readonly attempt: number;
+  readonly rerun: ReproCommandOutput;
+  readonly cwd: string;
+}
+
+type Report = { readonly format: 'tap' | 'node-spec'; readonly status: 'success' | 'failure'; readonly names: readonly string[] };
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function digest(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+export function isNodeTestRepro(command: readonly string[]): boolean {
+  const [executable = '', ...args] = command;
+  return /^node(?:\.exe)?$/.test(basename(executable)) && nodeReproMode(args) === 'test';
+}
+
+function execution(exitCode: number, stdout: string, stderr: string, cwd: string): TestExecutionEvidence {
+  return classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd, root: cwd } });
+}
+
+function report(
+  output: string,
+  evidence: TestExecutionEvidence,
+  cwd: string,
+  workspaceDigest: string | undefined,
+): Report | undefined {
+  const namesFile = workspaceFiles({ cwd, root: cwd });
+  if (evidence.format === 'tap') {
+    const names = nodeReproTapTargets(output, evidence, namesFile);
+    if (names !== undefined && (evidence.status === 'failure' || evidence.status === 'success')) {
+      return { format: 'tap', status: evidence.status, names };
+    }
+  }
+  if (evidence.format === 'node-spec') {
+    const names = nodeReproSpecTargets(output, evidence, namesFile, workspaceDigest);
+    if (names !== undefined && (evidence.status === 'failure' || evidence.status === 'success')) {
+      return { format: 'node-spec', status: evidence.status, names };
+    }
+  }
+  return undefined;
+}
+
+function oneReport(
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+  cwd: string,
+  workspaceDigest: string | undefined,
+): Report | undefined {
+  const stdoutEvidence = execution(exitCode, stdout, '', cwd);
+  const stderrEvidence = execution(exitCode, '', stderr, cwd);
+  const stdoutReport = report(stdout, stdoutEvidence, cwd, workspaceDigest);
+  const stderrReport = report(stderr, stderrEvidence, cwd, workspaceDigest);
+  if ((stdoutReport === undefined) === (stderrReport === undefined)) return undefined;
+  const selected = stdoutReport ?? stderrReport;
+  if (selected === undefined) return undefined;
+  const combined = execution(exitCode, stdout, stderr, cwd);
+  if (combined.format !== selected.format || combined.status !== selected.status) return undefined;
+  return selected;
+}
+
+export async function matchesNodeRepro(input: NodeReproMatchInput): Promise<boolean> {
+  const { recorded, artifactsDir, attempt, rerun, cwd } = input;
+  if (!isNodeTestRepro(recorded.command)
+    || recorded.expectation !== 'fail'
+    || !Number.isSafeInteger(recorded.exitCode)
+    || recorded.exitCode <= 0 || recorded.exitCode === 126 || recorded.exitCode === 127
+    || !Array.isArray(rerun.run.command)
+    || rerun.run.command.length !== recorded.command.length
+    || !rerun.run.command.every((part, index) => part === recorded.command[index])
+    || rerun.run.isolated !== recorded.isolated
+    || rerun.run.exitCode !== 0
+    || rerun.run.signal !== undefined && rerun.run.signal !== null
+    || rerun.run.timedOut
+    || rerun.stdoutTruncated || rerun.stderrTruncated
+    || digest(rerun.stdout) !== rerun.run.stdoutDigest
+    || digest(rerun.stderr) !== rerun.run.stderrDigest) return false;
+
+  const baseline = await readReproBaseline(artifactsDir, attempt, recorded);
+  if (baseline === undefined) return false;
+  let rerunStdout: string;
+  let rerunStderr: string;
+  try {
+    rerunStdout = strictUtf8.decode(rerun.stdout);
+    rerunStderr = strictUtf8.decode(rerun.stderr);
+  } catch {
+    return false;
+  }
+  const before = oneReport(baseline.stdout, baseline.stderr, recorded.exitCode, cwd, recorded.workspaceDigest);
+  const after = oneReport(rerunStdout, rerunStderr, 0, cwd, rerun.run.workspaceDigest);
+  if (before === undefined || after === undefined
+    || before.status !== 'failure' || before.names.length === 0
+    || after.status !== 'success' || before.format !== after.format) return false;
+  const passed = new Set(after.names);
+  return before.names.every((name) => passed.has(name));
+}

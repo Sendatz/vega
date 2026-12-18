@@ -3138,6 +3138,10 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const { root, ledger, legacy } = state;
   const [trunk, { records, legacyRoots }] = await Promise.all([trunkSha(root, args.value('trunk')), loadSharedVerdictLedger(ledger, legacy)]);
   const previous = findVerdict(records, prRef);
+  if (previous?.exception !== undefined) {
+    throw new Error('This review carries a policy exception, so svega pr and svega land cannot preview or merge it. '
+      + 'Use svega task check-merge <task-id>, then svega task merge <task-id>, for the task that holds the exception.');
+  }
   const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots });
   if (mode !== 'stack' && args.value('base') !== undefined) {
     const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
