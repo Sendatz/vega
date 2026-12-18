@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { stat, writeFile } from 'node:fs/promises';
+import { realpath, stat, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
@@ -312,6 +312,9 @@ export async function runReproCommand(options: RunReproOptions): Promise<ReproCo
 
   const env = sanitizeReproEnv(options.env, tmpDir, cacheDir);
   const executor = options.executor ?? defaultWorkExecutor;
+  const workspaceDigest = await realpath(options.cwd)
+    .then((root) => sha256Hex(Buffer.from(root, 'utf8')))
+    .catch(() => undefined);
   const result = await executor(command, args, {
     cwd: options.cwd,
     env,
@@ -341,6 +344,7 @@ export async function runReproCommand(options: RunReproOptions): Promise<ReproCo
       baseSha: options.baseSha,
       isolated: options.isolated,
       durationMs: result.durationMs,
+      ...(workspaceDigest === undefined ? {} : { workspaceDigest }),
     },
     stdout: cappedOut.buffer,
     stderr: cappedErr.buffer,
