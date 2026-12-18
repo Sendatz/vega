@@ -559,11 +559,13 @@ function resolveNearestModuleType(filePath: string): 'module' | 'commonjs' {
 }
 
 const validJsSyntaxDigests = new Set<string>();
-const jsSyntaxDiskCacheDir = join(resolveCacheRoot(), 'js-syntax-ok-v1');
+function resolveJsSyntaxDiskCacheDir(): string {
+  return join(resolveCacheRoot(ambientEnv()), 'js-syntax-ok-v1');
+}
 
 function hasPersistedValidJsSyntax(digest: string): boolean {
   if (validJsSyntaxDigests.has(digest)) return true;
-  if (statSync(join(jsSyntaxDiskCacheDir, digest.slice(0, 2), digest), { throwIfNoEntry: false })?.isFile()) {
+  if (statSync(join(resolveJsSyntaxDiskCacheDir(), digest.slice(0, 2), digest), { throwIfNoEntry: false })?.isFile()) {
     rememberValidJsSyntax(digest, false);
     return true;
   }
@@ -578,7 +580,7 @@ function rememberValidJsSyntax(digest: string, persistToDisk = true): void {
   validJsSyntaxDigests.add(digest);
   if (persistToDisk) {
     try {
-      const bucket = join(jsSyntaxDiskCacheDir, digest.slice(0, 2));
+      const bucket = join(resolveJsSyntaxDiskCacheDir(), digest.slice(0, 2));
       mkdirSync(bucket, { recursive: true, mode: 0o700 });
       writeFileSync(join(bucket, digest), '');
     } catch {}

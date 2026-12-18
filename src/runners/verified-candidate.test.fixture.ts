@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -61,7 +61,70 @@ interface CachedRepoTemplate {
 }
 
 let templateContainer: string | undefined;
+let emptyRepoGitDir: string | undefined;
 const repoTemplates = new Map<string, CachedRepoTemplate>();
+
+function getEmptyRepoGitDir(containerDir: string): string {
+  if (emptyRepoGitDir !== undefined) return emptyRepoGitDir;
+  const skel = join(containerDir, 'empty-skel');
+  git(containerDir, 'init', '-q', '--template=', '-b', 'main', skel);
+  git(skel, 'config', 'user.email', 'test@example.com');
+  git(skel, 'config', 'user.name', 'Test');
+  emptyRepoGitDir = join(skel, '.git');
+  return emptyRepoGitDir;
+}
+
+function tryBuildRepoTemplateFast(
+  containerDir: string,
+  tplRepo: string,
+  headFiles: Readonly<Record<string, string>>,
+): CachedRepoTemplate | undefined {
+  mkdirSync(tplRepo, { recursive: true });
+  copyDirSync(getEmptyRepoGitDir(containerDir), join(tplRepo, '.git'));
+  mkdirSync(join(tplRepo, 'src'), { recursive: true });
+  writeFileSync(join(tplRepo, 'src', 'app.txt'), 'broken\n');
+  writeFileSync(join(tplRepo, 'README.md'), 'readme\n');
+  const baseSha = tryCommitAllLooseSync(tplRepo, {
+    message: 'change',
+    authorName: 'Test',
+    authorEmail: 'test@example.com',
+  });
+  if (baseSha === undefined) return undefined;
+  const baseIndex = readFileSync(join(tplRepo, '.git', 'index'));
+  mkdirSync(join(tplRepo, '.git', 'refs', 'heads'), { recursive: true });
+  writeFileSync(join(tplRepo, '.git', 'refs', 'heads', 'reviewed-topic'), `${baseSha}\n`);
+  writeFileSync(join(tplRepo, '.git', 'HEAD'), 'ref: refs/heads/reviewed-topic\n');
+  for (const [path, content] of Object.entries(headFiles)) {
+    mkdirSync(dirname(join(tplRepo, path)), { recursive: true });
+    writeFileSync(join(tplRepo, path), content);
+  }
+  const headSha = tryCommitAllLooseSync(tplRepo, {
+    message: 'change',
+    authorName: 'Test',
+    authorEmail: 'test@example.com',
+  });
+  if (headSha === undefined) return undefined;
+  for (const path of Object.keys(headFiles)) {
+    if (path !== 'src/app.txt' && path !== 'README.md') {
+      const fullPath = join(tplRepo, path);
+      rmSync(fullPath, { recursive: true, force: true });
+      let parentDir = dirname(fullPath);
+      while (parentDir !== tplRepo && parentDir.startsWith(`${tplRepo}/`)) {
+        try {
+          rmdirSync(parentDir);
+        } catch {
+          break;
+        }
+        parentDir = dirname(parentDir);
+      }
+    }
+  }
+  writeFileSync(join(tplRepo, 'src', 'app.txt'), 'broken\n');
+  writeFileSync(join(tplRepo, 'README.md'), 'readme\n');
+  writeFileSync(join(tplRepo, '.git', 'index'), baseIndex);
+  writeFileSync(join(tplRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  return { dir: tplRepo, baseSha, headSha };
+}
 
 function getRepoTemplate(headFiles: Readonly<Record<string, string>>): CachedRepoTemplate | undefined {
   const key = JSON.stringify(Object.entries(headFiles).sort(([a], [b]) => a.localeCompare(b)));
@@ -78,6 +141,12 @@ function getRepoTemplate(headFiles: Readonly<Record<string, string>>): CachedRep
     });
   }
   const tplRepo = join(templateContainer, `repo-${repoTemplates.size}`);
+  const fastCreated = tryBuildRepoTemplateFast(templateContainer, tplRepo, headFiles);
+  if (fastCreated !== undefined) {
+    repoTemplates.set(key, fastCreated);
+    return fastCreated;
+  }
+  rmSync(tplRepo, { recursive: true, force: true });
   git(templateContainer, 'init', '-q', '--template=', '-b', 'main', tplRepo);
   git(tplRepo, 'config', 'user.email', 'test@example.com');
   git(tplRepo, 'config', 'user.name', 'Test');

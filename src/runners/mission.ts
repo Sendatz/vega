@@ -13,7 +13,7 @@ import { resolveRepoExtensions, type ExtensionsConfig } from '../core/extensions
 import {
   execGit, gitWorktreeRoot, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryCommitAllLooseSync,
   tryDiffLooseTreeNumstat, tryIsLooseCommitAncestor, tryReadLooseCommitTree, tryRemoveLinkedWorktreeInProcess,
-  tryResolveLooseCommit, tryResolveSymbolicRef, tryWriteSnapshotTreeInProcess,
+  tryResolveLooseCommit, tryResolveSymbolicRef, tryWriteSnapshotTreeAndIndexInProcess, tryWriteSnapshotTreeInProcess,
 } from '../core/git.js';
 import { acquireLock, releaseLock } from '../core/lock.js';
 import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
@@ -687,6 +687,8 @@ async function withMissionSnapshot<T>(worktreePath: string, directory: string, u
   const scratch = await mkdtemp(join(directory, 'index-'));
   try {
     const index = join(scratch, 'index');
+    const fastTree = await tryWriteSnapshotTreeAndIndexInProcess(worktreePath, index);
+    if (fastTree !== undefined) return await use(fastTree, index);
     const env = withoutReceiptSigningKeys({ ...ambientEnv(), GIT_INDEX_FILE: index });
     const git = async (...args: string[]) => (await execFileAsync('git', args, { cwd: worktreePath, env })).stdout.trim();
     const localDirs = await resolveLocalGitDirs(worktreePath);
