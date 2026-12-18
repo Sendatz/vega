@@ -722,6 +722,9 @@ if (basename(process.execPath).toLowerCase() === 'gh.exe') {
     writeFileSync(fallbackNode, gh + 'runGh(process.argv.slice(2));\n');
     writeFileSync(join(bin, 'gh'), `#!/bin/sh
 set -eu
+PATH="/usr/bin:/bin:\${PATH-}"
+merged_file='${merged}'
+mode="\${CONFIRM_MERGE-}"
 fast_ref() {
   if [ -d .git ]; then gd=.git; cd=.git
   elif [ -f .git ]; then
@@ -744,23 +747,76 @@ if [ "$#" -eq 4 ] && [ "$1" = repo ] && [ "$2" = view ] && [ "$3" = --json ] && 
   printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"example/repo"}\\n' "$trunk"
   exit 0
 fi
-if [ ! -f '${merged}' ] && [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 42 ] && [ "$4" = --json ]; then
-  case "$5" in
+if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 42 ] && [ "$4" = --json ]; then
+  fields="$5"
+  case "$fields" in
     'state,mergedAt,baseRefName,headRefOid,baseRefOid'|'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup'|'state,mergedAt,baseRefName,headRefOid,mergeCommit'|'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest')
+      if [ -f "$merged_file" ] && [ "$mode" = queue ] && [ "$fields" = 'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest' ]; then
+        printf '{"number":42,"baseRefName":"main","headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}],"headRefName":"topic","state":"OPEN","baseRefOid":"%s","autoMergeRequest":{}}\\n' "$head" "$trunk"
+        exit 0
+      fi
+      if [ -f "$merged_file" ] && [ "$mode" = yes ] && [ "$fields" = 'state,mergedAt,baseRefName,headRefOid,mergeCommit' ]; then
+        printf '{"number":42,"baseRefName":"main","headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}],"headRefName":"topic","state":"MERGED","baseRefOid":"%s","mergedAt":"2026-12-05T00:00:00Z","mergeCommit":{"oid":"%s"}}\\n' "$head" "$trunk" "$head"
+        exit 0
+      fi
       printf '{"number":42,"baseRefName":"main","headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}],"headRefName":"topic","state":"OPEN","baseRefOid":"%s"}\\n' "$head" "$trunk"
       exit 0
       ;;
   esac
+  exit 1
 fi
-if [ "$#" -eq 2 ] && [ "$1" = api ] && [ "$2" = 'repos/example/repo/branches/main' ]; then
-  printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}\\n' "$trunk"
-  exit 0
+if [ "$1" = pr ] && [ "$2" = merge ]; then
+  case "$mode" in
+    no|yes)
+      if [ "$#" -eq 6 ] && [ "$3" = 42 ] && [ "$4" = --squash ] && [ "$5" = --match-head-commit ] && [ "$6" = "$head" ]; then
+        : > "$merged_file"
+        exit 0
+      fi
+      ;;
+    queue|graphql-queue)
+      if [ "$#" -eq 7 ] && [ "$3" = 42 ] && [ "$4" = --squash ] && [ "$5" = --auto ] && [ "$6" = --match-head-commit ] && [ "$7" = "$head" ]; then
+        : > "$merged_file"
+        exit 0
+      fi
+      ;;
+  esac
+  exit 1
 fi
-if [ "$#" -eq 4 ] && [ "$1" = api ] && [ "$2" = 'repos/example/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ]; then
-  printf '[[]]\\n'
-  exit 0
+if [ "$1" = api ]; then
+  if [ "$#" -eq 2 ] && [ "$2" = 'repos/example/repo/branches/main' ]; then
+    printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}\\n' "$trunk"
+    exit 0
+  fi
+  if [ "$#" -eq 4 ] && [ "$2" = 'repos/example/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ]; then
+    printf '[[]]\\n'
+    exit 0
+  fi
+  if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=example' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
+    case "$6" in
+      query=*)
+        set -f; old_ifs="$IFS"; IFS=' 	
+'; norm_q=''
+        for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
+        IFS="$old_ifs"; set +f
+        if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
+          printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]\\n' "$head"
+          exit 0
+        fi
+        ;;
+    esac
+    exit 1
+  fi
+  if [ "$#" -eq 10 ] && [ "$2" = graphql ] && [ "$3" = -f ] && [ "$4" = 'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state baseRefName headRefOid mergeQueueEntry{state headCommit{oid}}}}}' ] && [ "$5" = -f ] && [ "$6" = 'owner=example' ] && [ "$7" = -f ] && [ "$8" = 'name=repo' ] && [ "$9" = -F ] && [ "\${10}" = 'number=42' ]; then
+    if [ "$mode" = 'graphql-queue' ]; then
+      printf '{"data":{"repository":{"pullRequest":{"baseRefName":"main","headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}],"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","headCommit":{"oid":"%s"}}}}}}\\n' "$head" "$head"
+    else
+      printf '{"data":{"repository":{"pullRequest":{"baseRefName":"main","headRefOid":"%s","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}],"state":"OPEN","mergeQueueEntry":null}}}}\\n' "$head"
+    fi
+    exit 0
+  fi
+  exit 1
 fi
-exec '${process.execPath}' '${fallbackNode}' "$@"
+exit 1
 `, { mode: 0o700 });
   }
   env.PATH = [bin, env.PATH ?? env.Path ?? ''].join(delimiter);

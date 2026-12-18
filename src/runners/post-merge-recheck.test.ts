@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
+import { execGit, tryExecGitSyncInProcess, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
 import { recheckLandedFeatures, type LandedPolicy, type LandedRecheckOptions } from './post-merge-recheck.js';
 
 describe('post-merge recheck', () => {
@@ -44,10 +44,13 @@ function getPostMergeTemplatePair(format: 'sha1' | 'sha256'): PostMergeTemplateP
   });
   const baseDir = join(tplRoot, 'base');
   const mergedDir = join(tplRoot, 'merged');
-  const g = (cwd: string, ...args: string[]) => execFileSync('git', [
-    '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
-    '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', ...args,
-  ], { cwd, encoding: 'utf8' }).trim();
+  const g = (cwd: string, ...args: string[]) => {
+    const full = [
+      '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+      '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', ...args,
+    ];
+    return (tryExecGitSyncInProcess(cwd, full) ?? execFileSync('git', full, { cwd, encoding: 'utf8' })).trim();
+  };
   g(tplRoot, 'init', '--template=', '-qb', 'main', `--object-format=${format}`, baseDir);
   g(baseDir, 'config', 'uploadpack.allowFilter', 'true');
   writeFileSync(join(baseDir, 'old.txt'), 'true');

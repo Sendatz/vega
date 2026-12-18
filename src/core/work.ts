@@ -704,7 +704,9 @@ export async function acquireWorkLockWithRetry(
       const held = error instanceof Error && error.message.startsWith(`Lock ${name} is held by PID `);
       if (!held || Date.now() >= deadline) throw error;
       const remaining = deadline - Date.now();
-      const waitMs = Math.min(remaining, 15 + Math.floor(Math.random() * 25));
+      const sameProcess = error.message.includes(`PID ${process.pid}`);
+      const jitter = sameProcess ? 1 + Math.floor(Math.random() * 4) : 15 + Math.floor(Math.random() * 25);
+      const waitMs = Math.min(remaining, jitter);
       if (waitMs > 0) await delay(waitMs);
     }
   }

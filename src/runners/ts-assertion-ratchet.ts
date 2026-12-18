@@ -17,16 +17,13 @@ function trySynthesizeSingleHunkDiff(
     return undefined;
   }
   if (file.includes('"') || file.includes('\\') || /[\x00-\x1f\x7f]/.test(file)) return undefined;
-  if ((base.length > 0 && !base.endsWith('\n')) || (current.length > 0 && current[current.length - 1] !== 0x0a)) {
-    return undefined;
-  }
   if (existsSync(join(root, '.gitattributes')) || existsSync(join(root, '.git', 'info', 'attributes'))) {
     return undefined;
   }
   const curText = current.toString('utf8');
   if (curText.includes('\ufffd')) return undefined;
-  const oldLines = base.match(/[^\n]*\n/g) ?? [];
-  const newLines = curText.match(/[^\n]*\n/g) ?? [];
+  const oldLines = base.length === 0 ? [] : (base.match(/[^\n]*\n|[^\n]+/g) ?? []);
+  const newLines = curText.length === 0 ? [] : (curText.match(/[^\n]*\n|[^\n]+/g) ?? []);
   const hunks = computeUniqueAnchorDiffHunks(oldLines, newLines);
   if (hunks === undefined) return undefined;
   if (hunks.length === 0) return '';
@@ -43,8 +40,14 @@ function trySynthesizeSingleHunkDiff(
     const oldSpan = h.oldCount === 1 ? `${oldStart}` : `${oldStart},${h.oldCount}`;
     const newSpan = h.newCount === 1 ? `${newStart}` : `${newStart},${h.newCount}`;
     out.push(`@@ -${oldSpan} +${newSpan} @@\n`);
-    for (let i = 0; i < h.oldCount; i++) out.push(`-${oldLines[h.oldIndex + i] ?? ''}`);
-    for (let j = 0; j < h.newCount; j++) out.push(`+${newLines[h.newIndex + j] ?? ''}`);
+    for (let i = 0; i < h.oldCount; i++) {
+      const line = oldLines[h.oldIndex + i] ?? '';
+      out.push(line.endsWith('\n') ? `-${line}` : `-${line}\n\\ No newline at end of file\n`);
+    }
+    for (let j = 0; j < h.newCount; j++) {
+      const line = newLines[h.newIndex + j] ?? '';
+      out.push(line.endsWith('\n') ? `+${line}` : `+${line}\n\\ No newline at end of file\n`);
+    }
   }
   return out.join('');
 }

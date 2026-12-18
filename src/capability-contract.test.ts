@@ -6,6 +6,7 @@ import { basename, join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 
 function fixture(t: TestContext, parent = tmpdir()) {
   const root = realpathSync(mkdtempSync(join(parent, 'svega-capabilities-')));
@@ -19,7 +20,7 @@ function fixture(t: TestContext, parent = tmpdir()) {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
   };
   initCommittedGitRepo(repo, {}, 'Initial commit');
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  const git = (...args: string[]) => (tryExecGitSyncInProcess(repo, args, env) ?? execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' })).trim();
 
   async function run(args: readonly string[], code = 0, options: {
     readonly input?: string; readonly env?: NodeJS.ProcessEnv; readonly stderr?: RegExp;

@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
+import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
@@ -107,6 +108,7 @@ function isRegistration(value: unknown): value is PackRegistration {
 }
 
 export async function loadPackRegistry(path = defaultPackRegistryPath()): Promise<readonly PackRegistration[]> {
+  if (isDefinitelyMissingPath(path)) return [];
   let raw: unknown;
   try {
     raw = JSON.parse(await readFile(path, 'utf8'));
@@ -120,16 +122,7 @@ export async function loadPackRegistry(path = defaultPackRegistryPath()): Promis
 }
 
 async function atomicWrite(path: string, content: string): Promise<void> {
-  const parent = dirname(path);
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const stage = await mkdtemp(join(parent, '.write-'));
-  try {
-    const temp = join(stage, 'data');
-    await writeFile(temp, content, { mode: 0o600 });
-    await rename(temp, path);
-  } finally {
-    await rm(stage, { recursive: true, force: true });
-  }
+  await writeTextAtomic(path, content, 0o700);
 }
 
 export async function savePackRegistry(

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { TrustRecord, TrustStatus, TrustStore } from '../types.js';
+import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
 
 export function defaultTrustStorePath(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   const xdgConfigHome = env.XDG_CONFIG_HOME;
@@ -65,6 +66,9 @@ function validateTrustStore(value: unknown): TrustStore {
 }
 
 export async function loadTrustStore(path = defaultTrustStorePath()): Promise<TrustStore> {
+  if (isDefinitelyMissingPath(path)) {
+    return { version: 1, repos: {}, trustedSources: [] };
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(await readFile(path, 'utf8'));
@@ -80,16 +84,7 @@ export async function loadTrustStore(path = defaultTrustStorePath()): Promise<Tr
 
 export async function saveTrustStore(store: TrustStore, path = defaultTrustStorePath()): Promise<string> {
   const contents = JSON.stringify(validateTrustStore(store), null, 2) + '\n';
-  const directory = dirname(path);
-  await mkdir(directory, { recursive: true });
-  const scratch = await mkdtemp(join(directory, '.svega-'));
-  try {
-    const temporary = join(scratch, 'trust.json');
-    await writeFile(temporary, contents, { mode: 0o600 });
-    await rename(temporary, path);
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  await writeTextAtomic(path, contents);
   return path;
 }
 

@@ -22,7 +22,8 @@ import type {
   UpgradePlan,
   UpgradeScope,
 } from '../types.js';
-import { readJsonIfExists, resolveCachePaths } from './cache.js';
+import { isDefinitelyMissingPath, prospectivePath, readJsonIfExists, resolveCachePaths } from './cache.js';
+export { prospectivePath };
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
 import { execGit, gitPrimaryRepoRoot, gitWorktreeRoot, readRemoteOriginUrlFast, resolveLocalGitDirs, tryListWorktreeFilesFast, tryResolveLooseCommit } from './git.js';
 import { listStaleLocks } from './lock.js';
@@ -145,8 +146,10 @@ function resolvePackageVersion(svegaRoot: string): string | undefined {
 }
 
 export async function readRepoConfigText(root: string): Promise<string | undefined> {
+  const path = join(root, '.svega.json');
+  if (isDefinitelyMissingPath(path)) return undefined;
   try {
-    return await readFile(join(root, '.svega.json'), 'utf8');
+    return await readFile(path, 'utf8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
     throw error;
@@ -161,15 +164,6 @@ export function environmentForHome(homeDir: string | undefined, env: NodeJS.Proc
     ...env, HOME: homeDir, XDG_CONFIG_HOME: undefined, CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: undefined,
     GEMINI_CLI_HOME: undefined, XDG_CACHE_HOME: join(homeDir, '.cache'),
   };
-}
-
-export async function prospectivePath(path: string): Promise<string> {
-  try {
-    return await realpath(path);
-  } catch (error) {
-    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    return resolve(await prospectivePath(dirname(path)), relative(dirname(path), path));
-  }
 }
 
 function isPathInsideRoot(root: string, candidate: string): boolean {

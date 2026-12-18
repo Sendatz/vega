@@ -1,8 +1,8 @@
 import { exec, execFile, type ExecFileException } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { ensureDir, prospectivePath, resolveCacheRoot } from '../core/cache.js';
 import { TOOL_EVIDENCE } from '../core/check-evidence.js';
 import { parseFindings } from '../core/finding-parsers.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
@@ -60,16 +60,6 @@ function runShell(command: string, cwd: string, options: {
 export function isInside(root: string, path: string): boolean {
   const fromRoot = relative(root, path);
   return !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`);
-}
-
-async function prospectivePath(path: string): Promise<string> {
-  try {
-    return await realpath(path);
-  } catch (error) {
-    const parent = dirname(path);
-    if (parent === path || !(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    return join(await prospectivePath(parent), basename(path));
-  }
 }
 
 export async function scratchDirectory(root: string, cache: string, prefix: string): Promise<string> {
