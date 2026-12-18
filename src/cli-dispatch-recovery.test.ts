@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
+import { installFakeGh } from './cli-landing.test.fixture.js';
 import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 import type { DispatchState } from './core/dispatch-state.js';
 import { defaultDispatchPath } from './core/dispatch-store.js';
@@ -376,6 +377,60 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   assert.equal(reviewedItem.verdict.verifierId, reviewer);
   assert.equal(reviewedItem.verdict.headSha, implementedHead);
 
+  const trunkSha = fx.git(fx.repo, 'rev-parse', 'main');
+  const expectedMergeSha = '9'.repeat(40);
+  const fakeGhBin = join(fx.root, 'fake-gh-bin');
+  const ghLog = join(fx.root, 'fake-gh.log');
+  installFakeGh(fakeGhBin, ghLog, implementedHead, trunkSha, 41);
+  const ghEnv = { ...fx.env, PATH: `${fakeGhBin}${delimiter}${fx.env.PATH ?? ''}` };
+  const ghMergeWrites = () => (existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : []).filter((call) => call === 'pr merge');
+
+  const gated = await fx.run(['task', 'check-merge', readyTask.id, '--risk-auto', '--json'], { env: ghEnv });
+  assert.equal(gated.code, 1, `${gated.stdout}\n${gated.stderr}`);
+  const gatedReport = JSON.parse(gated.stdout) as { readonly risk: { readonly tier: string; readonly decision: string } };
+  assert.equal(gatedReport.risk.tier, 'medium');
+  assert.equal(gatedReport.risk.decision, 'human-review');
+  assert.deepEqual(ghMergeWrites(), []);
+
+  const blocked = await fx.run(['task', 'merge', readyTask.id, '--risk-auto', '--json'], { env: ghEnv });
+  assert.equal(blocked.code, 1, `${blocked.stdout}\n${blocked.stderr}`);
+  const blockedReport = JSON.parse(blocked.stdout) as {
+    readonly result: { readonly status: string; readonly reason: string };
+    readonly risk: { readonly tier: string; readonly decision: string };
+  };
+  assert.equal(blockedReport.result.status, 'blocked');
+  assert.match(blockedReport.result.reason, /Risk policy \(medium\/human-review\)/);
+  assert.equal(blockedReport.risk.tier, 'medium');
+  assert.equal(blockedReport.risk.decision, 'human-review');
+  assert.deepEqual(ghMergeWrites(), []);
+
+  const heldRead = parseSuccess<DispatchRead>(await invokeTask(fx, ['task', 'dispatch', '--json']));
+  assert.equal(heldRead.state?.generation, 2);
+  assert.equal(heldRead.state?.requests.length, 1);
+  assert.equal(heldRead.state?.requests[0]?.status, 'completed');
+  const heldItem = await storedTask(readyTask.id);
+  if (heldItem.stage !== 'review-passed') assert.fail(`expected review-passed after held merge, got ${heldItem.stage}`);
+  assert.deepEqual(heldItem.gate, reviewedItem.gate);
+  assert.deepEqual(heldItem.verdict, reviewedItem.verdict);
+
+  const merged = await fx.run(['task', 'merge', readyTask.id, '--json'], { env: ghEnv });
+  assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
+  const mergedOutput = JSON.parse(merged.stdout) as { readonly item: WorkItem; readonly result: { readonly status: string } };
+  assert.equal(mergedOutput.result.status, 'merged');
+  if (mergedOutput.item.stage !== 'merged') assert.fail(`expected merged output item, got ${mergedOutput.item.stage}`);
+  assert.equal(mergedOutput.item.landing.prNumber, 41);
+  assert.equal(mergedOutput.item.landing.mergeCommitSha, expectedMergeSha);
+  const mergedItem = await storedTask(readyTask.id);
+  if (mergedItem.stage !== 'merged') assert.fail(`expected persisted merged item, got ${mergedItem.stage}`);
+  assert.equal(mergedItem.pr, 41);
+  assert.equal(mergedItem.landing.mergeCommitSha, expectedMergeSha);
+  assert.deepEqual(ghMergeWrites(), ['pr merge']);
+
+  const retry = await fx.run(['task', 'merge', readyTask.id, '--json'], { env: ghEnv });
+  assert.equal(retry.code, 1, `${retry.stdout}\n${retry.stderr}`);
+  assert.match(`${retry.stdout}\n${retry.stderr}`, /in stage merged/);
+  assert.deepEqual(ghMergeWrites(), ['pr merge']);
+
   const finalRead = parseSuccess<DispatchRead>(await invokeTask(fx, ['task', 'dispatch', '--json']));
   assert.equal(finalRead.repo, repo);
   const finalDispatch = finalRead.state;
@@ -400,6 +455,7 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   assert.equal(fx.git(waitingRoot, 'status', '--porcelain', '--untracked-files=all'), '');
   assert.equal(readFileSync(join(waitingRoot, 'app.txt'), 'utf8'), 'v1\n');
   assert.equal(readFileSync(join(fx.repo, 'app.txt'), 'utf8'), 'v1\n');
+  assert.equal(fx.git(fx.repo, 'rev-parse', 'main'), trunkSha);
   assert.deepEqual(readHostEntries(hostLog).map((entry) => entry.action), ['start', 'receipt']);
   assert.equal(hostStartCount(hostLog), 1);
 });
