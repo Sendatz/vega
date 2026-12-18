@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readlink } from 'node:fs/promises';
 import { join, sep } from 'node:path';
-import { execGit } from '../core/git.js';
+import { execGit, tryIsWorktreeCleanAtHead, tryResolveLooseCommit, tryResolveSymbolicRef } from '../core/git.js';
 import { computeFileSha256 } from '../core/pack-sources.js';
 import { decodeCallerRecords } from './caller-records.js';
 
@@ -38,6 +38,26 @@ async function snapshotEntry(repoRoot: string, path: string, record: string) {
 
 export async function callerSnapshot(repoRoot: string): Promise<{ readonly clean: boolean; readonly fingerprint: string }> {
   if (!(await lstat(repoRoot)).isDirectory()) throw new Error('Invalid Git worktree root');
+  if (await tryIsWorktreeCleanAtHead(repoRoot) === true) {
+    const [head, sym] = await Promise.all([
+      tryResolveLooseCommit(repoRoot, 'HEAD'),
+      tryResolveSymbolicRef(repoRoot, 'HEAD'),
+    ]);
+    if (typeof head === 'string' && (sym === null || (typeof sym === 'string' && sym.startsWith('refs/heads/')))) {
+      const branch = sym === null ? '(detached)' : sym.slice('refs/heads/'.length);
+      const validBranch = branch === '(detached)' || (
+        !/[\x00-\x20\x7f\ufffd~^:?*\[\\]/.test(branch)
+        && !branch.includes('..') && !branch.includes('@{') && !branch.endsWith('.')
+        && !branch.split('/').some((part) => !part || part.startsWith('.') || part.endsWith('.lock'))
+      );
+      if (validBranch) {
+        return {
+          clean: true,
+          fingerprint: createHash('sha256').update(JSON.stringify([head, branch])).digest('hex'),
+        };
+      }
+    }
+  }
   const { head, branch, entries } = decodeCallerRecords(await execGit(repoRoot, [
     '--no-optional-locks', 'status', '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all',
   ]));

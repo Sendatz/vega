@@ -1,4 +1,4 @@
-import type { FormalModelGateOutcome, GateReport, ReadinessReport } from '../types.js';
+import type { FormalModelGateOutcome, GateReport, ReadinessReport, TestBudgetGateOutcome } from '../types.js';
 import { formatReadinessLevelLabel } from './readiness.js';
 
 const uiFilePattern = /\.(?:css|scss|sass|less|html|htm|tsx|jsx|vue|svelte)$/i;
@@ -32,6 +32,15 @@ function formatModelOutcomeLine(model: FormalModelGateOutcome): string {
   const label = model.blocking ? 'BLOCK' : model.solverStatus === 'pass' && model.driftStatus === 'current' ? 'PASS' : 'WARN';
   const metaSuffix = meta.length > 0 ? ` [${meta.join(', ')}]` : '';
   return `  model:${model.id} (${model.policy}) ${label} (${Math.round(model.durationMs)} ms) — ${parts.join(', ')}${metaSuffix}`;
+}
+
+function formatTestBudgetOutcomeLine(outcome: TestBudgetGateOutcome): string {
+  const label = outcome.decision.kind === 'pass'
+    ? `PASS (${outcome.decision.coverage})`
+    : outcome.decision.kind === 'violation'
+      ? 'FAIL'
+      : 'INCOMPLETE';
+  return `  test-budget:${outcome.mode} (adapter=${outcome.adapter}) ${label} (${Math.round(outcome.durationMs)} ms) — units=${outcome.headUnits} (base=${outcome.baseUnits}), bytes=${outcome.headSourceBytes}`;
 }
 
 export function formatGateReportText(
@@ -82,6 +91,9 @@ export function formatGateReportText(
   }
   for (const warning of report.modelWarnings ?? []) {
     lines.push(`  Model warning: ${warning}`);
+  }
+  for (const outcome of report.testBudget ?? []) {
+    lines.push(formatTestBudgetOutcomeLine(outcome));
   }
   if (readiness !== undefined && readiness.gate.ungated.length > 0) {
     lines.push(`  Not gated: ${formatUngatedList(readiness.gate.ungated)}`);

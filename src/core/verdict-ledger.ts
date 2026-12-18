@@ -1,18 +1,23 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import ts from 'typescript';
+import type ts from 'typescript';
 import type {
   CachePaths, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding, RejectedChange, VerdictAuthPolicy, VerdictRecord,
 } from '../types.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
-import { execGit } from './git.js';
+import {
+  execGit, resolveLocalGitDirs, tryComputeSmallStablePatchId, tryDiffLooseRawEntries,
+  tryReadLooseBlobUtf8ByOid, tryReadLooseCommitFileUtf8, tryResolveLooseCommit,
+} from './git.js';
 import { acquireLock, releaseLock } from './lock.js';
 import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
 import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
+import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
 import { isExceptionReceipt, taskExceptionValid } from './task-exception.js';
 import { computeConfigHash } from './trust.js';
@@ -23,34 +28,155 @@ const execFileAsync = promisify(execFile);
 export { signReceiptDigest, verifyReceiptSignature };
 
 export async function resolveCommit(worktreeRoot: string, ref: string): Promise<string> {
+  const fast = await tryResolveLooseCommit(worktreeRoot, ref);
+  if (typeof fast === 'string') return fast;
   return (await execGit(worktreeRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
 }
 
-export async function computeGitPatchId(worktreeRoot: string, baseRef: string, headRef = 'HEAD'): Promise<string> {
-  const [base, head] = await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
-  const options = { cwd: worktreeRoot, maxBuffer: 64 * 1024 * 1024 };
+export async function resolveFirstExistingCommitRef(
+  worktreeRoot: string,
+  candidates: readonly string[],
+): Promise<{ readonly ref: string; readonly sha: string } | undefined> {
+  if (candidates.length === 0) return undefined;
+  let allDefinite = true;
+  for (const ref of candidates) {
+    const fast = await tryResolveLooseCommit(worktreeRoot, ref);
+    if (typeof fast === 'string') return { ref, sha: fast };
+    if (fast === undefined) {
+      allDefinite = false;
+      break;
+    }
+  }
+  if (allDefinite) return undefined;
+  if (candidates.length === 1 || candidates.some((ref) => !ref.startsWith('refs/') || /[*?[\\]/.test(ref))) {
+    for (const ref of candidates) {
+      const sha = await resolveCommit(worktreeRoot, ref).catch(() => undefined);
+      if (sha !== undefined) return { ref, sha };
+    }
+    return undefined;
+  }
+  const output = await execGit(worktreeRoot, [
+    'for-each-ref', '--format=%(refname)\t%(objecttype)\t%(objectname)', '--', ...candidates,
+  ]).catch(() => undefined);
+  if (output === undefined) return undefined;
+  const byRef = new Map<string, { readonly type: string; readonly sha: string }>();
+  for (const line of output.split('\n')) {
+    if (!line) continue;
+    const [ref, type, sha] = line.split('\t');
+    if (ref && type && sha) byRef.set(ref, { type, sha });
+  }
+  for (const ref of candidates) {
+    const match = byRef.get(ref);
+    if (match === undefined) continue;
+    if (match.type === 'commit') return { ref, sha: match.sha };
+    const peeled = await resolveCommit(worktreeRoot, ref).catch(() => undefined);
+    if (peeled !== undefined) return { ref, sha: peeled };
+  }
+  return undefined;
+}
+
+const MAX_COMMIT_PAIR_CACHE = 512;
+const patchIdCache = new Map<string, string>();
+const deltaFingerprintCache = new Map<string, string>();
+const gateLooseningCache = new Map<string, readonly GateLooseningFinding[]>();
+
+function rememberBounded<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.size >= MAX_COMMIT_PAIR_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+async function commitPairCacheKey(worktreeRoot: string, base: string, head: string): Promise<string | undefined> {
+  if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head)) return undefined;
+  const env = ambientEnv();
+  if (env.GIT_CONFIG_COUNT || env.GIT_CONFIG_PARAMETERS) return undefined;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(worktreeRoot, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const [verifiedBase, verifiedHead] = await Promise.all([
+    tryResolveLooseCommit(worktreeRoot, base),
+    tryResolveLooseCommit(worktreeRoot, head),
+  ]);
+  if (verifiedBase !== base || verifiedHead !== head) return undefined;
+  const cfg = statSync(join(dirs.commonDir, 'config'), { throwIfNoEntry: false });
+  return `${dirs.commonDir}\0${cfg?.mtimeMs ?? 0}:${cfg?.size ?? 0}\0${base}\0${head}`;
+}
+
+export async function computeGitPatchId(
+  worktreeRoot: string,
+  baseRef: string,
+  headRef = 'HEAD',
+  options?: { readonly verifiedCommits?: boolean },
+): Promise<string> {
+  const [base, head] = options?.verifiedCommits
+    ? [baseRef, headRef]
+    : await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+  if (base === head) return 'empty';
+  const cacheKey = await commitPairCacheKey(worktreeRoot, base, head);
+  if (cacheKey !== undefined) {
+    const cached = patchIdCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const execOptions = { cwd: worktreeRoot, env: withoutReceiptSigningKeys(ambientEnv()), maxBuffer: 64 * 1024 * 1024 };
+  const fastPatchId = await tryComputeSmallStablePatchId(worktreeRoot, base, head);
+  if (fastPatchId !== undefined) {
+    if (cacheKey !== undefined) rememberBounded(patchIdCache, cacheKey, fastPatchId);
+    return fastPatchId;
+  }
   const { stdout: diff } = await execFileAsync('git', [
     'diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
     '--src-prefix=a/', '--dst-prefix=b/', `${base}..${head}`, '--',
-  ], { ...options, encoding: 'buffer' });
-  if (diff.length === 0) return 'empty';
+  ], { ...execOptions, encoding: 'buffer' });
+  if (diff.length === 0) {
+    if (cacheKey !== undefined) rememberBounded(patchIdCache, cacheKey, 'empty');
+    return 'empty';
+  }
 
-  const patch = execFileAsync('git', ['patch-id', '--stable'], options);
+  const patch = execFileAsync('git', ['patch-id', '--stable'], execOptions);
   const input = patch.child.stdin;
   if (input === null) throw new Error('Git patch-id has no input stream');
   const [{ stdout }] = await Promise.all([patch, pipeline([diff], input)]);
   const patchId = /^([a-f0-9]{40}) [a-f0-9]{40}\s*$/.exec(stdout)?.[1];
   if (patchId === undefined) throw new Error('Git did not return a stable patch ID');
+  if (cacheKey !== undefined) rememberBounded(patchIdCache, cacheKey, patchId);
   return patchId;
 }
 
-export async function computeDeltaFingerprint(worktreeRoot: string, baseRef: string, headRef = 'HEAD'): Promise<string> {
-  const [base, head] = await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+export async function computeDeltaFingerprint(
+  worktreeRoot: string,
+  baseRef: string,
+  headRef = 'HEAD',
+  options?: { readonly verifiedCommits?: boolean },
+): Promise<string> {
+  const [base, head] = options?.verifiedCommits
+    ? [baseRef, headRef]
+    : await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+  if (base === head) return 'empty';
+  const cacheKey = await commitPairCacheKey(worktreeRoot, base, head);
+  if (cacheKey !== undefined) {
+    const cached = deltaFingerprintCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, base, head);
+  if (fastRaw !== undefined) {
+    const fingerprint = fastRaw.length === 0
+      ? 'empty'
+      : `v2:${createHash('sha256').update(JSON.stringify(fastRaw)).digest('hex')}`;
+    if (cacheKey !== undefined) rememberBounded(deltaFingerprintCache, cacheKey, fingerprint);
+    return fingerprint;
+  }
   const { stdout: diff } = await execFileAsync('git', [
     'diff', '--raw', '-z', '--no-abbrev', '--no-color', '--no-renames', '--ignore-submodules=none',
     '--end-of-options', `${base}..${head}`, '--',
-  ], { cwd: worktreeRoot, maxBuffer: 64 * 1024 * 1024, encoding: 'latin1' });
-  if (diff.length === 0) return 'empty';
+  ], { cwd: worktreeRoot, env: withoutReceiptSigningKeys(ambientEnv()), maxBuffer: 64 * 1024 * 1024, encoding: 'latin1' });
+  if (diff.length === 0) {
+    if (cacheKey !== undefined) rememberBounded(deltaFingerprintCache, cacheKey, 'empty');
+    return 'empty';
+  }
 
   const fields = diff.split('\0');
   const entries = [];
@@ -63,7 +189,9 @@ export async function computeDeltaFingerprint(worktreeRoot: string, baseRef: str
     entries.push({ path, oldMode, newMode, oldBlob, newBlob, status });
   }
   entries.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
-  return `v2:${createHash('sha256').update(JSON.stringify(entries)).digest('hex')}`;
+  const fingerprint = `v2:${createHash('sha256').update(JSON.stringify(entries)).digest('hex')}`;
+  if (cacheKey !== undefined) rememberBounded(deltaFingerprintCache, cacheKey, fingerprint);
+  return fingerprint;
 }
 
 interface ChangedPath {
@@ -73,6 +201,17 @@ interface ChangedPath {
 }
 
 export async function changedPaths(worktreeRoot: string, range: string): Promise<ChangedPath[]> {
+  const twoDots = /^([0-9a-f]{40})\.\.([0-9a-f]{40})$/.exec(range);
+  if (twoDots?.[1] !== undefined && twoDots[2] !== undefined) {
+    const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, twoDots[1], twoDots[2]);
+    if (fastRaw !== undefined && (!fastRaw.some((e) => e.status === 'D') || !fastRaw.some((e) => e.status === 'A'))) {
+      return fastRaw.map((entry): ChangedPath => {
+        if (entry.status === 'A') return { after: entry.path, afterIsGitlink: false };
+        if (entry.status === 'D') return { before: entry.path };
+        return { before: entry.path, after: entry.path, afterIsGitlink: false };
+      });
+    }
+  }
   const output = await execGit(worktreeRoot, [
     'diff', '--raw', '-z', '--find-renames', '--ignore-submodules=none', '--end-of-options', range, '--',
   ]);
@@ -100,19 +239,29 @@ export async function changedPaths(worktreeRoot: string, range: string): Promise
 }
 
 export async function readRevisionFile(worktreeRoot: string, sha: string, path: string | undefined): Promise<string> {
-  return path === undefined ? '' : execGit(worktreeRoot, ['show', `${sha}:${path}`]);
+  if (path === undefined) return '';
+  const fast = await tryReadLooseCommitFileUtf8(worktreeRoot, sha, path);
+  if (fast !== undefined) return fast;
+  return execGit(worktreeRoot, ['show', `${sha}:${path}`]);
 }
 
-function hasRuntimeSkip(callback: ts.ArrowFunction | ts.FunctionExpression): boolean {
+type TypeScriptCompiler = typeof ts;
+let cachedTs: TypeScriptCompiler | undefined;
+async function loadTypeScript(): Promise<TypeScriptCompiler> {
+  cachedTs ??= (await import('typescript')).default;
+  return cachedTs;
+}
+
+function hasRuntimeSkip(tsCompiler: TypeScriptCompiler, callback: ts.ArrowFunction | ts.FunctionExpression): boolean {
   const context = callback.parameters[0]?.name;
   const names = new Set(['t', 'context']);
-  if (context !== undefined && ts.isIdentifier(context)) names.add(context.text);
+  if (context !== undefined && tsCompiler.isIdentifier(context)) names.add(context.text);
   const visit = (node: ts.Node): boolean => {
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    if (tsCompiler.isCallExpression(node) && tsCompiler.isPropertyAccessExpression(node.expression)) {
       const { expression, name } = node.expression;
-      if (name.text === 'skip' && ts.isIdentifier(expression) && names.has(expression.text)) return true;
+      if (name.text === 'skip' && tsCompiler.isIdentifier(expression) && names.has(expression.text)) return true;
     }
-    return ts.forEachChild(node, (child) => visit(child) || undefined) === true;
+    return tsCompiler.forEachChild(node, (child) => visit(child) || undefined) === true;
   };
   return visit(callback.body);
 }
@@ -120,38 +269,38 @@ function hasRuntimeSkip(callback: ts.ArrowFunction | ts.FunctionExpression): boo
 const disabledTestModifiers = new Set(['skip', 'todo', 'only']);
 const testFunctions = new Set(['test', 'it', 'describe', 'suite']);
 
-function testOptionsDisable(argument: ts.Expression): boolean {
-  return ts.isObjectLiteralExpression(argument) && argument.properties.some((property) =>
-    ts.isPropertyAssignment(property) && ['skip', 'todo'].includes(propertyName(property.name) ?? '')
-    && property.initializer.kind === ts.SyntaxKind.TrueKeyword);
+function testOptionsDisable(tsCompiler: TypeScriptCompiler, argument: ts.Expression): boolean {
+  return tsCompiler.isObjectLiteralExpression(argument) && argument.properties.some((property) =>
+    tsCompiler.isPropertyAssignment(property) && ['skip', 'todo'].includes(propertyName(tsCompiler, property.name) ?? '')
+    && property.initializer.kind === tsCompiler.SyntaxKind.TrueKeyword);
 }
 
-function testCases(path: string, contents: string): { runnable: string[]; disabled: string[] } {
+function testCases(tsCompiler: TypeScriptCompiler, path: string, contents: string): { runnable: string[]; disabled: string[] } {
   const runnable: string[] = [];
   const disabled: string[] = [];
-  const file = ts.createSourceFile(path, contents, ts.ScriptTarget.Latest);
+  const file = tsCompiler.createSourceFile(path, contents, tsCompiler.ScriptTarget.Latest);
   const visit = (node: ts.Node, enclosingRuns: boolean): void => {
     let runs = enclosingRuns;
-    if (ts.isCallExpression(node)) {
+    if (tsCompiler.isCallExpression(node)) {
       let callee = node.expression;
       const modifiers: string[] = [];
-      while (ts.isPropertyAccessExpression(callee)) {
+      while (tsCompiler.isPropertyAccessExpression(callee)) {
         modifiers.push(callee.name.text);
         callee = callee.expression;
       }
-      if (ts.isIdentifier(callee) && testFunctions.has(callee.text)) {
+      if (tsCompiler.isIdentifier(callee) && testFunctions.has(callee.text)) {
         const title = node.arguments[0];
-        const name = title === undefined ? callee.text : ts.isStringLiteralLike(title) ? title.text : title.getText(file);
+        const name = title === undefined ? callee.text : tsCompiler.isStringLiteralLike(title) ? title.text : title.getText(file);
         const isTest = callee.text === 'test' || callee.text === 'it';
         const invalid = modifiers.some((modifier) => disabledTestModifiers.has(modifier))
-          || node.arguments.some(testOptionsDisable)
-          || (isTest && node.arguments.some((arg) => (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) && hasRuntimeSkip(arg)));
+          || node.arguments.some((argument) => testOptionsDisable(tsCompiler, argument))
+          || (isTest && node.arguments.some((arg) => (tsCompiler.isArrowFunction(arg) || tsCompiler.isFunctionExpression(arg)) && hasRuntimeSkip(tsCompiler, arg)));
         if (invalid) disabled.push(name);
         runs = runs && !invalid;
         if (isTest && runs) runnable.push(name);
       }
     }
-    ts.forEachChild(node, (child) => visit(child, runs));
+    tsCompiler.forEachChild(node, (child) => visit(child, runs));
   };
   visit(file, true);
   return { runnable, disabled };
@@ -188,57 +337,57 @@ const policyCollections = new Set([
   'blockedCommands', 'protectedPaths', 'reviewCriteria',
 ]);
 
-function propertyName(node: ts.PropertyName | undefined): string | undefined {
-  if (node !== undefined && (ts.isIdentifier(node) || ts.isStringLiteralLike(node))) return node.text;
+function propertyName(tsCompiler: TypeScriptCompiler, node: ts.PropertyName | undefined): string | undefined {
+  if (node !== undefined && (tsCompiler.isIdentifier(node) || tsCompiler.isStringLiteralLike(node))) return node.text;
   return undefined;
 }
 
-function ruleName(node: ts.Expression): string | undefined {
-  if (ts.isStringLiteralLike(node)) return node.text;
-  if (!ts.isObjectLiteralExpression(node)) return undefined;
+function ruleName(tsCompiler: TypeScriptCompiler, node: ts.Expression): string | undefined {
+  if (tsCompiler.isStringLiteralLike(node)) return node.text;
+  if (!tsCompiler.isObjectLiteralExpression(node)) return undefined;
   for (const property of node.properties) {
-    if (!ts.isPropertyAssignment(property)) continue;
-    if (['id', 'name'].includes(propertyName(property.name) ?? '') && ts.isStringLiteralLike(property.initializer)) {
+    if (!tsCompiler.isPropertyAssignment(property)) continue;
+    if (['id', 'name'].includes(propertyName(tsCompiler, property.name) ?? '') && tsCompiler.isStringLiteralLike(property.initializer)) {
       return property.initializer.text;
     }
   }
   return undefined;
 }
 
-function policySignals(path: string, contents: string): { weakened: string[]; enforced: string[] } {
+function policySignals(tsCompiler: TypeScriptCompiler, path: string, contents: string): { weakened: string[]; enforced: string[] } {
   const weakened: string[] = [];
   const enforced: string[] = [];
   const source = path.endsWith('.json') ? `(${contents}\n)` : contents;
-  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest);
+  const file = tsCompiler.createSourceFile(path, source, tsCompiler.ScriptTarget.Latest);
   const visit = (node: ts.Node, scope = ''): void => {
-    if (ts.isPropertyAssignment(node)) {
-      const name = propertyName(node.name);
+    if (tsCompiler.isPropertyAssignment(node)) {
+      const name = propertyName(tsCompiler, node.name);
       const value = node.initializer;
       const setting = scope === '' ? name : `${scope}.${name}`;
-      if ((name === 'disabled' && value.kind === ts.SyntaxKind.TrueKeyword)
-        || (name === 'strict' && value.kind === ts.SyntaxKind.FalseKeyword)
-        || (name === 'policyPreset' && ts.isStringLiteralLike(value) && value.text === 'off')) {
-        weakened.push(`${setting}: ${ts.isStringLiteralLike(value) ? value.text : value.getText(file)}`);
+      if ((name === 'disabled' && value.kind === tsCompiler.SyntaxKind.TrueKeyword)
+        || (name === 'strict' && value.kind === tsCompiler.SyntaxKind.FalseKeyword)
+        || (name === 'policyPreset' && tsCompiler.isStringLiteralLike(value) && value.text === 'off')) {
+        weakened.push(`${setting}: ${tsCompiler.isStringLiteralLike(value) ? value.text : value.getText(file)}`);
       }
-      if (name === 'required' && value.kind === ts.SyntaxKind.FalseKeyword) weakened.push(`${setting}: false`);
-      if ((name === 'required' || name === 'strict') && value.kind === ts.SyntaxKind.TrueKeyword) {
+      if (name === 'required' && value.kind === tsCompiler.SyntaxKind.FalseKeyword) weakened.push(`${setting}: false`);
+      if ((name === 'required' || name === 'strict') && value.kind === tsCompiler.SyntaxKind.TrueKeyword) {
         enforced.push(`${setting}: true`);
       }
       if (name !== undefined && policyCollections.has(name)) {
-        const rules = ts.isArrayLiteralExpression(value) ? value.elements.map((element) => ruleName(element) ?? element.getText(file))
-          : ts.isObjectLiteralExpression(value) ? value.properties.map((property) => propertyName(property.name)) : [];
+        const rules = tsCompiler.isArrayLiteralExpression(value) ? value.elements.map((element) => ruleName(tsCompiler, element) ?? element.getText(file))
+          : tsCompiler.isObjectLiteralExpression(value) ? value.properties.map((property) => propertyName(tsCompiler, property.name)) : [];
         for (const rule of rules) {
           if (rule !== undefined) enforced.push(`${setting}/${rule}`);
         }
       }
-      if (ts.isArrayLiteralExpression(value)) {
-        value.elements.forEach((element, index) => visit(element, `${setting}/${ruleName(element) ?? index}`));
+      if (tsCompiler.isArrayLiteralExpression(value)) {
+        value.elements.forEach((element, index) => visit(element, `${setting}/${ruleName(tsCompiler, element) ?? index}`));
       } else {
         visit(value, setting);
       }
       return;
     }
-    ts.forEachChild(node, (child) => visit(child, scope));
+    tsCompiler.forEachChild(node, (child) => visit(child, scope));
   };
   visit(file);
   return { weakened, enforced };
@@ -253,9 +402,9 @@ const strictFlags = [
   'noImplicitReturns', 'noFallthroughCasesInSwitch',
 ];
 
-function configObject(path: string, source: string): Record<string, unknown> | undefined {
+function configObject(tsCompiler: TypeScriptCompiler, path: string, source: string): Record<string, unknown> | undefined {
   if (source === '') return {};
-  const result = ts.parseConfigFileTextToJson(path, source);
+  const result = tsCompiler.parseConfigFileTextToJson(path, source);
   const config: unknown = result.config;
   return result.error === undefined && isObject(config) ? config : undefined;
 }
@@ -304,6 +453,58 @@ function isSafeTsconfigChange(before: Record<string, unknown>, after: Record<str
 
 const packFields = ['packs', 'selectedPacks', 'extends'];
 const presetStrength = ['off', 'standard', 'strict'];
+const assuranceStrength = ['observed', 'enforced'];
+
+function testBudgetLoosening(before: unknown, after: unknown): string[] {
+  if (!isObject(before)) return [];
+  if (!isObject(after)) return ['Removed testBudget'];
+  const details: string[] = [];
+  if (before.enforce === 'locked' && after.enforce !== 'locked') {
+    details.push(`Weakened testBudget.enforce: locked to ${isString(after.enforce) ? after.enforce : 'default'}`);
+  }
+  const oldModes = isObject(before.modes) ? before.modes : {};
+  const newModes = isObject(after.modes) ? after.modes : {};
+  for (const [modeName, rawOldMode] of Object.entries(oldModes)) {
+    if (!Object.hasOwn(newModes, modeName) || !isObject(newModes[modeName])) {
+      details.push(`Removed testBudget.modes.${modeName}`);
+      continue;
+    }
+    if (!isObject(rawOldMode)) continue;
+    const oldMode = rawOldMode;
+    const newMode = newModes[modeName];
+    if (isString(oldMode.adapter) && oldMode.adapter !== 'auto' && oldMode.adapter !== newMode.adapter) {
+      details.push(`Modified testBudget.modes.${modeName}.adapter`);
+    }
+    if (oldMode.existingCases === 'nonincreasing' && newMode.existingCases !== 'nonincreasing') {
+      details.push(`Weakened testBudget.modes.${modeName}.existingCases`);
+    }
+    const oldReq = isObject(oldMode.require) ? oldMode.require : {};
+    const newReq = isObject(newMode.require) ? newMode.require : {};
+    for (const [metric, prevAssurance] of Object.entries(oldReq)) {
+      if (!isString(prevAssurance)) continue;
+      const nextAssurance = newReq[metric];
+      if (!isString(nextAssurance)) {
+        details.push(`Removed testBudget.modes.${modeName}.require.${metric}`);
+      } else if (assuranceStrength.indexOf(prevAssurance) > assuranceStrength.indexOf(nextAssurance)) {
+        details.push(`Weakened testBudget.modes.${modeName}.require.${metric}: ${prevAssurance} to ${nextAssurance}`);
+      }
+    }
+    for (const bucket of ['unit', 'suite'] as const) {
+      const oldLimits = isObject(oldMode[bucket]) ? oldMode[bucket] : {};
+      const newLimits = isObject(newMode[bucket]) ? newMode[bucket] : {};
+      for (const [metric, prevLimit] of Object.entries(oldLimits)) {
+        if (typeof prevLimit !== 'number') continue;
+        const nextLimit = newLimits[metric];
+        if (typeof nextLimit !== 'number') {
+          details.push(`Removed testBudget.modes.${modeName}.${bucket}.${metric}`);
+        } else if (nextLimit > prevLimit) {
+          details.push(`Raised testBudget.modes.${modeName}.${bucket}.${metric}: ${prevLimit} to ${nextLimit}`);
+        }
+      }
+    }
+  }
+  return details;
+}
 
 function namedChecks(value: unknown): Map<string, string> {
   const checks = new Map<string, string>();
@@ -332,6 +533,7 @@ function policyConfigLoosening(before: Record<string, unknown>, after: Record<st
     && presetStrength.indexOf(before.policyPreset) > presetStrength.indexOf(after.policyPreset)) {
     details.push(`Weakened policyPreset: ${before.policyPreset} to ${after.policyPreset}`);
   }
+  details.push(...testBudgetLoosening(before.testBudget, after.testBudget));
   return details;
 }
 
@@ -345,13 +547,14 @@ async function policyLoosening(
   const [before, after] = await Promise.all([
     readRevisionFile(root, base, beforePath), readRevisionFile(root, head, afterPath),
   ]);
-  const oldPolicy = policySignals(beforePath ?? file, before);
-  const newPolicy = policySignals(afterPath ?? file, after);
+  const tsCompiler = await loadTypeScript();
+  const oldPolicy = policySignals(tsCompiler, beforePath ?? file, before);
+  const newPolicy = policySignals(tsCompiler, afterPath ?? file, after);
   const added = removedEntries(newPolicy.weakened, oldPolicy.weakened);
   const removed = removedEntries(oldPolicy.enforced, newPolicy.enforced);
   const details = [...added.map((entry) => `Added ${entry}`), ...removed.map((entry) => `Removed ${entry}`)];
-  const oldConfig = file.endsWith('.json') ? configObject(beforePath ?? file, before) : undefined;
-  const newConfig = file.endsWith('.json') ? configObject(afterPath ?? file, after) : undefined;
+  const oldConfig = file.endsWith('.json') ? configObject(tsCompiler, beforePath ?? file, before) : undefined;
+  const newConfig = file.endsWith('.json') ? configObject(tsCompiler, afterPath ?? file, after) : undefined;
   if (tsconfigFile.test(basename(file))) {
     if (oldConfig !== undefined && newConfig !== undefined) details.push(...tsconfigLoosening(oldConfig, newConfig));
     if (details.length === 0 && before !== after && (beforePath !== afterPath || oldConfig === undefined
@@ -529,19 +732,19 @@ async function addedLines(worktreeRoot: string, range: string, change: ChangedPa
   return lines;
 }
 
-function commentLines(path: string, source: string): Map<number, string> {
-  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+function commentLines(tsCompiler: TypeScriptCompiler, path: string, source: string): Map<number, string> {
+  const file = tsCompiler.createSourceFile(path, source, tsCompiler.ScriptTarget.Latest, true);
   const comments = new Map<number, number>();
   const jsxText: ts.Node[] = [];
   const visit = (node: ts.Node): void => {
-    if (ts.isJSDoc(node)) return;
-    if (node.kind === ts.SyntaxKind.JsxText) {
+    if (tsCompiler.isJSDoc(node)) return;
+    if (node.kind === tsCompiler.SyntaxKind.JsxText) {
       jsxText.push(node);
       return;
     }
     for (const { pos, end } of [
-      ...ts.getLeadingCommentRanges(source, node.pos) ?? [],
-      ...ts.getTrailingCommentRanges(source, node.end) ?? [],
+      ...tsCompiler.getLeadingCommentRanges(source, node.pos) ?? [],
+      ...tsCompiler.getTrailingCommentRanges(source, node.end) ?? [],
     ]) comments.set(pos, end);
     node.getChildren(file).forEach(visit);
   };
@@ -568,22 +771,63 @@ async function addedDirectives(
   const candidates = (await addedLines(worktreeRoot, range, change)).filter(({ text }) => suppression.test(text));
   if (change.after === undefined || candidates.length === 0) return [];
   const comments = scriptFile.test(change.after)
-    ? commentLines(change.after, await readRevisionFile(worktreeRoot, head, change.after))
+    ? commentLines(await loadTypeScript(), change.after, await readRevisionFile(worktreeRoot, head, change.after))
     : undefined;
   return candidates.flatMap(({ number, text }) =>
     suppression.exec(comments === undefined ? text : comments.get(number) ?? '')?.[0] ?? []);
 }
 
 export async function detectGateLoosening(
-  worktreeRoot: string, baseRef: string, headRef = 'HEAD',
+  worktreeRoot: string, baseRef: string, headRef = 'HEAD', options?: { readonly verifiedCommits?: boolean },
 ): Promise<readonly GateLooseningFinding[]> {
-  const [base, head] = await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+  const [base, head] = options?.verifiedCommits
+    ? [baseRef, headRef]
+    : await Promise.all([resolveCommit(worktreeRoot, baseRef), resolveCommit(worktreeRoot, headRef)]);
+  if (base === head) return [];
+  const cacheKey = await commitPairCacheKey(worktreeRoot, base, head);
+  if (cacheKey !== undefined) {
+    const cached = gateLooseningCache.get(cacheKey);
+    if (cached !== undefined) return [...cached];
+  }
+  const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, base, head);
+  let knownCleanOfSuppressions = false;
+  if (fastRaw !== undefined) {
+    if (fastRaw.length === 0) {
+      if (cacheKey !== undefined) rememberBounded(gateLooseningCache, cacheKey, []);
+      return [];
+    }
+    let cleanOfSuppressions = true;
+    for (const entry of fastRaw) {
+      if (entry.status === 'D') continue;
+      const text = await tryReadLooseBlobUtf8ByOid(worktreeRoot, entry.newBlob);
+      if (text === undefined || suppression.test(text)) {
+        cleanOfSuppressions = false;
+        break;
+      }
+    }
+    knownCleanOfSuppressions = cleanOfSuppressions;
+    const touchesSensitivePath = fastRaw.some((entry) => testFile.test(entry.path) || isGateConfigPath(entry.path));
+    if (!touchesSensitivePath && cleanOfSuppressions) {
+      if (cacheKey !== undefined) rememberBounded(gateLooseningCache, cacheKey, []);
+      return [];
+    }
+  }
   const range = `${base}..${head}`;
   const findings: GateLooseningFinding[] = [];
   const removedTests = new Map<string, string[]>();
   const newlyDisabledTests = new Map<string, string[]>();
   let addedTests: string[] = [];
-  for (const change of await changedPaths(worktreeRoot, range)) {
+  const changes = await changedPaths(worktreeRoot, range);
+  let mayContainSuppression = !knownCleanOfSuppressions && changes.some((c) => c.after !== undefined);
+  if (mayContainSuppression && changes.filter((c) => c.after !== undefined).length > 1) {
+    const combinedPatch = await execGit(worktreeRoot, [
+      '-c', 'diff.interHunkContext=0', '-c', 'diff.suppressBlankEmpty=false',
+      'diff', '--no-ext-diff', '--no-textconv', '--no-color',
+      '--find-renames', '--unified=0', '--output-indicator-new=+', range, '--',
+    ]);
+    mayContainSuppression = suppression.test(combinedPatch);
+  }
+  for (const change of changes) {
     const weakened = await policyLoosening(worktreeRoot, base, head, change);
     if (weakened !== undefined) findings.push(weakened);
     const disabled = await checkLoosening(worktreeRoot, base, head, change);
@@ -592,7 +836,7 @@ export async function detectGateLoosening(
       const modified = await unclassifiedGateChange(worktreeRoot, base, head, change);
       if (modified !== undefined) findings.push(modified);
     }
-    if (change.after !== undefined) {
+    if (mayContainSuppression && change.after !== undefined) {
       const directives = await addedDirectives(worktreeRoot, range, head, change);
       if (directives.length > 0) {
         findings.push({ kind: 'new-suppression', file: change.after, detail: `Added ${[...new Set(directives)].join(', ')}` });
@@ -607,8 +851,9 @@ export async function detectGateLoosening(
     const [before, after] = await Promise.all([
       readRevisionFile(worktreeRoot, base, beforeTest), readRevisionFile(worktreeRoot, head, afterTest),
     ]);
-    const oldCases = testCases(beforeTest ?? afterTest, before);
-    const newCases = testCases(afterTest, after);
+    const tsCompiler = await loadTypeScript();
+    const oldCases = testCases(tsCompiler, beforeTest ?? afterTest, before);
+    const newCases = testCases(tsCompiler, afterTest, after);
     removedTests.set(afterTest, removedEntries(oldCases.runnable, newCases.runnable));
     addedTests.push(...removedEntries(newCases.runnable, oldCases.runnable));
     newlyDisabledTests.set(afterTest, removedEntries(newCases.disabled, oldCases.disabled));
@@ -620,6 +865,7 @@ export async function detectGateLoosening(
       findings.push({ kind: 'deleted-test', file, detail: `Removed test cases: ${removed.join(', ')}` });
     }
   }
+  if (cacheKey !== undefined) rememberBounded(gateLooseningCache, cacheKey, [...findings]);
   return findings;
 }
 
@@ -668,6 +914,7 @@ function isVerdict(value: unknown): value is VerdictRecord {
     && [value.prRef, value.headSha, value.baseSha, value.patchId, value.ownerId, value.verifierId,
       value.summary, value.gateSummary, value.recordedAt].every(isString)
     && [value.deltaFingerprint, value.policyHash, value.runId, value.receiptDigest, value.signature].every(isOptionalString)
+    && (value.testBudgetDigest === undefined || (isString(value.testBudgetDigest) && /^[0-9a-f]{64}$/.test(value.testBudgetDigest)))
     && isDecision(value.decision)
     && Array.isArray(value.liveEvidence) && value.liveEvidence.every(isString)
     && Array.isArray(value.gateLoosening) && value.gateLoosening.every(isFinding)
@@ -785,12 +1032,13 @@ type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
 
 export function computeVerdictReceiptDigest({
   prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
-  decision, summary, liveEvidence, gateSummary, gateLoosening, exception,
+  decision, summary, liveEvidence, gateSummary, gateLoosening, exception, testBudgetDigest,
 }: VerdictInput): string {
   return computeConfigHash({
     prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
     decision, summary, liveEvidence, gateSummary, gateLoosening,
     ...(exception === undefined ? {} : { exception }),
+    ...(testBudgetDigest === undefined ? {} : { testBudgetDigest }),
   });
 }
 

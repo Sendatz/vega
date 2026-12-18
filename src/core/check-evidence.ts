@@ -18,6 +18,7 @@ export const TOOL_EVIDENCE = {
   vitest: 'exercise',
   'node-test': 'exercise',
   'generic-test': 'exercise',
+  'test-budget': 'static',
 } as const satisfies Record<GateTool, CheckEvidenceClassification>;
 
 export function isStaticCheckTool(tool: GateTool): boolean {

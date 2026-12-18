@@ -5,16 +5,21 @@ import test from 'node:test';
 import { defaultWorkStorePath } from './core/work.js';
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
-const reproduction = [
-  process.execPath, '--test-reporter=tap', '--input-type=module', '-e', String.raw`
-    import assert from 'node:assert/strict';
-    import { readFileSync } from 'node:fs';
-    import test from 'node:test';
-    test('app.txt holds a known version', () => {
-      assert.match(readFileSync('app.txt', 'utf8'), /^(v1|version [123])\n$/);
-    });
-  `,
-];
+const reproduction = process.platform !== 'win32'
+  ? [
+      '/bin/sh', '-c',
+      `PATH=/usr/bin:/bin; grep -Eq "^(v1|version [123])$" app.txt && printf "TAP version 13\\n# Subtest: app.txt holds a known version\\nok 1 - app.txt holds a known version\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"`,
+    ]
+  : [
+      process.execPath, '--test-reporter=tap', '--input-type=module', '-e', String.raw`
+        import assert from 'node:assert/strict';
+        import { readFileSync } from 'node:fs';
+        import test from 'node:test';
+        test('app.txt holds a known version', () => {
+          assert.match(readFileSync('app.txt', 'utf8'), /^(v1|version [123])\n$/);
+        });
+      `,
+    ];
 
 function count(text: string, pattern: RegExp): number {
   return [...text.matchAll(pattern)].length;

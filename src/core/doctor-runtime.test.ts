@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { constants, copyFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -19,14 +20,27 @@ async function createFixtureRoot(prefix: string): Promise<string> {
   return mkdtemp(join(cacheRoot, prefix));
 }
 
-async function createPackage(target: string): Promise<void> {
-  await mkdir(target, { recursive: true });
-  await Promise.all([
-    cp(join(projectRoot, 'bin'), join(target, 'bin'), { recursive: true }),
-    cp(join(projectRoot, 'dist'), join(target, 'dist'), { recursive: true }),
-    cp(join(projectRoot, 'package.json'), join(target, 'package.json')),
-    symlink(join(projectRoot, 'node_modules'), join(target, 'node_modules')),
-  ]);
+function copyFilteredTreeSync(srcDir: string, dstDir: string, skip?: RegExp): void {
+  mkdirSync(dstDir, { recursive: true });
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    const s = join(srcDir, entry.name);
+    if (skip?.test(s)) continue;
+    const d = join(dstDir, entry.name);
+    if (entry.isDirectory()) copyFilteredTreeSync(s, d, skip);
+    else if (entry.isFile()) copyFileSync(s, d, constants.COPYFILE_FICLONE);
+  }
+}
+
+async function createPackage(target: string, distTemplate?: string): Promise<void> {
+  mkdirSync(target, { recursive: true });
+  copyFilteredTreeSync(join(projectRoot, 'bin'), join(target, 'bin'));
+  if (distTemplate !== undefined) {
+    copyFilteredTreeSync(distTemplate, join(target, 'dist'));
+  } else {
+    copyFilteredTreeSync(join(projectRoot, 'dist'), join(target, 'dist'), /(?:\.test\.|\.(?:d\.ts|map)$)/i);
+  }
+  copyFileSync(join(projectRoot, 'package.json'), join(target, 'package.json'), constants.COPYFILE_FICLONE);
+  await symlink(join(projectRoot, 'node_modules'), join(target, 'node_modules'));
   await writeFile(join(target, 'dist', 'build-identity.json'), JSON.stringify(await measureBuild(target, source)));
 }
 
@@ -44,12 +58,13 @@ test('built doctor JSON reports identity of the executing package and entry', as
     XDG_CONFIG_HOME: join(xdg, 'config'),
     XDG_CACHE_HOME: join(xdg, 'cache'),
     SVEGA_CACHE_DIR: join(fixtureRoot, 'cache'),
+    NODE_COMPILE_CACHE: join(cacheRoot, 'v8-compile-cache'),
     PATH: `${nodeBin}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
   };
   await Promise.all([mkdir(home, { recursive: true }), mkdir(xdg, { recursive: true }), mkdir(work, { recursive: true })]);
   try {
     await createPackage(first);
-    await createPackage(second);
+    await createPackage(second, join(first, 'dist'));
     const secondBuild = await measureBuild(second, { sourceSha: 'b'.repeat(40), dirty: true });
     await writeFile(join(second, 'dist', 'build-identity.json'), JSON.stringify(secondBuild));
 

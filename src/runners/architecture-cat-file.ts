@@ -1,16 +1,19 @@
 import { spawn } from 'node:child_process';
+import { tryReadLooseObjectsBatch } from '../core/git.js';
 
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-export function readArchitectureBatch(repoRoot: string, objects: readonly string[]): Promise<Buffer> {
+export async function readArchitectureBatch(repoRoot: string, objects: readonly string[]): Promise<Buffer> {
   const ids: string[] = [];
   for (const object of objects) {
     if (typeof object !== 'string' || !OBJECT_ID.test(object)) {
-      return Promise.reject(new Error(`Invalid git object ID: ${JSON.stringify(object)}`));
+      throw new Error(`Invalid git object ID: ${JSON.stringify(object)}`);
     }
     ids.push(object);
   }
-  if (ids.length === 0) return Promise.resolve(Buffer.alloc(0));
+  if (ids.length === 0) return Buffer.alloc(0);
+  const fast = await tryReadLooseObjectsBatch(repoRoot, ids);
+  if (fast !== undefined) return fast;
   return new Promise((resolve, reject) => {
     const child = spawn('git', ['cat-file', '--batch'], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];

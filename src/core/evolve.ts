@@ -7,7 +7,7 @@ import {
   type ReplayDetector, type ReplayExample,
 } from './correction-evidence.js';
 import { discoverRepoConventions } from './extensions.js';
-import { execGit } from './git.js';
+import { execGit, tryDiffTreeSingleCommitFiles, tryListWorktreeFilesFast, tryReadLinearLooseHistory, tryResolveLooseCommit } from './git.js';
 import { evaluateBashCommand, evaluateWritePath } from './guard-engine.js';
 import { resolveOutcomeDir } from './outcome-trail.js';
 import { assertPolicyPackCapabilities, matchesProtectedPath, validatePolicyPack } from './policy-pack.js';
@@ -40,7 +40,13 @@ async function readGitHistory(worktreeRoot: string, lookbackCommits: number) {
     throw new Error('Lookback commits must be a non-negative integer');
   }
   try {
-    const head = (await execGit(worktreeRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim();
+    const fastHead = await tryResolveLooseCommit(worktreeRoot, 'HEAD');
+    if (fastHead === null) return [];
+    const head = typeof fastHead === 'string'
+      ? fastHead
+      : (await execGit(worktreeRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim();
+    const fastHistory = await tryReadLinearLooseHistory(worktreeRoot, head, lookbackCommits);
+    if (fastHistory !== undefined) return [...fastHistory];
     const log = await execGit(worktreeRoot, ['log', '-z',
       '--format=%H%x00%s%x00%b%x00%(trailers:only=true,unfold=true)',
       `--max-count=${lookbackCommits}`, head, '--']);
@@ -67,9 +73,11 @@ async function readGitMistakes(worktreeRoot: string, lookbackCommits: number) {
     const source = /^Revert ".+"/i.test(subject) ? 'git-revert'
       : /^(?:fix|bugfix|hotfix)\b/i.test(subject) || fields.invariant !== undefined ? 'git-fix' : undefined;
     if (source === undefined) continue;
-    const paths = await execGit(worktreeRoot,
-      ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', '-m', '-z', '--no-renames', ref, '--']);
-    const files = [...new Set(paths.split('\0').filter(Boolean))].sort();
+    const fastFiles = await tryDiffTreeSingleCommitFiles(worktreeRoot, ref);
+    const files = fastFiles !== undefined
+      ? [...fastFiles]
+      : [...new Set((await execGit(worktreeRoot,
+          ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', '-m', '-z', '--no-renames', ref, '--'])).split('\0').filter(Boolean))].sort();
     evidence.push({ source, ref, summary: body.trim() ? `${subject}\n${body.trim()}` : subject, files, ...fields });
   }
   return { evidence, scannedCommits: commits.length };
@@ -290,6 +298,8 @@ function detectorsFor(rules: readonly MistakeRule[]): ReplayDetector[] {
 }
 
 async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
+  const fast = await tryListWorktreeFilesFast(worktreeRoot, 'tracked');
+  if (fast !== undefined) return fast;
   try {
     return (await execGit(worktreeRoot, ['ls-files', '-z'])).split('\0').filter(Boolean);
   } catch (error) {

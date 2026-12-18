@@ -1,18 +1,20 @@
 import { execFile } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
-import { constants, createWriteStream, realpathSync, statSync } from 'node:fs';
+import { constants, createWriteStream, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
+import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
-import { withoutReceiptSigningKeys } from './signing-env.js';
+import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import { computeConfigHash } from './trust.js';
 
 const manifestFile = 'svega-pack.json';
@@ -106,6 +108,7 @@ function isRegistration(value: unknown): value is PackRegistration {
 }
 
 export async function loadPackRegistry(path = defaultPackRegistryPath()): Promise<readonly PackRegistration[]> {
+  if (isDefinitelyMissingPath(path)) return [];
   let raw: unknown;
   try {
     raw = JSON.parse(await readFile(path, 'utf8'));
@@ -119,16 +122,7 @@ export async function loadPackRegistry(path = defaultPackRegistryPath()): Promis
 }
 
 async function atomicWrite(path: string, content: string): Promise<void> {
-  const parent = dirname(path);
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const stage = await mkdtemp(join(parent, '.write-'));
-  try {
-    const temp = join(stage, 'data');
-    await writeFile(temp, content, { mode: 0o600 });
-    await rename(temp, path);
-  } finally {
-    await rm(stage, { recursive: true, force: true });
-  }
+  await writeTextAtomic(path, content, 0o700);
 }
 
 export async function savePackRegistry(
@@ -489,18 +483,161 @@ async function hasManifest(dir: string): Promise<boolean> {
   }
 }
 
-async function unpackTar(path: string, stage: string): Promise<string> {
-  const { stdout } = await exec('tar', ['-tvzf', path], tarOptions);
-  if (stdout.split('\n').some((line) => line && !/^[-d]/.test(line))) {
-    throw new Error('Unsupported archive entry; policy packs may contain only regular files and directories');
+const tarUtf8 = new TextDecoder('utf-8', { fatal: true });
+
+const trustedSystemTarDirs = new Set(['/usr/bin', '/bin']);
+
+function resolveFirstTarOnPath(rawPath: string | undefined): string | undefined {
+  if (!rawPath || process.platform === 'win32') return undefined;
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, 'tar');
+    const st = statSync(candidate, { throwIfNoEntry: false });
+    if (st?.isFile() && (st.mode & 0o111) !== 0) {
+      return candidate;
+    }
   }
-  const { stdout: names } = await exec('tar', ['-tzf', path], tarOptions);
-  if (names.split('\n').some((name) => posix.isAbsolute(name) || name.split('/').includes('..'))) {
-    throw new Error('Archive entry escapes the policy pack directory');
+  return undefined;
+}
+
+function isSystemTarActive(): boolean {
+  const firstTar = resolveFirstTarOnPath(ambientEnv().PATH ?? process.env.PATH);
+  return firstTar !== undefined && trustedSystemTarDirs.has(dirname(firstTar));
+}
+
+function readTarFieldUtf8(block: Buffer, start: number, len: number): string | undefined {
+  const slice = block.subarray(start, start + len);
+  const nul = slice.indexOf(0);
+  const end = nul === -1 ? len : nul;
+  try {
+    return tarUtf8.decode(slice.subarray(0, end));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseTarOctalField(block: Buffer, start: number, len: number): number | undefined {
+  if (((block[start] ?? 0) & 0x80) !== 0) return undefined;
+  let raw = block.subarray(start, start + len).toString('latin1');
+  raw = raw.replace(/[\0 ]+$/, '').replace(/^ +/, '');
+  if (raw === '') return 0;
+  if (!/^[0-7]+$/.test(raw)) return undefined;
+  return Number.parseInt(raw, 8);
+}
+
+async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string): Promise<string | undefined> {
+  if (!isSystemTarActive()) return undefined;
+  const st = statSync(archivePath, { throwIfNoEntry: false });
+  if (!st?.isFile() || st.size > 4 * 1024 * 1024) return undefined;
+  let archive: Buffer;
+  try {
+    archive = gunzipSync(await readFile(archivePath), { maxOutputLength: 16 * 1024 * 1024 });
+  } catch {
+    return undefined;
+  }
+  if (archive.length === 0 || archive.length % 512 !== 0) return undefined;
+  const entries: { readonly relPath: string; readonly isDir: boolean; readonly exec: boolean; readonly data: Buffer }[] = [];
+  let offset = 0;
+  while (offset + 512 <= archive.length) {
+    const block = archive.subarray(offset, offset + 512);
+    if (block.every((b) => b === 0)) break;
+    const expectedSum = parseTarOctalField(block, 148, 8);
+    if (expectedSum === undefined) return undefined;
+    let unsignedSum = 8 * 0x20;
+    let signedSum = 8 * 0x20;
+    for (let i = 0; i < 512; i++) {
+      if (i >= 148 && i < 156) continue;
+      const b = block[i] ?? 0;
+      unsignedSum += b;
+      signedSum += (b << 24) >> 24;
+    }
+    if (unsignedSum !== expectedSum && signedSum !== expectedSum) return undefined;
+    const size = parseTarOctalField(block, 124, 12);
+    if (size === undefined || size < 0) return undefined;
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > archive.length) return undefined;
+    const nextOffset = dataStart + ((size + 511) & ~511);
+    const typeflag = block[156] ?? 0;
+    if (typeflag === 0x4c || typeflag === 0x4b) return undefined;
+    if (typeflag === 0x78 || typeflag === 0x67) {
+      const paxText = archive.subarray(dataStart, dataEnd).toString('latin1');
+      if (/(?:^|\n)\d+ (?:path|linkpath|size)=/.test(paxText)) return undefined;
+      offset = nextOffset;
+      continue;
+    }
+    if (typeflag !== 0 && typeflag !== 0x30 && typeflag !== 0x35) {
+      throw new Error('Unsupported archive entry; policy packs may contain only regular files and directories');
+    }
+    const tarMode = parseTarOctalField(block, 100, 8);
+    if (tarMode === undefined) return undefined;
+    const rawName = readTarFieldUtf8(block, 0, 100);
+    if (rawName === undefined || rawName === '') return undefined;
+    let fullName = rawName;
+    if (block.subarray(257, 262).toString('latin1') === 'ustar') {
+      const prefix = readTarFieldUtf8(block, 345, 155);
+      if (prefix === undefined) return undefined;
+      if (prefix !== '') fullName = `${prefix}/${rawName}`;
+    }
+    if (fullName.includes('\\') || /[\x00-\x1f\x7f]/.test(fullName)) return undefined;
+    if (posix.isAbsolute(fullName) || fullName.split('/').includes('..')) {
+      throw new Error('Archive entry escapes the policy pack directory');
+    }
+    const isDir = typeflag === 0x35 || fullName.endsWith('/');
+    if (isDir && size !== 0) return undefined;
+    const entryBytes = archive.subarray(dataStart, dataEnd);
+    if (!isDir && posix.basename(fullName).startsWith('._')) {
+      if (
+        process.platform === 'darwin'
+        && entryBytes.length >= 4
+        && entryBytes[0] === 0x00 && entryBytes[1] === 0x05 && entryBytes[2] === 0x16 && entryBytes[3] === 0x07
+      ) {
+        offset = nextOffset;
+        continue;
+      }
+      return undefined;
+    }
+    const cleaned = posix.normalize(fullName).replace(/\/+$/, '');
+    if (cleaned !== '' && cleaned !== '.') {
+      if (posix.isAbsolute(cleaned) || cleaned === '..' || cleaned.startsWith('../')) {
+        throw new Error('Archive entry escapes the policy pack directory');
+      }
+      entries.push({ relPath: cleaned, isDir, exec: (tarMode & 0o111) !== 0, data: entryBytes });
+    }
+    offset = nextOffset;
   }
   const extracted = join(stage, 'extracted');
   await mkdir(extracted, { mode: 0o700 });
-  await exec('tar', ['-xzf', path, '-C', extracted, '--no-same-owner', '--no-same-permissions'], tarOptions);
+  for (const entry of entries) {
+    const dest = resolve(extracted, entry.relPath);
+    if (!dest.startsWith(`${extracted}${sep}`)) {
+      throw new Error('Archive entry escapes the policy pack directory');
+    }
+    if (entry.isDir) {
+      mkdirSync(dest, { recursive: true, mode: 0o700 });
+    } else {
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      writeFileSync(dest, entry.data, { mode: entry.exec ? 0o700 : 0o600 });
+    }
+  }
+  return extracted;
+}
+
+async function unpackTar(path: string, stage: string): Promise<string> {
+  let extracted = await tryUnpackSimpleTarGzInProcess(path, stage);
+  if (extracted === undefined) {
+    const { stdout } = await exec('tar', ['-tvzf', path], tarOptions);
+    if (stdout.split('\n').some((line) => line && !/^[-d]/.test(line))) {
+      throw new Error('Unsupported archive entry; policy packs may contain only regular files and directories');
+    }
+    const { stdout: names } = await exec('tar', ['-tzf', path], tarOptions);
+    if (names.split('\n').some((name) => posix.isAbsolute(name) || name.split('/').includes('..'))) {
+      throw new Error('Archive entry escapes the policy pack directory');
+    }
+    extracted = join(stage, 'extracted');
+    await mkdir(extracted, { mode: 0o700 });
+    await exec('tar', ['-xzf', path, '-C', extracted, '--no-same-owner', '--no-same-permissions'], tarOptions);
+  }
   if (await hasManifest(extracted)) return extracted;
   const roots: string[] = [];
   for (const entry of await readdir(extracted, { withFileTypes: true })) {

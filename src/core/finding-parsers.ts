@@ -200,10 +200,11 @@ const gateTools = {
   vitest: true,
   'node-test': true,
   'generic-test': true,
-} satisfies Record<GateTool, true>;
+  'test-budget': false,
+} satisfies Record<GateTool, boolean>;
 
 function isGateTool(value: unknown): value is GateTool {
-  return typeof value === 'string' && Object.hasOwn(gateTools, value);
+  return typeof value === 'string' && Object.hasOwn(gateTools, value) && gateTools[value as GateTool];
 }
 
 function vegaReport(report: unknown, worktreeRoot: string, defaultTool: GateTool): GateFinding[] | undefined {

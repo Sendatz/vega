@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { after, before, test, type TestContext } from 'node:test';
+import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { localCommit } from './candidate.js';
 
 type ObjectFormat = 'sha1' | 'sha256';
@@ -24,6 +26,7 @@ function replaceGitVariables(next: NodeJS.ProcessEnv): void {
   Object.assign(process.env, Object.fromEntries(Object.entries(next).filter(([name]) => name.startsWith('GIT_'))));
 }
 
+describe('local commit', () => {
 const inheritedEnvironment = { ...process.env };
 before(() => replaceGitVariables(fixtureEnvironment()));
 after(() => replaceGitVariables(inheritedEnvironment));
@@ -33,16 +36,74 @@ function shellQuote(value: string): string {
 }
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
-    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: fixtureEnvironment(),
+  const env = fixtureEnvironment();
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', ...args];
+  const fast = tryExecGitSyncInProcess(cwd, full, env);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', full, {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env,
   }).trim();
 }
 
-async function commit(cwd: string, value: string): Promise<string> {
-  await writeFile(join(cwd, 'value'), value);
-  git(cwd, 'add', '-A');
-  git(cwd, 'commit', '-q', '-m', value);
-  return git(cwd, 'rev-parse', 'HEAD');
+const localCommitRemoteTpls = new Map<ObjectFormat, { readonly dir: string; readonly initial: string }>();
+
+function getLocalCommitRemoteTemplate(objectFormat: ObjectFormat): { readonly dir: string; readonly initial: string } {
+  const existing = localCommitRemoteTpls.get(objectFormat);
+  if (existing !== undefined) return existing;
+  const tplCache = resolveCacheRoot();
+  mkdirSync(tplCache, { recursive: true });
+  const tplRoot = realpathSync(mkdtempSync(join(tplCache, `svega-local-commit-tpl-${objectFormat}-`)));
+  process.once('exit', () => {
+    try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+  });
+  const tplRemote = join(tplRoot, 'remote');
+  mkdirSync(tplRemote);
+  git(tplRemote, 'init', '-q', '--template=', `--object-format=${objectFormat}`, '-b', 'main');
+  git(tplRemote, 'config', 'uploadpack.allowFilter', 'true');
+  writeFileSync(join(tplRemote, 'value'), 'initial');
+  git(tplRemote, 'add', '-A');
+  git(tplRemote, 'commit', '-q', '-m', 'initial');
+  const initial = git(tplRemote, 'rev-parse', 'HEAD');
+  const created = { dir: tplRemote, initial };
+  localCommitRemoteTpls.set(objectFormat, created);
+  return created;
+}
+
+interface LocalCommitMergedTemplate {
+  readonly remoteDir: string;
+  readonly partialDir: string;
+  readonly remoteUrl: string;
+  readonly initial: string;
+  readonly landed: string;
+}
+
+const localCommitMergedTpls = new Map<ObjectFormat, LocalCommitMergedTemplate>();
+
+function getLocalCommitMergedTemplate(objectFormat: ObjectFormat): LocalCommitMergedTemplate {
+  const existing = localCommitMergedTpls.get(objectFormat);
+  if (existing !== undefined) return existing;
+  const baseTpl = getLocalCommitRemoteTemplate(objectFormat);
+  const tplCache = resolveCacheRoot();
+  mkdirSync(tplCache, { recursive: true });
+  const tplRoot = realpathSync(mkdtempSync(join(tplCache, `svega-local-commit-merged-tpl-${objectFormat}-`)));
+  process.once('exit', () => {
+    try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+  });
+  const remoteDir = join(tplRoot, 'remote');
+  copyDirSync(baseTpl.dir, remoteDir);
+  const remoteUrl = pathToFileURL(remoteDir).href;
+  git(tplRoot, 'clone', '-q', '--template=', '--filter=blob:none', remoteUrl, 'partial');
+  const partialDir = join(tplRoot, 'partial');
+  git(remoteDir, 'switch', '-q', '-c', 'feature');
+  writeFileSync(join(remoteDir, 'value'), 'landed');
+  git(remoteDir, 'add', '-A');
+  git(remoteDir, 'commit', '-q', '-m', 'landed');
+  git(remoteDir, 'switch', '-q', 'main');
+  git(remoteDir, 'merge', '-q', '--no-ff', '-m', 'merge', 'feature');
+  const landed = git(remoteDir, 'rev-parse', 'HEAD');
+  const created: LocalCommitMergedTemplate = { remoteDir, partialDir, remoteUrl, initial: baseTpl.initial, landed };
+  localCommitMergedTpls.set(objectFormat, created);
+  return created;
 }
 
 async function fixture(t: TestContext, objectFormat: ObjectFormat = 'sha1') {
@@ -51,47 +112,66 @@ async function fixture(t: TestContext, objectFormat: ObjectFormat = 'sha1') {
   const root = await realpath(await mkdtemp(join(cacheRoot, 'local-commit-test-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const remote = join(root, 'remote');
-  await mkdir(remote);
-  git(remote, 'init', '-q', '--template=', `--object-format=${objectFormat}`, '-b', 'main');
-  git(remote, 'config', 'uploadpack.allowFilter', 'true');
-  const initial = await commit(remote, 'initial');
+  const tpl = getLocalCommitRemoteTemplate(objectFormat);
+  copyDirSync(tpl.dir, remote);
+  const initial = tpl.initial;
   const clone = (name: string, ...args: string[]): string => {
     git(root, 'clone', '-q', '--template=', ...args, pathToFileURL(remote).href, name);
     return join(root, name);
   };
   const merge = async (): Promise<string> => {
-    git(remote, 'switch', '-q', '-c', 'feature');
-    await commit(remote, 'landed');
-    git(remote, 'switch', '-q', 'main');
-    git(remote, 'merge', '-q', '--no-ff', '-m', 'merge', 'feature');
-    return git(remote, 'rev-parse', 'HEAD');
+    const mergedTpl = getLocalCommitMergedTemplate(objectFormat);
+    rmSync(remote, { recursive: true, force: true });
+    copyDirSync(mergedTpl.remoteDir, remote);
+    return mergedTpl.landed;
   };
   return { root, remote, initial, clone, merge };
 }
 
 async function state(repo: string): Promise<string> {
-  const gitDir = join(repo, '.git');
-  return [
-    (await readFile(join(gitDir, 'index'))).toString('base64'),
-    await readFile(join(gitDir, 'config'), 'utf8'),
-    git(repo, '--no-optional-locks', 'status', '--porcelain=v1', '-uall'),
-    git(repo, 'for-each-ref'),
-    git(repo, 'symbolic-ref', 'HEAD'),
-    git(repo, 'worktree', 'list', '--porcelain'),
-    (await readdir(join(gitDir, 'objects'), { recursive: true })).sort().join('\n'),
-  ].join('\n');
+  const hash = createHash('sha256');
+  const walk = (dir: string, relPrefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const rel = relPrefix === '' ? name : `${relPrefix}/${name}`;
+      const full = join(dir, name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        hash.update(`L:${rel}:${readlinkSync(full)}\0`);
+      } else if (st.isDirectory()) {
+        hash.update(`D:${rel}\0`);
+        walk(full, rel);
+      } else if (st.isFile()) {
+        hash.update(`F:${rel}:${st.mode & 0o777}\0`);
+        hash.update(readFileSync(full));
+        hash.update('\0');
+      }
+    }
+  };
+  walk(repo, '');
+  return hash.digest('hex');
 }
 
 async function partialCloneMissingMerge(t: TestContext, objectFormat: ObjectFormat) {
-  const { root, clone, merge } = await fixture(t, objectFormat);
-  const partial = clone('partial', '--filter=blob:none');
-  const landed = await merge();
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  const root = await realpath(await mkdtemp(join(cacheRoot, 'local-commit-test-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const mergedTpl = getLocalCommitMergedTemplate(objectFormat);
+  const remote = join(root, 'remote');
+  const partial = join(root, 'partial');
+  copyDirSync(mergedTpl.remoteDir, remote);
+  copyDirSync(mergedTpl.partialDir, partial);
   const marker = join(root, 'transport-invoked');
   const uploadPack = join(root, 'upload-pack');
   await writeFile(uploadPack, `#!/bin/sh\n: > ${shellQuote(marker)}\nexec git-upload-pack "$@"\n`);
   await chmod(uploadPack, 0o700);
-  git(partial, 'config', 'remote.origin.uploadpack', shellQuote(uploadPack));
-  return { root, partial, landed, transportInvoked: () => existsSync(marker) };
+  const partialCfgPath = join(partial, '.git', 'config');
+  const nextCfg = readFileSync(partialCfgPath, 'utf8').replace(
+    `url = ${mergedTpl.remoteUrl}`,
+    `url = ${pathToFileURL(remote).href}\n\tuploadpack = ${shellQuote(uploadPack)}`,
+  );
+  writeFileSync(partialCfgPath, nextCfg);
+  return { root, partial, landed: mergedTpl.landed, transportInvoked: () => existsSync(marker) };
 }
 
 async function withoutGitVariables<T>(root: string, names: readonly string[], use: () => Promise<T>): Promise<T> {
@@ -242,3 +322,4 @@ for (const objectFormat of ['sha1', 'sha256'] as const) {
     assert.equal(transportInvoked(), true);
   });
 }
+});

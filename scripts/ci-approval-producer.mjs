@@ -1,4 +1,5 @@
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import {
   approvalArtifactName,
   approvalSchema,
@@ -168,18 +169,18 @@ function writeGitHubOutput(path, values) {
   appendFileSync(path, Object.entries(values).map(([key, value]) => `${key}=${value}\n`).join(''));
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
-  if (process.env.GITHUB_EVENT_NAME !== 'pull_request_target') throw new Error('ci-approval-producer must run only on pull_request_target');
-  const workflowRef = requiredString(process.env.GITHUB_WORKFLOW_REF, 'GITHUB_WORKFLOW_REF');
+async function main(argv = process.argv.slice(2), env = process.env, writeOut = (s) => process.stdout.write(s)) {
+  const args = parseArgs(argv);
+  if (env.GITHUB_EVENT_NAME !== 'pull_request_target') throw new Error('ci-approval-producer must run only on pull_request_target');
+  const workflowRef = requiredString(env.GITHUB_WORKFLOW_REF, 'GITHUB_WORKFLOW_REF');
   if (!workflowRef.includes(`/${approvalWorkflowPath}@`)) throw new Error(`ci-approval-producer must run from ${approvalWorkflowPath}`);
   const event = parseEvent(args['event-path']);
-  const repository = parseRepository(process.env.GITHUB_REPOSITORY, 'GITHUB_REPOSITORY');
+  const repository = parseRepository(env.GITHUB_REPOSITORY, 'GITHUB_REPOSITORY');
   if (repository.fullName !== event.repository.fullName) throw new Error('GITHUB_REPOSITORY does not match the event repository');
-  const runId = requiredString(process.env.GITHUB_RUN_ID, 'GITHUB_RUN_ID');
-  const runAttempt = requiredString(process.env.GITHUB_RUN_ATTEMPT, 'GITHUB_RUN_ATTEMPT');
-  const apiUrl = apiBaseUrl(process.env.GITHUB_API_URL);
-  const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
+  const runId = requiredString(env.GITHUB_RUN_ID, 'GITHUB_RUN_ID');
+  const runAttempt = requiredString(env.GITHUB_RUN_ATTEMPT, 'GITHUB_RUN_ATTEMPT');
+  const apiUrl = apiBaseUrl(env.GITHUB_API_URL);
+  const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
   const [owner, repo] = [repository.owner, repository.repo];
 
   const mergeSha = await readMergeRef({ apiUrl, token, owner, repo, number: event.number });
@@ -214,7 +215,7 @@ async function main() {
     };
   }
 
-  const authorizationInput = process.env[approvalVariable]?.trim();
+  const authorizationInput = env[approvalVariable]?.trim();
   const hasAuthorization = authorizationInput !== undefined && authorizationInput !== '';
   const outcome = authorizationDecision({
     executable,
@@ -258,11 +259,11 @@ async function main() {
       eventName: 'pull_request_target',
       workflowPath: approvalWorkflowPath,
       workflowRef,
-      ...(optionalString(process.env.GITHUB_WORKFLOW_SHA) !== undefined ? { workflowSha: process.env.GITHUB_WORKFLOW_SHA } : {}),
+      ...(optionalString(env.GITHUB_WORKFLOW_SHA) !== undefined ? { workflowSha: env.GITHUB_WORKFLOW_SHA } : {}),
       runId,
       runAttempt,
-      job: requiredString(process.env.GITHUB_JOB, 'GITHUB_JOB'),
-      serverUrl: (process.env.GITHUB_SERVER_URL ?? 'https://github.com').replace(/\/+$/, ''),
+      job: requiredString(env.GITHUB_JOB, 'GITHUB_JOB'),
+      serverUrl: (env.GITHUB_SERVER_URL ?? 'https://github.com').replace(/\/+$/, ''),
       artifactName,
     },
     createdAt: new Date().toISOString(),
@@ -275,12 +276,34 @@ async function main() {
     ...(executable.configHash !== null ? { digest: executable.configHash } : {}),
     ...(mergeSha !== undefined ? { 'merge-sha': mergeSha } : {}),
   });
-  process.stdout.write(`ci-approval-producer decision=${outcome.decision} reason=${outcome.reason} artifact=${artifactName}\n`);
+  writeOut(`ci-approval-producer decision=${outcome.decision} reason=${outcome.reason} artifact=${artifactName}\n`);
 }
 
-try {
-  await main();
-} catch (error) {
-  process.stderr.write(`ci-approval-producer fail: ${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
+export async function runCiApprovalProducer({ argv, env }) {
+  let stdout = '';
+  let stderr = '';
+  try {
+    await main(argv, env, (s) => { stdout += s; });
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    stderr += `ci-approval-producer fail: ${error instanceof Error ? error.message : String(error)}\n`;
+    return { status: 1, stdout, stderr };
+  }
+}
+
+const invokedDirectly = process.argv[1] !== undefined && (() => {
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) {
+  try {
+    await main();
+  } catch (error) {
+    process.stderr.write(`ci-approval-producer fail: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  }
 }

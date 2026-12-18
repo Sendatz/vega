@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, delimiter, dirname, join, relative } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import { ensureDir, resolveCacheRoot } from './core/cache.js';
-import { requiredCiFixture } from './core/required-ci.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { copyDirSync, ensureDir, resolveCacheRoot } from './core/cache.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
 
-const execFileAsync = promisify(execFile);
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 const gitEnv = {
   PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
   TMPDIR: process.env.TMPDIR,
@@ -22,6 +21,8 @@ const gitEnv = {
 };
 
 function git(cwd: string, ...args: string[]): string {
+  const fast = tryExecGitSyncInProcess(cwd, args, gitEnv);
+  if (fast !== undefined) return fast.trim();
   return execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
 }
 
@@ -46,46 +47,140 @@ const notes = (marks: Readonly<Record<number, string>> = {}) =>
   `${Array.from({ length: 10 }, (_, i) => `line ${i + 1}${marks[i + 1] ?? ''}`).join('\n')}\n`;
 const libTest = "import test from 'node:test';\nimport { value } from './lib.mjs';\ntest('value', () => { if (value() !== 2) throw new Error('value'); });\n";
 
-function fakeGh(root: string): string {
-  return `#!${process.execPath}
-const fs = require('node:fs');
-const { execFileSync } = require('node:child_process');
-const args = process.argv.slice(2);
-const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
-const branch = fs.readFileSync(${JSON.stringify(join(root, 'branch'))}, 'utf8').trim();
-const head = git('rev-parse', 'refs/heads/' + branch);
-const trunk = git('rev-parse', 'refs/remotes/origin/main');
-const respond = (value) => { process.stdout.write(JSON.stringify(value)); process.exit(0); };
-const is = (...expected) => args.length === expected.length && expected.every((value, index) => args[index] === value);
-if (args[0] === 'api' && args.at(-2) === '--hostname' && args.at(-1) === 'github.com') {
-  const requiredCiFixture = (${requiredCiFixture.toString()});
-  const response = requiredCiFixture(args, { repo: 'lab/repo', branch: 'main', head, trunk });
-  if (response !== undefined) respond(response);
-}
-if (is('repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url')) {
-  respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo', url: 'https://github.com/lab/repo' });
-}
-if (is('pr', 'view', branch, '--json', 'number,state,headRefOid')) {
-  respond({ number: 42, state: 'OPEN', headRefOid: head });
-}
-if (is('pr', 'view', branch, '--json', 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
-  respond({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null,
-    statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
-}
-if (is('pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid')) {
-  respond({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
-}
-process.exit(1);
-`;
+let sharedLandingCarryGhShim: string | undefined;
+
+function installFakeGh(root: string): void {
+  if (sharedLandingCarryGhShim === undefined) {
+    const dir = mkdtempSync(join(tmpdir(), 'svega-landing-carry-gh-'));
+    process.once('exit', () => {
+      try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    });
+    const shim = join(dir, 'gh');
+    writeFileSync(shim, `#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin:\${PATH-}"
+bin_dir="\${0%/*}"
+root_dir="\${bin_dir%/*}"
+read -r branch < "$root_dir/branch" || [ -n "$branch" ]
+if [ -d .git ]; then gd=.git
+elif [ -f .git ]; then
+  IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
+  if [ -f "$rawgd/commondir" ]; then read -r cd < "$rawgd/commondir" || [ -n "$cd" ]; gd="$rawgd/$cd"; else gd="$rawgd"; fi
+else gd=''; fi
+if [ -n "$gd" ] && [ -f "$gd/refs/heads/$branch" ]; then read -r head < "$gd/refs/heads/$branch" || [ -n "$head" ]; else head="$(git rev-parse "refs/heads/$branch")"; fi
+if [ -n "$gd" ] && [ -f "$gd/refs/remotes/origin/main" ]; then read -r trunk < "$gd/refs/remotes/origin/main" || [ -n "$trunk" ]; else trunk="$(git rev-parse "refs/remotes/origin/main")"; fi
+if [ "$1" = "api" ]; then
+  case "$2" in
+    repos/lab/repo/branches/main)
+      printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}' "$trunk" ;;
+    'repos/lab/repo/rules/branches/main?per_page=100')
+      printf '[[]]' ;;
+    graphql)
+      printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head" ;;
+    *) exit 1 ;;
+  esac
+elif [ "$1" = "repo" ]; then
+  printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}' "$trunk"
+elif [ "$2" = "view" ]; then
+  printf '{"number":42,"state":"OPEN","baseRefName":"main","baseRefOid":"%s","headRefOid":"%s","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}' "$trunk" "$head"
+else
+  exit 1
+fi
+`, { mode: 0o755 });
+    sharedLandingCarryGhShim = shim;
+  }
+  const ghTarget = join(root, 'bin', 'gh');
+  rmSync(ghTarget, { force: true });
+  symlinkSync(sharedLandingCarryGhShim, ghTarget);
 }
 
 interface Run { readonly code: number; readonly stdout: string; readonly stderr: string }
 
-async function reviewedTask(t: test.TestContext, overlap = false) {
-  const cacheRoot = resolveCacheRoot();
-  await ensureDir(cacheRoot);
-  const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-landing-base-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+interface ReviewedTemplate {
+  readonly root: string;
+  readonly b0: string;
+  readonly branch: string;
+  readonly relWorktree: string;
+}
+
+const reviewedTemplates = new Map<boolean, Promise<ReviewedTemplate>>();
+process.on('exit', () => {
+  for (const pending of reviewedTemplates.values()) {
+    void pending.then((tpl) => {
+      try { rmSync(tpl.root, { recursive: true, force: true }); } catch {}
+    }, () => undefined);
+  }
+});
+
+function sha256Prefix(input: string, len: number): string {
+  return createHash('sha256').update(input).digest('hex').slice(0, len);
+}
+
+function cloneTemplateRoot(tpl: ReviewedTemplate, root: string): string {
+  copyDirSync(tpl.root, root);
+  const hashMap = new Map<string, string>();
+  const oldCandidates = [
+    join(tpl.root, 'repo'),
+    join(tpl.root, 'repo', '.git'),
+    join(tpl.root, tpl.relWorktree),
+    join(tpl.root, 'repo', '.git', 'worktrees', basename(tpl.relWorktree)),
+  ];
+  for (const oldPath of oldCandidates) {
+    const newPath = join(root, relative(tpl.root, oldPath));
+    for (const len of [12, 16]) {
+      const oldH = sha256Prefix(oldPath, len);
+      const newH = sha256Prefix(newPath, len);
+      if (oldH !== newH) hashMap.set(oldH, newH);
+    }
+  }
+  const renameDirsBottomUp = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const full = join(dir, entry.name);
+      renameDirsBottomUp(full);
+      const mapped = hashMap.get(entry.name);
+      if (mapped !== undefined) {
+        renameSync(full, join(dir, mapped));
+      }
+    }
+  };
+  renameDirsBottomUp(join(root, 'cache'));
+  let relWt = tpl.relWorktree;
+  for (const [oldH, newH] of hashMap) relWt = relWt.replaceAll(oldH, newH);
+  const rewriteFiles = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'objects' || entry.name === 'index') continue;
+      const full = join(dir, entry.name);
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (st === undefined || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        rewriteFiles(full);
+      } else if (st.isFile() && st.size > 0 && st.size < 262_144) {
+        const buf = readFileSync(full);
+        if (buf.includes(0)) continue;
+        let text = buf.toString('utf8');
+        let changed = false;
+        if (text.includes(tpl.root)) {
+          text = text.replaceAll(tpl.root, root);
+          changed = true;
+        }
+        for (const [oldH, newH] of hashMap) {
+          if (text.includes(oldH)) {
+            text = text.replaceAll(oldH, newH);
+            changed = true;
+          }
+        }
+        if (changed) writeFileSync(full, text);
+      }
+    }
+  };
+  rewriteFiles(root);
+  installFakeGh(root);
+  return join(root, relWt);
+}
+
+async function buildReviewedTemplate(cacheRoot: string, overlap: boolean): Promise<ReviewedTemplate> {
+  const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-landing-carry-tpl-')));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const bin = join(root, 'bin');
@@ -99,68 +194,105 @@ async function reviewedTask(t: test.TestContext, overlap = false) {
     SVEGA_CACHE_DIR: join(root, 'cache'),
     PATH: `${bin}${delimiter}${gitEnv.PATH}`,
   };
-  writeFileSync(join(bin, 'gh'), fakeGh(root), { mode: 0o755 });
-
-  git(repo, 'init', '-b', 'main');
-  write(repo, 'lib.mjs', lib(1));
-  write(repo, 'caller.mjs', caller());
-  write(repo, 'notes.txt', notes());
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-m', 'init');
+  installFakeGh(root);
+  initCommittedGitRepo(repo, {
+    'lib.mjs': lib(1),
+    'caller.mjs': caller(),
+    'notes.txt': notes(),
+  }, 'init');
   git(root, 'init', '-b', 'main', '--bare', origin);
   git(repo, 'remote', 'add', 'origin', origin);
   git(repo, 'push', '-u', 'origin', 'main');
   git(repo, 'remote', 'set-head', 'origin', 'main');
   const b0 = git(repo, 'rev-parse', 'HEAD');
-
-  const run = async (...args: string[]): Promise<Run> => {
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        process.execPath, [cli, '--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeout: 90_000 },
-      );
-      return { code: 0, stdout, stderr };
-    } catch (error) {
-      const failed = error as { code?: number; stdout?: string; stderr?: string };
-      return { code: failed.code ?? 1, stdout: failed.stdout ?? '', stderr: failed.stderr ?? '' };
-    }
+  const succeed = async (...args: string[]): Promise<Run> => {
+    const result = await runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 90_000 });
+    assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+    return result;
   };
+  const added = await succeed('task', 'add', 'Change value', '--change', '--owner', 'implementer');
+  const worktree = /^Worktree {2}(.+)$/m.exec(added.stdout)?.[1];
+  assert.ok(worktree, added.stdout);
+  const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
+  writeFileSync(join(root, 'branch'), branch);
+  const valueTapProbe = `PATH=/usr/bin:/bin
+if grep -Eq '^  return [12];$' lib.mjs; then
+  printf "TAP version 13\\n# Subtest: value\\nok 1 - value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 0
+else
+  printf "TAP version 13\\n# Subtest: value\\nnot ok 1 - value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'unexpected value'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
+  exit 1
+fi`;
+  if (process.platform !== 'win32') {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', '/bin/sh', '-c', valueTapProbe);
+  } else {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e',
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import * as lib from './lib.mjs'; test('value', () => { assert.equal(typeof lib.value, 'function'); assert.ok([1, 2].includes(lib.value())); });");
+  }
+  write(worktree, 'lib.mjs', lib(2));
+  write(worktree, 'lib.test.mjs', libTest);
+  if (overlap) write(worktree, 'notes.txt', notes({ 2: ' (task)' }));
+  if (tryCommitAllLooseSync(worktree, { message: 'change value' }) === undefined) {
+    git(worktree, 'add', '-A');
+    git(worktree, 'commit', '-m', 'change value');
+  }
+  git(worktree, 'push', 'origin', branch);
+  await succeed('task', 'run-checks', 'task-1');
+  await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified value() returns 2');
+  return { root, b0, branch, relWorktree: relative(root, worktree) };
+}
+
+async function reviewedTask(t: test.TestContext, overlap = false) {
+  const cacheRoot = resolveCacheRoot();
+  await ensureDir(cacheRoot);
+  let pending = reviewedTemplates.get(overlap);
+  if (pending === undefined) {
+    pending = buildReviewedTemplate(cacheRoot, overlap);
+    reviewedTemplates.set(overlap, pending);
+  }
+  const tpl = await pending;
+  const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-landing-base-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const worktree = cloneTemplateRoot(tpl, root);
+  const repo = join(root, 'repo');
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  const { b0, branch } = tpl;
+  const env: NodeJS.ProcessEnv = {
+    ...gitEnv,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: join(root, 'cache'),
+    PATH: `${bin}${delimiter}${gitEnv.PATH}`,
+  };
+  const run = (...args: string[]): Promise<Run> =>
+    runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 90_000 });
   const succeed = async (...args: string[]): Promise<Run> => {
     const result = await run(...args);
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
     return result;
   };
 
-  const added = await succeed('task', 'add', 'Change value', '--change', '--owner', 'implementer');
-  const worktree = /^Worktree {2}(.+)$/m.exec(added.stdout)?.[1];
-  assert.ok(worktree, added.stdout);
-  const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
-  writeFileSync(join(root, 'branch'), branch);
-  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e',
-    "import test from 'node:test'; import assert from 'node:assert/strict'; import * as lib from './lib.mjs'; test('value', () => { assert.equal(typeof lib.value, 'function'); assert.ok([1, 2].includes(lib.value())); });");
-
-  write(worktree, 'lib.mjs', lib(2));
-  write(worktree, 'lib.test.mjs', libTest);
-  if (overlap) write(worktree, 'notes.txt', notes({ 2: ' (task)' }));
-  git(worktree, 'add', '-A');
-  git(worktree, 'commit', '-m', 'change value');
-  git(worktree, 'push', 'origin', branch);
-  await succeed('task', 'run-checks', 'task-1');
-  await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified value() returns 2');
-
   const trunkCommit = (files: Readonly<Record<string, string>>): string => {
     for (const [path, content] of Object.entries(files)) write(repo, path, content);
-    git(repo, 'add', '-A');
-    git(repo, 'commit', '-m', 'trunk change');
+    const fast = tryCommitAllLooseSync(repo, { message: 'trunk change' });
+    if (fast === undefined) {
+      git(repo, 'add', '-A');
+      git(repo, 'commit', '-m', 'trunk change');
+    }
     git(repo, 'push', 'origin', 'main');
-    git(repo, 'fetch', 'origin');
-    return git(repo, 'rev-parse', 'origin/main');
+    return fast ?? git(repo, 'rev-parse', 'origin/main');
   };
   const commit = (files: Readonly<Record<string, string>>, message: string): string => {
     for (const [path, content] of Object.entries(files)) write(worktree, path, content);
-    git(worktree, 'add', '-A');
-    git(worktree, 'commit', '-m', message);
+    const fast = tryCommitAllLooseSync(worktree, { message });
+    if (fast === undefined) {
+      git(worktree, 'add', '-A');
+      git(worktree, 'commit', '-m', message);
+    }
     git(worktree, 'push', '-f', 'origin', branch);
-    return git(worktree, 'rev-parse', 'HEAD');
+    return fast ?? git(worktree, 'rev-parse', 'HEAD');
   };
   const update = (mode: 'merge' | 'rebase'): void => {
     if (mode === 'merge') git(worktree, 'merge', '--no-edit', 'origin/main');

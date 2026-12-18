@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
 import { stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   GateProof,
@@ -19,10 +20,12 @@ import type {
 } from '../types.js';
 import { ensureDir } from '../core/cache.js';
 import { hasExercisingCheck } from '../core/check-evidence.js';
+import { tryFindUniqueLooseMergeBase, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import { evaluateTrunkImpact } from '../core/landing.js';
 import { reproExercises } from '../core/repro-exercise.js';
 import { isDocumentationOnly } from '../core/risk-policy.js';
+import { ambientEnv, withAmbientEnv } from '../core/signing-env.js';
 import { taskExceptionTarget } from '../core/task-exception-target.js';
 import { exceptionSummary } from '../core/task-exception-text.js';
 import {
@@ -89,7 +92,7 @@ export interface RunWorkGateOptions {
   readonly baseSha: string;
   readonly policyHash: string;
   readonly check: () => Promise<GateReport & { readonly changedFiles?: readonly string[] }>;
-  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout'>>>;
+  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout' | 'budget'>>>;
   readonly testModeName?: string;
   readonly rerunRepro?: () => Promise<ReproRerun>;
   readonly recordedBaseIsAncestor?: boolean;
@@ -159,11 +162,62 @@ function createStreamCollector() {
   };
 }
 
+const emptySha256 = sha256Hex(Buffer.alloc(0));
+
+function classifyBareCommandOnPosixPath(command: string, rawPath: string | undefined): 'missing' | 'exit-one' | 'normal' {
+  if (process.platform === 'win32' || !command || command.includes('/') || command.includes('\\')) return 'normal';
+  if (!rawPath) return 'missing';
+  for (const dir of rawPath.split(delimiter)) {
+    const candidate = join(dir || '.', command);
+    const st = statSync(candidate, { throwIfNoEntry: false });
+    if (st !== undefined) {
+      if (st.isFile() && st.size <= 24 && (st.mode & 0o111) !== 0) {
+        try {
+          const text = readFileSync(candidate, 'utf8');
+          if (text === '#!/bin/sh\nexit 1\n' || text === '#!/bin/sh\nexit 1') return 'exit-one';
+        } catch {}
+      }
+      return 'normal';
+    }
+  }
+  return 'missing';
+}
+
 export function defaultWorkExecutor(
   command: string,
   args: readonly string[],
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
 ): Promise<WorkExecResult> {
+  const pathStatus = classifyBareCommandOnPosixPath(command, options.env.PATH);
+  if (pathStatus === 'missing') {
+    const errBuf = Buffer.from(`spawn ${command} ENOENT`, 'utf8');
+    return Promise.resolve({
+      exitCode: 127,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.alloc(0),
+      stderr: errBuf,
+      stdoutDigest: emptySha256,
+      stderrDigest: sha256Hex(errBuf),
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      durationMs: 0,
+    });
+  }
+  if (pathStatus === 'exit-one') {
+    return Promise.resolve({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      stdoutDigest: emptySha256,
+      stderrDigest: emptySha256,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      durationMs: 0,
+    });
+  }
   return new Promise<WorkExecResult>((resolve) => {
     const start = performance.now();
     const stdout = createStreamCollector();
@@ -350,6 +404,8 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push(`test:${mode} (exit ${testResult.exitCode})`);
     } else if (testResult.execution?.status !== 'success') {
       failing.push(`test:${mode} (execution ${testResult.execution?.status ?? 'missing'})`);
+    } else if (testResult.budget !== undefined && testResult.budget.decision.kind !== 'pass') {
+      failing.push(`test:${mode} (test-budget ${testResult.budget.decision.kind})`);
     }
   }
   const recordedRepro = 'repro' in options.item ? options.item.repro : undefined;
@@ -468,6 +524,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     ...(report.modelWarnings !== undefined && report.modelWarnings.length > 0 ? { modelWarnings: report.modelWarnings } : {}),
     ...(testResult === undefined ? {} : { testMode: options.testModeName ?? testResult.mode }),
     ...(testResult?.execution === undefined ? {} : { testExecution: testResult.execution }),
+    ...(testResult?.budget?.decision.kind === 'pass' ? { testBudgetDigest: testResult.budget.decision.evidenceDigest } : {}),
     ...(reproResult === undefined || recordedRepro === undefined
       ? {}
       : {
@@ -580,7 +637,7 @@ function agreesOnException(
 
 export async function observeWork(options: ObserveWorkOptions): Promise<WorkObservation> {
   const executor = options.executor ?? defaultWorkExecutor;
-  const env = options.env ?? process.env;
+  const env = options.env ?? ambientEnv();
   const worktreeExists = await directoryExists(options.item.binding.worktreeRoot);
   const gitCwd = worktreeExists ? options.item.binding.worktreeRoot : options.repoRoot;
 
@@ -600,17 +657,25 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
   }
 
   if (gitCwd !== undefined) {
-    const rev = await execLocal(
-      executor,
-      'git',
-      ['rev-parse', '--verify', '--quiet', `refs/heads/${options.item.binding.branch}`],
-      gitCwd,
-      env,
-      5000,
-    );
-    if (rev.exitCode === 0 && !rev.timedOut) {
-      const sha = rev.stdout.toString('utf8').trim();
-      if (sha) branchHeadSha = sha;
+    const canFastGit = options.executor === undefined;
+    const fastBranchSha = canFastGit
+      ? await withAmbientEnv(env, () => tryResolveLooseCommit(gitCwd, `refs/heads/${options.item.binding.branch}`))
+      : undefined;
+    if (typeof fastBranchSha === 'string') {
+      branchHeadSha = fastBranchSha;
+    } else if (fastBranchSha === undefined) {
+      const rev = await execLocal(
+        executor,
+        'git',
+        ['rev-parse', '--verify', '--quiet', `refs/heads/${options.item.binding.branch}`],
+        gitCwd,
+        env,
+        5000,
+      );
+      if (rev.exitCode === 0 && !rev.timedOut) {
+        const sha = rev.stdout.toString('utf8').trim();
+        if (sha) branchHeadSha = sha;
+      }
     }
 
     if (worktreeExists && options.item.stage === 'review-passed' && options.ledgerRecord !== undefined) {
@@ -618,54 +683,83 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
       if (branchHeadSha === undefined) {
         verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
       } else {
-        try {
-          const checkout = await execLocal(
-            executor,
-            'git',
-            ['rev-parse', '--verify', 'HEAD'],
-            options.item.binding.worktreeRoot,
-            env,
-            5000,
-          );
-          const checkoutSha = checkout.stdout.toString('utf8').trim();
-          if (checkout.exitCode !== 0 || checkout.signal !== null || checkout.timedOut
-            || checkout.stderr.length !== 0 || checkout.stdoutTruncated === true || checkout.stderrTruncated === true
-            || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(checkoutSha)
-            || checkoutSha !== branchHeadSha) {
+        const fastCheckoutSha = canFastGit
+          ? await withAmbientEnv(env, () => tryResolveLooseCommit(options.item.binding.worktreeRoot, 'HEAD'))
+          : undefined;
+        if (typeof fastCheckoutSha === 'string') {
+          if (fastCheckoutSha !== branchHeadSha) {
             verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
           }
-        } catch {
-          verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
+        } else {
+          try {
+            const checkout = await execLocal(
+              executor,
+              'git',
+              ['rev-parse', '--verify', 'HEAD'],
+              options.item.binding.worktreeRoot,
+              env,
+              5000,
+            );
+            const checkoutSha = checkout.stdout.toString('utf8').trim();
+            if (checkout.exitCode !== 0 || checkout.signal !== null || checkout.timedOut
+              || checkout.stderr.length !== 0 || checkout.stdoutTruncated === true || checkout.stderrTruncated === true
+              || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(checkoutSha)
+              || checkoutSha !== branchHeadSha) {
+              verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
+            }
+          } catch {
+            verdictValid = { valid: false, carriedByPatchId: false, reason: identityFailure };
+          }
         }
       }
     }
 
     if (worktreeExists) {
-      const status = await execLocal(
-        executor,
-        'git',
-        ['status', '--porcelain', '--untracked-files=all'],
-        options.item.binding.worktreeRoot,
-        env,
-        5000,
-      );
-      if (status.exitCode === 0 && !status.timedOut) {
-        clean = status.stdout.toString('utf8').trim().length === 0;
+      const fastClean = canFastGit
+        ? await withAmbientEnv(env, () => tryIsWorktreeCleanAtHead(options.item.binding.worktreeRoot))
+        : undefined;
+      if (fastClean !== undefined) {
+        clean = fastClean;
+      } else {
+        const status = await execLocal(
+          executor,
+          'git',
+          ['status', '--porcelain', '--untracked-files=all'],
+          options.item.binding.worktreeRoot,
+          env,
+          5000,
+        );
+        if (status.exitCode === 0 && !status.timedOut) {
+          clean = status.stdout.toString('utf8').trim().length === 0;
+        }
       }
     }
 
     if (branchHeadSha !== undefined) {
       if (!exceptionReview || options.trunkRef !== 'HEAD') {
-        const ancestor = await execLocal(
-          executor,
-          'git',
-          ['merge-base', '--is-ancestor', branchHeadSha, options.trunkRef],
-          gitCwd,
-          env,
-          5000,
-        );
-        if (!ancestor.timedOut && (ancestor.exitCode === 0 || ancestor.exitCode === 1)) {
-          headIsAncestorOfTrunk = ancestor.exitCode === 0;
+        let resolvedFastAncestor: boolean | undefined;
+        if (canFastGit) {
+          const fastTrunkSha = await withAmbientEnv(env, () => tryResolveLooseCommit(gitCwd, options.trunkRef));
+          if (typeof fastTrunkSha === 'string') {
+            const currentBranchHead = branchHeadSha;
+            resolvedFastAncestor = await withAmbientEnv(env, () =>
+              tryIsLooseCommitAncestor(gitCwd, currentBranchHead, fastTrunkSha));
+          }
+        }
+        if (resolvedFastAncestor !== undefined) {
+          headIsAncestorOfTrunk = resolvedFastAncestor;
+        } else {
+          const ancestor = await execLocal(
+            executor,
+            'git',
+            ['merge-base', '--is-ancestor', branchHeadSha, options.trunkRef],
+            gitCwd,
+            env,
+            5000,
+          );
+          if (!ancestor.timedOut && (ancestor.exitCode === 0 || ancestor.exitCode === 1)) {
+            headIsAncestorOfTrunk = ancestor.exitCode === 0;
+          }
         }
       }
 
@@ -674,41 +768,63 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
           const moved = branchHeadSha !== options.item.gate.headSha;
           let baseSha = options.item.gate.baseSha;
           if (exceptionReview) {
-            const comparison = await execLocal(
-              executor,
-              'git',
-              ['merge-base', '--all', '--end-of-options', options.item.binding.baseRef, branchHeadSha],
-              gitCwd,
-              env,
-              5000,
-            );
-            if (comparison.exitCode !== 0 || comparison.signal !== null || comparison.timedOut
-              || comparison.stderr.length !== 0 || comparison.stdoutTruncated === true || comparison.stderrTruncated === true
-              || comparison.stdout.toString('utf8').trim() !== baseSha) {
-              verdictValid = {
-                valid: false,
-                carriedByPatchId: false,
-                reason: 'The exception comparison base is missing, ambiguous or changed. Fresh independent verification is required.',
-              };
+            const currentHead = branchHeadSha;
+            const fastExceptionBase = canFastGit
+              ? await withAmbientEnv(env, () => tryFindUniqueLooseMergeBase(gitCwd, options.item.binding.baseRef, currentHead))
+              : undefined;
+            if (fastExceptionBase !== undefined) {
+              if (fastExceptionBase !== baseSha) {
+                verdictValid = {
+                  valid: false,
+                  carriedByPatchId: false,
+                  reason: 'The exception comparison base is missing, ambiguous or changed. Fresh independent verification is required.',
+                };
+              }
+            } else {
+              const comparison = await execLocal(
+                executor,
+                'git',
+                ['merge-base', '--all', '--end-of-options', options.item.binding.baseRef, branchHeadSha],
+                gitCwd,
+                env,
+                5000,
+              );
+              if (comparison.exitCode !== 0 || comparison.signal !== null || comparison.timedOut
+                || comparison.stderr.length !== 0 || comparison.stdoutTruncated === true || comparison.stderrTruncated === true
+                || comparison.stdout.toString('utf8').trim() !== baseSha) {
+                verdictValid = {
+                  valid: false,
+                  carriedByPatchId: false,
+                  reason: 'The exception comparison base is missing, ambiguous or changed. Fresh independent verification is required.',
+                };
+              }
             }
           } else if (moved) {
-            const mergeBase = await execLocal(
-              executor,
-              'git',
-              ['merge-base', options.trunkRef, branchHeadSha],
-              gitCwd,
-              env,
-              5000,
-            );
-            const resolvedBase = mergeBase.stdout.toString('utf8').trim();
-            if (mergeBase.exitCode !== 0 || mergeBase.timedOut || !resolvedBase) {
-              verdictValid = {
-                valid: false,
-                carriedByPatchId: false,
-                reason: 'Git could not prove the current comparison base. Fresh independent verification is required.',
-              };
+            const currentHead = branchHeadSha;
+            const fastMovedBase = canFastGit
+              ? await withAmbientEnv(env, () => tryFindUniqueLooseMergeBase(gitCwd, options.trunkRef, currentHead))
+              : undefined;
+            if (fastMovedBase !== undefined) {
+              baseSha = fastMovedBase;
             } else {
-              baseSha = resolvedBase;
+              const mergeBase = await execLocal(
+                executor,
+                'git',
+                ['merge-base', options.trunkRef, branchHeadSha],
+                gitCwd,
+                env,
+                5000,
+              );
+              const resolvedBase = mergeBase.stdout.toString('utf8').trim();
+              if (mergeBase.exitCode !== 0 || mergeBase.timedOut || !resolvedBase) {
+                verdictValid = {
+                  valid: false,
+                  carriedByPatchId: false,
+                  reason: 'Git could not prove the current comparison base. Fresh independent verification is required.',
+                };
+              } else {
+                baseSha = resolvedBase;
+              }
             }
           }
           if (verdictValid?.valid === false) throw new Error(verdictValid.reason);
@@ -740,15 +856,22 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
                 reason: 'The original gate and verdict do not match. Fresh independent verification is required.',
               };
             } else if (moved) {
-              const baseAncestor = await execLocal(
-                executor,
-                'git',
-                ['merge-base', '--is-ancestor', gate.baseSha, baseSha],
-                gitCwd,
-                env,
-                5000,
-              );
-              if (baseAncestor.exitCode !== 0 || baseAncestor.timedOut) {
+              const fastBaseAnc = canFastGit
+                ? await withAmbientEnv(env, () => tryIsLooseCommitAncestor(gitCwd, gate.baseSha, baseSha))
+                : undefined;
+              let basePrecedes = fastBaseAnc === true;
+              if (fastBaseAnc === undefined) {
+                const baseAncestor = await execLocal(
+                  executor,
+                  'git',
+                  ['merge-base', '--is-ancestor', gate.baseSha, baseSha],
+                  gitCwd,
+                  env,
+                  5000,
+                );
+                basePrecedes = baseAncestor.exitCode === 0 && !baseAncestor.timedOut;
+              }
+              if (!basePrecedes) {
                 verdictValid = {
                   valid: false,
                   carriedByPatchId: false,

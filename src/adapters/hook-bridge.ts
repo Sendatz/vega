@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { join, resolve, win32 } from 'node:path';
 import type { GuardVerdict, ResolvedPolicySet } from '../types.js';
 import { evaluateBashCommand, evaluateWritePath } from '../core/guard-engine.js';
+import { gitWorktreeRootSync, readRemoteOriginUrlSync } from '../core/git.js';
 import { matchWorkspaceScope, type ProjectScopeConfig } from '../core/project-config.js';
 
 export type HookHarness = 'claude' | 'codex' | 'cursor' | 'build' | 'gemini' | 'devin';
@@ -127,7 +128,7 @@ export function scopePolicyForHook(
   config?: ProjectScopeConfig,
 ): ResolvedPolicySet | undefined {
   if (policy === undefined || config === undefined) return policy;
-  const remoteUrl = gitValue(cwd, ['config', '--get', 'remote.origin.url']);
+  const remoteUrl = readRemoteOriginUrlSync(repoRoot) ?? gitValue(cwd, ['config', '--get', 'remote.origin.url']);
   const scope = matchWorkspaceScope({ cwd, config, remoteUrl, hasOverlayFile: existsSync(join(repoRoot, '.svega.json')) });
   if (scope.managed) return policy;
   const { landing, ...rest } = policy;
@@ -149,8 +150,11 @@ function evaluateTool(event: HookEvent | undefined, options: HookEvaluationOptio
   if (event === undefined) return { action: 'allow' };
   const fallback = options.fallbackCwd ?? process.cwd();
   const cwd = event.cwd === undefined ? fallback : resolvePath(fallback, event.cwd);
-  const repoRoot = event.kind === 'write' || (options.policy !== undefined && options.scopeConfig !== undefined)
-    ? gitValue(cwd, ['rev-parse', '--show-toplevel']) || cwd : cwd;
+  const needRepoRoot = event.kind === 'write' || (options.policy !== undefined && options.scopeConfig !== undefined);
+  const fastTop = needRepoRoot ? gitWorktreeRootSync(cwd) : undefined;
+  const repoRoot = needRepoRoot
+    ? (fastTop !== undefined ? (fastTop || cwd) : (gitValue(cwd, ['rev-parse', '--show-toplevel']) || cwd))
+    : cwd;
   const policy = scopePolicyForHook(cwd, repoRoot, options.policy, options.scopeConfig);
   if (event.kind === 'bash') return evaluateBashCommand(event.command, policy);
   let firstBlock: GuardVerdict | undefined;

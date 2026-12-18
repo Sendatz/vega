@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ExceptionTarget, VerdictAuthPolicy, VerdictRecord } from '../types.js';
+import { copyDirSync } from './cache.js';
 import {
   evaluateTrunkImpact, executeReviewedLanding, executeSafeLanding, formatLandingReportText,
   type EvaluatedTrunkImpact, type LandingExecutor, type SafeLandingInput,
@@ -32,28 +34,52 @@ function clock(t: TestContext): void {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse(NOW) });
 }
 
+let cachedLandingExceptionTpl: {
+  readonly repoDir: string;
+  readonly base: string;
+  readonly head: string;
+  readonly moved: string;
+  readonly tree: string;
+} | undefined;
+
+function getLandingExceptionTemplate() {
+  if (cachedLandingExceptionTpl !== undefined) return cachedLandingExceptionTpl;
+  const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-landing-exc-tpl-')));
+  process.once('exit', () => {
+    try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+  });
+  const repoDir = join(tplRoot, 'repo');
+  mkdirSync(join(repoDir, 'src'), { recursive: true });
+  const g = (...args: string[]) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' }).trim();
+  const c = (file: string, content: string) => {
+    writeFileSync(join(repoDir, file), content);
+    g('add', '.');
+    g('commit', '-q', '-m', file);
+    return g('rev-parse', 'HEAD');
+  };
+  g('init', '--template=', '-q', '-b', 'main');
+  g('config', 'user.name', 'Test');
+  g('config', 'user.email', 'test@example.test');
+  g('config', 'commit.gpgSign', 'false');
+  g('config', 'core.hooksPath', '/dev/null');
+  const base = c('src/index.ts', 'export const value = 1;\n');
+  g('checkout', '-q', '-b', 'change');
+  const head = c('src/index.ts', 'export const value = 2;\n');
+  g('checkout', '-q', 'main');
+  const moved = c('unrelated.md', 'trunk moved\n');
+  const tree = g('rev-parse', `${head}^{tree}`);
+  cachedLandingExceptionTpl = { repoDir, base, head, moved, tree };
+  return cachedLandingExceptionTpl;
+}
+
 async function fixture(t: TestContext) {
   const parent = await mkdtemp(join(tmpdir(), 'svega landing ü '));
   t.after(() => rm(parent, { recursive: true, force: true }));
   const root = join(parent, 'a dir ü');
-  await mkdir(join(root, 'src'), { recursive: true });
+  const tpl = getLandingExceptionTemplate();
+  copyDirSync(tpl.repoDir, root);
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-  const commit = async (file: string, content: string) => {
-    await writeFile(join(root, file), content);
-    git('add', '.');
-    git('commit', '-q', '-m', file);
-    return git('rev-parse', 'HEAD');
-  };
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 'Test');
-  git('config', 'user.email', 'test@example.test');
-  const base = await commit('src/index.ts', 'export const value = 1;\n');
-  git('checkout', '-q', '-b', 'change');
-  const head = await commit('src/index.ts', 'export const value = 2;\n');
-  git('checkout', '-q', 'main');
-  const moved = await commit('unrelated.md', 'trunk moved\n');
-  const tree = git('rev-parse', `${head}^{tree}`);
-  return { root, git, base, head, moved, tree };
+  return { root, git, base: tpl.base, head: tpl.head, moved: tpl.moved, tree: tpl.tree };
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;

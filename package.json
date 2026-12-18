@@ -51,7 +51,8 @@
     "build": "tsc",
     "prepare": "node scripts/prepare.mjs",
     "prepack": "npm run build",
-    "test": "node --test \"dist/**/*.test.js\"",
+    "test": "node scripts/run-tests.mjs",
+    "test:changed": "node scripts/run-tests.mjs --changed",
     "check": "npm run typecheck && npm run lint:self && npm run build && npm test"
   },
   "dependencies": {

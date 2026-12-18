@@ -4,12 +4,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { changedPathsWithPreviousNames } from './feature-paths.js';
 
 function git(root: string, ...args: readonly string[]): string {
-  return execFileSync('git', [
-    '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args,
-  ], { cwd: root, encoding: 'utf8' });
+  const full = ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args];
+  const fast = tryExecGitSyncInProcess(root, full);
+  if (fast !== undefined) return fast;
+  return execFileSync('git', full, { cwd: root, encoding: 'utf8' });
 }
 
 function repository(t: TestContext): string {

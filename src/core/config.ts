@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { CustomResolverConfig, PstackMode, PstackState, SvegaGlobalConfig } from '../types.js';
+import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
 import { isValidSemver } from './policy-pack.js';
 
 export function defaultSvegaConfigDir(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -65,6 +66,9 @@ export async function loadSvegaConfig(path = defaultSvegaConfigPath()): Promise<
   readonly source: 'file' | 'default';
   readonly path: string;
 }> {
+  if (isDefinitelyMissingPath(path)) {
+    return { config: createDefaultSvegaConfig(), source: 'default', path };
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(await readFile(path, 'utf8'));
@@ -80,16 +84,7 @@ export async function loadSvegaConfig(path = defaultSvegaConfigPath()): Promise<
 
 export async function saveSvegaConfig(config: SvegaGlobalConfig, path = defaultSvegaConfigPath()): Promise<string> {
   const contents = JSON.stringify(validateSvegaConfig(config), null, 2) + '\n';
-  const directory = dirname(path);
-  await mkdir(directory, { recursive: true });
-  const scratch = await mkdtemp(join(directory, '.svega-'));
-  try {
-    const temporary = join(scratch, 'config.json');
-    await writeFile(temporary, contents, { mode: 0o600 });
-    await rename(temporary, path);
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  await writeTextAtomic(path, contents);
   return path;
 }
 

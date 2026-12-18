@@ -1,30 +1,65 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { resolveCacheRoot } from './cache.js';
-import { execGit } from './git.js';
+import { copyTemplateDirSync, resolveCacheRoot } from './cache.js';
+import { execGit, tryCommitAllLooseSync, tryResolveLooseCommit } from './git.js';
 import { detectGateLoosening } from './verdict-ledger.js';
+
+let cachedSuppressionGitTemplate: string | undefined;
+
+function ensureSuppressionGitTemplate(): string {
+  if (cachedSuppressionGitTemplate === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-supp-tpl-')));
+    process.once('exit', () => {
+      try { rmSync(tplRoot, { recursive: true, force: true }); } catch {}
+    });
+    const tplRepo = join(tplRoot, 'repo');
+    mkdirSync(tplRepo);
+    const gitEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ATTR_NOSYSTEM: '1',
+    };
+    execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: tplRepo, env: gitEnv });
+    execFileSync('git', ['config', 'user.name', 'Verdict Test'], { cwd: tplRepo, env: gitEnv });
+    execFileSync('git', ['config', 'user.email', 'verdict@example.test'], { cwd: tplRepo, env: gitEnv });
+    execFileSync('git', ['config', 'commit.gpgSign', 'false'], { cwd: tplRepo, env: gitEnv });
+    execFileSync('git', ['config', 'core.hooksPath', '/dev/null'], { cwd: tplRepo, env: gitEnv });
+    cachedSuppressionGitTemplate = join(tplRepo, '.git');
+  }
+  return cachedSuppressionGitTemplate;
+}
 
 async function suppressions(
   t: TestContext, path: string, after: string, before = '', config: readonly (readonly [string, string])[] = [],
 ) {
   const cache = resolveCacheRoot();
   await mkdir(cache, { recursive: true });
-  const repo = await mkdtemp(join(cache, 'verdict-suppression-test-'));
+  const repo = await mkdtemp(join(await realpath(cache), 'verdict-suppression-test-'));
   t.after(() => rm(repo, { recursive: true, force: true }));
+  copyTemplateDirSync(ensureSuppressionGitTemplate(), join(repo, '.git'));
   const git = (...args: string[]) => execGit(repo, args);
-  await git('init', '-b', 'main');
-  await git('config', 'user.name', 'Verdict Test');
-  await git('config', 'user.email', 'verdict@example.test');
-  await git('config', 'commit.gpgSign', 'false');
-  await git('config', 'core.hooksPath', join(repo, '.git', 'no-hooks'));
   for (const [key, value] of config) await git('config', key, value);
   const commit = async (contents: string) => {
     await writeFile(join(repo, path), contents);
+    if (config.length === 0) {
+      const fastCommit = tryCommitAllLooseSync(repo, {
+        message: 'fixture change',
+        allowEmpty: true,
+        authorName: 'Verdict Test',
+        authorEmail: 'verdict@example.test',
+      });
+      if (fastCommit !== undefined) return fastCommit;
+    }
     await git('add', '-A');
     await git('commit', '--allow-empty', '-m', 'fixture change');
-    return (await git('rev-parse', 'HEAD')).trim();
+    const fast = await tryResolveLooseCommit(repo, 'HEAD');
+    return typeof fast === 'string' ? fast : (await git('rev-parse', 'HEAD')).trim();
   };
   const base = await commit(before);
   await commit(after);

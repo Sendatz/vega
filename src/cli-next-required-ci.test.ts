@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { defaultWorkStorePath } from './core/work.js';
@@ -68,48 +69,115 @@ function fixtureResponses(trunk: string, head: string, scenario: Scenario): Read
   };
 }
 
+let sharedNextReqCiGhShim: string | undefined;
+
+function getSharedNextReqCiGhShim(): string {
+  if (sharedNextReqCiGhShim !== undefined) return sharedNextReqCiGhShim;
+  const tmp = mkdtempSync(join(tmpdir(), 'svega-next-req-ci-gh-'));
+  process.once('exit', () => {
+    try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+  });
+  const shim = join(tmp, 'gh');
+  writeFileSync(shim, `#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin:\${PATH-}"
+dir="\${0%/*}"
+emit_file() {
+  IFS= read -r _out < "$1" || [ -n "$_out" ]
+  printf '%s' "$_out"
+}
+nl='
+'
+tb='	'
+simple_json=1
+for _a in "$@"; do
+  case "$_a" in *\\"*|*\\\\*|*"$nl"*|*"$tb"*) simple_json=0; break ;; esac
+done
+if [ "$simple_json" = 1 ]; then
+  _row='['; _sep=''
+  for _a in "$@"; do _row="$_row$_sep\\"$_a\\""; _sep=','; done
+  printf '%s]\\n' "$_row" >> "$dir/calls.jsonl"
+else
+  awk '
+function esc(s) {
+  gsub(/\\\\/, "\\\\\\\\", s); gsub(/"/, "\\\\\\"", s); gsub(/\\r/, "\\\\r", s); gsub(/\\n/, "\\\\n", s); gsub(/\\t/, "\\\\t", s);
+  return "\\"" s "\\"";
+}
+BEGIN {
+  printf "["
+  for (i = 1; i < ARGC; i++) printf "%s%s", (i > 1 ? "," : ""), esc(ARGV[i])
+  printf "]\\n"
+  exit 0
+}' "$@" >> "$dir/calls.jsonl"
+fi
+if [ "\${1-}" = repo ] && [ "\${2-}" = view ]; then
+  emit_file "$dir/repo.out"
+  exit 0
+fi
+if [ "\${1-}" = pr ] && [ "\${2-}" = view ]; then
+  if [ "\${3-}" != 42 ] && [ "\${3-}" != 'svega/task-1' ]; then
+    printf 'no pull requests found' >&2; exit 1
+  fi
+  if [ -f "$dir/pr.unreadable" ]; then
+    printf 'no pull requests found' >&2; exit 1
+  fi
+  if [ "\${3-}" = 42 ]; then emit_file "$dir/pr42.out"; else emit_file "$dir/prBranch.out"; fi
+  exit 0
+fi
+if [ "\${1-}" = api ]; then
+  shift
+  req_key="\${1-}"
+  if [ "$req_key" = graphql ]; then
+    emit_file "$dir/resp_graphql.out"
+    exit 0
+  fi
+  if [ "$req_key" = 'repos/org/repo/branches/main' ]; then
+    if [ -f "$dir/branch.unreadable" ]; then printf 'branch unavailable' >&2; exit 1; fi
+    emit_file "$dir/resp_branch.out"
+    exit 0
+  fi
+  if [ "$req_key" = 'repos/org/repo/rules/branches/main?per_page=100' ]; then
+    emit_file "$dir/resp_rules.out"
+    exit 0
+  fi
+  printf 'null'
+  exit 0
+fi
+printf 'write or unexpected gh operation blocked: %s' "$*" >&2
+exit 97
+`, { mode: 0o755 });
+  sharedNextReqCiGhShim = shim;
+  return shim;
+}
+
 function fakeGh(root: string, trunk: string, head: string) {
   const bin = join(root, 'gh-bin');
-  const config = join(bin, 'scenario.json');
   const calls = join(bin, 'calls.jsonl');
   mkdirSync(bin, { recursive: true });
-  const script = `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-const config = JSON.parse(fs.readFileSync(${JSON.stringify(config)}, 'utf8'));
-const calls = ${JSON.stringify(calls)};
-fs.appendFileSync(calls, JSON.stringify(args) + '\\n');
-const json = value => process.stdout.write(JSON.stringify(value));
-if (args[0] === 'repo' && args[1] === 'view') {
-  if (config.repoReadable === false) { json({ nameWithOwner: 'wrong/repo' }); process.exit(0); }
-  json({ defaultBranchRef: { name: 'main', target: { oid: ${JSON.stringify(trunk)} } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' });
-  process.exit(0);
-}
-if (args[0] === 'pr' && args[1] === 'view') {
-  if (args[2] !== '42' && args[2] !== ${JSON.stringify('svega/task-1')}) { process.stderr.write('no pull requests found'); process.exit(1); }
-  if (config.prReadable === false) { process.stderr.write('no pull requests found'); process.exit(1); }
-  json(args[2] === '42'
-    ? { state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: ${JSON.stringify(head)}, baseRefOid: ${JSON.stringify(trunk)} }
-    : { number: 42, state: 'OPEN', headRefOid: ${JSON.stringify(head)}, mergedAt: null, mergeCommit: null, statusCheckRollup: [] });
-  process.exit(0);
-}
-if (args[0] === 'api') {
-  let request = args.slice(1);
-  if (request.at(-2) === '--hostname') request = request.slice(0, -2);
-  const key = request[0] === 'graphql' ? 'graphql' : request[0];
-  if (key === 'repos/org/repo/branches/main' && config.branchReadable === false) { process.stderr.write('branch unavailable'); process.exit(1); }
-  json(config.responses[key]);
-  process.exit(0);
-}
-process.stderr.write('write or unexpected gh operation blocked: ' + args.join(' '));
-process.exit(97);
-`;
   const scriptPath = join(bin, 'gh');
-  writeFileSync(scriptPath, script, { mode: 0o755 });
-  chmodSync(scriptPath, 0o755);
+  rmSync(scriptPath, { force: true });
+  symlinkSync(getSharedNextReqCiGhShim(), scriptPath);
+  writeFileSync(join(bin, 'pr42.out'), JSON.stringify({
+    state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk,
+  }));
+  writeFileSync(join(bin, 'prBranch.out'), JSON.stringify({
+    number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null, statusCheckRollup: [],
+  }));
   return {
     env: (base: NodeJS.ProcessEnv, scenario: Scenario) => {
-      writeFileSync(config, JSON.stringify({ ...scenario, responses: fixtureResponses(trunk, head, scenario) }));
+      const responses = fixtureResponses(trunk, head, scenario);
+      writeFileSync(join(bin, 'repo.out'), JSON.stringify(
+        scenario.repoReadable === false
+          ? { nameWithOwner: 'wrong/repo' }
+          : { defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' },
+      ));
+      rmSync(join(bin, 'pr.unreadable'), { force: true });
+      if (scenario.prReadable === false) writeFileSync(join(bin, 'pr.unreadable'), '1');
+      rmSync(join(bin, 'branch.unreadable'), { force: true });
+      if (scenario.branchReadable === false) writeFileSync(join(bin, 'branch.unreadable'), '1');
+      writeFileSync(join(bin, 'resp_branch.out'), JSON.stringify(responses['repos/org/repo/branches/main'] ?? null));
+      writeFileSync(join(bin, 'resp_rules.out'), JSON.stringify(responses['repos/org/repo/rules/branches/main?per_page=100'] ?? null));
+      writeFileSync(join(bin, 'resp_graphql.out'), JSON.stringify(responses.graphql ?? null));
       writeFileSync(calls, '');
       return { ...base, PATH: `${bin}${delimiter}${base.PATH ?? ''}` };
     },
@@ -133,7 +201,9 @@ test('work next observes current required CI before suggesting merge', async (t)
   const worktree = initial.items[0]?.binding.worktreeRoot;
   assert.ok(worktree);
   const reproduced = await fx.run(['task', 'reproduce', 'task-1', '--accept-passing-base', '--',
-    process.execPath, '--test-reporter=tap', '--input-type=module', '-e', APP_PROBE]);
+    ...(process.platform !== 'win32'
+      ? ['/bin/sh', '-c', `PATH=/usr/bin:/bin; grep -Eq "export const value = [1-9]" app.js && printf "TAP version 13\\n# Subtest: app\\nok 1 - app\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"`]
+      : [process.execPath, '--test-reporter=tap', '--input-type=module', '-e', APP_PROBE])]);
   assert.equal(reproduced.code, 0, `${reproduced.stdout}\n${reproduced.stderr}`);
   writeFileSync(join(worktree, 'app.js'), 'export const value = 2;\n');
   fx.git(worktree, 'add', '.');
@@ -195,10 +265,6 @@ test('work next observes current required CI before suggesting merge', async (t)
       const methodIndex = call.indexOf('--method');
       return (methodIndex < 0 || call[methodIndex + 1] === 'GET') && !call.includes('--input');
     }), `${scenario.name}: API write blocked`);
-    assert.ok(readCalls.filter(call => call[0] === 'api').every(call => {
-      const methodIndex = call.indexOf('--method');
-      return (methodIndex < 0 || call[methodIndex + 1] === 'GET') && !call.includes('--input');
-    }), `${scenario.name}: API write blocked`);
     const text = await fx.run(['work', 'next'], { env });
     assert.equal(text.code, 0, `${scenario.name}: ${text.stderr}`);
     assert.equal(text.stdout.includes('svega task merge task-1'), scenario.expectedCommand, `${scenario.name}: text output`);
@@ -219,7 +285,9 @@ test('task check-merge withholds merge previews until required CI is confirmed',
   const worktree = initial.items[0]?.binding.worktreeRoot;
   assert.ok(worktree);
   const reproduced = await fx.run(['task', 'reproduce', 'task-1', '--accept-passing-base', '--',
-    process.execPath, '--test-reporter=tap', '--input-type=module', '-e', APP_PROBE]);
+    ...(process.platform !== 'win32'
+      ? ['/bin/sh', '-c', `PATH=/usr/bin:/bin; grep -Eq "export const value = [1-9]" app.js && printf "TAP version 13\\n# Subtest: app\\nok 1 - app\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"`]
+      : [process.execPath, '--test-reporter=tap', '--input-type=module', '-e', APP_PROBE])]);
   assert.equal(reproduced.code, 0, `${reproduced.stdout}\n${reproduced.stderr}`);
   writeFileSync(join(worktree, 'app.js'), 'export const value = 2;\n');
   fx.git(worktree, 'add', '.');

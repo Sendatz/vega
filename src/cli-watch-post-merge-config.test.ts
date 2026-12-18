@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
-const cliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
 const nodeBin = dirname(process.execPath);
 
 interface Fixture {
@@ -40,13 +39,7 @@ function fixture(): Fixture {
 }
 
 function initializeRepository(root: string): History {
-  git(root, 'init', '-q');
-  git(root, 'config', 'user.email', 'test@example.invalid');
-  git(root, 'config', 'user.name', 'Test');
-  writeFileSync(join(root, '.svega.json'), '{"stack":"node-ts"}\n');
-  writeFileSync(join(root, 'base.txt'), 'base\n');
-  git(root, 'add', '.svega.json', 'base.txt');
-  git(root, 'commit', '-qm', 'base');
+  initCommittedGitRepo(root, { '.svega.json': '{"stack":"node-ts"}\n', 'base.txt': 'base\n' }, 'base');
   const firstParent = git(root, 'rev-parse', 'HEAD');
   writeFileSync(join(root, '.svega.json'), '{"packs":["./missing-at-merge"]}\n');
   writeFileSync(join(root, 'landed.txt'), 'landed\n');
@@ -72,7 +65,7 @@ function fakeGh(root: string): string {
 
 function run(data: Fixture, bin: string, mergeCommit: string) {
   const log = join(data.root, '..', 'gh.calls');
-  return spawnSync(process.execPath, [cliPath, 'pr', 'watch-post-merge', '42', '--recheck-features', '--json'], {
+  return runCliInProcess(['pr', 'watch-post-merge', '42', '--recheck-features', '--json'], {
     cwd: data.root,
     env: {
       ...process.env,
@@ -84,7 +77,6 @@ function run(data: Fixture, bin: string, mergeCommit: string) {
       SVEGA_TEST_MERGE_COMMIT: mergeCommit,
       PATH: `${nodeBin}:${bin}:${process.env.PATH ?? ''}`,
     },
-    encoding: 'utf8',
   });
 }
 
@@ -147,7 +139,7 @@ test('stops a changed landing configuration before selecting features or writing
   assert.notEqual(readFileSync(join(data.root, '.svega.json'), 'utf8'),
     execFileSync('git', ['show', `${history.mergeCommit}:.svega.json`], { cwd: data.root, encoding: 'utf8' }));
 
-  const outcome = run(data, bin, history.mergeCommit);
+  const outcome = await run(data, bin, history.mergeCommit);
 
   assert.equal(outcome.status, 1, `${outcome.stdout}\n${outcome.stderr}`);
   const result = object(JSON.parse(outcome.stdout));
@@ -178,7 +170,7 @@ test('keeps a no-record configuration change distinct from stale approved metada
   const configBefore = snapshotTree(data.xdgConfig);
   const cacheBefore = snapshotFiles(data.cache);
 
-  const outcome = run(data, bin, history.mergeCommit);
+  const outcome = await run(data, bin, history.mergeCommit);
 
   assert.equal(outcome.status, 2, `${outcome.stdout}\n${outcome.stderr}`);
   const features = resultFeatures(outcome.stdout);

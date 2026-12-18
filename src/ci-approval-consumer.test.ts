@@ -7,9 +7,38 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+
+interface ScriptRunResult {
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+type ScriptRunner = (input: { readonly argv: readonly string[]; readonly env: NodeJS.ProcessEnv }) => Promise<ScriptRunResult>;
+
+let cachedConsumerRunner: Promise<ScriptRunner> | undefined;
+let cachedProducerRunner: Promise<ScriptRunner> | undefined;
+
+function loadConsumerRunner(): Promise<ScriptRunner> {
+  cachedConsumerRunner ??= import(pathToFileURL(consumerScript).href).then((m: unknown) => {
+    const fn = isRecord(m) ? m.runCiApprovalConsumer : undefined;
+    if (typeof fn !== 'function') throw new Error('runCiApprovalConsumer export missing');
+    return fn as ScriptRunner;
+  });
+  return cachedConsumerRunner;
+}
+
+function loadProducerRunner(): Promise<ScriptRunner> {
+  cachedProducerRunner ??= import(pathToFileURL(producerScript).href).then((m: unknown) => {
+    const fn = isRecord(m) ? m.runCiApprovalProducer : undefined;
+    if (typeof fn !== 'function') throw new Error('runCiApprovalProducer export missing');
+    return fn as ScriptRunner;
+  });
+  return cachedProducerRunner;
+}
 
 const cacheRoot = resolveCacheRoot();
 await ensureDir(cacheRoot);
@@ -441,24 +470,10 @@ async function produceEvidence(t: TestContext, options: ProduceEvidenceOptions):
   };
   if (options.authorization === null) delete env[approvalVariable];
   else env[approvalVariable] = options.authorization ?? digest;
-  const child = spawn(process.execPath, [
-    producerScript,
-    '--event-path', eventPath,
-    '--out', outPath,
-  ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.on('data', (chunk: string) => {
-    stderr += chunk;
-  });
-  const status = await new Promise<number>((resolve, reject) => {
-    child.on('error', reject);
-    child.on('close', (code) => resolve(code ?? 1));
+  const runProducerInProcess = await loadProducerRunner();
+  const { status, stdout, stderr } = await runProducerInProcess({
+    argv: ['--event-path', eventPath, '--out', outPath],
+    env,
   });
   assert.equal(status, 0, `${stdout}${stderr}`);
   const parsed: unknown = JSON.parse(readFileSync(outPath, 'utf8'));
@@ -607,6 +622,7 @@ async function runConsumer(
   candidateFiles: ReadonlyMap<string, string> = defaultCandidateFiles,
   clock?: ControlledClock,
   signal?: AbortSignal,
+  forceSubprocess = false,
 ): Promise<ConsumerResult> {
   const outer = mkdtempSync(join(cacheRoot, 'svega-approval-consumer-'));
   t.after(() => rmSync(outer, { recursive: true, force: true }));
@@ -614,40 +630,53 @@ async function runConsumer(
   const candidateRoot = join(outer, 'candidate');
   mkdirSync(candidateRoot, { recursive: true });
   for (const [path, content] of candidateFiles) writeFileSync(join(candidateRoot, path), content);
-  const child = spawn(process.execPath, [
-    ...(clock === undefined ? [] : [`--import=data:text/javascript,${encodeURIComponent(controlledClockSource)}`]),
-    consumerScript,
+  const cliArgs = [
     '--pr-number', String(prNumber),
     '--head-sha', headSha,
     '--merge-sha', mergeSha,
     '--root', candidateRoot,
     '--output', outputPath,
     ...args,
-  ], {
-    env: {
-      GITHUB_REPOSITORY: 'upstream/vega',
-      GITHUB_API_URL: apiUrl,
-      GITHUB_SERVER_URL: 'https://github.test',
-      GITHUB_TOKEN: 'fixture-token',
-      ...(clock === undefined ? {} : { SVEGA_TEST_CLOCK_FILE: clock.file }),
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-    ...(signal === undefined ? {} : { signal }),
-  });
+  ];
+  const env: NodeJS.ProcessEnv = {
+    GITHUB_REPOSITORY: 'upstream/vega',
+    GITHUB_API_URL: apiUrl,
+    GITHUB_SERVER_URL: 'https://github.test',
+    GITHUB_TOKEN: 'fixture-token',
+    ...(clock === undefined ? {} : { SVEGA_TEST_CLOCK_FILE: clock.file }),
+  };
+  let status: number;
   let stdout = '';
   let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.on('data', (chunk: string) => {
-    stderr += chunk;
-  });
-  const status = await new Promise<number>((resolve, reject) => {
-    child.on('error', reject);
-    child.on('close', (code) => resolve(code ?? 1));
-  });
+  if (!forceSubprocess && clock === undefined && signal === undefined) {
+    const runConsumerInProcess = await loadConsumerRunner();
+    const res = await runConsumerInProcess({ argv: cliArgs, env });
+    status = res.status;
+    stdout = res.stdout;
+    stderr = res.stderr;
+  } else {
+    const child = spawn(process.execPath, [
+      ...(clock === undefined ? [] : [`--import=data:text/javascript,${encodeURIComponent(controlledClockSource)}`]),
+      consumerScript,
+      ...cliArgs,
+    ], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(signal === undefined ? {} : { signal }),
+    });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    status = await new Promise<number>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve(code ?? 1));
+    });
+  }
   let output = '';
   try {
     output = readFileSync(outputPath, 'utf8');
@@ -664,7 +693,7 @@ async function runConsumer(
 
 test('consumer accepts an exact approved run-attached artifact for a fork pull request', async (t) => {
   const api = await consumerApiFixture(t);
-  const result = await runConsumer(t, api.apiUrl, ['--once']);
+  const result = await runConsumer(t, api.apiUrl, ['--once'], defaultCandidateFiles, undefined, undefined, true);
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /decision=approved/);

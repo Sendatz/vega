@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { copyFile, lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { constants, statSync } from 'node:fs';
+import { copyFile, lstat, mkdtemp, open, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -10,12 +10,18 @@ import { buildHarnessCommand, isAgentEffort, isAgentHarness, routeJobs } from '.
 import type { AgentJobSpec, AgentRoutingConfig, AgentTarget, HarnessCommandSpec, RoutingOverrides } from '../core/agent-router.js';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
 import { resolveRepoExtensions, type ExtensionsConfig } from '../core/extensions.js';
-import { execGit, gitWorktreeRoot } from '../core/git.js';
+import {
+  execGit, gitWorktreeRoot, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryCommitAllLooseSync,
+  tryDiffLooseTreeNumstat, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryReadLooseCommitTree,
+  tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit, tryResolveSymbolicRef,
+  tryWriteSnapshotTreeAndIndexInProcess, tryWriteSnapshotTreeInProcess,
+} from '../core/git.js';
 import { acquireLock, releaseLock } from '../core/lock.js';
 import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
 import type { TrailEntry } from '../core/outcome-trail.js';
 import { matchesPolicyPattern } from '../core/policy-pack.js';
 import { evaluateTaskScope } from '../core/scope-budget.js';
+import { ambientEnv } from '../core/signing-env.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
 import type { GateReport, PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
 import { withoutReceiptSigningKeys } from './generic.js';
@@ -79,6 +85,28 @@ function isWithin(path: string, root: string): boolean {
 }
 
 async function registeredWorktreePaths(repoRoot: string): Promise<string[]> {
+  const localDirs = await resolveLocalGitDirs(repoRoot);
+  if (localDirs !== undefined && basename(localDirs.commonDir) === '.git') {
+    const cfg = await readFile(join(localDirs.commonDir, 'config'), 'utf8').catch(() => '');
+    if (cfg !== '' && !/\[(?:include|includeIf)\b/i.test(cfg) && /^\s*bare\s*=\s*false\s*$/im.test(cfg)) {
+      const primary = dirname(localDirs.commonDir);
+      if (statSync(join(primary, '.git'), { throwIfNoEntry: false })?.isDirectory()) {
+        const wtBase = join(localDirs.commonDir, 'worktrees');
+        const entries = await readdir(wtBase, { withFileTypes: true }).catch(() => undefined);
+        if (entries === undefined) return [normalize(primary)];
+        const paths = [normalize(primary)];
+        let clean = true;
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const raw = await readFile(join(wtBase, entry.name, 'gitdir'), 'utf8').catch(() => undefined);
+          if (!raw) { clean = false; break; }
+          const resolved = resolve(wtBase, entry.name, raw.replace(/\r?\n$/, ''));
+          paths.push(normalize(basename(resolved) === '.git' ? dirname(resolved) : resolved));
+        }
+        if (clean) return paths;
+      }
+    }
+  }
   const worktrees = await execGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
   return worktrees.split('\0').filter((item) => item.startsWith('worktree ')).map((item) => normalize(item.slice(9)));
 }
@@ -112,7 +140,10 @@ async function assertCacheDirectory(directory: string): Promise<void> {
 async function withRepositoryWorktrees<T>(cacheRoot: string, repoRoot: string, use: () => Promise<T>): Promise<T> {
   const directory = join(cacheRoot, 'locks', 'mission-worktrees');
   await assertCacheDirectory(directory);
-  const commonDir = await realpath((await execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trimEnd());
+  const localDirs = await resolveLocalGitDirs(repoRoot);
+  const commonDir = localDirs !== undefined
+    ? localDirs.commonDir
+    : await realpath((await execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trimEnd());
   const name = createHash('sha256').update(commonDir).digest('hex');
   const deadline = performance.now() + 30_000;
   let lock;
@@ -386,19 +417,35 @@ async function resolveExternalJobWorktree(
   const worktreePath = await realpath(resolve(repoRoot, requestedWorktree));
   const worktreeRoot = await realpath(await gitWorktreeRoot(worktreePath));
   if (worktreeRoot !== worktreePath) throw new Error(`External mission worktree must be a Git worktree root: ${requestedWorktree}`);
-  const [repoGitDir, jobGitDir, branch] = await Promise.all([
-    execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
-    execGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
-    execGit(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => ''),
+  const [fastRepoDirs, fastJobDirs, fastBranch] = await Promise.all([
+    resolveLocalGitDirs(repoRoot),
+    resolveLocalGitDirs(worktreePath),
+    tryResolveSymbolicRef(worktreePath, 'HEAD'),
   ]);
-  if (await realpath(repoGitDir.trimEnd()) !== await realpath(jobGitDir.trimEnd())) {
+  const [repoCommon, jobCommon, ref] = await Promise.all([
+    fastRepoDirs !== undefined
+      ? Promise.resolve(fastRepoDirs.commonDir)
+      : execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then((v) => realpath(v.trimEnd())),
+    fastJobDirs !== undefined
+      ? Promise.resolve(fastJobDirs.commonDir)
+      : execGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then((v) => realpath(v.trimEnd())),
+    fastBranch === null
+      ? Promise.resolve('')
+      : typeof fastBranch === 'string'
+        ? Promise.resolve(fastBranch)
+        : execGit(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']).then((v) => v.trimEnd(), () => ''),
+  ]);
+  if (repoCommon !== jobCommon) {
     throw new Error(`External mission worktree belongs to a different repository: ${requestedWorktree}`);
   }
-  const ref = branch.trimEnd();
   if (!ref.startsWith('refs/heads/')) {
     throw new Error(`External mission worktree for job ${jobId} must be checked out on a branch`);
   }
-  await execGit(worktreePath, ['merge-base', '--is-ancestor', baseSha, 'HEAD']);
+  const fastHead = await tryResolveLooseCommit(worktreePath, 'HEAD');
+  const fastAnc = typeof fastHead === 'string' ? await tryIsLooseCommitAncestor(worktreePath, baseSha, fastHead) : undefined;
+  if (fastAnc === false || (fastAnc !== true && await execGit(worktreePath, ['merge-base', '--is-ancestor', baseSha, 'HEAD']).then(() => false, () => true))) {
+    await execGit(worktreePath, ['merge-base', '--is-ancestor', baseSha, 'HEAD']);
+  }
   return { branchName: ref.slice('refs/heads/'.length), worktreePath, worktreeOwnership: 'external' };
 }
 
@@ -415,7 +462,10 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
   const worktreeDir = dirname(jobPaths(cacheRoot, runId, 0).worktreePath);
   const path = manifestPath(cacheRoot, runId);
   await Promise.all([assertCacheDirectory(worktreeDir), assertCacheDirectory(dirname(path))]);
-  const baseSha = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
+  const fastBase = await tryResolveLooseCommit(repoRoot, baseRef);
+  const baseSha = typeof fastBase === 'string'
+    ? fastBase
+    : (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
   const builders = options.builderTarget ? jobs.map((job) => ({ job, target: options.builderTarget }))
     : routeJobs(routing, jobs, options.routingOverrides);
   const reviewers = options.verifierTarget ? jobs.map(() => options.verifierTarget)
@@ -437,7 +487,10 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
           jobLocation = await resolveExternalJobWorktree(repoRoot, job.worktree, baseSha, job.id);
         } else {
           const paths = jobPaths(cacheRoot, runId, index);
-          await execGit(repoRoot, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-b', paths.branchName, paths.worktreePath, baseSha]);
+          await ensureDir(dirname(paths.worktreePath));
+          if (!await tryAddLinkedWorktreeInProcess(repoRoot, paths.worktreePath, paths.branchName, baseSha)) {
+            await execGit(repoRoot, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-b', paths.branchName, paths.worktreePath, baseSha]);
+          }
           created.push(paths);
           jobLocation = { ...paths, worktreeOwnership: 'vega' };
         }
@@ -527,7 +580,7 @@ export interface MissionGateOutcome {
 }
 
 const executeCommand: MissionCommandExecutor = ({ command, args, cwd, stdin, env }) => new Promise((resolveResult) => {
-  const options = { cwd, env: withoutReceiptSigningKeys({ ...process.env, ...env }), timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024 };
+  const options = { cwd, env: withoutReceiptSigningKeys({ ...ambientEnv(), ...env }), timeout: 1_800_000, maxBuffer: 4 * 1024 * 1024 };
   const child = execFile(command, args, options, (error, stdout, stderr) => {
     const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
     resolveResult({ exitCode, stdout, stderr: stderr || error?.message || '' });
@@ -561,6 +614,27 @@ async function assertJobWorktree(run: PreparedMissionRun, job: PreparedMissionJo
   if (await realpath(job.worktreePath) !== job.worktreePath || normalize(await gitWorktreeRoot(job.worktreePath)) !== job.worktreePath) {
     throw new Error(`Mission worktree moved: ${job.worktreePath}`);
   }
+  const [repoDirs, jobDirs] = await Promise.all([
+    resolveLocalGitDirs(run.repoRoot),
+    resolveLocalGitDirs(job.worktreePath),
+  ]);
+  if (repoDirs !== undefined && jobDirs !== undefined) {
+    const headRaw = await readFile(join(jobDirs.gitDir, 'HEAD'), 'utf8').catch(() => '');
+    const expectedHead = `ref: refs/heads/${job.branchName}`;
+    if (repoDirs.commonDir !== jobDirs.commonDir || headRaw.replace(/\r?\n$/, '') !== expectedHead) {
+      throw new Error(`Unexpected repository or branch for job ${job.jobId}`);
+    }
+    const currentHeadSha = await tryResolveLooseCommit(job.worktreePath, 'HEAD');
+    if (currentHeadSha !== job.baseSha) {
+      const fastAncestor = typeof currentHeadSha === 'string'
+        ? await tryIsLooseCommitAncestor(job.worktreePath, job.baseSha, currentHeadSha)
+        : undefined;
+      if (fastAncestor !== true) {
+        await execGit(job.worktreePath, ['merge-base', '--is-ancestor', job.baseSha, 'HEAD']);
+      }
+    }
+    return;
+  }
   const [repoGitDir, jobGitDir, branch] = await Promise.all([
     execGit(run.repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
     execGit(job.worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
@@ -574,18 +648,64 @@ async function assertJobWorktree(run: PreparedMissionRun, job: PreparedMissionJo
 
 const execFileAsync = promisify(execFile);
 
+function zeroDircV2StatCache(source: Buffer): Buffer | undefined {
+  if (source.length < 32 || source.subarray(0, 4).toString('latin1') !== 'DIRC') return undefined;
+  if (source.readUInt32BE(4) !== 2) return undefined;
+  const trailerOffset = source.length - 20;
+  if (!createHash('sha1').update(source.subarray(0, trailerOffset)).digest().equals(source.subarray(trailerOffset))) {
+    return undefined;
+  }
+  const count = source.readUInt32BE(8);
+  const copy = Buffer.from(source);
+  let offset = 12;
+  for (let i = 0; i < count; i++) {
+    if (offset + 62 >= trailerOffset) return undefined;
+    const flags = copy.readUInt16BE(offset + 60);
+    if ((flags & 0x4000) !== 0) return undefined;
+    const nulPos = copy.indexOf(0, offset + 62);
+    if (nulPos < 0 || nulPos >= trailerOffset) return undefined;
+    copy.fill(0, offset, offset + 16);
+    offset += ((nulPos - offset) + 8) & ~7;
+  }
+  const entriesEnd = offset;
+  let extOffset = entriesEnd;
+  while (extOffset < trailerOffset) {
+    if (extOffset + 8 > trailerOffset) return undefined;
+    const firstByte = copy[extOffset];
+    if (firstByte === undefined || firstByte < 0x41 || firstByte > 0x5a) return undefined;
+    const extSize = copy.readUInt32BE(extOffset + 4);
+    extOffset += 8 + extSize;
+  }
+  if (extOffset !== trailerOffset) return undefined;
+  const out = Buffer.allocUnsafe(entriesEnd + 20);
+  copy.copy(out, 0, 0, entriesEnd);
+  createHash('sha1').update(out.subarray(0, entriesEnd)).digest().copy(out, entriesEnd);
+  return out;
+}
+
 async function withMissionSnapshot<T>(worktreePath: string, directory: string, use: (treeSha: string, index: string) => T | Promise<T>): Promise<T> {
   await ensureDir(directory);
   const scratch = await mkdtemp(join(directory, 'index-'));
   try {
     const index = join(scratch, 'index');
-    const env = withoutReceiptSigningKeys({ ...process.env, GIT_INDEX_FILE: index });
+    const fastTree = await tryWriteSnapshotTreeAndIndexInProcess(worktreePath, index);
+    if (fastTree !== undefined) return await use(fastTree, index);
+    const env = withoutReceiptSigningKeys({ ...ambientEnv(), GIT_INDEX_FILE: index });
     const git = async (...args: string[]) => (await execFileAsync('git', args, { cwd: worktreePath, env })).stdout.trim();
-    const realIndex = (await execGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trimEnd();
-    await copyFile(realIndex, index);
-    const stagedTree = await git('write-tree');
-    await rm(index);
-    await git('read-tree', stagedTree);
+    const localDirs = await resolveLocalGitDirs(worktreePath);
+    const realIndex = localDirs !== undefined
+      ? join(localDirs.gitDir, 'index')
+      : (await execGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trimEnd();
+    const rawIndex = await readFile(realIndex).catch(() => undefined);
+    const zeroed = rawIndex === undefined ? undefined : zeroDircV2StatCache(rawIndex);
+    if (zeroed !== undefined) {
+      await writeFile(index, zeroed);
+    } else {
+      await copyFile(realIndex, index);
+      const stagedTree = await git('write-tree');
+      await rm(index);
+      await git('read-tree', stagedTree);
+    }
     await git('add', '--all', '--');
     return await use(await git('write-tree'), index);
   } finally {
@@ -593,7 +713,9 @@ async function withMissionSnapshot<T>(worktreePath: string, directory: string, u
   }
 }
 
-export function snapshotTreeSha(worktreePath: string, directory: string): Promise<string> {
+export async function snapshotTreeSha(worktreePath: string, directory: string): Promise<string> {
+  const fast = await tryWriteSnapshotTreeInProcess(worktreePath);
+  if (fast !== undefined) return fast;
   return withMissionSnapshot(worktreePath, directory, (treeSha) => treeSha);
 }
 
@@ -601,7 +723,22 @@ function missionTreeSha(worktreePath: string, directory: string): Promise<string
   return snapshotTreeSha(worktreePath, directory);
 }
 
+async function isUnchangedFromBaseTree(worktreePath: string, baseSha: string, targetSha: string): Promise<boolean> {
+  if (targetSha === baseSha) return true;
+  const baseTree = await tryReadLooseCommitTree(worktreePath, baseSha);
+  if (baseTree === undefined) return false;
+  if (targetSha === baseTree) return true;
+  return await tryReadLooseCommitTree(worktreePath, targetSha) === baseTree;
+}
+
 async function missionDiff(job: PreparedMissionJob, treeSha: string): Promise<MissionDiffSummary> {
+  if (await isUnchangedFromBaseTree(job.worktreePath, job.baseSha, treeSha)) {
+    return { baseSha: job.baseSha, changedFiles: [], addedLines: 0 };
+  }
+  const fast = await tryDiffLooseTreeNumstat(job.worktreePath, job.baseSha, treeSha);
+  if (fast !== undefined) {
+    return { baseSha: job.baseSha, changedFiles: [...fast.changedFiles], addedLines: fast.addedLines };
+  }
   const output = await execGit(job.worktreePath, [
     'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', job.baseSha, treeSha, '--',
   ]);
@@ -617,6 +754,9 @@ async function missionDiff(job: PreparedMissionJob, treeSha: string): Promise<Mi
 }
 
 async function missionChangedLineCount(job: PreparedMissionJob, treeSha: string): Promise<number> {
+  if (await isUnchangedFromBaseTree(job.worktreePath, job.baseSha, treeSha)) return 0;
+  const fast = await tryDiffLooseTreeNumstat(job.worktreePath, job.baseSha, treeSha);
+  if (fast !== undefined) return fast.addedLines + fast.deletedLines;
   const output = await execGit(job.worktreePath, [
     'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', job.baseSha, treeSha, '--',
   ]);
@@ -694,7 +834,9 @@ export async function runMissionGate(options: MissionGateOptions): Promise<Missi
     const path = join(directory, 'gate.json');
     await rm(path, { force: true });
     await assertJobWorktree(run, job);
-    const { checks, initialTree } = await withMissionSnapshot(job.worktreePath, directory, async (initialTree, index) => {
+    const needsIndexFile = options.gateVerifier === undefined
+      && job.gateCommands.some((command) => command.kind === 'check');
+    const runChecksWithTree = async (initialTree: string, index: string) => {
       const checks: MissionGateCheck[] = [];
       const workflows = new Map<string, PlannedWorkflow>();
       for (const workflow of requiredWorkflows(run.repoRoot, options.postCheckWorkflows ?? [])) {
@@ -712,7 +854,11 @@ export async function runMissionGate(options: MissionGateOptions): Promise<Missi
         }
       }
       return { checks, initialTree };
-    });
+    };
+    const fastInitialTree = needsIndexFile ? undefined : await tryWriteSnapshotTreeInProcess(job.worktreePath);
+    const { checks, initialTree } = fastInitialTree !== undefined
+      ? await runChecksWithTree(fastInitialTree, '')
+      : await withMissionSnapshot(job.worktreePath, directory, runChecksWithTree);
     await assertJobWorktree(run, job);
     const treeSha = await missionTreeSha(job.worktreePath, directory);
     if (treeSha !== initialTree) checks.push({ id: 'worktree-integrity', status: 'fail', summary: 'The worktree changed during the gate.' });
@@ -817,14 +963,35 @@ async function commitApprovedJob(
     || typeof gate.treeSha !== 'string') throw new Error('A passing mission gate is required before approval');
   const { worktreePath, message } = request;
   if (await missionTreeSha(worktreePath, directory) !== gate.treeSha) throw new Error('The worktree changed since the gate');
+  const fastBeforeHead = await tryResolveLooseCommit(worktreePath, 'HEAD');
+  const fastBeforeTree = typeof fastBeforeHead === 'string' ? await tryReadLooseCommitTree(worktreePath, fastBeforeHead) : undefined;
+  if (options.committer === undefined && fastBeforeTree !== undefined && fastBeforeTree === gate.treeSha
+    && typeof fastBeforeHead === 'string' && await tryIsWorktreeCleanAtHead(worktreePath) === true) {
+    return fastBeforeHead;
+  }
+  if (options.committer === undefined && fastBeforeTree !== undefined && fastBeforeTree !== gate.treeSha) {
+    const fastCommitted = tryCommitAllLooseSync(worktreePath, { message, expectedTreeSha: gate.treeSha });
+    if (fastCommitted !== undefined) {
+      if (await missionTreeSha(worktreePath, directory) !== gate.treeSha) throw new Error('The commit does not match the gated worktree');
+      return fastCommitted;
+    }
+  }
   await execGit(worktreePath, ['read-tree', gate.treeSha]);
-  if ((await execGit(worktreePath, ['rev-parse', 'HEAD^{tree}'])).trim() !== gate.treeSha) {
+  const beforeTree = fastBeforeTree
+    ?? (await execGit(worktreePath, ['rev-parse', 'HEAD^{tree}'])).trim();
+  if (beforeTree !== gate.treeSha) {
     if (options.committer) await options.committer(request);
     else await execGit(worktreePath, ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '-m', message]);
   }
-  if ((await execGit(worktreePath, ['rev-parse', 'HEAD^{tree}'])).trim() !== gate.treeSha
+  const fastAfterHead = await tryResolveLooseCommit(worktreePath, 'HEAD');
+  const afterHead = typeof fastAfterHead === 'string'
+    ? fastAfterHead
+    : (await execGit(worktreePath, ['rev-parse', 'HEAD'])).trim();
+  const afterTree = (await tryReadLooseCommitTree(worktreePath, afterHead))
+    ?? (await execGit(worktreePath, ['rev-parse', 'HEAD^{tree}'])).trim();
+  if (afterTree !== gate.treeSha
     || await missionTreeSha(worktreePath, directory) !== gate.treeSha) throw new Error('The commit does not match the gated worktree');
-  return (await execGit(worktreePath, ['rev-parse', 'HEAD'])).trim();
+  return afterHead;
 }
 
 async function openDraftPullRequest(request: DraftPrRequest): Promise<string> {
@@ -847,6 +1014,11 @@ async function removeFinalizedWorktree(run: PreparedMissionRun, job: PreparedMis
   if (job.worktreeOwnership === 'external') return;
   if ((await registeredWorktreePaths(run.repoRoot)).includes(job.worktreePath)) {
     if (await canonicalPath(job.worktreePath) !== job.worktreePath) throw new Error(`Mission worktree moved: ${job.worktreePath}`);
+    const fastRemoved = await tryRemoveLinkedWorktreeInProcess(run.repoRoot, job.worktreePath, {
+      force: true,
+      ...(!retained ? { forceDeleteBranch: job.branchName } : {}),
+    });
+    if (fastRemoved) return;
     await execGit(run.repoRoot, ['worktree', 'remove', '--force', '--', job.worktreePath]);
   }
   if (!retained) {

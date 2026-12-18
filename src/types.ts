@@ -177,6 +177,148 @@ export interface TestModeSpec {
   readonly disabled?: boolean;
 }
 
+export type CostMetric =
+  | 'units'
+  | 'cases'
+  | 'sourceBytes'
+  | 'spawnAttempts'
+  | 'workerStarts'
+  | 'realTimerRequests'
+  | 'requestedDelayMs'
+  | 'blockingWaits'
+  | 'networkAttempts'
+  | 'fsOps'
+  | 'fixtureBytes'
+  | 'moduleBytes'
+  | 'fuel';
+
+export type Assurance = 'observed' | 'enforced';
+
+export type CostLimits = Readonly<Partial<Record<CostMetric, number>>>;
+
+export type TestBudgetAdapter =
+  | 'auto'
+  | 'node-test'
+  | 'jest'
+  | 'vitest'
+  | 'pytest'
+  | 'go-test'
+  | 'libtest'
+  | 'dart-test'
+  | 'generic';
+
+export interface ModeBudget {
+  readonly adapter?: TestBudgetAdapter;
+  readonly existingCases?: 'capped' | 'nonincreasing';
+  readonly require?: Readonly<Partial<Record<CostMetric, Assurance>>>;
+  readonly unit?: CostLimits;
+  readonly suite?: CostLimits;
+}
+
+export interface TestBudgetSpec {
+  readonly version: 1;
+  readonly enforce?: EnforcementLevel;
+  readonly modes: Readonly<Record<string, ModeBudget>>;
+}
+
+export interface ResolvedModeBudget extends ModeBudget {
+  readonly origins: readonly PackOrigin[];
+  readonly locked: boolean;
+}
+
+export interface ResolvedTestBudget {
+  readonly version: 1;
+  readonly enforce: EnforcementLevel;
+  readonly modes: Readonly<Record<string, ResolvedModeBudget>>;
+  readonly origins: readonly PackOrigin[];
+}
+
+export type MetricReading =
+  | { readonly kind: 'known'; readonly assurance: Assurance; readonly value: number; readonly boundary: string }
+  | { readonly kind: 'partial' | 'unsupported'; readonly reason: string };
+
+export type BudgetDecision =
+  | {
+      readonly kind: 'pass';
+      readonly evidenceDigest: string;
+      readonly scope: 'structural' | 'affected' | 'review' | 'candidate';
+      readonly coverage: 'structural-only' | 'observed' | 'enforced';
+    }
+  | { readonly kind: 'violation'; readonly findings: readonly GateFinding[] }
+  | { readonly kind: 'incomplete'; readonly reasons: readonly string[] };
+
+export interface TestBudgetGateOutcome {
+  readonly mode: string;
+  readonly adapter: TestBudgetAdapter;
+  readonly decision: BudgetDecision;
+  readonly baseUnits: number;
+  readonly headUnits: number;
+  readonly headSourceBytes: number;
+  readonly provisional: boolean;
+  readonly durationMs: number;
+}
+
+export interface TestBudgetPlan {
+  readonly mode: string;
+  readonly budget: ModeBudget;
+  readonly explicit: boolean;
+  readonly baseSha?: string;
+  readonly scopeOverride?: 'affected' | 'review';
+}
+
+export interface TestImpactSelection {
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly changedFiles: readonly string[];
+  readonly mode: 'empty' | 'subset' | 'widened-full';
+  readonly selectedUnits: readonly string[];
+  readonly totalUnits: number;
+  readonly widenedReason?: string;
+  readonly reasons: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface TestBudgetFirstEffect {
+  readonly metric: CostMetric;
+  readonly detail: string;
+  readonly callerLocation?: string;
+}
+
+export interface TestBudgetRunReport {
+  readonly mode: string;
+  readonly adapter: TestBudgetAdapter;
+  readonly observed: boolean;
+  readonly decision: BudgetDecision;
+  readonly totalUnits: number;
+  readonly totalCases?: number;
+  readonly firstEffects?: Readonly<Record<string, readonly TestBudgetFirstEffect[]>>;
+}
+
+export interface TestBudgetModeReceipt {
+  readonly adapter: TestBudgetAdapter;
+  readonly coverage: 'structural-only' | 'observed' | 'enforced';
+  readonly scope: 'candidate';
+  readonly evidenceDigest: string;
+  readonly decision: 'pass';
+  readonly totalUnits: number;
+  readonly totalCases?: number;
+}
+
+export interface TestBudgetReceipt {
+  readonly schema: 'svega-test-budget-receipt-v1';
+  readonly version: 1;
+  readonly policyDigest: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly trunkSha: string;
+  readonly candidateTreeSha: string;
+  readonly ownerId: string;
+  readonly verifierId: string;
+  readonly modes: Readonly<Record<string, TestBudgetModeReceipt>>;
+  readonly issuedAt: string;
+  readonly receiptDigest: string;
+  readonly signature?: string;
+}
+
 export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
 export type VerifySurfaceKind = VerifyTargetKind;
 export type VerifyDriverKind = 'cli' | 'web' | 'api' | 'mobile' | 'custom';
@@ -367,6 +509,13 @@ export interface ModelReadinessSummary {
   readonly diagnostics: number;
 }
 
+export interface TestBudgetReadinessSummary {
+  readonly modes: number;
+  readonly lockedModes: number;
+  readonly runtimeRequiredModes: number;
+  readonly structuralOnlyModes: number;
+}
+
 export interface PolicyPackManifest {
   readonly version: 1;
   readonly minVegaVersion?: string;
@@ -385,6 +534,7 @@ export interface PolicyPackManifest {
   readonly filePatternChecks?: readonly PatternCheckDefinition[];
   readonly checks?: readonly CustomCheckDefinition[];
   readonly tests?: Readonly<Record<string, TestModeSpec>>;
+  readonly testBudget?: TestBudgetSpec;
   readonly verify?: VerifyPackConfig;
   readonly contract?: ContractPackConfig;
   readonly workflows?: readonly WorkflowHookDefinition[];
@@ -433,6 +583,7 @@ export interface ResolvedPolicySet {
   }>;
   readonly checks: readonly WithOrigin<CustomCheckDefinition>[];
   readonly tests: Readonly<Record<string, WithOrigin<TestModeSpec>>>;
+  readonly testBudget?: ResolvedTestBudget;
   readonly verify?: WithOrigin<ResolvedVerifyPackConfig>;
   readonly contract?: WithOrigin<ContractPackConfig>;
   readonly workflows: readonly WithOrigin<WorkflowHookDefinition>[];
@@ -474,7 +625,8 @@ export type GateTool =
   | 'jest'
   | 'vitest'
   | 'node-test'
-  | 'generic-test';
+  | 'generic-test'
+  | 'test-budget';
 
 export type GateSeverity = 'error' | 'warn';
 
@@ -533,6 +685,7 @@ export interface ReadinessReport {
     readonly ungated: readonly UngatedCommand[];
   };
   readonly models?: ModelReadinessSummary;
+  readonly testBudget?: TestBudgetReadinessSummary;
   readonly gaps: readonly ReadinessGap[];
   readonly next?: string;
 }
@@ -573,6 +726,7 @@ export interface GateReport {
   readonly checks: readonly RatchetedCheckResult[];
   readonly models?: readonly FormalModelGateOutcome[];
   readonly modelWarnings?: readonly string[];
+  readonly testBudget?: readonly TestBudgetGateOutcome[];
   readonly totalDurationMs: number;
 }
 
@@ -595,11 +749,15 @@ export interface TestRunOptions {
   readonly worktreeRoot: string;
   readonly mode: TestRunMode;
   readonly file?: string;
+  readonly files?: readonly string[];
   readonly isolated?: boolean;
   readonly cacheRoot?: string;
   readonly packageManager?: PackageManager;
   readonly spec?: TestModeSpec;
   readonly packDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly budgetPlan?: TestBudgetPlan;
+  readonly impact?: TestImpactSelection;
 }
 
 export interface TestRunResult {
@@ -607,6 +765,8 @@ export interface TestRunResult {
   readonly mode: TestRunMode;
   readonly status: 'pass' | 'fail' | 'error';
   readonly execution?: TestExecutionEvidence;
+  readonly budget?: TestBudgetRunReport;
+  readonly impact?: TestImpactSelection;
   readonly exitCode: number;
   readonly durationMs: number;
   readonly command: string;
@@ -641,6 +801,7 @@ export interface StaticCheckOptions {
   readonly svegaRoot: string;
   readonly targetFiles?: readonly string[];
   readonly policy?: ResolvedPolicySet;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 export type VerdictDecision = 'pass' | 'pass-notes' | 'fail';
@@ -721,6 +882,7 @@ export interface VerdictRecord {
   readonly metrics?: ExecutionCostMetrics;
   readonly attemptsHistory?: readonly ExecutionCostMetrics[];
   readonly rejectionHistory?: readonly RejectedChange[];
+  readonly testBudgetDigest?: string;
   readonly receiptDigest?: string;
   readonly signature?: string;
   readonly recordedAt: string;
@@ -982,6 +1144,7 @@ export interface GateProof {
   readonly modelWarnings?: readonly string[];
   readonly testMode?: string;
   readonly testExecution?: TestExecutionEvidence;
+  readonly testBudgetDigest?: string;
   readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
   readonly exception?: ExceptionReceipt;
   readonly ranAt: string;

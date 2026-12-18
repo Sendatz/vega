@@ -27,8 +27,11 @@ const modes = {
       if (request.url === '/health') response.end('ok');
       else if (request.url === '/api/total') response.end(JSON.stringify({ total: 42, currency: 'USD' }));
       else if (request.url === '/shutdown') {
-        response.end('bye');
-        server.close();
+        response.setHeader('Connection', 'close');
+        response.end('bye', () => {
+          server.close();
+          server.closeAllConnections();
+        });
       } else response.end(page);
     });
     await mkdir(env('SVEGA_TMP_DIR'), { recursive: true });

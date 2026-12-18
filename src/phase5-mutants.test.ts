@@ -1,12 +1,15 @@
 import { missionTestBinary } from './mission-exercise.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { appendFile, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, sep } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { resolveCacheRoot } from './core/cache.js';
 import { resolvePackSource } from './core/pack-sources.js';
 import { runStep } from './runners/feature-step.js';
 import type { PackScope } from './types.js';
@@ -38,24 +41,12 @@ async function fixture(t: TestContext) {
     NODE_TEST_CONTEXT: undefined, SVEGA_CACHE_DIR: cache, SVEGA_PSTACK: undefined,
   };
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
-  git('init', '--quiet');
-  git('config', 'user.name', 'Vega Fixture');
-  git('config', 'user.email', 'fixture@example.test');
-  git('commit', '--quiet', '--allow-empty', '-m', 'Initial commit');
+  initCommittedGitRepo(repo, {}, 'Initial commit');
 
   async function run(args: readonly string[], code = 0, overrides: NodeJS.ProcessEnv = {}) {
-    return new Promise<string>((resolve, reject) => {
-      execFile(process.execPath, [cli, ...args], { cwd: repo, env: { ...env, ...overrides }, timeout: 30_000 },
-        (error, stdout, stderr) => {
-          const actual = error === null ? 0 : error.code;
-          try {
-            assert.equal(actual, code, `${args.join(' ')}\n${stderr}\n${stdout}`);
-            resolve(stdout);
-          } catch (failure) {
-            reject(failure);
-          }
-        });
-    });
+    const result = await runCliInProcess(args, { cwd: repo, env: { ...env, ...overrides }, timeoutMs: 30_000 });
+    assert.equal(result.status, code, `${args.join(' ')}\n${result.stderr}\n${result.stdout}`);
+    return result.stdout;
   }
 
   async function json(args: readonly string[], code = 0, overrides?: NodeJS.ProcessEnv) {
@@ -327,11 +318,10 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   const temporary = join(root, 'tmp');
   const extract = join(root, 'extract');
   await Promise.all([mkdir(directory), mkdir(outputDirectory), mkdir(home), mkdir(cache), mkdir(temporary), mkdir(extract)]);
-  await Promise.all(trackedFiles().map(async (file) => {
-    const destination = join(directory, file);
-    await mkdir(dirname(destination), { recursive: true });
-    await copyFile(join(project, file), destination);
-  }));
+  const filesToCopy = trackedFiles();
+  const parentDirs = [...new Set(filesToCopy.map((file) => dirname(join(directory, file))))];
+  await Promise.all(parentDirs.map((dir) => mkdir(dir, { recursive: true })));
+  await Promise.all(filesToCopy.map((file) => copyFile(join(project, file), join(directory, file), constants.COPYFILE_FICLONE)));
   await assert.rejects(lstat(join(directory, 'dist')), { code: 'ENOENT' });
   await symlink(join(project, 'node_modules'), join(directory, 'node_modules'), 'junction');
 
@@ -352,10 +342,11 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
     npm_config_fetch_retries: '0',
     TMPDIR: temporary,
     TEMP: temporary,
+    NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache'),
     PATH: [nodeDirectory, process.env.PATH].filter((entry): entry is string => entry !== undefined && entry !== '').join(delimiter),
   };
   assert.equal(env.PATH?.split(delimiter)[0], nodeDirectory);
-  const pack = await runStep('npm pack --json --pack-destination ../out > ../out/pack.json', directory, env, 30_000);
+  const pack = await runStep('npm pack --json --pack-destination ../out > ../out/pack.json', directory, env, 60_000);
   assert.equal(pack.evidence.timedOut, false, pack.tail);
   assert.equal(pack.signal, null, pack.tail);
   assert.equal(pack.evidence.exitCode, 0, pack.tail);

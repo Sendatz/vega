@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { resolveCacheRoot } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 
 test('native mission gate returns one structured built-in unit run', async (t) => {
@@ -18,7 +21,10 @@ test('native mission gate returns one structured built-in unit run', async (t) =
   mkdirSync(home);
   mkdirSync(join(home, '.claude'));
   mkdirSync(join(home, '.codex'));
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  const git = (...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(cwd, args);
+    return fast !== undefined ? Buffer.from(fast, 'utf8') : execFileSync('git', args, { cwd, stdio: 'pipe' });
+  };
   git('init', '-q');
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'commonjs' }));
   writeFileSync(join(cwd, 'native.test.cjs'), `const assert = require('node:assert/strict');
@@ -33,15 +39,11 @@ test('native mission test', () => {
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add native unit test');
   const options = ['--cwd', cwd, '--home', home, '--json'];
-  const executable = fileURLToPath(new URL('./cli.js', import.meta.url));
   const env = {
     PATH: `${dirname(process.execPath)}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
     SVEGA_CACHE_DIR: cacheRoot,
   };
-  const invoke = (...args: string[]) => {
-    const result = spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8', env });
-    return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
-  };
+  const invoke = (...args: string[]) => runCliInProcess(args, { cwd, env });
   const prepared = await invoke('mission', 'prepare', '--prompt', 'Verify native tests', '--test-mode', 'unit', ...options);
   assert.equal(prepared.code, 0, prepared.stderr || prepared.stdout);
   const plan: PreparedMissionRun = JSON.parse(prepared.stdout);
@@ -109,23 +111,17 @@ async function runMissingMissionTest(t: import('node:test').TestContext, mode: '
   mkdirSync(home);
   mkdirSync(join(home, '.claude'));
   mkdirSync(join(home, '.codex'));
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
-  git('init', '-q');
-  if (javascript) writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'commonjs' }));
-  else writeFileSync(join(cwd, 'README.md'), 'Generic fixture.\n');
-  git('add', '.');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Prepare missing test fixture');
+  initCommittedGitRepo(
+    cwd,
+    javascript ? { 'package.json': JSON.stringify({ type: 'commonjs' }) } : { 'README.md': 'Generic fixture.\n' },
+    'Prepare missing test fixture',
+  );
   const options = ['--cwd', cwd, '--home', home, '--json'];
-  const executable = fileURLToPath(new URL('./cli.js', import.meta.url));
   const env = {
     PATH: `${dirname(process.execPath)}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
-  const invoke = (...args: string[]) => {
-    const result = spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8', env });
-    return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
-  };
+  const invoke = (...args: string[]) => runCliInProcess(args, { cwd, env });
   const prepared = await invoke('mission', 'prepare', '--prompt', 'Verify missing tests', '--test-mode', mode, ...options);
   assert.equal(prepared.code, 0, prepared.stderr || prepared.stdout);
   const plan: PreparedMissionRun = JSON.parse(prepared.stdout);
@@ -147,7 +143,10 @@ async function runNativeMissionEnvironment(t: import('node:test').TestContext, e
   mkdirSync(ambientHome);
   mkdirSync(join(selectedHome, '.claude'));
   mkdirSync(join(selectedHome, '.codex'));
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  const git = (...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(cwd, args);
+    return fast !== undefined ? Buffer.from(fast, 'utf8') : execFileSync('git', args, { cwd, stdio: 'pipe' });
+  };
   git('init', '-q');
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'commonjs' }));
   writeFileSync(join(cwd, 'native.test.cjs'), `const { writeFileSync } = require('node:fs');
@@ -160,16 +159,12 @@ test('native mission environment', () => {
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add native environment test');
   const options = ['--cwd', cwd, '--home', selectedHome, '--json'];
-  const executable = fileURLToPath(new URL('./cli.js', import.meta.url));
   const env = {
     PATH: `${dirname(process.execPath)}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
     HOME: ambientHome,
     ...(explicitCacheEnabled ? { SVEGA_CACHE_DIR: explicitCache } : {}),
   };
-  const invoke = (...args: string[]) => {
-    const result = spawnSync(process.execPath, [executable, ...args], { cwd, encoding: 'utf8', env });
-    return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
-  };
+  const invoke = (...args: string[]) => runCliInProcess(args, { cwd, env });
   const prepared = await invoke('mission', 'prepare', '--prompt', 'Verify native environment', '--test-mode', 'unit', ...options);
   assert.equal(prepared.code, 0, prepared.stderr || prepared.stdout);
   const plan: PreparedMissionRun = JSON.parse(prepared.stdout);
@@ -229,7 +224,10 @@ childProcess.execFile[promisify.custom] = (file, args, options) => {
 };
 syncBuiltinESMExports();
 `);
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  const git = (...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(cwd, args);
+    return fast !== undefined ? Buffer.from(fast, 'utf8') : execFileSync('git', args, { cwd, stdio: 'pipe' });
+  };
   git('init', '-q');
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'commonjs' }));
   writeFileSync(join(cwd, 'native.test.cjs'), "require('node:test').test('native mission limits', () => {});\n");
@@ -245,7 +243,7 @@ syncBuiltinESMExports();
   };
   const invoke = (...args: string[]) => {
     const result = spawnSync(process.execPath, ['--import', pathToFileURL(recorder).href, executable, ...args],
-      { cwd, encoding: 'utf8', env });
+      { cwd, encoding: 'utf8', env: { ...env, NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache') } });
     return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
   };
   const launches = (): unknown[] => readFileSync(log, 'utf8').trim().split('\n').map((line): unknown => JSON.parse(line));

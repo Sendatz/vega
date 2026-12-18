@@ -5,7 +5,7 @@ import { hasExercisingCheck, isExercisingCheckEvidence, isStaticCheckTool } from
 import { applyRatchet } from './ratchet.js';
 
 const staticTools: readonly GateTool[] = [
-  'tsc', 'vue-tsc', 'js-syntax', 'eslint', 'policy', 'suppression', 'pattern', 'depcruise', 'flutter', 'terraform',
+  'tsc', 'vue-tsc', 'js-syntax', 'eslint', 'policy', 'suppression', 'pattern', 'depcruise', 'flutter', 'terraform', 'test-budget',
 ];
 const testTools: readonly GateTool[] = ['jest', 'vitest', 'node-test', 'generic-test'];
 

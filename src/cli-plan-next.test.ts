@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 function snapshot() {
@@ -37,11 +38,8 @@ function sandbox(t: test.TestContext) {
     SVEGA_CACHE_DIR: join(root, 'cache'),
     PATH: '',
   };
-  const invoke = (argv: readonly string[], input = '') => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [cli, ...argv],
-      { cwd: root, env, input, encoding: 'utf8' });
-    return { code: status, stdout, stderr };
-  };
+  const invoke = (argv: readonly string[], input = '') =>
+    runCliInProcess(argv, { cwd: root, env, input });
   const run = (args: readonly string[], input = '') => invoke(['task', 'plan-next', ...args], input);
   const plan = (value: unknown) => run(['--json'], JSON.stringify(value));
   const stdinProbe = (argv: readonly string[], input = '') => {
@@ -54,10 +52,10 @@ function sandbox(t: test.TestContext) {
   return { root, env, invoke, run, plan, stdinProbe };
 }
 
-test('plan-next prints one deterministic read-only round from stdin without writing state', (t) => {
+test('plan-next prints one deterministic read-only round from stdin without writing state', async (t) => {
   const { root, plan } = sandbox(t);
   const input = snapshot();
-  const result = plan(input);
+  const result = await plan(input);
   assert.equal(result.code, 0, result.stderr);
   const output = JSON.parse(result.stdout) as Record<string, unknown>;
   assert.deepEqual(Object.keys(output), ['schemaVersion', 'repo', 'generation', 'revision', 'now', 'readOnly', 'work', 'watch', 'notices', 'status', 'nextCheckAt', 'waitingFor']);
@@ -70,7 +68,7 @@ test('plan-next prints one deterministic read-only round from stdin without writ
   assert.equal(existsSync(join(root, 'config')), false);
 });
 
-test('plan-next fails closed on invalid input, missing input, and unsupported arguments', (t) => {
+test('plan-next fails closed on invalid input, missing input, and unsupported arguments', async (t) => {
   const { root, run } = sandbox(t);
   for (const [args, input, message] of [
     [['--json'], '{secret invalid', /Invalid JSON on stdin/],
@@ -90,7 +88,7 @@ test('plan-next fails closed on invalid input, missing input, and unsupported ar
     [['--json', '--', 'execute-me'], '', /Usage: svega task plan-next --json/],
     [['--json', '--mystery', 'sentinel-secret'], '', /Usage: svega task plan-next --json/],
   ] as const) {
-    const result = run(args, input);
+    const result = await run(args, input);
     assert.notEqual(result.code, 0);
     assert.equal(result.stdout, '');
     assert.match(result.stderr, message);
@@ -99,25 +97,25 @@ test('plan-next fails closed on invalid input, missing input, and unsupported ar
   }
 });
 
-test('plan-next accepts global JSON before the command and keeps unrelated task routing', (t) => {
+test('plan-next accepts global JSON before the command and keeps unrelated task routing', async (t) => {
   const { invoke, root } = sandbox(t);
-  const result = invoke(['--json', 'task', 'plan-next'], JSON.stringify(snapshot()));
+  const result = await invoke(['--json', 'task', 'plan-next'], JSON.stringify(snapshot()));
   assert.equal(result.code, 0, result.stderr);
   assert.equal((JSON.parse(result.stdout) as { status: string }).status, 'ready');
 
-  const help = invoke(['task', 'plan-next', '--help']);
+  const help = await invoke(['task', 'plan-next', '--help']);
   assert.equal(help.code, 0, help.stderr);
   assert.match(help.stdout, /plan-next --json/);
 
-  const unrelated = invoke(['task', 'add', 'plan-next', '--help']);
+  const unrelated = await invoke(['task', 'add', 'plan-next', '--help']);
   assert.equal(unrelated.code, 0, unrelated.stderr);
   assert.match(unrelated.stdout, /task add/);
 
-  const optionValue = invoke(['task', '--home', 'plan-next', '--help']);
+  const optionValue = await invoke(['task', '--home', 'plan-next', '--help']);
   assert.equal(optionValue.code, 0, optionValue.stderr);
   assert.doesNotMatch(optionValue.stdout, /Usage: svega task plan-next --json/);
 
-  const afterSeparator = invoke(['task', '--help', '--', 'plan-next']);
+  const afterSeparator = await invoke(['task', '--help', '--', 'plan-next']);
   assert.equal(afterSeparator.code, 0, afterSeparator.stderr);
   assert.doesNotMatch(afterSeparator.stdout, /Usage: svega task plan-next --json/);
 
@@ -127,7 +125,7 @@ test('plan-next accepts global JSON before the command and keeps unrelated task 
     ['--home=sentinel-secret', 'task', 'plan-next', '--json'],
     ['--cwd=sentinel-secret', 'task', 'plan-next', '--json'],
   ]) {
-    const invalidGlobalOption = invoke(argv);
+    const invalidGlobalOption = await invoke(argv);
     assert.notEqual(invalidGlobalOption.code, 0);
     assert.equal(invalidGlobalOption.stdout, '');
     assert.equal(invalidGlobalOption.stderr, 'svega: Usage: svega task plan-next --json\n');
@@ -144,7 +142,7 @@ test('plan-next rejects invalid grammar before reading stdin', (t) => {
   assert.deepEqual(readdirSync(root), []);
 });
 
-test('plan-next rejects non-allowlisted raw flags even when help is present', (t) => {
+test('plan-next rejects non-allowlisted raw flags even when help is present', async (t) => {
   const { root, invoke, stdinProbe } = sandbox(t);
   for (const args of [
     ['--json', '--sentinel-secret', '--help'],
@@ -159,7 +157,7 @@ test('plan-next rejects non-allowlisted raw flags even when help is present', (t
     assert.equal(result.stderr, 'svega: Usage: svega task plan-next --json\n');
   }
   for (const args of [['--help'], ['-h']]) {
-    const result = invoke(['task', 'plan-next', ...args]);
+    const result = await invoke(['task', 'plan-next', ...args]);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /plan-next --json/);
     assert.equal(result.stderr, '');
@@ -175,7 +173,7 @@ test('plan-next stdin probe detects a valid request reading stdin', (t) => {
   assert.equal(result.stderr, 'svega: PLAN_NEXT_STDIN_PROBE_FIRED\n');
 });
 
-test('plan-next preserves waiting and held states and carries notification receipts forward', (t) => {
+test('plan-next preserves waiting and held states and carries notification receipts forward', async (t) => {
   const { plan } = sandbox(t);
   const base = snapshot();
   const input = {
@@ -186,7 +184,7 @@ test('plan-next preserves waiting and held states and carries notification recei
     ] },
     notices: { observed: [{ target: 'job', sha: 'a'.repeat(40), attempt: 1, decision: 'failed' }], delivered: [] },
   };
-  const first = plan(input);
+  const first = await plan(input);
   assert.equal(first.code, 0, first.stderr);
   const output = JSON.parse(first.stdout) as { status: string; revision: number; waitingFor: string[]; notices: { notify: unknown[]; delivered: unknown[] } };
   assert.equal(output.status, 'inspect');
@@ -195,20 +193,20 @@ test('plan-next preserves waiting and held states and carries notification recei
   assert.ok(output.waitingFor.includes('running'));
   assert.ok(output.waitingFor.includes('held'));
   const next = { ...input, revision: 4, notices: { observed: input.notices.observed, delivered: output.notices.delivered } };
-  const second = plan(next);
+  const second = await plan(next);
   assert.equal(second.code, 0, second.stderr);
   const nextOutput = JSON.parse(second.stdout) as { revision: number; notices: { notify: unknown[] } };
   assert.equal(nextOutput.revision, 4);
   assert.deepEqual(nextOutput.notices.notify, []);
 });
 
-test('plan-next reports normal task help', (t) => {
+test('plan-next reports normal task help', async (t) => {
   const { run, invoke } = sandbox(t);
-  const result = run(['--help']);
+  const result = await run(['--help']);
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /plan-next --json/);
 
-  const taskHelp = invoke(['task', '--help']);
+  const taskHelp = await invoke(['task', '--help']);
   assert.equal(taskHelp.code, 0, taskHelp.stderr);
   const lines = taskHelp.stdout.trim().split('\n');
   const planNextIndex = lines.findIndex((line) => line.includes('svega task plan-next'));
@@ -217,17 +215,16 @@ test('plan-next reports normal task help', (t) => {
   assert.equal(lines[planNextIndex + 1]?.trim(), 'svega task plan-waves --tasks <file|-> [--cwd <dir>] [--home <dir>] [--json]');
 });
 
-test('plan-next output does not depend on environment or current directory', (t) => {
+test('plan-next output does not depend on environment or current directory', async (t) => {
   const { env, run } = sandbox(t);
   const input = JSON.stringify(snapshot());
-  const first = run(['--json'], input);
+  const first = await run(['--json'], input);
   const otherCwd = mkdtempSync(join(tmpdir(), 'svega-plan-next-cwd-'));
   t.after(() => rmSync(otherCwd, { recursive: true, force: true }));
-  const second = spawnSync(process.execPath, [cli, 'task', 'plan-next', '--json'], {
+  const second = await runCliInProcess(['task', 'plan-next', '--json'], {
     cwd: otherCwd,
     env: { ...env, HOME: join(otherCwd, 'other-home'), SVEGA_CACHE_DIR: join(otherCwd, 'other-cache') },
     input,
-    encoding: 'utf8',
   });
   assert.equal(first.code, 0, first.stderr);
   assert.equal(second.status, 0, second.stderr);

@@ -5,9 +5,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { readCommittedSources } from './committed-sources.js';
+import { tryExecGitSyncInProcess } from './git.js';
 
 function git(cwd: string, args: readonly string[], input?: string | Buffer): string {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args], {
+  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
+  if (input === undefined) {
+    const fast = tryExecGitSyncInProcess(cwd, full);
+    if (fast !== undefined) return fast.trim();
+  }
+  return execFileSync('git', full, {
     cwd, encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'],
   }).trim();
 }

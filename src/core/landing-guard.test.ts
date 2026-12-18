@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { PolicyPackManifest, VerdictRecord, WorkItem } from '../types.js';
 import { detectLandingCommands } from './guard-engine.js';
+import { tryExecGitSyncInProcess } from './git.js';
 import { evaluateLandingGuard } from './landing-guard.js';
 import { formatPolicyExplainText, mergePolicyPacks, validatePolicyPack } from './policy-pack.js';
 import { computeDeltaFingerprint, computeGitPatchId, resolveCommit } from './verdict-ledger.js';
@@ -13,7 +14,11 @@ import { computeDeltaFingerprint, computeGitPatchId, resolveCommit } from './ver
 async function gitFixture(t: test.TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'svega-landing-guard-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const git = (...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(root, args);
+    if (fast !== undefined) return fast.trim();
+    return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  };
   git('init', '-q', '-b', 'main');
   git('config', 'user.name', 'Test');
   git('config', 'user.email', 'test@example.test');
