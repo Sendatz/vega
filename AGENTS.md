@@ -19,6 +19,7 @@
 5. Repository Trust boundary: never auto-execute arbitrary shell commands declared inside a cloned repository (`.svega.json` or untrusted packs) without matching SHA-256 trust approval.
 6. Keep comments to zero unless documenting a non-obvious external constraint. Prefer clear names and small functions.
 7. Every change must pass `npm run check` (`tsc --noEmit && node scripts/self-gate.mjs && tsc && node --test "dist/**/*.test.js"`).
+8. Keep tests fast (enforced by `scripts/self-gate.mjs` and the per-file budget in `scripts/run-tests.mjs`): use `runCliInProcess()` (`src/cli-test-runner.test.fixture.ts`) instead of spawning `dist/cli.js` and isolate true process-boundary tests in `*.subprocess.test.ts`; use `initCommittedGitRepo()` / `tryCommitAllLooseSync()` instead of per-test `git init`; use module-scoped `#!/bin/sh` `symlinkSync` shims instead of per-test `chmod 0o755`; never sleep 2s or more in a test.
 
 ## Commands
 
@@ -27,5 +28,6 @@ npm ci              # install dependencies in a fresh worktree
 npm run typecheck   # strict TypeScript check
 npm run lint:self   # dependency-cruiser layer rules + AST policy check
 npm run build       # compile src/ to dist/
+npm run test:changed # run only tests reverse-dependent on changed files
 npm run check       # full gate: typecheck + lint:self + build + all tests
 ```

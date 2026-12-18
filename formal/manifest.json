@@ -11,7 +11,7 @@
         "src/core/work.ts",
         "src/core/landing-guard.ts"
       ],
-      "syncedCommitSha": "43043c0a86cbe8d938f08fb5a9c93bc3e36ca08d"
+      "syncedCommitSha": "5aea22558d4450b831f274fd5f362d7f55d3b6c0"
     },
     {
       "id": "upgrade-reconciler",
@@ -48,7 +48,7 @@
         "src/runners/mission.ts",
         "src/core/task-wave-planner.ts"
       ],
-      "syncedCommitSha": "4153010b22ca9a544fa54115a88ea53caff7ce2b"
+      "syncedCommitSha": "5aea22558d4450b831f274fd5f362d7f55d3b6c0"
     },
     {
       "id": "step-lifetime",

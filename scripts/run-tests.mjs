@@ -608,6 +608,7 @@ let selfSysMs = 0;
 const measured = new Map();
 const allFailures = [];
 let hasWorkerError = false;
+let hasBudgetError = false;
 
 function normalizeReportedFile(rawFile) {
   if (!rawFile) return 'unknown';
@@ -659,6 +660,19 @@ if (hostLoad <= hostCores * 0.7) {
   saveCachedTimings(cachedTimings, measured);
 }
 
+if (process.env.SVEGA_DISABLE_TEST_BUDGET !== '1') {
+  const newBudgetMs = Number(process.env.SVEGA_NEW_TEST_BUDGET_MS || '5000');
+  for (const [rel, ms] of measured) {
+    const limitMs = typeof seedWeightsMs[rel] === 'number'
+      ? Math.max(10000, Math.round(seedWeightsMs[rel] * 2.5))
+      : newBudgetMs;
+    if (Number.isFinite(limitMs) && limitMs > 0 && ms > limitMs) {
+      hasBudgetError = true;
+      process.stderr.write(`\nBUDGET EXCEEDED ${rel}: ${Math.round(ms)}ms > ${limitMs}ms (split test file or use runCliInProcess / initCommittedGitRepo / shared symlinkSync shims)\n`);
+    }
+  }
+}
+
 for (const failure of allFailures) {
   const rel = failure.normalizedFile ?? (failure.file ? normalizeReportedFile(failure.file) : 'unknown');
   process.stderr.write(`\nFAIL ${rel}:${failure.line} — ${failure.name}\n${failure.message}\n`);
@@ -674,10 +688,9 @@ if (process.env.SVEGA_TEST_PROFILE === '1') {
 }
 
 const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(2);
-process.stdout.write(
-  `Tests: ${totalPass} passed, ${totalFail} failed across ${targetFiles.length} files (${concurrency} workers, ${shards.length} shards) in ${elapsedSec}s\n`,
-);
+process.stdout.write(`Test Run: ${targetFiles.length} files (${concurrency} workers, ${shards.length} shards) in ${elapsedSec}s\n`);
+process.stdout.write(`Tests: ${totalPass} passed, ${totalFail} failed, ${totalPass + totalFail} total\n`);
 
-if (totalFail > 0 || hasWorkerError) {
+if (totalFail > 0 || hasWorkerError || hasBudgetError) {
   process.exitCode = 1;
 }
