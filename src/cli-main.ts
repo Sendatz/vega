@@ -78,6 +78,7 @@ import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPattern
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
+import { summarizeHarnessModels } from './core/harness-economics.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
@@ -381,7 +382,7 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path>',
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path> | identities [--samples <path>] [--json]',
     options: { samples: option, recommend: flag, input: option },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
@@ -6214,9 +6215,45 @@ async function compareAgents(args: Invocation): Promise<number> {
   return 0;
 }
 
+function assertReportIdentity({ runId, harness, model, jobId, attempt }: ModelRunSample, index: number): void {
+  if (!(typeof runId === 'string' && runId.trim() !== '')) {
+    throw new Error(`--samples entry ${index} has an invalid runId: expected a nonblank string`);
+  }
+  if (harness !== undefined && !(isAgentHarness(harness) && classifyTaskModel(model).kind === 'specified')) {
+    throw new Error(`--samples entry ${index} has an invalid harness and model pair`);
+  }
+  if (jobId !== undefined && !(typeof jobId === 'string' && jobId.trim() !== '')) {
+    throw new Error(`--samples entry ${index} has an invalid jobId: expected a nonblank string`);
+  }
+  if (attempt !== undefined && !(Number.isSafeInteger(attempt) && attempt >= 0)) {
+    throw new Error(`--samples entry ${index} has an invalid attempt: expected a nonnegative integer`);
+  }
+}
+
+function reportDollars(value: number | null): string {
+  if (value === null) return 'unknown';
+  return value > 0 && value < 0.00005 ? '<0.0001' : value.toFixed(4);
+}
+
+async function reportAgentIdentities(args: Invocation): Promise<number> {
+  if (args.positionals.length > 1) throw new Error('agents identities takes no other arguments');
+  if (args.flag('recommend')) throw new Error('agents identities does not accept --recommend');
+  const samples = await economicsSamples(args);
+  samples.forEach(assertReportIdentity);
+  const identities = summarizeHarnessModels(samples);
+  args.print({ identities }, [
+    'harness\tmodel\treviewed runs\tpassed\tfailed\tpriced\tunpriced\tknown cost (USD)\ttotal cost (USD)',
+    ...identities.map((row) => [row.harness ?? 'unknown', row.model ?? 'unknown', row.totalRuns, row.passedRuns,
+      row.failedRuns, row.pricedRuns, row.unpricedRuns, reportDollars(row.pricedCostUsd),
+      reportDollars(row.totalCostUsd)].join('\t')),
+  ].join('\n'));
+  return 0;
+}
+
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
   if (action === 'compare') return compareAgents(args);
+  if (action === 'identities') return reportAgentIdentities(args);
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
@@ -7247,7 +7284,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare' && action !== 'identities';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
