@@ -20,6 +20,7 @@ import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaC
 import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
 import { automationHoldDir } from './cli-feature-decision.js';
+import { reopenChecksPassedForGate } from './core/work-gate-claim.js';
 import { reconcileObservedSnapshot } from './cli-work-snapshot.js';
 import { parseFeatureArguments } from './cli-feature-arguments.js';
 import { assertHoldRecordingOptions } from './cli-hold-options.js';
@@ -4494,19 +4495,31 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
 
   const token = randomUUID();
   type GateClaimResult = { readonly blockingTasks: readonly string[] } | { readonly item: WorkItem };
-  const claim = await updateWorkStore<GateClaimResult>(state.storePath, (store) => {
+  const claim = await updateWorkStore<GateClaimResult>(state.storePath, async (store) => {
     const now = new Date().toISOString();
     const reconciled = reconcileObservedSnapshot(store, openItems, observed, now);
     const current = findWorkItemOrThrow(reconciled.store, storedId);
     assertRedeclarable(current, identity);
-    const updated = claimActiveRun(current, 'gate', process.pid, token, now);
+    const active = claimActiveRun(current, 'gate', process.pid, token, now);
     if (reconciled.staleIds.has(storedId)) {
       throw new Error(`Task ${displayId} changed during observation. Retry the action.`);
+    }
+    if (current.stage !== 'in-progress' && current.stage !== 'checks-passed') {
+      throw new Error(`Cannot run checks on ${displayId} in stage ${current.stage}.`);
     }
     const blockingTasks = blockingGateDisplayIds(store, storedId);
     if (blockingTasks.length > 0) {
       return { store, result: { blockingTasks } };
     }
+    if (active.stage === 'checks-passed') {
+      const artifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
+      try {
+        await rename(artifactPath, join(dirname(artifactPath), `gate-${token}.json`));
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      }
+    }
+    const updated = active.stage === 'checks-passed' ? reopenChecksPassedForGate(active, now) : active;
     return {
       store: { ...reconciled.store, updatedAt: now, items: reconciled.store.items.map((entry) => entry.id === storedId ? updated : entry) },
       result: { item: updated },
@@ -4645,13 +4658,12 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       outcome = { ...outcome, proof: withScopeReview(proof, record) };
     }
 
-    const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
-    await writeJsonAtomic(gateArtifactPath, outcome);
-
-    const updated = await updateWorkStore(state.storePath, (store) => {
+    const updated = await updateWorkStore(state.storePath, async (store) => {
       const current = findWorkItemOrThrow(store, storedId);
       assertActiveRunToken(current, token);
       assertRedeclarable(current, identity);
+      const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
+      await writeJsonAtomic(gateArtifactPath, outcome);
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
       const nextItem = applyGate({ ...cleaned, ...identity }, outcome, now);
