@@ -16,6 +16,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ConventionDefinition, PackageManager, SkillExtensionDefinition, WorkflowHookDefinition } from '../types.js';
+import { isDefinitelyMissingPath } from './cache.js';
 
 export interface ExtensionsConfig {
   readonly version: 1;
@@ -129,6 +130,7 @@ function markdownFiles(root: string, directory: string): readonly string[] {
 }
 
 function readDirectory(path: string): readonly Dirent[] {
+  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return [];
   try {
     return readdirSync(path, { withFileTypes: true });
   } catch (error) {
@@ -142,6 +144,9 @@ export function defaultExtensionsConfigPath(homeDir = homedir(), env = process.e
 }
 
 export function loadExtensionsConfig(configPath = defaultExtensionsConfigPath()): ExtensionsConfig {
+  if (isDefinitelyMissingPath(configPath)) {
+    return { version: 1, workflows: [], skills: [], conventions: [] };
+  }
   let data: unknown;
   try {
     data = JSON.parse(readFileSync(configPath, 'utf8'));

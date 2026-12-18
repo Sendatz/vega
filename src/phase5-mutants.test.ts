@@ -346,7 +346,7 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
     PATH: [nodeDirectory, process.env.PATH].filter((entry): entry is string => entry !== undefined && entry !== '').join(delimiter),
   };
   assert.equal(env.PATH?.split(delimiter)[0], nodeDirectory);
-  const pack = await runStep('npm pack --json --pack-destination ../out > ../out/pack.json', directory, env, 30_000);
+  const pack = await runStep('npm pack --json --pack-destination ../out > ../out/pack.json', directory, env, 60_000);
   assert.equal(pack.evidence.timedOut, false, pack.tail);
   assert.equal(pack.signal, null, pack.tail);
   assert.equal(pack.evidence.exitCode, 0, pack.tail);

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { ensureDir, readJsonIfExists } from './cache.js';
+import { ensureDir, isDefinitelyMissingPath, readJsonIfExists } from './cache.js';
 
 const REASONS = ['ci', 'feature', 'release', 'missing-proof'] as const;
 
@@ -63,6 +63,7 @@ function corruptStore(detail: string): Error {
 }
 
 async function lstatIfExists(path: string) {
+  if (isDefinitelyMissingPath(path)) return undefined;
   return lstat(path).catch((error: unknown) => {
     if (hasCode(error, 'ENOENT')) return undefined;
     throw error;

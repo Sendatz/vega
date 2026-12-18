@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, copyFileSync, mkdirSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import type { CachePaths, StackId } from '../types.js';
 
 export function resolveCacheRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -18,8 +18,52 @@ export async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
 }
 
+export async function prospectivePath(path: string): Promise<string> {
+  const target = resolve(path);
+  let cur = target;
+  for (;;) {
+    const st = statSync(cur, { throwIfNoEntry: false });
+    if (st !== undefined) {
+      if (cur === target) {
+        try {
+          return realpathSync(cur);
+        } catch {
+          break;
+        }
+      }
+      if (!st.isDirectory()) break;
+      try {
+        return resolve(realpathSync(cur), relative(cur, target));
+      } catch {
+        break;
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    return resolve(await prospectivePath(dirname(path)), relative(dirname(path), path));
+  }
+}
+
+export function isDefinitelyMissingPath(targetPath: string): boolean {
+  if (lstatSync(targetPath, { throwIfNoEntry: false }) !== undefined) return false;
+  let cur = dirname(resolve(targetPath));
+  for (;;) {
+    const st = statSync(cur, { throwIfNoEntry: false });
+    if (st !== undefined) return st.isDirectory();
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
 export async function readJsonIfExists(path: string): Promise<unknown> {
-  if (statSync(path, { throwIfNoEntry: false }) === undefined) return undefined;
+  if (isDefinitelyMissingPath(path)) return undefined;
   try {
     const data: unknown = JSON.parse(await readFile(path, 'utf8'));
     return data;
@@ -31,19 +75,23 @@ export async function readJsonIfExists(path: string): Promise<unknown> {
 
 let atomicWriteCounter = 0;
 
-export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
-  const json = JSON.stringify(value, null, 2);
-  if (json === undefined) throw new TypeError('Value cannot be serialized as JSON');
+export async function writeTextAtomic(path: string, contents: string, dirMode?: number): Promise<void> {
   const parent = dirname(path);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const file = join(parent, `.svega-json-${process.pid}-${++atomicWriteCounter}-${randomUUID().slice(0, 8)}.tmp`);
+  mkdirSync(parent, dirMode === undefined ? { recursive: true } : { recursive: true, mode: dirMode });
+  const file = join(parent, `.svega-tmp-${process.pid}-${++atomicWriteCounter}-${randomUUID().slice(0, 8)}.tmp`);
   try {
-    await writeFile(file, `${json}\n`, { mode: 0o600, flag: 'wx' });
+    await writeFile(file, contents, { mode: 0o600, flag: 'wx' });
     await rename(file, path);
   } catch (error) {
     await unlink(file).catch(() => undefined);
     throw error;
   }
+}
+
+export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
+  const json = JSON.stringify(value, null, 2);
+  if (json === undefined) throw new TypeError('Value cannot be serialized as JSON');
+  await writeTextAtomic(path, `${json}\n`, 0o700);
 }
 
 export function resolveCachePaths(stack: StackId, worktreeId: string, env?: NodeJS.ProcessEnv): CachePaths {
@@ -62,13 +110,18 @@ export function resolveCachePaths(stack: StackId, worktreeId: string, env?: Node
   };
 }
 
-export function copyDirSync(sourceDir: string, destinationDir: string): void {
+export function copyDirSync(
+  sourceDir: string,
+  destinationDir: string,
+  insideGitDir = /(?:^|[/\\])\.git(?:[/\\]|$)/.test(sourceDir),
+): void {
   mkdirSync(destinationDir, { recursive: true });
   for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    if (insideGitDir && entry.name.endsWith('.lock')) continue;
     const srcPath = join(sourceDir, entry.name);
     const destPath = join(destinationDir, entry.name);
     if (entry.isDirectory()) {
-      copyDirSync(srcPath, destPath);
+      copyDirSync(srcPath, destPath, insideGitDir || entry.name === '.git');
     } else if (entry.isSymbolicLink()) {
       const target = readlinkSync(srcPath);
       try {
@@ -100,14 +153,15 @@ function indexTemplateTree(rootDir: string): CachedTemplateTree {
   const leafDirs: string[] = [];
   const files: string[] = [];
   const symlinks: (readonly [string, string])[] = [];
-  const walk = (dir: string, relPrefix: string): boolean => {
+  const walk = (dir: string, relPrefix: string, insideGitDir: boolean): boolean => {
     let hasChildDir = false;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (insideGitDir && entry.name.endsWith('.lock')) continue;
       const rel = relPrefix === '' ? entry.name : join(relPrefix, entry.name);
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         hasChildDir = true;
-        walk(full, rel);
+        walk(full, rel, insideGitDir || entry.name === '.git');
       } else if (entry.isSymbolicLink()) {
         symlinks.push([rel, readlinkSync(full)]);
       } else if (entry.isFile()) {
@@ -117,7 +171,7 @@ function indexTemplateTree(rootDir: string): CachedTemplateTree {
     if (!hasChildDir && relPrefix !== '') leafDirs.push(relPrefix);
     return hasChildDir;
   };
-  walk(rootDir, '');
+  walk(rootDir, '', /(?:^|[/\\])\.git(?:[/\\]|$)/.test(rootDir));
   return { leafDirs, files, symlinks };
 }
 

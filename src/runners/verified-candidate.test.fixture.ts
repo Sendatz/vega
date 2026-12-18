@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { tryCommitAllLooseSync } from '../core/git.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from '../core/git.js';
 import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { PackOrigin } from '../types.js';
 import type { VerifiedCandidateOptions } from './verified-candidate.js';
@@ -45,7 +45,10 @@ interface Fixture {
 }
 
 export function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', env: withoutReceiptSigningKeys(process.env) }).trim();
+  const env = withoutReceiptSigningKeys(process.env);
+  const fast = tryExecGitSyncInProcess(cwd, args, env);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env }).trim();
 }
 
 const parents: string[] = [];

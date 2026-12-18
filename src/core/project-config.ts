@@ -1,8 +1,9 @@
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { StackId } from '../types.js';
+import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
 import { normalizePolicyPackCapabilities, type PolicyPackCapabilities } from './policy-pack.js';
 
 export interface ProjectScopeConfig {
@@ -78,6 +79,7 @@ function validateProjectScopeConfig(value: unknown): ProjectScopeConfig {
 }
 
 async function readJson(path: string): Promise<unknown> {
+  if (isDefinitelyMissingPath(path)) return undefined;
   try {
     const value: unknown = JSON.parse(await readFile(path, 'utf8'));
     return value;
@@ -101,16 +103,7 @@ export async function loadProjectScopeConfig(path = defaultProjectConfigPath()):
 
 export async function saveProjectScopeConfig(config: ProjectScopeConfig, path = defaultProjectConfigPath()): Promise<string> {
   const contents = JSON.stringify(validateProjectScopeConfig(config), null, 2) + '\n';
-  const directory = dirname(path);
-  await mkdir(directory, { recursive: true });
-  const scratch = await mkdtemp(join(directory, '.svega-'));
-  try {
-    const temporary = join(scratch, 'projects.json');
-    await writeFile(temporary, contents, { mode: 0o600 });
-    await rename(temporary, path);
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  await writeTextAtomic(path, contents);
   return path;
 }
 

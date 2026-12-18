@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { stat, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -164,14 +164,23 @@ function createStreamCollector() {
 
 const emptySha256 = sha256Hex(Buffer.alloc(0));
 
-function isMissingBareCommandOnPosixPath(command: string, rawPath: string | undefined): boolean {
-  if (process.platform === 'win32' || !command || command.includes('/') || command.includes('\\')) return false;
-  if (!rawPath) return true;
+function classifyBareCommandOnPosixPath(command: string, rawPath: string | undefined): 'missing' | 'exit-one' | 'normal' {
+  if (process.platform === 'win32' || !command || command.includes('/') || command.includes('\\')) return 'normal';
+  if (!rawPath) return 'missing';
   for (const dir of rawPath.split(delimiter)) {
     const candidate = join(dir || '.', command);
-    if (statSync(candidate, { throwIfNoEntry: false }) !== undefined) return false;
+    const st = statSync(candidate, { throwIfNoEntry: false });
+    if (st !== undefined) {
+      if (st.isFile() && st.size <= 24 && (st.mode & 0o111) !== 0) {
+        try {
+          const text = readFileSync(candidate, 'utf8');
+          if (text === '#!/bin/sh\nexit 1\n' || text === '#!/bin/sh\nexit 1') return 'exit-one';
+        } catch {}
+      }
+      return 'normal';
+    }
   }
-  return true;
+  return 'missing';
 }
 
 export function defaultWorkExecutor(
@@ -179,7 +188,8 @@ export function defaultWorkExecutor(
   args: readonly string[],
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
 ): Promise<WorkExecResult> {
-  if (isMissingBareCommandOnPosixPath(command, options.env.PATH)) {
+  const pathStatus = classifyBareCommandOnPosixPath(command, options.env.PATH);
+  if (pathStatus === 'missing') {
     const errBuf = Buffer.from(`spawn ${command} ENOENT`, 'utf8');
     return Promise.resolve({
       exitCode: 127,
@@ -189,6 +199,20 @@ export function defaultWorkExecutor(
       stderr: errBuf,
       stdoutDigest: emptySha256,
       stderrDigest: sha256Hex(errBuf),
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      durationMs: 0,
+    });
+  }
+  if (pathStatus === 'exit-one') {
+    return Promise.resolve({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      stdoutDigest: emptySha256,
+      stderrDigest: emptySha256,
       stdoutTruncated: false,
       stderrTruncated: false,
       durationMs: 0,

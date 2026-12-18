@@ -159,6 +159,8 @@ export async function matchesMergeGroup(input: {
   }
 }
 
+const candidateLooseObjectCache = new Map<string, { readonly size: number; readonly mtimeMs: number; readonly data: Buffer }>();
+
 function tryInflateLooseSha1(objectsDirs: readonly string[], sha: string): Buffer | undefined {
   if (!/^[0-9a-f]{40}$/.test(sha)) return undefined;
   for (const dir of objectsDirs) {
@@ -166,8 +168,18 @@ function tryInflateLooseSha1(objectsDirs: readonly string[], sha: string): Buffe
     const st = statSync(objPath, { throwIfNoEntry: false });
     if (!st?.isFile()) continue;
     if (st.size > 262_144) return undefined;
+    const cached = candidateLooseObjectCache.get(objPath);
+    if (cached !== undefined && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+      return cached.data;
+    }
     try {
-      return inflateSync(readFileSync(objPath));
+      const data = inflateSync(readFileSync(objPath));
+      if (candidateLooseObjectCache.size >= 1024) {
+        const oldest = candidateLooseObjectCache.keys().next().value;
+        if (oldest !== undefined) candidateLooseObjectCache.delete(oldest);
+      }
+      candidateLooseObjectCache.set(objPath, { size: st.size, mtimeMs: st.mtimeMs, data });
+      return data;
     } catch {
       return undefined;
     }
@@ -306,8 +318,29 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
   readonly hasPromisor: boolean;
 } | undefined> {
   if (!isSystemGitCandidateActive() || hasUnsafeCandidateConfigEnv()) return undefined;
-  const dotGitPath = join(repoRoot, '.git');
-  const dotGit = await lstat(dotGitPath).catch(() => undefined);
+  if (!statSync(repoRoot, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  let searchRoot = resolve(repoRoot);
+  let dotGitPath = join(searchRoot, '.git');
+  let dotGit = lstatSync(dotGitPath, { throwIfNoEntry: false });
+  if (
+    dotGit === undefined
+    && !(statSync(join(searchRoot, 'HEAD'), { throwIfNoEntry: false })?.isFile()
+      && statSync(join(searchRoot, 'commondir'), { throwIfNoEntry: false }) === undefined)
+  ) {
+    let cur = dirname(searchRoot);
+    while (cur !== searchRoot) {
+      const candidateDotGit = join(cur, '.git');
+      const st = lstatSync(candidateDotGit, { throwIfNoEntry: false });
+      if (st !== undefined) {
+        searchRoot = cur;
+        dotGitPath = candidateDotGit;
+        dotGit = st;
+        break;
+      }
+      searchRoot = cur;
+      cur = dirname(cur);
+    }
+  }
   let gitDir: string | undefined;
   let commonDir: string | undefined;
   let isBare = false;
@@ -317,10 +350,12 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
     gitDir = dotGitPath;
     commonDir = dotGitPath;
   } else if (dotGit?.isFile()) {
-    const text = await readFile(dotGitPath, 'utf8').catch(() => '');
+    let text = '';
+    try { text = readFileSync(dotGitPath, 'utf8'); } catch { return undefined; }
     if (!text.startsWith('gitdir: ')) return undefined;
-    gitDir = resolve(repoRoot, text.slice('gitdir: '.length).replace(/\r?\n$/, ''));
-    const commonRaw = await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => undefined);
+    gitDir = resolve(searchRoot, text.slice('gitdir: '.length).replace(/\r?\n$/, ''));
+    let commonRaw: string | undefined;
+    try { commonRaw = readFileSync(join(gitDir, 'commondir'), 'utf8'); } catch {}
     commonDir = commonRaw === undefined ? gitDir : resolve(gitDir, commonRaw.replace(/\r?\n$/, ''));
   } else if (
     dotGit === undefined

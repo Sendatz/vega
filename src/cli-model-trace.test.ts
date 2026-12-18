@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import type { WorkStage, WorkStore } from './types.js';
@@ -197,8 +197,7 @@ async function makeTaskFixture(t: test.TestContext) {
 
   const gitPath = cachedRealGitPath();
   const gitShim = join(bin, 'git');
-  writeFileSync(gitShim, `#!/bin/sh\nexec ${JSON.stringify(gitPath)} "$@"\n`);
-  chmodSync(gitShim, 0o755);
+  symlinkSync(gitPath, gitShim);
   const env: NodeJS.ProcessEnv = {
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
@@ -210,7 +209,7 @@ async function makeTaskFixture(t: test.TestContext) {
     GIT_CONFIG_GLOBAL: '/dev/null',
   };
 
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
+  const git = (cwd: string, ...args: string[]) => (tryExecGitSyncInProcess(cwd, args, env) ?? execFileSync('git', args, { cwd, env, encoding: 'utf8' })).trim();
   initCommittedGitRepo(repo, {
     'total.js': 'exports.total = (items) => items.length;\n',
     'total.test.js': [

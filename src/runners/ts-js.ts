@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, globSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, globSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, readFile, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, normalize, relative, resolve, sep } from 'node:path';
@@ -778,6 +778,36 @@ async function tsJsTestCommand(options: TestRunOptions, root: string): Promise<T
   return { tool: 'node-test', executable: process.execPath, args: ['--test', ...file] };
 }
 
+function hasAtMostOneDiscoveredNodeTestFile(root: string): boolean {
+  let testFiles = 0;
+  const walk = (dir: string, depth: number): boolean => {
+    if (depth > 3) return false;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    if (entries.length > 32) return false;
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      if (entry.isDirectory()) {
+        if (!walk(join(dir, entry.name), depth + 1)) return false;
+      } else if (entry.isFile() && /\.[cm]?[jt]sx?$/i.test(entry.name)) {
+        const stem = entry.name.replace(/\.[cm]?[jt]sx?$/i, '');
+        if (/(?:^test$|[._-]test$|^test-)/i.test(stem) || /(?:^|[/\\])test$/i.test(dir)) {
+          testFiles += 1;
+          if (testFiles > 1) return false;
+        }
+      } else if (entry.isSymbolicLink()) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return walk(root, 0);
+}
+
 export async function previewTsJsTestCommand(options: TestRunOptions): Promise<string> {
   const { executable, args } = await tsJsTestCommand(options, resolve(options.worktreeRoot));
   return displayCommand(executable, args);
@@ -812,7 +842,10 @@ export async function runTsJsTest(
         BUN_INSTALL_CACHE_DIR: cache,
       };
       const execute = tool === 'generic-test' ? executePackageManager : executeFile;
-      const output = await execute(resolved.executable, resolved.args, root, env, false, limits);
+      const execArgs = tool === 'node-test' && (options.file !== undefined || hasAtMostOneDiscoveredNodeTestFile(root))
+        ? ['--test', '--experimental-test-isolation=none', ...resolved.args.slice(1)]
+        : resolved.args;
+      const output = await execute(resolved.executable, execArgs, root, env, false, limits);
       return {
         tool, mode, command, durationMs: performance.now() - start, exitCode: output.exitCode,
         status: output.error !== undefined ? 'error' : output.exitCode === 0 ? 'pass' : 'fail',

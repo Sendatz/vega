@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { PackOrigin } from '../types.js';
 import { evaluateCandidate, type VerifiedCandidateOptions } from './candidate-evaluation.js';
@@ -25,9 +26,11 @@ function feature(id: string, ...coveredFiles: string[]): VerifiedCandidateOption
 }
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', [
+  const full = [
     '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'core.attributesFile=/dev/null', ...args,
-  ], { cwd, encoding: 'utf8', env: withoutReceiptSigningKeys(process.env) }).trim();
+  ];
+  const env = withoutReceiptSigningKeys(process.env);
+  return (tryExecGitSyncInProcess(cwd, full, env) ?? execFileSync('git', full, { cwd, encoding: 'utf8', env })).trim();
 }
 
 let cachedEvalTpl: {
