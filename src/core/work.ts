@@ -8,6 +8,7 @@ import type {
   LandingAction,
   MistakeClass,
   OpenWorkStage,
+  RejectedChange,
   ReproProof,
   StopTheLineReason,
   TestExecutionEvidence,
@@ -32,6 +33,7 @@ import type { LockHandle } from './lock.js';
 import { mergeHold } from './merge-hold.js';
 import type { MergeHold } from './merge-hold.js';
 import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
+import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
 import type { ScopeReviewRecord } from './scope-review-record.js';
 import { scopeDecisionApplies } from './scope-decision.js';
 import type { ScopeDecision, ScopeTarget } from './scope-decision.js';
@@ -75,12 +77,14 @@ export type WorkVerdictInput =
       readonly patchId: string;
       readonly recordedAt: string;
       readonly scopeDecision?: ScopeDecision;
+      readonly deltaFingerprint?: string;
     }
   | {
       readonly decision: 'fail';
       readonly verifierId: string;
       readonly summary: string;
       readonly scopeDecision?: ScopeDecision;
+      readonly deltaFingerprint?: string;
     };
 
 type ReviewScopeInput = Pick<WorkVerdictInput, 'decision' | 'verifierId' | 'scopeDecision'>;
@@ -520,14 +524,22 @@ function isWorkLanding(value: unknown): value is WorkLanding {
 
 function isWorkEvent(value: unknown): value is WorkEvent {
   if (!isRecord(value)) return false;
-  const { at, from, to, cause, note, implementation } = value;
+  const { at, from, to, cause, note, implementation, rejectedChange } = value;
   return isTimestamp(at)
     && (from === 'none' || workStages.has(from))
     && workStages.has(to)
     && eventCauses.has(cause)
     && (note === undefined || typeof note === 'string')
     && hasMatchingExceptionCause(value)
-    && (implementation === undefined || ((cause === 'verdict' || cause === 'gate') && isTaskAttribution(implementation)));
+    && (implementation === undefined || ((cause === 'verdict' || cause === 'gate') && isTaskAttribution(implementation)))
+    && (rejectedChange === undefined || isRejectedEvent(from, to, cause, rejectedChange));
+}
+
+function isRejectedEvent(from: unknown, to: unknown, cause: unknown, rejectedChange: unknown): boolean {
+  return cause === 'verdict'
+    && from === 'checks-passed'
+    && (to === 'in-progress' || to === 'stopped')
+    && isRejectedChange(rejectedChange);
 }
 
 function hasMatchingExceptionCause(event: Record<string, unknown>): boolean {
@@ -1004,6 +1016,13 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
   };
 }
 
+function candidateRejectedChange(gate: GateProof, deltaFingerprint: string | undefined): RejectedChange | undefined {
+  if (deltaFingerprint === undefined) return undefined;
+  const candidate = { headSha: gate.headSha, treeSha: gate.treeSha, deltaFingerprint };
+  if (!isRejectedChange(candidate)) throw new TypeError('Invalid delta fingerprint or Git identity.');
+  return candidate;
+}
+
 export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: string): WorkItem {
   const displayId = formatTaskDisplayId(item.id);
   if (item.stage !== 'checks-passed') {
@@ -1022,6 +1041,8 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
   if (verdict.verifierId.trim() === item.ownerId.trim()) {
     throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
   }
+  const candidate = candidateRejectedChange(item.gate, verdict.deltaFingerprint);
+  const rejectedFields = candidate === undefined ? {} : { rejectedChange: candidate };
   const core = coreFields(item);
   const proof = proofFields(item);
   const implementation = snapshotTaskIdentity(item);
@@ -1046,6 +1067,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
       const event: WorkEvent = {
         at: now, from: 'checks-passed', to: 'stopped', cause: 'verdict', note: 'retry-limit-reached', implementation,
         ...(scopeDecision === undefined ? {} : { scopeDecision }),
+        ...rejectedFields,
       };
       return {
         ...core,
@@ -1061,6 +1083,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
     const event: WorkEvent = {
       at: now, from: 'checks-passed', to: 'in-progress', cause: 'verdict', note: verdict.summary, implementation,
       ...(scopeDecision === undefined ? {} : { scopeDecision }),
+      ...rejectedFields,
     };
     return {
       ...core,
@@ -1074,6 +1097,16 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
   }
   if (verdict.headSha !== item.gate.headSha) {
     throw new Error(`Checks are stale. Run svega task run-checks ${displayId}.`);
+  }
+  const rejectedChanges = item.history.flatMap((event) =>
+    event.rejectedChange === undefined ? [] : [event.rejectedChange]);
+  if (rejectedChanges.length > 0) {
+    if (candidate === undefined) {
+      throw new Error('A valid delta fingerprint is required after a rejected review.');
+    }
+    if (rejectedChanges.some((rejected) => matchesRejectedChange(candidate, rejected))) {
+      throw new Error('This change was already rejected. Modify the change and run checks again.');
+    }
   }
   const ref: WorkVerdictRef = {
     prRef: verdict.prRef,
