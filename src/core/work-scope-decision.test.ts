@@ -42,7 +42,9 @@ test('over-budget pass requires exact independent approval and persists a copy',
   assert.notEqual(latestScopeDecision(reviewed), approval);
   const restored = decodeWorkStore(JSON.parse(JSON.stringify({ version: 1, updatedAt: NOW, nextSeq: 2, items: [reviewed] })) as unknown);
   assert.ok(restored);
-  assert.deepEqual(latestScopeDecision(restored.items[0]!), approval);
+  const restoredItem = restored.items[0];
+  assert.ok(restoredItem);
+  assert.deepEqual(latestScopeDecision(restoredItem), approval);
   const corrupt = JSON.parse(JSON.stringify({ version: 1, updatedAt: NOW, nextSeq: 2, items: [reviewed] })) as { items: Array<{ history: Array<{ scopeDecision?: { target: { taskId: string } } }> }> };
   const lastEvent = corrupt.items[0]?.history.at(-1);
   assert.ok(lastEvent?.scopeDecision);
