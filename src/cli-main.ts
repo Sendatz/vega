@@ -110,6 +110,9 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   verifierKickoff, workArtifactsDir, gateScopeReview, withScopeReview } from './core/work.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
+import { loadDispatch, updateDispatch } from './core/dispatch-store.js';
+import { parseDispatchAction } from './core/dispatch-state.js';
+import { verifyDispatchTarget } from './core/dispatch-target.js';
 import { observeTaskPool } from './runners/work-observation-pool.js';
 import { ratchetAssertionSites } from './runners/ts-assertion-ratchet.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
@@ -350,6 +353,7 @@ const commands = {
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
+      + '       svega task dispatch [--action -] [--json]\n'
       + '       svega task check-worker <task-id> <worker-id> <observation-file>\n'
       + '       svega task plan-next --json\n'
       + '       svega task plan-waves --tasks <file|->',
@@ -5356,9 +5360,68 @@ async function workCheckWorker(args: Invocation): Promise<number> {
   return identity.kind === 'matched' ? 0 : 1;
 }
 
+function dispatchText(repo: string, state: Awaited<ReturnType<typeof loadDispatch>>): string {
+  if (state === undefined) return `Dispatch ${repo}: no state`;
+  return [`Dispatch ${repo} · generation ${state.generation}`,
+    ...state.requests.map((request) => `  ${request.status}`),
+  ].join('\n');
+}
+
+function validateDispatchInvocation(args: Invocation): boolean {
+  if (args.positionals.length !== 1 || args.commandArgs.length > 0) {
+    throw new Error('task dispatch accepts no positional or command payload');
+  }
+  let actionCount = 0;
+  const tokens = args.optionTokens;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token === undefined) continue;
+    if (token === 'dispatch') {
+      continue;
+    } else if (token === '--action') {
+      actionCount++;
+      if (tokens[index + 1] !== '-') throw new Error('task dispatch --action accepts only -');
+      index++;
+    } else if (token.startsWith('--action=')) {
+      actionCount++;
+      if (token.slice('--action='.length) !== '-') throw new Error('task dispatch --action accepts only -');
+    } else if (token === '--json' || token === '--help' || token === '-h') {
+      continue;
+    } else if (token === '--cwd' || token === '--home') {
+      index++;
+    } else if (token.startsWith('--cwd=') || token.startsWith('--home=')) {
+      continue;
+    } else {
+      throw new Error(`Unsupported task dispatch argument: ${token.split('=')[0]}`);
+    }
+  }
+  if (actionCount > 1) throw new Error('--action may be given only once');
+  return actionCount === 1;
+}
+
+async function workDispatch(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  const mutating = validateDispatchInvocation(args);
+  const repo = basename(state.repoCacheRoot);
+  if (!mutating) {
+    const dispatchState = await loadDispatch(state.evidenceDir, repo);
+    args.print({ repo, state: dispatchState ?? null }, dispatchText(repo, dispatchState));
+    return 0;
+  }
+  const text = await readStreamText(args.io.stdin ?? process.stdin);
+  const action = parseDispatchAction(text);
+  const result = await updateDispatch({
+    evidenceDir: state.evidenceDir,
+    repo,
+    action,
+    verifyTarget: (request) => verifyDispatchTarget(state.root, state.storePath, request),
+  });
+  args.print({ repo, changed: result.changed, state: result.state }, dispatchText(repo, result.state));
+  return 0;
+}
+
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next' | 'check-worker'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next' | 'check-worker' | 'dispatch'>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -5376,15 +5439,17 @@ async function work(args: Invocation): Promise<number> {
     'plan-waves': 'plan-waves',
     'plan-next': 'plan-next',
     'check-worker': 'check-worker',
+    dispatch: 'dispatch',
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker, dispatch');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
   if (action === 'plan-next') return workPlanNext(args);
   if (action === 'check-worker') return workCheckWorker(args);
   const state = await workState(args);
+  if (action === 'dispatch') return workDispatch(args, state);
   switch (action) {
     case 'add': return workAdd(args, state);
     case 'reproduce': return workRepro(args, state);
@@ -7388,6 +7453,10 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const parsed = splitResolverArgs(canonical, args);
     if (canonical === 'task' && isPlanNextTaskSubcommand(parsed.options, options)) {
       validatePlanNextTaskUsage(parsed.options, args.includes('--'));
+    }
+    if (canonical === 'task'
+      && parseArgs({ args: parsed.options, options: globalOptions, strict: false }).positionals[0] === 'dispatch') {
+      options.action = option;
     }
     if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
       options = { ...globalOptions };
