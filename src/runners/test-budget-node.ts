@@ -40,6 +40,33 @@ export interface ObservedNodeTestOutcome {
   readonly budget: TestBudgetRunReport;
 }
 
+export interface ObservedNodeTreeInput {
+  readonly worktreeRoot: string;
+  readonly scratchDir: string;
+  readonly executable: string;
+  readonly nodeArgs: readonly string[];
+  readonly explicitFiles: readonly string[];
+  readonly stdoutReporter: 'tap' | 'spec';
+  readonly env: NodeJS.ProcessEnv;
+  readonly mode: string;
+  readonly budget: ModeBudget;
+  readonly baselineMode?: boolean;
+  readonly timeoutMs?: number;
+}
+
+export interface ObservedNodeTreeResult {
+  readonly inventory: TestInventorySnapshot;
+  readonly plannedUnits: readonly TestUnitInventoryEntry[];
+  readonly observation: SuiteBudgetObservation;
+  readonly execution: TestExecutionEvidence;
+  readonly anyChildFailed: boolean;
+  readonly streamErrors: readonly string[];
+  readonly firstEffects: Readonly<Record<string, readonly TestBudgetFirstEffect[]>>;
+  readonly totalCases: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
 interface PreloadEventRecord {
   readonly v: 1;
   readonly nonce: string;
@@ -457,9 +484,43 @@ function buildEnforcedZeroMap(budget: ModeBudget): Readonly<Partial<Record<CostM
   return out;
 }
 
-export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Promise<ObservedNodeTestOutcome> {
-  const { worktreeRoot, scratchDir, executable, nodeArgs, explicitFiles, stdoutReporter, env, plan } = input;
+export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise<ObservedNodeTreeResult> {
+  const { worktreeRoot, scratchDir, executable, nodeArgs, explicitFiles, stdoutReporter, env, mode, budget } = input;
   const timeoutMs = input.timeoutMs ?? 60_000;
+  const headInventory = await collectWorkingTreeTestInventory(worktreeRoot);
+  const plannedUnits = await resolvePlannedUnits(worktreeRoot, explicitFiles, headInventory);
+  const enforcedZero = input.baselineMode === true ? {} : buildEnforcedZeroMap(budget);
+
+  if (plannedUnits.length === 0) {
+    const emptyObservation: SuiteBudgetObservation = {
+      units: [],
+      suiteMetrics: {
+        units: { kind: 'known', assurance: 'observed', value: 0, boundary: 'inventory-file-count' },
+        cases: { kind: 'known', assurance: 'observed', value: 0, boundary: 'node-test-reporter-v1' },
+        sourceBytes: { kind: 'known', assurance: 'observed', value: 0, boundary: 'git-blob-bytes' },
+        spawnAttempts: { kind: 'known', assurance: enforcedZero.spawnAttempts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
+        workerStarts: { kind: 'known', assurance: enforcedZero.workerStarts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
+        realTimerRequests: { kind: 'known', assurance: enforcedZero.realTimerRequests ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
+        requestedDelayMs: { kind: 'known', assurance: enforcedZero.requestedDelayMs ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
+        blockingWaits: { kind: 'known', assurance: enforcedZero.blockingWaits ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
+        networkAttempts: { kind: 'known', assurance: enforcedZero.networkAttempts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
+      },
+      provisional: headInventory.provisional,
+    };
+    return {
+      inventory: headInventory,
+      plannedUnits: [],
+      observation: emptyObservation,
+      execution: { status: 'unknown', format: stdoutReporter === 'spec' ? 'node-spec' : 'tap', total: 0, passed: 0, failed: 0, skipped: 0, cancelled: 0 },
+      anyChildFailed: false,
+      streamErrors: [],
+      firstEffects: {},
+      totalCases: 0,
+      stdout: '',
+      stderr: '',
+    };
+  }
+
   const budgetDir = join(scratchDir, 'vega-budget');
   await ensureDir(budgetDir);
 
@@ -471,35 +532,7 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
   ]);
   const preloadUrl = pathToFileURL(preloadPath).href;
 
-  const headInventory = await collectWorkingTreeTestInventory(worktreeRoot);
-  const baseInventory = plan.baseSha !== undefined
-    ? await collectRevisionTestInventory(worktreeRoot, plan.baseSha).catch(() => headInventory)
-    : headInventory;
-  const plannedUnits = await resolvePlannedUnits(worktreeRoot, explicitFiles, headInventory);
-
-  if (plannedUnits.length === 0) {
-    const decision: BudgetDecision = {
-      kind: 'incomplete',
-      reasons: [`${plan.mode}: zero test units matched selection`],
-    };
-    return {
-      exitCode: 1,
-      stdout: '',
-      stderr: `test-budget incomplete: ${plan.mode}: zero test units matched selection\n`,
-      execution: { status: 'unknown', total: 0, passed: 0, failed: 0, skipped: 0, cancelled: 0 },
-      budget: {
-        mode: plan.mode,
-        adapter: 'node-test',
-        observed: true,
-        decision,
-        totalUnits: 0,
-        totalCases: 0,
-      },
-    };
-  }
-
   const nonce = randomBytes(16).toString('hex');
-  const enforcedZero = buildEnforcedZeroMap(plan.budget);
   const concurrency = Math.max(1, Math.min(availableParallelism(), 8, plannedUnits.length));
 
   interface UnitRunArtifact {
@@ -603,17 +636,17 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
   for (const art of artifacts) {
     if (art.exitCode !== 0 || art.signal !== null) anyChildFailed = true;
     if (art.timedOut) {
-      streamErrors.push(`${plan.mode}:${art.unit.path}: unit timed out after ${timeoutMs}ms`);
+      streamErrors.push(`${mode}:${art.unit.path}: unit timed out after ${timeoutMs}ms`);
       continue;
     }
     if (!existsSync(art.preloadLogPath) || !existsSync(art.reporterLogPath)) {
-      streamErrors.push(`${plan.mode}:${art.unit.path}: missing observer handshake stream`);
+      streamErrors.push(`${mode}:${art.unit.path}: missing observer handshake stream`);
       continue;
     }
     const preloadRecords = parseJsonLines<PreloadEventRecord>(readFileSync(art.preloadLogPath, 'utf8'));
     const reporterRecords = parseJsonLines<ReporterEventRecord>(readFileSync(art.reporterLogPath, 'utf8'));
     if (preloadRecords === undefined || reporterRecords === undefined) {
-      streamErrors.push(`${plan.mode}:${art.unit.path}: malformed observer event stream`);
+      streamErrors.push(`${mode}:${art.unit.path}: malformed observer event stream`);
       continue;
     }
 
@@ -643,7 +676,7 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
     const hasRepEnd = reporterRecords.at(-1)?.kind === 'end';
 
     if (!preSeqValid || !hasPrimaryStart || !hasPrimaryExit || !repSeqValid || !hasRepStart || !hasRepEnd) {
-      streamErrors.push(`${plan.mode}:${art.unit.path}: incomplete or non-monotonic worker event stream`);
+      streamErrors.push(`${mode}:${art.unit.path}: incomplete or non-monotonic worker event stream`);
       continue;
     }
 
@@ -714,47 +747,17 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
     });
   }
 
-  const combinedStdout = artifacts.map((a) => a.stdout).join('');
-  let combinedStderr = artifacts.map((a) => a.stderr).filter(Boolean).join('\n');
-
-  if (streamErrors.length > 0) {
-    const decision: BudgetDecision = { kind: 'incomplete', reasons: streamErrors };
-    combinedStderr = [combinedStderr, ...streamErrors.map((r) => `test-budget incomplete: ${r}`)].filter(Boolean).join('\n');
-    return {
-      exitCode: 1,
-      stdout: combinedStdout,
-      stderr: combinedStderr,
-      execution: { status: 'failure' },
-      budget: {
-        mode: plan.mode,
-        adapter: 'node-test',
-        observed: true,
-        decision,
-        totalUnits: plannedUnits.length,
-        totalCases: totalRegisteredCases,
-        ...(Object.keys(firstEffects).length === 0 ? {} : { firstEffects }),
-      },
-    };
-  }
-
   const isPartialSelection = explicitFiles.length > 0 && plannedUnits.length < headInventory.totalUnits;
-  const effectiveHeadInventory = isPartialSelection
+  const effectiveInventory = isPartialSelection
     ? buildTestInventorySnapshot(plannedUnits, headInventory.provisional)
     : headInventory;
-  const effectiveBaseInventory = isPartialSelection
-    ? buildTestInventorySnapshot(
-        baseInventory.units.filter((u) => plannedUnits.some((p) => p.path === u.path)),
-        baseInventory.provisional,
-      )
-    : baseInventory;
 
-  const baseStructural = observationFromStructuralInventory(effectiveBaseInventory);
-  const headObservation: SuiteBudgetObservation = {
+  const observation: SuiteBudgetObservation = {
     units: unitObservations,
     suiteMetrics: {
-      units: { kind: 'known', assurance: 'observed', value: effectiveHeadInventory.totalUnits, boundary: 'inventory-file-count' },
+      units: { kind: 'known', assurance: 'observed', value: effectiveInventory.totalUnits, boundary: 'inventory-file-count' },
       cases: { kind: 'known', assurance: 'observed', value: totalRegisteredCases, boundary: 'node-test-reporter-v1' },
-      sourceBytes: { kind: 'known', assurance: 'observed', value: effectiveHeadInventory.totalSourceBytes, boundary: 'git-blob-bytes' },
+      sourceBytes: { kind: 'known', assurance: 'observed', value: effectiveInventory.totalSourceBytes, boundary: 'git-blob-bytes' },
       spawnAttempts: { kind: 'known', assurance: enforcedZero.spawnAttempts ? 'enforced' : 'observed', value: suiteEffectSums.spawnAttempts, boundary: 'node-preload-v1' },
       workerStarts: { kind: 'known', assurance: enforcedZero.workerStarts ? 'enforced' : 'observed', value: suiteEffectSums.workerStarts, boundary: 'node-preload-v1' },
       realTimerRequests: { kind: 'known', assurance: enforcedZero.realTimerRequests ? 'enforced' : 'observed', value: suiteEffectSums.realTimerRequests, boundary: 'node-preload-v1' },
@@ -762,57 +765,8 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
       blockingWaits: { kind: 'known', assurance: enforcedZero.blockingWaits ? 'enforced' : 'observed', value: suiteEffectSums.blockingWaits, boundary: 'node-preload-v1' },
       networkAttempts: { kind: 'known', assurance: enforcedZero.networkAttempts ? 'enforced' : 'observed', value: suiteEffectSums.networkAttempts, boundary: 'node-preload-v1' },
     },
-    provisional: effectiveHeadInventory.provisional,
+    provisional: effectiveInventory.provisional,
   };
-
-  const baseWithZeroDefaults: SuiteBudgetObservation = {
-    ...baseStructural,
-    units: baseStructural.units.map((u) => ({
-      ...u,
-      metrics: {
-        ...u.metrics,
-        cases: { kind: 'known', assurance: 'observed', value: plan.budget.unit?.cases ?? 64, boundary: 'policy-cap-default' },
-        spawnAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-        workerStarts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-        realTimerRequests: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-        requestedDelayMs: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-        blockingWaits: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-        networkAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      },
-    })),
-    suiteMetrics: {
-      ...baseStructural.suiteMetrics,
-      cases: { kind: 'known', assurance: 'observed', value: plan.budget.suite?.cases ?? 65_536, boundary: 'policy-cap-default' },
-      spawnAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      workerStarts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      realTimerRequests: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      requestedDelayMs: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      blockingWaits: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      networkAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-    },
-  };
-
-  const decision = compareBudgetObservations({
-    mode: plan.mode,
-    budget: plan.budget,
-    scope: isPartialSelection ? 'affected' : 'review',
-    baseInventory: effectiveBaseInventory,
-    headInventory: effectiveHeadInventory,
-    baseObservation: baseWithZeroDefaults,
-    headObservation,
-  });
-
-  if (decision.kind === 'violation') {
-    const details = decision.findings.map((finding) => {
-      const metric = finding.ruleId.replace('test-budget/', '') as CostMetric;
-      const first = firstEffects[finding.file]?.find((e) => e.metric === metric);
-      const locLine = first?.callerLocation ? `\n  First request at ${first.callerLocation} (${first.detail})` : '';
-      return `${finding.message}${locLine}${finding.fixHint ? `\n  ${finding.fixHint}` : ''}`;
-    });
-    combinedStderr = [combinedStderr, ...details].filter(Boolean).join('\n');
-  } else if (decision.kind === 'incomplete') {
-    combinedStderr = [combinedStderr, ...decision.reasons.map((r) => `test-budget incomplete: ${r}`)].filter(Boolean).join('\n');
-  }
 
   const totalCount = totalExecutedPassed + totalFailed + totalSkipped + totalCancelled;
   const execution: TestExecutionEvidence = anyChildFailed || totalFailed > 0 || totalCancelled > 0
@@ -845,22 +799,155 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
           cancelled: 0,
         };
 
+  return {
+    inventory: effectiveInventory,
+    plannedUnits,
+    observation,
+    execution,
+    anyChildFailed,
+    streamErrors,
+    firstEffects,
+    totalCases: totalRegisteredCases,
+    stdout: artifacts.map((a) => a.stdout).join(''),
+    stderr: artifacts.map((a) => a.stderr).filter(Boolean).join('\n'),
+  };
+}
+
+export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Promise<ObservedNodeTestOutcome> {
+  const { worktreeRoot, scratchDir, executable, nodeArgs, explicitFiles, stdoutReporter, env, plan } = input;
+  const observed = await observeNodeTestTree({
+    worktreeRoot,
+    scratchDir,
+    executable,
+    nodeArgs,
+    explicitFiles,
+    stdoutReporter,
+    env,
+    mode: plan.mode,
+    budget: plan.budget,
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+  });
+
+  if (observed.plannedUnits.length === 0) {
+    const decision: BudgetDecision = {
+      kind: 'incomplete',
+      reasons: [`${plan.mode}: zero test units matched selection`],
+    };
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `test-budget incomplete: ${plan.mode}: zero test units matched selection\n`,
+      execution: { status: 'unknown', total: 0, passed: 0, failed: 0, skipped: 0, cancelled: 0 },
+      budget: {
+        mode: plan.mode,
+        adapter: 'node-test',
+        observed: true,
+        decision,
+        totalUnits: 0,
+        totalCases: 0,
+      },
+    };
+  }
+
+  let combinedStderr = observed.stderr;
+  if (observed.streamErrors.length > 0) {
+    const decision: BudgetDecision = { kind: 'incomplete', reasons: observed.streamErrors };
+    combinedStderr = [combinedStderr, ...observed.streamErrors.map((r) => `test-budget incomplete: ${r}`)].filter(Boolean).join('\n');
+    return {
+      exitCode: 1,
+      stdout: observed.stdout,
+      stderr: combinedStderr,
+      execution: { status: 'failure' },
+      budget: {
+        mode: plan.mode,
+        adapter: 'node-test',
+        observed: true,
+        decision,
+        totalUnits: observed.plannedUnits.length,
+        totalCases: observed.totalCases,
+        ...(Object.keys(observed.firstEffects).length === 0 ? {} : { firstEffects: observed.firstEffects }),
+      },
+    };
+  }
+
+  const fullHeadInventory = await collectWorkingTreeTestInventory(worktreeRoot);
+  const rawBaseInventory = plan.baseSha !== undefined
+    ? await collectRevisionTestInventory(worktreeRoot, plan.baseSha).catch(() => fullHeadInventory)
+    : fullHeadInventory;
+  const isPartialSelection = explicitFiles.length > 0 && observed.plannedUnits.length < fullHeadInventory.totalUnits;
+  const effectiveBaseInventory = isPartialSelection
+    ? buildTestInventorySnapshot(
+        rawBaseInventory.units.filter((u) => observed.plannedUnits.some((p) => p.path === u.path)),
+        rawBaseInventory.provisional,
+      )
+    : rawBaseInventory;
+
+  const baseStructural = observationFromStructuralInventory(effectiveBaseInventory);
+  const baseWithZeroDefaults: SuiteBudgetObservation = {
+    ...baseStructural,
+    units: baseStructural.units.map((u) => ({
+      ...u,
+      metrics: {
+        ...u.metrics,
+        cases: { kind: 'known', assurance: 'observed', value: plan.budget.unit?.cases ?? 64, boundary: 'policy-cap-default' },
+        spawnAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+        workerStarts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+        realTimerRequests: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+        requestedDelayMs: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+        blockingWaits: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+        networkAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+      },
+    })),
+    suiteMetrics: {
+      ...baseStructural.suiteMetrics,
+      cases: { kind: 'known', assurance: 'observed', value: plan.budget.suite?.cases ?? 65_536, boundary: 'policy-cap-default' },
+      spawnAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+      workerStarts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+      realTimerRequests: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+      requestedDelayMs: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+      blockingWaits: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+      networkAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+    },
+  };
+
+  const decision = compareBudgetObservations({
+    mode: plan.mode,
+    budget: plan.budget,
+    scope: isPartialSelection ? 'affected' : 'review',
+    baseInventory: effectiveBaseInventory,
+    headInventory: observed.inventory,
+    baseObservation: baseWithZeroDefaults,
+    headObservation: observed.observation,
+  });
+
+  if (decision.kind === 'violation') {
+    const details = decision.findings.map((finding) => {
+      const metric = finding.ruleId.replace('test-budget/', '') as CostMetric;
+      const first = observed.firstEffects[finding.file]?.find((e) => e.metric === metric);
+      const locLine = first?.callerLocation ? `\n  First request at ${first.callerLocation} (${first.detail})` : '';
+      return `${finding.message}${locLine}${finding.fixHint ? `\n  ${finding.fixHint}` : ''}`;
+    });
+    combinedStderr = [combinedStderr, ...details].filter(Boolean).join('\n');
+  } else if (decision.kind === 'incomplete') {
+    combinedStderr = [combinedStderr, ...decision.reasons.map((r) => `test-budget incomplete: ${r}`)].filter(Boolean).join('\n');
+  }
+
   const budgetFailed = decision.kind !== 'pass';
-  const finalExitCode = anyChildFailed || budgetFailed ? 1 : 0;
+  const finalExitCode = observed.anyChildFailed || budgetFailed ? 1 : 0;
 
   return {
     exitCode: finalExitCode,
-    stdout: combinedStdout,
+    stdout: observed.stdout,
     stderr: combinedStderr,
-    execution,
+    execution: observed.execution,
     budget: {
       mode: plan.mode,
       adapter: 'node-test',
       observed: true,
       decision,
-      totalUnits: plannedUnits.length,
-      totalCases: totalRegisteredCases,
-      ...(Object.keys(firstEffects).length === 0 ? {} : { firstEffects }),
+      totalUnits: observed.plannedUnits.length,
+      totalCases: observed.totalCases,
+      ...(Object.keys(observed.firstEffects).length === 0 ? {} : { firstEffects: observed.firstEffects }),
     },
   };
 }

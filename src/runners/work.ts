@@ -524,6 +524,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     ...(report.modelWarnings !== undefined && report.modelWarnings.length > 0 ? { modelWarnings: report.modelWarnings } : {}),
     ...(testResult === undefined ? {} : { testMode: options.testModeName ?? testResult.mode }),
     ...(testResult?.execution === undefined ? {} : { testExecution: testResult.execution }),
+    ...(testResult?.budget?.decision.kind === 'pass' ? { testBudgetDigest: testResult.budget.decision.evidenceDigest } : {}),
     ...(reproResult === undefined || recordedRepro === undefined
       ? {}
       : {

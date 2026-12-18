@@ -914,6 +914,7 @@ function isVerdict(value: unknown): value is VerdictRecord {
     && [value.prRef, value.headSha, value.baseSha, value.patchId, value.ownerId, value.verifierId,
       value.summary, value.gateSummary, value.recordedAt].every(isString)
     && [value.deltaFingerprint, value.policyHash, value.runId, value.receiptDigest, value.signature].every(isOptionalString)
+    && (value.testBudgetDigest === undefined || (isString(value.testBudgetDigest) && /^[0-9a-f]{64}$/.test(value.testBudgetDigest)))
     && isDecision(value.decision)
     && Array.isArray(value.liveEvidence) && value.liveEvidence.every(isString)
     && Array.isArray(value.gateLoosening) && value.gateLoosening.every(isFinding)
@@ -1031,12 +1032,13 @@ type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
 
 export function computeVerdictReceiptDigest({
   prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
-  decision, summary, liveEvidence, gateSummary, gateLoosening, exception,
+  decision, summary, liveEvidence, gateSummary, gateLoosening, exception, testBudgetDigest,
 }: VerdictInput): string {
   return computeConfigHash({
     prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
     decision, summary, liveEvidence, gateSummary, gateLoosening,
     ...(exception === undefined ? {} : { exception }),
+    ...(testBudgetDigest === undefined ? {} : { testBudgetDigest }),
   });
 }
 
