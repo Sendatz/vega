@@ -9,6 +9,7 @@ import { formatAgentFixFeedback } from '../core/agent-fix-feedback.js';
 import { buildHarnessCommand, isAgentEffort, isAgentHarness, routeJobs } from '../core/agent-router.js';
 import type { AgentJobSpec, AgentRoutingConfig, AgentTarget, HarnessCommandSpec, RoutingOverrides } from '../core/agent-router.js';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
+import { hasExercisingCheck } from '../core/check-evidence.js';
 import { resolveRepoExtensions, type ExtensionsConfig } from '../core/extensions.js';
 import {
   execGit, gitWorktreeRoot, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryCommitAllLooseSync,
@@ -20,6 +21,7 @@ import { acquireLock, releaseLock } from '../core/lock.js';
 import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
 import type { TrailEntry } from '../core/outcome-trail.js';
 import { matchesPolicyPattern } from '../core/policy-pack.js';
+import { isDocumentationOnly } from '../core/risk-policy.js';
 import { evaluateTaskScope } from '../core/scope-budget.js';
 import { ambientEnv } from '../core/signing-env.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
@@ -945,6 +947,16 @@ export async function runMissionGate(options: MissionGateOptions): Promise<Missi
     const treeSha = await missionTreeSha(job.worktreePath, directory);
     if (treeSha !== initialTree) checks.push({ id: 'worktree-integrity', status: 'fail', summary: 'The worktree changed during the gate.' });
     const diff = await missionDiff(job, treeSha);
+    const primaryCheck = checks[0];
+    if (!job.gateCommands.some((command) => command.kind === 'test')
+      && primaryCheck?.id === 'check' && primaryCheck.status === 'pass'
+      && !hasExercisingCheck(primaryCheck.results ?? [], isDocumentationOnly(diff.changedFiles))) {
+      checks[0] = {
+        ...primaryCheck,
+        status: 'fail',
+        summary: 'A successful mission check requires a passing exercise check, or a valid static check for documentation-only changes.',
+      };
+    }
     const outcome: MissionGateOutcome = {
       runId: run.runId, jobId: job.jobId, status: checks.every(({ status }) => status === 'pass') ? 'pass' : 'fail', checks, diff, treeSha,
     };

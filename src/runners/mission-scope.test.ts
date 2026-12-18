@@ -85,7 +85,10 @@ async function mission(t: TestContext, { jobIds = ['fix'], base = [], prepare, b
   const report = await runMission({
     repoRoot, cacheRoot: join(directory, 'cache'), routing, maxFixRounds: 0, scopeBudget: budget,
     jobs: jobIds.map((id) => ({ id, role: 'implement' })),
-    gateVerifier: async () => ({ passed: true }),
+    gateVerifier: async () => ({ passed: true, checks: [{
+      tool: 'node-test', mode: 'diff-files', status: 'pass', durationMs: 1,
+      blocking: [], suppressedBaselineCount: 0, command: 'node --test', execution: 'success',
+    }] }),
     executor: async ({ stdin, cwd }) => {
       const [, stage, jobId = ''] = /^(Implement|Independently review) job (\S+)/.exec(stdin ?? '') ?? [];
       if (stage === 'Implement') await build(cwd, jobId);
