@@ -453,6 +453,58 @@ function isSafeTsconfigChange(before: Record<string, unknown>, after: Record<str
 
 const packFields = ['packs', 'selectedPacks', 'extends'];
 const presetStrength = ['off', 'standard', 'strict'];
+const assuranceStrength = ['observed', 'enforced'];
+
+function testBudgetLoosening(before: unknown, after: unknown): string[] {
+  if (!isObject(before)) return [];
+  if (!isObject(after)) return ['Removed testBudget'];
+  const details: string[] = [];
+  if (before.enforce === 'locked' && after.enforce !== 'locked') {
+    details.push(`Weakened testBudget.enforce: locked to ${isString(after.enforce) ? after.enforce : 'default'}`);
+  }
+  const oldModes = isObject(before.modes) ? before.modes : {};
+  const newModes = isObject(after.modes) ? after.modes : {};
+  for (const [modeName, rawOldMode] of Object.entries(oldModes)) {
+    if (!Object.hasOwn(newModes, modeName) || !isObject(newModes[modeName])) {
+      details.push(`Removed testBudget.modes.${modeName}`);
+      continue;
+    }
+    if (!isObject(rawOldMode)) continue;
+    const oldMode = rawOldMode;
+    const newMode = newModes[modeName];
+    if (isString(oldMode.adapter) && oldMode.adapter !== 'auto' && oldMode.adapter !== newMode.adapter) {
+      details.push(`Modified testBudget.modes.${modeName}.adapter`);
+    }
+    if (oldMode.existingCases === 'nonincreasing' && newMode.existingCases !== 'nonincreasing') {
+      details.push(`Weakened testBudget.modes.${modeName}.existingCases`);
+    }
+    const oldReq = isObject(oldMode.require) ? oldMode.require : {};
+    const newReq = isObject(newMode.require) ? newMode.require : {};
+    for (const [metric, prevAssurance] of Object.entries(oldReq)) {
+      if (!isString(prevAssurance)) continue;
+      const nextAssurance = newReq[metric];
+      if (!isString(nextAssurance)) {
+        details.push(`Removed testBudget.modes.${modeName}.require.${metric}`);
+      } else if (assuranceStrength.indexOf(prevAssurance) > assuranceStrength.indexOf(nextAssurance)) {
+        details.push(`Weakened testBudget.modes.${modeName}.require.${metric}: ${prevAssurance} to ${nextAssurance}`);
+      }
+    }
+    for (const bucket of ['unit', 'suite'] as const) {
+      const oldLimits = isObject(oldMode[bucket]) ? oldMode[bucket] : {};
+      const newLimits = isObject(newMode[bucket]) ? newMode[bucket] : {};
+      for (const [metric, prevLimit] of Object.entries(oldLimits)) {
+        if (typeof prevLimit !== 'number') continue;
+        const nextLimit = newLimits[metric];
+        if (typeof nextLimit !== 'number') {
+          details.push(`Removed testBudget.modes.${modeName}.${bucket}.${metric}`);
+        } else if (nextLimit > prevLimit) {
+          details.push(`Raised testBudget.modes.${modeName}.${bucket}.${metric}: ${prevLimit} to ${nextLimit}`);
+        }
+      }
+    }
+  }
+  return details;
+}
 
 function namedChecks(value: unknown): Map<string, string> {
   const checks = new Map<string, string>();
@@ -481,6 +533,7 @@ function policyConfigLoosening(before: Record<string, unknown>, after: Record<st
     && presetStrength.indexOf(before.policyPreset) > presetStrength.indexOf(after.policyPreset)) {
     details.push(`Weakened policyPreset: ${before.policyPreset} to ${after.policyPreset}`);
   }
+  details.push(...testBudgetLoosening(before.testBudget, after.testBudget));
   return details;
 }
 
