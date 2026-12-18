@@ -5,7 +5,9 @@ import test from 'node:test';
 import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 import type { DispatchState } from './core/dispatch-state.js';
 import { defaultDispatchPath } from './core/dispatch-store.js';
+import type { NoticeState } from './core/notice-state.js';
 import type { NextRoundPlan } from './core/next-plan.js';
+import type { PrWatchTarget } from './core/pr-watch-plan.js';
 import type { RoundSnapshot } from './core/round-snapshot.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import type { RankedReady, RoundLedger } from './core/work-round.js';
@@ -41,10 +43,10 @@ function parseSuccess<T>(result: CliResult): T {
   return JSON.parse(result.stdout) as T;
 }
 
-function candidateFor(item: WorkItem): RankedReady {
+function candidateFor(item: WorkItem, priority: number): RankedReady {
   return {
     id: item.id,
-    priority: 1,
+    priority,
     queuedAt: 1,
     dependsOn: [],
     ownedPaths: [`planning/${item.id}.ts`],
@@ -115,12 +117,21 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   assert.ok(firstItem);
   assert.ok(secondItem);
   const tasks = [firstItem, secondItem];
-  const candidates = tasks.map(candidateFor);
+  const candidates = tasks.map((item, index) => candidateFor(item, index + 1));
 
   const initialRead = parseSuccess<DispatchRead>(await invokeTask(fx, ['task', 'dispatch', '--json']));
   assert.equal(initialRead.state, null);
   const repo = initialRead.repo;
-  const initialPlan = parseSuccess<NextRoundPlan>(await invokePlan(fx, roundSnapshot(repo, 1, 1, candidates, [])));
+  const readyHead = fx.git(firstItem.binding.worktreeRoot, 'rev-parse', 'HEAD');
+  const waitingHead = fx.git(secondItem.binding.worktreeRoot, 'rev-parse', 'HEAD');
+  const pr41: PrWatchTarget = { repo, pr: 41, head: readyHead, mergeSha: null };
+  const pr42: PrWatchTarget = { repo, pr: 42, head: waitingHead, mergeSha: null };
+  const passedNotice: NoticeState = { target: `${repo}#41`, sha: readyHead, attempt: 2, decision: 'passed' };
+  const staleNotice: NoticeState = { ...passedNotice, attempt: 1, decision: 'failed' };
+  const initialPlan = parseSuccess<NextRoundPlan>(await invokePlan(fx, {
+    ...roundSnapshot(repo, 1, 1, candidates, []),
+    watch: { previous: { entries: [], settled: [] }, targets: [pr41], reads: [] },
+  }));
   assert.equal(initialPlan.status, 'ready');
   assert.equal(initialPlan.work.ready.length, 2);
   assert.deepEqual(new Set(initialPlan.work.ready.map(({ id }) => id)), new Set(tasks.map(({ id }) => id)));
@@ -134,8 +145,15 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   const waitingTask = tasks.find(({ id }) => id === noSlotDecision.id);
   assert.ok(readyTask);
   assert.ok(waitingTask);
+  assert.equal(readyTask.id, firstItem.id);
+  assert.equal(waitingTask.id, secondItem.id);
+  const initialPr41 = { ...pr41, attempt: 0, nextCheckAt: 100, reason: 'new' as const };
+  const initialPr41Output = initialPlan.watch.snapshot.entries.find(({ pr }) => pr === 41);
+  assert.ok(initialPr41Output);
+  assert.deepEqual(initialPr41Output, initialPr41);
+  assert.deepEqual(initialPlan.watch.snapshot.entries, [initialPr41]);
+  assert.deepEqual(initialPlan.watch.due, [initialPr41]);
 
-  const readyHead = fx.git(readyTask.binding.worktreeRoot, 'rev-parse', 'HEAD');
   const worktreeRoots = [fx.repo, readyTask.binding.worktreeRoot, waitingTask.binding.worktreeRoot];
   const statusesBefore = worktreeRoots.map((root) => fx.git(root, 'status', '--porcelain', '--untracked-files=all'));
   const headsBefore = worktreeRoots.map((root) => fx.git(root, 'rev-parse', 'HEAD'));
@@ -216,10 +234,32 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   })));
   assert.equal(hostStartCount(hostLog), 1);
 
-  const runningPlan = parseSuccess<NextRoundPlan>(await invokePlan(fx, roundSnapshot(repo, generation, 2, candidates, [ledgerFor(readyTask, 'running')])));
+  const runningPlan = parseSuccess<NextRoundPlan>(await invokePlan(fx, {
+    ...roundSnapshot(repo, generation, 2, candidates, [ledgerFor(readyTask, 'running')]),
+    watch: {
+      previous: initialPlan.watch.snapshot,
+      targets: [pr41, pr42],
+      reads: [{ ...pr41, result: 'pending' as const, attempt: initialPr41Output.attempt }],
+    },
+    notices: { observed: [passedNotice], delivered: initialPlan.notices.delivered },
+  }));
   assert.equal(runningPlan.work.ready.find(({ id }) => id === readyTask.id)?.reason, 'registered');
   assert.equal(runningPlan.work.ready.find(({ id }) => id === waitingTask.id)?.reason, 'no-slot');
   assert.equal(runningPlan.work.first, null);
+  const waitingPr41 = { ...pr41, attempt: 1, nextCheckAt: 110, reason: 'waiting' as const };
+  const newPr42 = { ...pr42, attempt: 0, nextCheckAt: 100, reason: 'new' as const };
+  assert.equal(runningPlan.status, 'inspect');
+  assert.ok(runningPlan.now < waitingPr41.nextCheckAt);
+  const runningPr41Output = runningPlan.watch.snapshot.entries.find(({ pr }) => pr === 41);
+  const runningPr42Output = runningPlan.watch.snapshot.entries.find(({ pr }) => pr === 42);
+  assert.ok(runningPr41Output);
+  assert.ok(runningPr42Output);
+  assert.deepEqual(runningPr41Output, waitingPr41);
+  assert.deepEqual(runningPr42Output, newPr42);
+  assert.deepEqual(runningPlan.watch.snapshot.entries, [waitingPr41, newPr42]);
+  assert.deepEqual(runningPlan.watch.due, [runningPr42Output]);
+  assert.deepEqual(runningPlan.notices.notify, [passedNotice]);
+  assert.deepEqual(runningPlan.notices.delivered, [{ ...passedNotice, receipt: 'unconfirmed' }]);
 
   const receiptEntry = readHostEntries(hostLog).find((entry) => entry.action === 'receipt' && entry.requestId === requestId);
   assert.ok(receiptEntry);
@@ -228,11 +268,24 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   const completed = await succeeded(action('complete', { requestId, receipt: receiptEntry.receipt }), true);
   assert.equal(completed.state.requests.find((request) => request.requestId === requestId)?.status, 'completed');
 
-  const releasedPlan = parseSuccess<NextRoundPlan>(await invokePlan(fx, roundSnapshot(repo, generation, 3, candidates, [ledgerFor(readyTask, 'done')])));
+  const releasedPlan = parseSuccess<NextRoundPlan>(await invokePlan(fx, {
+    ...roundSnapshot(repo, generation, 3, candidates, [ledgerFor(readyTask, 'done')]),
+    watch: {
+      previous: runningPlan.watch.snapshot,
+      targets: [pr41, pr42],
+      reads: [{ ...pr42, result: 'pending' as const, attempt: runningPr42Output.attempt }],
+    },
+    notices: { observed: [passedNotice, staleNotice], delivered: runningPlan.notices.delivered },
+  }));
   assert.equal(releasedPlan.work.ready.find(({ id }) => id === readyTask.id)?.reason, 'registered');
   assert.equal(releasedPlan.work.ready.find(({ id }) => id === waitingTask.id)?.reason, 'ready');
   assert.deepEqual(releasedPlan.work.first, { id: waitingTask.id, stage: 'implement' });
   assert.equal(releasedPlan.status, 'ready');
+  const waitingPr42 = { ...pr42, attempt: 1, nextCheckAt: 110, reason: 'waiting' as const };
+  assert.deepEqual(releasedPlan.watch.snapshot.entries, [waitingPr41, waitingPr42]);
+  assert.deepEqual(releasedPlan.notices.notify, []);
+  assert.deepEqual(releasedPlan.notices.delivered, runningPlan.notices.delivered);
+  assert.deepEqual(releasedPlan.notices.delivered, [{ ...passedNotice, receipt: 'unconfirmed' }]);
   assert.deepEqual(readHostEntries(hostLog).map((entry) => entry.action), ['start', 'receipt']);
   assert.equal(hostStartCount(hostLog), 1);
 
