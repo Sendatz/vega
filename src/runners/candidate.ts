@@ -31,6 +31,7 @@ export interface CandidateInput {
 interface Source {
   readonly forbiddenRoots: readonly string[];
   readonly objects: string;
+  readonly objectsChain: readonly string[];
   readonly shallow: string;
   readonly objectFormat: string;
   readonly headContainsTrunk: boolean;
@@ -100,16 +101,16 @@ export async function localCommit(repoRoot: string, sha: string, parent: '' | '^
   if (!fullOid.test(sha)) return undefined;
   if (sha.length === 40 && isSystemGitCandidateActive()) {
     const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
-    if (fastMeta !== undefined && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined) {
-      const raw = tryInflateLooseSha1([fastMeta.objects], sha);
+    if (fastMeta !== undefined && fastMeta.objectFormat === 'sha1' && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined) {
+      const raw = tryInflateLooseSha1(fastMeta.objectsChain, sha);
       if (raw !== undefined) {
         if (raw.subarray(0, 7).toString('latin1') !== 'commit ') return undefined;
-        const info = tryReadLooseSha1CommitInfo([fastMeta.objects], sha);
+        const info = tryReadLooseSha1CommitInfo(fastMeta.objectsChain, sha);
         if (info !== undefined) {
           if (parent === '') return sha;
           const firstParent = info.parents[0];
           if (firstParent === undefined) return undefined;
-          if (hasLooseSha1Commit(fastMeta.objects, firstParent)) return firstParent;
+          if (tryReadLooseSha1CommitInfo(fastMeta.objectsChain, firstParent) !== undefined) return firstParent;
           if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) return undefined;
         }
       } else if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) {
@@ -144,7 +145,9 @@ export async function matchesMergeGroup(input: {
     if (await localCommit(repoRoot, groupSha, '^1') !== trunkSha) return false;
     if (groupSha.length === 40) {
       const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
-      const fastInfo = fastMeta === undefined ? undefined : tryReadLooseSha1CommitInfo([fastMeta.objects], groupSha);
+      const fastInfo = fastMeta !== undefined && fastMeta.objectFormat === 'sha1'
+        ? tryReadLooseSha1CommitInfo(fastMeta.objectsChain, groupSha)
+        : undefined;
       if (fastInfo !== undefined) return fastInfo.tree === candidateTreeSha;
     }
     const tree = await git(repoRoot, sourceEnvironment(), [
@@ -225,8 +228,56 @@ function tryIsLooseSha1Ancestor(
   return false;
 }
 
-function hasLooseSha1Commit(objectsDir: string, sha: string): boolean {
-  return tryReadLooseSha1CommitInfo([objectsDir], sha) !== undefined;
+const candidateAltEscapes: Readonly<Record<string, string>> = {
+  a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\',
+};
+
+function decodeQuotedAlternate(line: string): string | undefined {
+  if (!line.startsWith('"') || !line.endsWith('"')) return undefined;
+  return line.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\(.)/g, (escape: string, character?: string) => {
+    if (character !== undefined) return candidateAltEscapes[character] ?? escape;
+    const bytes = [...escape.matchAll(/\\([0-7]{3})/g)].map(([, octal]) => Number.parseInt(octal ?? '', 8));
+    return Buffer.from(bytes).toString('utf8');
+  });
+}
+
+function resolveCandidateObjectsChain(primaryObjects: string): readonly string[] | undefined {
+  if (statSync(join(primaryObjects, 'info', 'alternates'), { throwIfNoEntry: false }) === undefined) {
+    return [primaryObjects];
+  }
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  const visit = (objDir: string, depth: number): boolean => {
+    if (depth > 5 || dirs.length >= 8) return false;
+    let canonical: string;
+    try {
+      canonical = realpathSync(objDir);
+    } catch {
+      return false;
+    }
+    if (seen.has(canonical)) return true;
+    seen.add(canonical);
+    dirs.push(canonical);
+    const altPath = join(canonical, 'info', 'alternates');
+    if (statSync(altPath, { throwIfNoEntry: false }) === undefined) return true;
+    let rawAlt: string;
+    try {
+      rawAlt = readFileSync(altPath, 'utf8');
+    } catch {
+      return false;
+    }
+    for (const rawLine of rawAlt.split('\n')) {
+      const line = !rawLine.startsWith('"') && rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line === '' || line.startsWith('#')) continue;
+      const decoded = line.startsWith('"') ? decodeQuotedAlternate(line) : line;
+      if (decoded === undefined) return false;
+      const resolved = resolve(canonical, decoded);
+      if (!statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) return false;
+      if (!visit(resolved, depth + 1)) return false;
+    }
+    return true;
+  };
+  return visit(primaryObjects, 0) ? dirs : undefined;
 }
 
 function hasUnsafeCandidateConfigEnv(): boolean {
@@ -247,6 +298,7 @@ function hasUnsafeCandidateConfigEnv(): boolean {
 async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
   readonly commonDir: string;
   readonly objects: string;
+  readonly objectsChain: readonly string[];
   readonly shallow: string;
   readonly objectFormat: string;
   readonly forbiddenRoots: readonly string[];
@@ -282,10 +334,17 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
   if (gitDir === undefined || commonDir === undefined) return undefined;
   const objectsPath = join(commonDir, 'objects');
   if (!statSync(objectsPath, { throwIfNoEntry: false })?.isDirectory()) return undefined;
-  if (statSync(join(objectsPath, 'info', 'alternates'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const canonicalObjects = await realpath(objectsPath).catch(() => undefined);
+  if (canonicalObjects === undefined) return undefined;
+  const objectsChain = resolveCandidateObjectsChain(canonicalObjects);
+  if (objectsChain === undefined) return undefined;
   const cfg = await readFile(join(commonDir, 'config'), 'utf8').catch(() => undefined);
-  if (cfg === undefined || /\[(?:include|includeIf)\b/i.test(cfg) || /^\s*worktree(?:config)?\s*=/im.test(cfg)
-    || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(cfg)) return undefined;
+  if (cfg === undefined || /\[(?:include|includeIf)\b/i.test(cfg) || /^\s*worktree(?:config)?\s*=/im.test(cfg)) {
+    return undefined;
+  }
+  const fmtMatch = /^\s*objectformat\s*=\s*(\S+)\s*$/im.exec(cfg);
+  const objectFormat = fmtMatch?.[1]?.toLowerCase() ?? 'sha1';
+  if (objectFormat !== 'sha1' && objectFormat !== 'sha256') return undefined;
   if (isBare ? !/^\s*bare\s*=\s*true\s*$/im.test(cfg) : /^\s*bare\s*=\s*true\s*$/im.test(cfg)) return undefined;
   const worktrees: string[] = [];
   if (isBare) {
@@ -310,16 +369,21 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
       worktrees.push(basename(resolved) === '.git' ? dirname(resolved) : resolved);
     }
   }
-  const packDir = join(objectsPath, 'pack');
   let hasPackFiles = false;
-  try {
-    hasPackFiles = readdirSync(packDir).some((name) => name.endsWith('.pack'));
-  } catch {}
+  for (const dir of objectsChain) {
+    try {
+      if (readdirSync(join(dir, 'pack')).some((name) => name.endsWith('.pack'))) {
+        hasPackFiles = true;
+        break;
+      }
+    } catch {}
+  }
   return {
     commonDir,
-    objects: await realpath(objectsPath),
+    objects: canonicalObjects,
+    objectsChain,
     shallow: join(commonDir, 'shallow'),
-    objectFormat: 'sha1',
+    objectFormat,
     forbiddenRoots: isBare ? [commonDir, ...worktrees] : [commonDir, ...worktrees, repoRoot],
     hasPackFiles,
     hasPromisor: /^\s*promisor\s*=\s*true\s*$/im.test(cfg),
@@ -334,18 +398,18 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
     if (!fullOid.test(sha)) throw new Error(`Expected a full lowercase commit ID: ${sha}`);
   }
   const fastMeta = await resolveCandidateSourceMetadata(input.repoRoot);
-  const canFastVerify = fastMeta !== undefined;
-  const canFastAncestry = fastMeta !== undefined
+  const canFastVerify = fastMeta !== undefined && fastMeta.objectFormat === 'sha1';
+  const canFastAncestry = canFastVerify
     && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined;
   for (const sha of new Set([baseSha, headSha, trunkSha])) {
-    if (canFastVerify && hasLooseSha1Commit(fastMeta.objects, sha)) continue;
+    if (canFastVerify && tryReadLooseSha1CommitInfo(fastMeta.objectsChain, sha) !== undefined) continue;
     const commit = await read('rev-parse', '--verify', '--end-of-options', `${sha}^{commit}`).catch(() => undefined);
     if (commit !== sha) throw new Error(`Not a commit in the target repository: ${sha}`);
   }
   let baseIsAncestorOfHead = baseSha === headSha;
   for (const tip of new Set([headSha, trunkSha])) {
     if (tip === baseSha) continue;
-    const fastAnc = canFastAncestry ? tryIsLooseSha1Ancestor([fastMeta.objects], baseSha, tip) : undefined;
+    const fastAnc = canFastAncestry ? tryIsLooseSha1Ancestor(fastMeta.objectsChain, baseSha, tip) : undefined;
     if (fastAnc === false || (fastAnc !== true && !(await isAncestor(input.repoRoot, env, baseSha, tip)))) {
       throw new Error(`Base ${baseSha} is not an ancestor of ${tip}`);
     }
@@ -356,6 +420,7 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
     return {
       forbiddenRoots: fastMeta.forbiddenRoots,
       objects: fastMeta.objects,
+      objectsChain: fastMeta.objectsChain,
       shallow: fastMeta.shallow,
       objectFormat: fastMeta.objectFormat,
       headContainsTrunk,
@@ -366,9 +431,11 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
   const worktrees = (await read('worktree', 'list', '--porcelain', '-z'))
     .split('\0').filter((field) => field.startsWith('worktree ')).map((field) => field.slice('worktree '.length));
   const checkoutRoot = await read('rev-parse', '--show-toplevel').catch(() => undefined);
+  const resolvedObjects = await realpath(await gitPath('objects'));
   return {
     forbiddenRoots: [commonDir, ...worktrees, ...(checkoutRoot === undefined ? [] : [checkoutRoot])],
-    objects: await realpath(await gitPath('objects')),
+    objects: resolvedObjects,
+    objectsChain: resolveCandidateObjectsChain(resolvedObjects) ?? [resolvedObjects],
     shallow: await gitPath('shallow'),
     objectFormat: await read('rev-parse', '--show-object-format'),
     headContainsTrunk,
@@ -543,7 +610,7 @@ function tryDiffLooseTrees(
 
 async function merge(directory: string, trunkSha: string, headSha: string, source: Source): Promise<string> {
   if (trunkSha === headSha || source.headContainsTrunk) return headSha;
-  const objectsDirs = [join(directory, '.git', 'objects'), source.objects];
+  const objectsDirs = [join(directory, '.git', 'objects'), ...source.objectsChain];
   const canFastAnc = source.objectFormat === 'sha1' && statSync(source.shallow, { throwIfNoEntry: false }) === undefined;
   const fastTrunkInHead = canFastAnc ? tryIsLooseSha1Ancestor(objectsDirs, trunkSha, headSha) : undefined;
   if (fastTrunkInHead === true) return headSha;
@@ -836,7 +903,7 @@ async function snapshot(directory: string, input: CandidateInput, source: Source
   const run = (...args: string[]): Promise<string> => git(directory, env, args);
   const { baseSha, headSha, trunkSha } = input;
   const candidateSha = await merge(directory, trunkSha, headSha, source);
-  const objectsDirs = [join(directory, '.git', 'objects'), source.objects];
+  const objectsDirs = [join(directory, '.git', 'objects'), ...source.objectsChain];
   const candidateTreeSha = (source.objectFormat === 'sha1' ? tryReadLooseSha1CommitInfo(objectsDirs, candidateSha)?.tree : undefined)
     ?? (await run('rev-parse', `${candidateSha}^{tree}`)).trim();
   await writeFile(join(directory, '.git', 'HEAD'), `${candidateSha}\n`);
