@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
@@ -86,6 +86,7 @@ import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './
 import type { ReadinessExecutable, ReadinessPack } from './core/readiness.js';
 import { formatAgentFixFeedback, repeatedReviewAdvice } from './core/agent-fix-feedback.js';
 import { resolveEffectiveModeBudgets, runStructuralTestBudgetGate } from './core/test-budget.js';
+import { selectAffectedTestUnits } from './core/test-impact.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
@@ -132,7 +133,7 @@ import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
 import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
-  RatchetedCheckResult, RawCheckOutput, StackId, TestBudgetReadinessSummary, TestRunMode, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
+  RatchetedCheckResult, RawCheckOutput, StackId, TestBudgetReadinessSummary, TestImpactSelection, TestRunMode, TestRunResult, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
 export function cliVersion(): string {
@@ -307,8 +308,8 @@ const commands = {
     primary: true,
   },
   test: {
-    usage: '--mode <name> [--isolated] [--file <file>] [--dry-run]',
-    options: { mode: option, isolated: flag, file: option, 'dry-run': flag },
+    usage: '--mode <name> [--isolated] [--file <file> | --affected [--base <ref>]] [--dry-run]',
+    options: { mode: option, isolated: flag, file: option, affected: flag, base: option, 'dry-run': flag },
     summary: 'Run a configured test suite.',
     group: 'checks',
   },
@@ -5647,6 +5648,8 @@ function cacheFor(args: Invocation, repo: Pick<Repository, 'root' | 'stack'>) {
 
 async function executeTestMode(args: Invocation, repo: Repository, mode: TestRunMode, settings: {
   readonly file?: string;
+  readonly files?: readonly string[];
+  readonly impact?: TestImpactSelection;
   readonly isolated?: boolean;
   readonly dryRun?: boolean;
   readonly requireConfigured?: boolean;
@@ -5656,14 +5659,14 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
   readonly nativeLimits?: typeof MISSION_PROCESS_LIMITS;
 } = {}) {
   const resolved = settings.resolved ?? await resolvePolicy(args, repo);
-  const { file, isolated = false, dryRun = false } = settings;
+  const { file, files, impact, isolated = false, dryRun = false } = settings;
   const cacheRoot = resolveCacheRoot(args.env);
   const packageManager = detectPackageManager(repo.root);
   const configuredModeBudget = resolved.policy.testBudget !== undefined
     ? resolveEffectiveModeBudgets(resolved.policy, resolved.policy.policyPreset)[mode]
     : undefined;
   const budgetBaseSha = configuredModeBudget !== undefined && !dryRun
-    ? await resolveCommit(repo.root, 'HEAD').catch(() => undefined)
+    ? (impact?.baseSha ?? await resolveCommit(repo.root, 'HEAD').catch(() => undefined))
     : undefined;
   const budgetPlan = configuredModeBudget === undefined
     ? undefined
@@ -5672,16 +5675,73 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
         budget: configuredModeBudget,
         explicit: true,
         ...(budgetBaseSha === undefined ? {} : { baseSha: budgetBaseSha }),
+        ...(impact === undefined ? {} : { scopeOverride: 'affected' as const }),
       };
   const options = {
     worktreeRoot: repo.root, mode, cacheRoot, isolated,
     env: settings.nativeEnvironment ?? args.env,
     ...(file === undefined ? {} : { file }),
+    ...(files === undefined ? {} : { files }),
+    ...(impact === undefined ? {} : { impact }),
     ...(packageManager === undefined ? {} : { packageManager }),
     ...(budgetPlan === undefined ? {} : { budgetPlan }),
   };
   const tests = resolved.policy.tests;
   const spec = Object.hasOwn(tests, mode) ? tests[mode] : undefined;
+  if (impact !== undefined && impact.selectedUnits.length === 0) {
+    if (spec !== undefined) {
+      const originTrust = executableOriginTrust(spec.origin, repo, resolved, settings.sourceRoot);
+      if (!originTrust.trusted) {
+        return runGenericTest({
+          ...options, spec, dryRun, trustStatus: 'untrusted', trustFix: originTrust.fix,
+          ...(spec.origin.packDir === undefined ? {} : { packDir: spec.origin.packDir }),
+        });
+      }
+    } else {
+      if (isolated) throw new Error(`No isolated command for mode "${mode}". Define tests.${mode}.isolatedCommand in a Policy Pack or .svega.json.`);
+      if (settings.requireConfigured || mode !== 'unit' || (!jsStacks.has(repo.stack) && packageManager === undefined)) {
+        throw new Error(`No test command for mode "${mode}". Define tests.${mode} in a Policy Pack or .svega.json.`);
+      }
+    }
+    const zeroDigest = createHash('sha256')
+      .update(JSON.stringify({ version: 1, mode, scope: 'affected', baseSha: impact.baseSha, units: [] }))
+      .digest('hex');
+    return {
+      tool: (spec === undefined ? 'node-test' : 'generic-test') as TestRunResult['tool'],
+      mode,
+      command: `svega test --mode ${mode} --affected (0 affected units)`,
+      status: 'pass' as const,
+      exitCode: 0,
+      durationMs: 0,
+      stdout: dryRun ? '' : 'No affected test units to run.\n',
+      stderr: '',
+      scrubbedEnvKeys: [],
+      execution: {
+        status: dryRun ? ('not-run' as const) : ('skipped' as const),
+        total: 0,
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        cancelled: 0,
+      },
+      impact,
+      ...(configuredModeBudget !== undefined && !dryRun ? {
+        budget: {
+          mode,
+          adapter: configuredModeBudget.adapter ?? 'auto',
+          observed: true,
+          totalUnits: 0,
+          totalCases: 0,
+          decision: {
+            kind: 'pass' as const,
+            scope: 'affected' as const,
+            coverage: 'structural-only' as const,
+            evidenceDigest: zeroDigest,
+          },
+        },
+      } : {}),
+    };
+  }
   if (spec !== undefined) {
     const { origin } = spec;
     const originTrust = executableOriginTrust(origin, repo, resolved, settings.sourceRoot);
@@ -5699,7 +5759,10 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
   }
   if (dryRun) {
     const command = await previewTsJsTestCommand(options);
-    return { mode, command, status: 'pass' as const, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [] };
+    return {
+      mode, command, status: 'pass' as const, exitCode: 0, stdout: '', stderr: '', scrubbedEnvKeys: [],
+      ...(impact === undefined ? {} : { impact }),
+    };
   }
   await assertOutsideWorktree(repo.root, cacheRoot);
   return runTsJsTest(options, settings.nativeEnvironment ?? args.env, settings.nativeLimits);
@@ -5708,11 +5771,29 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
 async function runTests(args: Invocation): Promise<number> {
   const mode = required(args.value('mode'), '--mode');
   const file = args.value('file');
+  const affected = args.flag('affected');
+  const baseRef = args.value('base');
+  if (file !== undefined && affected) {
+    throw new Error('Cannot combine --file and --affected.');
+  }
+  if (baseRef !== undefined && !affected) {
+    throw new Error('--base requires --affected.');
+  }
   const dryRun = args.flag('dry-run');
   const repo = await repository(args);
   const resolved = await resolvePolicy(args, repo);
+  const impact = affected
+    ? await selectAffectedTestUnits({
+        worktreeRoot: repo.root,
+        ...(baseRef === undefined ? {} : { baseRef }),
+      })
+    : undefined;
   const report = await executeTestMode(args, repo, mode, {
-    dryRun, isolated: args.flag('isolated'), resolved, ...(file === undefined ? {} : { file }),
+    dryRun,
+    isolated: args.flag('isolated'),
+    resolved,
+    ...(file === undefined ? {} : { file }),
+    ...(impact === undefined ? {} : { files: impact.selectedUnits, impact }),
   });
   const effectiveBudgets = dryRun ? resolveEffectiveModeBudgets(resolved.policy, resolved.policy.policyPreset) : undefined;
   const activeModeBudget = effectiveBudgets !== undefined && Object.hasOwn(effectiveBudgets, mode) ? effectiveBudgets[mode] : undefined;

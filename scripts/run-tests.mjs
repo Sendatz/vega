@@ -322,9 +322,12 @@ async function selectAffectedTests(inventory, explicitBase) {
   const queue = [];
   const visited = new Set();
   for (const srcPath of changed) {
-    if (srcPath.startsWith('src/') && /\.[cm]?[jt]sx?$/.test(srcPath)) {
+    if (srcPath.startsWith('src/') && /\.[cm]?[jt]sx?$/.test(srcPath) && !/\.d\.[cm]?ts$/.test(srcPath)) {
       const distPath = 'dist/' + srcPath.slice('src/'.length).replace(/\.[cm]?tsx?$/, '.js');
-      if (distSet.has(distPath) && !visited.has(distPath)) {
+      if (!distSet.has(distPath)) {
+        return inventory;
+      }
+      if (!visited.has(distPath)) {
         visited.add(distPath);
         queue.push(distPath);
       }
@@ -335,6 +338,8 @@ async function selectAffectedTests(inventory, explicitBase) {
           queue.push(candidate);
         }
       }
+    } else {
+      return inventory;
     }
   }
   while (queue.length > 0) {
@@ -349,8 +354,7 @@ async function selectAffectedTests(inventory, explicitBase) {
     }
   }
   const inventorySet = new Set(inventory);
-  const selected = [...visited].filter((f) => inventorySet.has(f)).sort();
-  return selected.length > 0 ? selected : inventory;
+  return [...visited].filter((f) => inventorySet.has(f)).sort();
 }
 
 const selfPath = fileURLToPath(import.meta.url);
@@ -482,7 +486,7 @@ function ensureWorkerReporterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const reporterPath = join(dir, 'lpt-worker-reporter-v3.mjs');
+  const reporterPath = join(dir, 'lpt-worker-reporter-v4.mjs');
   const source = [
     'export default async function* reporter(source) {',
     '  const files = new Map();',
@@ -495,8 +499,9 @@ function ensureWorkerReporterFile() {
     '        const msg = d.details?.error?.stack || d.details?.error?.message || String(d.details?.error ?? "failed");',
     '        failures.push({ file: d.file ?? "", line: d.line ?? 0, name: d.name, nesting: d.nesting, message: msg });',
     '      }',
-    '      if (d.details?.type !== "suite") {',
-    '        if (event.type === "test:pass") pass++; else fail++;',
+    '      if (d.details?.type !== "suite" && d.file !== undefined && d.line !== undefined) {',
+    '        if (event.type === "test:fail") fail++;',
+    '        else if (!d.skip && !d.todo) pass++;',
     '      }',
     '      if (d.nesting === 0 && d.file) {',
     '        files.set(d.file, (files.get(d.file) ?? 0) + (d.details?.duration_ms ?? 0));',

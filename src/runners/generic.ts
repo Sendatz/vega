@@ -174,10 +174,18 @@ export function scrubProcessEnv(baseEnv: NodeJS.ProcessEnv, keys: readonly strin
   return { env, scrubbedKeys };
 }
 
-export function previewTestCommand({ spec, mode, isolated = false, file, worktreeRoot }: TestRunOptions) {
-  const command = (isolated ? spec?.isolatedCommand : spec?.command)?.trim() ?? '';
+export function previewTestCommand({ spec, mode, isolated = false, file, files, worktreeRoot, env }: TestRunOptions) {
+  const baseCommand = (isolated ? spec?.isolatedCommand : spec?.command)?.trim() ?? '';
+  const directLaunch = baseCommand !== '' && files !== undefined && files.length > 0
+    ? parseDirectNodeTestInvocation(baseCommand, { ...(env ?? ambientEnv()), NODE_OPTIONS: undefined })
+    : undefined;
+  const command = baseCommand && file !== undefined
+    ? `${baseCommand} ${quoteShellArgument(resolve(worktreeRoot, file))}`
+    : baseCommand && directLaunch !== undefined && directLaunch.explicitFiles.length === 0 && files !== undefined && files.length > 0
+      ? `${baseCommand} ${files.map((f) => quoteShellArgument(resolve(worktreeRoot, f))).join(' ')}`
+      : baseCommand;
   return {
-    command: command && file !== undefined ? `${command} ${quoteShellArgument(resolve(worktreeRoot, file))}` : command,
+    command,
     mode, isolated,
     readOnlyWorktree: spec?.readOnlyWorktree ?? false,
     scrubbedEnvKeys: spec?.scrubEnv ?? [],
@@ -202,6 +210,7 @@ export async function runGenericTest(options: TestRunOptions & {
     if (options.dryRun) {
       return {
         ...base, status: 'pass', execution: { status: 'not-run' }, exitCode: 0, durationMs: 0, stdout: '', stderr: '', scrubbedEnvKeys,
+        ...(options.impact === undefined ? {} : { impact: options.impact }),
       };
     }
     if (requireEnvFile !== undefined) await assertEnvFile(worktreeRoot, requireEnvFile);
@@ -216,19 +225,26 @@ export async function runGenericTest(options: TestRunOptions & {
       await ensureDir(cache);
       const { env, scrubbedKeys } = scrubProcessEnv(options.env ?? ambientEnv(), scrubbedEnvKeys);
       const runEnv = { ...env, ...spec.env, TMPDIR: tmp, XDG_CACHE_HOME: cache };
+      const rawCommand = isolated ? spec.isolatedCommand : spec.command;
+      const trimmedRawCommand = rawCommand?.trim() ?? '';
       const plan = options.budgetPlan;
       const budgetedNode = plan !== undefined
         && sandbox.sandboxProfile === undefined
         && (plan.budget.adapter === undefined || plan.budget.adapter === 'auto' || plan.budget.adapter === 'node-test')
-        ? parseDirectNodeTestInvocation(command, runEnv)
+        ? parseDirectNodeTestInvocation(trimmedRawCommand, runEnv)
         : undefined;
       if (plan !== undefined && budgetedNode !== undefined) {
+        const explicitFiles = options.files !== undefined && options.files.length > 0 && budgetedNode.explicitFiles.length === 0
+          ? options.files
+          : options.file !== undefined && budgetedNode.explicitFiles.length === 0
+            ? [options.file]
+            : budgetedNode.explicitFiles;
         const observed = await runObservedNodeTestPlan({
           worktreeRoot,
           scratchDir: scratch,
           executable: budgetedNode.executable,
           nodeArgs: budgetedNode.nodeArgs,
-          explicitFiles: budgetedNode.explicitFiles,
+          explicitFiles,
           stdoutReporter: budgetedNode.stdoutReporter,
           env: runEnv,
           plan,
@@ -242,12 +258,13 @@ export async function runGenericTest(options: TestRunOptions & {
           scrubbedEnvKeys: scrubbedKeys,
           execution: observed.execution,
           budget: observed.budget,
+          ...(options.impact === undefined ? {} : { impact: options.impact }),
           durationMs: performance.now() - start,
         };
       }
-      const rawCommand = isolated ? spec.isolatedCommand : spec.command;
-      const directNode = rawCommand === command
-        ? await regularNodeSpec(rawCommand, worktreeRoot, withoutReceiptSigningKeys({ ...runEnv, NODE_TEST_CONTEXT: undefined }))
+      const hasFilteredFiles = options.files !== undefined && options.files.length > 0 && rawCommand === trimmedRawCommand;
+      const directNode = rawCommand === command || hasFilteredFiles
+        ? await regularNodeSpec(command, worktreeRoot, withoutReceiptSigningKeys({ ...runEnv, NODE_TEST_CONTEXT: undefined }))
         : undefined;
       const { exitCode, stdout, stderr, failure } = await runShell(command, worktreeRoot, {
         ...sandbox, env: runEnv, ...(directNode === undefined ? {} : { directNode }),
@@ -269,6 +286,7 @@ export async function runGenericTest(options: TestRunOptions & {
         stderr: mergedStderr,
         durationMs: performance.now() - start,
         ...(boundary === undefined ? {} : { budget: boundary.budget }),
+        ...(options.impact === undefined ? {} : { impact: options.impact }),
       };
     } finally {
       await rm(scratch, { recursive: true, force: true });

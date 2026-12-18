@@ -761,23 +761,28 @@ interface TestCommand {
 
 async function tsJsTestCommand(options: TestRunOptions, root: string): Promise<TestCommand> {
   if (options.isolated) throw new Error(`No isolated command for mode "${options.mode}".`);
-  const file = options.file === undefined ? [] : [resolve(root, options.file)];
+  const rawList = options.files !== undefined
+    ? options.files
+    : options.file === undefined
+      ? []
+      : [options.file];
+  const resolvedFiles = rawList.map((entry) => resolve(root, entry));
   const requireTarget = createRequire(join(root, 'package.json'));
   const vitest = resolveEntrypoint(requireTarget, 'vitest/vitest.mjs');
-  if (vitest !== undefined) return { tool: 'vitest', executable: process.execPath, args: [vitest, 'run', '--no-cache', ...file] };
+  if (vitest !== undefined) return { tool: 'vitest', executable: process.execPath, args: [vitest, 'run', '--no-cache', ...resolvedFiles] };
   const jest = resolveEntrypoint(requireTarget, 'jest/bin/jest.js');
   if (jest !== undefined) {
-    const args = file.length === 0 ? ['--no-cache'] : ['--no-cache', '--runTestsByPath', ...file];
+    const args = resolvedFiles.length === 0 ? ['--no-cache'] : ['--no-cache', '--runTestsByPath', ...resolvedFiles];
     return { tool: 'jest', executable: process.execPath, args: [jest, ...args] };
   }
   const manifest = await readJsonIfExists(join(root, 'package.json'));
   if (isRecord(manifest) && isRecord(manifest.scripts) && typeof manifest.scripts.test === 'string'
     && manifest.scripts.test.trim()) {
     const manager = options.packageManager ?? detectPackageManager(root) ?? 'npm';
-    const args = ['test', ...(manager === 'npm' && file.length > 0 ? ['--'] : []), ...file];
+    const args = ['test', ...(manager === 'npm' && resolvedFiles.length > 0 ? ['--'] : []), ...resolvedFiles];
     return { tool: 'generic-test', executable: manager, args };
   }
-  return { tool: 'node-test', executable: process.execPath, args: ['--test', ...file] };
+  return { tool: 'node-test', executable: process.execPath, args: ['--test', ...resolvedFiles] };
 }
 
 function hasAtMostOneDiscoveredNodeTestFile(root: string): boolean {
@@ -849,12 +854,17 @@ export async function runTsJsTest(
         && (plan.budget.adapter === undefined || plan.budget.adapter === 'auto' || plan.budget.adapter === 'node-test')
         && (!env.NODE_OPTIONS || env.NODE_OPTIONS.trim() === '');
       if (canObserveNode && plan !== undefined) {
+        const explicitFiles = options.files !== undefined
+          ? options.files
+          : options.file === undefined
+            ? []
+            : [options.file];
         const observed = await runObservedNodeTestPlan({
           worktreeRoot: root,
           scratchDir: scratch,
           executable: resolved.executable,
           nodeArgs: ['--test'],
-          explicitFiles: options.file === undefined ? [] : [options.file],
+          explicitFiles,
           stdoutReporter: 'tap',
           env,
           plan,
@@ -871,10 +881,13 @@ export async function runTsJsTest(
           stderr: observed.stderr,
           execution: observed.execution,
           budget: observed.budget,
+          ...(options.impact === undefined ? {} : { impact: options.impact }),
         };
       }
       const execute = tool === 'generic-test' ? executePackageManager : executeFile;
-      const execArgs = tool === 'node-test' && (options.file !== undefined || hasAtMostOneDiscoveredNodeTestFile(root))
+      const singleSelected = (options.file !== undefined && options.files === undefined)
+        || (options.files !== undefined && options.files.length === 1);
+      const execArgs = tool === 'node-test' && (singleSelected || hasAtMostOneDiscoveredNodeTestFile(root))
         ? ['--test', '--experimental-test-isolation=none', ...resolved.args.slice(1)]
         : resolved.args;
       const output = await execute(resolved.executable, execArgs, root, env, false, limits);
@@ -894,6 +907,7 @@ export async function runTsJsTest(
           ...(output.error !== undefined ? { startupFailure: output.error } : {}),
         }),
         ...(boundary === undefined ? {} : { budget: boundary.budget }),
+        ...(options.impact === undefined ? {} : { impact: options.impact }),
       };
     } finally {
       await rm(scratch, { recursive: true, force: true });
