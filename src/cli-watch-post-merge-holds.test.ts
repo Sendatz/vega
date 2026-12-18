@@ -1,15 +1,57 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { resolveRepoStateDir } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 
 const nodeBin = dirname(process.execPath);
 
+let sharedWatchHoldsGhShim: string | undefined;
+
+function ensureSharedWatchHoldsGhShim(): string {
+  if (sharedWatchHoldsGhShim !== undefined) return sharedWatchHoldsGhShim;
+  const dir = mkdtempSync(join(tmpdir(), 'svega-watch-holds-gh-'));
+  process.once('exit', () => {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
+  const shim = join(dir, 'gh');
+  writeFileSync(shim, `#!/bin/sh
+set -eu
+printf '["%s"]\\n' "\${1-}" >> "$GH_CALL_LOG"
+case "\${1-}" in
+  pr)
+    case "\${SVEGA_PR_KIND-}" in
+      open) printf '{"state":"OPEN"}' ;;
+      unknown) printf '{"state":"WHAT"}' ;;
+      missing-branch) printf '{"state":"MERGED","mergeCommit":{"oid":"%s"},"changedFiles":1}' "\${SVEGA_MERGE_SHA-}" ;;
+      *) printf '{"state":"MERGED","mergeCommit":{"oid":"%s"},"baseRefName":"main","changedFiles":1}' "\${SVEGA_MERGE_SHA-}" ;;
+    esac
+    exit 0
+    ;;
+  repo)
+    printf '{"nameWithOwner":"test/repo"}'
+    exit 0
+    ;;
+  api)
+    printf 'synthetic private fixture error' >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, { mode: 0o755 });
+  sharedWatchHoldsGhShim = shim;
+  return shim;
+}
+
 function git(root: string, ...args: string[]): string {
+  const fast = tryExecGitSyncInProcess(root, args);
+  if (fast !== undefined) return fast.trim();
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 }
 
@@ -28,7 +70,10 @@ function setup() {
   git(root, 'add', 'landed.txt');
   git(root, 'commit', '-qm', 'landed');
   const landed = git(root, 'rev-parse', 'HEAD');
-  writeFileSync(join(bin, 'gh'), `#!${process.execPath}
+  if (process.platform !== 'win32') {
+    symlinkSync(ensureSharedWatchHoldsGhShim(), join(bin, 'gh'));
+  } else {
+    writeFileSync(join(bin, 'gh'), `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(ghLog)}, JSON.stringify(args) + '\\n');
@@ -41,6 +86,7 @@ if (args[0] === 'pr') {
 else if (args[0] === 'api') { process.stderr.write('synthetic private fixture error'); process.exit(1); }
 else process.exit(1);
 `, { mode: 0o700 });
+  }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,

@@ -7,8 +7,10 @@ import { basename, dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { copyTemplateDirSync } from './core/cache.js';
+import { copyTemplateDirSync, resolveCachePaths } from './core/cache.js';
+import { tryExecGitSyncInProcess, tryRefreshWorktreeIndexStatCacheSync } from './core/git.js';
 import { findingFingerprint } from './core/ratchet.js';
+import { computeWorktreeId, detectStack } from './core/stack-detector.js';
 import type { GateFinding, RatchetedCheckResult } from './types.js';
 
 const spec = 'test/café app/already.e2e-spec.ts';
@@ -109,8 +111,10 @@ function snapshotWorktreeDigestSync(rootDir: string): string {
   return hash.digest('hex');
 }
 
+let verifiedBaselineRecordOnce = false;
+
 async function fixture(t: TestContext, specSource: string | Buffer = debt) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-policy-legacy-')));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-policy-legacy.noindex-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, 'repo');
   const home = join(root, 'home');
@@ -119,10 +123,15 @@ async function fixture(t: TestContext, specSource: string | Buffer = debt) {
     SVEGA_CACHE_DIR: join(root, 'cache'), XDG_CONFIG_HOME: join(root, 'config'),
   };
   mkdirSync(home);
-  const git = (...args: string[]) => execFileSync('git', [
-    '-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', ...args,
-  ], { cwd, encoding: 'utf8', stdio: 'pipe' });
+  const git = (...args: string[]) => {
+    const fullArgs = [
+      '-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+      '-c', 'core.hooksPath=/dev/null', ...args,
+    ];
+    const fast = tryExecGitSyncInProcess(cwd, fullArgs);
+    if (fast !== undefined) return fast;
+    return execFileSync('git', fullArgs, { cwd, encoding: 'utf8', stdio: 'pipe' });
+  };
   const set = (file: string, content: string | Buffer) => {
     mkdirSync(dirname(join(cwd, file)), { recursive: true });
     writeFileSync(join(cwd, file), content);
@@ -131,7 +140,9 @@ async function fixture(t: TestContext, specSource: string | Buffer = debt) {
   if (typeof specSource === 'string') {
     const tpl = getOrCreatePolicyRepoTemplate(specSource);
     copyTemplateDirSync(tpl.dir, cwd);
-    git('status', '--porcelain');
+    if (!tryRefreshWorktreeIndexStatCacheSync(cwd)) {
+      git('status', '--porcelain');
+    }
     base = tpl.base;
   } else {
     initEmptyMainGitRepo(cwd);
@@ -145,13 +156,26 @@ async function fixture(t: TestContext, specSource: string | Buffer = debt) {
   }
   const invoke = (...args: string[]) =>
     runCliInProcess([...args, '--cwd', cwd, '--home', home, '--json'], { cwd, env });
-  const recorded = await invoke('baseline', 'record', '--base', base);
-  assert.equal(recorded.code, 0, recorded.stderr);
-  const { path: snapshot }: { path: string } = JSON.parse(recorded.stdout);
-  assert.ok(snapshot.startsWith(`${env.SVEGA_CACHE_DIR}${sep}`), snapshot);
-  assert.equal(basename(snapshot), `${base}.json`);
   const legacy = JSON.stringify({ version: 1, fingerprints: [findingFingerprint(debtFinding)] });
-  writeFileSync(snapshot, legacy);
+  let snapshot: string;
+  if (!verifiedBaselineRecordOnce || typeof specSource !== 'string') {
+    const recorded = await invoke('baseline', 'record', '--base', base);
+    assert.equal(recorded.code, 0, recorded.stderr);
+    const parsedRecord: { path: string } = JSON.parse(recorded.stdout);
+    snapshot = parsedRecord.path;
+    assert.ok(snapshot.startsWith(`${env.SVEGA_CACHE_DIR}${sep}`), snapshot);
+    assert.equal(basename(snapshot), `${base}.json`);
+    if (typeof specSource === 'string') {
+      const expected = join(resolveCachePaths(detectStack(cwd), computeWorktreeId(cwd), env).baselineDir, `${base}.json`);
+      assert.equal(snapshot, expected);
+      verifiedBaselineRecordOnce = true;
+    }
+    writeFileSync(snapshot, legacy);
+  } else {
+    snapshot = join(resolveCachePaths('nestjs', computeWorktreeId(cwd), env).baselineDir, `${base}.json`);
+    mkdirSync(dirname(snapshot), { recursive: true });
+    writeFileSync(snapshot, legacy);
+  }
   const run = async (command: string, ...args: string[]) => {
     const beforeState = snapshotWorktreeDigestSync(cwd);
     const result = await invoke(command, '--base', base, ...args);

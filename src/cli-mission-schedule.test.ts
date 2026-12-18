@@ -8,6 +8,7 @@ import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { AgentJobSpec } from './core/agent-router.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import type { MissionReport } from './runners/mission.js';
 
 const posixOnly = { skip: process.platform === 'win32', timeout: 120_000 };
@@ -157,7 +158,11 @@ async function setup(t: TestContext) {
     SVEGA_CACHE_DIR: join(root, 'cache'), TMPDIR: root, FIXTURE_LOG: log, FIXTURE_EVENTS: builds,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   };
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  const git = (...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(repo, args, env);
+    if (fast !== undefined) return fast.trim();
+    return execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  };
   initCommittedGitRepo(repo, { 'keep.txt': 'keep\n' }, 'init');
 
   const run = async (...args: string[]) => runCliInProcess(

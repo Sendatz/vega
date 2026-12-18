@@ -587,7 +587,87 @@ function rememberValidJsSyntax(digest: string, persistToDisk = true): void {
   }
 }
 
-function checkJsSyntaxFast(filePath: string): { readonly valid: true } | { readonly valid: false; readonly digest?: string } {
+function checkEsmSyntaxInProcess(tsCompiler: TypeScriptCompiler, body: string, filePath: string): boolean {
+  if (body.length > 65_536) return false;
+  const sf = tsCompiler.createSourceFile('check.mjs', body, tsCompiler.ScriptTarget.ESNext, true, tsCompiler.ScriptKind.JS);
+  const topScope = new Set<string>();
+  const exportedNames = new Set<string>();
+  const hasExportModifier = (stmt: ts.Statement): boolean =>
+    tsCompiler.canHaveModifiers(stmt)
+    && (tsCompiler.getModifiers(stmt)?.some((m) => m.kind === tsCompiler.SyntaxKind.ExportKeyword) ?? false);
+  const hasDefaultModifier = (stmt: ts.Statement): boolean =>
+    tsCompiler.canHaveModifiers(stmt)
+    && (tsCompiler.getModifiers(stmt)?.some((m) => m.kind === tsCompiler.SyntaxKind.DefaultKeyword) ?? false);
+  for (const stmt of sf.statements) {
+    if (stmt.kind === tsCompiler.SyntaxKind.ReturnStatement) return false;
+    if (tsCompiler.isExportAssignment(stmt)) {
+      if (exportedNames.has('default')) return false;
+      exportedNames.add('default');
+    } else if (tsCompiler.isVariableStatement(stmt)) {
+      const isLex = (stmt.declarationList.flags & (tsCompiler.NodeFlags.Let | tsCompiler.NodeFlags.Const)) !== 0;
+      const isExp = hasExportModifier(stmt);
+      for (const decl of stmt.declarationList.declarations) {
+        if (!tsCompiler.isIdentifier(decl.name)) return false;
+        if (isLex && topScope.has(decl.name.text)) return false;
+        topScope.add(decl.name.text);
+        if (isExp) {
+          if (exportedNames.has(decl.name.text)) return false;
+          exportedNames.add(decl.name.text);
+        }
+      }
+    } else if (tsCompiler.isFunctionDeclaration(stmt)) {
+      if (stmt.name !== undefined) topScope.add(stmt.name.text);
+      if (hasExportModifier(stmt)) {
+        const expName = hasDefaultModifier(stmt) ? 'default' : stmt.name?.text;
+        if (expName === undefined || exportedNames.has(expName)) return false;
+        exportedNames.add(expName);
+      }
+    } else if (tsCompiler.isClassDeclaration(stmt)) {
+      if (stmt.name !== undefined) {
+        if (topScope.has(stmt.name.text)) return false;
+        topScope.add(stmt.name.text);
+      }
+      if (hasExportModifier(stmt)) {
+        const expName = hasDefaultModifier(stmt) ? 'default' : stmt.name?.text;
+        if (expName === undefined || exportedNames.has(expName)) return false;
+        exportedNames.add(expName);
+      }
+    } else if (tsCompiler.isImportDeclaration(stmt) && stmt.importClause !== undefined) {
+      if (stmt.importClause.name !== undefined) topScope.add(stmt.importClause.name.text);
+      const bindings = stmt.importClause.namedBindings;
+      if (bindings !== undefined) {
+        if (tsCompiler.isNamespaceImport(bindings)) topScope.add(bindings.name.text);
+        else for (const sp of bindings.elements) topScope.add(sp.name.text);
+      }
+    } else if (tsCompiler.isExportDeclaration(stmt) && stmt.exportClause !== undefined && tsCompiler.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        const local = (el.propertyName ?? el.name).text;
+        if (stmt.moduleSpecifier === undefined && !topScope.has(local)) return false;
+        if (exportedNames.has(el.name.text)) return false;
+        exportedNames.add(el.name.text);
+      }
+    }
+  }
+  const out = tsCompiler.transpileModule(body, {
+    fileName: 'check.js',
+    reportDiagnostics: true,
+    compilerOptions: {
+      allowJs: true,
+      alwaysStrict: true,
+      target: tsCompiler.ScriptTarget.ESNext,
+      module: tsCompiler.ModuleKind.CommonJS,
+    },
+  });
+  if ((out.diagnostics?.length ?? 0) > 0) return false;
+  try {
+    new Script(`(async function (exports, require, module) { "use strict";\n${out.outputText}\n});`, { filename: filePath });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function checkJsSyntaxFast(filePath: string): Promise<{ readonly valid: true } | { readonly valid: false; readonly digest?: string }> {
   if (ambientEnv().NODE_OPTIONS) return { valid: false };
   const moduleType = resolveNearestModuleType(filePath);
   let raw: Buffer;
@@ -598,16 +678,21 @@ function checkJsSyntaxFast(filePath: string): { readonly valid: true } | { reado
   }
   const digest = createHash('sha256').update(process.version).update('\0').update(moduleType).update('\0').update(raw).digest('hex');
   if (hasPersistedValidJsSyntax(digest)) return { valid: true };
+  const text = raw.toString('utf8');
+  const body = text.startsWith('#!') ? text.slice(text.indexOf('\n') === -1 ? text.length : text.indexOf('\n')) : text;
   if (moduleType === 'commonjs') {
     try {
-      const text = raw.toString('utf8');
-      const body = text.startsWith('#!') ? text.slice(text.indexOf('\n') === -1 ? text.length : text.indexOf('\n')) : text;
       new Script(`(function (exports, require, module, __filename, __dirname) { ${body}\n});`, { filename: filePath });
       rememberValidJsSyntax(digest, false);
       return { valid: true };
     } catch {
       return { valid: false };
     }
+  }
+  const tsCompiler = await loadTypeScript();
+  if (checkEsmSyntaxInProcess(tsCompiler, body, filePath)) {
+    rememberValidJsSyntax(digest, false);
+    return { valid: true };
   }
   return { valid: false, digest };
 }
@@ -635,7 +720,7 @@ export async function runGenericJsSyntaxCheck(options: StaticCheckOptions): Prom
       checked++;
       const args = ['--check', path];
       commands.push(displayCommand(process.execPath, args));
-      const fastSyntax = checkJsSyntaxFast(path);
+      const fastSyntax = await checkJsSyntaxFast(path);
       if (fastSyntax.valid) continue;
       const output = await executeFile(process.execPath, args, root);
       if (output.error !== undefined) {

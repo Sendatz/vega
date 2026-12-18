@@ -17,49 +17,48 @@ const unsplitFiles = new Set([
 ]);
 
 const seedWeightsMs = {
-  'dist/cli.test.js': 18500,
-  'dist/phase5-mutants.test.js': 14000,
-  'dist/cli-task-observation-pool.test.js': 11500,
-  'dist/ci-approval-consumer.test.js': 11000,
-  'dist/cli-verify-features.test.js': 9800,
-  'dist/runners/candidate.test.js': 9500,
-  'dist/cli-landing-base.test.js': 9200,
-  'dist/runners/autonomous-loop.test.js': 9000,
-  'dist/inverted-pyramid.test.js': 8600,
-  'dist/cli-risk-landing.test.js': 7500,
-  'dist/cli-landing-carry.test.js': 7400,
-  'dist/cli-task-missing-trunk.test.js': 7000,
-  'dist/work-cli.test.js': 7000,
-  'dist/cli-mission-schedule.test.js': 6600,
-  'dist/cli-policy-legacy.test.js': 6600,
-  'dist/runners/mission-scope.test.js': 6200,
-  'dist/runners/candidate-checkout.test.js': 6000,
-  'dist/cli-scope-trigger.test.js': 5700,
-  'dist/runners/verified-candidate-before.test.js': 5700,
-  'dist/cli-economics.test.js': 5500,
-  'dist/runners/feature-driver-lifetime.test.js': 5400,
-  'dist/runners/post-merge-recheck.test.js': 5100,
-  'dist/runners/feature-driver-authorization.test.js': 5000,
-  'dist/core/git-worktrees.test.js': 4900,
-  'dist/runners/local-commit.test.js': 4300,
-  'dist/cli-next-required-ci.test.js': 4200,
-  'dist/adapters/adapters.test.js': 4100,
-  'dist/runners/generic-entry-evidence.test.js': 4000,
-  'dist/runners/feature-driver-baseline-proof.test.js': 4000,
-  'dist/cli-repeat-review.test.js': 3900,
-  'dist/runners/feature-checkout.test.js': 3900,
-  'dist/core/verdict-landing.test.js': 3700,
-  'dist/runners/landed-candidate.test.js': 3600,
-  'dist/cli-task-exception-approval.test.js': 3600,
-  'dist/core/evolve.test.js': 3500,
-  'dist/runners/feature-step.test.js': 3500,
-  'dist/cli-economics-task-identity.test.js': 3500,
-  'dist/capability-contract.test.js': 3400,
-  'dist/core/doctor-runtime.test.js': 3400,
-  'dist/cli-causes.test.js': 3200,
-  'dist/cli-watch-post-merge.test.js': 3200,
-  'dist/core/verdict-ledger-suppression.test.js': 3100,
-  'dist/runners/code-runners.test.js': 3000,
+  'dist/phase5-mutants.test.js': 15000,
+  'dist/cli-mission-schedule.test.js': 13000,
+  'dist/cli.test.js': 12500,
+  'dist/ci-approval-consumer.test.js': 11300,
+  'dist/cli-task-observation-pool.test.js': 11100,
+  'dist/cli-landing-base.test.js': 7500,
+  'dist/inverted-pyramid.test.js': 7500,
+  'dist/cli-risk-landing.test.js': 6400,
+  'dist/cli-landing-carry.test.js': 5700,
+  'dist/cli-task-missing-trunk.test.js': 5200,
+  'dist/cli-economics.test.js': 5200,
+  'dist/runners/feature-driver-lifetime.test.js': 5000,
+  'dist/runners/feature-driver-authorization.test.js': 4900,
+  'dist/cli-scope-trigger.test.js': 4600,
+  'dist/runners/autonomous-loop.test.js': 4500,
+  'dist/runners/code-runners.test.js': 4400,
+  'dist/core/git-worktrees.test.js': 4100,
+  'dist/cli-policy-legacy.test.js': 3800,
+  'dist/work-cli.test.js': 3700,
+  'dist/cli-verify-features.test.js': 3400,
+  'dist/cli-next-required-ci.test.js': 3400,
+  'dist/adapters/adapters.test.js': 3200,
+  'dist/runners/local-commit.test.js': 3200,
+  'dist/cli-repeat-review.test.js': 3100,
+  'dist/runners/candidate.test.js': 3000,
+  'dist/cli-economics-task-identity.test.js': 2900,
+  'dist/cli-model-trace.test.js': 2800,
+  'dist/core/verdict-landing.test.js': 2700,
+  'dist/core/doctor-runtime.test.js': 2700,
+  'dist/runners/mission-scope.test.js': 2600,
+  'dist/cli-task-exception-approval.test.js': 2600,
+  'dist/runners/candidate-checkout.test.js': 2600,
+  'dist/capability-contract.test.js': 2500,
+  'dist/replay-location.test.js': 2400,
+  'dist/runners/feature-driver-baseline-proof.test.js': 2200,
+  'dist/cli-mission-native.test.js': 2100,
+  'dist/cli-task-model-retry.test.js': 1900,
+  'dist/cli-task-exception-lifecycle.test.js': 1800,
+  'dist/runners/landed-candidate.test.js': 1800,
+  'dist/runners/feature-driver-service.test.js': 1700,
+  'dist/work-proof-custom-mode.test.js': 1700,
+  'dist/runners/post-merge-recheck.test.js': 1500,
 };
 
 function resolveTimingsCachePath() {
@@ -227,8 +226,8 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
       continue;
     }
     let parts = 1;
-    if (binCount >= 8 && weight >= 5500) {
-      const cap = file === 'dist/cli.test.js' ? 4 : file === 'dist/cli-mission-schedule.test.js' ? 3 : 2;
+    if (binCount >= 8 && weight >= 10000) {
+      const cap = file === 'dist/cli.test.js' || file === 'dist/cli-mission-schedule.test.js' ? 3 : 2;
       const maxParts = Math.min(countShardeableTopLevelTests(file), cap);
       if (maxParts > 1) parts = maxParts;
     }
@@ -389,7 +388,7 @@ function parseCliArgs(argv) {
   return { changed, base, workers, files };
 }
 
-function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir, lowerPriority = false, activePids = undefined) {
+function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
   return new Promise((resolveShard) => {
     const shardStart = performance.now();
     const hasSubShards = Object.keys(shard.shardSpec).length > 0;
@@ -415,18 +414,11 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir, l
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
-    if (lowerPriority && typeof child.pid === 'number') {
-      activePids?.add(child.pid);
-      try {
-        setPriority(child.pid, 15);
-      } catch {}
-    }
     const chunks = [];
     const errChunks = [];
     child.stdout.on('data', (chunk) => chunks.push(chunk));
     child.stderr.on('data', (chunk) => errChunks.push(chunk));
     child.on('close', (code, signal) => {
-      if (typeof child.pid === 'number') activePids?.delete(child.pid);
       resolveShard({
         code: code ?? 1,
         signal,
@@ -560,11 +552,11 @@ const workerCount = explicitWorkers ?? defaultWorkers;
 const cachedTimings = loadCachedTimings();
 const shards = buildBalancedWorkerShards(targetFiles, workerCount, cachedTimings);
 const sleepShardCount = shards.filter((s) => s.isSleepShard === true).length;
-const isolatePhase5First = explicitWorkers === undefined && (hostCores < 8 || hostLoad > hostCores * 0.7)
+const isolatePhase5First = explicitWorkers === undefined && (hostCores < 8 || hostLoad > hostCores * 1.6)
   && shards.some((s) => s.isPhase5PackShard === true);
 const cpuBudget = explicitWorkers !== undefined
   ? workerCount
-  : hostCores >= 8 && hostLoad > hostCores * 1.1
+  : hostCores >= 8 && hostLoad > hostCores * 1.8
     ? Math.max(4, Math.floor(hostCores / 2))
     : Math.max(4, hostCores);
 const maxConcurrent = Math.min(cpuBudget + sleepShardCount, shards.length);
@@ -573,32 +565,9 @@ const reporterPath = ensureWorkerReporterFile();
 const shardFilterPath = ensureShardFilterFile();
 const compileCacheDir = join(dirname(resolveTimingsCachePath()), 'v8-compile-cache');
 
-const hasPhase5PackShard = !isolatePhase5First
-  && hostLoad <= 12
-  && shards.some((s) => s.isPhase5PackShard === true);
-
 async function executeShardsWithPool(allShards, limit) {
   if (allShards.length === 0) return [];
-  const loweredPids = new Set();
-  const launch = (shard) => {
-    const promise = runWorkerShard(
-      shard,
-      reporterPath,
-      shardFilterPath,
-      compileCacheDir,
-      hasPhase5PackShard && shard.isPhase5PackShard !== true,
-      loweredPids,
-    );
-    if (shard.isPhase5PackShard === true) {
-      void promise.finally(() => {
-        for (const pid of loweredPids) {
-          try { setPriority(pid, 0); } catch {}
-        }
-        loweredPids.clear();
-      });
-    }
-    return promise;
-  };
+  const launch = (shard) => runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir);
   if (allShards.length <= limit) {
     return Promise.all(allShards.map(launch));
   }

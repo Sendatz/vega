@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { cliVersion, runCli } from './cli.js';
 import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
 import { copyDirSync } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { computeDirectorySha256 } from './core/pack-sources.js';
 import type { GithubRulesetConfig } from './core/review-proof.js';
@@ -34,7 +35,11 @@ function fixture(t: TestContext) {
   const home = join(root, 'home');
   mkdirSync(cwd);
   mkdirSync(home);
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  const git = (...args: string[]) => {
+    const fast = tryExecGitSyncInProcess(cwd, args);
+    if (fast !== undefined) return Buffer.from(fast, 'utf8');
+    return execFileSync('git', args, { cwd, stdio: 'pipe' });
+  };
   initCommittedGitRepo(cwd, {}, 'Initial commit');
   return { cwd, home, root, git };
 }

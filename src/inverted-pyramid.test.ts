@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolveCachePaths, resolveRepoStateDir } from './core/cache.js';
-import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 import { defaultFleetStorePath, loadFleetStore, saveFleetStore } from './core/fleet.js';
 import { resolveOutcomeDir } from './core/outcome-trail.js';
 import { resolvePackSource } from './core/pack-sources.js';
@@ -103,7 +103,11 @@ function fixture(t: TestContext) {
   const main = checkout(cwd);
 
   function checkout(cwd: string, processEnv = env) {
-    const git = (...args: string[]) => execFileSync('git', args, { cwd, env: processEnv, encoding: 'utf8', stdio: 'pipe' }).trim();
+    const git = (...args: string[]) => {
+      const fast = tryExecGitSyncInProcess(cwd, args, processEnv);
+      if (fast !== undefined) return fast.trim();
+      return execFileSync('git', args, { cwd, env: processEnv, encoding: 'utf8', stdio: 'pipe' }).trim();
+    };
 
     async function cli(...args: string[]) {
       return runCliInProcess(['--cwd', cwd, ...args], { cwd, env: processEnv });
