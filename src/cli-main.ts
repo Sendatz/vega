@@ -109,6 +109,7 @@ import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, appl
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir, gateScopeReview, withScopeReview } from './core/work.js';
+import type { WorkVerdictInput } from './core/work.js';
 import { exportGithubRulesetConfig } from './core/review-proof.js';
 import { dispatchAgentJobs, parseJobsManifest } from './runners/agent-dispatch.js';
 import { loadDispatch, updateDispatch } from './core/dispatch-store.js';
@@ -134,7 +135,7 @@ import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
-  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordVerdict, resolveCommit, resolveFirstExistingCommitRef, verdictPrKey } from './core/verdict-ledger.js';
+  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordTaskVerdict, recordVerdict, resolveCommit, resolveFirstExistingCommitRef, verdictPrKey } from './core/verdict-ledger.js';
 import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
 import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
@@ -4587,6 +4588,28 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
   }
 }
 
+function taskVerdictTransitionInput({
+  decision,
+  verifierId,
+  summary,
+  deltaFingerprint,
+  positive,
+}: {
+  readonly decision: 'pass' | 'pass-notes' | 'fail';
+  readonly verifierId: string;
+  readonly summary: string;
+  readonly deltaFingerprint: string;
+  readonly positive: {
+    readonly prRef: string;
+    readonly headSha: string;
+    readonly patchId: string;
+    readonly recordedAt: string;
+  };
+}): WorkVerdictInput {
+  if (decision === 'fail') return { decision, verifierId, summary, deltaFingerprint };
+  return { decision, ...positive, verifierId, deltaFingerprint };
+}
+
 async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const decisions = [
@@ -4662,46 +4685,86 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     ...(exception === undefined ? {} : { exception }),
     ...patch,
   };
-  let record: VerdictRecord;
-  try {
-    record = await recordVerdict(state.ledger, {
-      ...input,
-      ...(countersign !== undefined && hasMatchingCountersign(input, countersign) ? { countersign } : {}),
-    }, authPolicy);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/countersign|loosening/i.test(message)) {
-      throw new Error(`${message}\nnext: svega pr approve-rule-change --pr ${input.prRef}`);
-    }
-    throw error;
-  }
-
+  const ledgerInput = {
+    ...input,
+    ...(countersign !== undefined && hasMatchingCountersign(input, countersign) ? { countersign } : {}),
+  };
   const now = new Date().toISOString();
-  let updated: WorkItem;
+  let writtenRecord: VerdictRecord | undefined;
+  let outcome: { readonly item: WorkItem; readonly record: VerdictRecord };
   try {
-    updated = await updateWorkStore(state.storePath, (store) => {
+    outcome = await updateWorkStore(state.storePath, async (store) => {
       const current = findWorkItemOrThrow(store, storedId);
-      const nextItem = decision === 'fail'
-        ? applyVerdict(current, { decision: 'fail', verifierId, summary }, now)
-        : applyVerdict(current, {
-            decision,
-            prRef: record.prRef,
-            verifierId,
-            headSha: record.headSha,
-            patchId: record.patchId,
-            recordedAt: record.recordedAt,
-          }, now);
+      if (!isDeepStrictEqual(current, item)) {
+        throw new Error(`Task ${displayId} changed while the review was prepared. Re-run the review command.`);
+      }
+      if (current.activeRun !== undefined) {
+        throw new Error(`${current.id} has an active ${current.activeRun.kind} run (PID ${current.activeRun.pid}).`);
+      }
+      if (current.stage !== 'checks-passed') {
+        throw new Error(`Task ${displayId} changed while the review was prepared. Re-run the review command.`);
+      }
+      const [lockedHeadSha, lockedDirty] = await Promise.all([
+        resolveCommit(worktreeRoot, 'HEAD'),
+        execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']),
+      ]);
+      if (lockedHeadSha !== current.gate.headSha || lockedDirty.trim().length > 0) {
+        throw new Error(`Checks are stale. Run svega task run-checks ${displayId}.`);
+      }
+
+      applyVerdict(current, taskVerdictTransitionInput({
+        decision,
+        verifierId,
+        summary,
+        deltaFingerprint: patch.deltaFingerprint,
+        positive: {
+          prRef: input.prRef,
+          headSha: input.headSha,
+          patchId: input.patchId,
+          recordedAt: now,
+        },
+      }), now);
+
+      let record: VerdictRecord;
+      try {
+        record = await recordTaskVerdict(state.ledger, ledgerInput, {
+          taskId: current.id,
+          treeSha: current.gate.treeSha,
+        }, authPolicy);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/countersign|loosening/i.test(message)) {
+          throw new Error(`${message}\nnext: svega pr approve-rule-change --pr ${input.prRef}`);
+        }
+        throw error;
+      }
+      writtenRecord = record;
+
+      const nextItem = applyVerdict(current, taskVerdictTransitionInput({
+        decision,
+        verifierId,
+        summary,
+        deltaFingerprint: patch.deltaFingerprint,
+        positive: {
+          prRef: record.prRef,
+          headSha: record.headSha,
+          patchId: record.patchId,
+          recordedAt: record.recordedAt,
+        },
+      }), now);
       return {
         store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
-        result: nextItem,
+        result: { item: nextItem, record },
       };
     });
   } catch (error) {
+    if (writtenRecord === undefined) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     const decisionFlag = decision === 'pass-notes' ? '--pass-with-notes' : `--${decision}`;
     const rerun = `svega task record-review ${displayId} ${decisionFlag} --by ${verifierId} ${liveEvidence.map((e) => `--evidence ${quoteShellArg(e)}`).join(' ')}`;
-    throw new Error(`Review recorded in ledger (${record.prRef}), but task store update failed: ${detail}. Re-run: ${rerun}`);
+    throw new Error(`Review recorded in ledger (${writtenRecord.prRef}), but task store update failed: ${detail}. Re-run: ${rerun}`);
   }
+  const { item: updated, record } = outcome;
 
   await recordEconomicsSamples(args, state.root, [{
     runId: updated.id,
