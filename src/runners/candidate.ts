@@ -98,15 +98,22 @@ async function isAncestor(cwd: string, env: NodeJS.ProcessEnv, ancestor: string,
 
 export async function localCommit(repoRoot: string, sha: string, parent: '' | '^1' = ''): Promise<string | undefined> {
   if (!fullOid.test(sha)) return undefined;
-  if (sha.length === 40) {
+  if (sha.length === 40 && isSystemGitCandidateActive()) {
     const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
     if (fastMeta !== undefined && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined) {
-      const info = tryReadLooseSha1CommitInfo([fastMeta.objects], sha);
-      if (info !== undefined) {
-        if (parent === '') return sha;
-        const firstParent = info.parents[0];
-        if (firstParent === undefined) return undefined;
-        if (hasLooseSha1Commit(fastMeta.objects, firstParent)) return firstParent;
+      const raw = tryInflateLooseSha1([fastMeta.objects], sha);
+      if (raw !== undefined) {
+        if (raw.subarray(0, 7).toString('latin1') !== 'commit ') return undefined;
+        const info = tryReadLooseSha1CommitInfo([fastMeta.objects], sha);
+        if (info !== undefined) {
+          if (parent === '') return sha;
+          const firstParent = info.parents[0];
+          if (firstParent === undefined) return undefined;
+          if (hasLooseSha1Commit(fastMeta.objects, firstParent)) return firstParent;
+          if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) return undefined;
+        }
+      } else if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) {
+        return undefined;
       }
     }
   }
@@ -243,12 +250,15 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
   readonly shallow: string;
   readonly objectFormat: string;
   readonly forbiddenRoots: readonly string[];
+  readonly hasPackFiles: boolean;
+  readonly hasPromisor: boolean;
 } | undefined> {
-  if (hasUnsafeCandidateConfigEnv()) return undefined;
+  if (!isSystemGitCandidateActive() || hasUnsafeCandidateConfigEnv()) return undefined;
   const dotGitPath = join(repoRoot, '.git');
   const dotGit = await lstat(dotGitPath).catch(() => undefined);
   let gitDir: string | undefined;
   let commonDir: string | undefined;
+  let isBare = false;
   if (dotGit?.isDirectory()) {
     if (statSync(join(dotGitPath, 'commondir'), { throwIfNoEntry: false }) !== undefined) return undefined;
     if (!statSync(join(dotGitPath, 'HEAD'), { throwIfNoEntry: false })?.isFile()) return undefined;
@@ -260,6 +270,14 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
     gitDir = resolve(repoRoot, text.slice('gitdir: '.length).replace(/\r?\n$/, ''));
     const commonRaw = await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => undefined);
     commonDir = commonRaw === undefined ? gitDir : resolve(gitDir, commonRaw.replace(/\r?\n$/, ''));
+  } else if (
+    dotGit === undefined
+    && statSync(join(repoRoot, 'HEAD'), { throwIfNoEntry: false })?.isFile()
+    && statSync(join(repoRoot, 'commondir'), { throwIfNoEntry: false }) === undefined
+  ) {
+    gitDir = resolve(repoRoot);
+    commonDir = gitDir;
+    isBare = true;
   }
   if (gitDir === undefined || commonDir === undefined) return undefined;
   const objectsPath = join(commonDir, 'objects');
@@ -267,12 +285,18 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
   if (statSync(join(objectsPath, 'info', 'alternates'), { throwIfNoEntry: false }) !== undefined) return undefined;
   const cfg = await readFile(join(commonDir, 'config'), 'utf8').catch(() => undefined);
   if (cfg === undefined || /\[(?:include|includeIf)\b/i.test(cfg) || /^\s*worktree(?:config)?\s*=/im.test(cfg)
-    || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(cfg) || /^\s*bare\s*=\s*true\s*$/im.test(cfg)) return undefined;
-  const primaryCheckout = basename(commonDir) === '.git' ? dirname(commonDir) : undefined;
-  if (primaryCheckout === undefined || !statSync(join(primaryCheckout, '.git'), { throwIfNoEntry: false })?.isDirectory()) {
-    return undefined;
+    || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(cfg)) return undefined;
+  if (isBare ? !/^\s*bare\s*=\s*true\s*$/im.test(cfg) : /^\s*bare\s*=\s*true\s*$/im.test(cfg)) return undefined;
+  const worktrees: string[] = [];
+  if (isBare) {
+    worktrees.push(await realpath(commonDir));
+  } else {
+    const primaryCheckout = basename(commonDir) === '.git' ? dirname(commonDir) : undefined;
+    if (primaryCheckout === undefined || !statSync(join(primaryCheckout, '.git'), { throwIfNoEntry: false })?.isDirectory()) {
+      return undefined;
+    }
+    worktrees.push(primaryCheckout);
   }
-  const worktrees = [primaryCheckout];
   const wtBase = join(commonDir, 'worktrees');
   if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
     const entries = await readdir(wtBase, { withFileTypes: true }).catch(() => undefined);
@@ -286,12 +310,19 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
       worktrees.push(basename(resolved) === '.git' ? dirname(resolved) : resolved);
     }
   }
+  const packDir = join(objectsPath, 'pack');
+  let hasPackFiles = false;
+  try {
+    hasPackFiles = readdirSync(packDir).some((name) => name.endsWith('.pack'));
+  } catch {}
   return {
     commonDir,
     objects: await realpath(objectsPath),
     shallow: join(commonDir, 'shallow'),
     objectFormat: 'sha1',
-    forbiddenRoots: [commonDir, ...worktrees, repoRoot],
+    forbiddenRoots: isBare ? [commonDir, ...worktrees] : [commonDir, ...worktrees, repoRoot],
+    hasPackFiles,
+    hasPromisor: /^\s*promisor\s*=\s*true\s*$/im.test(cfg),
   };
 }
 
@@ -315,7 +346,7 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
   for (const tip of new Set([headSha, trunkSha])) {
     if (tip === baseSha) continue;
     const fastAnc = canFastAncestry ? tryIsLooseSha1Ancestor([fastMeta.objects], baseSha, tip) : undefined;
-    if (fastAnc !== true && !(await isAncestor(input.repoRoot, env, baseSha, tip))) {
+    if (fastAnc === false || (fastAnc !== true && !(await isAncestor(input.repoRoot, env, baseSha, tip)))) {
       throw new Error(`Base ${baseSha} is not an ancestor of ${tip}`);
     }
     if (tip === headSha) baseIsAncestorOfHead = true;
@@ -514,9 +545,10 @@ async function merge(directory: string, trunkSha: string, headSha: string, sourc
   if (trunkSha === headSha || source.headContainsTrunk) return headSha;
   const objectsDirs = [join(directory, '.git', 'objects'), source.objects];
   const canFastAnc = source.objectFormat === 'sha1' && statSync(source.shallow, { throwIfNoEntry: false }) === undefined;
-  if (canFastAnc && tryIsLooseSha1Ancestor(objectsDirs, trunkSha, headSha) === true) return headSha;
+  const fastTrunkInHead = canFastAnc ? tryIsLooseSha1Ancestor(objectsDirs, trunkSha, headSha) : undefined;
+  if (fastTrunkInHead === true) return headSha;
   const env = isolatedEnvironment();
-  if (await isAncestor(directory, env, trunkSha, headSha)) return headSha;
+  if (fastTrunkInHead === undefined && await isAncestor(directory, env, trunkSha, headSha)) return headSha;
   const args = [`--attr-source=${trunkSha}`, 'merge-tree', '--write-tree', trunkSha, headSha];
   const output = await git(directory, env, args).catch((error: unknown) => {
     if (exitedWithOne(error)) throw new Error(`Merge conflict between trunk ${trunkSha} and head ${headSha}`);
@@ -526,8 +558,10 @@ async function merge(directory: string, trunkSha: string, headSha: string, sourc
   const headTree = (source.objectFormat === 'sha1' ? tryReadLooseSha1CommitInfo(objectsDirs, headSha)?.tree : undefined)
     ?? (await git(directory, env, ['rev-parse', `${headSha}^{tree}`])).trim();
   if (tree === headTree) return headSha;
-  if ((canFastAnc ? tryIsLooseSha1Ancestor(objectsDirs, headSha, trunkSha) === true : false)
-    || await isAncestor(directory, env, headSha, trunkSha)) return trunkSha;
+  const fastHeadInTrunk = canFastAnc ? tryIsLooseSha1Ancestor(objectsDirs, headSha, trunkSha) : undefined;
+  if (fastHeadInTrunk === true || (fastHeadInTrunk === undefined && await isAncestor(directory, env, headSha, trunkSha))) {
+    return trunkSha;
+  }
   const commit = ['commit-tree', tree, '-p', trunkSha, '-p', headSha, '-m', 'svega candidate'];
   return (await git(directory, { ...env, ...identityVariables }, commit)).trim();
 }
@@ -646,6 +680,12 @@ function resolveExecutableOnPath(binary: string, rawPath: string | undefined): s
 }
 
 const initialSystemGitPath = resolveExecutableOnPath('git', process.env.PATH);
+
+function isSystemGitCandidateActive(): boolean {
+  return process.platform !== 'win32'
+    && initialSystemGitPath !== undefined
+    && resolveExecutableOnPath('git', ambientEnv().PATH) === initialSystemGitPath;
+}
 
 interface PendingMaterializeFile {
   readonly relPath: string;

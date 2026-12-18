@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
+import { constants, copyFileSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -67,11 +67,20 @@ export function copyDirSync(sourceDir: string, destinationDir: string): void {
     if (entry.isDirectory()) {
       copyDirSync(srcPath, destPath);
     } else if (entry.isSymbolicLink()) {
-      rmSync(destPath, { force: true });
-      symlinkSync(readlinkSync(srcPath), destPath);
+      const target = readlinkSync(srcPath);
+      try {
+        symlinkSync(target, destPath);
+      } catch {
+        rmSync(destPath, { force: true });
+        symlinkSync(target, destPath);
+      }
     } else if (entry.isFile()) {
-      rmSync(destPath, { force: true });
-      copyFileSync(srcPath, destPath);
+      try {
+        copyFileSync(srcPath, destPath, constants.COPYFILE_FICLONE);
+      } catch {
+        rmSync(destPath, { force: true });
+        copyFileSync(srcPath, destPath, constants.COPYFILE_FICLONE);
+      }
     }
   }
 }

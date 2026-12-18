@@ -3,6 +3,7 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { appendFile, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, sep } from 'node:path';
@@ -316,11 +317,10 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   const temporary = join(root, 'tmp');
   const extract = join(root, 'extract');
   await Promise.all([mkdir(directory), mkdir(outputDirectory), mkdir(home), mkdir(cache), mkdir(temporary), mkdir(extract)]);
-  await Promise.all(trackedFiles().map(async (file) => {
-    const destination = join(directory, file);
-    await mkdir(dirname(destination), { recursive: true });
-    await copyFile(join(project, file), destination);
-  }));
+  const filesToCopy = trackedFiles();
+  const parentDirs = [...new Set(filesToCopy.map((file) => dirname(join(directory, file))))];
+  await Promise.all(parentDirs.map((dir) => mkdir(dir, { recursive: true })));
+  await Promise.all(filesToCopy.map((file) => copyFile(join(project, file), join(directory, file), constants.COPYFILE_FICLONE)));
   await assert.rejects(lstat(join(directory, 'dist')), { code: 'ENOENT' });
   await symlink(join(project, 'node_modules'), join(directory, 'node_modules'), 'junction');
 

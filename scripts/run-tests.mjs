@@ -17,41 +17,49 @@ const unsplitFiles = new Set([
 ]);
 
 const seedWeightsMs = {
-  'dist/cli.test.js': 24500,
+  'dist/cli.test.js': 28000,
   'dist/phase5-mutants.test.js': 18000,
-  'dist/ci-approval-consumer.test.js': 15800,
-  'dist/cli-mission-schedule.test.js': 15500,
-  'dist/cli-task-observation-pool.test.js': 11800,
-  'dist/runners/code-runners.test.js': 9000,
-  'dist/runners/candidate.test.js': 8500,
-  'dist/cli-landing-base.test.js': 8300,
-  'dist/inverted-pyramid.test.js': 8000,
-  'dist/work-cli.test.js': 7500,
-  'dist/cli-landing-carry.test.js': 7400,
+  'dist/cli-mission-schedule.test.js': 17500,
+  'dist/ci-approval-consumer.test.js': 17000,
+  'dist/cli-task-observation-pool.test.js': 12500,
+  'dist/cli-verify-features.test.js': 10400,
+  'dist/runners/code-runners.test.js': 10000,
+  'dist/runners/candidate.test.js': 9900,
+  'dist/cli-landing-base.test.js': 9600,
+  'dist/runners/autonomous-loop.test.js': 9500,
+  'dist/inverted-pyramid.test.js': 9300,
+  'dist/cli-risk-landing.test.js': 7800,
+  'dist/cli-landing-carry.test.js': 7700,
+  'dist/cli-task-missing-trunk.test.js': 7400,
+  'dist/work-cli.test.js': 7400,
   'dist/cli-policy-legacy.test.js': 7000,
-  'dist/cli-task-missing-trunk.test.js': 6800,
-  'dist/runners/autonomous-loop.test.js': 6800,
-  'dist/cli-risk-landing.test.js': 6200,
-  'dist/cli-verify-features.test.js': 5600,
-  'dist/cli-economics.test.js': 5500,
-  'dist/runners/feature-driver-lifetime.test.js': 5300,
-  'dist/runners/mission-scope.test.js': 5100,
-  'dist/runners/candidate-checkout.test.js': 5100,
-  'dist/cli-scope-trigger.test.js': 5100,
-  'dist/runners/feature-driver-authorization.test.js': 5000,
-  'dist/runners/verified-candidate-before.test.js': 4700,
-  'dist/runners/post-merge-recheck.test.js': 4300,
-  'dist/runners/local-commit.test.js': 4200,
-  'dist/runners/feature-checkout.test.js': 4100,
-  'dist/core/git-worktrees.test.js': 4100,
-  'dist/cli-next-required-ci.test.js': 3700,
-  'dist/cli-repeat-review.test.js': 3600,
-  'dist/runners/generic-entry-evidence.test.js': 3600,
-  'dist/runners/feature-step.test.js': 3500,
-  'dist/adapters/adapters.test.js': 3500,
-  'dist/runners/landed-candidate.test.js': 3400,
+  'dist/runners/mission-scope.test.js': 6500,
+  'dist/runners/candidate-checkout.test.js': 6200,
+  'dist/cli-scope-trigger.test.js': 5900,
+  'dist/runners/verified-candidate-before.test.js': 5900,
+  'dist/cli-economics.test.js': 5800,
+  'dist/runners/feature-driver-lifetime.test.js': 5600,
+  'dist/runners/post-merge-recheck.test.js': 5300,
+  'dist/runners/feature-driver-authorization.test.js': 5100,
+  'dist/core/git-worktrees.test.js': 5000,
+  'dist/runners/local-commit.test.js': 4500,
+  'dist/cli-next-required-ci.test.js': 4300,
+  'dist/adapters/adapters.test.js': 4300,
+  'dist/runners/generic-entry-evidence.test.js': 4100,
+  'dist/runners/feature-driver-baseline-proof.test.js': 4100,
+  'dist/cli-repeat-review.test.js': 4000,
+  'dist/runners/feature-checkout.test.js': 4000,
+  'dist/core/verdict-landing.test.js': 3800,
+  'dist/runners/landed-candidate.test.js': 3800,
+  'dist/cli-task-exception-approval.test.js': 3700,
+  'dist/core/evolve.test.js': 3600,
+  'dist/runners/feature-step.test.js': 3600,
+  'dist/cli-economics-task-identity.test.js': 3600,
+  'dist/capability-contract.test.js': 3500,
+  'dist/core/doctor-runtime.test.js': 3500,
   'dist/cli-causes.test.js': 3300,
-  'dist/core/verdict-landing.test.js': 3100,
+  'dist/cli-watch-post-merge.test.js': 3300,
+  'dist/core/verdict-ledger-suppression.test.js': 3200,
 };
 
 function resolveTimingsCachePath() {
@@ -219,8 +227,8 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
       continue;
     }
     let parts = 1;
-    if (binCount >= 8 && weight >= 11000) {
-      const cap = file === 'dist/cli.test.js' ? 3 : 2;
+    if (binCount >= 8 && weight >= 8500) {
+      const cap = file === 'dist/cli.test.js' ? 4 : file === 'dist/cli-mission-schedule.test.js' ? 3 : 2;
       const maxParts = Math.min(countShardeableTopLevelTests(file), cap);
       if (maxParts > 1) parts = maxParts;
     }
@@ -637,7 +645,9 @@ for (let i = 0; i < results.length; i++) {
   }
 }
 
-saveCachedTimings(cachedTimings, measured);
+if (hostLoad <= hostCores * 0.7) {
+  saveCachedTimings(cachedTimings, measured);
+}
 
 for (const failure of allFailures) {
   const rel = failure.normalizedFile ?? (failure.file ? normalizeReportedFile(failure.file) : 'unknown');

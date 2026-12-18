@@ -66,8 +66,97 @@ async function isUnfinishedWorktreeRead(cwd: string, error: unknown): Promise<bo
     && (readsMissingWorktreeLock(error.stderr) || await readsUnfinishedCommondir(cwd, error.stderr));
 }
 
+async function tryExecGitReadOnlyInProcess(cwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
+  if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) return undefined;
+  const env = ambientEnv();
+  if (env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE || env.GIT_INDEX_FILE) return undefined;
+  const args = callerArgs[0] === '--no-replace-objects' ? callerArgs.slice(1) : callerArgs;
+  const sub = args[0];
+  if (sub === 'rev-parse') {
+    if (args.length === 3 && args[1] === '--path-format=absolute') {
+      if (args[2] === '--git-common-dir') {
+        const dirs = await resolveLocalGitDirs(cwd);
+        return dirs !== undefined ? `${dirs.commonDir}\n` : undefined;
+      }
+      if (args[2] === '--git-dir') {
+        const dirs = await resolveLocalGitDirs(cwd);
+        return dirs !== undefined ? `${dirs.gitDir}\n` : undefined;
+      }
+    }
+    let target: string | undefined;
+    if (args.length === 2 && args[1] !== undefined && !args[1].startsWith('-')) {
+      target = args[1];
+    } else if (args.length === 3 && args[1] === '--verify' && args[2] !== undefined && !args[2].startsWith('-')) {
+      target = args[2];
+    } else if (args.length === 4 && args[1] === '--verify' && args[2] === '--end-of-options' && args[3] !== undefined) {
+      target = args[3];
+    }
+    if (target !== undefined) {
+      if (target.endsWith('^{tree}')) {
+        const baseRef = target.slice(0, -'^{tree}'.length);
+        if (!baseRef.includes(':') && !baseRef.includes('^') && !baseRef.includes('~')) {
+          const commitSha = await tryResolveLooseCommit(cwd, baseRef);
+          if (typeof commitSha === 'string') {
+            const treeSha = await tryReadLooseCommitTree(cwd, commitSha);
+            if (treeSha !== undefined) return `${treeSha}\n`;
+          }
+        }
+        return undefined;
+      }
+      const commitRef = target.endsWith('^{commit}') ? target.slice(0, -'^{commit}'.length) : target;
+      if (!commitRef.includes(':') && !commitRef.includes('^') && !commitRef.includes('~')) {
+        const commitSha = await tryResolveLooseCommit(cwd, commitRef);
+        if (typeof commitSha === 'string') return `${commitSha}\n`;
+      }
+    }
+    return undefined;
+  }
+  if (sub === 'symbolic-ref' && args.length === 3 && args[1] === '--quiet' && args[2] === 'HEAD') {
+    const sym = await tryResolveSymbolicRef(cwd, 'HEAD');
+    return typeof sym === 'string' ? `${sym}\n` : undefined;
+  }
+  if (sub === 'merge-base') {
+    if (args.length === 3 && args[1] !== undefined && args[2] !== undefined && !args[1].startsWith('-') && !args[2].startsWith('-')) {
+      const mb = await tryFindUniqueLooseMergeBase(cwd, args[1], args[2]);
+      return mb !== undefined ? `${mb}\n` : undefined;
+    }
+    if (args.length === 4 && args[1] === '--is-ancestor' && args[2] !== undefined && args[3] !== undefined) {
+      const [anc, desc] = await Promise.all([
+        tryResolveLooseCommit(cwd, args[2]),
+        tryResolveLooseCommit(cwd, args[3]),
+      ]);
+      if (typeof anc === 'string' && typeof desc === 'string') {
+        const ok = await tryIsLooseCommitAncestor(cwd, anc, desc);
+        if (ok === true) return '';
+      }
+    }
+    return undefined;
+  }
+  if (
+    sub === 'ls-files' && args.length === 5
+    && args[1] === '--cached' && args[2] === '--others' && args[3] === '--exclude-standard' && args[4] === '-z'
+  ) {
+    const files = await tryListWorktreeFilesFast(cwd, 'cached-and-others');
+    if (files !== undefined) return files.length === 0 ? '' : `${files.join('\0')}\0`;
+    return undefined;
+  }
+  if (
+    sub === 'for-each-ref' && args.length === 4
+    && args[1] === '--format=%(refname)' && args[2] === '--'
+    && args[3] !== undefined && args[3].startsWith('refs/') && !/[*?[\s]/.test(args[3])
+  ) {
+    const resolved = await tryResolveLooseCommit(cwd, args[3]);
+    if (typeof resolved === 'string') return `${args[3]}\n`;
+    if (resolved === null) return '';
+    return undefined;
+  }
+  return undefined;
+}
+
 export async function execGit(cwd: string, callerArgs: readonly string[]): Promise<string> {
   const args = [...callerArgs];
+  const fast = await tryExecGitReadOnlyInProcess(cwd, args);
+  if (fast !== undefined) return fast;
   const retryable = args.length === retryableReadArgs.length
     && retryableReadArgs.every((arg, index) => args[index] === arg);
   for (const delayMs of retryable ? [10, 30] : []) {
