@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
-import { execGit, resolveLocalGitDirs, tryResolveLooseCommit } from './git.js';
+import { execGit, resolveRepositoryObjectsDirs, tryResolveLooseCommit } from './git.js';
 
 const fullCommitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const treeRecord = /^([0-7]{6}) (?:blob|tree|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/;
@@ -20,25 +20,28 @@ async function requireCommit(root: string, sha: string): Promise<void> {
   if (resolved.trim() !== sha) throw new Error(`Not a full commit id "${sha}"`);
 }
 
-function tryReadLooseObject(commonDir: string, oid: string): Buffer | undefined {
+function tryReadLooseObject(objectsDirs: readonly string[], oid: string): Buffer | undefined {
   if (oid.length !== 40) return undefined;
-  const objPath = join(commonDir, 'objects', oid.slice(0, 2), oid.slice(2));
-  if (!statSync(objPath, { throwIfNoEntry: false })?.isFile()) return undefined;
-  try {
-    return inflateSync(readFileSync(objPath));
-  } catch {
-    return undefined;
+  for (const dir of objectsDirs) {
+    const objPath = join(dir, oid.slice(0, 2), oid.slice(2));
+    if (!statSync(objPath, { throwIfNoEntry: false })?.isFile()) continue;
+    try {
+      return inflateSync(readFileSync(objPath));
+    } catch {
+      return undefined;
+    }
   }
+  return undefined;
 }
 
 function tryWalkLooseTreeBlobs(
-  commonDir: string | undefined,
+  objectsDirs: readonly string[] | undefined,
   commitSha: string,
   requested: ReadonlySet<string>,
 ): ReadonlyMap<string, string> | undefined {
-  if (commonDir === undefined || commitSha.length !== 40) return undefined;
+  if (objectsDirs === undefined || commitSha.length !== 40) return undefined;
   if (requested.size === 0) return new Map<string, string>();
-  const commitRaw = tryReadLooseObject(commonDir, commitSha);
+  const commitRaw = tryReadLooseObject(objectsDirs, commitSha);
   if (commitRaw === undefined) return undefined;
   const rootTreeOid = /^commit \d+\0tree ([0-9a-f]{40})\n/.exec(commitRaw.subarray(0, 96).toString('latin1'))?.[1];
   if (rootTreeOid === undefined) return undefined;
@@ -55,7 +58,7 @@ function tryWalkLooseTreeBlobs(
   const walk = (treeOid: string, prefix: string): boolean => {
     visitedTrees += 1;
     if (visitedTrees > 128) return false;
-    const raw = tryReadLooseObject(commonDir, treeOid);
+    const raw = tryReadLooseObject(objectsDirs, treeOid);
     if (raw === undefined) return false;
     const nul = raw.indexOf(0);
     if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return false;
@@ -81,9 +84,9 @@ function tryWalkLooseTreeBlobs(
   return walk(rootTreeOid, '') ? blobs : undefined;
 }
 
-function tryReadLooseUtf8Blob(commonDir: string | undefined, oid: string): string | undefined {
-  if (commonDir === undefined) return undefined;
-  const raw = tryReadLooseObject(commonDir, oid);
+function tryReadLooseUtf8Blob(objectsDirs: readonly string[] | undefined, oid: string): string | undefined {
+  if (objectsDirs === undefined) return undefined;
+  const raw = tryReadLooseObject(objectsDirs, oid);
   if (raw === undefined) return undefined;
   const nul = raw.indexOf(0);
   if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'blob ') return undefined;
@@ -121,15 +124,12 @@ export async function readCommittedSources(
     if (path.includes(undecodable)) throw new Error(`Ambiguous Git path ${JSON.stringify(path)}`);
   }
   await requireCommit(root, baseSha);
-  const localDirs = await resolveLocalGitDirs(root);
-  const commonDir = localDirs !== undefined && statSync(join(localDirs.commonDir, 'objects', 'info', 'alternates'), { throwIfNoEntry: false }) === undefined
-    ? localDirs.commonDir
-    : undefined;
-  const blobs = tryWalkLooseTreeBlobs(commonDir, baseSha, requested)
+  const objectsDirs = await resolveRepositoryObjectsDirs(root);
+  const blobs = tryWalkLooseTreeBlobs(objectsDirs, baseSha, requested)
     ?? regularBlobs(await readObjects(root, ['ls-tree', '-r', '-z', '--full-tree', baseSha]), requested);
   const sources = new Map<string, string>();
   for (const [path, object] of blobs) {
-    const content = tryReadLooseUtf8Blob(commonDir, object) ?? await readObjects(root, ['cat-file', 'blob', object]);
+    const content = tryReadLooseUtf8Blob(objectsDirs, object) ?? await readObjects(root, ['cat-file', 'blob', object]);
     if (blobId(content, object.length) !== object) {
       throw new Error(`Blob for ${JSON.stringify(path)} is not exact UTF-8 text`);
     }

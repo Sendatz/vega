@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { inflateSync } from 'node:zlib';
-import { copyDirSync } from '../core/cache.js';
+import { copyTemplateDirSync } from '../core/cache.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 
 export interface Candidate {
@@ -486,6 +486,20 @@ function getSharedGitSkeleton(objectFormat: string): string | undefined {
       });
     }
     const tplDir = join(sharedGitSkeletonRoot, objectFormat);
+    if (objectFormat === 'sha1' && (process.platform === 'darwin' || process.platform === 'linux')) {
+      const dotGit = join(tplDir, '.git');
+      for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
+        mkdirSync(join(dotGit, sub), { recursive: true });
+      }
+      writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
+      const ignoreCaseLine = process.platform === 'darwin' ? '\tignorecase = true\n' : '';
+      writeFileSync(
+        join(dotGit, 'config'),
+        `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${ignoreCaseLine}\thooksPath = /dev/null\n\tprecomposeunicode = false\n`,
+      );
+      sharedGitSkeletons.set(objectFormat, dotGit);
+      return dotGit;
+    }
     mkdirSync(tplDir, { recursive: true });
     const env = withoutReceiptSigningKeys(isolatedEnvironment());
     execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '--quiet', '--template=', `--object-format=${objectFormat}`], { cwd: tplDir, env });
@@ -502,7 +516,7 @@ function getSharedGitSkeleton(objectFormat: string): string | undefined {
 async function createSharedRepository(directory: string, source: Source): Promise<void> {
   const skeleton = getSharedGitSkeleton(source.objectFormat);
   if (skeleton !== undefined) {
-    copyDirSync(skeleton, join(directory, '.git'));
+    copyTemplateDirSync(skeleton, join(directory, '.git'));
   } else {
     const env = isolatedEnvironment();
     await git(directory, env, ['init', '--quiet', '--template=', `--object-format=${source.objectFormat}`]);

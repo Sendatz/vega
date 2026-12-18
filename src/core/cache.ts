@@ -84,3 +84,67 @@ export function copyDirSync(sourceDir: string, destinationDir: string): void {
     }
   }
 }
+
+interface CachedTemplateTree {
+  readonly leafDirs: readonly string[];
+  readonly files: readonly string[];
+  readonly symlinks: readonly (readonly [string, string])[];
+}
+
+const cachedTemplateTrees = new Map<string, CachedTemplateTree>();
+
+function indexTemplateTree(rootDir: string): CachedTemplateTree {
+  const leafDirs: string[] = [];
+  const files: string[] = [];
+  const symlinks: (readonly [string, string])[] = [];
+  const walk = (dir: string, relPrefix: string): boolean => {
+    let hasChildDir = false;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = relPrefix === '' ? entry.name : join(relPrefix, entry.name);
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        hasChildDir = true;
+        walk(full, rel);
+      } else if (entry.isSymbolicLink()) {
+        symlinks.push([rel, readlinkSync(full)]);
+      } else if (entry.isFile()) {
+        files.push(rel);
+      }
+    }
+    if (!hasChildDir && relPrefix !== '') leafDirs.push(relPrefix);
+    return hasChildDir;
+  };
+  walk(rootDir, '');
+  return { leafDirs, files, symlinks };
+}
+
+export function copyTemplateDirSync(templateDir: string, destinationDir: string): void {
+  let tree = cachedTemplateTrees.get(templateDir);
+  if (tree === undefined) {
+    tree = indexTemplateTree(templateDir);
+    cachedTemplateTrees.set(templateDir, tree);
+  }
+  mkdirSync(destinationDir, { recursive: true });
+  for (const relDir of tree.leafDirs) {
+    mkdirSync(join(destinationDir, relDir), { recursive: true });
+  }
+  for (const relFile of tree.files) {
+    const src = join(templateDir, relFile);
+    const dst = join(destinationDir, relFile);
+    try {
+      copyFileSync(src, dst, constants.COPYFILE_FICLONE);
+    } catch {
+      rmSync(dst, { force: true });
+      copyFileSync(src, dst, constants.COPYFILE_FICLONE);
+    }
+  }
+  for (const [relLink, target] of tree.symlinks) {
+    const dst = join(destinationDir, relLink);
+    try {
+      symlinkSync(target, dst);
+    } catch {
+      rmSync(dst, { force: true });
+      symlinkSync(target, dst);
+    }
+  }
+}

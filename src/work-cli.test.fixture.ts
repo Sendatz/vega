@@ -1,6 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import type test from 'node:test';
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
@@ -27,7 +26,7 @@ export function makeFixture(t: test.TestContext, files: Record<string, string> =
   const cacheRoot = resolveCacheRoot();
   mkdirSync(cacheRoot, { recursive: true });
   const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-work-cli-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const cacheDir = join(root, 'cache');
