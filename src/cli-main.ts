@@ -107,6 +107,7 @@ import { makeScopeDecision, scopeTargetKey } from './core/scope-decision.js';
 import type { ScopeDecision } from './core/scope-decision.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { ambientEnv, withAmbientEnv } from './core/signing-env.js';
+import { buildGateRuntimeReceipt, captureGateRuntime } from './core/gate-runtime-snapshot.js';
 import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
 import { planNextRound } from './core/next-plan.js';
@@ -4589,7 +4590,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       : refBase !== '' && refBase !== headSha && await isAncestor(claimed.binding.baseSha, refBase) ? refBase : claimed.binding.baseSha;
     const wtRepo = await repository(args, worktreeRoot);
     const resolved = await resolvePolicy(args, wtRepo);
-    const policyHash = await computeWorktreePolicyHash(args, worktreeRoot, state.repoCommonDir);
+    const policyHash = normalizedPolicyHash(wtRepo.root, state.repoCommonDir, resolved);
     const explicitTestMode = args.value('test-mode');
     const testMode = explicitTestMode ?? (Object.hasOwn(resolved.policy.tests, 'unit') ? 'unit' : undefined);
 
@@ -4635,7 +4636,9 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         };
 
     let gateReport: GateReport | undefined;
+    let checkPolicyHash: string | undefined;
     let outcome: GateOutcome;
+    const runtimeBefore = await captureGateRuntime(svegaRoot, process.argv[1]);
     try {
       outcome = await runWorkGate({
         item: claimed,
@@ -4657,6 +4660,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         check: async () => {
           const result = await runGate(args, worktreeRoot, gateBaseSha);
           gateReport = result.report;
+          checkPolicyHash = normalizedPolicyHash(result.repo.root, state.repoCommonDir, result.resolved);
           return { ...result.report, changedFiles: result.changedFiles };
         },
         ...(testMode === undefined ? {} : {
@@ -4673,6 +4677,19 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         reason: error.message,
       };
     }
+    const runtimeAfter = await captureGateRuntime(svegaRoot, process.argv[1]);
+    if (checkPolicyHash === undefined) {
+      const cause = outcome.passed ? '' : ` ${outcome.failure.failing.join('; ')}`;
+      throw new Error(`Task gate did not observe a check policy for ${displayId}.${cause}`);
+    }
+    const runtime = buildGateRuntimeReceipt(
+      { baseSha: gateBaseSha, headSha, policyHash, checkPolicyHash },
+      runtimeBefore,
+      runtimeAfter,
+    );
+    outcome = outcome.passed
+      ? { ...outcome, proof: { ...outcome.proof, runtime } }
+      : { ...outcome, failure: { ...outcome.failure, runtime } };
 
     let scopeReview: ReturnType<typeof evaluateScopeReviewTrigger> | undefined;
     if (outcome.passed) {
