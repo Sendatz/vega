@@ -39,6 +39,8 @@
 ## Implementation harness and model
 
 `svega task add` (alias `svega work add`) records the identity you supply, separately from `--owner`, for example `--harness claude --model claude-sonnet-5-5` (not a default). Use the full model ID actually used: the family alias `sonnet` and the tool name `codex` are rejected. `--model` alone is valid, `--harness` requires `--model`, and each may be given once. When unknown, omit both; never infer them from the owner, an alias, or today's default. This is not proof of which model ran, and labels on existing tasks remain unverified.
+- Retry identity: when a different implementer takes over, pass both `--harness` and `--model` on that attempt (`svega task run-checks task-1 --harness claude --model claude-opus-5-5`). Both are accepted only while the task is in progress. The new pair replaces the stored one and is recorded on that attempt, pass or fail; earlier history stays and later reviews use the new pair. Omit both to keep the stored pair. Never guess a pair for an implementer you cannot identify.
+- Check one worker observation: `svega task check-worker <task> <worker-id> <file> [--json]` reads a JSON file with `harness`, `workerId`, `worktree` (equal to `binding.worktreeRoot`), `display`, and a `catalog` of `{id, resolvedModel, label}` entries, and compares it with the task's stored pair. A match exits 0. A mismatch exits 1 with `unverified:` and a reason: `request`, `binding`, `catalog`, or `display`. It is read-only and contacts no coding tool, so a match shows that the file agrees with the task, not which model is running.
 
 ## Planning waves
 
