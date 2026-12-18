@@ -7,13 +7,13 @@ import { test } from 'node:test';
 import type { ResolvedPolicySet, VerdictRecord, WorkItem } from './types.js';
 import { computeDeltaFingerprint, computeGitPatchId, computeVerdictReceiptDigest, signReceiptDigest } from './core/verdict-ledger.js';
 import { unattendedDeployment, unattendedDigest } from './cli-feature-settings.js';
-import { recordAutomationHold } from './core/automation-hold.js';
+import { recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
 import { checkVerifiedCandidate, type VerifiedCandidateResult } from './runners/verified-candidate.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 import { fixture, signingKey, spawns, untrusted, type Driver, type Feature } from './runners/verified-candidate.test.fixture.js';
 import { issueReviewedCandidate, type FeaturePatch, type IssueRequest } from './cli-features.js';
 
-type ReviewedReload = (input: Omit<IssueRequest, 'caller'> & { readonly holdDir: string }, loadPatch: (
+type ReviewedReload = (input: Omit<IssueRequest, 'caller'>, loadPatch: (
   record: VerdictRecord,
 ) => Promise<FeaturePatch & { readonly protectedPaths: ResolvedPolicySet['protectedPaths'] }>) => Promise<
   VerifiedCandidateResult & { readonly risk: LandingRiskVerdict; readonly eligible: boolean }
@@ -67,6 +67,7 @@ function bugItem(root: string, baseSha: string): WorkItem {
 function request(options: Awaited<ReturnType<typeof fixture>>['options'], record: VerdictRecord, items = [workItem(options.repoRoot, record)]): IssueRequest {
   return {
     repoRoot: options.repoRoot, cacheRoot: options.cacheRoot, trunkSha: options.trunkSha,
+    holdDir: join(options.cacheRoot, '..', 'holds'),
     env: {
       SVEGA_PR_NUMBER: String(prNumber), SVEGA_PR_HEAD_SHA: options.headSha,
       SVEGA_VERIFIER_SIGNING_KEY: signingKey, SVEGA_AUTHORIZED_VERIFIERS: reviewer,
@@ -76,7 +77,7 @@ function request(options: Awaited<ReturnType<typeof fixture>>['options'], record
   };
 }
 
-function reloadRequest(input: IssueRequest, holdDir: string): Omit<IssueRequest, 'caller'> & { readonly holdDir: string } {
+function reloadRequest(input: IssueRequest, holdDir = input.holdDir): Omit<IssueRequest, 'caller'> {
   const { repoRoot, env, prNumber, headSha, records, items, cacheRoot, trunkSha } = input;
   return { repoRoot, env, prNumber, headSha, records, items, cacheRoot, trunkSha, holdDir };
 }
@@ -264,6 +265,104 @@ test('reviewed candidate reload denies missing evidence and honors a matching fe
   assert.equal(held.valid, true);
   assert.equal(held.eligible, false);
   assert.deepEqual(held.reasons, ['feature-held']);
+  assert.equal((await spawns(value.spawnLog)).length, 1);
+});
+
+test('unrelated resolved holds preserve reviewed candidate eligibility', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  const value = await fixture({ 'src/app.txt': 'fixed\n', 'src/app.test.ts': "import './app.js';\n" });
+  await checkout(value.root, 'reviewed-topic');
+  const options = value.options;
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record);
+  await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  const unrelated = await recordAutomationHold(input.holdDir, {
+    revision: options.headSha, policyDigest: 'a'.repeat(64), featureId: 'docs', reason: 'ci',
+  });
+  await resolveAutomationHold(input.holdDir, unrelated.id, 'operator', 'unrelated fixture resolution');
+  const result = await checkReviewedCandidate(reloadRequest(input), async (selected) => ({
+    ...(await patchFor(options, selected)), protectedPaths: [],
+  }));
+  assert.equal(result.valid, true, result.reasons.join('\n'));
+  assert.equal(result.eligible, true, result.reasons.join('\n'));
+  assert.equal((await spawns(value.spawnLog)).length, 1);
+});
+
+test('matching resolved holds invalidate old receipts until issuance binds their recovery', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  for (const [featureId, nextReason] of [['app', 'ci'], ['*', 'feature'], ['@release', 'release']] as const) {
+    const value = await fixture({ 'src/app.txt': 'fixed\n', 'src/app.test.ts': "import './app.js';\n" });
+    await checkout(value.root, 'reviewed-topic');
+    const options = value.options;
+    const record = await signedRecord(value.root, options.baseSha, options.headSha);
+    const input = request(options, record);
+    const load = async (selected: VerdictRecord) => ({
+      ...(await patchFor(options, selected)), protectedPaths: [],
+    });
+    await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+    const initialSpawns = (await spawns(value.spawnLog)).length;
+    const first = await recordAutomationHold(input.holdDir, {
+      revision: options.headSha, policyDigest: 'b'.repeat(64), featureId, reason: 'feature',
+    });
+    const active = await checkReviewedCandidate(reloadRequest(input), load);
+    assert.equal(active.valid, true, active.reasons.join('\n'));
+    assert.equal(active.eligible, false);
+    assert.ok(active.reasons.includes(featureId === '@release' ? 'release-held' : 'feature-held'));
+    await resolveAutomationHold(input.holdDir, first.id, 'operator', 'private fixture resolution');
+    const stale = await checkReviewedCandidate(reloadRequest(input), load);
+    assert.equal(stale.valid, false);
+    assert.equal(stale.eligible, false);
+    assert.equal((await spawns(value.spawnLog)).length, initialSpawns);
+
+    await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+    const recovered = await checkReviewedCandidate(reloadRequest(input), load);
+    assert.equal(recovered.valid, true, recovered.reasons.join('\n'));
+    assert.equal(recovered.eligible, true, recovered.reasons.join('\n'));
+    const second = await recordAutomationHold(input.holdDir, {
+      revision: options.headSha, policyDigest: 'c'.repeat(64), featureId, reason: nextReason,
+    });
+    const heldAgain = await checkReviewedCandidate(reloadRequest(input), load);
+    assert.equal(heldAgain.valid, true, heldAgain.reasons.join('\n'));
+    assert.equal(heldAgain.eligible, false);
+    assert.ok(heldAgain.reasons.includes(featureId === '@release' ? 'release-held' : 'feature-held'));
+    assert.equal(second.featureId, featureId);
+    assert.equal((await spawns(value.spawnLog)).length, initialSpawns + 1);
+  }
+});
+
+test('reviewed candidate reload rejects a corrupt hold store', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  const value = await fixture();
+  await checkout(value.root, 'reviewed-topic');
+  const options = value.options;
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record);
+  const hold = await recordAutomationHold(input.holdDir, {
+    revision: options.headSha, policyDigest: 'd'.repeat(64), featureId: 'app', reason: 'ci',
+  });
+  await resolveAutomationHold(input.holdDir, hold.id, 'operator', 'private fixture resolution');
+  await writeFile(join(input.holdDir, 'resolutions', `${hold.id}.json`), '{');
+  await assert.rejects(checkReviewedCandidate(reloadRequest(input), async (selected) => ({
+    ...(await patchFor(options, selected)), protectedPaths: [],
+  })));
+  assert.equal((await spawns(value.spawnLog)).length, 0);
+});
+
+test('reviewed candidate reload requires a recheck when a matching hold resolves mid-check', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  const value = await fixture({ 'src/app.txt': 'fixed\n', 'src/app.test.ts': "import './app.js';\n" });
+  await checkout(value.root, 'reviewed-topic');
+  const options = value.options;
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record);
+  await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+  const hold = await recordAutomationHold(input.holdDir, {
+    revision: options.headSha, policyDigest: 'f'.repeat(64), featureId: 'app', reason: 'ci',
+  });
+  await assert.rejects(checkReviewedCandidate(reloadRequest(input), async (selected) => {
+    await resolveAutomationHold(input.holdDir, hold.id, 'operator', 'private fixture resolution');
+    return { ...(await patchFor(options, selected)), protectedPaths: [] };
+  }), /recheck is required/);
   assert.equal((await spawns(value.spawnLog)).length, 1);
 });
 
