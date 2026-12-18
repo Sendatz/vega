@@ -676,9 +676,8 @@ if (process.env.SVEGA_TEST_PROFILE === '1') {
 }
 
 const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(2);
-process.stdout.write(
-  `Tests: ${totalPass} passed, ${totalFail} failed across ${targetFiles.length} files (${concurrency} workers, ${shards.length} shards) in ${elapsedSec}s\n`,
-);
+process.stdout.write(`Test Run: ${targetFiles.length} files (${concurrency} workers, ${shards.length} shards) in ${elapsedSec}s\n`);
+process.stdout.write(`Tests: ${totalPass} passed, ${totalFail} failed, ${totalPass + totalFail} total\n`);
 
 if (totalFail > 0 || hasWorkerError) {
   process.exitCode = 1;
