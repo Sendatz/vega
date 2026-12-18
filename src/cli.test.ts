@@ -151,7 +151,16 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
   const installation = join(modules, '@sendatz', 'vega');
   mkdirSync(installation, { recursive: true });
   cpSync('package.json', join(installation, 'package.json'));
-  copyDirSync('dist', join(installation, 'dist'));
+  const copyProdDist = (srcDir: string, dstDir: string): void => {
+    mkdirSync(dstDir, { recursive: true });
+    for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+      const s = join(srcDir, entry.name);
+      const d = join(dstDir, entry.name);
+      if (entry.isDirectory()) copyProdDist(s, d);
+      else if (entry.isFile() && entry.name.endsWith('.js') && !entry.name.includes('.test.')) cpSync(s, d);
+    }
+  };
+  copyProdDist('dist', join(installation, 'dist'));
   copyDirSync(join('node_modules', 'typescript'), join(modules, 'typescript'));
   writeFileSync(join(cwd, 'index.ts'), 'export const answer: number = 42;');
   writeFileSync(join(cwd, 'tsconfig.json'), '{}');

@@ -14,9 +14,21 @@ const posixOnly = { skip: process.platform === 'win32', timeout: 120_000 };
 
 const builder = `#!/bin/sh
 set -eu
-prompt=$(cat)
-task=$(printf '%s\\n' "$prompt" | sed -n 's/^Task: //p' | head -n 1)
-id=$(printf '%s\\n' "$prompt" | sed -n 's/^Implement job \\([^ ]*\\) in .*/\\1/p' | head -n 1)
+task=''
+id=''
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    'Task: '*)
+      if [ -z "$task" ]; then task="\${line#Task: }"; fi
+      ;;
+    'Implement job '*)
+      if [ -z "$id" ]; then
+        rest="\${line#Implement job }"
+        id="\${rest%% *}"
+      fi
+      ;;
+  esac
+done
 log="$FIXTURE_EVENTS"
 pair_log="$log.pair"
 printf 'start %s\\n' "$id" >> "$log"
@@ -24,7 +36,17 @@ case "$task" in
   *PAIR*)
     printf '%s\\n' "$id" >> "$pair_log"
     tries=0
-    while [ "$(awk 'NF && !a[$0]++ { n++ } END { print n+0 }' "$pair_log")" -lt 2 ]; do
+    while :; do
+      uniq_count=0
+      seen_ids=' '
+      while IFS= read -r pid || [ -n "$pid" ]; do
+        [ -n "$pid" ] || continue
+        case "$seen_ids" in
+          *" $pid "*) ;;
+          *) seen_ids="$seen_ids$pid "; uniq_count=$((uniq_count + 1)) ;;
+        esac
+      done < "$pair_log"
+      [ "$uniq_count" -ge 2 ] && break
       tries=$((tries + 1))
       if [ "$tries" -gt 1500 ]; then exit 3; fi
       sleep 0.02
@@ -44,8 +66,14 @@ for step in $task; do
         *:*) file="\${value%%:*}"; lines="\${value#*:}" ;;
         *) file="$value"; lines=1 ;;
       esac
-      mkdir -p "$(dirname "$file")"
-      awk -v n="$lines" 'BEGIN { for (i = 0; i < n; i++) print "changed" }' > "$file"
+      case "$file" in
+        */*) mkdir -p "\${file%/*}" ;;
+      esac
+      if [ "$lines" -eq 1 ]; then
+        printf 'changed\\n' > "$file"
+      else
+        awk -v n="$lines" 'BEGIN { for (i = 0; i < n; i++) print "changed" }' > "$file"
+      fi
       ;;
     binary)
       printf '\\000\\012\\000\\012' > "$value"
@@ -64,10 +92,23 @@ printf 'end %s\\n' "$id" >> "$log"
 `;
 
 const verifier = `#!/bin/sh
-prompt=$(cat)
-id=$(printf '%s\\n' "$prompt" | sed -n 's/^Independently review job \\([^ ]*\\) in .*/\\1/p' | head -n 1)
+id=''
+reject=0
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    'Independently review job '*)
+      if [ -z "$id" ]; then
+        rest="\${line#Independently review job }"
+        id="\${rest%% *}"
+      fi
+      ;;
+    'Task: '*REJECT*)
+      reject=1
+      ;;
+  esac
+done
 printf '%s\\n' "$id" >> "$FIXTURE_LOG"
-if printf '%s\\n' "$prompt" | grep -q '^Task: .*REJECT'; then
+if [ "$reject" -eq 1 ]; then
   printf '%s' '{"verdict":"reject","summary":"Rejected","blockingReasons":["fixture rejection"]}'
 else
   printf '%s' '{"verdict":"approve","summary":"Approved"}'
