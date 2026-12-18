@@ -139,6 +139,7 @@ import { parseArchitecturePolicy } from './core/architecture-policy.js';
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
+import { isNodeTestRepro, matchesNodeRepro } from './runners/repro-node-match.js';
 import type { WorkExecResult, WorkExecutor } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
@@ -4525,35 +4526,37 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       ? undefined
       : async () => {
           const reproScratch = join(scratchRoot, 'repro');
+          const rerun = async (cwd: string, isolated: boolean) => {
+            const output = await runReproCommand({
+              argv: reproProof.command,
+              cwd,
+              env: args.env,
+              timeoutMs: 600_000,
+              scratchRoot: reproScratch,
+              baseSha: gateBaseSha,
+              isolated,
+            });
+            if (claimed.kind !== 'bug' || !isNodeTestRepro(reproProof.command)) return output;
+            const matchedFailure = await matchesNodeRepro({
+              recorded: reproProof,
+              artifactsDir: workArtifactsDir(state.evidenceDir, storedId),
+              attempt: claimed.reproAttempts,
+              rerun: output,
+              cwd,
+            });
+            return { ...output, matchedFailure };
+          };
           if (reproProof.isolated) {
-            const output = await withDetachedWorktree(
+            return withDetachedWorktree(
               state.root,
               state.repoCacheRoot,
               state.cacheRoot,
               `gate-repro-${storedId}-${randomUUID().slice(0, 8)}`,
               headSha,
-              (detachedPath) => runReproCommand({
-                argv: reproProof.command,
-                cwd: detachedPath,
-                env: args.env,
-                timeoutMs: 600_000,
-                scratchRoot: reproScratch,
-                baseSha: gateBaseSha,
-                isolated: true,
-              }),
+              (detachedPath) => rerun(detachedPath, true),
             );
-            return output;
           }
-          const output = await runReproCommand({
-            argv: reproProof.command,
-            cwd: worktreeRoot,
-            env: args.env,
-            timeoutMs: 600_000,
-            scratchRoot: reproScratch,
-            baseSha: gateBaseSha,
-            isolated: false,
-          });
-          return output;
+          return rerun(worktreeRoot, false);
         };
 
     let gateReport: GateReport | undefined;
