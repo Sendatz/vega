@@ -62,6 +62,7 @@ export interface ReproRun {
   readonly baseSha: string;
   readonly isolated: boolean;
   readonly durationMs: number;
+  readonly workspaceDigest?: string;
 }
 
 export type GateOutcome =
@@ -285,16 +286,21 @@ function isWorkBinding(value: unknown): value is WorkBinding {
     && [worktreeRoot, branch, baseRef, baseSha].every(isText);
 }
 
+function isWorkspaceDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && value !== '0'.repeat(64);
+}
+
 function isReproProof(value: unknown): value is ReproProof {
   if (!isRecord(value)) return false;
-  const { command, exitCode, stdoutDigest, stderrDigest, baseSha, expectation, isolated, durationMs, ranAt } = value;
+  const { command, exitCode, stdoutDigest, stderrDigest, baseSha, expectation, isolated, durationMs, ranAt, workspaceDigest } = value;
   return Array.isArray(command) && command.length > 0 && command.every((part) => typeof part === 'string')
     && typeof exitCode === 'number' && Number.isSafeInteger(exitCode)
     && [stdoutDigest, stderrDigest, baseSha].every(isText)
     && (expectation === 'fail' || expectation === 'pass')
     && typeof isolated === 'boolean'
     && isNonnegative(durationMs)
-    && isTimestamp(ranAt);
+    && isTimestamp(ranAt)
+    && (workspaceDigest === undefined || isWorkspaceDigest(workspaceDigest));
 }
 
 function isFormalModelGateOutcome(value: unknown): boolean {
@@ -900,6 +906,9 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
       `Cannot record a base command on change task ${displayId} without --accept-passing-base. Run svega task reproduce ${displayId} --accept-passing-base -- <command>.`,
     );
   }
+  if (run.workspaceDigest !== undefined && !isWorkspaceDigest(run.workspaceDigest)) {
+    throw new Error('Base workspace digest must be a nonzero lowercase SHA-256 digest.');
+  }
   if (run.timedOut) {
     throw new Error('The command did not run (timed out). Provide a command that exits on the base revision.');
   }
@@ -927,6 +936,7 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
       isolated: run.isolated,
       durationMs: run.durationMs,
       ranAt: now,
+      ...(run.workspaceDigest === undefined ? {} : { workspaceDigest: run.workspaceDigest }),
     };
     const event: WorkEvent = {
       at: now,
@@ -958,6 +968,7 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
     isolated: run.isolated,
     durationMs: run.durationMs,
     ranAt: now,
+    ...(run.workspaceDigest === undefined ? {} : { workspaceDigest: run.workspaceDigest }),
   };
   const event: WorkEvent = { at: now, from: 'created', to: 'created', cause: 'repro', note: 'pass' };
   return {

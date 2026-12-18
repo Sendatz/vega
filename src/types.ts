@@ -1125,6 +1125,7 @@ export interface ReproProof {
   readonly isolated: boolean;
   readonly durationMs: number;
   readonly ranAt: string;
+  readonly workspaceDigest?: string;
 }
 
 export interface GateProof {
