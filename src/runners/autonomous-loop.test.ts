@@ -295,12 +295,13 @@ test('gates a prepared job and reports diff evidence while enforcing workflow tr
   await writeFile(join(job.worktreePath, 'tracked.txt'), 'updated\n');
   await writeFile(join(job.worktreePath, 'new.txt'), 'new\n');
   const commands: string[] = [];
+  const passingTap = 'TAP version 13\n# Subtest: adds\nok 1 - adds\n  ---\n  duration_ms 0.3\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 3\n';
   const inputs: Parameters<typeof runMissionGate>[0] = {
     runId, jobId: job.jobId, cacheRoot, svegaBin: 'test-svega',
     executor: async ({ command, args, cwd }) => {
       assert.equal(cwd, job.worktreePath);
       commands.push(`${command} ${args.join(' ')}`);
-      return { exitCode: 0, stdout: 'evidence', stderr: '' };
+      return { exitCode: 0, stdout: args[0] === 'test' ? passingTap : 'evidence', stderr: '' };
     },
     postCheckWorkflows: [
       { id: 'pr', stage: 'pre-pr', command: 'verify pr', required: true },

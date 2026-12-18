@@ -23,7 +23,8 @@ import { matchesPolicyPattern } from '../core/policy-pack.js';
 import { evaluateTaskScope } from '../core/scope-budget.js';
 import { ambientEnv } from '../core/signing-env.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
-import type { GateReport, PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
+import type { GateReport, PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestExecutionEvidence, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
+import { readMissionTestReport, type MissionTestReading } from './mission-test-report.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 
 export type MissionExecutionMode = 'harness-native' | 'orchestrator-native' | 'headless';
@@ -547,7 +548,7 @@ export interface MissionGateOptions extends MissionJobKey {
   readonly gateVerifier?: (input: { readonly jobId: string; readonly worktreePath: string; readonly baseSha: string }) =>
     Promise<{ readonly passed: boolean; readonly summary?: string; readonly checks?: GateReport['checks'] }>;
   readonly runTestMode?: (worktreePath: string, mode: TestRunMode, requireConfigured?: boolean) =>
-    Promise<Pick<TestRunResult, 'exitCode' | 'stdout' | 'stderr'> | undefined>;
+    Promise<(Pick<TestRunResult, 'exitCode' | 'stdout' | 'stderr'> | TestRunResult) | undefined>;
   readonly postCheckWorkflows?: readonly WorkflowHookDefinition[];
   readonly trustStatus?: TrustStatus;
   readonly authorizeWorkflows?: (job: PreparedMissionJob, workflows: readonly PlannedWorkflow[]) => Promise<TrustStatus>;
@@ -791,6 +792,80 @@ function runTrustedGateCommand(options: MissionGateOptions, trustStatus: TrustSt
   return runGateCommand(options.executor ?? executeCommand, id, shellCommand);
 }
 
+const TEST_COUNT_KEYS = ['total', 'passed', 'failed', 'skipped', 'cancelled'] as const;
+const STRUCTURED_TEST_KEYS = ['mode', 'status', 'execution', 'tool', 'durationMs', 'command'] as const;
+
+function isTestCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isTestDuration(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function hasExecutionCounts(value: unknown): value is TestExecutionEvidence {
+  if (!isRecord(value) || value.status !== 'success') return false;
+  return TEST_COUNT_KEYS.every((key) => isTestCount(value[key]));
+}
+
+function isCompleteStructuredTestResult(value: unknown, expectedMode: string): boolean {
+  if (!isRecord(value) || value.mode !== expectedMode || value.status !== 'pass'
+    || (value.tool !== 'jest' && value.tool !== 'vitest' && value.tool !== 'node-test' && value.tool !== 'generic-test')
+    || !isTestDuration(value.durationMs)
+    || typeof value.command !== 'string' || value.command.trim() === ''
+    || value.exitCode !== 0
+    || typeof value.stdout !== 'string' || typeof value.stderr !== 'string') return false;
+  return hasExecutionCounts(value.execution);
+}
+
+function testFailureReason(reading: MissionTestReading): string {
+  if (reading.kind === 'failed') return reading.reason;
+  if (reading.kind === 'rejected') return reading.reason;
+  return reading.execution.status;
+}
+
+function testGateCheck(
+  command: Extract<MissionGateCommand, { readonly kind: 'test' }>,
+  invocation: HarnessCommandSpec,
+  cwd: string,
+  result: Pick<TestRunResult, 'exitCode' | 'stdout' | 'stderr'> | TestRunResult,
+): MissionGateCheck {
+  const record: Record<string, unknown> = isRecord(result) ? result : {};
+  const structured = STRUCTURED_TEST_KEYS.some((key) => Object.hasOwn(record, key));
+  const output = structured
+    ? JSON.stringify({
+      mode: record.mode,
+      status: record.status,
+      execution: record.execution,
+      exitCode: record.exitCode,
+      stdout: record.stdout,
+      stderr: record.stderr,
+    })
+    : result.stdout;
+  const outputStderr = structured ? '' : result.stderr;
+  const reading = readMissionTestReport({
+    stdout: output,
+    stderr: outputStderr,
+    exitCode: result.exitCode,
+    expectedMode: command.mode,
+    workspace: { cwd, root: cwd },
+  });
+  const successful = reading.kind === 'raw' || reading.kind === 'report'
+    ? reading.execution.status === 'success'
+    : false;
+  const validStructured = !structured || isCompleteStructuredTestResult(record, command.mode);
+  const passed = result.exitCode === 0 && successful && validStructured;
+  return {
+    id: 'test', status: passed ? 'pass' : 'fail', command: invocation,
+    exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr,
+    ...(passed || result.exitCode !== 0 ? {} : {
+      summary: validStructured
+        ? `Test execution evidence was not proven (${testFailureReason(reading)}).`
+        : 'Test execution metadata was incomplete or invalid.',
+    }),
+  };
+}
+
 async function runPreparedCheck(
   options: MissionGateOptions, job: PreparedMissionJob, command: Exclude<MissionGateCommand, PlannedWorkflow>, index: string,
 ): Promise<MissionGateCheck> {
@@ -808,22 +883,29 @@ async function runPreparedCheck(
   }
   const args = command.kind === 'check' ? ['check', '--base', baseSha] : ['test', '--mode', command.mode];
   const invocation = { command: options.svegaBin ?? 'svega', args: [...(options.svegaArgs ?? []), ...args], cwd };
-  if (command.kind === 'test' && options.runTestMode !== undefined) {
+  if (command.kind === 'test') {
+    if (options.runTestMode !== undefined) {
+      try {
+        const result = await options.runTestMode(cwd, command.mode, command.requireConfigured);
+        if (result !== undefined) {
+          return testGateCheck(command, invocation, cwd, result);
+        }
+        if (command.requireConfigured) {
+          return { id: 'test', status: 'fail', summary: `No test command for mode "${command.mode}" in the job policy.` };
+        }
+      } catch (error) {
+        return { id: 'test', status: 'fail', command: invocation, summary: errorMessage(error) };
+      }
+    }
     try {
-      const result = await options.runTestMode(cwd, command.mode, command.requireConfigured);
-      if (result !== undefined) {
-        const { exitCode, stdout, stderr } = result;
-        return { id: 'test', status: exitCode === 0 ? 'pass' : 'fail', command: invocation, exitCode, stdout, stderr };
-      }
-      if (command.requireConfigured) {
-        return { id: 'test', status: 'fail', summary: `No test command for mode "${command.mode}" in the job policy.` };
-      }
+      const result = await (options.executor ?? executeCommand)(invocation);
+      return testGateCheck(command, invocation, cwd, result);
     } catch (error) {
       return { id: 'test', status: 'fail', command: invocation, summary: errorMessage(error) };
     }
   }
   return runGateCommand(options.executor ?? executeCommand, command.kind, invocation,
-    command.kind === 'check' ? { GIT_INDEX_FILE: index } : undefined);
+    { GIT_INDEX_FILE: index });
 }
 
 export async function runMissionGate(options: MissionGateOptions): Promise<MissionGateOutcome> {
