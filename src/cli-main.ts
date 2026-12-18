@@ -52,6 +52,7 @@ import { evaluateTrunkImpact, executeSafeLanding, formatLandingReportText } from
 import { blockingGateDisplayIds } from './core/gate-admission.js';
 import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
+import { resolveLinkedWorkItem } from './cli-review-task.js';
 import { parseWaveTasks } from './cli-wave-tasks.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 import { evaluateLandingGuard } from './core/landing-guard.js';
@@ -94,6 +95,7 @@ import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './c
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
 import { appendTaskException } from './core/work-exception.js';
+import { matchesRejectedChange } from './core/review-rejection.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { recordScopeReview, scopeReviewApplies } from './core/scope-review-record.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
@@ -140,7 +142,7 @@ import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
 import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
-  RatchetedCheckResult, RawCheckOutput, StackId, TestBudgetReadinessSummary, TestImpactSelection, TestRunMode, TestRunResult, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
+  RatchetedCheckResult, RawCheckOutput, RejectedChange, StackId, TestBudgetReadinessSummary, TestImpactSelection, TestRunMode, TestRunResult, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
 
 export function cliVersion(): string {
@@ -2996,9 +2998,37 @@ async function verdict(args: Invocation): Promise<number> {
         gateSummary: args.value('gate-summary') ?? mission?.gateSummary ?? '',
         ...(runId === undefined ? {} : { runId: required(runId, '--run-id') }), ...signatureField,
       };
-      const writeVerdict = () => recordVerdict(ledger, {
+      const ledgerInput = {
         ...input, ...(countersign !== undefined && hasMatchingCountersign(input, countersign) ? { countersign } : {}),
-      }, authPolicy);
+      };
+      const writeVerdict = () => updateWorkStore(defaultWorkStorePath(state.evidenceDir), async (store) => {
+        const item = resolveLinkedWorkItem(store, input.prRef);
+        if (item === undefined) {
+          return { store, result: await recordVerdict(ledger, ledgerInput, authPolicy) };
+        }
+        if (verifierId.trim() === item.ownerId.trim()) {
+          throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
+        }
+        const lockedHeadSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
+        if (lockedHeadSha !== patch.headSha) {
+          throw new Error('Checked-out HEAD changed while the verdict was prepared. Re-run the review command.');
+        }
+        const treeSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', `${patch.headSha}^{tree}`])).trim();
+        const candidate: RejectedChange = {
+          headSha: patch.headSha,
+          treeSha,
+          deltaFingerprint: patch.deltaFingerprint,
+        };
+        if (decision !== 'fail' && item.history.some((event) => event.rejectedChange !== undefined && matchesRejectedChange(candidate, event.rejectedChange))) {
+          throw new Error('This change was already rejected. Modify the change and run checks again.');
+        }
+        const context = {
+          taskId: item.id,
+          treeSha,
+          ...(item.pr === undefined ? {} : { linkedPr: item.pr }),
+        };
+        return { store, result: await recordTaskVerdict(ledger, ledgerInput, context, authPolicy) };
+      });
       const fleetId = args.value('fleet-id');
       const record = fleetId === undefined ? await writeVerdict() : await withFleetStore(state, true, async (path, store) => {
         const item = store.items.find(({ id }) => id === fleetId);
