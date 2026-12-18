@@ -18,6 +18,7 @@ const unsplitFiles = new Set([
 
 const seedWeightsMs = {
   'dist/cli.test.js': 18500,
+  'dist/runners/test-evidence.test.js': 6000,
   'dist/phase5-mutants.test.js': 14000,
   'dist/cli-task-observation-pool.test.js': 11500,
   'dist/ci-approval-consumer.test.js': 11000,
@@ -662,8 +663,9 @@ if (hostLoad <= hostCores * 0.7) {
   saveCachedTimings(cachedTimings, measured);
 }
 
-if (process.env.SVEGA_DISABLE_TEST_BUDGET !== '1') {
-  const explicitBudget = process.env.SVEGA_NEW_TEST_BUDGET_MS !== undefined && process.env.SVEGA_NEW_TEST_BUDGET_MS !== '';
+const explicitBudget = process.env.SVEGA_NEW_TEST_BUDGET_MS !== undefined && process.env.SVEGA_NEW_TEST_BUDGET_MS !== '';
+const skipHostedDarwinWallBudget = !explicitBudget && Boolean(process.env.CI) && process.platform === 'darwin';
+if (process.env.SVEGA_DISABLE_TEST_BUDGET !== '1' && !skipHostedDarwinWallBudget) {
   const newBudgetMs = Number(explicitBudget ? process.env.SVEGA_NEW_TEST_BUDGET_MS : '5000');
   const endLoad = loadavg()[0] ?? hostLoad;
   const peakLoad = Math.max(hostLoad, endLoad);
