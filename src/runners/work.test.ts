@@ -208,7 +208,7 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
     isolated: false,
     durationMs: 10,
   }, false, T0);
-  const withRepro = await runWorkGate({
+  const gateWithRerun = (match: { readonly matchedFailure?: boolean }) => runWorkGate({
     item: withReproItem,
     headSha: HEAD_SHA,
     baseSha: BASE_SHA,
@@ -229,11 +229,19 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
       stdoutTruncated: false,
       stderrTruncated: false,
       execution: { status: 'success', format: 'tap', total: 1, passed: 1, failed: 0, skipped: 0, cancelled: 0 },
+      ...match,
     }),
   });
+  const withRepro = await gateWithRerun({ matchedFailure: true });
   assert.equal(withRepro.passed, true);
   assert.equal(withRepro.proof.treeSha, TREE_SHA);
   assert.equal(withRepro.proof.reproRerun?.exitCode, 0);
+
+  for (const match of [{ matchedFailure: false }, {}]) {
+    const unmatched = await gateWithRerun(match);
+    assert.equal(unmatched.passed, false);
+    assert.equal(unmatched.reason, 'repro: assertion mismatch');
+  }
 });
 
 test('observeWork handles offline gh, no PR, PR states with CI rollup, invalid JSON, and budget exhaustion', async (t) => {

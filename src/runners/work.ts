@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { realpath, stat, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
+import { basename } from 'node:path/win32';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   GateProof,
@@ -36,6 +37,7 @@ import {
 } from '../core/verdict-ledger.js';
 import { pendingTaskException } from '../core/work-exception.js';
 import type { GateOutcome, ReproRun } from '../core/work.js';
+import { nodeReproMode } from '../core/repro-node-mode.js';
 import { reproProofGap } from '../core/repro-proof.js';
 import type { ReproRerun } from '../core/repro-proof.js';
 import { failedTestNames } from './failed-test-names.js';
@@ -94,7 +96,7 @@ export interface RunWorkGateOptions {
   readonly check: () => Promise<GateReport & { readonly changedFiles?: readonly string[] }>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout' | 'budget'>>>;
   readonly testModeName?: string;
-  readonly rerunRepro?: () => Promise<ReproRerun>;
+  readonly rerunRepro?: () => Promise<ReproRerun & { readonly matchedFailure?: boolean }>;
   readonly recordedBaseIsAncestor?: boolean;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
@@ -435,6 +437,11 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push('repro: base');
     } else if (gap !== undefined) {
       failing.push(`repro: ${gap}`);
+    } else if (options.item.kind === 'bug'
+      && /^node(?:\.exe)?$/.test(basename(recordedRepro.command[0] ?? ''))
+      && nodeReproMode(recordedRepro.command.slice(1)) === 'test'
+      && reproResult.matchedFailure !== true) {
+      failing.push('repro: assertion mismatch');
     }
   }
 
