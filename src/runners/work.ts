@@ -92,7 +92,7 @@ export interface RunWorkGateOptions {
   readonly baseSha: string;
   readonly policyHash: string;
   readonly check: () => Promise<GateReport & { readonly changedFiles?: readonly string[] }>;
-  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout'>>>;
+  readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout' | 'budget'>>>;
   readonly testModeName?: string;
   readonly rerunRepro?: () => Promise<ReproRerun>;
   readonly recordedBaseIsAncestor?: boolean;
@@ -404,6 +404,8 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push(`test:${mode} (exit ${testResult.exitCode})`);
     } else if (testResult.execution?.status !== 'success') {
       failing.push(`test:${mode} (execution ${testResult.execution?.status ?? 'missing'})`);
+    } else if (testResult.budget !== undefined && testResult.budget.decision.kind !== 'pass') {
+      failing.push(`test:${mode} (test-budget ${testResult.budget.decision.kind})`);
     }
   }
   const recordedRepro = 'repro' in options.item ? options.item.repro : undefined;

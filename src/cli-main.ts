@@ -5509,11 +5509,26 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
   const { file, isolated = false, dryRun = false } = settings;
   const cacheRoot = resolveCacheRoot(args.env);
   const packageManager = detectPackageManager(repo.root);
+  const configuredModeBudget = resolved.policy.testBudget !== undefined
+    ? resolveEffectiveModeBudgets(resolved.policy, resolved.policy.policyPreset)[mode]
+    : undefined;
+  const budgetBaseSha = configuredModeBudget !== undefined && !dryRun
+    ? await resolveCommit(repo.root, 'HEAD').catch(() => undefined)
+    : undefined;
+  const budgetPlan = configuredModeBudget === undefined
+    ? undefined
+    : {
+        mode,
+        budget: configuredModeBudget,
+        explicit: true,
+        ...(budgetBaseSha === undefined ? {} : { baseSha: budgetBaseSha }),
+      };
   const options = {
     worktreeRoot: repo.root, mode, cacheRoot, isolated,
     env: settings.nativeEnvironment ?? args.env,
     ...(file === undefined ? {} : { file }),
     ...(packageManager === undefined ? {} : { packageManager }),
+    ...(budgetPlan === undefined ? {} : { budgetPlan }),
   };
   const tests = resolved.policy.tests;
   const spec = Object.hasOwn(tests, mode) ? tests[mode] : undefined;
