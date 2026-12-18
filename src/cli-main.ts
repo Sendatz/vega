@@ -80,6 +80,9 @@ import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPattern
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
+import { executionCostsPath } from './core/execution-path.js';
+import { readExecutionCosts } from './core/execution-store.js';
+import { summarizeExecutionCosts } from './core/execution-summary.js';
 import { summarizeHarnessModels } from './core/harness-economics.js';
 import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
@@ -386,7 +389,7 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path> | identities [--samples <path>] [--json]',
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path> | identities [--samples <path>] [--json] | executions [--json]',
     options: { samples: option, recommend: flag, input: option },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
@@ -6359,10 +6362,28 @@ async function reportAgentIdentities(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function reportAgentExecutions(args: Invocation): Promise<number> {
+  if (args.positionals.length > 1) throw new Error('agents executions takes no other arguments');
+  if (args.value('samples') !== undefined) throw new Error('agents executions does not accept --samples');
+  if (args.flag('recommend')) throw new Error('agents executions does not accept --recommend');
+  const { root } = await repository(args);
+  const repoId = economicsRepoId(await gitCommonDir(root), args.env);
+  const path = resolve(executionCostsPath(resolveCacheRoot(args.env), repoId));
+  const phases = summarizeExecutionCosts(await readExecutionCosts(path));
+  const usd = (value: number | null) => value === null ? 'missing' : reportDollars(value);
+  args.print({ phases }, phases.length === 0 ? 'No execution costs recorded for this repository' : [
+    'phase\texecutions\tduration (ms)\tmeasured\tmeasured (USD)\testimated\testimated (USD)\tmissing\ttotal measured (USD)',
+    ...phases.map((row) => [row.phase, row.executions, row.durationMs, row.measuredCount, usd(row.measuredUsd),
+      row.estimatedCount, usd(row.estimatedUsd), row.missingCount, usd(row.totalMeasuredUsd)].join('\t')),
+  ].join('\n'));
+  return 0;
+}
+
 async function agents(args: Invocation): Promise<number> {
   const [action = 'list', first, second] = args.positionals;
   if (action === 'compare') return compareAgents(args);
   if (action === 'identities') return reportAgentIdentities(args);
+  if (action === 'executions') return reportAgentExecutions(args);
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
@@ -7393,7 +7414,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare' && action !== 'identities';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare' && action !== 'identities' && action !== 'executions';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
