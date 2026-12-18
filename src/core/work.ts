@@ -445,6 +445,25 @@ export function latestScopeDecision(item: WorkItem): ScopeDecision | undefined {
   return undefined;
 }
 
+export function needsWorkSplit(item: WorkItem): boolean {
+  if (item.stage !== 'in-progress') return false;
+  const decision = latestScopeDecision(item);
+  if (decision?.decision === 'split') return true;
+  for (let index = item.history.length - 1; index >= 0; index -= 1) {
+    const event = item.history[index];
+    if (event?.cause !== 'verdict') continue;
+    const recorded = event.scopeDecision;
+    return isRecord(recorded) && recorded.decision === 'split';
+  }
+  return false;
+}
+
+function assertWorkNotSplit(item: WorkItem): void {
+  if (needsWorkSplit(item)) {
+    throw new Error(`${formatTaskDisplayId(item.id)} is held after an independent split review; define separate child contracts before continuing.`);
+  }
+}
+
 export function reviewScopeAllowsLanding(item: WorkItem): boolean {
   if (item.stage !== 'review-passed') return false;
   const hasRecord = Object.hasOwn(item.gate, 'scopeReview');
@@ -813,6 +832,7 @@ export function claimActiveRun(
   now: string,
   isAlive: (pid: number) => boolean = pidIsAlive,
 ): WorkItem {
+  assertWorkNotSplit(item);
   const cleaned = clearStaleActiveRun(item, isAlive);
   if (cleaned.activeRun !== undefined) {
     throw new Error(`${cleaned.id} has an active ${cleaned.activeRun.kind} run (PID ${cleaned.activeRun.pid}).`);
@@ -855,6 +875,7 @@ export function createWork(input: NewWork, id: string, now: string): WorkItem {
 }
 
 export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, now: string): WorkItem {
+  assertWorkNotSplit(item);
   const displayId = formatTaskDisplayId(item.id);
   if (item.stage !== 'created') {
     throw new Error(`Cannot reproduce ${displayId} in stage ${item.stage}. Reproduction is only legal in stage created.`);
@@ -936,6 +957,7 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
 }
 
 export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): WorkItem {
+  assertWorkNotSplit(item);
   const displayId = formatTaskDisplayId(item.id);
   if (item.stage !== 'in-progress' && item.stage !== 'checks-passed') {
     const fix = item.stage === 'created' && item.kind === 'bug'
@@ -1484,6 +1506,16 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
         kickoff: builderKickoff(item, context),
       };
     case 'in-progress':
+      if (needsWorkSplit(item)) {
+        return {
+          id: item.id,
+          title: item.title,
+          stage: item.stage,
+          stageLabel,
+          actor: 'none',
+          action: `hold ${displayId} after an independent split review; define separate child contracts before continuing`,
+        };
+      }
       if (item.lastVerdict !== undefined) {
         return {
           id: item.id,
