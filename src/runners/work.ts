@@ -107,6 +107,7 @@ export interface RunWorkGateOptions {
 export interface ObserveWorkOptions {
   readonly item: WorkItem;
   readonly trunkRef: string;
+  readonly verdictTrunkRef?: string;
   readonly repoRoot?: string;
   readonly ledgerRecord?: VerdictRecord;
   readonly ledgerRecords?: readonly VerdictRecord[];
@@ -824,7 +825,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
           } else if (moved) {
             const currentHead = branchHeadSha;
             const fastMovedBase = canFastGit
-              ? await withAmbientEnv(env, () => tryFindUniqueLooseMergeBase(gitCwd, options.trunkRef, currentHead))
+              ? await withAmbientEnv(env, () => tryFindUniqueLooseMergeBase(gitCwd, options.verdictTrunkRef ?? options.trunkRef, currentHead))
               : undefined;
             if (fastMovedBase !== undefined) {
               baseSha = fastMovedBase;
@@ -832,7 +833,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
               const mergeBase = await execLocal(
                 executor,
                 'git',
-                ['merge-base', options.trunkRef, branchHeadSha],
+                ['merge-base', options.verdictTrunkRef ?? options.trunkRef, branchHeadSha],
                 gitCwd,
                 env,
                 5000,
