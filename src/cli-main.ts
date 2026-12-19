@@ -155,7 +155,7 @@ import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
-  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordTaskVerdict, recordVerdict, resolveCommit, resolveFirstExistingCommitRef, savePendingRuleApproval, verdictPrKey } from './core/verdict-ledger.js';
+  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordStandaloneVerdict, recordTaskVerdict, resolveCommit, resolveFirstExistingCommitRef, savePendingRuleApproval, verdictPrKey } from './core/verdict-ledger.js';
 import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
 import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
@@ -3142,15 +3142,15 @@ async function verdict(args: Invocation): Promise<number> {
           throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
         }
         const usesPendingApproval = decision !== 'fail' && patch.gateLoosening.length > 0 && ledgerInput.countersign === undefined;
-        if (item !== undefined || usesPendingApproval) {
-          const lockedHeadSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
-          if (lockedHeadSha !== patch.headSha) {
-            throw new Error('Checked-out HEAD changed while the verdict was prepared. Re-run the review command.');
-          }
-        }
+        const lockedHeadSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
         const treeSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', `${patch.headSha}^{tree}`])).trim();
+        const pinned = lockedHeadSha === patch.headSha || (item === undefined && !usesPendingApproval
+          && treeSha === (await execGit(root, ['rev-parse', '--verify', '--end-of-options', `${lockedHeadSha}^{tree}`])).trim());
+        if (!pinned) {
+          throw new Error('Checked-out HEAD changed while the verdict was prepared. Re-run the review command.');
+        }
         if (item === undefined) {
-          return { store, result: await recordVerdict(ledger, ledgerInput, authPolicy, { treeSha }) };
+          return { store, result: await recordStandaloneVerdict(ledger, ledgerInput, treeSha, authPolicy) };
         }
         const candidate: RejectedChange = {
           headSha: patch.headSha,
