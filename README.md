@@ -334,6 +334,29 @@ svega task merge task-1
 svega task status
 ```
 
+### Approve one non-null assertion for one task
+
+TypeScript removes the `!` in `value!` when it compiles, so nothing checks the value at run time. Fix the finding first, preferably with a runtime check such as `if (value === null || value === undefined)`.
+
+Older findings need no approval. Snapshots are stored per worktree, so record one in that checkout before changing anything. When a saved snapshot exists for the base commit, the built-in `standard` preset automatically compares them with that exact commit. It forgives only an unchanged expression at a matching site, including in tests that an old snapshot did not list. A new or different site still fails, even if you remove an old one and the count stays the same. Without that proof nothing is forgiven, and untouched code gets no other waiver. Never record or update that snapshot from the changed tree, because new findings would then pass as old ones. `svega check --full` lists every finding, including old ones. `--preset strict` never accepts an exception.
+
+An exception is possible only when a single new built-in `ts/no-non-null-assertion` finding is the only failure in an otherwise passing `standard` task. The failed check prints a target ID, as in this example.
+
+```text
+task-1: src/search.ts:12:5 violates ts/no-non-null-assertion. Prefer fixing the finding over requesting an exception. Exception target <target-id>.
+```
+
+A separately authorized approver (Root), who is not the task owner, decides whether to approve it. A trusted context must already have `SVEGA_AUTHORIZED_ROOTS`, naming that independent approver, and `SVEGA_ROOT_SIGNING_KEY`. Never put the key on a command line or pass it to workers. In that context, record the approval with a UTC expiry time and recheck the same task.
+
+```sh
+svega task approve-exception task-1 --finding '<target-id>' --by '<approver-id>' \
+  --reason '<why-no-runtime-check>' --proof '<evidence-the-value-exists>' \
+  --expires-at '<YYYY-MM-DDTHH:MM:SSZ>'
+svega task run-checks task-1
+```
+
+Approval alone does not pass the check. A third person, neither the owner nor the approver, must still review the change independently. Recording that review and checking merge eligibility also need the trusted context, but the reviewer never receives the key. The signed approval stays in the task history. It stops working after a new commit, a change to the base or rules, or expiry. Land it only by hand with `svega task merge` and no `--auto-merge` or queue option, after fresh CI on that commit.
+
 ---
 
 ## Checks before protected branch updates
@@ -381,7 +404,7 @@ For stateful transitions such as retries, permission revocation, concurrent job 
 | `check` | `--base`, `--files`, `--full` | Run static checks on the current changes, including `filePatternChecks`. |
 | `pack` | `generate [--apply]`, `export-shared`, `add-pattern-check`, `register`, `sync`, `show-active`, `validate`, `test-restriction` | Create and manage rule packs for checks, tests and restricted operations. |
 | `trust` | `status`, `approve`, `revoke`, `add-source`, `remove-source` | Manage approvals to run commands from this repository or a rule source. |
-| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop`, `plan-waves` | Track a bug fix or change from creation through review and merge. |
+| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `approve-exception`, `check-merge`, `merge`, `status`, `next`, `stop`, `plan-waves` | Track a bug fix or change from creation through review and merge. |
 
 <details>
 <summary>All commands (<code>svega help --all</code>)</summary>
