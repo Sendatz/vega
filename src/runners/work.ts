@@ -648,6 +648,27 @@ function agreesOnException(
     isDeepStrictEqual(text.split(', ').filter((entry) => entry.startsWith('policy:exception')), expected));
 }
 
+async function provesExceptionBase(
+  executor: WorkExecutor, cwd: string, env: NodeJS.ProcessEnv, baseRef: string, headSha: string, baseSha: string,
+  canFastGit: boolean,
+): Promise<boolean> {
+  const fast = canFastGit
+    ? await withAmbientEnv(env, () => tryFindUniqueLooseMergeBase(cwd, baseRef, headSha))
+    : undefined;
+  if (fast !== undefined) return fast === baseSha;
+  const comparison = await execLocal(
+    executor,
+    'git',
+    ['merge-base', '--all', '--end-of-options', baseRef, headSha],
+    cwd,
+    env,
+    5000,
+  );
+  return comparison.exitCode === 0 && comparison.signal === null && !comparison.timedOut
+    && comparison.stderr.length === 0 && comparison.stdoutTruncated !== true && comparison.stderrTruncated !== true
+    && comparison.stdout.toString('utf8').trim() === baseSha;
+}
+
 export async function observeWork(options: ObserveWorkOptions): Promise<WorkObservation> {
   const executor = options.executor ?? defaultWorkExecutor;
   const env = options.env ?? ambientEnv();
@@ -658,6 +679,10 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
   let clean: boolean | undefined;
   let headIsAncestorOfTrunk: boolean | undefined;
   let verdictValid: WorkObservation['verdictValid'];
+  let exceptionBaseUnproven: true | undefined;
+  const checkedException = options.item.stage === 'checks-passed' && options.item.gate.exception !== undefined
+    ? options.item.gate
+    : undefined;
   const exceptionReview = options.item.stage === 'review-passed'
     && (options.item.gate.exception !== undefined || options.ledgerRecord?.exception !== undefined);
 
@@ -750,7 +775,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
     }
 
     if (branchHeadSha !== undefined) {
-      if (!exceptionReview || options.trunkRef !== 'HEAD') {
+      if ((!exceptionReview && checkedException === undefined) || options.trunkRef !== 'HEAD') {
         let resolvedFastAncestor: boolean | undefined;
         if (canFastGit) {
           const fastTrunkSha = await withAmbientEnv(env, () => tryResolveLooseCommit(gitCwd, options.trunkRef));
@@ -777,41 +802,24 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
         }
       }
 
+      if (checkedException !== undefined) {
+        const proven = await provesExceptionBase(
+          executor, gitCwd, env, options.item.binding.baseRef, branchHeadSha, checkedException.baseSha, canFastGit,
+        ).catch(() => false);
+        if (!proven) exceptionBaseUnproven = true;
+      }
+
       if (options.item.stage === 'review-passed' && options.ledgerRecord !== undefined) {
         try {
           const moved = branchHeadSha !== options.item.gate.headSha;
           let baseSha = options.item.gate.baseSha;
           if (exceptionReview) {
-            const currentHead = branchHeadSha;
-            const fastExceptionBase = canFastGit
-              ? await withAmbientEnv(env, () => tryFindUniqueLooseMergeBase(gitCwd, options.item.binding.baseRef, currentHead))
-              : undefined;
-            if (fastExceptionBase !== undefined) {
-              if (fastExceptionBase !== baseSha) {
-                verdictValid = {
-                  valid: false,
-                  carriedByPatchId: false,
-                  reason: 'The exception comparison base is missing, ambiguous or changed. Fresh independent verification is required.',
-                };
-              }
-            } else {
-              const comparison = await execLocal(
-                executor,
-                'git',
-                ['merge-base', '--all', '--end-of-options', options.item.binding.baseRef, branchHeadSha],
-                gitCwd,
-                env,
-                5000,
-              );
-              if (comparison.exitCode !== 0 || comparison.signal !== null || comparison.timedOut
-                || comparison.stderr.length !== 0 || comparison.stdoutTruncated === true || comparison.stderrTruncated === true
-                || comparison.stdout.toString('utf8').trim() !== baseSha) {
-                verdictValid = {
-                  valid: false,
-                  carriedByPatchId: false,
-                  reason: 'The exception comparison base is missing, ambiguous or changed. Fresh independent verification is required.',
-                };
-              }
+            if (!await provesExceptionBase(executor, gitCwd, env, options.item.binding.baseRef, branchHeadSha, baseSha, canFastGit)) {
+              verdictValid = {
+                valid: false,
+                carriedByPatchId: false,
+                reason: 'The exception comparison base is missing, ambiguous or changed. Fresh independent verification is required.',
+              };
             }
           } else if (moved) {
             const currentHead = branchHeadSha;
@@ -1015,6 +1023,7 @@ export async function observeWork(options: ObserveWorkOptions): Promise<WorkObse
     ...(clean === undefined ? {} : { clean }),
     ...(headIsAncestorOfTrunk === undefined ? {} : { headIsAncestorOfTrunk }),
     ...(verdictValid === undefined ? {} : { verdictValid }),
+    ...(exceptionBaseUnproven === undefined ? {} : { exceptionBaseUnproven }),
     remote,
   };
 }

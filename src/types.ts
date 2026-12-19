@@ -1351,6 +1351,7 @@ export interface WorkObservation {
   readonly branchHeadSha?: string;
   readonly clean?: boolean;
   readonly headIsAncestorOfTrunk?: boolean;
+  readonly exceptionBaseUnproven?: true;
   readonly verdictValid?: { readonly valid: boolean; readonly carriedByPatchId: boolean; readonly reason: string };
   readonly remote: WorkRemoteObservation;
 }
