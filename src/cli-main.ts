@@ -82,7 +82,8 @@ import { checkCandidateTestBudget, issueCandidateTestBudget } from './runners/te
 import { backtestPatternRule, type PatternBacktestSample, promoteVerifiedPatternRule } from './core/pattern-rule-backtest.js';
 import { synthesizePatternRule } from './core/pattern-rule-synth.js';
 import { compareExperiment } from './core/experiment.js';
-import { appendModelRunSample, economicsSamplesPath, readModelRunSamples } from './core/economics-store.js';
+import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './core/economics-store.js';
+import { parseCostEntry } from './cli-cost-entry.js';
 import { executionCostsPath } from './core/execution-path.js';
 import { parseExecutionRecord, readExecutionCosts, recordExecutionCost } from './core/execution-store.js';
 import { summarizeExecutionCosts } from './core/execution-summary.js';
@@ -197,6 +198,7 @@ const scoutUsage = '[--source <bugs|tickets|maintenance|impact>] [--tracker <git
 const dispatchOptions = { ...jobOptions, 'dry-run': flag, base: option, parallel: flag, concurrency: option, 'keep-branches': option };
 const prOptions = { pr: option, base: option, head: option };
 const measurementOptions = { cost: option, attempts: option, 'duration-ms': option };
+const measuredCostOptions = { 'run-id': repeated, 'job-id': repeated, attempt: repeated, 'cost-usd': repeated };
 type CommandGroup = 'setup' | 'repository' | 'checks' | 'tasks' | 'automation' | 'advanced';
 
 interface CommandDefinition {
@@ -407,8 +409,8 @@ const commands = {
     group: 'tasks',
   },
   agents: {
-    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path> | identities [--samples <path>] [--json] | executions [--json] | record-execution <file> [--json]',
-    options: { samples: option, recommend: flag, input: option },
+    usage: 'list | init | use <target> | set-role <role> <target> | set-weights <spec> | economics [--samples <path>] [--recommend] | compare --input <path> | identities [--samples <path>] [--json] | executions [--json] | record-execution <file> [--json] | record-cost --run-id <id> --job-id <id> --attempt <n> --cost-usd <usd>',
+    options: { samples: option, recommend: flag, input: option, ...measuredCostOptions },
     summary: 'Configure which coding tool handles each role.',
     group: 'automation',
   },
@@ -6638,6 +6640,19 @@ async function agents(args: Invocation): Promise<number> {
   if (action === 'identities') return reportAgentIdentities(args);
   if (action === 'executions') return reportAgentExecutions(args);
   if (action === 'record-execution') return recordAgentExecution(args);
+  if (action === 'record-cost') {
+    const measured = parseCostEntry({
+      'run-id': args.list('run-id'),
+      'job-id': args.list('job-id'),
+      attempt: args.list('attempt'),
+      'cost-usd': args.list('cost-usd'),
+    }, args.positionals.slice(1));
+    const path = await economicsStorePath(args, args.cwd);
+    await assertOutsideWorktree(args.cwd, path);
+    const status = await recordMeasuredCost(path, measured);
+    args.print({ status, ...measured }, `${status === 'recorded' ? 'Recorded' : 'Unchanged'} measured cost for run ${measured.runId}, job ${measured.jobId}, attempt ${measured.attempt}: $${measured.costUsd}`);
+    return 0;
+  }
   const routing = action === 'init' ? detectedRouting(args) : await agentRouting(args);
   if (action === 'list') {
     args.print(routing, routing.targets.map((target) => `${target.id} (${target.harness})`).join('\n') || 'No agent targets detected');
@@ -7668,7 +7683,7 @@ function updatesConfig(command: CanonicalCommand, args: Invocation): boolean {
       || action === 'sync' || action === 'add-pattern-check' || action === 'add-rule'
       || (action === 'synth-rule' && args.value('promote') !== undefined)
       || ((action === 'generate' || action === 'bootstrap' || action === 'migrate') && args.flag('apply'));
-    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare' && action !== 'identities' && action !== 'executions' && action !== 'record-execution';
+    case 'agents': return action !== undefined && action !== 'list' && action !== 'economics' && action !== 'compare' && action !== 'identities' && action !== 'executions' && action !== 'record-execution' && action !== 'record-cost';
     case 'repositories': return action !== undefined && action !== 'show';
     case 'extensions': return action === 'suggest' ? args.flag('apply') : action !== undefined && action !== 'list';
     default: return false;
@@ -7887,8 +7902,18 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'resolve-hold') {
       options = { ...globalOptions, by: option, reason: option, 'recheck-ref': option };
     }
-    if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
-      delete options.input;
+    if (canonical === 'agents') {
+      const action = parseArgs({ args: parsed.options, options, strict: false }).positionals[0];
+      if (action !== 'compare') delete options.input;
+      if (action === 'record-cost') {
+        delete options.samples;
+        delete options.recommend;
+      } else {
+        delete options['run-id'];
+        delete options['job-id'];
+        delete options.attempt;
+        delete options['cost-usd'];
+      }
     }
     const singleUse = canonical === 'job-run' ? [{ owners: ['run'], names: ['parallel', 'max-diff-lines'] }]
       : canonical === 'task' ? [
