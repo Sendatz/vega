@@ -13,6 +13,7 @@ import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync
 import { defaultFleetStorePath, loadFleetStore, saveFleetStore } from './core/fleet.js';
 import { resolveOutcomeDir } from './core/outcome-trail.js';
 import { resolvePackSource } from './core/pack-sources.js';
+import { landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
 import { mergePolicyPacks } from './core/policy-pack.js';
 import { computeWorktreeId } from './core/stack-detector.js';
 import { computeConfigHash } from './core/trust.js';
@@ -645,8 +646,12 @@ test('stack landing checks the child delta against changes on trunk', async (t) 
 
 test('land checks trunk overlap and requires a confirmed read-back for a full merge', async (t) => {
   const { root, env, git, cli, json, commit } = fixture(t);
+  Object.assign(env, landingEnvironment());
+  commit('.svega.json', JSON.stringify({ verify: landingFeature(['shared.txt', 'shared.test.js'], 'shared.test.js') }), 'Configure verification');
+  await json(['trust', 'approve']);
   const base = commit('shared.txt', 'Original\n', 'Add shared file');
   git('switch', '-qc', 'topic');
+  commit('shared.test.js', 'import "node:test";\n', 'Test shared file');
   const head = commit('shared.txt', 'Topic\n', 'Update shared file on topic');
   await json([...recordArgs('#42'), '--base', base]);
   git('switch', '-q', 'main');
@@ -914,6 +919,13 @@ exit 1
   });
   env.CONFIRM_MERGE = 'queue';
   rmSync(merged);
+  env.SVEGA_PR_HEAD_SHA = head;
+  const trunk = git('rev-parse', 'main');
+  env.SVEGA_MERGE_GROUP_BASE_SHA = trunk;
+  env.SVEGA_MERGE_GROUP_SHA = git('commit-tree', git('merge-tree', '--write-tree', trunk, head), '-p', trunk, '-p', head, '-m', 'queue');
+  assert.partialDeepStrictEqual(await json([...merge, '--mode', 'full', '--merge-queue'], 1), { result: { status: 'blocked' } });
+  assert.equal(existsSync(merged), false);
+  assert.partialDeepStrictEqual(await json(['pr', 'verify-features', '--pr', '42', '--by', 'reviewer']), { valid: true });
   assert.partialDeepStrictEqual(await json([...merge, '--mode', 'full', '--merge-queue']), {
     result: { status: 'pending-auto-merge', baseRefName: 'main', headRefOid: head },
   });
