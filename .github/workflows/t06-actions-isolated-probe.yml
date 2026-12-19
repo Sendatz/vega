@@ -1,0 +1,134 @@
+name: t06-actions-isolated-probe
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pack-and-upload:
+    runs-on: ubuntu-latest
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify credentialless checkout
+        run: |
+          if git config --local --get-all http.https://github.com/.extraheader >/dev/null 2>&1; then
+            echo "extraheader leaked despite persist-credentials: false" >&2
+            exit 1
+          fi
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: node -v && test "$(node -p 'process.versions.node.split(".")[0]')" = "22"
+      - run: npm ci
+      - run: npm run build
+      - id: pack
+        run: |
+          tarball="$(npm pack --silent)"
+          sha256="$(sha256sum "${tarball}" | awk '{print $1}')"
+          test -f "${tarball}"
+          echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${sha256}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-from-v4
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tarball-from-v7
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+      - id: missing_upload_v7
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: should-fail-missing
+          path: nonexistent-tarball-*.tgz
+          if-no-files-found: error
+      - name: Assert upload-artifact@v7 fails on missing path
+        run: test "${{ steps.missing_upload_v7.outcome }}" = "failure"
+
+  verify-downloads-and-smoke:
+    needs: pack-and-upload
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Cross-pair v4 upload -> v8 download
+        uses: actions/download-artifact@v8
+        with:
+          name: tarball-from-v4
+          path: dl-v4-to-v8
+      - name: Cross-pair v7 upload -> v4 download
+        uses: actions/download-artifact@v4
+        with:
+          name: tarball-from-v7
+          path: dl-v7-to-v4
+      - name: New-pair v7 upload -> v8 download
+        uses: actions/download-artifact@v8
+        with:
+          name: tarball-from-v7
+          path: dl-v7-to-v8
+      - name: Verify single tarball name, SHA-256, and installed CLI smoke across all 3 pairs
+        env:
+          TARBALL: ${{ needs.pack-and-upload.outputs.tarball }}
+          EXPECTED_SHA256: ${{ needs.pack-and-upload.outputs.sha256 }}
+        run: |
+          for dir in dl-v4-to-v8 dl-v7-to-v4 dl-v7-to-v8; do
+            count="$(ls -1 "${dir}" | wc -l | tr -d ' ')"
+            test "${count}" = "1"
+            test -f "${dir}/${TARBALL}"
+            actual="$(node -e 'const fs=require("node:fs"),crypto=require("node:crypto");process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "${dir}/${TARBALL}")"
+            test "${actual}" = "${EXPECTED_SHA256}"
+            node scripts/tarball-smoke.mjs "${dir}/${TARBALL}"
+          done
+      - id: missing_download_v8
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: definitely-nonexistent-artifact-v8
+          path: dl-missing
+      - name: Assert download-artifact@v8 fails on missing artifact
+        run: test "${{ steps.missing_download_v8.outcome }}" = "failure"
+
+  verify-node24-no-publish:
+    needs: pack-and-upload
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          name: tarball-from-v7
+      - name: Verify Node 24 setup, npmrc registry config, and SHA-256 without publishing
+        env:
+          TARBALL: ${{ needs.pack-and-upload.outputs.tarball }}
+          EXPECTED_SHA256: ${{ needs.pack-and-upload.outputs.sha256 }}
+        run: |
+          node -v
+          test "$(node -p 'process.versions.node.split(".")[0]')" = "24"
+          test -n "${NPM_CONFIG_USERCONFIG:-}" && grep -q "registry.npmjs.org" "${NPM_CONFIG_USERCONFIG}"
+          actual="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+          test "${actual}" = "${EXPECTED_SHA256}"
