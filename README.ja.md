@@ -359,6 +359,16 @@ svega task run-checks task-1
 
 ---
 
+## Verified Changes（マージ候補の検証）
+
+1. **機能を検証する。** 独立レビュー後に `svega pr verify-features --pr <n> --by <reviewer>` でマージ候補の動作を検証します。`svega pr check-features --pr <n> --mode shadow --json` で `eligible` と `reasons` を確認し、無人マージの前に `--mode enforce` の通過を必須にします。
+2. **無人マージの条件を確認する。** 信頼できる CI イベントから `SVEGA_PR_NUMBER` と `SVEGA_PR_HEAD_SHA` を設定します。低リスクで、検証結果が有効であり、必須 CI に合格し、該当する保留がない候補だけを対象にします。
+3. **マージ後の状態を確認する。** `svega pr watch-post-merge <pr>` は読み取り専用です。失敗や証跡不足を保留として記録するには `--recheck-features --record-holds` の両方を指定します。`svega pr list-holds` で一覧を確認し、再検証の証跡を `--recheck-ref` に指定して `svega pr resolve-hold` で解除します。
+
+CI の設定、マージキュー、保留の範囲については [Verified Changes の運用ガイド（英語）](docs/architecture/verified-changes.md) を参照してください。
+
+---
+
 ## 保護対象ブランチへの変更前チェック
 
 ルールセットで `guard.requirePassingReview` を有効にすると、エージェントが `/svega` を使っていない場合でも、導入済みの `PreToolUse` フックが未確認のマージや保護対象ブランチへの直接プッシュを止めます。
@@ -428,7 +438,7 @@ svega task run-checks task-1
 
 - [アーキテクチャ概要（英語）](docs/architecture/inverted-pyramid-redesign.md)
 - [アーキテクチャ解析の開発者向けガイド（英語）](docs/architecture/analysis.md)
-- [定型作業でのエージェント比較と過去の不具合の再現手順（英語）](docs/architecture/verified-changes.md)
+- [定型作業でのエージェント比較と過去の不具合の再現手順（英語）](docs/architecture/verified-changes.md#compare-agents-on-routine-changes)
 - [セキュリティポリシーと脆弱性の非公開報告（英語）](SECURITY.md)
 - [コントリビューションガイド（英語）](CONTRIBUTING.md)
 - [変更履歴（英語）](CHANGELOG.md)
