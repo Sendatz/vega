@@ -3230,6 +3230,15 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     }
   }
   if (action === 'check') {
+    if (mode === 'full' && impact.action === 'merge') {
+      const prNumber = /^\d+$/.test(prRef) ? Number(prRef) : Number.NaN;
+      const preview = await previewMergeWithRequiredCi(root, prNumber, impact, args.env);
+      if (preview.hold !== undefined) {
+        const report = formatLandingReportText(impact).replace(/^Trunk impact: merge$/m, 'Trunk impact: hold-required-ci');
+        args.print({ ...preview.impact, hold: preview.hold }, `${report}\nRequired CI: ${mergeHoldMessage(preview.hold)}`);
+        return 1;
+      }
+    }
     const text = mode === 'stack' && impact.action === 'merge'
       ? `Review valid for dependent PR.\n${formatLandingReportText(impact)}`
       : formatLandingReportText(impact);
