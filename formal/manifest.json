@@ -11,7 +11,7 @@
         "src/core/work.ts",
         "src/core/landing-guard.ts"
       ],
-      "syncedCommitSha": "c454a4b77b009388e3e70252ef094ac5560de373"
+      "syncedCommitSha": "c718a97d79f7dc619ad6c91988281baf7499f3d8"
     },
     {
       "id": "upgrade-reconciler",
