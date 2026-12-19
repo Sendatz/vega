@@ -3,6 +3,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
+export function landingFeature(coveredFiles: string[], probe: string, bug = false) {
+  const exercise = `if [ -f "$SVEGA_REPO_ROOT/${probe}" ]; then printf '{"ready":true}'; else printf '{"ready":false}'; exit 1; fi > "$SVEGA_OBSERVED_JSON"`;
+  return {
+    drivers: [{
+      id: 'smoke', kind: 'cli', exercise,
+      envTemplate: { SVEGA_EXPECTED_JSON: '{"ready":true}', ...(bug ? { SVEGA_BEFORE_JSON: '{"ready":false}' } : {}) },
+    }],
+    featureMap: [{ id: 'app', coveredFiles, driverId: 'smoke', scenario: 'change installed', required: true }],
+  };
+}
+
+export function landingEnvironment(reviewer = 'reviewer') {
+  return {
+    SVEGA_VERIFIER_SIGNING_KEY: 'synthetic-landing-key', SVEGA_AUTHORIZED_VERIFIERS: reviewer,
+    SVEGA_PR_NUMBER: '42', SVEGA_UNATTENDED_FEATURES: 'app', SVEGA_AUDIT_PERCENT: '0',
+  };
+}
+
 let sharedRiskLandingGhShim: string | undefined;
 
 export function ensureSharedRiskLandingGhShim(): string {
@@ -24,6 +42,36 @@ bin_dir="\${0%/*}"
   read -r pr || [ -n "$pr" ]
 } < "$bin_dir/gh-state"
 api_helper="$bin_dir/gh-api.cjs"
+if [ -n "\${ADMISSION_LOG-}" ]; then
+  if [ "$1 $2" = 'pr merge' ]; then
+    printf '%s\\n' "$*" >> "$ADMISSION_LOG"
+    if [ "$*" = "pr merge $pr --squash --auto --match-head-commit $head" ]; then
+      : > "$bin_dir/queued"
+      exit 0
+    fi
+  fi
+  if [ "$1 $2" = 'repo view' ]; then
+    printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"org/repo"}' "$trunk"
+    exit 0
+  fi
+  if [ "$1 $2" = 'api graphql' ] && [ "$3" = --paginate ]; then
+    if [ -n "\${ADMISSION_MUTATE-}" ]; then printf '{}' > "$ADMISSION_MUTATE"; fi
+    if [ "\${ADMISSION_CI-}" = missing ]; then
+      printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head"
+      exit 0
+    fi
+  fi
+  if [ -f "$bin_dir/queued" ]; then
+    if [ "$1 $2" = 'pr view' ]; then
+      printf '{"state":"OPEN","baseRefName":"main","headRefOid":"%s"}' "$head"
+      exit 0
+    fi
+    if [ "$1 $2" = 'api graphql' ]; then
+      printf '{"data":{"repository":{"pullRequest":{"state":"OPEN","baseRefName":"main","headRefOid":"%s","mergeQueueEntry":{"state":"QUEUED","headCommit":{"oid":"%s"}}}}}}' "$head" "$head"
+      exit 0
+    fi
+  fi
+fi
 if [ "$#" -ge 2 ] && [ "$1" = api ]; then
   for a in "$@"; do
     case "$a" in --hostname|--hostname=*) exec '${process.execPath}' "$api_helper" "$@" ;; esac
@@ -50,7 +98,7 @@ if [ "$#" -ge 2 ] && [ "$1" = api ]; then
         set +f
         if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
           printf '%s %s\\n' "$1" "$2" >> "$log"
-          printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head"
+          printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"%s","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head" "\${ADMISSION_CI-SUCCESS}"
           exit 0
         fi
         ;;
