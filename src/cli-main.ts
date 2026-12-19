@@ -88,7 +88,8 @@ import { executionCostsPath } from './core/execution-path.js';
 import { parseExecutionRecord, readExecutionCosts, recordExecutionCost } from './core/execution-store.js';
 import { summarizeExecutionCosts } from './core/execution-summary.js';
 import { summarizeHarnessModels } from './core/harness-economics.js';
-import { recommendTargetForTask, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
+import { recommendTargetForTask, summarizeActualModels, summarizeModelEconomics, type ModelRunSample } from './core/routing-economics.js';
+import { actualModelLines, averageCostText, costAdvantageNote } from './cli-economics-display.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
 import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
@@ -6665,14 +6666,17 @@ async function agents(args: Invocation): Promise<number> {
     return 0;
   }
   if (action === 'economics') {
-    const economics = summarizeModelEconomics(await economicsSamples(args));
+    const recorded = await economicsSamples(args);
+    const economics = summarizeModelEconomics(recorded);
+    const models = summarizeActualModels(recorded);
     const recommendation = args.flag('recommend')
       ? recommendTargetForTask({ targets: routing.targets, economics }) : undefined;
-    args.print({ economics, ...(recommendation === undefined ? {} : { recommendation }) }, [
+    args.print({ economics, ...(models.length === 0 ? {} : { models }), ...(recommendation === undefined ? {} : { recommendation }) }, [
       'target\truns\tpassed\tpass rate\tavg cost (USD)\tescalations',
       ...economics.map((summary) => [summary.targetId, summary.totalRuns, summary.passedRuns,
-        `${(summary.passRate * 100).toFixed(1)}%`, summary.averageCostUsd.toFixed(4), summary.escalationCount].join('\t')),
-      ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})`]),
+        `${(summary.passRate * 100).toFixed(1)}%`, averageCostText(summary), summary.escalationCount].join('\t')),
+      ...actualModelLines(models),
+      ...(recommendation === undefined ? [] : [`Recommended: ${recommendation.target.id} (${recommendation.reason})${costAdvantageNote(routing.targets, economics)}`]),
     ].join('\n'));
     return 0;
   }
@@ -6730,7 +6734,8 @@ async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Prom
     const economicsRecommendation = recommendTargetForTask({ targets: routing.targets, economics });
     const recommended = plan.map(({ job }) => ({ job, target: economicsRecommendation.target, economicsRecommendation }));
     args.print(recommended,
-      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`);
+      `${formatRoutingPlan(recommended)}\nEconomics: ${economicsRecommendation.target.id} (${economicsRecommendation.reason})`
+      + costAdvantageNote(routing.targets, economics));
     return 0;
   }
   const cacheRoot = resolve(resolveCacheRoot(args.env));
