@@ -155,7 +155,7 @@ import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
 import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, detectGateLoosening,
-  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordTaskVerdict, recordVerdict, resolveCommit, resolveFirstExistingCommitRef, verdictPrKey } from './core/verdict-ledger.js';
+  hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordTaskVerdict, recordVerdict, resolveCommit, resolveFirstExistingCommitRef, savePendingRuleApproval, verdictPrKey } from './core/verdict-ledger.js';
 import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
 import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
@@ -463,6 +463,7 @@ const commands = {
       + '       svega pr check-review --pr <ref> [--base <ref>] [--head <ref>]\n'
       + '       svega pr list-reviews\n'
       + '       svega pr approve-rule-change --pr <ref> --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
+      + '       svega pr approve-rule-change --current --pr <ref> [--owner <id>] [--base <ref>] [--head <ref>] --by <approverId> --reason <text> --proof <ref> [--signature <hex>]\n'
       + '       svega pr check-merge --pr <ref> [--stacked] [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>]\n'
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--record-holds] [--json]\n'
@@ -477,7 +478,7 @@ const commands = {
       ...prOptions, ...measurementOptions, owner: option, verifier: option, decision: option, summary: option,
       'from-mission': option, 'job-id': option, 'fleet-id': option,
       evidence: repeated, 'gate-summary': option, 'run-id': option, signature: option, model: option,
-      by: option, reason: option, proof: option,
+      by: option, reason: option, proof: option, current: flag,
       trunk: option, rebased: option, mode: option, stacked: flag, 'auto-merge': flag, 'merge-queue': flag, 'dry-run': flag,
       name: option, branch: repeated, 'required-check': repeated, 'required-approvals': option,
       'expected-check': repeated, 'release-check': repeated, 'recheck-features': flag, 'record-holds': flag,
@@ -3029,6 +3030,62 @@ async function missionVerdictDefaults(args: Invocation, root: string, repoCommon
   };
 }
 
+async function preapproveCurrentRuleChange(
+  args: Invocation,
+  state: Awaited<ReturnType<typeof autopilotState>>,
+  prRef: string,
+  previous: VerdictRecord | undefined,
+  authPolicy: VerdictAuthPolicy,
+  signatureField: { readonly signature?: string },
+): Promise<number> {
+  const signedBy = required(args.value('by'), '--by');
+  const reason = required(args.value('reason'), '--reason');
+  const verifierProofRef = required(args.value('proof'), '--proof');
+  const owner = args.value('owner');
+  const approval = await updateWorkStore(defaultWorkStorePath(state.evidenceDir), async (store) => {
+    const item = resolveLinkedWorkItem(store, prRef);
+    let ownerId: string;
+    let targetRoot: string;
+    let canonicalPrRef: string;
+    let scopedArgs = args;
+    if (item === undefined) {
+      ownerId = required(owner, '--owner');
+      targetRoot = state.root;
+      canonicalPrRef = previous?.prRef ?? prRef;
+    } else {
+      if (owner !== undefined && owner.trim() !== item.ownerId.trim()) {
+        throw new Error(`--owner does not match the task owner (${item.ownerId}).`);
+      }
+      ownerId = item.ownerId;
+      targetRoot = await realpath(item.binding.worktreeRoot);
+      const checked = item.stage === 'checks-passed' || item.stage === 'review-passed' ? item.gate : undefined;
+      scopedArgs = scopedInvocation(args, {
+        head: args.value('head') ?? checked?.headSha ?? 'HEAD',
+        base: args.value('base') ?? checked?.baseSha ?? item.binding.baseSha,
+      });
+      canonicalPrRef = previous?.prRef ?? (item.pr !== undefined ? String(item.pr) : `work:${item.id}`);
+    }
+    const patch = await verdictPatch(scopedArgs, { ...state, root: targetRoot });
+    const dirty = await execGit(targetRoot, ['status', '--porcelain', '--untracked-files=all']);
+    if (dirty.trim().length > 0) {
+      throw new Error('The worktree has uncommitted or untracked changes. Commit or discard them before approving the rule change.');
+    }
+    if (await resolveCommit(targetRoot, 'HEAD') !== patch.headSha) {
+      throw new Error(`Checked-out HEAD differs from ${patch.headSha}. Check it out before approving the rule change.`);
+    }
+    if (patch.gateLoosening.length === 0) throw new Error('No gate loosening detected on the current change.');
+    const treeSha = (await execGit(targetRoot, ['rev-parse', '--verify', '--end-of-options', `${patch.headSha}^{tree}`])).trim();
+    const stored = await savePendingRuleApproval(state.ledger, {
+      prRef: canonicalPrRef, ownerId, baseSha: patch.baseSha, headSha: patch.headSha, treeSha, patchId: patch.patchId,
+      deltaFingerprint: patch.deltaFingerprint, gateLoosening: patch.gateLoosening,
+      countersign: { signedBy, reason, verifierProofRef, patchId: patch.patchId, ...signatureField },
+    }, authPolicy);
+    return { store, result: stored };
+  });
+  args.print(approval, `Approved the current rule change for ${approval.prRef}. Record a passing review to use it.`);
+  return 0;
+}
+
 async function verdict(args: Invocation): Promise<number> {
   const [rawAction = 'list'] = args.positionals;
   const actionMap: Readonly<Record<string, string>> = {
@@ -3081,17 +3138,20 @@ async function verdict(args: Invocation): Promise<number> {
       };
       const writeVerdict = () => updateWorkStore(defaultWorkStorePath(state.evidenceDir), async (store) => {
         const item = resolveLinkedWorkItem(store, input.prRef);
-        if (item === undefined) {
-          return { store, result: await recordVerdict(ledger, ledgerInput, authPolicy) };
-        }
-        if (verifierId.trim() === item.ownerId.trim()) {
+        if (item !== undefined && verifierId.trim() === item.ownerId.trim()) {
           throw new Error(`Reviewer must differ from the owner (${item.ownerId}).`);
         }
-        const lockedHeadSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
-        if (lockedHeadSha !== patch.headSha) {
-          throw new Error('Checked-out HEAD changed while the verdict was prepared. Re-run the review command.');
+        const usesPendingApproval = decision !== 'fail' && patch.gateLoosening.length > 0 && ledgerInput.countersign === undefined;
+        if (item !== undefined || usesPendingApproval) {
+          const lockedHeadSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'])).trim();
+          if (lockedHeadSha !== patch.headSha) {
+            throw new Error('Checked-out HEAD changed while the verdict was prepared. Re-run the review command.');
+          }
         }
         const treeSha = (await execGit(root, ['rev-parse', '--verify', '--end-of-options', `${patch.headSha}^{tree}`])).trim();
+        if (item === undefined) {
+          return { store, result: await recordVerdict(ledger, ledgerInput, authPolicy, { treeSha }) };
+        }
         const candidate: RejectedChange = {
           headSha: patch.headSha,
           treeSha,
@@ -3147,6 +3207,7 @@ async function verdict(args: Invocation): Promise<number> {
       return checked.valid ? 0 : 1;
     }
     case 'countersign': {
+      if (args.flag('current')) return preapproveCurrentRuleChange(args, state, prRef, previous, authPolicy, signatureField);
       if (previous === undefined) throw new Error(`No verdict for ${prRef}`);
       const record = await attachCountersign(ledger, previous.prRef, {
         signedBy: required(args.value('by'), '--by'), reason: required(args.value('reason'), '--reason'),
