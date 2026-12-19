@@ -102,3 +102,25 @@ export async function ratchetAssertionSites(
     return applyRatchet({ ...output, error: cause instanceof Error ? cause.message : String(cause) }, scope);
   }
 }
+
+export async function ratchetStrictAssertionSites(
+  output: RawCheckOutput, root: string, selected: ChangedScope, readActualScope: () => Promise<ChangedScope>,
+): Promise<RatchetedCheckResult> {
+  const normal = applyRatchet(output, selected);
+  const blocked = new Set(normal.blocking);
+  const residual = output.findings.filter((finding) =>
+    finding.ruleId === 'ts/no-non-null-assertion' && !blocked.has(finding));
+  if (residual.length === 0) return normal;
+  try {
+    const active = new Set(await unmatchedFindings(root, await readActualScope(), residual));
+    const blocking = output.findings.filter((finding) => blocked.has(finding) || active.has(finding));
+    return {
+      ...normal,
+      blocking,
+      status: blocking.length > 0 ? 'fail' : 'pass',
+      suppressedBaselineCount: output.findings.length - blocking.length,
+    };
+  } catch (cause) {
+    return { ...normal, status: 'error', error: cause instanceof Error ? cause.message : String(cause) };
+  }
+}
