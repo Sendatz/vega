@@ -48,7 +48,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint:self": "node scripts/self-gate.mjs",
-    "build": "tsc",
+    "build": "node scripts/build-identity.mjs --preflight && tsc && node scripts/build-identity.mjs",
     "prepare": "node scripts/prepare.mjs",
     "prepack": "npm run build",
     "test": "node scripts/run-tests.mjs",
