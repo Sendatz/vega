@@ -44,8 +44,32 @@ Check `producer.workflowPath`, `eventName`, `workflowRef`, `runId`, `runAttempt`
 | `denied` / `merge-ref-missing` | No merge was evaluated. The record omits `mergeSha` and has a null digest. Check mergeability and retry once GitHub has a merge ref. |
 | `not-required` / `no-executable-config` | Verify that the tested merge has no covered files at all. |
 
+## Verify the reusable workflow before activation
+
+The [approval requirement](../.github/workflows/ci-approval-required.yml) runs only through `workflow_call`. CI and release do not call it yet. It accepts no caller inputs or secrets. GitHub supplies the event, repository, revision, and read-only token.
+
+The job checks the reusable workflow's repository, file path, and commit SHA before checkout. It loads the scripts from `job.workflow_repository` at `job.workflow_sha` into `enforcement`. These [job context fields](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context) identify the workflow defining the job. They are unavailable on GitHub Enterprise Server, where validation fails. The job checks out `github.sha` separately into `candidate`. Neither checkout persists credentials. The scripts read candidate files as data without installing dependencies or executing candidate code.
+
+- On `pull_request`, the [consumer](../scripts/ci-approval-consumer.mjs) checks the base repository's producer runs and artifacts. It binds the PR number and head SHA to the exact tested merge and recomputes the digest. It polls every five seconds for up to ten minutes. It skips stale merges and genuine `merge-ref-missing` records. An exact denial stops the scan. Malformed evidence or a timeout fails the job.
+- On `push`, including release tag pushes, the [gate](../scripts/ci-approval-gate.mjs) compares the checkout digest directly with `vars.SVEGA_APPROVED_CONFIG_SHA256`.
+- Other events fail before checkout.
+
+On success, `decision` and `digest` are strings. An `approved` decision returns the reviewed SHA-256 digest. A verified empty set returns `not-required` and the SHA-256 digest of empty text. A failed check releases neither output.
+
 ## Activate enforcement separately
 
 1. Verify hosted producer runs for a same-repository PR and a fork. Exercise missing, wrong, and exact approval in a controlled repository before changing a shared variable. Check the run attempt and artifact after a retry.
-2. Land and verify a trusted reusable consumer separately. Grant it `actions: read` and `contents: read`. Keep trusted scripts separate from the tested checkout. On `pull_request`, [ci-approval-consumer.mjs](../scripts/ci-approval-consumer.mjs) validates run provenance, PR, head, and exact merge, then recomputes the inputs and digest. It skips other merges and genuine `merge-ref-missing` evidence while scanning within its time limit. An exact denial stops the scan. Missing or malformed evidence grants nothing. Verify that only an exact approval or a verified empty set releases a digest. On pushes, test [ci-approval-gate.mjs](../scripts/ci-approval-gate.mjs) against the variable directly.
-3. Only after both hosted checks pass, pin the reviewed reusable workflow by full commit SHA in a separate change to `ci.yml` and `release.yml`. Require it before protected commands. Keep the existing matrix and branch protections during bootstrap. A producer job result alone cannot serve as an approval check.
+2. Land the reusable workflow and scripts on the default branch. Select the full reviewed commit SHA, using the squash commit if applicable. Configure `SVEGA_APPROVED_CONFIG_SHA256` as described above.
+3. Use a separate test caller to verify the hosted PR and push cases. Confirm that denied checks block dependent jobs. Check both output values for approved and empty revisions.
+4. Only after both hosted workflows pass those checks, add the following job to `ci.yml` and `release.yml` in a separate change. Replace `<full-commit-sha>` with the verified pin. Avoid branches, tags, PR refs, and relative workflow paths. [Relative paths resolve at the caller's commit](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#calling-a-reusable-workflow).
+
+```yaml
+jobs:
+  approval:
+    uses: Sendatz/vega/.github/workflows/ci-approval-required.yml@<full-commit-sha>
+    permissions:
+      actions: read
+      contents: read
+```
+
+Add `needs: approval` to the CI matrix job and the release build job. Require success before protected commands. Read `needs.approval.outputs.decision` and `needs.approval.outputs.digest` for the same tested revision. Keep the existing matrix and branch protections during bootstrap. Protect caller edits separately so a PR cannot remove the dependency or change its pin.
