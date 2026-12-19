@@ -44,6 +44,7 @@ import { isExceptionTarget } from './task-exception-target.js';
 import { isExceptionReceipt } from './task-exception.js';
 import { isTaskAttribution, snapshotTaskIdentity } from './task-attribution.js';
 import { classifyTaskModel, requireTaskIdentity } from './task-model.js';
+import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
 
 export interface NewWork {
   readonly title: string;
@@ -1479,6 +1480,20 @@ export function stuckFindings(item: WorkItem, seen: WorkObservation, now: string
   return findings;
 }
 
+const EXCEPTION_REVIEW_WARNING = 'The exception signer cannot review this task, and exception approval alone is not sufficient.';
+
+function openException(item: WorkItem): ExceptionReceipt | undefined {
+  return item.stage === 'checks-passed' || item.stage === 'review-passed' ? item.gate.exception : undefined;
+}
+
+function reviewerExceptionLines(gate: GateProof, shownText: string): readonly string[] {
+  if (gate.exception === undefined) return [];
+  return [
+    EXCEPTION_REVIEW_WARNING,
+    ...(hasExceptionSummary(shownText, gate.exception) ? [] : [exceptionSummary(gate.exception)]),
+  ];
+}
+
 function formatCommandArgv(argv: readonly string[]): string {
   return argv.map((part) => (/[\s"'$`\\]/.test(part) ? JSON.stringify(part) : part)).join(' ');
 }
@@ -1501,6 +1516,7 @@ export function verifierKickoff(
     `Expected result: ${item.contract ?? 'none recorded'}`,
     reproLine,
     `Checks: ${item.gate.summary}`,
+    ...reviewerExceptionLines(item.gate, item.gate.summary),
     ...((item.gate.modelWarnings?.length ?? 0) > 0
       ? [`Model warnings: ${(item.gate.modelWarnings ?? []).join('; ')}`]
       : []),
@@ -1723,7 +1739,10 @@ export function nextAction(item: WorkItem, seen: WorkObservation, context: NextC
           stage: item.stage,
           stageLabel,
           actor: 'verifier',
-          action: `request a fresh independent review of ${displayId} against the latest ${latestBase} (not ${item.ownerId}); no recorded review applies to the current change`,
+          action: [
+            `request a fresh independent review of ${displayId} against the latest ${latestBase} (not ${item.ownerId}); no recorded review applies to the current change`,
+            ...reviewerExceptionLines(item.gate, ''),
+          ].join('\n  '),
         };
       }
       if (context.landingAction === 'check-merge-result') {
@@ -1909,13 +1928,17 @@ export function formatWorkStatusText(input: {
       const ci = seen?.remote.available && seen.remote.pr !== undefined ? seen.remote.pr.ci : '-';
       const age = formatAge(item.updatedAt, input.now);
       const itemStuck = input.stuck[item.id] ?? [];
-      const note = itemStuck.length > 0
+      const progress = itemStuck.length > 0
         ? `stuck: ${itemStuck.join('; ')}`
         : item.stage === 'checks-passed'
           ? 'waiting for reviewer'
           : item.stage === 'review-passed' && item.landingPending !== undefined
             ? item.landingPending.status
             : '-';
+      const exception = openException(item);
+      const note = exception === undefined
+        ? progress
+        : ['policy exception', ...(progress === '-' ? [] : [progress])].join('; ');
       return [
         formatTaskLabel(item),
         formatTaskStageLabel(item),
@@ -1936,7 +1959,11 @@ export function formatWorkStatusText(input: {
     const formatRow = (cols: readonly string[]) => cols.map((col, index) =>
       index === cols.length - 1 ? col : col.padEnd((widths[index] ?? col.length) + 2)).join('');
     lines.push(formatRow(headers));
-    for (const row of rows) lines.push(formatRow(row));
+    for (const [index, item] of open.entries()) {
+      lines.push(formatRow(rows[index] ?? []));
+      const exception = openException(item);
+      if (exception !== undefined) lines.push(`  ${formatTaskDisplayId(item.id)} ${exceptionSummary(exception)}`);
+    }
   }
 
   lines.push('');
