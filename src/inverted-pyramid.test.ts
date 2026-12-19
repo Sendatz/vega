@@ -534,9 +534,8 @@ test('signed verdicts and countersigns enforce separate keys and reject tamperin
   git('rm', '-q', 'unit.test.js');
   git('commit', '-qm', 'Remove obsolete test');
   const record = [...recordArgs('12'), '--run-id', 'review-12'];
-  await json([...record, '--decision', 'fail']);
 
-  const sign = ['verdict', 'countersign', '--pr', '12', '--reason', 'Obsolete behavior', '--proof', 'review/12'];
+  const sign = ['verdict', 'countersign', '--current', '--pr', '12', '--owner', 'builder', '--reason', 'Obsolete behavior', '--proof', 'review/12'];
   const missingRootKey = await cli(...sign, '--by', 'root');
   assert.equal(missingRootKey.status, 1, missingRootKey.stdout);
   assert.match(missingRootKey.stderr, /root signing key/i);
@@ -545,8 +544,11 @@ test('signed verdicts and countersigns enforce separate keys and reject tamperin
   const unauthorized = await cli(...sign, '--by', 'stranger');
   assert.equal(unauthorized.status, 1, unauthorized.stdout);
   assert.match(unauthorized.stderr, /authorized Root/i);
-  assert.partialDeepStrictEqual(await json([...sign, '--by', 'root']), { countersign: { signedBy: 'root' } });
-  assert.partialDeepStrictEqual(await json(record), { decision: 'pass', runId: 'review-12' });
+  const selfSigned = await cli(...sign, '--by', 'builder');
+  assert.equal(selfSigned.status, 1, selfSigned.stdout);
+  assert.deepEqual(await json(['verdict', 'list']), []);
+  await json([...sign, '--by', 'root']);
+  assert.partialDeepStrictEqual(await json(record), { decision: 'pass', runId: 'review-12', countersign: { signedBy: 'root' } });
   const check = ['verdict', 'check', '--pr', '12'];
   assert.partialDeepStrictEqual(await json(check), { valid: true });
 
@@ -561,6 +563,13 @@ test('signed verdicts and countersigns enforce separate keys and reject tamperin
   assert.partialDeepStrictEqual(await json(check, 1), { valid: false, reason: 'Verdict: Receipt signature is missing or invalid.' });
   writeFileSync(ledger, JSON.stringify([{ ...receipt, countersign: { ...receipt.countersign, signature: invalid } }]));
   assert.partialDeepStrictEqual(await json(check, 1), { valid: false, reason: 'Countersign: Receipt signature is missing or invalid.' });
+
+  const rejectedRecord = recordArgs('13');
+  await json([...rejectedRecord, '--decision', 'fail']);
+  await json(['verdict', 'countersign', '--current', '--pr', '13', '--owner', 'builder', '--by', 'root', '--reason', 'Obsolete behavior', '--proof', 'review/13']);
+  const repeated = await cli(...rejectedRecord);
+  assert.equal(repeated.status, 1, repeated.stdout);
+  assert.match(repeated.stderr, /already rejected/i);
 });
 
 test('verdict rejects invalid records, requires a patch-bound countersign, and carries across a rebase', async (t) => {
@@ -585,16 +594,14 @@ test('verdict rejects invalid records, requires a patch-bound countersign, and c
   await rejected(/countersign/i);
   assert.deepEqual(await json(['verdict', 'list']), []);
   assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', ...options], 1), { valid: false });
-  assert.partialDeepStrictEqual(await json([...args, '--decision', 'fail']), {
-    decision: 'fail', gateLoosening: [{ kind: 'deleted-test', file: 'unit.test.js' }],
-  });
-  const signerArgs = ['verdict', 'countersign', '--pr', '42', '--reason', 'Obsolete behavior', '--proof', 'review/42'];
+  const signerArgs = ['verdict', 'countersign', '--current', '--pr', '42', '--owner', 'builder', ...options,
+    '--reason', 'Obsolete behavior', '--proof', 'review/42'];
   const selfSign = await cli(...signerArgs, '--by', 'builder');
   assert.equal(selfSign.status, 1, selfSign.stdout);
   assert.match(selfSign.stderr, /other than the author/i);
-  assert.partialDeepStrictEqual(await json([...signerArgs, '--by', 'root']), {
-    countersign: { signedBy: 'root', verifierProofRef: 'review/42' },
-  });
+  await json([...signerArgs, '--by', 'root']);
+  assert.deepEqual(await json(['verdict', 'list']), []);
+  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', ...options], 1), { valid: false });
   assert.partialDeepStrictEqual(await json([...args, '--evidence', 'manual reproduction', '--gate-summary', 'Checks passed',
     '--model', 'review-model', '--cost', '0.25', '--attempts', '1', '--duration-ms', '450']), {
     decision: 'pass', headSha: originalHead, gateSummary: 'Checks passed', liveEvidence: ['test run', 'manual reproduction'],
@@ -611,6 +618,14 @@ test('verdict rejects invalid records, requires a patch-bound countersign, and c
   commit('additional.txt', 'Changed patch\n', 'Change verified patch');
   assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', '--base', trunk], 1), { valid: false });
   assert.equal(git('status', '--porcelain'), '');
+
+  const rejectedArgs = [...recordArgs('44'), ...options];
+  assert.partialDeepStrictEqual(await json([...rejectedArgs, '--decision', 'fail']), { decision: 'fail' });
+  await json(['verdict', 'countersign', '--current', '--pr', '44', '--owner', 'builder', ...options,
+    '--by', 'root', '--reason', 'Obsolete behavior', '--proof', 'review/44']);
+  const repeated = await cli(...rejectedArgs);
+  assert.equal(repeated.status, 1, repeated.stdout);
+  assert.match(repeated.stderr, /already rejected/i);
 });
 
 test('stack landing checks the child delta against changes on trunk', async (t) => {
