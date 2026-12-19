@@ -1,0 +1,81 @@
+.execution-timing {
+  min-width: 0;
+  padding: 14px;
+}
+
+.period-band > .execution-timing { margin-top: 12px; }
+
+.execution-timing > header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 16px;
+}
+
+.execution-timing h3 { margin: 0; }
+.execution-timing a { color: var(--accent); }
+
+.timing-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px 12px;
+  margin: 12px 0 0;
+}
+
+.timing-summary > div {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.timing-summary dt { font-weight: 600; }
+.timing-summary dt i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+}
+
+.timing-summary dd {
+  display: flex;
+  gap: 4px 10px;
+  flex-wrap: wrap;
+  margin: 4px 0 0;
+}
+
+.timing-summary dd small { flex-basis: 100%; }
+.timing-summary small, .timing-recent small, .timing-recent time { color: var(--muted); }
+.timing-recent, .timing-warnings { margin-top: 12px; overflow-wrap: anywhere; }
+.timing-recent summary, .timing-warnings summary { cursor: pointer; padding-block: 6px; }
+.timing-recent ul, .timing-latest { list-style: none; margin: 4px 0 0; padding: 0; }
+
+.timing-recent li, .timing-latest li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding-block: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.timing-run-links { display: inline-flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+
+
+.timing-definitions { margin-block: 8px; }
+.timing-definitions p, .timing-definitions dl { margin-block: 4px 8px; }
+.timing-definitions dt { font-weight: 600; }
+.timing-definitions dd { margin-block-end: 6px; }
+.timing-filter-note { margin-block: 4px 8px; color: var(--ink-secondary); font-size: var(--type-caption); }
+
+@media (max-width: 480px) {
+  .timing-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .timing-summary dd { display: grid; gap: 2px; }
+}
+
+.timing-focused {
+  min-height: calc(100svh - var(--chrome-offset, 108px));
+  align-content: start;
+}

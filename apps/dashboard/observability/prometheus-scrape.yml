@@ -1,0 +1,8 @@
+scrape_configs:
+  - job_name: vega-dashboard
+    scrape_interval: 30s
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - 127.0.0.1:4310

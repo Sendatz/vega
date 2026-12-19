@@ -1,0 +1,21 @@
+.task-copy.pr-copy {
+  margin-bottom: 18px;
+  background: var(--canvas);
+  color: var(--ink);
+}
+.pr-copy > h3 {
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.pr-copy .pr-preview {
+  max-height: 10.2em;
+  overflow: hidden;
+}
+.pr-copy .link {
+  font-size: var(--type-caption);
+}
+.pr-copy details {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}

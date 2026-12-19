@@ -1,0 +1,209 @@
+import { liveMode, parseRefreshChoice, refreshSeconds, startLiveRefresh } from "./live-refresh.js";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { getPref, setPref } from "./prefs.js";
+import { getZone, setZone, tzOffsetMin } from "./format.js";
+import { navigate, normalizeLocation, rangeParams, readRange, rangePatch, useLocation, zoomStack } from "./url-state.js";
+
+const Context = createContext(null);
+export const useApp = () => useContext(Context);
+
+export const metricDefaults = {
+  staleHours: 24,
+  targetPerDay: 100,
+  sloTarget: 99,
+  sloWindowDays: 7,
+  defaultStep: "auto",
+};
+const refreshChoices = [0, 15, 30, 60, 300, liveMode];
+
+function readMetrics() {
+  const saved = getPref("metrics");
+  const out = { ...metricDefaults };
+  if (saved && typeof saved === "object") {
+    for (const key of Object.keys(metricDefaults)) {
+      const value = saved[key];
+      if (typeof value === typeof metricDefaults[key] && (typeof value !== "number" || Number.isFinite(value))) out[key] = value;
+    }
+  }
+  return out;
+}
+
+function initialInterval(legacy) {
+  const seconds = parseRefreshChoice(legacy ?? getPref("refresh") ?? 60);
+  return refreshChoices.includes(seconds) ? seconds : 60;
+}
+
+let legacyRefresh;
+let booted = false;
+function boot() {
+  if (booted) return;
+  booted = true;
+  legacyRefresh = normalizeLocation();
+  setZone(getPref("timezone") ?? "Asia/Tokyo");
+  const density = getPref("density");
+  document.documentElement.dataset.density = density === "compact" ? "compact" : "standard";
+}
+boot();
+
+export function AppProvider({ children }) {
+  const { screen, params } = useLocation();
+  const paramsKey = params.toString();
+  const [japanese, setJapaneseState] = useState(() => getPref("language") !== "original");
+  const [density, setDensityState] = useState(() => (getPref("density") === "compact" ? "compact" : "standard"));
+  const [zone, setZoneState] = useState(getZone);
+  const [theme, setThemeState] = useState(() => document.documentElement.dataset.theme ?? "system");
+  const [interval, setIntervalState] = useState(() => initialInterval(legacyRefresh));
+  const [metrics, setMetricsState] = useState(readMetrics);
+  const [clock, setClock] = useState({ tick: 0, manual: -1 });
+  const [meta, setMeta] = useState(null);
+
+  const range = useMemo(() => readRange(params), [paramsKey]);
+  const step = params.get("step") ?? metrics.defaultStep ?? "auto";
+  const cmp = params.get("cmp") ?? "none";
+  const tz = useMemo(() => tzOffsetMin(Date.now()), [zone, clock.tick]);
+
+  useEffect(() => {
+    if (!interval) return undefined;
+    const advance = () => setClock((c) => ({ ...c, tick: c.tick + 1 }));
+    if (interval === liveMode) return startLiveRefresh(advance);
+    const timer = setInterval(advance, interval * 1000);
+    return () => clearInterval(timer);
+  }, [interval]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/v2/meta", { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((value) => !controller.signal.aborted && setMeta(value))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [clock.tick]);
+
+  const setTheme = useCallback((value) => {
+    document.documentElement.dataset.theme = value;
+    setPref("theme", value);
+    setThemeState(value);
+  }, []);
+  const setJapanese = useCallback((value) => {
+    setPref("language", value ? "ja" : "original");
+    setJapaneseState(value);
+  }, []);
+  const setDensity = useCallback((value) => {
+    document.documentElement.dataset.density = value;
+    setPref("density", value);
+    setDensityState(value);
+  }, []);
+  const setTimezone = useCallback((value) => {
+    setZone(value);
+    setPref("timezone", getZone());
+    setZoneState(getZone());
+  }, []);
+  const setInterval_ = useCallback((value) => {
+    setPref("refresh", value);
+    setIntervalState(value);
+  }, []);
+  const setMetrics = useCallback((patch) => {
+    setMetricsState((current) => {
+      const next = { ...current, ...patch };
+      setPref("metrics", next);
+      return next;
+    });
+  }, []);
+  const refresh = useCallback(() => setClock((c) => ({ tick: c.tick + 1, manual: c.tick + 1 })), []);
+
+  const setRange = useCallback((next, { zoom = false } = {}) => {
+    const previous = zoom ? [...zoomStack(), readRange()] : [];
+    navigate(rangePatch(next), { zoom: zoom ? previous.slice(-20) : [] });
+  }, []);
+  const zoomBack = useCallback(() => {
+    const stack = zoomStack();
+    if (!stack.length) return;
+    navigate(rangePatch(stack.at(-1)), { zoom: stack.slice(0, -1) });
+  }, []);
+
+  const value = {
+    screen,
+    params,
+    range,
+    step,
+    cmp,
+    tz,
+    setRange,
+    zoomBack,
+    zoomDepth: zoomStack().length,
+    japanese,
+    setJapanese,
+    density,
+    setDensity,
+    zone,
+    setTimezone,
+    theme,
+    setTheme,
+    interval,
+    setInterval: setInterval_,
+    metrics,
+    setMetrics,
+    clock,
+    refresh,
+    meta,
+    refreshChoices,
+  };
+  return <Context.Provider value={value}>{children}</Context.Provider>;
+}
+
+const cache = new Map();
+
+export function useApi(path, params, { enabled = true, post = false } = {}) {
+  const { clock, interval } = useApp();
+  const query = new URLSearchParams(params).toString();
+  const key = (post ? "POST " : "") + path + "?" + query;
+  const [state, setState] = useState(() => cache.get(key) ?? { key: null, data: null });
+  const [status, setStatus] = useState("loading");
+  const latest = useRef(key);
+  latest.current = key;
+  useEffect(() => {
+    if (!enabled) {
+      setStatus("idle");
+      return undefined;
+    }
+    const controller = new AbortController();
+    const force = clock.manual === clock.tick && clock.tick > 0;
+    const url =
+      path +
+      "?" +
+      query +
+      (path.startsWith("/api/") && !query.includes("refresh=") ? "&refresh=" + refreshSeconds(interval) : "") +
+      (force ? "&force=1" : "");
+    setStatus((s) => (s === "ready" && state.key === key ? "refreshing" : "loading"));
+    fetch(url, {
+      signal: controller.signal,
+      ...(post
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
+        : {}),
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(String(response.status));
+        return response.json();
+      })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const next = { key, data };
+        cache.set(key, next);
+        if (cache.size > 200) cache.delete(cache.keys().next().value);
+        setState(next);
+        setStatus("ready");
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setStatus(error.message === "404" ? "missing" : "error");
+      });
+    return () => controller.abort();
+  }, [key, clock.tick, enabled]);
+  return {
+    data: enabled ? state.data : null,
+    fresh: state.key === key,
+    status,
+    loading: status === "loading" || status === "refreshing",
+  };
+}
+
+export { rangeParams };
