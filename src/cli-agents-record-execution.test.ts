@@ -6,6 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess, type CliRunResult } from './cli-test-runner.test.fixture.js';
 import { resolveRepoStateDir } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { economicsSamplesPath } from './core/economics-store.js';
 import { executionCostsPath } from './core/execution-path.js';
 
@@ -26,7 +27,11 @@ function setup(t: test.TestContext) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: cacheRoot,
   };
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, stdio: 'ignore' });
+  const git = (cwd: string, ...args: string[]) => {
+    if (tryExecGitSyncInProcess(cwd, args, env) === undefined) {
+      execFileSync('git', args, { cwd, env, stdio: 'ignore' });
+    }
+  };
   const init = (...segments: string[]) => {
     const repo = join(root, ...segments);
     initCommittedGitRepo(repo, {});

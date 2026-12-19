@@ -17,6 +17,7 @@ const SEARCH_TEST = "require('node:test')('calc', () => {});\n";
 
 function activateQueueAbsenceGh(bin: string, log: string, head: string, trunk: string): void {
   activateRiskFakeGh(bin, log, head, trunk);
+  writeFileSync(join(bin, 'gh-queue-absence'), '1');
   const queueAbsenceArgs = [
     'api', 'graphql', '-f',
     'query=query($owner:String!,$name:String!,$branch:String!,$qualified:String!)'

@@ -6,9 +6,9 @@
     "allowedEffects": []
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 200,
-    "maxTotalLegacyCases": 2172,
-    "maxTotalLegacySourceBytes": 2724790
+    "maxLegacyUnits": 196,
+    "maxTotalLegacyCases": 2137,
+    "maxTotalLegacySourceBytes": 2692257
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -46,7 +46,7 @@
     },
     "src/ci-approval-consumer.test.ts": {
       "maxCases": 41,
-      "maxSourceBytes": 50769,
+      "maxSourceBytes": 50988,
       "allowedEffects": [
         "spawn",
         "timer",
@@ -109,22 +109,6 @@
       "maxCases": 2,
       "maxSourceBytes": 4160,
       "allowedEffects": [
-        "timer"
-      ]
-    },
-    "src/cli-agents-executions.test.ts": {
-      "maxCases": 6,
-      "maxSourceBytes": 7213,
-      "allowedEffects": [
-        "spawn",
-        "timer"
-      ]
-    },
-    "src/cli-agents-record-execution.test.ts": {
-      "maxCases": 7,
-      "maxSourceBytes": 8962,
-      "allowedEffects": [
-        "spawn",
         "timer"
       ]
     },
@@ -348,7 +332,7 @@
     },
     "src/cli-policy-uncomment.test.ts": {
       "maxCases": 11,
-      "maxSourceBytes": 7315,
+      "maxSourceBytes": 7738,
       "allowedEffects": [
         "spawn",
         "timer"
@@ -364,7 +348,7 @@
     },
     "src/cli-pr-preview-ci.test.ts": {
       "maxCases": 3,
-      "maxSourceBytes": 12405,
+      "maxSourceBytes": 13067,
       "allowedEffects": [
         "spawn",
         "timer"
@@ -381,14 +365,6 @@
     "src/cli-preapprove-rule-change.test.ts": {
       "maxCases": 4,
       "maxSourceBytes": 14704,
-      "allowedEffects": [
-        "spawn",
-        "timer"
-      ]
-    },
-    "src/cli-record-cost.test.ts": {
-      "maxCases": 3,
-      "maxSourceBytes": 6174,
       "allowedEffects": [
         "spawn",
         "timer"
@@ -436,7 +412,7 @@
     },
     "src/cli-review-standalone.test.ts": {
       "maxCases": 1,
-      "maxSourceBytes": 10988,
+      "maxSourceBytes": 13174,
       "allowedEffects": [
         "spawn",
         "timer"
@@ -525,7 +501,7 @@
     },
     "src/cli-task-exception-risk.test.ts": {
       "maxCases": 3,
-      "maxSourceBytes": 8834,
+      "maxSourceBytes": 8887,
       "allowedEffects": [
         "spawn",
         "timer",
@@ -558,7 +534,7 @@
     },
     "src/cli-task-observation-pool.test.ts": {
       "maxCases": 16,
-      "maxSourceBytes": 19389,
+      "maxSourceBytes": 21975,
       "allowedEffects": [
         "spawn",
         "timer"
@@ -687,14 +663,6 @@
         "timer"
       ]
     },
-    "src/core/discovery.test.ts": {
-      "maxCases": 19,
-      "maxSourceBytes": 17635,
-      "allowedEffects": [
-        "spawn",
-        "timer"
-      ]
-    },
     "src/core/dispatch-store.test.ts": {
       "maxCases": 7,
       "maxSourceBytes": 9813,
@@ -791,7 +759,7 @@
     },
     "src/core/landing-guard-exception.test.ts": {
       "maxCases": 6,
-      "maxSourceBytes": 8692,
+      "maxSourceBytes": 10014,
       "allowedEffects": [
         "spawn",
         "timer"

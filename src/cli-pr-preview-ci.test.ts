@@ -55,7 +55,19 @@ emit_file() {
   IFS= read -r _out < "$1" || [ -n "$_out" ]
   printf '%s' "$_out"
 }
-awk '
+nl='
+'
+tb='	'
+simple_json=1
+for _a in "$@"; do
+  case "$_a" in *\\"*|*\\\\*|*"$nl"*|*"$tb"*) simple_json=0; break ;; esac
+done
+if [ "$simple_json" = 1 ]; then
+  _row='['; _sep=''
+  for _a in "$@"; do _row="$_row$_sep\\"$_a\\""; _sep=','; done
+  printf '%s]\\n' "$_row" >> "$dir/calls.jsonl"
+else
+  awk '
 function esc(s) {
   gsub(/\\\\/, "\\\\\\\\", s); gsub(/"/, "\\\\\\"", s); gsub(/\\r/, "\\\\r", s); gsub(/\\n/, "\\\\n", s); gsub(/\\t/, "\\\\t", s);
   return "\\"" s "\\"";
@@ -66,6 +78,7 @@ BEGIN {
   printf "]\\n"
   exit 0
 }' "$@" >> "$dir/calls.jsonl"
+fi
 if [ "\${1-}" = repo ] && [ "\${2-}" = view ]; then
   [ ! -f "$dir/repo.fail" ] || { printf 'unavailable' >&2; exit 1; }
   emit_file "$dir/repo.out"
@@ -209,8 +222,13 @@ test('pr check-merge and land check recommend a full merge only with confirmed r
 });
 
 test('full previews never advise a merge for a PR reference that is not a positive safe decimal', async (t) => {
+  const { fx, gh } = await reviewed(t, '42abc');
+  for (const prRef of ['0', '1e3', '9007199254740993', 'topic']) {
+    const record = await fx.run(['verdict', 'record', '--pr', prRef, '--owner', 'builder', '--verifier', 'reviewer',
+      '--decision', 'pass', '--summary', 'Verified expected result', '--evidence', 'Value checked at the committed head']);
+    assert.equal(record.code, 0, record.stderr);
+  }
   for (const prRef of ['42abc', '0', '1e3', '9007199254740993', 'topic']) {
-    const { fx, gh } = await reviewed(t, prRef);
     for (const spelling of SPELLINGS) {
       const label = `${prRef}: ${spelling.join(' ')}`;
       const env = gh.env({});

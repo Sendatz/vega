@@ -73,36 +73,63 @@ if [ -n "\${ADMISSION_LOG-}" ]; then
   fi
 fi
 if [ "$#" -ge 2 ] && [ "$1" = api ]; then
+  if [ -f "$bin_dir/gh-custom-api" ]; then
+    exec '${process.execPath}' "$api_helper" "$@"
+  fi
+  valid_host() {
+    case "$1" in ''|-*|*[[:space:][:cntrl:]]*) return 1 ;; esac
+    return 0
+  }
+  host_count=0
   for a in "$@"; do
-    case "$a" in --hostname|--hostname=*) exec '${process.execPath}' "$api_helper" "$@" ;; esac
-  done
-  if [ "$#" -eq 2 ] && [ "$2" = 'repos/org/repo/branches/main' ]; then
-    printf '%s %s\\n' "$1" "$2" >> "$log"
-    printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}' "$trunk"
-    exit 0
-  fi
-  if [ "$#" -eq 4 ] && [ "$2" = 'repos/org/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ]; then
-    printf '%s %s\\n' "$1" "$2" >> "$log"
-    printf '[[]]'
-    exit 0
-  fi
-  if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=org' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
-    case "$6" in
-      query=*)
-        set -f
-        old_ifs="$IFS"
-        IFS=' \t\r\n'
-        norm_q=''
-        for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
-        IFS="$old_ifs"
-        set +f
-        if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
-          printf '%s %s\\n' "$1" "$2" >> "$log"
-          printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"%s","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head" "\${ADMISSION_CI-SUCCESS}"
-          exit 0
-        fi
-        ;;
+    case "$a" in
+      --hostname=*) exec '${process.execPath}' "$api_helper" "$@" ;;
+      --hostname) host_count=$((host_count + 1)) ;;
     esac
+  done
+  if [ "$host_count" -gt 1 ]; then
+    exec '${process.execPath}' "$api_helper" "$@"
+  fi
+  if { [ "$#" -eq 2 ] && [ "$host_count" -eq 0 ]; } || { [ "$#" -eq 4 ] && [ "$3" = --hostname ] && valid_host "$4"; }; then
+    if [ "$2" = 'repos/org/repo/branches/main' ]; then
+      printf '%s %s\\n' "$1" "$2" >> "$log"
+      printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}' "$trunk"
+      exit 0
+    fi
+  fi
+  if { [ "$#" -eq 4 ] && [ "$host_count" -eq 0 ]; } || { [ "$#" -eq 6 ] && [ "$5" = --hostname ] && valid_host "$6"; }; then
+    if [ "$2" = 'repos/org/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ]; then
+      printf '%s %s\\n' "$1" "$2" >> "$log"
+      printf '[[]]'
+      exit 0
+    fi
+  fi
+  if { [ "$#" -eq 12 ] && [ "$host_count" -eq 0 ]; } || { [ "$#" -eq 14 ] && [ "\${13}" = --hostname ] && valid_host "\${14}"; }; then
+    if [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=org' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
+      case "$6" in
+        query=*)
+          set -f
+          old_ifs="$IFS"
+          IFS=' \t\r\n'
+          norm_q=''
+          for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
+          IFS="$old_ifs"
+          set +f
+          if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
+            printf '%s %s\\n' "$1" "$2" >> "$log"
+            printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"%s","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head" "\${ADMISSION_CI-SUCCESS}"
+            exit 0
+          fi
+          ;;
+      esac
+    fi
+  fi
+  if [ -f "$bin_dir/gh-queue-absence" ] && [ "$#" -eq 14 ] && [ "$2" = graphql ] && [ "$3" = -f ] && [ "$5" = -f ] && [ "$6" = 'owner=org' ] && [ "$7" = -f ] && [ "$8" = 'name=repo' ] && [ "$9" = -f ] && [ "\${10}" = 'branch=main' ] && [ "\${11}" = -f ] && [ "\${12}" = 'qualified=refs/heads/main' ] && [ "\${13}" = --hostname ] && [ "\${14}" = 'github.com' ]; then
+    if [ "$4" = 'query=query($owner:String!,$name:String!,$branch:String!,$qualified:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$qualified){name target{oid}} mergeQueue(branch:$branch){id}}}' ]; then
+      printf '%s %s\\n' "$1" "$2" >> "$log"
+      printf '{"data":{"repository":{"nameWithOwner":"org/repo","ref":{"name":"main","target":{"oid":"%s"}},"mergeQueue":null}}}' "$trunk"
+      exit 0
+    fi
   fi
   exec '${process.execPath}' "$api_helper" "$@"
 fi
@@ -183,6 +210,7 @@ process.exit(1);
 
 export function installFakeGh(bin: string, logFile: string, headSha: string, trunkSha: string, prNumber: 41 | 42 = 42): void {
   mkdirSync(bin, { recursive: true });
+  rmSync(join(bin, 'gh'), { force: true });
   symlinkSync(ensureSharedRiskLandingGhShim(), join(bin, 'gh'));
   activateRiskFakeGh(bin, logFile, headSha, trunkSha, prNumber);
 }

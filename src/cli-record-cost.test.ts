@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -22,9 +21,7 @@ async function setup(t: test.TestContext) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
-  const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-    cwd: repo, encoding: 'utf8',
-  }).trim();
+  const commonDir = join(repo, '.git');
   const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
   const ledger = economicsSamplesPath(resolveCacheRoot(env), repoId);
   await appendModelRunSample(ledger, {

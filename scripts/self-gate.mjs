@@ -119,9 +119,9 @@ async function runDepcruise() {
   }
 }
 
-const PINNED_MAX_LEGACY_UNITS = 200;
-const PINNED_MAX_LEGACY_CASES = 2_172;
-const PINNED_MAX_LEGACY_BYTES = 2_724_790;
+const PINNED_MAX_LEGACY_UNITS = 196;
+const PINNED_MAX_LEGACY_CASES = 2_137;
+const PINNED_MAX_LEGACY_BYTES = 2_692_257;
 const ALLOWED_EFFECT_FLAGS = new Set(['spawn', 'worker', 'timer', 'wait', 'network']);
 
 async function auditTestBudgetBaseline() {
