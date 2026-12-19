@@ -17,7 +17,7 @@ import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatO
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
 import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent-router.js';
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
-import { appendGateLog, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
+import { appendGateLog, appendTestTiming, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
 import { automationHoldDir } from './cli-feature-decision.js';
 import { reopenChecksPassedForGate } from './core/work-gate-claim.js';
@@ -6207,6 +6207,22 @@ function cacheFor(args: Invocation, repo: Pick<Repository, 'root' | 'stack'>) {
   return resolveCachePaths(repo.stack, computeWorktreeId(repo.root), args.env);
 }
 
+async function recordTestTiming(args: Invocation, repo: Repository, result: TestRunResult): Promise<void> {
+  const { execution, mode, durationMs } = result;
+  if (execution?.status !== 'success' && execution?.status !== 'failure') return;
+  if (execution.format === undefined || (execution.passed ?? 0) + (execution.failed ?? 0) <= 0) return;
+  if (!Number.isFinite(durationMs) || durationMs < 0) return;
+  const status = execution.status === 'failure' && result.status === 'pass' ? 'fail' : result.status;
+  const timestamp = new Date().toISOString();
+  const evidenceDir = await prospectivePath(resolveRepoStateDir(await gitCommonDir(repo.root), args.env));
+  if (!isInside(await realpath(resolveCacheRoot(args.env)), evidenceDir)) return;
+  await assertOutsideWorktree(repo.root, evidenceDir);
+  let ancestor = evidenceDir;
+  while (statSync(ancestor, { throwIfNoEntry: false }) === undefined) ancestor = dirname(ancestor);
+  if (await isInsideAnyGitWorktree(ancestor)) return;
+  await appendTestTiming(evidenceDir, { timestamp, mode, status, durationMs, worktreeId: computeWorktreeId(repo.root) });
+}
+
 async function executeTestMode(args: Invocation, repo: Repository, mode: TestRunMode, settings: {
   readonly file?: string;
   readonly files?: readonly string[];
@@ -6246,6 +6262,10 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
     ...(impact === undefined ? {} : { impact }),
     ...(packageManager === undefined ? {} : { packageManager }),
     ...(budgetPlan === undefined ? {} : { budgetPlan }),
+  };
+  const record = async (result: TestRunResult) => {
+    if (!dryRun && settings.sourceRoot === undefined) await recordTestTiming(args, repo, result).catch(() => undefined);
+    return result;
   };
   const tests = resolved.policy.tests;
   const spec = Object.hasOwn(tests, mode) ? tests[mode] : undefined;
@@ -6308,11 +6328,11 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
     const originTrust = executableOriginTrust(origin, repo, resolved, settings.sourceRoot);
     const trustStatus = originTrust.trusted ? 'trusted' : 'untrusted';
     if (!dryRun && trustStatus === 'trusted') await assertOutsideWorktree(repo.root, cacheRoot);
-    return runGenericTest({
+    return record(await runGenericTest({
       ...options, spec, dryRun, trustStatus,
       ...(originTrust.trusted ? {} : { trustFix: originTrust.fix }),
       ...(origin.packDir === undefined ? {} : { packDir: origin.packDir }),
-    });
+    }));
   }
   if (isolated) throw new Error(`No isolated command for mode "${mode}". Define tests.${mode}.isolatedCommand in a Policy Pack or .svega.json.`);
   if (settings.requireConfigured || mode !== 'unit' || (!jsStacks.has(repo.stack) && packageManager === undefined)) {
@@ -6326,7 +6346,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
     };
   }
   await assertOutsideWorktree(repo.root, cacheRoot);
-  return runTsJsTest(options, settings.nativeEnvironment ?? args.env, settings.nativeLimits);
+  return record(await runTsJsTest(options, settings.nativeEnvironment ?? args.env, settings.nativeLimits));
 }
 
 async function runTests(args: Invocation): Promise<number> {
