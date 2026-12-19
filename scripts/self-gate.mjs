@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { readdir, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -118,13 +119,121 @@ async function runDepcruise() {
   }
 }
 
+const PINNED_MAX_LEGACY_UNITS = 200;
+const PINNED_MAX_LEGACY_CASES = 2_172;
+const PINNED_MAX_LEGACY_BYTES = 2_724_790;
+const ALLOWED_EFFECT_FLAGS = new Set(['spawn', 'worker', 'timer', 'wait', 'network']);
+
+async function auditTestBudgetBaseline() {
+  const runnerPath = join(repoRoot, 'scripts', 'run-tests.mjs');
+  const baselinePath = join(repoRoot, 'scripts', 'test-budget-baseline.json');
+  const relBaseline = 'scripts/test-budget-baseline.json';
+  if (!existsSync(runnerPath) && !existsSync(baselinePath)) return [];
+  const fail = (message, fixHint = 'Do not loosen test-budget ceilings; write pure in-process unit tests with zero scarce effects.') => [{
+    file: relBaseline,
+    line: 1,
+    rule: 'self/test-budget-baseline',
+    message,
+    fixHint,
+  }];
+  if (!existsSync(baselinePath)) {
+    return fail('scripts/test-budget-baseline.json is required alongside scripts/run-tests.mjs.');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(baselinePath, 'utf8'));
+  } catch (err) {
+    return fail(`Invalid JSON in ${relBaseline}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== 1) {
+    return fail('schemaVersion must equal 1.');
+  }
+  const defs = parsed.newUnitDefaults;
+  if (!defs || defs.maxCases !== 64 || defs.maxSourceBytes !== 131_072) {
+    return fail('newUnitDefaults must enforce maxCases=64 and maxSourceBytes=131072.');
+  }
+  if (!Array.isArray(defs.allowedEffects) || defs.allowedEffects.length !== 0) {
+    return fail('newUnitDefaults.allowedEffects must be empty.');
+  }
+  const ceilings = parsed.ratchetCeilings;
+  if (
+    !ceilings
+    || !Number.isSafeInteger(ceilings.maxLegacyUnits)
+    || !Number.isSafeInteger(ceilings.maxTotalLegacyCases)
+    || !Number.isSafeInteger(ceilings.maxTotalLegacySourceBytes)
+    || ceilings.maxLegacyUnits > PINNED_MAX_LEGACY_UNITS
+    || ceilings.maxTotalLegacyCases > PINNED_MAX_LEGACY_CASES
+    || ceilings.maxTotalLegacySourceBytes > PINNED_MAX_LEGACY_BYTES
+  ) {
+    return fail(
+      `ratchetCeilings exceed pinned monotone limits (maxLegacyUnits<=${PINNED_MAX_LEGACY_UNITS}, maxTotalLegacyCases<=${PINNED_MAX_LEGACY_CASES}, maxTotalLegacySourceBytes<=${PINNED_MAX_LEGACY_BYTES}).`,
+    );
+  }
+  const legacy = parsed.legacyUnits;
+  if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
+    return fail('legacyUnits must be an object map.');
+  }
+  const keys = Object.keys(legacy);
+  const findings = [];
+  let sumCases = 0;
+  let sumBytes = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const unitPath = keys[i];
+    if (i > 0 && keys[i - 1] > unitPath) {
+      findings.push(...fail(`legacyUnits keys must be sorted (${keys[i - 1]} > ${unitPath}).`));
+      break;
+    }
+    if (!/^src\/.+\.test\.ts$/.test(unitPath)) {
+      findings.push(...fail(`Invalid legacy unit key "${unitPath}"; expected src/**/*.test.ts.`));
+      continue;
+    }
+    const entry = legacy[unitPath];
+    if (
+      !entry
+      || !Number.isSafeInteger(entry.maxCases) || entry.maxCases < 1
+      || !Number.isSafeInteger(entry.maxSourceBytes) || entry.maxSourceBytes < 1
+      || !Array.isArray(entry.allowedEffects)
+      || entry.allowedEffects.some((flag) => !ALLOWED_EFFECT_FLAGS.has(flag))
+    ) {
+      findings.push(...fail(`Malformed legacy budget entry for ${unitPath}.`));
+      continue;
+    }
+    if (entry.allowedEffects.length === 0 && entry.maxCases <= 64 && entry.maxSourceBytes <= 131_072) {
+      findings.push(...fail(`${unitPath} satisfies pure zero-effect defaults and must be removed from legacyUnits.`));
+      continue;
+    }
+    const absUnit = join(repoRoot, unitPath);
+    const st = await lstat(absUnit).catch(() => undefined);
+    if (!st?.isFile() || st.isSymbolicLink()) {
+      findings.push(...fail(`Legacy unit ${unitPath} no longer exists; prune it from ${relBaseline}.`));
+      continue;
+    }
+    if (st.size > entry.maxSourceBytes) {
+      findings.push(...fail(`${unitPath} (${st.size} bytes) exceeds its ratcheted maxSourceBytes (${entry.maxSourceBytes}).`));
+    }
+    sumCases += entry.maxCases;
+    sumBytes += entry.maxSourceBytes;
+  }
+  if (keys.length > ceilings.maxLegacyUnits) {
+    findings.push(...fail(`legacyUnits count (${keys.length}) exceeds ratchetCeilings.maxLegacyUnits (${ceilings.maxLegacyUnits}).`));
+  }
+  if (sumCases > ceilings.maxTotalLegacyCases) {
+    findings.push(...fail(`total legacy maxCases (${sumCases}) exceeds ratchetCeilings.maxTotalLegacyCases (${ceilings.maxTotalLegacyCases}).`));
+  }
+  if (sumBytes > ceilings.maxTotalLegacySourceBytes) {
+    findings.push(...fail(`total legacy maxSourceBytes (${sumBytes}) exceeds ratchetCeilings.maxTotalLegacySourceBytes (${ceilings.maxTotalLegacySourceBytes}).`));
+  }
+  return findings;
+}
+
 const files = await collectSourceFiles(srcRoot);
-const [astFindings, depFindings] = await Promise.all([
+const [astFindings, depFindings, budgetFindings] = await Promise.all([
   Promise.all(files.map(async (file) => auditFile(relative(repoRoot, file), await readFile(file, 'utf8')))).then((list) => list.flat()),
   runDepcruise(),
+  auditTestBudgetBaseline(),
 ]);
 
-const allFindings = [...astFindings, ...depFindings];
+const allFindings = [...astFindings, ...depFindings, ...budgetFindings];
 if (allFindings.length > 0) {
   for (const f of allFindings) {
     process.stderr.write(`${f.file}:${f.line} [${f.rule}] ${f.message}\n  fix: ${f.fixHint}\n`);

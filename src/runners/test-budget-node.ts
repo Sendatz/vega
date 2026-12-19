@@ -116,6 +116,7 @@ function buildPreloadModuleSource(): string {
     'import * as timers from "node:timers";',
     'import * as timersPromises from "node:timers/promises";',
     'import { fileURLToPath } from "node:url";',
+    'import { promisify } from "node:util";',
     'import * as workerThreads from "node:worker_threads";',
     '',
     'const primaryCfgPath = process.env.SVEGA_BUDGET_UNIT_CONFIG;',
@@ -173,18 +174,40 @@ function buildPreloadModuleSource(): string {
     '    return base;',
     '  };',
     '',
+    '  const customPromisify = promisify.custom;',
     '  let inSpawn = false;',
-    '  const wrapSpawnFn = (orig, label, envPatcher) => function(...args) {',
-    '    if (inSpawn) return orig.apply(this, args);',
-    '    inSpawn = true;',
-    '    try {',
-    '      const cmd = typeof args[0] === "string" ? args[0] : label;',
-    '      recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 64)}`);',
-    '      const patchedArgs = envPatcher ? envPatcher(args) : args;',
-    '      return orig.apply(this, patchedArgs);',
-    '    } finally {',
-    '      inSpawn = false;',
+    '  const wrapSpawnFn = (orig, label, envPatcher) => {',
+    '    const fn = function(...args) {',
+    '      if (inSpawn) return orig.apply(this, args);',
+    '      inSpawn = true;',
+    '      try {',
+    '        const cmd = typeof args[0] === "string" ? args[0] : label;',
+    '        recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 64)}`);',
+    '        const patchedArgs = envPatcher ? envPatcher(args) : args;',
+    '        return orig.apply(this, patchedArgs);',
+    '      } finally {',
+    '        inSpawn = false;',
+    '      }',
+    '    };',
+    '    if (orig && typeof orig[customPromisify] === "function") {',
+    '      const origCustom = orig[customPromisify];',
+    '      Object.defineProperty(fn, customPromisify, {',
+    '        configurable: true,',
+    '        value: function(...args) {',
+    '          if (inSpawn) return origCustom.apply(this, args);',
+    '          inSpawn = true;',
+    '          try {',
+    '            const cmd = typeof args[0] === "string" ? args[0] : label;',
+    '            recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 64)}`);',
+    '            const patchedArgs = envPatcher ? envPatcher(args) : args;',
+    '            return origCustom.apply(this, patchedArgs);',
+    '          } finally {',
+    '            inSpawn = false;',
+    '          }',
+    '        },',
+    '      });',
     '    }',
+    '    return fn;',
     '  };',
     '',
     '  const patchLastOpts = (args, optIdx) => {',
@@ -256,6 +279,16 @@ function buildPreloadModuleSource(): string {
     '    return origSetTimeout.call(this, fn, delay, ...rest);',
     '  };',
     '  Object.assign(wrappedSetTimeout, origSetTimeout);',
+    '  if (origSetTimeout && typeof origSetTimeout[customPromisify] === "function") {',
+    '    const origCustomTimeout = origSetTimeout[customPromisify];',
+    '    Object.defineProperty(wrappedSetTimeout, customPromisify, {',
+    '      configurable: true,',
+    '      value: function(delay, ...rest) {',
+    '        chargeTimer("promisify(setTimeout)", delay);',
+    '        return origCustomTimeout.call(this, delay, ...rest);',
+    '      },',
+    '    });',
+    '  }',
     '  const wrappedSetInterval = function(fn, delay, ...rest) {',
     '    chargeTimer("setInterval", delay);',
     '    return origSetInterval.call(this, fn, delay, ...rest);',
@@ -322,7 +355,18 @@ function buildPreloadModuleSource(): string {
     '  httpsMut.request = function(...args) { chargeNet("https.request"); return origHttpsReq.apply(this, args); };',
     '  const dnsMut = nodeModule.createRequire(import.meta.url)("node:dns");',
     '  const origLookup = dnsMut.lookup;',
-    '  dnsMut.lookup = function(...args) { chargeNet("dns.lookup"); return origLookup.apply(this, args); };',
+    '  const wrappedLookup = function(...args) {',
+    '    chargeNet("dns.lookup");',
+    '    return origLookup.apply(this, args);',
+    '  };',
+    '  if (origLookup && typeof origLookup[customPromisify] === "function") {',
+    '    const origCustomLookup = origLookup[customPromisify];',
+    '    Object.defineProperty(wrappedLookup, customPromisify, {',
+    '      configurable: true,',
+    '      value: function(...args) { chargeNet("dns.lookup"); return origCustomLookup.apply(this, args); },',
+    '    });',
+    '  }',
+    '  dnsMut.lookup = wrappedLookup;',
     '  const dgramMut = nodeModule.createRequire(import.meta.url)("node:dgram");',
     '  const origDgramSend = dgramMut.Socket.prototype.send;',
     '  dgramMut.Socket.prototype.send = function(...args) { chargeNet("dgram.send"); return origDgramSend.apply(this, args); };',
@@ -397,32 +441,102 @@ function parseJsonLines<T>(raw: string): readonly T[] | undefined {
   return out;
 }
 
-async function resolvePlannedUnits(
+interface PlannedUnitTarget {
+  readonly unit: TestUnitInventoryEntry;
+  readonly runnablePath: string;
+}
+
+function compiledCounterpartRelativePath(srcRel: string): string | undefined {
+  const match = /^(?:(.+)\/)?src\/(.+\.(?:test|spec))\.([cm]?)tsx?$/i.exec(srcRel);
+  if (match === null) return undefined;
+  const prefix = match[1] !== undefined ? `${match[1]}/` : '';
+  const stem = match[2];
+  const extPrefix = (match[3] ?? '').toLowerCase();
+  if (stem === undefined) return undefined;
+  return `${prefix}dist/${stem}.${extPrefix}js`;
+}
+
+function sourceCounterpartCandidates(distRel: string): readonly string[] {
+  const match = /^(?:(.+)\/)?dist\/(.+\.(?:test|spec))\.([cm]?)js$/i.exec(distRel);
+  if (match === null) return [];
+  const prefix = match[1] !== undefined ? `${match[1]}/` : '';
+  const stem = match[2];
+  const extPrefix = (match[3] ?? '').toLowerCase();
+  if (stem === undefined) return [];
+  return extPrefix === ''
+    ? [`${prefix}src/${stem}.ts`, `${prefix}src/${stem}.tsx`, `${prefix}src/${stem}.js`]
+    : [`${prefix}src/${stem}.${extPrefix}ts`, `${prefix}src/${stem}.${extPrefix}js`];
+}
+
+async function resolveDefaultRunnablePath(worktreeRoot: string, unitPath: string): Promise<string> {
+  const srcAbs = resolve(worktreeRoot, unitPath);
+  const compiledRel = compiledCounterpartRelativePath(unitPath);
+  if (compiledRel === undefined) return srcAbs;
+  const compiledAbs = resolve(worktreeRoot, compiledRel);
+  const [srcSt, compiledSt] = await Promise.all([
+    lstat(srcAbs).catch(() => undefined),
+    lstat(compiledAbs).catch(() => undefined),
+  ]);
+  if (compiledSt?.isFile() && !compiledSt.isSymbolicLink() && (srcSt === undefined || compiledSt.mtimeMs + 1 >= srcSt.mtimeMs)) {
+    return compiledAbs;
+  }
+  return srcAbs;
+}
+
+async function resolvePlannedUnitTargets(
   worktreeRoot: string,
   explicitFiles: readonly string[],
   headInventory: TestInventorySnapshot,
-): Promise<readonly TestUnitInventoryEntry[]> {
-  if (explicitFiles.length === 0) return headInventory.units;
+): Promise<readonly PlannedUnitTarget[]> {
+  if (explicitFiles.length === 0) {
+    return Promise.all(headInventory.units.map(async (unit) => ({
+      unit,
+      runnablePath: await resolveDefaultRunnablePath(worktreeRoot, unit.path),
+    })));
+  }
   const byRel = new Map(headInventory.units.map((u) => [u.path, u]));
-  const selected: TestUnitInventoryEntry[] = [];
+  const selected: PlannedUnitTarget[] = [];
+  const seenUnits = new Set<string>();
   for (const rawFile of explicitFiles) {
     const abs = isAbsolute(rawFile) ? resolve(rawFile) : resolve(worktreeRoot, rawFile);
     const rel = relative(worktreeRoot, abs).replaceAll('\\', '/');
     const existing = byRel.get(rel);
     if (existing !== undefined) {
-      selected.push(existing);
+      if (!seenUnits.has(existing.path)) {
+        seenUnits.add(existing.path);
+        selected.push({
+          unit: existing,
+          runnablePath: await resolveDefaultRunnablePath(worktreeRoot, existing.path),
+        });
+      }
       continue;
     }
     const st = await lstat(abs).catch(() => undefined);
-    if (st?.isFile()) {
-      const bytes = await readFile(abs);
-      const blobOid = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-      selected.push({
-        path: rel,
-        family: classifyRecognizedTestPath(rel) ?? 'js-ts',
-        blobOid,
-        sourceBytes: bytes.length,
-      });
+    if (st?.isFile() && !st.isSymbolicLink()) {
+      const mappedSrc = sourceCounterpartCandidates(rel)
+        .map((candidate) => byRel.get(candidate))
+        .find((entry): entry is TestUnitInventoryEntry => entry !== undefined);
+      if (mappedSrc !== undefined) {
+        if (!seenUnits.has(mappedSrc.path)) {
+          seenUnits.add(mappedSrc.path);
+          selected.push({ unit: mappedSrc, runnablePath: abs });
+        }
+        continue;
+      }
+      if (!seenUnits.has(rel)) {
+        seenUnits.add(rel);
+        const bytes = await readFile(abs);
+        const blobOid = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+        selected.push({
+          unit: {
+            path: rel,
+            family: classifyRecognizedTestPath(rel) ?? 'js-ts',
+            blobOid,
+            sourceBytes: bytes.length,
+          },
+          runnablePath: abs,
+        });
+      }
     }
   }
   return selected;
@@ -490,7 +604,8 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
   const { worktreeRoot, scratchDir, executable, nodeArgs, explicitFiles, stdoutReporter, env, mode, budget } = input;
   const timeoutMs = input.timeoutMs ?? 60_000;
   const headInventory = await collectWorkingTreeTestInventory(worktreeRoot);
-  const plannedUnits = await resolvePlannedUnits(worktreeRoot, explicitFiles, headInventory);
+  const plannedTargets = await resolvePlannedUnitTargets(worktreeRoot, explicitFiles, headInventory);
+  const plannedUnits = plannedTargets.map((target) => target.unit);
   const enforcedZero = input.baselineMode === true ? {} : buildEnforcedZeroMap(budget);
 
   if (plannedUnits.length === 0) {
@@ -568,8 +683,9 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
       const orderSlot = cursor++;
       const idx = scheduleOrder[orderSlot];
       if (idx === undefined) continue;
-      const unit = plannedUnits[idx];
-      if (unit === undefined) continue;
+      const target = plannedTargets[idx];
+      if (target === undefined) continue;
+      const { unit, runnablePath } = target;
       const preloadLogPath = join(budgetDir, `unit-${idx}.preload.jsonl`);
       const reporterLogPath = join(budgetDir, `unit-${idx}.reporter.jsonl`);
       const unitCfgPath = join(budgetDir, `unit-${idx}.cfg.json`);
@@ -605,7 +721,7 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
         `--test-reporter=${pathToFileURL(reporterPath).href}`,
         `--test-reporter-destination=${reporterLogPath}`,
         ...filteredFlags,
-        resolve(worktreeRoot, unit.path),
+        runnablePath,
       ];
 
       const childEnv: NodeJS.ProcessEnv = {

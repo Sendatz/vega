@@ -61,7 +61,9 @@ try {
   execFileSync('git', ['add', '.'], { cwd: sample });
   execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: sample });
 
-  const env = { ...process.env, SVEGA_CACHE_DIR: cache };
+  const compileCache = join(temp, 'compile-cache');
+  mkdirSync(compileCache, { recursive: true });
+  const env = { ...process.env, SVEGA_CACHE_DIR: cache, NODE_COMPILE_CACHE: compileCache };
   const runCli = (args, options = {}) => execFileSync(process.execPath, [cli, ...args], {
     cwd: installed,
     env,
