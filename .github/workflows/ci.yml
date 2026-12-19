@@ -75,7 +75,7 @@ jobs:
           java-version: 21
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: npm install --global @informalsystems/quint@0.35.0
+      - run: npm install --global --ignore-scripts @informalsystems/quint@0.35.0
       - name: Verify Vega gate and formal models
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}

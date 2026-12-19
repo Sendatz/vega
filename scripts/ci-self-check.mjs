@@ -1,12 +1,18 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { approvalVariable, evaluateIndependentApproval, independentApprovalError } from './ci-executable-config.mjs';
 
 const apalacheVersion = '0.62.4';
+const archiveSha256 = '8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2';
+const jarSha256 = 'e5223915507b65cc5f1638bd037ede60f8a4fc1644aff46355779f9b05df9262';
 const preparationTimeoutMs = 300_000;
 const gateFiles = new Set([
   '.github/workflows/ci.yml',
@@ -145,7 +151,51 @@ function preparationFailure(message, result) {
   throw new Error(`Apalache preparation failed: ${message}${detail ? `\n${tail(detail)}` : ''}`);
 }
 
-function prepareApalache(command, home, env) {
+async function downloadArchive(url, path) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(preparationTimeoutMs) });
+  if (!response.ok || !response.body) throw new Error(`Apalache download failed: HTTP ${response.status}`);
+  await pipeline(response.body, createWriteStream(path, { flags: 'wx' }));
+}
+
+async function sha256File(path) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function verifyFile(path, expected, hashFile) {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Apalache preparation failed: missing regular file ${path}`);
+  }
+  const actual = await hashFile(path);
+  if (actual !== expected) {
+    throw new Error(`Apalache preparation failed: ${basename(path)} SHA-256 mismatch (expected ${expected}, got ${actual})`);
+  }
+}
+
+async function prepareApalache(home, env, { command, download = downloadArchive, hashFile = sha256File }) {
+  const dist = join(env.QUINT_HOME, `apalache-dist-${apalacheVersion}`);
+  const executable = process.platform === 'win32' ? 'apalache-mc.bat' : 'apalache-mc';
+  const solver = join(dist, 'apalache', 'bin', executable);
+  const options = { cwd: home, encoding: 'utf8', env, timeout: preparationTimeoutMs, maxBuffer: 16 * 1024 * 1024 };
+  if (!existsSync(solver)) {
+    const temp = mkdtempSync(join(home, 'apalache-download-'));
+    try {
+      const archive = join(temp, 'apalache.tgz');
+      await download(`https://github.com/apalache-mc/apalache/releases/download/v${apalacheVersion}/apalache.tgz`, archive);
+      await verifyFile(archive, archiveSha256, hashFile);
+      mkdirSync(dist, { recursive: true });
+      const unpack = command('tar', ['-xzf', archive, '-C', dist], options);
+      if (unpack.error) preparationFailure(unpack.error.message, unpack);
+      if (unpack.signal || unpack.status !== 0) preparationFailure(`tar failed: ${unpack.signal ?? unpack.status}`, unpack);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }
+  if (!lstatSync(solver, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Apalache preparation failed: pinned solver ${apalacheVersion} was not installed at ${solver}`);
+  }
+  await verifyFile(join(dist, 'apalache', 'lib', 'apalache.jar'), jarSha256, hashFile);
   const spec = join(home, 'ci-warmup.qnt');
   writeFileSync(spec, [
     'module CiWarmup {',
@@ -162,24 +212,13 @@ function prepareApalache(command, home, env) {
     '--main', 'CiWarmup',
     '--invariant', 'safetyInvariant',
     '--max-steps', '1',
-  ], {
-    cwd: home,
-    encoding: 'utf8',
-    env,
-    timeout: preparationTimeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  ], options);
   if (result.error) preparationFailure(result.error.message, result);
   if (result.signal) preparationFailure(`quint terminated by signal ${result.signal}`, result);
   if (result.status !== 0) preparationFailure(`quint exited with status ${String(result.status)}`, result);
   const output = [result.stderr, result.stdout].filter(Boolean).join('\n');
   if (!/^\[ok\]/m.test(output) && !/No violation found/i.test(output)) {
     preparationFailure('quint exited successfully without a verification proof marker', result);
-  }
-  const executable = process.platform === 'win32' ? 'apalache-mc.bat' : 'apalache-mc';
-  const solver = join(env.QUINT_HOME, `apalache-dist-${apalacheVersion}`, 'apalache', 'bin', executable);
-  if (!statSync(solver, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(`Apalache preparation failed: pinned solver ${apalacheVersion} was not installed at ${solver}`);
   }
 }
 
@@ -204,7 +243,7 @@ export async function runCiSelfCheck(argv, deps = {}) {
     const solverEnv = { ...env, QUINT_HOME: join(home, 'quint-home') };
     if (ids.length) {
       mkdirSync(solverEnv.QUINT_HOME, { recursive: true });
-      prepareApalache(command, home, solverEnv);
+      await prepareApalache(home, solverEnv, { command, download: deps.download, hashFile: deps.hashFile });
       stdout(`ci-self-check formal: prepared pinned Apalache ${apalacheVersion}\n`);
     }
     const result = command(process.execPath, [
