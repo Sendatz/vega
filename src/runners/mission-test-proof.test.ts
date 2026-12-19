@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
+import { initCommittedGitRepo } from '../cli-test-runner.test.fixture.js';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
 import type { TestRunResult } from '../types.js';
 import { prepareMission, runMission, runMissionGate } from './mission.js';
 
-const execFileAsync = promisify(execFile);
 const routing: AgentRoutingConfig = {
   version: 1,
   targets: [{ id: 'builder', harness: 'codex' }, { id: 'reviewer', harness: 'claude' }],
@@ -25,16 +23,17 @@ async function fixture(t: TestContext) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const repoRoot = join(directory, 'repo');
   const cacheRoot = join(directory, 'cache');
-  await execFileAsync('git', ['init', '-q', repoRoot]);
-  await execFileAsync('git', ['config', 'user.name', 'Test Proof'], { cwd: repoRoot });
-  await execFileAsync('git', ['config', 'user.email', 'proof@example.test'], { cwd: repoRoot });
-  await writeFile(join(repoRoot, 'tracked.txt'), 'base\n');
-  await execFileAsync('git', ['add', '.'], { cwd: repoRoot });
-  await execFileAsync('git', ['commit', '-qm', 'Base'], { cwd: repoRoot });
+  initCommittedGitRepo(repoRoot, { 'tracked.txt': 'base\n' }, 'Base');
   return { repoRoot, cacheRoot };
 }
 
-async function prepared(t: TestContext, mode: 'explicit' | 'implicit' = 'explicit') {
+interface PreparedGateContext {
+  readonly cacheRoot: string;
+  readonly runId: string;
+  readonly job: { readonly jobId: string };
+}
+
+async function prepared(t: TestContext, mode: 'explicit' | 'implicit' = 'explicit'): Promise<PreparedGateContext> {
   const { repoRoot, cacheRoot } = await fixture(t);
   const run = await prepareMission({ repoRoot, cacheRoot, routing, jobs: [{ id: 'work', role: 'implement' }],
     ...(mode === 'explicit' ? { testMode: 'unit' }
@@ -51,11 +50,14 @@ function structured(overrides: Partial<TestRunResult> = {}): TestRunResult {
 
 type Result = Pick<TestRunResult, 'exitCode' | 'stdout' | 'stderr'> | TestRunResult;
 
-async function gate(t: TestContext, result: Result, route: 'callback' | 'executor' = 'callback', mode: 'explicit' | 'implicit' = 'explicit') {
-  const { cacheRoot, runId, job } = await prepared(t, mode);
+async function gateWithPrepared(
+  ctx: PreparedGateContext,
+  result: Result,
+  route: 'callback' | 'executor' = 'callback',
+) {
   const invocations: string[] = [];
   const outcome = await runMissionGate({
-    cacheRoot, runId, jobId: job.jobId, gateVerifier: async () => ({ passed: true }),
+    cacheRoot: ctx.cacheRoot, runId: ctx.runId, jobId: ctx.job.jobId, gateVerifier: async () => ({ passed: true }),
     ...(route === 'callback' ? {
       runTestMode: async () => { invocations.push('callback'); return result; },
     } : {
@@ -68,10 +70,16 @@ async function gate(t: TestContext, result: Result, route: 'callback' | 'executo
   return { outcome, invocations };
 }
 
+async function gate(t: TestContext, result: Result, route: 'callback' | 'executor' = 'callback', mode: 'explicit' | 'implicit' = 'explicit') {
+  const ctx = await prepared(t, mode);
+  return gateWithPrepared(ctx, result, route);
+}
+
 test('requires executed TAP evidence from callback and executor in both unit mode routes', async (t) => {
   for (const mode of ['explicit', 'implicit'] as const) {
+    const ctx = await prepared(t, mode);
     for (const route of ['callback', 'executor'] as const) {
-      const { outcome } = await gate(t, { exitCode: 0, stdout: tap, stderr: '' }, route, mode);
+      const { outcome } = await gateWithPrepared(ctx, { exitCode: 0, stdout: tap, stderr: '' }, route);
       assert.equal(outcome.status, 'pass', `${mode} ${route}`);
       assert.equal(outcome.checks.find(({ id }) => id === 'test')?.status, 'pass');
     }
@@ -89,13 +97,14 @@ test('keeps mission gate identity fields when a structured callback returns extr
 });
 
 test('accepts finite fractional durations and rejects malformed structured durations', async (t) => {
-  const positive = await gate(t, structured({ durationMs: 0.25 }));
+  const ctx = await prepared(t);
+  const positive = await gateWithPrepared(ctx, structured({ durationMs: 0.25 }));
   assert.equal(positive.outcome.status, 'pass');
 
   const invalid = [Number.NaN, Number.POSITIVE_INFINITY, -1, '1', null];
   for (const durationMs of invalid) {
     const result = { ...structured(), durationMs } as unknown as TestRunResult;
-    const { outcome } = await gate(t, result);
+    const { outcome } = await gateWithPrepared(ctx, result);
     assert.equal(outcome.status, 'fail', String(durationMs));
   }
 });
@@ -126,8 +135,9 @@ test('rejects empty, text-only, skipped, wrong-mode, wrong-status, inflated, mis
     ['nonzero-outer', { exitCode: 2, stdout: tap, stderr: 'unit test failed' }],
   ];
   for (const route of ['callback', 'executor'] as const) {
+    const ctx = await prepared(t, route === 'callback' ? 'explicit' : 'implicit');
     for (const [name, result] of cases) {
-      const { outcome } = await gate(t, result, route, route === 'callback' ? 'explicit' : 'implicit');
+      const { outcome } = await gateWithPrepared(ctx, result, route);
       assert.equal(outcome.status, 'fail', `${route} ${name}`);
       assert.equal(outcome.checks.find(({ id }) => id === 'test')?.status, 'fail', `${route} ${name}`);
     }
@@ -135,6 +145,7 @@ test('rejects empty, text-only, skipped, wrong-mode, wrong-status, inflated, mis
 });
 
 test('requires complete successful callback execution evidence matching fresh TAP counts', async (t) => {
+  const ctx = await prepared(t);
   const { execution: ignored, ...withoutExecution } = structured();
   assert.deepEqual(ignored, execution);
   const cases: readonly [string, TestRunResult][] = [
@@ -147,7 +158,7 @@ test('requires complete successful callback execution evidence matching fresh TA
     ['nonzero', structured({ exitCode: 1 })],
   ];
   for (const [name, result] of cases) {
-    const { outcome } = await gate(t, result);
+    const { outcome } = await gateWithPrepared(ctx, result);
     assert.equal(outcome.status, 'fail', name);
   }
 });

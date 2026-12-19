@@ -53,7 +53,8 @@ const checkOutputTree = async (path) => {
   }
   if (metadata.isSymbolicLink()) throw new Error(`symlinks are not allowed in build output: ${path}`);
   if (metadata.isDirectory()) {
-    for (const name of await readdir(path)) await checkOutputTree(join(path, name));
+    const names = await readdir(path);
+    await Promise.all(names.map((name) => checkOutputTree(join(path, name))));
     return;
   }
   if (!metadata.isFile() || metadata.nlink !== 1) throw new Error(`expected unlinked regular build output file: ${path}`);

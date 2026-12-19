@@ -42,24 +42,27 @@ const requireRegularFile = async (path: string): Promise<void> => {
   if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error(`expected regular file: ${path}`);
 };
 
-const collectDistModules = async (root: string, directory = '', files: ModuleFile[] = []): Promise<ModuleFile[]> => {
+const collectDistModules = async (root: string, directory = ''): Promise<ModuleFile[]> => {
   const absolute = join(root, 'dist', directory);
-  for (const name of await readdir(absolute)) {
+  const names = await readdir(absolute);
+  const nested = await Promise.all(names.map(async (name): Promise<ModuleFile[]> => {
     const relativePath = directory.length === 0 ? name : `${directory}/${name}`;
     const path = join(absolute, name);
     const metadata = await lstat(path);
     if (metadata.isSymbolicLink()) throw new Error(`symlinks are not allowed in dist: ${relativePath}`);
     if (metadata.isDirectory()) {
-      await collectDistModules(root, relativePath, files);
-    } else if (
+      return collectDistModules(root, relativePath);
+    }
+    if (
       metadata.isFile() &&
       /\.(?:js|mjs|cjs)$/.test(name) &&
       !relativePath.split('/').some((component) => /\.test\./i.test(component) || /\.map$/i.test(component))
     ) {
-      files.push({ relativePath: `dist/${relativePath}`, bytesSha256: sha256(await readFile(path)) });
+      return [{ relativePath: `dist/${relativePath}`, bytesSha256: sha256(await readFile(path)) }];
     }
-  }
-  return files;
+    return [];
+  }));
+  return nested.flat();
 };
 
 export const measureBuild = async (

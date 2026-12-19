@@ -17,45 +17,50 @@ const unsplitFiles = new Set([
 ]);
 
 const seedWeightsMs = {
-  'dist/phase5-mutants.test.js': 20500,
-  'dist/cli.test.js': 16800,
-  'dist/cli-task-observation-pool.test.js': 12200,
-  'dist/cli-mission-schedule.test.js': 11700,
-  'dist/ci-approval-consumer.test.js': 11500,
-  'dist/work-cli.test.js': 7200,
-  'dist/runners/autonomous-loop.test.js': 6900,
-  'dist/runners/code-runners.test.js': 5900,
-  'dist/runners/mission-scope.test.js': 5700,
-  'dist/cli-policy-legacy.test.js': 5500,
+  'dist/phase5-mutants.test.js': 21000,
+  'dist/cli.test.js': 15600,
+  'dist/cli-task-observation-pool.test.js': 11900,
+  'dist/ci-approval-consumer.test.js': 11300,
+  'dist/cli-mission-schedule.test.js': 10800,
+  'dist/cli-landing-base.test.js': 6500,
+  'dist/runners/autonomous-loop.test.js': 6000,
+  'dist/cli-risk-landing.test.js': 6000,
+  'dist/work-cli.test.js': 5800,
+  'dist/runners/code-runners.test.js': 5300,
+  'dist/inverted-pyramid.test.js': 5200,
+  'dist/cli-economics.test.js': 5200,
   'dist/runners/feature-driver-lifetime.test.js': 5100,
-  'dist/cli-risk-landing.test.js': 4900,
-  'dist/runners/feature-driver-authorization.test.js': 4800,
-  'dist/core/git-worktrees.test.js': 4600,
-  'dist/cli-landing-base.test.js': 4500,
-  'dist/cli-task-missing-trunk.test.js': 4400,
-  'dist/cli-economics.test.js': 4400,
-  'dist/runners/candidate.test.js': 4400,
-  'dist/cli-landing-carry.test.js': 4100,
-  'dist/inverted-pyramid.test.js': 4000,
-  'dist/runners/candidate-checkout.test.js': 4000,
-  'dist/cli-verify-features.test.js': 3900,
-  'dist/runners/generic-entry-evidence.test.js': 3800,
-  'dist/adapters/adapters.test.js': 3700,
-  'dist/runners/feature-step.test.js': 3700,
-  'dist/core/doctor-runtime.test.js': 3500,
+  'dist/core/doctor-runtime.test.js': 4900,
+  'dist/adapters/adapters.test.js': 4800,
+  'dist/runners/mission-scope.test.js': 4700,
+  'dist/runners/feature-driver-authorization.test.js': 4500,
+  'dist/core/git-worktrees.test.js': 4400,
+  'dist/cli-policy-legacy.test.js': 4300,
+  'dist/cli-admission-parity.test.js': 4100,
+  'dist/cli-policy-uncomment.test.js': 4000,
+  'dist/cli-task-missing-trunk.test.js': 3900,
+  'dist/runners/candidate-checkout.test.js': 3700,
+  'dist/runners/candidate.test.js': 3700,
+  'dist/runners/feature-step.test.js': 3600,
+  'dist/cli-next-required-ci.test.js': 3600,
+  'dist/cli-admission-freshness.test.js': 3600,
+  'dist/runners/generic-entry-evidence.test.js': 3500,
+  'dist/cli-pr-preview-ci.test.js': 3500,
+  'dist/cli-verify-features.test.js': 3500,
+  'dist/cli-landing-carry.test.js': 3300,
   'dist/runners/local-commit.test.js': 3100,
-  'dist/replay-location.test.js': 2800,
-  'dist/cli-scope-trigger.test.js': 2800,
-  'dist/cli-repeat-review.test.js': 2700,
-  'dist/runners/post-merge-recheck.test.js': 2600,
-  'dist/capability-contract.test.js': 2300,
-  'dist/runners/feature-driver-observations.test.js': 2300,
-  'dist/core/verdict-landing.test.js': 2100,
-  'dist/cli-watch-post-merge.test.js': 2100,
-  'dist/core/repro-node-mode.test.js': 2100,
-  'dist/runners/feature-driver-baseline-proof.test.js': 2100,
-  'dist/cli-next-required-ci.test.js': 2100,
-  'dist/runners/landed-candidate.test.js': 2000,
+  'dist/cli-scope-trigger.test.js': 2900,
+  'dist/cli-task-exception-risk.test.js': 2900,
+  'dist/cli-review-standalone.test.js': 2700,
+  'dist/cli-mission-native.test.js': 2500,
+  'dist/cli-test-gate-ref.test.js': 2500,
+  'dist/cli-plan-next.test.js': 2500,
+  'dist/cli-gate-admission.test.js': 2400,
+  'dist/runners/post-merge-recheck.test.js': 2400,
+  'dist/core/landing-guard-exception.test.js': 2300,
+  'dist/cli-repeat-review.test.js': 2200,
+  'dist/cli-review-observe.test.js': 2200,
+  'dist/cli-landing-explicit.test.js': 2000,
 };
 
 function resolveTimingsCachePath() {
@@ -177,7 +182,7 @@ function findCiApprovalSplitSpecs(file) {
   }
 }
 
-function buildBalancedWorkerShards(files, workerCount, cached) {
+function buildBalancedWorkerShards(files, workerCount, cached, isolatePhase5Wave = false) {
   const totalBins = Math.max(1, Math.min(workerCount, files.length));
   const dedicatedCpuShards = [];
   const sleepShards = [];
@@ -190,7 +195,7 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
         isPhase5PackShard: true,
       });
       poolFiles.push({ file: phase5File, fixedSpec: [7, [0, 1, 2, 3, 4, 5]], weight: 3200 });
-    } else if (file === ciApprovalFile && totalBins >= 8) {
+    } else if (file === ciApprovalFile && totalBins >= 4) {
       const ciSpecs = findCiApprovalSplitSpecs(file);
       if (ciSpecs !== undefined) {
         sleepShards.push({
@@ -204,7 +209,7 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
       } else {
         poolFiles.push({ file, fixedSpec: undefined, weight: estimateWeightMs(file, cached) });
       }
-    } else if (file === obsPoolFile && totalBins >= 8) {
+    } else if (file === obsPoolFile && totalBins >= 4) {
       sleepShards.push({
         files: [obsPoolFile],
         shardSpec: {},
@@ -214,7 +219,9 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
       poolFiles.push({ file, fixedSpec: undefined, weight: estimateWeightMs(file, cached) });
     }
   }
-  const binCount = Math.max(1, totalBins - dedicatedCpuShards.length);
+  const binCount = isolatePhase5Wave
+    ? totalBins
+    : Math.max(1, totalBins - dedicatedCpuShards.length);
   const items = [];
   for (const entry of poolFiles) {
     const { file, fixedSpec, weight } = entry;
@@ -410,6 +417,8 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
           ...process.env,
           NODE_TEST_CONTEXT: undefined,
           SVEGA_WORKER_COMPILE_CACHE: compileCacheDir,
+          SVEGA_WORKER_ROOT: process.cwd(),
+          SVEGA_WORKER_TARGETS: JSON.stringify(shard.files),
           ...(hasSubShards ? { SVEGA_SHARD_SPEC: JSON.stringify(shard.shardSpec) } : {}),
         },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -436,44 +445,367 @@ function ensureShardFilterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const filterPath = join(dir, 'lpt-shard-filter-v2.mjs');
+  const filterPath = join(dir, 'lpt-shard-filter-v3.mjs');
   const source = [
+    'import { AsyncLocalStorage } from "node:async_hooks";',
+    'import * as childProcess from "node:child_process";',
+    'import * as dgram from "node:dgram";',
+    'import * as dns from "node:dns";',
+    'import * as http from "node:http";',
+    'import * as https from "node:https";',
     'import * as nodeModule from "node:module";',
+    'import * as net from "node:net";',
+    'import { relative } from "node:path";',
+    'import * as timers from "node:timers";',
+    'import * as timersPromises from "node:timers/promises";',
+    'import { fileURLToPath } from "node:url";',
+    'import { promisify } from "node:util";',
+    'import * as workerThreads from "node:worker_threads";',
+    '',
     'const compileCacheDir = process.env.SVEGA_WORKER_COMPILE_CACHE;',
+    'const workerRoot = process.env.SVEGA_WORKER_ROOT || process.cwd();',
+    'const rawTargets = process.env.SVEGA_WORKER_TARGETS || "[]";',
+    'const rawSpec = process.env.SVEGA_SHARD_SPEC || "{}";',
     'delete process.env.SVEGA_WORKER_COMPILE_CACHE;',
+    'delete process.env.SVEGA_WORKER_ROOT;',
+    'delete process.env.SVEGA_WORKER_TARGETS;',
+    'delete process.env.SVEGA_SHARD_SPEC;',
     'if (compileCacheDir && typeof nodeModule.enableCompileCache === "function") {',
     '  try { nodeModule.enableCompileCache(compileCacheDir); } catch {}',
     '}',
-    'const rawSpec = process.env.SVEGA_SHARD_SPEC || "{}";',
-    'delete process.env.SVEGA_SHARD_SPEC;',
+    'const targetList = JSON.parse(rawTargets);',
+    'const targetSet = new Set(targetList);',
     'const spec = JSON.parse(rawSpec);',
-    'const entries = Object.entries(spec);',
-    'if (entries.length > 0) {',
-    '  nodeModule.registerHooks({',
-    '    resolve(specifier, context, nextResolve) {',
-    '      if (specifier === "node:test" && context.parentURL && !context.parentURL.startsWith("data:")) {',
-    '        const hit = entries.find(([rel]) => context.parentURL.endsWith("/" + rel));',
-    '        if (hit) {',
-    '          const [rel, [mod, rem]] = hit;',
-    '          const tag = "/*SVEGA_FILE:" + encodeURIComponent(rel) + "*/";',
-    '          const remSet = Array.isArray(rem) ? rem : [rem];',
-    '          const code = tag + [',
-    '            \'import realTest, { describe, it, suite, before, after, beforeEach, afterEach, mock, snapshot, assert, run } from "node:test";\',',
-    '            "let idx = 0, depth = 0, active = 0;",',
-    '            `const mod = ${mod}, remSet = new Set(${JSON.stringify(remSet)});`,',
-    '            \'function wrapFn(fn) { if (typeof fn !== "function") return fn; return async function(...a) { active++; try { return await fn.apply(this, a); } finally { active--; } }; }\',',
-    '            \'function wrapped(name, opts, fn) { if (depth === 0 && active === 0) { const cur = idx++; if (!remSet.has(cur % mod)) return Promise.resolve(); } if (typeof opts === "function") return realTest(name, wrapFn(opts)); return realTest(name, opts, wrapFn(fn)); }\',',
-    '            "Object.assign(wrapped, realTest);",',
-    '            "export default wrapped;",',
-    '            "export { wrapped as test, wrapped as it, describe, suite, before, after, beforeEach, afterEach, mock, snapshot, assert, run };",',
-    '          ].join("\\n");',
-    '          return { url: "data:text/javascript," + encodeURIComponent(code), shortCircuit: true };',
+    'const unitStore = new AsyncLocalStorage();',
+    'const effectsByUnit = new Map();',
+    'const urlToRootUnit = new Map();',
+    'let loadingUnit = undefined;',
+    'globalThis.__svegaUnitStore = unitStore;',
+    'globalThis.__svegaUnitEffects = effectsByUnit;',
+    '',
+    'function urlToRel(urlStr) {',
+    '  if (!urlStr || !urlStr.startsWith("file://")) return undefined;',
+    '  try {',
+    '    const p = fileURLToPath(urlStr);',
+    '    const rel = relative(workerRoot, p).replaceAll("\\\\", "/");',
+    '    return rel.startsWith("..") ? undefined : rel;',
+    '  } catch {',
+    '    return undefined;',
+    '  }',
+    '}',
+    '',
+    'function ensureEntry(unit) {',
+    '  let rec = effectsByUnit.get(unit);',
+    '  if (!rec) {',
+    '    rec = { spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {} };',
+    '    effectsByUnit.set(unit, rec);',
+    '  }',
+    '  return rec;',
+    '}',
+    'for (const t of targetList) ensureEntry(t);',
+    '',
+    'function resolveCurrentUnitAndCaller() {',
+    '  const bound = unitStore.getStore();',
+    '  const lines = (new Error().stack || "").split("\\n").slice(2);',
+    '  let caller;',
+    '  let stackUnit;',
+    '  for (const raw of lines) {',
+    '    const trimmed = raw.trim();',
+    '    if (trimmed.includes("node:") || trimmed.includes("lpt-shard-filter-")) continue;',
+    '    if (trimmed.includes("data:text/javascript,")) {',
+    '      if (!stackUnit) {',
+    '        const dm = /SVEGA_FILE%3A([^%*]+)%2A/.exec(trimmed) || /SVEGA_FILE:([^*]+)\\*/.exec(decodeURIComponent(trimmed));',
+    '        if (dm && dm[1]) {',
+    '          const dec = decodeURIComponent(dm[1]);',
+    '          if (targetSet.has(dec)) stackUnit = dec;',
     '        }',
     '      }',
-    '      return nextResolve(specifier, context);',
+    '      continue;',
+    '    }',
+    '    const m = /(?:\\(|at\\s+)(file:\\/\\/[^):]+|\\/.*[^):]):(\\d+):(\\d+)/.exec(trimmed);',
+    '    if (!m) continue;',
+    '    let p = m[1];',
+    '    let mapped;',
+    '    if (p.startsWith("file://")) {',
+    '      mapped = urlToRootUnit.get(p);',
+    '      try { p = fileURLToPath(p); } catch {}',
+    '    }',
+    '    const rel = relative(workerRoot, p).replaceAll("\\\\", "/");',
+    '    if (rel.startsWith("..")) continue;',
+    '    if (!caller) caller = `${rel}:${m[2]}`;',
+    '    if (!stackUnit) {',
+    '      if (targetSet.has(rel)) stackUnit = rel;',
+    '      else if (mapped && targetSet.has(mapped)) stackUnit = mapped;',
+    '    }',
+    '    if (bound && caller) break;',
+    '  }',
+    '  return { unit: bound || stackUnit || loadingUnit, caller };',
+    '}',
+    '',
+    'function recordEffect(metric, amount, detail) {',
+    '  if (!(amount > 0)) return;',
+    '  const { unit, caller } = resolveCurrentUnitAndCaller();',
+    '  if (!unit || !targetSet.has(unit)) return;',
+    '  const rec = ensureEntry(unit);',
+    '  rec[metric] = (rec[metric] || 0) + amount;',
+    '  if (!rec.first[metric]) {',
+    '    rec.first[metric] = caller ? `${detail} at ${caller}` : detail;',
+    '  }',
+    '}',
+    '',
+    'const customPromisify = promisify.custom;',
+    'let inSpawn = false;',
+    'const wrapSpawn = (orig, label) => {',
+    '  const fn = function(...args) {',
+    '    if (inSpawn) return orig.apply(this, args);',
+    '    inSpawn = true;',
+    '    try {',
+    '      const cmd = typeof args[0] === "string" ? args[0] : label;',
+    '      recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 48)}`);',
+    '      return orig.apply(this, args);',
+    '    } finally {',
+    '      inSpawn = false;',
+    '    }',
+    '  };',
+    '  if (orig && typeof orig[customPromisify] === "function") {',
+    '    const origCustom = orig[customPromisify];',
+    '    Object.defineProperty(fn, customPromisify, {',
+    '      configurable: true,',
+    '      value: function(...args) {',
+    '        if (inSpawn) return origCustom.apply(this, args);',
+    '        inSpawn = true;',
+    '        try {',
+    '          const cmd = typeof args[0] === "string" ? args[0] : label;',
+    '          recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 48)}`);',
+    '          return origCustom.apply(this, args);',
+    '        } finally {',
+    '          inSpawn = false;',
+    '        }',
+    '      },',
+    '    });',
+    '  }',
+    '  return fn;',
+    '};',
+    'const cpMut = nodeModule.createRequire(import.meta.url)("node:child_process");',
+    'cpMut.spawn = wrapSpawn(cpMut.spawn, "spawn");',
+    'cpMut.spawnSync = wrapSpawn(cpMut.spawnSync, "spawnSync");',
+    'cpMut.exec = wrapSpawn(cpMut.exec, "exec");',
+    'cpMut.execSync = wrapSpawn(cpMut.execSync, "execSync");',
+    'cpMut.execFile = wrapSpawn(cpMut.execFile, "execFile");',
+    'cpMut.execFileSync = wrapSpawn(cpMut.execFileSync, "execFileSync");',
+    'cpMut.fork = wrapSpawn(cpMut.fork, "fork");',
+    '',
+    'const wtMut = nodeModule.createRequire(import.meta.url)("node:worker_threads");',
+    'const OrigWorker = wtMut.Worker;',
+    'class BudgetedWorker extends OrigWorker {',
+    '  constructor(filename, options) {',
+    '    recordEffect("workerStarts", 1, `Worker:${String(filename).slice(0, 48)}`);',
+    '    super(filename, options);',
+    '  }',
+    '}',
+    'wtMut.Worker = BudgetedWorker;',
+    '',
+    'let inTimer = false;',
+    'const chargeTimer = (label, rawDelay) => {',
+    '  if (inTimer) return;',
+    '  inTimer = true;',
+    '  try {',
+    '    const num = Number(rawDelay);',
+    '    const delayMs = Number.isFinite(num) && num > 0 ? Math.ceil(num) : 0;',
+    '    recordEffect("realTimerRequests", 1, `${label}(${delayMs}ms)`);',
+    '    if (delayMs > 0) recordEffect("requestedDelayMs", delayMs, `${label}(${delayMs}ms)`);',
+    '  } finally {',
+    '    inTimer = false;',
+    '  }',
+    '};',
+    'const tmMut = nodeModule.createRequire(import.meta.url)("node:timers");',
+    'const origSetTimeout = globalThis.setTimeout;',
+    'const origSetInterval = globalThis.setInterval;',
+    'const wrappedSetTimeout = function(fn, delay, ...rest) {',
+    '  chargeTimer("setTimeout", delay);',
+    '  return origSetTimeout.call(this, fn, delay, ...rest);',
+    '};',
+    'Object.assign(wrappedSetTimeout, origSetTimeout);',
+    'if (origSetTimeout && typeof origSetTimeout[customPromisify] === "function") {',
+    '  const origCustomTimeout = origSetTimeout[customPromisify];',
+    '  Object.defineProperty(wrappedSetTimeout, customPromisify, {',
+    '    configurable: true,',
+    '    value: function(delay, ...rest) {',
+    '      chargeTimer("promisify(setTimeout)", delay);',
+    '      return origCustomTimeout.call(this, delay, ...rest);',
     '    },',
     '  });',
     '}',
+    'const wrappedSetInterval = function(fn, delay, ...rest) {',
+    '  chargeTimer("setInterval", delay);',
+    '  return origSetInterval.call(this, fn, delay, ...rest);',
+    '};',
+    'Object.assign(wrappedSetInterval, origSetInterval);',
+    'globalThis.setTimeout = wrappedSetTimeout;',
+    'globalThis.setInterval = wrappedSetInterval;',
+    'tmMut.setTimeout = wrappedSetTimeout;',
+    'tmMut.setInterval = wrappedSetInterval;',
+    '',
+    'const tmpMut = nodeModule.createRequire(import.meta.url)("node:timers/promises");',
+    'const origPSetTimeout = tmpMut.setTimeout;',
+    'const origPSetInterval = tmpMut.setInterval;',
+    'tmpMut.setTimeout = function(delay, ...rest) {',
+    '  chargeTimer("timers/promises.setTimeout", delay);',
+    '  return origPSetTimeout.call(this, delay, ...rest);',
+    '};',
+    'tmpMut.setInterval = function(delay, ...rest) {',
+    '  chargeTimer("timers/promises.setInterval", delay);',
+    '  return origPSetInterval.call(this, delay, ...rest);',
+    '};',
+    'if (tmpMut.scheduler && typeof tmpMut.scheduler.wait === "function") {',
+    '  const origWait = tmpMut.scheduler.wait.bind(tmpMut.scheduler);',
+    '  tmpMut.scheduler.wait = function(delay, ...rest) {',
+    '    chargeTimer("scheduler.wait", delay);',
+    '    return origWait(delay, ...rest);',
+    '  };',
+    '}',
+    '',
+    'const origAtomicsWait = Atomics.wait;',
+    'Atomics.wait = function(typedArray, index, value, timeout) {',
+    '  const ms = timeout === undefined ? 1 : (Number.isFinite(Number(timeout)) && Number(timeout) > 0 ? Math.ceil(Number(timeout)) : 0);',
+    '  recordEffect("blockingWaits", 1, `Atomics.wait(${timeout ?? "unbounded"})`);',
+    '  if (ms > 0) recordEffect("requestedDelayMs", ms, `Atomics.wait(${ms}ms)`);',
+    '  return origAtomicsWait.call(Atomics, typedArray, index, value, timeout);',
+    '};',
+    'if (typeof Atomics.waitAsync === "function") {',
+    '  const origWaitAsync = Atomics.waitAsync;',
+    '  Atomics.waitAsync = function(typedArray, index, value, timeout) {',
+    '    const ms = timeout === undefined ? 1 : (Number.isFinite(Number(timeout)) && Number(timeout) > 0 ? Math.ceil(Number(timeout)) : 0);',
+    '    recordEffect("blockingWaits", 1, `Atomics.waitAsync(${timeout ?? "unbounded"})`);',
+    '    if (ms > 0) recordEffect("requestedDelayMs", ms, `Atomics.waitAsync(${ms}ms)`);',
+    '    return origWaitAsync.call(Atomics, typedArray, index, value, timeout);',
+    '  };',
+    '}',
+    '',
+    'let inNet = false;',
+    'const chargeNet = (label) => {',
+    '  if (inNet) return;',
+    '  inNet = true;',
+    '  try { recordEffect("networkAttempts", 1, label); } finally { inNet = false; }',
+    '};',
+    'const netMut = nodeModule.createRequire(import.meta.url)("node:net");',
+    'const origSocketConnect = netMut.Socket.prototype.connect;',
+    'netMut.Socket.prototype.connect = function(...args) { chargeNet("net.Socket.connect"); return origSocketConnect.apply(this, args); };',
+    'const httpMut = nodeModule.createRequire(import.meta.url)("node:http");',
+    'const origHttpReq = httpMut.request;',
+    'httpMut.request = function(...args) { chargeNet("http.request"); return origHttpReq.apply(this, args); };',
+    'const httpsMut = nodeModule.createRequire(import.meta.url)("node:https");',
+    'const origHttpsReq = httpsMut.request;',
+    'httpsMut.request = function(...args) { chargeNet("https.request"); return origHttpsReq.apply(this, args); };',
+    'const dnsMut = nodeModule.createRequire(import.meta.url)("node:dns");',
+    'const origLookup = dnsMut.lookup;',
+    'const wrappedLookup = function(...args) { chargeNet("dns.lookup"); return origLookup.apply(this, args); };',
+    'if (origLookup && typeof origLookup[customPromisify] === "function") {',
+    '  const origCustomLookup = origLookup[customPromisify];',
+    '  Object.defineProperty(wrappedLookup, customPromisify, {',
+    '    configurable: true,',
+    '    value: function(...args) { chargeNet("dns.lookup"); return origCustomLookup.apply(this, args); },',
+    '  });',
+    '}',
+    'dnsMut.lookup = wrappedLookup;',
+    'const dgramMut = nodeModule.createRequire(import.meta.url)("node:dgram");',
+    'const origDgramSend = dgramMut.Socket.prototype.send;',
+    'dgramMut.Socket.prototype.send = function(...args) { chargeNet("dgram.send"); return origDgramSend.apply(this, args); };',
+    'if (typeof globalThis.fetch === "function") {',
+    '  const origFetch = globalThis.fetch;',
+    '  globalThis.fetch = function(...args) {',
+    '    chargeNet("fetch");',
+    '    inTimer = true;',
+    '    try { return origFetch.apply(this, args); } finally { inTimer = false; }',
+    '  };',
+    '}',
+    'nodeModule.syncBuiltinESMExports();',
+    'void childProcess; void dgram; void dns; void http; void https; void net; void timers; void timersPromises; void workerThreads;',
+    '',
+    'nodeModule.registerHooks({',
+    '  resolve(specifier, context, nextResolve) {',
+    '    const parentRel = urlToRel(context.parentURL);',
+    '    const parentRoot = parentRel && targetSet.has(parentRel)',
+    '      ? parentRel',
+    '      : (context.parentURL ? urlToRootUnit.get(context.parentURL) : undefined);',
+    '    if (specifier === "node:test" && context.parentURL && !context.parentURL.startsWith("data:") && parentRoot) {',
+    '      const rel = parentRoot;',
+    '      const shardEntry = Object.hasOwn(spec, rel) ? spec[rel] : undefined;',
+    '      const hasShard = Boolean(shardEntry && parentRel === rel);',
+    '      const mod = hasShard ? shardEntry[0] : 1;',
+    '      const remSet = hasShard ? (Array.isArray(shardEntry[1]) ? shardEntry[1] : [shardEntry[1]]) : [0];',
+    '      const tag = "/*SVEGA_FILE:" + encodeURIComponent(rel) + "*/";',
+    '      const code = tag + [',
+    '        \'import realTest, { describe as realDescribe, it as realIt, suite as realSuite, before as realBefore, after as realAfter, beforeEach as realBeforeEach, afterEach as realAfterEach, mock, snapshot, assert, run } from "node:test";\',',
+    '        `const rel = ${JSON.stringify(rel)}, hasShard = ${JSON.stringify(hasShard)}, mod = ${mod}, remSet = new Set(${JSON.stringify(remSet)});`,',
+    '        "const store = globalThis.__svegaUnitStore;",',
+    '        "let idx = 0, depth = 0, active = 0;",',
+    '        "function wrapFn(fn) {",',
+    '        \'  if (typeof fn !== "function") return fn;\',',
+    '        "  return function(...a) {",',
+    '        "    return store.run(rel, () => {",',
+    '        "      active++;",',
+    '        "      let out;",',
+    '        "      try { out = fn.apply(this, a); } catch (e) { active--; throw e; }",',
+    '        \'      if (out && typeof out.then === "function") return out.finally(() => { active--; });\',',
+    '        "      active--;",',
+    '        "      return out;",',
+    '        "    });",',
+    '        "  };",',
+    '        "}",',
+    '        "function wrapHookFn(fn) {",',
+    '        \'  if (typeof fn !== "function") return fn;\',',
+    '        "  return function(...a) { return store.run(rel, () => fn.apply(this, a)); };",',
+    '        "}",',
+    '        "function wrapSuiteFn(fn) {",',
+    '        \'  if (typeof fn !== "function") return fn;\',',
+    '        "  return function(...a) { depth++; try { return store.run(rel, () => fn.apply(this, a)); } finally { depth--; } };",',
+    '        "}",',
+    '        "function wrapped(name, opts, fn) {",',
+    '        "  if (hasShard && depth === 0 && active === 0) { const cur = idx++; if (!remSet.has(cur % mod)) return Promise.resolve(); }",',
+    '        \'  if (typeof opts === "function") return realTest(name, wrapFn(opts));\',',
+    '        "  return realTest(name, opts, wrapFn(fn));",',
+    '        "}",',
+    '        "function wrapSuiteCall(orig) {",',
+    '        "  const s = function(name, opts, fn) {",',
+    '        \'    if (typeof opts === "function") return orig(name, wrapSuiteFn(opts));\',',
+    '        "    return orig(name, opts, wrapSuiteFn(fn));",',
+    '        "  };",',
+    '        "  Object.assign(s, orig);",',
+    '        "  return s;",',
+    '        "}",',
+    '        "function wrapHookCall(orig) {",',
+    '        "  return function(fn, opts) { return orig(wrapHookFn(fn), opts); };",',
+    '        "}",',
+    '        "const describe = wrapSuiteCall(realDescribe);",',
+    '        "const suite = wrapSuiteCall(realSuite);",',
+    '        "const before = wrapHookCall(realBefore);",',
+    '        "const after = wrapHookCall(realAfter);",',
+    '        "const beforeEach = wrapHookCall(realBeforeEach);",',
+    '        "const afterEach = wrapHookCall(realAfterEach);",',
+    '        "Object.assign(wrapped, realTest);",',
+    '        "wrapped.it = wrapped; wrapped.describe = describe; wrapped.suite = suite;",',
+    '        "wrapped.before = before; wrapped.after = after; wrapped.beforeEach = beforeEach; wrapped.afterEach = afterEach;",',
+    '        \'if (typeof realTest.skip === "function") wrapped.skip = function(n, o, f) { if (hasShard && depth === 0 && active === 0) { const cur = idx++; if (!remSet.has(cur % mod)) return Promise.resolve(); } return realTest.skip(n, o, f); };\',',
+    '        \'if (typeof realTest.todo === "function") wrapped.todo = function(n, o, f) { if (hasShard && depth === 0 && active === 0) { const cur = idx++; if (!remSet.has(cur % mod)) return Promise.resolve(); } return realTest.todo(n, o, f); };\',',
+    '        "export default wrapped;",',
+    '        "export { wrapped as test, wrapped as it, describe, suite, before, after, beforeEach, afterEach, mock, snapshot, assert, run };",',
+    '      ].join("\\n");',
+    '      return { url: "data:text/javascript," + encodeURIComponent(code), shortCircuit: true };',
+    '    }',
+    '    const resolved = nextResolve(specifier, context);',
+    '    if (resolved && resolved.url) {',
+    '      const resRel = urlToRel(resolved.url);',
+    '      if (resRel && targetSet.has(resRel)) {',
+    '        urlToRootUnit.set(resolved.url, resRel);',
+    '        loadingUnit = resRel;',
+    '      } else if (parentRoot && !urlToRootUnit.has(resolved.url)) {',
+    '        urlToRootUnit.set(resolved.url, parentRoot);',
+    '      }',
+    '    }',
+    '    return resolved;',
+    '  },',
+    '});',
     '',
   ].join('\n');
   if (!existsSync(filterPath) || readFileSync(filterPath, 'utf8') !== source) {
@@ -486,10 +818,11 @@ function ensureWorkerReporterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const reporterPath = join(dir, 'lpt-worker-reporter-v4.mjs');
+  const reporterPath = join(dir, 'lpt-worker-reporter-v5.mjs');
   const source = [
     'export default async function* reporter(source) {',
     '  const files = new Map();',
+    '  const cases = new Map();',
     '  const failures = [];',
     '  let pass = 0, fail = 0;',
     '  for await (const event of source) {',
@@ -500,6 +833,7 @@ function ensureWorkerReporterFile() {
     '        failures.push({ file: d.file ?? "", line: d.line ?? 0, name: d.name, nesting: d.nesting, message: msg });',
     '      }',
     '      if (d.details?.type !== "suite" && d.file !== undefined && d.line !== undefined) {',
+    '        cases.set(d.file, (cases.get(d.file) ?? 0) + 1);',
     '        if (event.type === "test:fail") fail++;',
     '        else if (!d.skip && !d.todo) pass++;',
     '      }',
@@ -509,7 +843,8 @@ function ensureWorkerReporterFile() {
     '    }',
     '  }',
     '  const cpu = process.cpuUsage();',
-    '  yield JSON.stringify({ pass, fail, cpuUserMs: Math.round(cpu.user / 1000), cpuSysMs: Math.round(cpu.system / 1000), files: [...files.entries()], failures }) + "\\n";',
+    '  const eff = globalThis.__svegaUnitEffects ? [...globalThis.__svegaUnitEffects.entries()] : [];',
+    '  yield JSON.stringify({ pass, fail, cpuUserMs: Math.round(cpu.user / 1000), cpuSysMs: Math.round(cpu.system / 1000), files: [...files.entries()], cases: [...cases.entries()], effects: eff, failures }) + "\\n";',
     '}',
     '',
   ].join('\n');
@@ -552,10 +887,14 @@ const explicitWorkers = Number.isInteger(opts.workers) && opts.workers > 0
 const workerCount = explicitWorkers ?? defaultWorkers;
 
 const cachedTimings = loadCachedTimings();
-const shards = buildBalancedWorkerShards(targetFiles, workerCount, cachedTimings);
+const wantIsolatePhase5 = explicitWorkers === undefined
+  && (hostCores < 8 || hostLoad > hostCores * 1.6)
+  && targetFiles.includes(phase5File)
+  && Math.min(workerCount, targetFiles.length) >= 4
+  && countTopLevelTestsRaw(phase5File) === 7;
+const shards = buildBalancedWorkerShards(targetFiles, workerCount, cachedTimings, wantIsolatePhase5);
 const sleepShardCount = shards.filter((s) => s.isSleepShard === true).length;
-const isolatePhase5First = explicitWorkers === undefined && (hostCores < 8 || hostLoad > hostCores * 1.6)
-  && shards.some((s) => s.isPhase5PackShard === true);
+const isolatePhase5First = wantIsolatePhase5 && shards.some((s) => s.isPhase5PackShard === true);
 const cpuBudget = explicitWorkers !== undefined
   ? workerCount
   : hostCores >= 8 && hostLoad > hostCores * 1.8
@@ -608,6 +947,8 @@ let totalFail = 0;
 let selfUserMs = 0;
 let selfSysMs = 0;
 const measured = new Map();
+const observedCases = new Map();
+const observedEffects = new Map();
 const allFailures = [];
 let hasWorkerError = false;
 
@@ -619,6 +960,14 @@ function normalizeReportedFile(rawFile) {
     if (match?.[1]) return decodeURIComponent(match[1]);
   }
   return relative(process.cwd(), rawFile).split(sep).join('/');
+}
+
+function mapDistToSourceUnit(distRel) {
+  if (distRel.startsWith('dist/') && distRel.endsWith('.js')) {
+    const candidate = 'src/' + distRel.slice('dist/'.length, -3) + '.ts';
+    if (existsSync(candidate)) return candidate;
+  }
+  return distRel;
 }
 
 for (let i = 0; i < results.length; i++) {
@@ -640,6 +989,21 @@ for (let i = 0; i < results.length; i++) {
       const rel = normalizeReportedFile(absFile);
       measured.set(rel, (measured.get(rel) ?? 0) + ms);
     }
+    for (const [absFile, cnt] of parsed.cases ?? []) {
+      const rel = normalizeReportedFile(absFile);
+      observedCases.set(rel, (observedCases.get(rel) ?? 0) + cnt);
+    }
+    for (const [distRel, eff] of parsed.effects ?? []) {
+      let agg = observedEffects.get(distRel);
+      if (agg === undefined) {
+        agg = { spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {} };
+        observedEffects.set(distRel, agg);
+      }
+      for (const k of ['spawnAttempts', 'workerStarts', 'realTimerRequests', 'requestedDelayMs', 'blockingWaits', 'networkAttempts']) {
+        agg[k] += eff[k] ?? 0;
+        if (!agg.first[k] && eff.first?.[k]) agg.first[k] = eff.first[k];
+      }
+    }
     for (const failure of parsed.failures ?? []) {
       if (failure.nesting === 0 || !(parsed.failures ?? []).some((f) => f.file === failure.file && f.nesting > failure.nesting)) {
         allFailures.push({ ...failure, normalizedFile: normalizeReportedFile(failure.file) });
@@ -657,6 +1021,85 @@ for (let i = 0; i < results.length; i++) {
   }
 }
 
+if (process.env.SVEGA_MEASURE_BUDGET_PATH) {
+  const dump = {};
+  for (const distRel of [...targetFiles].sort()) {
+    const unitPath = mapDistToSourceUnit(distRel);
+    const sourceBytes = existsSync(unitPath) ? readFileSync(unitPath).byteLength : 0;
+    const cases = observedCases.get(distRel) ?? 0;
+    const eff = observedEffects.get(distRel) ?? {
+      spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {},
+    };
+    dump[unitPath] = { cases, sourceBytes, ...eff };
+  }
+  mkdirSync(dirname(process.env.SVEGA_MEASURE_BUDGET_PATH), { recursive: true });
+  writeFileSync(process.env.SVEGA_MEASURE_BUDGET_PATH, JSON.stringify(dump, null, 2) + '\n');
+}
+
+const budgetViolations = [];
+const baselinePath = join(process.cwd(), 'scripts', 'test-budget-baseline.json');
+if (existsSync(baselinePath) && !hasWorkerError && totalFail === 0) {
+  const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+  const defaultUnit = baseline.newUnitDefaults ?? {
+    maxCases: 64,
+    maxSourceBytes: 131072,
+  };
+  const legacyUnits = baseline.legacyUnits ?? {};
+  const effectRules = [
+    { metric: 'spawnAttempts', flag: 'spawn', hint: 'Call the in-process entrypoint or inject an in-memory command port instead of spawning child processes.' },
+    { metric: 'workerStarts', flag: 'worker', hint: 'Run unit logic directly in-process instead of starting worker_threads.' },
+    { metric: 'realTimerRequests', flag: 'timer', hint: 'Use t.mock.timers or deterministic promise coordination instead of real wall-clock timers.' },
+    { metric: 'blockingWaits', flag: 'wait', hint: 'Replace Atomics.wait / blocking waits with deterministic in-memory synchronization.' },
+    { metric: 'networkAttempts', flag: 'network', hint: 'Inject an in-memory transport fake instead of opening real network sockets.' },
+  ];
+
+  for (const distRel of targetFiles) {
+    const unitPath = mapDistToSourceUnit(distRel);
+    const sourceBytes = existsSync(unitPath) ? readFileSync(unitPath).byteLength : 0;
+    const cases = observedCases.get(distRel) ?? 0;
+    const eff = observedEffects.get(distRel) ?? {
+      spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {},
+    };
+    const legacy = Object.hasOwn(legacyUnits, unitPath) ? legacyUnits[unitPath] : undefined;
+    const maxCases = legacy?.maxCases ?? defaultUnit.maxCases ?? 64;
+    const maxSourceBytes = legacy?.maxSourceBytes ?? defaultUnit.maxSourceBytes ?? 131072;
+    const allowedEffects = new Set(legacy?.allowedEffects ?? []);
+
+    if (cases > maxCases) {
+      budgetViolations.push({
+        unitPath,
+        rule: 'test-budget/cases',
+        message: legacy
+          ? `exceeded ratcheted legacy cases ceiling: observed ${cases}, allowed ${maxCases}`
+          : `exceeded new-unit cases budget: observed ${cases}, allowed ${maxCases}`,
+        hint: 'Split independent scenarios into focused pure unit test files or use parameterized table inputs.',
+      });
+    }
+    if (sourceBytes > maxSourceBytes) {
+      budgetViolations.push({
+        unitPath,
+        rule: 'test-budget/sourceBytes',
+        message: legacy
+          ? `exceeded ratcheted legacy sourceBytes ceiling: observed ${sourceBytes}, allowed ${maxSourceBytes}`
+          : `exceeded new-unit sourceBytes budget: observed ${sourceBytes}, allowed ${maxSourceBytes}`,
+        hint: 'Keep test units small and focused; avoid growing legacy integration test files.',
+      });
+    }
+    for (const rule of effectRules) {
+      const val = eff[rule.metric] ?? 0;
+      if (val > 0 && !allowedEffects.has(rule.flag)) {
+        const firstDetail = eff.first?.[rule.metric] ? ` (first: ${eff.first[rule.metric]})` : '';
+        budgetViolations.push({
+          unitPath,
+          rule: `test-budget/${rule.metric}`,
+          message: `${legacy ? 'introduced forbidden' : 'exceeded new-unit'} ${rule.metric} budget: observed ${val}, allowed 0${firstDetail}`,
+          hint: rule.hint,
+        });
+      }
+    }
+  }
+}
+
 if (process.env.SVEGA_RESET_TEST_TIMINGS === '1' || hostLoad <= hostCores * 0.9) {
   saveCachedTimings(cachedTimings, measured);
 }
@@ -664,6 +1107,10 @@ if (process.env.SVEGA_RESET_TEST_TIMINGS === '1' || hostLoad <= hostCores * 0.9)
 for (const failure of allFailures) {
   const rel = failure.normalizedFile ?? (failure.file ? normalizeReportedFile(failure.file) : 'unknown');
   process.stderr.write(`\nFAIL ${rel}:${failure.line} — ${failure.name}\n${failure.message}\n`);
+}
+
+for (const v of budgetViolations) {
+  process.stderr.write(`\nFAIL ${v.unitPath}:1 [${v.rule}] — ${v.message}\n  fix: ${v.hint}\n`);
 }
 
 if (process.env.SVEGA_TEST_PROFILE === '1') {
@@ -679,6 +1126,6 @@ const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(2);
 process.stdout.write(`Test Run: ${targetFiles.length} files (${concurrency} workers, ${shards.length} shards) in ${elapsedSec}s\n`);
 process.stdout.write(`Tests: ${totalPass} passed, ${totalFail} failed, ${totalPass + totalFail} total\n`);
 
-if (totalFail > 0 || hasWorkerError) {
+if (totalFail > 0 || hasWorkerError || budgetViolations.length > 0) {
   process.exitCode = 1;
 }

@@ -47,8 +47,16 @@ PATH="/usr/bin:/bin:\${PATH-}"
 bin_dir="\${0%/*}"
 root_dir="\${bin_dir%/*}"
 read -r branch < "$root_dir/branch" || [ -n "$branch" ]
-head="$(git rev-parse "refs/heads/$branch")"
-trunk="$(git rev-parse refs/remotes/origin/release)"
+if [ -f "$root_dir/repo/.git/refs/heads/$branch" ]; then
+  read -r head < "$root_dir/repo/.git/refs/heads/$branch" || [ -n "$head" ]
+else
+  head="$(git rev-parse "refs/heads/$branch")"
+fi
+if [ -f "$root_dir/repo/.git/refs/remotes/origin/release" ]; then
+  read -r trunk < "$root_dir/repo/.git/refs/remotes/origin/release" || [ -n "$trunk" ]
+else
+  trunk="$(git rev-parse refs/remotes/origin/release)"
+fi
 if [ "$1" = "api" ]; then
   case "$2" in
     repos/lab/repo/branches/release)

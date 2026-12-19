@@ -39,4 +39,28 @@ test('self-gate runs dependency-cruiser without a shell shim', async (t) => {
     assert.match(stderr, /src\/core\/git\.ts/);
   }
   assert.equal(failed, true);
+
+  await rm(join(fixture, 'src', 'core', 'pack-bootstrap.ts'));
+  await writeFile(join(fixture, 'scripts', 'run-tests.mjs'), '// runner marker\n');
+  assert.throws(
+    () => execFileSync(process.execPath, [script], { cwd: fixture, encoding: 'utf8', stdio: 'pipe' }),
+    /self\/test-budget-baseline/,
+  );
+
+  await writeFile(join(fixture, 'src', 'legacy.test.ts'), 'export const legacy = 1;\n');
+  await writeFile(
+    join(fixture, 'scripts', 'test-budget-baseline.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      newUnitDefaults: { maxCases: 64, maxSourceBytes: 131072, allowedEffects: ['spawn'] },
+      ratchetCeilings: { maxLegacyUnits: 1, maxTotalLegacyCases: 5, maxTotalLegacySourceBytes: 100 },
+      legacyUnits: {
+        'src/legacy.test.ts': { maxCases: 5, maxSourceBytes: 100, allowedEffects: ['spawn'] },
+      },
+    }),
+  );
+  assert.throws(
+    () => execFileSync(process.execPath, [script], { cwd: fixture, encoding: 'utf8', stdio: 'pipe' }),
+    /newUnitDefaults\.allowedEffects must be empty/,
+  );
 });

@@ -278,3 +278,53 @@ test('rejects forged stdout in empty test files and marks aborted reporter strea
   assert.equal(killedRes.status, 'fail');
   assert.equal(killedRes.budget?.decision.kind, 'incomplete');
 });
+
+test('maps NodeNext compiled dist test files back to tracked src units for both implicit and explicit execution', async (t) => {
+  const { repo, cache, baseSha } = await createRepoFixture(t, {
+    'package.json': JSON.stringify({ name: 'nodenext-fixture', type: 'module' }),
+    'src/math.ts': 'export const double = (n: number): number => n * 2;\n',
+    'src/math.test.ts': [
+      'import assert from "node:assert/strict";',
+      'import test from "node:test";',
+      'import { double } from "./math.js";',
+      'test("doubles input", () => { assert.equal(double(21), 42); });',
+      '',
+    ].join('\n'),
+  });
+  await mkdir(join(repo, 'dist'), { recursive: true });
+  await writeFile(join(repo, 'dist', 'math.js'), 'export const double = (n) => n * 2;\n');
+  await writeFile(
+    join(repo, 'dist', 'math.test.js'),
+    'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { double } from "./math.js";\ntest("doubles input", () => { assert.equal(double(21), 42); });\n',
+  );
+
+  const plan = makePlan({
+    adapter: 'node-test',
+    require: { cases: 'observed', spawnAttempts: 'observed' },
+    unit: { cases: 8, spawnAttempts: 0 },
+  }, baseSha);
+
+  const implicitRes = await runTsJsTest({
+    worktreeRoot: repo,
+    cacheRoot: cache,
+    mode: 'unit',
+    budgetPlan: plan,
+  });
+  assert.equal(implicitRes.status, 'pass', implicitRes.stderr);
+  assert.equal(implicitRes.budget?.decision.kind, 'pass');
+  assert.equal(implicitRes.budget?.totalUnits, 1);
+  assert.equal(implicitRes.budget?.totalCases, 1);
+
+  const explicitDistRes = await runGenericTest({
+    worktreeRoot: repo,
+    cacheRoot: cache,
+    mode: 'unit',
+    trustStatus: 'trusted',
+    spec: { command: 'node --test dist/math.test.js' },
+    budgetPlan: plan,
+  });
+  assert.equal(explicitDistRes.status, 'pass', explicitDistRes.stderr);
+  assert.equal(explicitDistRes.budget?.decision.kind, 'pass');
+  assert.equal(explicitDistRes.budget?.totalUnits, 1);
+  assert.equal(explicitDistRes.budget?.totalCases, 1);
+});
