@@ -4065,7 +4065,7 @@ async function boundBaseBranch(root: string, { baseRef, baseSha, branch }: WorkI
 async function observeSnapshot(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
-  options: { readonly skipRemote?: boolean; readonly targetId?: string } = {},
+  options: { readonly skipRemote?: boolean; readonly targetId?: string; readonly useExplicitVerdictTrunk?: boolean } = {},
 ) {
   const initialStore = await loadWorkStore(state.storePath);
   const target = options.targetId === undefined ? undefined : findWorkItemOrThrow(initialStore, options.targetId);
@@ -4075,6 +4075,10 @@ async function observeSnapshot(
     resolveWorkBase(state.root, undefined).then(({ baseRef }) => baseRef).catch(() => undefined),
     loadSharedVerdictLedger(state.ledger, state.legacy),
   ]);
+  const explicitTrunk = args.value('trunk');
+  const verdictTrunkRef = options.useExplicitVerdictTrunk === true && explicitTrunk !== undefined && target?.stage === 'review-passed'
+    ? await trunkSha(state.root, explicitTrunk)
+    : undefined;
   const authPolicy = verdictAuthPolicy(args.env);
   const remoteDeadlineMs = Date.now() + 15_000;
   const observe = async (item: WorkItem, skipRemote?: boolean): Promise<WorkObservation> => {
@@ -4089,6 +4093,7 @@ async function observeSnapshot(
     const seen = await observeWork({
       item,
       trunkRef: trunkRef ?? item.binding.baseSha,
+      ...(verdictTrunkRef === undefined ? {} : { verdictTrunkRef }),
       repoRoot: state.root,
       ...(ledgerRecord === undefined ? {} : { ledgerRecord }),
       ledgerRecords: sharedLedger.records,
@@ -4127,7 +4132,7 @@ async function observeSnapshot(
 async function observeAndReconcileAll(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
-  options: { readonly skipRemote?: boolean; readonly targetId?: string } = {},
+  options: { readonly skipRemote?: boolean; readonly targetId?: string; readonly useExplicitVerdictTrunk?: boolean } = {},
 ) {
   const { target, openItems, observed, discoveredTrunk, sharedLedger, grouped } = await observeSnapshot(args, state, options);
   const now = new Date().toISOString();
@@ -5356,7 +5361,7 @@ async function workLand(
     }
   }
 
-  const { store: reconciledStore, observations, sharedLedger } = await observeAndReconcileAll(args, state, { targetId: rawId });
+  const { store: reconciledStore, observations, sharedLedger } = await observeAndReconcileAll(args, state, { targetId: rawId, useExplicitVerdictTrunk: true });
   const item = findWorkItemOrThrow(reconciledStore, rawId);
   const storedId = item.id;
   const displayId = formatTaskDisplayId(storedId);
