@@ -44,7 +44,7 @@ function makeFastShellGh(behavior: GhBehavior): string | undefined {
     return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "not json"; exit 0; fi\nexit 1\n';
   }
   if (behavior === 'hanging') {
-    return '#!/bin/sh\nPATH="/usr/bin:/bin:${PATH-}"\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then exec sleep 30; fi\nexit 1\n';
+    return '#!/bin/sh\nPATH="/usr/bin:/bin:${PATH-}"\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "1\\n" >> "${0%/*}/hang.log"; exec sleep 30; fi\nexit 1\n';
   }
   if (behavior === 'batch' || behavior === 'mismatched') {
     const head = 'a'.repeat(40);
@@ -218,6 +218,8 @@ test('target action retries when its task changes during observation', async (t)
   assert.equal(store.items[0]?.title, 'Changed during observation');
 });
 
+});
+
 const DISCOVERY_FAILURES: readonly string[] = ['absent', 'unreachable', 'logged-out', 'no-remote', 'non-github'];
 
 interface ObsPoolTemplate {
@@ -351,9 +353,10 @@ async function cloneObsPoolFixture(t: test.TestContext): Promise<ReturnType<type
   };
 }
 
+describe('cli task observation pool failures', { concurrency: 6 }, () => {
 for (const gh of [
   'absent', 'unreachable', 'logged-out', 'no-remote', 'non-github',
-  'mismatched', 'partial', 'repo-partial', 'repo-malformed', 'malformed', 'hanging',
+  'mismatched', 'partial', 'repo-partial', 'repo-malformed', 'malformed',
 ] as const) {
   const merged = DISCOVERY_FAILURES.includes(gh);
   test(`task status and next ${merged ? 'record' : 'do not record'} a local merge with multiple open tasks and ${gh} gh`, async (t) => {
@@ -384,4 +387,61 @@ for (const gh of [
   });
 }
 
+});
+
+test('task status and next do not record a local merge with multiple open tasks and hanging gh', async (t) => {
+  const fx = await cloneObsPoolFixture(t);
+  const storePath = defaultWorkStorePath(fx.stateDir());
+  const env = environment(fx, 'hanging');
+  const hangLog = join(fx.root, 'fake-gh-hanging', 'hang.log');
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  let seenHangs = 0;
+  let stopped = false;
+  let pollHandle: ReturnType<typeof setTimeout> | undefined;
+  const schedulePoll = () => {
+    if (stopped) return;
+    pollHandle = realSetTimeout(() => {
+      if (stopped) return;
+      let count = 0;
+      try {
+        count = readFileSync(hangLog, 'utf8').split('\n').filter(Boolean).length;
+      } catch {}
+      if (count > seenHangs) {
+        seenHangs = count;
+        pollHandle = realSetTimeout(() => {
+          if (!stopped) t.mock.timers.tick(5_100);
+          schedulePoll();
+        }, 15);
+        return;
+      }
+      schedulePoll();
+    }, 10);
+  };
+  schedulePoll();
+  try {
+    const next = await fx.run(['task', 'next', '--json'], { env });
+    assert.equal(next.code, 0, next.stderr);
+    const actions = JSON.parse(next.stdout) as readonly { readonly id: string; readonly actor: string; readonly action: string; readonly command?: string }[];
+    assert.ok(actions.some(({ id }) => id === 'task-2'));
+    assert.equal(actions.some(({ id }) => id === 'task-1'), true);
+    assert.ok(actions.every(({ command }) => !/pr create|task merge/.test(command ?? '')));
+    const held = actions.find(({ id }) => id === 'task-1');
+    assert.equal(held?.actor, 'none');
+    assert.equal(held?.command, undefined);
+    assert.match(held?.action ?? '', /unavailable.*retry/i);
+
+    const status = await fx.run(['task', 'status', '--json'], { env });
+    assert.equal(status.code, 0, status.stderr);
+    const value = JSON.parse(status.stdout) as { readonly remote: { readonly available: boolean } };
+    assert.equal(value.remote.available, false);
+    const stored = JSON.parse(readFileSync(storePath, 'utf8')) as { readonly items: readonly { readonly stage: string }[] };
+    assert.equal(stored.items[0]?.stage, 'review-passed');
+    assert.notEqual(stored.items[1]?.stage, 'merged');
+    assert.equal(seenHangs, 2);
+  } finally {
+    stopped = true;
+    if (pollHandle !== undefined) realClearTimeout(pollHandle);
+  }
 });

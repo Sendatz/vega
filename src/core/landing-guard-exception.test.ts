@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ExceptionReceipt, VerdictAuthPolicy, VerdictRecord, WorkItem } from '../types.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './git.js';
 import { detectLandingCommands } from './guard-engine.js';
 import { evaluateLandingGuard, type LandingGuardInput } from './landing-guard.js';
 import { exceptionSummary } from './task-exception-text.js';
@@ -27,22 +29,48 @@ const rule: LandingGuardInput['rule'] = {
   enabled: true, enforce: 'locked', origin: { packId: 'org-policy', scope: 'org', source: 'file:///org' },
 };
 
-async function fixture(t: TestContext) {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(NOW) });
+const gitIdentityEnv: NodeJS.ProcessEnv = {
+  PATH: process.env.PATH,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'Test',
+  GIT_AUTHOR_EMAIL: 'test@example.test',
+  GIT_COMMITTER_NAME: 'Test',
+  GIT_COMMITTER_EMAIL: 'test@example.test',
+};
+
+interface SharedGuardFixture {
+  readonly guard: (command: string, overrides: Partial<LandingGuardInput>) => ReturnType<typeof evaluateLandingGuard>;
+  readonly task: (gateException?: ExceptionReceipt) => WorkItem;
+  readonly ordinary: VerdictRecord;
+  readonly excepted: VerdictRecord;
+  readonly exception: ExceptionReceipt;
+}
+
+let sharedGuardFixturePromise: Promise<SharedGuardFixture> | undefined;
+
+async function buildSharedGuardFixture(): Promise<SharedGuardFixture> {
   const parent = await mkdtemp(join(tmpdir(), 'svega guard ü '));
-  t.after(() => rm(parent, { recursive: true, force: true }));
+  process.once('exit', () => {
+    try { rmSync(parent, { recursive: true, force: true }); } catch {}
+  });
   const root = join(parent, 'a dir ü');
   await mkdir(join(root, 'src'), { recursive: true });
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const git = (...args: string[]) => (
+    tryExecGitSyncInProcess(root, args, gitIdentityEnv)
+    ?? execFileSync('git', args, { cwd: root, env: gitIdentityEnv, encoding: 'utf8' })
+  ).trim();
   const commit = async (content: string) => {
     await writeFile(join(root, 'src/index.ts'), content);
+    const fast = tryCommitAllLooseSync(root, { message: 'change', authorName: 'Test', authorEmail: 'test@example.test' });
+    if (fast !== undefined) return fast;
     git('add', '.');
     git('commit', '-q', '-m', 'change');
     return git('rev-parse', 'HEAD');
   };
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 'Test');
-  git('config', 'user.email', 'test@example.test');
+  if (tryExecGitSyncInProcess(parent, ['init', '--template=', '-q', '-b', 'main', root], gitIdentityEnv) === undefined) {
+    git('init', '-q', '-b', 'main');
+  }
   const base = await commit('export const value = 1;\n');
   git('update-ref', 'refs/remotes/origin/main', base);
   git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
@@ -94,6 +122,12 @@ async function fixture(t: TestContext) {
   };
 
   return { guard, task, ordinary, excepted, exception };
+}
+
+async function fixture(t: TestContext): Promise<SharedGuardFixture> {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(NOW) });
+  sharedGuardFixturePromise ??= buildSharedGuardFixture();
+  return sharedGuardFixturePromise;
 }
 
 const MERGES = [

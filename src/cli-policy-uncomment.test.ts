@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { execGit, tryCommitAllLooseSync } from './core/git.js';
+import { execGit, tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import type { RatchetedCheckResult } from './types.js';
+
+function snapshotWorktree(dir: string): string {
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.name !== '.git')
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((entry) => {
+      const full = join(dir, entry.name);
+      return entry.isDirectory() ? `${entry.name}/${snapshotWorktree(full)}` : `${entry.name}:${readFileSync(full).toString('base64')}`;
+    })
+    .join('\n');
+}
 
 const spec = 'test/café app/already.e2e-spec.ts';
 const nonNull = 'ts/no-non-null-assertion';
@@ -47,16 +58,16 @@ async function fixture(t: test.TestContext, source: string | Buffer, baseline: b
     execFileSync('git', ['add', '.'], { cwd });
     execFileSync('git', ['commit', '-qm', 'base'], { cwd });
   }
-  const base = (await execGit(cwd, ['rev-parse', 'HEAD'])).trim();
+  const base = committed ?? tryResolveLooseHeadSync(cwd) ?? (await execGit(cwd, ['rev-parse', 'HEAD'])).trim();
   const invoke = (...args: string[]) => runCliInProcess([...args, '--cwd', cwd, '--home', home, '--json'], { cwd, env });
   if (baseline) {
     const recorded = await invoke('baseline', 'record', '--base', base);
     assert.equal(recorded.code, 0, recorded.stderr || recorded.stdout);
   }
   const run = async (command: string, ...args: string[]) => {
-    const status = await execGit(cwd, ['status', '--porcelain', '--untracked-files=all']);
+    const status = snapshotWorktree(cwd);
     const result = await invoke(command, '--base', base, ...args);
-    assert.equal(await execGit(cwd, ['status', '--porcelain', '--untracked-files=all']), status);
+    assert.equal(snapshotWorktree(cwd), status);
     const report = JSON.parse(result.stdout) as { checks: RatchetedCheckResult[] };
     const policy = report.checks.find(({ tool }) => tool === 'policy');
     assert.ok(policy, result.stdout);

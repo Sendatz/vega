@@ -1,17 +1,41 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, join, relative } from 'node:path';
 import type test from 'node:test';
 import { automationHoldDir } from './cli-feature-decision.js';
 import { installFakeGh, landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { copyDirSync, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultVerdictLedgerPath } from './core/verdict-ledger.js';
-import { tryCommitAllLooseSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
-import { makeFixture } from './work-cli.test.fixture.js';
+import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
-export async function reviewed(t: test.TestContext) {
+interface AdmissionTemplate {
+  readonly root: string;
+  readonly relWorktree: string;
+  readonly head: string;
+  readonly trunk: string;
+}
+
+let admissionTemplatePromise: Promise<AdmissionTemplate> | undefined;
+
+function sha256Prefix(input: string, len: number): string {
+  return createHash('sha256').update(input).digest('hex').slice(0, len);
+}
+
+async function buildAdmissionTemplate(): Promise<AdmissionTemplate> {
+  let keepRoot = '';
+  const dummyContext = {
+    after: () => {},
+  } as unknown as test.TestContext;
   const verify = landingFeature(['app.test.js'], 'app.test.js');
-  const fx = makeFixture(t, { '.svega.json': JSON.stringify({ verify }), 'app.js': 'export const app = 1;\n' });
+  const fx = makeFixture(dummyContext, { '.svega.json': JSON.stringify({ verify }), 'app.js': 'export const app = 1;\n' });
+  keepRoot = fx.root;
+  process.once('exit', () => {
+    try { rmSync(keepRoot, { recursive: true, force: true }); } catch {}
+  });
   const bin = join(fx.root, 'bin');
   const log = join(fx.root, 'calls');
   const writes = join(fx.root, 'writes');
@@ -33,22 +57,130 @@ export async function reviewed(t: test.TestContext) {
     fx.git(cwd, 'add', 'app.test.js');
     fx.git(cwd, 'commit', '-m', 'cover app');
   }
-  const head = fx.git(cwd, 'rev-parse', 'HEAD');
-  const trunk = fx.git(fx.repo, 'rev-parse', 'main');
+  const head = tryResolveLooseHeadSync(cwd) ?? fx.git(cwd, 'rev-parse', 'HEAD');
+  const trunk = tryResolveLooseHeadSync(fx.repo) ?? fx.git(fx.repo, 'rev-parse', 'main');
   await succeed(['task', 'run-checks', 'task-1']);
-  await succeed(['task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'checked the patch']);
+  for (const path of [writes, log, join(bin, 'queued')]) rmSync(path, { force: true });
+  return { root: keepRoot, relWorktree: relative(keepRoot, cwd), head, trunk };
+}
+
+export async function reviewed(t: test.TestContext) {
+  admissionTemplatePromise ??= buildAdmissionTemplate();
+  const tpl = await admissionTemplatePromise;
+  const cacheRoot = resolveCacheRoot();
+  mkdirSync(cacheRoot, { recursive: true });
+  const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-admission-clone-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  copyDirSync(tpl.root, root);
+
+  const hashMap = new Map<string, string>();
+  const oldCandidates = [
+    join(tpl.root, 'repo'),
+    join(tpl.root, 'repo', '.git'),
+    join(tpl.root, tpl.relWorktree),
+    join(tpl.root, 'repo', '.git', 'worktrees', basename(tpl.relWorktree)),
+  ];
+  for (const oldPath of oldCandidates) {
+    const newPath = join(root, relative(tpl.root, oldPath));
+    for (const len of [12, 16]) {
+      const oldH = sha256Prefix(oldPath, len);
+      const newH = sha256Prefix(newPath, len);
+      if (oldH !== newH) hashMap.set(oldH, newH);
+    }
+  }
+  const renameDirsBottomUp = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const full = join(dir, entry.name);
+      renameDirsBottomUp(full);
+      const mapped = hashMap.get(entry.name);
+      if (mapped !== undefined) renameSync(full, join(dir, mapped));
+    }
+  };
+  renameDirsBottomUp(join(root, 'cache'));
+  let relWt = tpl.relWorktree;
+  for (const [oldH, newH] of hashMap) relWt = relWt.replaceAll(oldH, newH);
+  const rewriteFiles = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'objects' || entry.name === 'index') continue;
+      const full = join(dir, entry.name);
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (st === undefined || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) rewriteFiles(full);
+      else if (st.isFile() && st.size > 0 && st.size < 262_144) {
+        const buf = readFileSync(full);
+        if (buf.includes(0)) continue;
+        let text = buf.toString('utf8');
+        let changed = false;
+        if (text.includes(tpl.root)) { text = text.replaceAll(tpl.root, root); changed = true; }
+        for (const [oldH, newH] of hashMap) {
+          if (text.includes(oldH)) { text = text.replaceAll(oldH, newH); changed = true; }
+        }
+        if (changed) writeFileSync(full, text);
+      }
+    }
+  };
+  rewriteFiles(root);
+
+  const repo = join(root, 'repo');
+  const home = join(root, 'home');
+  const cacheDir = join(root, 'cache');
+  const cwd = join(root, relWt);
+  const bin = join(root, 'bin');
+  const log = join(root, 'calls');
+  const writes = join(root, 'writes');
+  const nodeBin = join(root, 'node-bin');
+  if (!lstatSync(join(nodeBin, 'node'), { throwIfNoEntry: false })) {
+    mkdirSync(nodeBin, { recursive: true });
+    symlinkSync(process.execPath, join(nodeBin, 'node'));
+  }
+  const { head, trunk } = tpl;
   installFakeGh(bin, log, head, trunk);
+  const offlineEnv = envWithoutGh({
+    HOME: home,
+    TMPDIR: root,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    SVEGA_CACHE_DIR: cacheDir,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test User',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test User',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  }, root);
+  const env: NodeJS.ProcessEnv = {
+    ...offlineEnv,
+    ...landingEnvironment(),
+    PATH: `${bin}${delimiter}${nodeBin}${delimiter}${offlineEnv.PATH}`,
+    ADMISSION_LOG: writes,
+    SVEGA_PR_HEAD_SHA: head,
+    SVEGA_MERGE_GROUP_SHA: head,
+    SVEGA_MERGE_GROUP_BASE_SHA: trunk,
+  };
+  const stateDir = resolveRepoStateDir(join(repo, '.git'), env);
+  const store = defaultWorkStorePath(stateDir);
+  const fxRun = (args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) => runCliInProcess(
+    ['--cwd', opts.cwd ?? repo, '--home', home, ...args],
+    { cwd: opts.cwd ?? repo, env: opts.env ?? env, timeoutMs: 60_000 },
+  );
+  const succeed = async (args: string[], runCwd = repo) => {
+    const result = await fxRun(args, { cwd: runCwd, env });
+    assert.equal(result.code, 0, args.join(' ') + result.stdout + result.stderr);
+    return result.stdout;
+  };
+  await succeed(['task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'checked the patch']);
   await succeed(['task', 'status']);
   await succeed(['trust', 'approve'], cwd);
-  Object.assign(env, { SVEGA_PR_HEAD_SHA: head, SVEGA_MERGE_GROUP_SHA: head, SVEGA_MERGE_GROUP_BASE_SHA: trunk });
   const issue = async () => {
     const issued = await succeed(['pr', 'verify-features', '--pr', '42', '--by', 'reviewer', '--json'], cwd);
     const { receiptPath } = JSON.parse(issued) as { receiptPath: string };
     assert.ok(existsSync(receiptPath));
     return receiptPath;
   };
-  const run = (args: string[], change: NodeJS.ProcessEnv = {}) => fx.run(args, {
-    cwd: args[0] === 'pr' || args[0] === 'land' ? cwd : fx.repo, env: { ...env, ...change },
+  const run = (args: string[], change: NodeJS.ProcessEnv = {}) => fxRun(args, {
+    cwd: args[0] === 'pr' || args[0] === 'land' ? cwd : repo, env: { ...env, ...change },
   });
   const refused = async (args: string[], change?: NodeJS.ProcessEnv) => {
     const result = await run([...args, '--json'], change);
@@ -72,9 +204,9 @@ export async function reviewed(t: test.TestContext) {
     assert.equal(readFileSync(writes, 'utf8'), `pr merge 42 --squash ${queue ? '--auto ' : ''}--match-head-commit ${head}\n`);
     for (const path of [writes, log, join(bin, 'queued')]) rmSync(path, { force: true });
   };
-  const driverRuns = () => readdirSync(join(fx.cacheDir, 'runs')).filter((name) => name.startsWith('feature-driver-')).length;
+  const driverRuns = () => readdirSync(join(cacheDir, 'runs')).filter((name) => name.startsWith('feature-driver-')).length;
   return {
     run, refused, landed, issue, head, trunk, driverRuns, store,
-    holdDir: automationHoldDir(fx.stateDir()), ledger: defaultVerdictLedgerPath({ evidenceDir: fx.stateDir() }),
+    holdDir: automationHoldDir(stateDir), ledger: defaultVerdictLedgerPath({ evidenceDir: stateDir }),
   };
 }

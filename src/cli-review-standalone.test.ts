@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
-import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultVerdictLedgerPath, loadVerdictLedger } from './core/verdict-ledger.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
@@ -17,46 +16,112 @@ interface StoredItem {
   readonly binding: { readonly worktreeRoot: string };
 }
 
-const fakeGh = `#!${process.execPath}
-const fs = require('node:fs');
-const { execFileSync } = require('node:child_process');
-const args = process.argv.slice(2);
-fs.appendFileSync(process.env.SVEGA_TEST_GH_LOG, JSON.stringify(args) + '\\n');
-const requiredCiFixture = (${requiredCiFixture.toString()});
-const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
-const read = path => fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : undefined;
-const is = (...expected) => args.length === expected.length && expected.every((value, index) => args[index] === value);
-const reply = value => { process.stdout.write(JSON.stringify(value)); process.exit(0); };
-const reject = () => { process.stderr.write('unexpected gh call'); process.exit(1); };
-const branch = read(process.env.SVEGA_TEST_GH_BRANCH);
-if (branch === undefined || git('symbolic-ref', '--short', 'HEAD') !== branch) reject();
-const linked = read(process.env.SVEGA_TEST_GH_NUMBER);
-const head = git('rev-parse', 'HEAD');
-const trunk = git('rev-parse', 'refs/heads/main');
-
-const branchView = ['number,state,headRefOid', 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup']
-  .some(fields => is('pr', 'view', branch, '--json', fields));
-if (branchView) {
-  if (linked === undefined) {
-    process.stderr.write('no pull requests found');
-    process.exit(1);
-  }
-  reply({ number: Number(linked), state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null, statusCheckRollup: [] });
+const fakeGh = `#!/bin/sh
+set -eu
+PATH="/usr/bin:/bin:\${PATH-}"
+nl='
+'
+tb='	'
+simple_json=1
+for _a in "$@"; do
+  case "$_a" in *\\"*|*\\\\*|*"$nl"*|*"$tb"*) simple_json=0; break ;; esac
+done
+if [ "$simple_json" = 1 ]; then
+  _row='['; _sep=''
+  for _a in "$@"; do _row="$_row$_sep\\"$_a\\""; _sep=','; done
+  printf '%s]\\n' "$_row" >> "$SVEGA_TEST_GH_LOG"
+else
+  awk '
+function esc(s) {
+  gsub(/\\\\/, "\\\\\\\\", s); gsub(/"/, "\\\\\\"", s); gsub(/\\r/, "\\\\r", s); gsub(/\\n/, "\\\\n", s); gsub(/\\t/, "\\\\t", s);
+  return "\\"" s "\\"";
 }
-if (linked !== '42' && linked !== '43') reject();
-if (args[0] === 'api') {
-  if (args.at(-2) !== '--hostname' || args.at(-1) !== 'github.com') reject();
-  const response = requiredCiFixture(args, { repo: 'lab/repo', branch: 'main', head, trunk });
-  if (response === undefined) reject();
-  reply(response);
-}
-if (is('repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url')) {
-  reply({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'lab/repo', url: 'https://github.com/lab/repo' });
-}
-if (is('pr', 'view', linked, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid')) {
-  reply({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
-}
-reject();
+BEGIN {
+  printf "["
+  for (i = 1; i < ARGC; i++) printf "%s%s", (i > 1 ? "," : ""), esc(ARGV[i])
+  printf "]\\n"
+  exit 0
+}' "$@" >> "$SVEGA_TEST_GH_LOG"
+fi
+reject() { printf 'unexpected gh call' >&2; exit 1; }
+[ -f "$SVEGA_TEST_GH_BRANCH" ] || reject
+IFS= read -r branch < "$SVEGA_TEST_GH_BRANCH" || [ -n "$branch" ]
+git_dir=''
+common_dir=''
+if [ -f .git ]; then
+  IFS=' ' read -r _ git_dir < .git || true
+  if [ -n "$git_dir" ] && [ -f "$git_dir/commondir" ]; then
+    IFS= read -r _cd < "$git_dir/commondir" || [ -n "$_cd" ]
+    case "$_cd" in /*) common_dir="$_cd" ;; *) common_dir="$git_dir/$_cd" ;; esac
+  else
+    common_dir="$git_dir"
+  fi
+elif [ -d .git ]; then
+  git_dir=".git"
+  common_dir=".git"
+fi
+cur_branch=''
+head=''
+if [ -n "$git_dir" ] && [ -f "$git_dir/HEAD" ]; then
+  IFS= read -r _h < "$git_dir/HEAD" || [ -n "$_h" ]
+  case "$_h" in
+    'ref: refs/heads/'*)
+      cur_branch="\${_h#ref: refs/heads/}"
+      if [ -f "$common_dir/refs/heads/$cur_branch" ]; then
+        IFS= read -r head < "$common_dir/refs/heads/$cur_branch" || [ -n "$head" ]
+      fi
+      ;;
+  esac
+fi
+[ -n "$cur_branch" ] || cur_branch="$(git symbolic-ref --short HEAD)"
+[ "$cur_branch" = "$branch" ] || reject
+[ -n "$head" ] || head="$(git rev-parse HEAD)"
+trunk=''
+if [ -n "$common_dir" ] && [ -f "$common_dir/refs/heads/main" ]; then
+  IFS= read -r trunk < "$common_dir/refs/heads/main" || [ -n "$trunk" ]
+fi
+[ -n "$trunk" ] || trunk="$(git rev-parse refs/heads/main)"
+has_linked=0
+linked=''
+if [ -f "$SVEGA_TEST_GH_NUMBER" ]; then
+  has_linked=1
+  IFS= read -r linked < "$SVEGA_TEST_GH_NUMBER" || [ -n "$linked" ]
+fi
+if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = "$branch" ] && [ "$4" = --json ]; then
+  if [ "$5" = 'number,state,headRefOid' ] || [ "$5" = 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup' ]; then
+    if [ "$has_linked" = 0 ]; then
+      printf 'no pull requests found' >&2
+      exit 1
+    fi
+    printf '{"number":%s,"state":"OPEN","headRefOid":"%s","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[]}' "$linked" "$head"
+    exit 0
+  fi
+fi
+[ "$linked" = 42 ] || [ "$linked" = 43 ] || reject
+if [ "$1" = api ]; then
+  if [ "$#" -eq 4 ] && [ "$2" = 'repos/lab/repo/branches/main' ] && [ "$3" = --hostname ] && [ "$4" = github.com ]; then
+    printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}' "$trunk"
+    exit 0
+  fi
+  if [ "$#" -eq 6 ] && [ "$2" = 'repos/lab/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = --hostname ] && [ "$6" = github.com ]; then
+    printf '[[]]'
+    exit 0
+  fi
+  if [ "$#" -eq 14 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=lab' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ] && [ "\${13}" = --hostname ] && [ "\${14}" = github.com ]; then
+    printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head"
+    exit 0
+  fi
+  reject
+fi
+if [ "$#" -eq 4 ] && [ "$1" = repo ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = 'defaultBranchRef,nameWithOwner,url' ]; then
+  printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}' "$trunk"
+  exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = "$linked" ] && [ "$4" = --json ] && [ "$5" = 'state,mergedAt,baseRefName,headRefOid,baseRefOid' ]; then
+  printf '{"state":"OPEN","mergedAt":null,"baseRefName":"main","headRefOid":"%s","baseRefOid":"%s"}' "$head" "$trunk"
+  exit 0
+fi
+reject
 `;
 
 const shimDir = mkdtempSync(join(tmpdir(), 'svega-review-standalone-gh-'));

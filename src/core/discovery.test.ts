@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { tryExecGitSyncInProcess } from './git.js';
 import {
   applyWorkflowSuggestion,
   buildConventionSummary,
@@ -144,7 +144,7 @@ test('saving extensions protects explicit and Git worktrees, including symlink d
   assert.throws(() => saveExtensionsConfig(config, forbiddenPath, { forbidInsideDir: target }), /worktree/i);
   assert.equal(existsSync(join(target, 'missing')), false);
 
-  execFileSync('git', ['init', '--quiet', target]);
+  assert.notEqual(tryExecGitSyncInProcess(root, ['init', '--template=', '-q', '-b', 'main', target]), undefined);
   assert.throws(() => saveExtensionsConfig(config, forbiddenPath), /worktree/i);
   assert.equal(existsSync(join(target, 'missing')), false);
 

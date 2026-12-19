@@ -6,11 +6,9 @@ import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const phase5File = 'dist/phase5-mutants.test.js';
-const ciApprovalFile = 'dist/ci-approval-consumer.test.js';
-const obsPoolFile = 'dist/cli-task-observation-pool.test.js';
 const unsplitFiles = new Set([
   phase5File,
-  obsPoolFile,
+  'dist/cli-task-observation-pool.test.js',
   'dist/cli-landing-base.test.js',
   'dist/cli-landing-carry.test.js',
   'dist/runners/code-runners.test.js',
@@ -18,49 +16,45 @@ const unsplitFiles = new Set([
 
 const seedWeightsMs = {
   'dist/phase5-mutants.test.js': 21000,
-  'dist/cli.test.js': 15600,
-  'dist/cli-task-observation-pool.test.js': 11900,
-  'dist/ci-approval-consumer.test.js': 11300,
-  'dist/cli-mission-schedule.test.js': 10800,
-  'dist/cli-landing-base.test.js': 6500,
-  'dist/runners/autonomous-loop.test.js': 6000,
-  'dist/cli-risk-landing.test.js': 6000,
-  'dist/work-cli.test.js': 5800,
-  'dist/runners/code-runners.test.js': 5300,
-  'dist/inverted-pyramid.test.js': 5200,
-  'dist/cli-economics.test.js': 5200,
+  'dist/cli.test.js': 15000,
+  'dist/cli-mission-schedule.test.js': 10500,
+  'dist/work-cli.test.js': 6500,
+  'dist/runners/autonomous-loop.test.js': 6300,
   'dist/runners/feature-driver-lifetime.test.js': 5100,
+  'dist/cli-economics.test.js': 5000,
+  'dist/inverted-pyramid.test.js': 5000,
   'dist/core/doctor-runtime.test.js': 4900,
   'dist/adapters/adapters.test.js': 4800,
-  'dist/runners/mission-scope.test.js': 4700,
-  'dist/runners/feature-driver-authorization.test.js': 4500,
-  'dist/core/git-worktrees.test.js': 4400,
-  'dist/cli-policy-legacy.test.js': 4300,
-  'dist/cli-admission-parity.test.js': 4100,
-  'dist/cli-policy-uncomment.test.js': 4000,
-  'dist/cli-task-missing-trunk.test.js': 3900,
+  'dist/runners/code-runners.test.js': 4800,
+  'dist/runners/mission-scope.test.js': 4800,
+  'dist/cli-policy-legacy.test.js': 4600,
+  'dist/runners/feature-driver-authorization.test.js': 4400,
+  'dist/core/git-worktrees.test.js': 4200,
+  'dist/cli-landing-base.test.js': 3800,
+  'dist/cli-risk-landing.test.js': 3800,
+  'dist/cli-task-missing-trunk.test.js': 3800,
   'dist/runners/candidate-checkout.test.js': 3700,
   'dist/runners/candidate.test.js': 3700,
   'dist/runners/feature-step.test.js': 3600,
-  'dist/cli-next-required-ci.test.js': 3600,
-  'dist/cli-admission-freshness.test.js': 3600,
   'dist/runners/generic-entry-evidence.test.js': 3500,
-  'dist/cli-pr-preview-ci.test.js': 3500,
   'dist/cli-verify-features.test.js': 3500,
-  'dist/cli-landing-carry.test.js': 3300,
+  'dist/cli-next-required-ci.test.js': 3400,
   'dist/runners/local-commit.test.js': 3100,
   'dist/cli-scope-trigger.test.js': 2900,
-  'dist/cli-task-exception-risk.test.js': 2900,
-  'dist/cli-review-standalone.test.js': 2700,
+  'dist/self-gate.test.js': 2900,
+  'dist/cli-landing-carry.test.js': 2500,
   'dist/cli-mission-native.test.js': 2500,
   'dist/cli-test-gate-ref.test.js': 2500,
   'dist/cli-plan-next.test.js': 2500,
   'dist/cli-gate-admission.test.js': 2400,
   'dist/runners/post-merge-recheck.test.js': 2400,
-  'dist/core/landing-guard-exception.test.js': 2300,
+  'dist/cli-admission-parity.test.js': 2200,
   'dist/cli-repeat-review.test.js': 2200,
-  'dist/cli-review-observe.test.js': 2200,
-  'dist/cli-landing-explicit.test.js': 2000,
+  'dist/cli-review-observe.test.js': 2100,
+  'dist/cli-policy-uncomment.test.js': 2000,
+  'dist/cli-task-observation-pool.test.js': 2000,
+  'dist/cli-admission-freshness.test.js': 2000,
+  'dist/ci-approval-consumer.test.js': 1500,
 };
 
 function resolveTimingsCachePath() {
@@ -150,42 +144,9 @@ function countShardeableTopLevelTests(file) {
   return 1;
 }
 
-function findCiApprovalSplitSpecs(file) {
-  try {
-    const source = readFileSync(file, 'utf8');
-    if (hasLifecycleOrSuiteImports(source)) return undefined;
-    const blocks = source.split(/^test\s*\(/m).slice(1);
-    if (blocks.length < 4) return undefined;
-    const slowIndices = [];
-    const fastEven = [];
-    const fastOdd = [];
-    for (let i = 0; i < blocks.length; i++) {
-      if (/10_?100/.test(blocks[i] ?? '')) {
-        slowIndices.push(i);
-      } else if (fastEven.length <= fastOdd.length) {
-        fastEven.push(i);
-      } else {
-        fastOdd.push(i);
-      }
-    }
-    if (slowIndices.length !== 1) return undefined;
-    const total = blocks.length;
-    return {
-      sleepSpec: [total, slowIndices],
-      cpuParts: [
-        ...(fastEven.length > 0 ? [{ weight: 500, spec: [total, fastEven] }] : []),
-        ...(fastOdd.length > 0 ? [{ weight: 500, spec: [total, fastOdd] }] : []),
-      ],
-    };
-  } catch {
-    return undefined;
-  }
-}
-
 function buildBalancedWorkerShards(files, workerCount, cached, isolatePhase5Wave = false) {
   const totalBins = Math.max(1, Math.min(workerCount, files.length));
   const dedicatedCpuShards = [];
-  const sleepShards = [];
   const poolFiles = [];
   for (const file of files) {
     if (file === phase5File && totalBins >= 4 && countTopLevelTestsRaw(file) === 7) {
@@ -195,26 +156,6 @@ function buildBalancedWorkerShards(files, workerCount, cached, isolatePhase5Wave
         isPhase5PackShard: true,
       });
       poolFiles.push({ file: phase5File, fixedSpec: [7, [0, 1, 2, 3, 4, 5]], weight: 3200 });
-    } else if (file === ciApprovalFile && totalBins >= 4) {
-      const ciSpecs = findCiApprovalSplitSpecs(file);
-      if (ciSpecs !== undefined) {
-        sleepShards.push({
-          files: [ciApprovalFile],
-          shardSpec: { [ciApprovalFile]: ciSpecs.sleepSpec },
-          isSleepShard: true,
-        });
-        for (const part of ciSpecs.cpuParts) {
-          poolFiles.push({ file, fixedSpec: part.spec, weight: part.weight });
-        }
-      } else {
-        poolFiles.push({ file, fixedSpec: undefined, weight: estimateWeightMs(file, cached) });
-      }
-    } else if (file === obsPoolFile && totalBins >= 4) {
-      sleepShards.push({
-        files: [obsPoolFile],
-        shardSpec: {},
-        isSleepShard: true,
-      });
     } else {
       poolFiles.push({ file, fixedSpec: undefined, weight: estimateWeightMs(file, cached) });
     }
@@ -263,7 +204,6 @@ function buildBalancedWorkerShards(files, workerCount, cached, isolatePhase5Wave
   bins.sort((a, b) => b.load - a.load);
   return [
     ...dedicatedCpuShards,
-    ...sleepShards,
     ...bins.filter((b) => b.files.length > 0).map((b) => ({ files: b.files, shardSpec: b.shardSpec })),
   ];
 }

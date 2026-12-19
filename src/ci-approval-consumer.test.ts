@@ -264,6 +264,7 @@ interface ConsumerApiOptions {
   readonly artifactListPageDelayMs?: number;
   readonly zipDelayMs?: number;
   readonly zipBodyDelayMs?: number;
+  readonly onZipBodyFlush?: () => void;
   readonly delayedWorkflowRunPage?: number;
   readonly workflowRunPageDelayMs?: number;
   readonly onDelayedPageRequest?: () => void;
@@ -339,6 +340,7 @@ async function consumerApiFixture(t: TestContext, options: ConsumerApiOptions = 
           return;
         }
         response.flushHeaders();
+        options.onZipBodyFlush?.();
         respondAfterDelay(options.zipBodyDelayMs, () => response.end(zipBytes));
       });
       return;
@@ -858,8 +860,18 @@ test('consumer still accepts an exact record when retrieval completes within bud
 });
 
 test('consumer lets an artifact transfer use the remaining overall budget', async (t) => {
-  const api = await consumerApiFixture(t, { zipBodyDelayMs: 10_100 });
-  const result = await runConsumer(t, api.apiUrl, ['--timeout-ms', '11500', '--interval-ms', '50']);
+  const clock = controlledClock(t);
+  const api = await consumerApiFixture(t, {
+    zipBodyDelayMs: 30,
+    onZipBodyFlush: () => clock.advance(10_100),
+  });
+  const result = await runConsumer(
+    t,
+    api.apiUrl,
+    ['--timeout-ms', '11500', '--interval-ms', '50'],
+    defaultCandidateFiles,
+    clock,
+  );
   const zipRequests = api.requests.filter((request) => request.url?.includes(`/actions/artifacts/${artifactId}/zip`));
 
   assert.equal(result.status, 0, result.stderr);
