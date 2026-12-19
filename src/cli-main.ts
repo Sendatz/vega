@@ -30,7 +30,9 @@ import { assertFeatureSources } from './cli-feature-sources.js';
 import { prepareLandedSources } from './cli-feature-sources.js';
 import { toLandedPolicy } from './cli-landed-policy.js';
 import { assessLandedResult } from './cli-landed-result.js';
-import { listAutomationHolds } from './core/automation-hold.js';
+import { listAutomationHolds, resolveAutomationHold } from './core/automation-hold.js';
+import { assertHoldOperator } from './cli-hold-operator.js';
+import { parseHoldResolution } from './cli-hold-resolution.js';
 import { recordLandedHolds } from './core/landed-hold-store.js';
 import { assertOutsideResolvedWorktrees, assertOutsideWorktree, environmentForHome, featureCoverageCheck, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, listWorktreeRoots, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
@@ -461,6 +463,7 @@ const commands = {
       + '       svega pr merge --pr <n> [--base <ref>] [--head <ref>] [--trunk <ref>] [--rebased <n>] [--auto-merge] [--dry-run]\n'
       + '       svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--record-holds] [--json]\n'
       + '       svega pr list-holds [--json]\n'
+      + '       svega pr resolve-hold <full-id> --by <login> --reason <text> --recheck-ref <sha256:...|https://...> [--json] [--home <path>] [--cwd <path>]\n'
       + '       svega pr verify-features --pr <n> --by <reviewer> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
       + '       svega pr verify-budget --pr <n> [--by <reviewer>] [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]\n'
@@ -3379,6 +3382,38 @@ async function listHolds(args: Invocation): Promise<number> {
   return 0;
 }
 
+async function singleOrigin(root: string): Promise<string> {
+  try {
+    const output = await execGit(root, ['config', '--get-all', 'remote.origin.url']);
+    const remotes = output.split(/\r?\n/u);
+    if (remotes[remotes.length - 1] === '') remotes.pop();
+    if (remotes.length !== 1 || remotes[0] === undefined || remotes[0].length === 0) throw new Error();
+    return remotes[0];
+  } catch {
+    throw new Error('Unable to verify repository origin');
+  }
+}
+
+async function resolveHold(args: Invocation): Promise<number> {
+  const { id, operator, reason, recheckRef } = parseHoldResolution(args.optionTokens);
+  const state = await autopilotState(args);
+  const dir = automationHoldDir(state.evidenceDir);
+  const initialHolds = await listAutomationHolds(dir);
+  if (!initialHolds.some((hold) => hold.id === id)) throw new Error('No active automation hold with that ID');
+  const origin = await singleOrigin(state.root);
+  const executor = makeGhExecutor(args.env);
+  await assertHoldOperator(origin, operator, async (...argv: string[]) =>
+    (await executor('gh', argv, { cwd: state.root })).stdout);
+  const currentHolds = await listAutomationHolds(dir);
+  const currentOrigin = await singleOrigin(state.root);
+  if (JSON.stringify(currentHolds) !== JSON.stringify(initialHolds) || currentOrigin !== origin) {
+    throw new Error('Automation hold state changed during operator verification');
+  }
+  await resolveAutomationHold(dir, id, operator, JSON.stringify({ reason, recheckRef }));
+  args.print({ resolved: { id, operator } }, `Resolved automation hold ${id} by ${operator}.`);
+  return 0;
+}
+
 async function verifyFeatures(args: Invocation): Promise<number> {
   const options = parseFeatureArguments(args.optionTokens);
   if (options.action !== 'verify-features') throw new Error('Expected verify-features action');
@@ -3565,6 +3600,7 @@ async function prCommand(args: Invocation, invokedAs: 'pr' | 'verdict' | 'land')
   if (action === 'export-ruleset') return exportRuleset(args);
   if (action === 'watch-post-merge') return watchPostMerge(args);
   if (action === 'list-holds') return listHolds(args);
+  if (action === 'resolve-hold') return resolveHold(args);
   return verdict(args);
 }
 
@@ -7838,6 +7874,9 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     }
     if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'list-holds') {
       options = { ...globalOptions };
+    }
+    if (invokedAs === 'pr' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] === 'resolve-hold') {
+      options = { ...globalOptions, by: option, reason: option, 'recheck-ref': option };
     }
     if (canonical === 'agents' && parseArgs({ args: parsed.options, options, strict: false }).positionals[0] !== 'compare') {
       delete options.input;
