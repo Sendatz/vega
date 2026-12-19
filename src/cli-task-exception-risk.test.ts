@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
-import { activateRiskFakeGh, ensureSharedRiskLandingGhShim } from './cli-landing.test.fixture.js';
+import { activateRiskFakeGh, ensureSharedRiskLandingGhShim, landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
@@ -47,14 +47,15 @@ async function reviewedTask(t: TestContext, source: string, extra: Readonly<Reco
   const fx = makeFixture(t, {
     'package.json': `${JSON.stringify({ name: 'nest-app', private: true, dependencies: { '@nestjs/core': '11.0.0' } })}\n`,
     'calc.cjs': 'module.exports = () => 0;\n',
-    '.svega.json': JSON.stringify(overlay),
+    '.svega.json': JSON.stringify(source === CLEAN
+      ? { ...overlay, verify: landingFeature(['calc.cjs', 'calc.test.cjs', 'read.ts'], 'calc.test.cjs', true) } : overlay),
   });
   const bin = join(fx.root, 'fake-bin');
   const log = join(fx.root, 'gh.log');
   mkdirSync(bin);
   symlinkSync(ensureSharedRiskLandingGhShim(), join(bin, 'gh'));
   const env: NodeJS.ProcessEnv = {
-    ...fx.env, PATH: `${bin}${delimiter}${fx.env.PATH}`,
+    ...fx.env, ...(source === CLEAN ? landingEnvironment('reviewer-third') : {}), PATH: `${bin}${delimiter}${fx.env.PATH}`,
     SVEGA_ROOT_SIGNING_KEY: 'synthetic-root-key', SVEGA_AUTHORIZED_ROOTS: 'reviewer-root',
   };
   const task = (...args: string[]) => fx.run(['task', ...args], { env });
@@ -90,6 +91,14 @@ async function reviewedTask(t: TestContext, source: string, extra: Readonly<Reco
     tryResolveLooseHeadSync(worktree) ?? fx.git(worktree, 'rev-parse', 'HEAD'),
     tryResolveLooseHeadSync(fx.repo) ?? fx.git(fx.repo, 'rev-parse', 'main'),
   );
+  if (source === CLEAN) {
+    env.SVEGA_PR_HEAD_SHA = fx.git(worktree, 'rev-parse', 'HEAD');
+    await succeed('check-merge', 'task-1');
+    for (const args of [['trust', 'approve'], ['pr', 'verify-features', '--pr', '42', '--by', 'reviewer-third', '--json']]) {
+      const result = await fx.run(args, { cwd: worktree, env });
+      assert.equal(result.code, 0, result.stdout + result.stderr);
+    }
+  }
   const ghCalls = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
   const report = async (...args: string[]) => {
     const result = await task(...args, '--json');

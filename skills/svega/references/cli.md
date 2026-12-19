@@ -14,27 +14,16 @@
 
 ## Everything else
 
-**Setup**
-- `integrations`: Install or remove integrations for chosen coding tools
-- `config`: Show or change user settings
-- `upgrade`: Preview or apply updates to installed integrations and rule files (`--check-remote` checks upstream versions read-only)
-- `help`: Show commands and options
-
-**Repository**
-- `context`: Print machine-readable repository settings and execution route
-- `repositories`: Choose which organizations and folders Vega applies to
-- `extensions`: Register repository instructions, procedures, and conventions
-
-**Checks**
-- `test`: Run a configured test suite (`svega test --mode <name>`)
-- `test-ui`: Run configured UI or custom verification
-- `check-api`: Check API clients against OpenAPI and server routes
-- `check-model`: Verify Quint models (`svega check-model --spec <id>`). For coverage, missing tools, and reviewing changed files, read `references/model-checks.md`.
-- `baseline`: Show or record saved existing findings (`svega baseline record`)
-
-**Tasks**
-- `run-summary`: Summarize past runs and suggested tasks since a date
-- `check-history`: Show recent static check runs
+| Area | Commands |
+| --- | --- |
+| Setup | `integrations` installs or removes tool integrations. `config` manages user settings. `upgrade` previews or applies updates (`--check-remote` reads upstream versions). `help` lists options. |
+| Repository | `context` prints settings and execution routes. `repositories` selects organizations and folders. `extensions` registers instructions and procedures. |
+| Checks | `svega test --mode <name>` runs a suite. `test-ui` runs UI or custom checks. `check-api` compares clients and routes. `svega baseline record` saves existing findings. |
+| Models | `svega check-model --spec <id>` verifies a Quint model. See `references/model-checks.md` for coverage, missing tools and changed files. |
+| History | `run-summary` summarizes runs and suggestions since a date. `check-history` shows recent static checks. |
+| Agents | `agents` configures roles. `select-agent` previews the choice. `run-agent` runs one prompt. `run-jobs` runs a manifest. `worker-tools` lists managers and setup examples. |
+| Automation | `suggest-tasks` suggests work from bugs, tickets, maintenance or impact. `schedule` prints recurring jobs. `fix-suggestions` runs fixes noninteractively. |
+| Advanced | `pr` manages reviews, rule-change approvals and merges. `job-run` automates implementation, checks and review. `parallel-tasks` lists existing records. `hook` handles tool callbacks. |
 
 ## Implementation harness and model
 
@@ -58,21 +47,32 @@ The planned wave IDs are `web` and `styles`, then `api`, then `submit`. Run `sve
 svega task next --json | jq '.[] | {actor, action, command}'
 ```
 
-**Automation**
-- `agents`: Configure which coding tool handles each role
-- `select-agent`: Preview which coding tool would handle a job
-- `run-agent`: Run one prompt noninteractively with a coding tool
-- `run-jobs`: Run a manifest of prompt jobs noninteractively
-- `suggest-tasks`: Suggest tasks from bugs, tickets, maintenance, or impact
-- `schedule`: Print scheduler configuration for recurring checks or jobs
-- `fix-suggestions`: Run noninteractive fixes for suggested tasks
-- `worker-tools`: List detected worktree and agent managers or print setup examples
+## Verified Changes
 
-**Advanced**
-- `pr`: Record and check PR reviews, rule-change approvals, and merges
-- `job-run`: Run an automated implementation, check, and review cycle
-- `parallel-tasks`: Existing parallel-task records
-- `hook`: Coding-tool hook callback entry point
+See the [operator guide](https://github.com/Sendatz/vega/blob/main/docs/architecture/verified-changes.md) for the trusted CI job, live head check, merge-group comparison and hold recovery.
+```text
+svega pr verify-features --pr <n> --by <reviewer> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]
+svega pr check-features --pr <n> --mode <shadow|enforce> [--base <ref>] [--head <ref>] [--trunk <ref>] [--json]
+```
+
+Set `SVEGA_PR_NUMBER` (canonical positive decimal digits) and `SVEGA_PR_HEAD_SHA` (full nonzero lowercase SHA, 40 hex digits for SHA-1) from the trusted CI event. Flags cannot establish event identity. Use a clean checkout at the reviewed head. The recorded reviewer issues evidence. Shadow reports `eligible` and `reasons` and can exit 0 on refusal. Require successful issuance and enforcement for the same candidate.
+
+**Unattended landing.** Use a build with unattended admission on all entry points. If the PR command lacks `--risk-auto`, stop and use manual review. Choose one flag for the preview and repeat it on the write.
+```text
+svega pr check-merge --pr <n> [--risk-auto | --auto-merge | --merge-queue]
+svega pr merge --pr <n> [--risk-auto | --auto-merge | --merge-queue]
+svega task check-merge <id> [--risk-auto | --auto-merge | --merge-queue]
+svega task merge <id> [--risk-auto | --auto-merge | --merge-queue]
+```
+
+`svega land check-merge` and `svega land merge --mode full` use the PR options. `svega work` aliases `svega task`, including `land <id> --merge`. Pass `--trunk <ref>` to pin the target. Queue requests need trusted `SVEGA_MERGE_GROUP_BASE_SHA` and `SVEGA_MERGE_GROUP_SHA`. Exclude `--stacked`, `--mode stack`, manual decisions and non-low risk. Check active holds (`*`, `@release`, affected features) and required CI before a remote write.
+```text
+svega pr watch-post-merge <pr> [--expected-check <name> ...] [--release-check <name> ...] [--recheck-features] [--record-holds] [--json]
+svega pr list-holds [--json]
+svega pr resolve-hold <full-id> --by <login> --reason <text> --recheck-ref <sha256:...|https://...> [--json]
+```
+
+**After merge.** Ordinary watch and listing are read-only. Only `--recheck-features --record-holds` together record holds. An unknown PR or missing merge SHA records `*` for `missing-proof`. Open or closed-unmerged PRs record none. Known merges use affected features when identifiable, `*` otherwise, and `@release` for release checks. A repository administrator must supply fresh recheck evidence to resolve each full ID.
 
 ## Troubleshooting
 

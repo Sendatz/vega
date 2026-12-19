@@ -359,6 +359,16 @@ Approval alone does not pass the check. A third person, neither the owner nor th
 
 ---
 
+## Verified Changes
+
+1. **Verify the candidate.** After independent review, run `svega pr verify-features --pr <n> --by <reviewer>` against the target branch. Inspect `eligible` and `reasons` with `svega pr check-features --pr <n> --mode shadow --json`. Require `--mode enforce` before unattended landing.
+2. **Check admission.** Supply `SVEGA_PR_NUMBER` and `SVEGA_PR_HEAD_SHA` from trusted CI. Allow unattended merges only for low-risk candidates with current proof, passing required CI and no applicable holds.
+3. **Watch the merge.** `svega pr watch-post-merge <pr>` is read-only. Add both `--recheck-features --record-holds` to record failures or missing proof. Inspect `svega pr list-holds` and use `svega pr resolve-hold` with fresh evidence in `--recheck-ref`.
+
+See the [Verified Changes operator guide](docs/architecture/verified-changes.md) for CI setup, merge queues and hold scope.
+
+---
+
 ## Checks before protected branch updates
 
 Enable `guard.requirePassingReview` in any rule set to make the installed `PreToolUse` hook block unreviewed merges and direct pushes to protected branches, even when an agent is not running `/svega`:
@@ -428,7 +438,7 @@ Vega does not execute repository-local executable configs, custom check commands
 
 - [Architecture overview](docs/architecture/inverted-pyramid-redesign.md)
 - [Architecture analysis contributor guide](docs/architecture/analysis.md)
-- [Compare agents on routine changes and replay past defects](docs/architecture/verified-changes.md)
+- [Compare agents on routine changes and replay past defects](docs/architecture/verified-changes.md#compare-agents-on-routine-changes)
 - [Security policy and vulnerability reporting](SECURITY.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
