@@ -334,6 +334,29 @@ svega task merge task-1
 svega task status
 ```
 
+### 非nullアサーション1件をタスク単位で承認する
+
+TypeScript の `value!` の `!` はコンパイル時に消えるため、実行時には値を確認しません。まず指摘を修正してください。`if (value === null || value === undefined)` のような実行時の確認を優先します。
+
+過去からある指摘に承認は要りません。スナップショットは作業ツリーごとに保存されるため、何かを変更する前にそのチェックアウトで記録してください。ベースコミットの保存済みスナップショットがあれば、組み込みの `standard` プリセットがそのコミットと自動的に照合します。免除するのは、対応する箇所の式が変わっていない場合だけです。古いスナップショットに載っていないテスト内の箇所も対象です。過去の指摘を1件消して件数が同じになっても、新しい箇所や別の箇所は失敗します。この確認ができなければ何も免除せず、変更していないコードにこれ以外の免除もありません。変更後の作業ツリーからスナップショットを記録・更新しないでください。新しい指摘が過去の指摘として通ってしまいます。過去の分を含むすべての指摘は `svega check --full` で一覧できます。`--preset strict` は例外を一切受け付けません。
+
+例外を使えるのは、`standard` のタスクで他がすべて合格していて、組み込みチェック `ts/no-non-null-assertion` の指摘1件だけが失敗している場合に限ります。失敗したチェックは、次の例のように対象 ID を表示します。
+
+```text
+task-1: src/search.ts:12:5 violates ts/no-non-null-assertion. Prefer fixing the finding over requesting an exception. Exception target <target-id>.
+```
+
+承認するかどうかは、別に権限を与えられた承認者（Root）が判断します。タスクの担当者は承認できません。信頼できる実行環境に、この独立した承認者の名前を含む `SVEGA_AUTHORIZED_ROOTS` と `SVEGA_ROOT_SIGNING_KEY` があらかじめ設定されている必要があります。鍵をコマンドラインに書いたり、作業エージェントに渡したりしないでください。この環境で UTC の有効期限を付けて承認を記録し、同じタスクを再チェックします。
+
+```sh
+svega task approve-exception task-1 --finding '<target-id>' --by '<approver-id>' \
+  --reason '<why-no-runtime-check>' --proof '<evidence-the-value-exists>' \
+  --expires-at '<YYYY-MM-DDTHH:MM:SSZ>'
+svega task run-checks task-1
+```
+
+承認だけではチェックに合格しません。担当者でも承認者でもない第三者による独立レビューも引き続き必要です。レビューの記録とマージ条件の確認も信頼できる実行環境で行いますが、レビュー担当者には鍵を渡しません。署名付きの承認はタスクの履歴に残ります。新しいコミット、ベースやルールの変更、有効期限切れのいずれかで無効になります。そのコミットで CI を実行し直してから、`svega task merge` を `--auto-merge` やキューのオプションなしで手動実行して反映してください。
+
 ---
 
 ## 保護対象ブランチへの変更前チェック
@@ -381,7 +404,7 @@ svega task status
 | `check` | `--base`, `--files`, `--full` | 現在の変更に静的チェック（`filePatternChecks` を含む）を実行する。 |
 | `pack` | `generate [--apply]`, `export-shared`, `add-pattern-check`, `register`, `sync`, `show-active`, `validate`, `test-restriction` | チェック、テスト、操作制限のルールパックを作成・管理する。 |
 | `trust` | `status`, `approve`, `revoke`, `add-source`, `remove-source` | リポジトリやルールの配布元に含まれるコマンドの実行許可を管理する。 |
-| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `check-merge`, `merge`, `status`, `next`, `stop`, `plan-waves` | 不具合修正や変更をタスクに登録し、レビューとマージまで追跡する。 |
+| `task` | `add`, `reproduce`, `run-checks`, `record-review`, `approve-exception`, `check-merge`, `merge`, `status`, `next`, `stop`, `plan-waves` | 不具合修正や変更をタスクに登録し、レビューとマージまで追跡する。 |
 
 <details>
 <summary>全コマンド一覧（<code>svega help --all</code>）</summary>
