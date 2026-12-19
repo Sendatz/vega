@@ -9,7 +9,15 @@ permissions:
   contents: read
 
 jobs:
+  approval:
+    uses: Sendatz/vega/.github/workflows/ci-approval-required.yml@5ac9b7945df889551aa21c1dc5b024c485b1734b
+    permissions:
+      actions: read
+      contents: read
+
   check:
+    needs: approval
+    if: always()
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -17,15 +25,60 @@ jobs:
         # Native Windows support is tracked in https://github.com/Sendatz/vega/issues/6
         os: [ubuntu-latest, macos-latest]
     steps:
+      - name: Require independent approval
+        env:
+          APPROVAL_RESULT: ${{ needs.approval.result }}
+        run: |
+          if [ "$APPROVAL_RESULT" != "success" ]; then
+            echo "independent executable-config approval did not pass: $APPROVAL_RESULT" >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run check
       - name: Smoke-test installed tarball
         run: node scripts/tarball-smoke.mjs
       - run: npm audit --audit-level=high
+
+  formal-models:
+    needs: approval
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require independent approval
+        env:
+          APPROVAL_RESULT: ${{ needs.approval.result }}
+        run: |
+          if [ "$APPROVAL_RESULT" != "success" ]; then
+            echo "independent executable-config approval did not pass: $APPROVAL_RESULT" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm install --global @informalsystems/quint@0.35.0
+      - name: Verify Vega gate and formal models
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          SVEGA_APPROVED_CONFIG_SHA256: ${{ needs.approval.outputs.digest }}
+        run: node scripts/ci-self-check.mjs

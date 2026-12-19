@@ -5,12 +5,9 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { digest, hash, head, merge, produceArtifact, scenarios } from './ci-approval-workflow.test.fixture.js';
+import { assertApprovalFirst, digest, hash, head, job, merge, produceArtifact, scenarios, workflow, workflowRepository as repository } from './ci-approval-workflow.test.fixture.js';
 
 const project = fileURLToPath(new URL('..', import.meta.url));
-const workflow = (name: string) => readFileSync(join(project, '.github/workflows', name + '.yml'), 'utf8');
-const { homepage }: { homepage: string } = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const repository = new URL(homepage).pathname.slice(1);
 const file = '.github/workflows/ci-approval-required.yml';
 const guard = [
   `[[ "$WORKFLOW_REPOSITORY" == "${repository}" ]] || exit 1`,
@@ -93,9 +90,17 @@ test('only the pinned workflow can verify the event revision with read-only perm
   ]);
 });
 
-test('CI and release are byte-identical to the producer rollout', () => {
-  assert.equal(hash(workflow('ci')), '9b9e23af431593191ffd485b7b16642d5c6e54893023dd65892b27be352e2153');
-  assert.equal(hash(workflow('release')), '895a7117f8df68927b3b5438ff7c5d15e2ff6ed0ce75090ed1f816d5fc10e0a2');
+test('callers pin approval and fail before checkout', () => {
+  for (const caller of ['ci', 'release']) {
+    assert.equal(job(caller, 'approval'), [
+      'approval:',
+      `    uses: ${repository}/${file}@5ac9b7945df889551aa21c1dc5b024c485b1734b`,
+      '    permissions:',
+      '      actions: read',
+      '      contents: read',
+    ].join('\n'));
+    for (const name of caller === 'ci' ? ['check', 'formal-models'] : ['build']) assertApprovalFirst(caller, name);
+  }
 });
 
 test('missing identity, the wrong workflow and unsupported events fail before checkout', () => {

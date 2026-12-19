@@ -21,7 +21,7 @@ const { runCiApprovalProducer }: { runCiApprovalProducer: Runner } =
 const { runCiApprovalConsumer }: { runCiApprovalConsumer: Runner } =
   await import(new URL('../scripts/ci-approval-consumer.mjs', import.meta.url).href);
 
-function recordArchive(record: Buffer): Buffer {
+export function recordArchive(record: Buffer): Buffer {
   const name = Buffer.from('approval-record.json');
   const local = Buffer.alloc(30);
   local.writeUInt32LE(0x04034b50);
@@ -155,3 +155,34 @@ export async function produceArtifact(t: TestContext, scenario: Scenario) {
 }
 
 export { base, digest, hash, head, merge, runCiApprovalConsumer, scenarios, testedBase, workflowPath };
+
+const { homepage }: { homepage: string } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+export const workflowRepository = new URL(homepage).pathname.slice(1);
+
+export function workflow(name: string): string {
+  return readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+}
+
+export function job(caller: string, name: string): string {
+  const block = workflow(caller).split(/^  (?=[\w-]+:$)/m).find(section => section.startsWith(name + ':\n'));
+  assert.ok(block, `Missing ${caller} job ${name}`);
+  return block.trimEnd();
+}
+
+export function assertApprovalFirst(caller: string, name: string): void {
+  const block = job(caller, name);
+  assert.match(block, /^    needs: approval\n    if: always\(\)$/m);
+  const steps = block.split('    steps:\n');
+  assert.equal(steps.length, 2);
+  assert.ok(steps[1]?.startsWith([
+    '      - name: Require independent approval',
+    '        env:',
+    '          APPROVAL_RESULT: ${{ needs.approval.result }}',
+    '        run: |',
+    '          if [ "$APPROVAL_RESULT" != "success" ]; then',
+    '            echo "independent executable-config approval did not pass: $APPROVAL_RESULT" >&2',
+    '            exit 1',
+    '          fi',
+    '      - uses: actions/checkout@v7',
+  ].join('\n') + '\n'), `${caller} / ${name} must fail before checkout`);
+}
