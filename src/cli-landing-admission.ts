@@ -132,7 +132,10 @@ export async function runCliLanding(input: CliLandingInput): Promise<CliLandingO
   const pins = evaluatedPins(stableImpact);
   if (pins === undefined) return blockedOutcome(stableImpact, pinsReason, includeResult);
   if (riskAutoOnly && (stableRisk === undefined || stableRisk.tier !== 'low' || stableRisk.decision !== 'auto-merge')) {
-    return blockedOutcome(stableImpact, riskReason, includeResult);
+    const reason = stableRisk === undefined ? riskReason
+      : `Risk policy (${stableRisk.tier}/${stableRisk.decision}) blocked auto-merge: ${stableRisk.reasons.join('; ')}`;
+    const blocked = blockedImpact(stableImpact, reason);
+    return includeResult ? { impact: blocked, result: { status: 'blocked', reason } } : { impact: blocked };
   }
 
   const reviewedInput = landingInput({
