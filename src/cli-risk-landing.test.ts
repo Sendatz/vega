@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
-import { activateRiskFakeGh, ensureSharedRiskLandingGhShim } from './cli-landing.test.fixture.js';
+import { activateRiskFakeGh, ensureSharedRiskLandingGhShim, landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
@@ -93,7 +93,7 @@ async function reviewedTask(
   initCommittedGitRepo(repo, baseFiles, 'init');
 
   const env: NodeJS.ProcessEnv = {
-    ...fixtureEnv,
+    ...fixtureEnv, ...landingEnvironment(),
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
@@ -140,7 +140,16 @@ async function reviewedTask(
   );
 
   const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
-  return { run, ghCalls };
+  env.SVEGA_PR_HEAD_SHA = tryResolveLooseHeadSync(worktree) ?? git(worktree, 'rev-parse', 'HEAD');
+  const invoke = (...args: string[]) => runCliInProcess(['--cwd', worktree, '--home', home, ...args], { cwd: worktree, env });
+  const verify = async () => {
+    await succeed('task', 'check-merge', 'task-1');
+    const trust = await invoke('trust', 'approve');
+    assert.equal(trust.code, 0, trust.stderr);
+    const issued = await invoke('pr', 'verify-features', '--pr', '42', '--by', 'reviewer', '--json');
+    assert.equal(issued.code, 0, issued.stdout + issued.stderr);
+  };
+  return { run, ghCalls, verify, invoke };
 }
 
 const source = 'export const empty = null;\n';
@@ -148,10 +157,12 @@ const changedSource = 'export const empty = [];\n';
 const testSource = "import test from 'node:test';\ntest('search', () => {});\n";
 
 test('small change with a test is low risk and merges with --risk-auto', async (t) => {
-  const task = await reviewedTask(t, { 'search.js': source }, (worktree) => {
+  const overlay = JSON.stringify({ verify: landingFeature(['search.js', 'search.test.js'], 'search.test.js') });
+  const task = await reviewedTask(t, { '.svega.json': overlay, 'search.js': source }, (worktree) => {
     writeFiles(worktree, { 'search.js': changedSource, 'search.test.js': testSource });
   });
 
+  await task.verify();
   const preview = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
   assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
   const report = JSON.parse(preview.stdout);
@@ -267,6 +278,14 @@ test('protected paths match like the write guard and block --risk-auto', async (
   assert.equal(blocked.code, 1, `${blocked.stdout}\n${blocked.stderr}`);
   const report = JSON.parse(blocked.stdout);
   assert.equal(report.result.status, 'blocked');
+  for (const flag of ['--auto-merge', '--merge-queue', '--risk-auto']) {
+    for (const command of [['pr', 'merge', '--pr', '42'], ['work', 'land', 'task-1', '--merge']]) {
+      const result = await task.invoke(...command, flag, '--json');
+      assert.equal(result.code, 1, result.stdout + result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).risk, expected);
+      assert.match(JSON.parse(result.stdout).result.reason, /Risk policy \(high\/human-review\)/);
+    }
+  }
   assert.deepEqual(report.risk, expected);
   assert.deepEqual(task.ghCalls().filter((call) => call !== 'pr view'), []);
 });
@@ -312,12 +331,14 @@ test('merge --risk-auto blocks without invoking gh', async (t) => {
 
 test('a large pure rename counts no changed lines when diff.renames is disabled', async (t) => {
   const large = Array.from({ length: 151 }, (_, index) => `export const value${index} = ${index};\n`).join('');
-  const task = await reviewedTask(t, { 'large.js': large }, (worktree) => {
+  const overlay = JSON.stringify({ verify: landingFeature(['large.js', 'moved.js', 'search.test.js'], 'search.test.js') });
+  const task = await reviewedTask(t, { '.svega.json': overlay, 'large.js': large }, (worktree) => {
     git(worktree, 'config', 'diff.renames', 'false');
     git(worktree, 'mv', 'large.js', 'moved.js');
     writeFiles(worktree, { 'search.test.js': testSource });
   });
 
+  await task.verify();
   const preview = await task.run('task', 'check-merge', 'task-1', '--risk-auto', '--json');
   assert.equal(preview.code, 0, `${preview.stdout}\n${preview.stderr}`);
   const { risk } = JSON.parse(preview.stdout);
