@@ -7,7 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import type ts from 'typescript';
 import type {
-  CachePaths, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding, RejectedChange, VerdictAuthPolicy, VerdictRecord,
+  CachePaths, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding, PendingRuleApproval, RejectedChange,
+  VerdictAuthPolicy, VerdictRecord,
 } from '../types.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import {
@@ -1314,42 +1315,145 @@ export function hasRejectedTaskChange(
   return hasRejectedScopedChange(records, prRef, scope);
 }
 
+export function pendingRuleApprovalsPath(ledgerPath: string): string {
+  return join(dirname(ledgerPath), 'pending-rule-approvals.json');
+}
+
+type PendingApprovalFields = Omit<PendingRuleApproval, 'approvalDigest'>;
+
+function computePendingApprovalDigest({
+  prKey, ownerId, baseSha, headSha, treeSha, patchId, deltaFingerprint, gateLoosening, countersign,
+}: PendingApprovalFields): string {
+  return computeConfigHash({
+    version: 1, prKey, ownerId, baseSha, headSha, treeSha, patchId, deltaFingerprint, gateLoosening,
+    countersignDigest: countersign.receiptDigest,
+  });
+}
+
+function isPendingRuleApproval(value: unknown): value is PendingRuleApproval {
+  return isObject(value)
+    && [value.prKey, value.prRef, value.ownerId, value.baseSha, value.headSha, value.treeSha, value.patchId,
+      value.deltaFingerprint, value.approvalDigest].every(isString)
+    && Array.isArray(value.gateLoosening) && value.gateLoosening.length > 0 && value.gateLoosening.every(isFinding)
+    && isCountersign(value.countersign);
+}
+
+export async function loadPendingRuleApprovals(path: string): Promise<readonly PendingRuleApproval[]> {
+  const stored = await readJsonIfExists(path);
+  if (stored === undefined) return [];
+  if (!isObject(stored) || stored.version !== 1 || !Array.isArray(stored.approvals)) {
+    throw new Error(`Invalid pending rule approvals: ${path}`);
+  }
+  const { approvals } = stored;
+  if (!approvals.every(isPendingRuleApproval) || new Set(approvals.map(({ prKey }) => prKey)).size !== approvals.length) {
+    throw new Error(`Invalid pending rule approvals: ${path}`);
+  }
+  return approvals;
+}
+
+function writePendingRuleApprovals(path: string, approvals: readonly PendingRuleApproval[]): Promise<void> {
+  return writeJsonAtomic(path, { version: 1, approvals });
+}
+
+export async function savePendingRuleApproval(
+  ledgerPath: string,
+  approval: Omit<PendingApprovalFields, 'prKey' | 'countersign'> & { readonly countersign: CountersignInput },
+  authPolicy: VerdictAuthPolicy | undefined,
+): Promise<PendingRuleApproval> {
+  const { countersign } = approval;
+  if (approval.gateLoosening.length === 0) throw new Error('No gate loosening detected on the current change.');
+  if (countersign.signedBy.trim().length === 0 || countersign.signedBy.trim() === approval.ownerId.trim()) {
+    throw new Error('Approval must come from someone other than the author.');
+  }
+  if (countersign.verifierProofRef.trim().length === 0) throw new Error('Approval requires a verifier proof.');
+  if (!isAuthorized(countersign.signedBy, authPolicy?.authorizedRoots)) throw new Error('Approval requires an authorized Root.');
+  const bound: CountersignInput = {
+    ...countersign, patchId: approval.patchId, prRef: approval.prRef, baseSha: approval.baseSha,
+    headSha: approval.headSha, deltaFingerprint: approval.deltaFingerprint,
+  };
+  const sealed = sealReceipt(
+    { ...bound, signedAt: new Date().toISOString() }, computeCountersignReceiptDigest(bound), 'root', authPolicy,
+  );
+  const fields: PendingApprovalFields = { ...approval, prKey: verdictPrKey(approval.prRef), countersign: sealed };
+  const stored: PendingRuleApproval = { ...fields, approvalDigest: computePendingApprovalDigest(fields) };
+  const path = pendingRuleApprovalsPath(ledgerPath);
+  await withLedgerLock(ledgerPath, async () => {
+    const approvals = await loadPendingRuleApprovals(path);
+    await writePendingRuleApprovals(path, [...approvals.filter(({ prKey }) => prKey !== stored.prKey), stored]);
+  });
+  return stored;
+}
+
+function consumablePendingApproval(
+  approvals: readonly PendingRuleApproval[], record: VerdictInput, treeSha: string | undefined,
+): PendingRuleApproval {
+  const missing = 'Gate loosening requires a matching countersign from someone other than the author';
+  const entry = approvals.find(({ prKey }) => prKey === verdictPrKey(record.prRef));
+  if (entry === undefined) throw new Error(missing);
+  if (entry.approvalDigest !== computePendingApprovalDigest(entry)) {
+    throw new Error('Pending rule approval was modified. Run approve-rule-change --current again.');
+  }
+  if (treeSha === undefined || entry.ownerId.trim() !== record.ownerId.trim() || entry.baseSha !== record.baseSha
+    || entry.headSha !== record.headSha || entry.treeSha !== treeSha || entry.patchId !== record.patchId
+    || entry.deltaFingerprint !== record.deltaFingerprint || !isDeepStrictEqual(entry.gateLoosening, record.gateLoosening)) {
+    throw new Error('Pending rule approval does not match this change. Run approve-rule-change --current again.');
+  }
+  const approver = entry.countersign.signedBy.trim();
+  if (approver === record.ownerId.trim() || approver === record.verifierId.trim()) {
+    throw new Error('Rule-change approver must differ from the reviewer.');
+  }
+  return entry;
+}
+
 async function persistVerdict(
   ledgerPath: string, record: VerdictInput, authPolicy: VerdictAuthPolicy | undefined,
-  rejectionScope?: ScopedRejection,
+  rejectionScope?: ScopedRejection, options: { readonly treeSha?: string } = {},
 ): Promise<VerdictRecord> {
   if (Object.hasOwn(record, 'rejectionHistory')) throw new TypeError('rejectionHistory is derived and cannot be supplied.');
   if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);
   if (evidenceError !== undefined) throw new Error(evidenceError);
-  if (record.decision !== 'fail' && record.gateLoosening.length > 0 && record.countersign === undefined) {
-    throw new Error('Gate loosening requires a matching countersign from someone other than the author');
-  }
-  const countersign = record.countersign === undefined ? {} : { countersign: bindCountersign(record, record.countersign, authPolicy) };
+  const needsPendingApproval = record.decision !== 'fail' && record.gateLoosening.length > 0 && record.countersign === undefined;
+  const bound = record.countersign === undefined ? {} : { countersign: bindCountersign(record, record.countersign, authPolicy) };
+  const treeSha = options.treeSha ?? rejectionScope?.candidate.treeSha;
   return withLedgerLock(ledgerPath, async () => {
     const records = await loadVerdictLedger(ledgerPath);
     if (rejectionScope !== undefined && record.decision !== 'fail'
       && hasRejectedScopedChange(records, record.prRef, rejectionScope)) {
       throw new Error('This change was already rejected. Modify the change and run checks again.');
     }
+    const previous = records.find(({ prRef }) => prRef === record.prRef);
+    const pendingPath = pendingRuleApprovalsPath(ledgerPath);
+    const approvals = needsPendingApproval ? await loadPendingRuleApprovals(pendingPath) : [];
+    const pending = needsPendingApproval ? consumablePendingApproval(approvals, record, treeSha) : undefined;
+    const effective = pending !== undefined && previous === undefined && pending.countersign.prRef !== undefined
+      ? { ...record, prRef: pending.countersign.prRef } : record;
+    const countersign = pending === undefined ? bound : { countersign: bindCountersign(effective, pending.countersign, authPolicy) };
     const recordedAt = new Date().toISOString();
-    const policyExceptionError = exceptionError(record, authPolicy, recordedAt);
+    const policyExceptionError = exceptionError(effective, authPolicy, recordedAt);
     if (policyExceptionError !== undefined) throw new Error(policyExceptionError);
     const sealed = sealReceipt(
-      { ...record, ...countersign, recordedAt }, computeVerdictReceiptDigest(record), 'verifier', authPolicy,
+      { ...effective, ...countersign, recordedAt }, computeVerdictReceiptDigest(effective), 'verifier', authPolicy,
     );
-    const previous = records.find(({ prRef }) => prRef === record.prRef);
     const stored = retainRejectionHistory(retainVerificationAttempts(sealed, previous), previous, rejectionScope);
     await writeJsonAtomic(ledgerPath, [...records.filter((entry) => entry !== previous), stored]);
+    if (pending !== undefined) {
+      try {
+        await writePendingRuleApprovals(pendingPath, approvals.filter((entry) => entry !== pending));
+      } catch (error) {
+        await writeJsonAtomic(ledgerPath, records);
+        throw error;
+      }
+    }
     return stored;
   });
 }
 
 export async function recordVerdict(
-  ledgerPath: string, record: VerdictInput, authPolicy?: VerdictAuthPolicy,
+  ledgerPath: string, record: VerdictInput, authPolicy?: VerdictAuthPolicy, options?: { readonly treeSha?: string },
 ): Promise<VerdictRecord> {
-  return persistVerdict(ledgerPath, record, authPolicy);
+  return persistVerdict(ledgerPath, record, authPolicy, undefined, options);
 }
 
 function rejectedCandidate(

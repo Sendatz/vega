@@ -833,6 +833,20 @@ export interface CountersignRecord {
   readonly signature?: string;
 }
 
+export interface PendingRuleApproval {
+  readonly prKey: string;
+  readonly prRef: string;
+  readonly ownerId: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly treeSha: string;
+  readonly patchId: string;
+  readonly deltaFingerprint: string;
+  readonly gateLoosening: readonly GateLooseningFinding[];
+  readonly countersign: CountersignRecord;
+  readonly approvalDigest: string;
+}
+
 export interface ExecutionCostMetrics {
   readonly durationMs: number;
   readonly attempts: number;
