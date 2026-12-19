@@ -3,16 +3,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  base, digest, hash, head, merge, produceArtifact, runCiApprovalConsumer, scenarios, testedBase, workflowPath,
+  base, digest, hash, head, merge, produceArtifact, runCiApprovalConsumer, scenarios, testedBase, workflow,
 } from './ci-approval-workflow.test.fixture.js';
 
 test('only the trusted base producer runs with read-only contents and uploads its named record', () => {
-  const workflow = readFileSync(new URL(`../${workflowPath}`, import.meta.url), 'utf8');
-  const lines = workflow.split(/\r?\n/).filter(line => line.trim());
+  const lines = workflow('ci-approval').split(/\r?\n/).filter(line => line.trim());
   assert.deepEqual(lines, [
     'name: CI executable config approval producer',
     'on:',
     '  pull_request_target:',
+    '    branches: [main]',
     '    types: [opened, synchronize, reopened]',
     'permissions:',
     '  contents: read',
@@ -49,10 +49,10 @@ test('only the trusted base producer runs with read-only contents and uploads it
   ]);
 });
 
-test('CI and release remain independent of the producer during rollout', () => {
+test('only the producer uses pull_request_target and reads the approval variable directly', () => {
   for (const name of ['ci', 'release']) {
-    const caller = readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
-    assert.doesNotMatch(caller, /ci-approval|SVEGA_APPROVED_CONFIG_SHA256|needs:\s*approval/);
+    const caller = workflow(name);
+    assert.doesNotMatch(caller, /pull_request_target|vars\.SVEGA_APPROVED_CONFIG_SHA256|ci-approval-producer/);
     assert.match(caller, /run: npm run check/);
   }
 });
