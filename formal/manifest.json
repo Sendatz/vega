@@ -61,6 +61,19 @@
         "src/runners/feature-step.ts"
       ],
       "syncedCommitSha": "f29f0b1df460a525f8ad615d75d9cc6c71abd5d3"
+    },
+    {
+      "id": "dispatch",
+      "file": "dispatch.qnt",
+      "main": "Dispatch",
+      "invariant": "dispatchSafe",
+      "witnessTest": "takeoverWitnessTest",
+      "bounds": "10",
+      "coveredFiles": [
+        "src/core/dispatch-state.ts",
+        "src/core/dispatch-store.ts"
+      ],
+      "syncedCommitSha": "401bdcac72e2e061a51b2e819c8a734b9e45d1b9"
     }
   ]
 }
