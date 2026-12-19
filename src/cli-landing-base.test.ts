@@ -143,7 +143,7 @@ interface BaseReviewedTemplate {
   readonly relWorktree: string;
 }
 
-const baseReviewedTemplates = new Map<boolean, Promise<BaseReviewedTemplate>>();
+const baseReviewedTemplates = new Map<string, Promise<BaseReviewedTemplate>>();
 process.on('exit', () => {
   for (const pending of baseReviewedTemplates.values()) {
     void pending.then((tpl) => {
@@ -219,7 +219,7 @@ function cloneBaseTemplateRoot(tpl: BaseReviewedTemplate, root: string): string 
   return join(root, relWt);
 }
 
-async function buildBaseReviewedTemplate(cacheRoot: string, overlap: boolean): Promise<BaseReviewedTemplate> {
+async function buildBaseReviewedTemplate(cacheRoot: string, overlap: boolean, pinBase: boolean): Promise<BaseReviewedTemplate> {
   const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-landing-base-tpl-')));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
@@ -250,7 +250,7 @@ async function buildBaseReviewedTemplate(cacheRoot: string, overlap: boolean): P
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
     return result;
   };
-  const added = await succeed('task', 'add', 'Change value', '--change', '--owner', 'implementer');
+  const added = await succeed('task', 'add', 'Change value', '--change', '--owner', 'implementer', ...(pinBase ? ['--base', b0] : []));
   const worktree = /^Worktree {2}(.+)$/m.exec(added.stdout)?.[1];
   assert.ok(worktree, added.stdout);
   const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
@@ -282,13 +282,14 @@ fi`;
   return { root, b0, branch, relWorktree: relative(root, worktree) };
 }
 
-async function reviewedTask(t: test.TestContext, overlap = false) {
+async function reviewedTask(t: test.TestContext, overlap = false, pinBase = false) {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
-  let pending = baseReviewedTemplates.get(overlap);
+  const templateKey = `${overlap}:${pinBase}`;
+  let pending = baseReviewedTemplates.get(templateKey);
   if (pending === undefined) {
-    pending = buildBaseReviewedTemplate(cacheRoot, overlap);
-    baseReviewedTemplates.set(overlap, pending);
+    pending = buildBaseReviewedTemplate(cacheRoot, overlap, pinBase);
+    baseReviewedTemplates.set(templateKey, pending);
   }
   const tpl = await pending;
   const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-landing-base-')));
@@ -433,4 +434,39 @@ test('a branch that did not take the newer trunk keeps the registered base', asy
   task.commit({ 'lib.mjs': lib(2, 'export const VALUE_SCALE = 1;\n') }, 'follow-up without updating');
   const checks = await task.succeed('task', 'run-checks', 'task-1');
   assert.match(checks.stdout, new RegExp(`Base: ${task.b0}`));
+});
+
+test('a fixed review base mismatch explains the checked and landing bases', async (t) => {
+  for (const followUp of [false, true]) {
+    const task = await reviewedTask(t, false, true);
+    const landingBaseSha = task.trunkCommit({ 'caller.mjs': caller("export const tripled = () => value() * 3;\n") });
+    const first = await task.run('task', 'check-merge', 'task-1', '--trunk', 'origin/main', '--json');
+    assert.equal(JSON.parse(first.stdout).impact.action, 'check-merge-result');
+    task.update('merge');
+    if (followUp) task.commit({ 'lib.mjs': lib(2, 'export const VALUE_SCALE = 1;\n') }, 'adapt after combined check');
+    await task.succeed('task', 'status');
+    await task.rereview();
+
+    for (const action of ['check-merge', 'merge']) {
+      const args = ['task', action, 'task-1', '--trunk', 'origin/main'];
+      const jsonResult = await task.run(...args, '--json');
+      const report = JSON.parse(jsonResult.stdout);
+      const textResult = await task.run(...args);
+      assert.equal(jsonResult.code, 1, jsonResult.stdout);
+      assert.equal(textResult.code, 1, textResult.stdout);
+      assert.equal(report.impact.action, 'blocked-no-verdict');
+      assert.equal(report.item.gate.baseSha, task.b0);
+      assert.equal(report.item.binding.baseRef, task.b0);
+      assert.deepEqual(report.baseMismatch, {
+        kind: 'pinned-base-mismatch',
+        checkedBaseSha: task.b0,
+        landingBaseSha,
+        recovery: report.baseMismatch.recovery,
+      });
+      assert.ok(report.baseMismatch.recovery.length > 20);
+      assert.ok(textResult.stdout.includes(task.b0));
+      assert.ok(textResult.stdout.includes(landingBaseSha));
+      assert.ok(textResult.stdout.includes(report.baseMismatch.recovery));
+    }
+  }
 });

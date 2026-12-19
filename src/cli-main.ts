@@ -5289,6 +5289,29 @@ async function assessWorkLanding(
   return { patch, impact, riskVerdict: manualOnly };
 }
 
+function diagnosePinnedBaseMismatch(
+  item: Extract<WorkItem, { stage: 'review-passed' }>,
+  patch: { readonly baseSha: string; readonly headSha: string },
+  impact: Awaited<ReturnType<typeof evaluateTrunkImpact>>,
+  mode: 'full' | 'stack',
+) {
+  const checkedBaseSha = item.gate.baseSha;
+  const landingBaseSha = patch.baseSha;
+  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+  const matchesCheckedBase = (value: string) => value.toLowerCase() === checkedBaseSha.toLowerCase();
+  if (mode !== 'full' || impact.action !== 'blocked-no-verdict'
+    || patch.headSha !== item.gate.headSha
+    || !matchesCheckedBase(item.binding.baseRef) || !matchesCheckedBase(item.binding.baseSha)
+    || !fullSha.test(checkedBaseSha) || !fullSha.test(landingBaseSha)
+    || checkedBaseSha.length !== landingBaseSha.length || matchesCheckedBase(landingBaseSha)) return undefined;
+  return {
+    kind: 'pinned-base-mismatch' as const,
+    checkedBaseSha,
+    landingBaseSha,
+    recovery: 'Start fresh work against the current trunk, rerun checks, and obtain an independent review before merging.',
+  };
+}
+
 async function workLand(
   args: Invocation,
   state: Awaited<ReturnType<typeof workState>>,
@@ -5359,6 +5382,9 @@ async function workLand(
   }
 
   const { patch, impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
+  const baseMismatch = diagnosePinnedBaseMismatch(item, patch, impact, mode);
+  const baseMismatchText = baseMismatch === undefined ? ''
+    : `\nPinned review base mismatch:\n- Checked base: ${baseMismatch.checkedBaseSha}\n- Landing base: ${baseMismatch.landingBaseSha}\n- Recovery: ${baseMismatch.recovery}`;
 
   if (!doMerge) {
     const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
@@ -5374,7 +5400,9 @@ async function workLand(
         return 1;
       }
     }
-    const nextLine = riskBlocked
+    const nextLine = baseMismatch !== undefined
+      ? baseMismatch.recovery
+      : riskBlocked
       ? `request human review of PR #${prNumber} before merging ${displayId}`
       : mode === 'stack' && impact.action === 'merge'
         ? `merge the parent PR, then run svega task check-merge ${displayId}`
@@ -5383,8 +5411,8 @@ async function workLand(
           : (next.command ?? next.action);
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
     const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
-    args.print({ item, prNumber, impact, risk: riskVerdict, next: nextLine },
-      `${header}${formatLandingReportText(impact)}\n${riskLine}\nnext: ${nextLine}`);
+    args.print({ item, prNumber, impact, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), next: nextLine },
+      `${header}${formatLandingReportText(impact)}${baseMismatchText}\n${riskLine}\nnext: ${nextLine}`);
     return impact.action === 'merge' && !riskBlocked ? 0 : 1;
   }
 
@@ -5479,8 +5507,9 @@ async function workLand(
     return 0;
   }
 
-  const nextLine = 'svega task status';
-  args.print({ item, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+  const nextLine = baseMismatch?.recovery ?? 'svega task status';
+  args.print({ item, impact, result, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), next: nextLine },
+    `${formatLandingReportText(impact, result)}${baseMismatchText}\nnext: ${nextLine}`);
   return 1;
 }
 
