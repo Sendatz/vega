@@ -1,0 +1,216 @@
+.time-controls,
+.time-window,
+.time-refresh,
+.time-title,
+.time-duration,
+.time-dates label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.time-controls {
+  position: relative;
+  font-size: var(--type-body);
+  min-width: 0;
+}
+.time-window,
+.time-refresh {
+  gap: 0;
+  background: var(--paper);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  color: var(--ink-control);
+}
+.time-window {
+  min-width: 0;
+}
+.time-controls button,
+.time-controls select,
+.time-controls input {
+  height: 34px;
+  min-width: 34px;
+  font-size: inherit;
+  padding-inline: 10px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.time-controls button:enabled:hover,
+.time-controls select:enabled:hover {
+  box-shadow: inset 0 0 0 100vmax var(--state-hover);
+}
+.time-controls button:enabled:active {
+  box-shadow: inset 0 0 0 100vmax var(--state-pressed);
+}
+.time-controls button[aria-expanded="true"] {
+  color: var(--accent-ink);
+  background: var(--tint);
+}
+.time-controls button:focus-visible,
+.time-controls select:focus-visible {
+  position: relative;
+  z-index: var(--z-sticky);
+}
+.time-window > button:not(:first-child),
+.time-refresh select {
+  border: 0;
+  border-left: 1px solid var(--border-subtle);
+  border-radius: 0 7px 7px 0;
+}
+.time-window > button:first-child { border-radius: 7px 0 0 7px; }
+.time-refresh > button { border-radius: 7px 0 0 7px; }
+.time-refresh select { padding-right: 28px; background-color: transparent; }
+.time-window > button.time-trigger {
+  min-width: 0;
+  color: var(--ink);
+  font-weight: var(--weight-medium);
+  border-radius: 0;
+}
+.time-trigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.time-picker {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: var(--z-popover);
+  width: min(360px, 100vw - 24px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - var(--top-bar-h, 56px) - 72px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--radius-md);
+  padding: 14px 16px 16px;
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-popover);
+  background: var(--surface-raised);
+  color: var(--ink);
+}
+.time-title h2 {
+  font-size: var(--type-headline);
+}
+.time-title p,
+.time-title button {
+  color: var(--muted);
+}
+.time-title button {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: var(--radius-sm);
+}
+.time-title button:hover { background: var(--state-hover); }
+.time-title button {
+  margin-left: auto;
+  margin-right: -6px;
+}
+.time-presets {
+  margin: 10px 0;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.time-picker input,
+.time-picker select,
+.time-picker button[type="submit"],
+.time-presets button {
+  border: 1px solid var(--border-control);
+}
+.time-picker input,
+.time-picker select,
+.time-presets button {
+  background-color: var(--paper);
+}
+.time-duration button[type="submit"] {
+  border-color: var(--accent-border);
+}
+.time-presets button {
+  min-height: 34px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-control);
+}
+.time-presets button[aria-pressed="true"],
+.time-duration button {
+  border: 1.5px solid var(--accent);
+  color: var(--accent-ink);
+  background: var(--tint);
+  font-weight: 600;
+}
+.time-picker input,
+.time-picker select,
+.time-picker button[type="submit"] {
+  height: 36px;
+  border-radius: var(--radius-sm);
+  padding-inline: 10px;
+}
+.time-duration input,
+.time-dates input {
+  flex: 1;
+}
+.time-duration button {
+  padding-inline: 14px;
+}
+.time-dates {
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+.time-dates label {
+  gap: 16px;
+}
+.time-dates button[type="submit"] {
+  font-weight: 600;
+  background: var(--violet);
+  color: var(--on-accent);
+  border: none;
+}
+.time-dates button[type="submit"]:hover {
+  background: var(--accent-hover);
+  color: var(--on-accent);
+}
+.time-picker [role="alert"] {
+  color: var(--status-negative);
+  margin-top: 10px;
+}
+.time-short {
+  display: none;
+  font-size: var(--type-caption);
+  line-height: 1.25;
+}
+@media (max-width: 880px) {
+  .time-trigger .time-full {
+    display: none;
+  }
+  .time-trigger .time-short {
+    display: block;
+  }
+}
+@media (max-width: 710px) {
+  .time-controls {
+    width: 100%;
+    gap: 6px;
+  }
+  .time-window,
+  .time-trigger {
+    flex: 1;
+  }
+  .time-picker {
+    width: min(360px, calc(100vw - 24px));
+  }
+}
+@media (max-width: 420px) {
+  .time-controls button,
+  .time-controls select {
+    padding-inline: 5px;
+  }
+  .time-trigger {
+    gap: 3px;
+  }
+  .time-trigger > svg:first-child {
+    display: none;
+  }
+  .time-picker {
+    padding: 12px;
+  }
+}

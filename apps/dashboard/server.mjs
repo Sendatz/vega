@@ -1,0 +1,868 @@
+import { createConversations, isConversationRoute, serveConversations } from "./conversations.mjs";
+import { conversationBodyLimit } from "./conversation.mjs";
+import { chatContext, chatMetrics, chatRange, chatTaskIds, validChat } from "./chat.mjs";
+import { taskAskContext, validTaskAsk } from "./task-ask.mjs";
+import { createAI, routeForOperation, validReviewTranslation } from "./ai.mjs";
+import { statusSeries } from "./status.mjs";
+import { createPullRequestReader } from "./pr.mjs";
+import { ciTimings, createTimingReader } from "./timings.mjs";
+import { parseRange } from "./time-range.mjs";
+import { translateTasks, fillTranslations } from "./translate.mjs";
+import { health } from "./health.mjs";
+import { buildPrometheusMetrics, prometheusContentType, renderPrometheusMetrics } from "./prometheus.mjs";
+
+import { existsSync } from "node:fs";
+import { classify } from "./intent.mjs";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
+import { selectEvidence } from "./explore.mjs";
+import { enrichRows, flowItems, seriesSources } from "./series-v2.mjs";
+import { indexEvidence, overview, ask } from "./metrics.mjs";
+import { serveV2, serveV2Write, isV2Write } from "./api-v2.mjs";
+import { evidenceStamp, liveEvents } from "./live-events.mjs";
+import { fileStamp, readJsonFile } from "./json-store.mjs";
+import { createRepoSettings } from "./repo-settings.mjs";
+import { createAnnotations } from "./annotations.mjs";
+import { cachePath as translationCachePath } from "./translate.mjs";
+
+const run = promisify(execFile);
+const host = "127.0.0.1";
+const recentWindowLimit = 8;
+const githubLimit = 1000;
+const DAY = 86400000;
+const buildCacheLimit = 6;
+const assets = existsSync(new URL("./dist/index.html", import.meta.url))
+  ? "dist"
+  : "public";
+const files = new Map([
+  ["/NOTICE.txt", ["NOTICE.txt", "text/plain"]],
+  ["/", ["index.html", "text/html"]],
+  ["/theme.js", ["theme.js", "text/javascript"]],
+  ["/app.js", ["app.js", "text/javascript"]],
+  ["/style.css", ["style.css", "text/css"]],
+]);
+
+export function reconcileClosed(items, closed) {
+  const states = new Map((closed ?? []).map((pr) => [pr.number, pr]));
+  return items.map((item) => {
+    const pr = states.get(item.prNumber ?? item.pr);
+    if (pr?.mergedAt && !item.landing)
+      return {
+        ...item,
+        stage: "merged",
+        landing: {
+          mergedAt: pr.mergedAt,
+          prNumber: pr.number,
+          mergeCommitSha: pr.mergeCommit?.oid,
+        },
+      };
+    const at = pr?.closedAt;
+    if (
+      !at ||
+      item.landing ||
+      item.stage === "merged" ||
+      item.stage === "stopped" ||
+      Date.parse(at) < Date.parse(item.updatedAt)
+    )
+      return item;
+    return {
+      ...item,
+      stage: "stopped",
+      updatedAt: at,
+      history: [
+        ...(item.history ?? []),
+        { at, to: "stopped", cause: "PR closed without merge" },
+      ],
+    };
+  });
+}
+
+function reviewNote(item, event) {
+  if (event.cause !== "verdict" || !["in-progress", "stopped"].includes(event.to)) return;
+  const source = event.noteOriginal || (event.to === "stopped" ? item.stop?.note : null) || event.note;
+  if (typeof source === "string" && source.trim() && source.trim() !== "retry-limit-reached") return source;
+}
+
+export async function collector(cwd, env = process.env) {
+  async function command(bin, args) {
+    const result = await run(bin, args, {
+      cwd,
+      timeout: 25000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: { ...env, GH_PROMPT_DISABLED: "1", GIT_OPTIONAL_LOCKS: "0" },
+    });
+    return result.stdout.trim();
+  }
+  const [common, checkout] = await Promise.all([
+    command("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+    command("git", ["rev-parse", "--show-toplevel"]),
+  ]);
+  const key = createHash("sha256")
+    .update(resolve(common))
+    .digest("hex")
+    .slice(0, 12);
+  const root =
+    env.SVEGA_CACHE_DIR ||
+    join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "svega");
+  const remote = await command("git", ["remote", "get-url", "origin"]).catch(
+    () => "",
+  );
+  const github =
+    /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(
+      remote,
+    )?.[1];
+  const repo = github ?? basename(resolve(cwd));
+  let translating = false;
+  let retryAt = 0;
+  const recentWindows = new Map();
+  const refreshing = new Map();
+  const local = { prs: null, runs: null, warnings: [], syncedAt: null };
+  const repoRoot = join(root, "repos", key);
+  const repoSettings = createRepoSettings({ root: repoRoot });
+  let syncRevision = 0;
+  let ciSource = "CI\nmain";
+  const refreshMs = (seconds) => Math.min(60, Math.max(15, seconds || 60)) * 1000;
+  const prometheusRefreshMs = 300000;
+  const windowDate = (t) =>
+    new Date(Math.max(-8640000000000000, t)).toISOString().slice(0, 10);
+  function githubWindow(from, to) {
+    const lo = windowDate(from - (to - from));
+    const hi = windowDate(to);
+    return { lo, hi, key: lo + ".." + hi };
+  }
+
+  function refresh(window, ci, force) {
+    const { key } = window;
+    if (!force && refreshing.has(key)) return refreshing.get(key);
+    const pending = sync(key, ci).then((fetched) => {
+      if (refreshing.get(key) === pending) {
+        refreshing.delete(key);
+        recentWindows.delete(key);
+        recentWindows.set(key, { ...window, fetched, at: Date.now() });
+        syncRevision++;
+        if (recentWindows.size > recentWindowLimit)
+          recentWindows.delete(recentWindows.keys().next().value);
+      }
+      return fetched;
+    });
+    refreshing.set(key, pending);
+    return pending;
+  }
+
+  async function snapshot({ from, to, now, interval, force, taskAsk, settings, v2, timings }) {
+    if (!github || env.VEGA_OFFLINE === "1") return local;
+    const ci = { workflowName: settings.ciWorkflowName, branch: settings.ciBranch };
+    const source = ci.workflowName + "\n" + ci.branch;
+    if (source !== ciSource) {
+      ciSource = source;
+      recentWindows.clear();
+      refreshing.clear();
+    }
+    const requested = githubWindow(from, to);
+    if (force) return refresh(requested, ci, true);
+    const windows = [...recentWindows.values()].reverse();
+    const cover = windows.find((entry) =>
+      entry.key === requested.key ||
+      (!entry.fetched.truncated && entry.lo <= requested.lo && entry.hi >= requested.hi)
+    );
+    if (taskAsk) return cover?.fetched ?? local;
+    if (cover && now - cover.at < interval) return cover.fetched;
+    const fallback = cover ?? windows.find((entry) =>
+      !entry.fetched.truncated && entry.lo <= requested.hi && entry.hi >= requested.lo
+    );
+    const window = requested.hi !== windowDate(now) || windows.some((entry) => entry.fetched.truncated)
+      ? requested
+      : githubWindow(Math.min(from, to - 30 * DAY), to);
+    const pending = refresh(window, ci, false);
+    if (timings && cover?.fetched.runs == null) return pending;
+    if (fallback) return fallback.fetched;
+    return env.VEGA_SWR === "1" || (v2 && windows.length) ? local : pending;
+  }
+
+  async function sync(window, ci) {
+    await nextTurn();
+    const warnings = [];
+    let truncated = false;
+    async function fetchRows(args, label) {
+      try {
+        const rows = JSON.parse(
+          await command("gh", [...args, "--repo", repo, "--limit", String(githubLimit)]),
+        );
+        if (!Array.isArray(rows)) throw new Error();
+        if (rows.length >= githubLimit) {
+          truncated = true;
+          warnings.push(
+            label +
+              " は取得上限の1,000件に達しました。長期間の集計は参考値です。",
+          );
+        }
+        return rows;
+      } catch {
+        warnings.push(
+          label + " を取得できません。gh の認証・接続を確認してください。",
+        );
+        return null;
+      }
+    }
+    const [prs, runRows, closed] = await Promise.all([
+      fetchRows(
+        [
+          "pr",
+          "list",
+          "--state",
+          "merged",
+          "--search",
+          "merged:" + window + " sort:updated-desc",
+          "--json",
+          "number,title,createdAt,mergedAt,mergeCommit",
+        ],
+        "GitHub PR",
+      ),
+      fetchRows(
+        [
+          "run",
+          "list",
+          "--branch",
+          ci.branch,
+          "--event",
+          "push",
+          "--created",
+          window,
+          "--json",
+          "workflowName,headSha,conclusion,status,createdAt,updatedAt,startedAt,databaseId,attempt",
+        ],
+        "GitHub CI",
+      ),
+      fetchRows(
+        [
+          "pr",
+          "list",
+          "--state",
+          "all",
+          "--json",
+          "number,state,baseRefName,headRefName,isCrossRepository,closedAt,createdAt,mergedAt,mergeCommit",
+        ],
+        "GitHub 最新のPR状態",
+      ),
+    ]);
+    return {
+      closed,
+      prs,
+      runs: runRows?.filter((r) => r.workflowName === ci.workflowName) ?? null,
+      warnings,
+      truncated,
+      truncatedFeeds: {
+        prs: Array.isArray(prs) && prs.length >= githubLimit,
+        runs: Array.isArray(runRows) && runRows.length >= githubLimit,
+        closed: Array.isArray(closed) && closed.length >= githubLimit,
+      },
+      syncedAt: new Date().toISOString(),
+    };
+  }
+  const workPath = join(root, "repos", key, "evidence", "work.json");
+  const logPath = join(root, "economics", key + ".jsonl");
+  const verdictsPath = join(root, "repos", key, "evidence", "verdicts.json");
+  const readTimings = createTimingReader(root, checkout, workPath, join(repoRoot, "evidence", "test-timings.jsonl"));
+  const evidenceStamps = () => Promise.all([workPath, logPath, verdictsPath].map(evidenceStamp));
+
+  async function prepare({ days, range, refreshSeconds, force, taskAsk, settings, v2 }) {
+    const now = Date.now();
+    const { from, to } = range ?? { from: now - days * DAY, to: now };
+    const fetched = await snapshot({
+      from, to, now, interval: refreshMs(refreshSeconds), force, taskAsk, v2,
+      settings: settings ?? await repoSettings.get(),
+    });
+    const [stamps, translations] = await Promise.all([evidenceStamps(), fileStamp(translationCachePath(root))]);
+    const stamp = [...stamps, translations].join("|") + "|" + (fetched.syncedAt ?? "-");
+    return { now, from, to, fetched, stamp };
+  }
+
+  async function readDataset(fetched) {
+    const { prs, runs, closed, warnings: notes, syncedAt, truncatedFeeds } = fetched;
+    const warnings = [...notes];
+    if (!prs) warnings.push("マージ数はローカルの記録のみです。");
+    const [work, log, verdicts] = await Promise.all([
+      readFile(workPath, "utf8").catch(() => null),
+      readFile(logPath, "utf8").catch(() => null),
+      readJsonFile(verdictsPath),
+    ]);
+    let items;
+    try {
+      items = JSON.parse(work)?.items;
+    } catch {}
+    const tasksAvailable = Array.isArray(items);
+    if (!tasksAvailable) {
+      warnings.push("タスク記録を読み込めません。");
+      items = [];
+    }
+    const harnessModelLabels = new Map([
+      ["codex", "Codex（モデル不明）"],
+      ["devin", "Devin（モデル不明）"],
+      ["claude", "Claude（モデル不明）"],
+      ["gemini", "Gemini（モデル不明）"],
+      ["cursor", "Cursor（モデル不明）"],
+      ["opencode", "OpenCode（モデル不明）"],
+      ["build", "Build（モデル不明）"],
+      ["windsurf", "Windsurf（モデル不明）"],
+      ["t3", "T3（モデル不明）"],
+    ]);
+    const normalizeModelTag = (model, fallback) => {
+      if (typeof model !== "string" || !model.trim()) return fallback;
+      const tag = model.trim().toLowerCase().replace(/\s+/g, "");
+      if (tag === "none" || tag === "unknown") return "モデル未記録";
+      return harnessModelLabels.get(tag) ?? model;
+    };
+    const samples = [];
+    let invalid = 0;
+    for (const line of (log ?? "").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const record = JSON.parse(line);
+        if (
+          typeof record?.passed === "boolean" &&
+          Number.isFinite(Date.parse(record.timestamp))
+        ) {
+          const model = normalizeModelTag(record.model, record.model);
+          samples.push(model === record.model ? record : { ...record, model });
+        } else invalid++;
+      } catch {
+        invalid++;
+      }
+    }
+    if (!samples.length || invalid)
+      warnings.push(
+        "レビュー記録が不足しています。読み取れた判定のみを集計します。",
+      );
+    const prDates = new Map(
+      [...(closed ?? []), ...(prs ?? [])].map((p) => [p.number, p.createdAt]),
+    );
+    const reviewNotes = items.flatMap((item) =>
+      (item.history ?? []).flatMap((event, index) => {
+        const source = reviewNote(item, event);
+        return source ? [{ id: `review:${item.id}:${event.at}:${index}`, note: source }]
+          : [];
+      }),
+    );
+    const translations = await translateTasks([...items, ...reviewNotes], root).catch(() => {
+      warnings.push("翻訳を読み込めません。原文を表示します。");
+      return new Map();
+    });
+    const missing = [
+      ...items.flatMap((item) => {
+        const entry = translations.get(item.id);
+        return (item.title?.trim() && !entry?.titleJa) ||
+          (item.contract?.trim() && !entry?.descriptionJa)
+          ? [item]
+          : [];
+      }),
+      ...reviewNotes.filter(({ id }) => !translations.get(id)?.noteJa),
+    ];
+    const normalizedItems = reconcileClosed(items, closed).map((item) => {
+      const model = normalizeModelTag(item.model, "モデル未記録");
+      return model === item.model ? item : { ...item, model };
+    });
+    const records = normalizedItems.map((item) => ({
+      ...item,
+      history: (item.history ?? []).map((event, index) => {
+        const source = reviewNote(item, event);
+        const noteJa = translations.get(`review:${item.id}:${event.at}:${index}`)?.noteJa;
+        return {
+          ...event,
+          ...(noteJa ? { noteJa } : {}),
+          ...(source && source !== event.note ? { noteOriginal: source } : {}),
+        };
+      }),
+      prCreatedAt: prDates.get(
+        item.landing?.prNumber ?? item.prNumber ?? item.pr,
+      ),
+      ...translations.get(item.id),
+    }));
+    const index = indexEvidence(records, samples, prs, runs, closed);
+    return {
+      records, samples, prs, runs, syncedAt, warnings, missing, index, views: new Map(),
+      enriched: { rows: enrichRows(index.rows, records, index.recordById), attempts: index.attempts },
+      sources: seriesSources(records, samples, prs, runs, index),
+      lifecycles: flowItems(records),
+      verdicts: async () => Array.isArray(verdicts) ? verdicts : null,
+      availability: {
+        tasks: tasksAvailable,
+        reviews: typeof log === "string",
+        github: Array.isArray(prs) && Array.isArray(runs) &&
+          truncatedFeeds?.prs !== true && truncatedFeeds?.runs !== true,
+      },
+    };
+  }
+
+  let dataset;
+  async function loadDataset({ fetched, stamp, now }, taskAsk = false) {
+    if (dataset?.stamp !== stamp) {
+      const pending = readDataset(fetched);
+      dataset = { stamp, pending };
+      pending.catch(() => {
+        if (dataset?.pending === pending) dataset = undefined;
+      });
+    }
+    const data = await dataset.pending;
+    if (!taskAsk && process.platform === "darwin" && env.VEGA_TRANSLATE !== "0") {
+      const { missing } = data;
+      if (missing.length && !translating && now >= retryAt) {
+        translating = true;
+        void fillTranslations(missing.slice(-16), root)
+          .then(() => {
+            retryAt = 0;
+          })
+          .catch(() => {
+            retryAt = Date.now() + 300000;
+          })
+          .finally(() => {
+            translating = false;
+          });
+      }
+    }
+    return data;
+  }
+
+  const collect = async (days, range, refreshSeconds = 60, force = false, taskAsk = false, chat) => {
+    const prepared = await prepare({ days, range, refreshSeconds, force, taskAsk: taskAsk || chat?.engine === "metrics" });
+    const { now, from, to } = prepared;
+    const { records, runs, prs, syncedAt, index, warnings, missing } = await loadDataset(prepared, taskAsk || Boolean(chat));
+    if (taskAsk) return { explore: selectEvidence(index, from, to, now) };
+    const snapshot = overview({
+      repo, now: to, observedAt: now, range: { from, to }, days, items: records, runs, index,
+      warnings: missing.length && now < retryAt
+        ? [...warnings, "一部のタスクを翻訳できません。macOS の翻訳言語と Swift を確認してください。"]
+        : warnings,
+    });
+    return {
+      ...snapshot,
+      ...(chat ? { chatTasks: chatTaskIds(chat).flatMap((id) => {
+        const row = snapshot.explore.rows.find((item) => item.id === id) ??
+          index.rows.find((item) => item.id === id);
+        return row ? [{ ...row, inWindow: Date.parse(row.mergedAt) >= from && Date.parse(row.mergedAt) < to }] : [];
+      }) } : {}),
+      statusSeries: statusSeries(records, snapshot.series),
+      health: health({ ...snapshot.explore, ci: snapshot.ci, from, to }),
+      syncedAt,
+      source: prs ? "github" : "local",
+    };
+  };
+  collect.v2 = async (range, refreshSeconds = 60, force = false, { relative = false, settings, timings = false } = {}) => {
+    if (timings) {
+      settings ??= await repoSettings.get();
+      const [fetched, localTimings] = await Promise.all([
+        snapshot({ ...range, now: Date.now(), interval: refreshMs(refreshSeconds), force, settings, v2: true, timings }),
+        readTimings(),
+      ]);
+      return {
+        stamp: localTimings.stamp + "|" + (fetched.syncedAt ?? "-"),
+        async load() {
+          const { samples, warnings } = await localTimings.load();
+          const ci = ciTimings(fetched.runs);
+          if (fetched.runs === null) warnings.push("GitHub Actions の計測データを取得できませんでした。");
+          if (fetched.truncatedFeeds?.runs) warnings.push("GitHub Actions の取得上限（1,000 件）に達したため、集計に含まれない実行があります。");
+          return { timingSamples: [...samples, ...ci], timingWarnings: warnings };
+        },
+      };
+    }
+    const prepared = await prepare({ range, refreshSeconds, force, settings, v2: true });
+    const id = relative
+      ? "relative|" + Math.floor(range.to / 60_000) + "|" + (range.to - range.from)
+      : range.from + "|" + range.to;
+    return {
+      stamp: prepared.stamp,
+      repo,
+      syncedAt: prepared.fetched.syncedAt,
+      warnings: [...prepared.fetched.warnings],
+      async load() {
+        const data = await loadDataset(prepared);
+        const { views, records, samples, prs, runs, sources, lifecycles, verdicts, index } = data;
+        if (!views.has(id)) {
+          let selection;
+          const evidence = () => selection ??= selectEvidence(data.enriched, range.from, range.to, prepared.now);
+          views.set(id, {
+            records, samples, prs, runs, sources, lifecycles, verdicts,
+            recordById: index.recordById,
+            now: prepared.now,
+            get rows() { return evidence().rows; },
+            get enrichedRows() { return this.rows; },
+            get attempts() { return evidence().attempts; },
+          });
+          if (views.size > buildCacheLimit) views.delete(views.keys().next().value);
+        }
+        return views.get(id);
+      },
+    };
+  };
+  async function refreshPrometheusCache() {
+    const now = Date.now();
+    const settings = await repoSettings.get();
+    await snapshot({
+      from: now - 30 * DAY,
+      to: now,
+      now,
+      interval: 0,
+      force: false,
+      taskAsk: false,
+      settings,
+      v2: true,
+    });
+  }
+  if (github && env.VEGA_OFFLINE !== "1" && env.VEGA_PROMETHEUS === "1") {
+    void refreshPrometheusCache().catch(() => {});
+    const timer = setInterval(() => {
+      void refreshPrometheusCache().catch(() => {});
+    }, prometheusRefreshMs);
+    timer.unref();
+  }
+
+  collect.liveStamp = async () => [...await evidenceStamps(), syncRevision].join("|");
+
+  collect.prometheus = async () => {
+    const now = Date.now();
+    const oldest = windowDate(now - 30 * DAY);
+    const today = windowDate(now);
+    const cached = [...recentWindows.values()].reverse().find((entry) =>
+      entry.fetched && entry.lo <= oldest && entry.hi >= today && now - entry.at < 2 * prometheusRefreshMs
+    )?.fetched ?? local;
+    const [stamps, translations] = await Promise.all([evidenceStamps(), fileStamp(translationCachePath(root))]);
+    const stamp = [...stamps, translations].join("|") + "|" + (cached.syncedAt ?? "-");
+    const [data, timingHandle] = await Promise.all([
+      loadDataset({ fetched: cached, stamp, now }, true), readTimings(),
+    ]);
+    const timings = await timingHandle.load();
+    return {
+      now,
+      records: data.records,
+      samples: data.samples,
+      prs: data.prs,
+      runs: data.runs,
+      timingSamples: [...timings.samples, ...ciTimings(cached.runs)],
+      index: data.index,
+      rows: data.enriched.rows,
+      sources: data.sources,
+      staleMinutes: (await repoSettings.get()).staleMinutes,
+      availability: data.availability,
+      truncatedFeeds: {
+        prs: cached.truncatedFeeds?.prs === true,
+        runs: cached.truncatedFeeds?.runs === true,
+      },
+      githubSyncedAt: cached.syncedAt ?? null,
+    };
+  };
+  collect.repoSettings = repoSettings;
+  collect.conversations = createConversations({ root: repoRoot });
+  collect.annotations = createAnnotations({ root: repoRoot });
+  collect.ai = createAI({ root: join(root, "repos", key), env });
+  collect.pr = createPullRequestReader({
+    root,
+    repo,
+    command,
+    offline: !github || env.VEGA_OFFLINE === "1",
+  });
+  return collect;
+}
+
+async function readJson(req, limit = 100000, { strict = false } = {}) {
+  const parts = [];
+  let size = 0;
+  for await (const part of strict ? req.iterator({ destroyOnReturn: false }) : req) {
+    size += part.length;
+    if (size > limit) throw new RangeError();
+    parts.push(part);
+  }
+  const body = Buffer.concat(parts);
+  const input = JSON.parse(strict ? new TextDecoder("utf-8", { fatal: true }).decode(body) : body.toString("utf8"));
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    throw new RangeError();
+  return input;
+}
+
+function parseAllowedOrigins(raw) {
+  const origins = new Map();
+  for (const entry of String(raw ?? "").split(",")) {
+    const value = entry.trim();
+    if (!value) continue;
+    const url = new URL(value);
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash ||
+      url.username ||
+      url.password
+    ) {
+      throw new RangeError("Invalid allowed origin: " + entry);
+    }
+    origins.set(url.host, url.origin);
+  }
+  return origins;
+}
+
+async function sendAsk(req, res, send, request, metadata, json, fail, chat = false) {
+  const acceptsStream = req.headers.accept?.split(",").some((value) =>
+    value.trim().toLowerCase() === "application/x-ndjson");
+  if (acceptsStream) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abort = () => controller.abort();
+    res.once("close", abort);
+    if (res.destroyed) abort();
+    const delta = async (text) => {
+      signal.throwIfAborted();
+      if (!res.headersSent)
+        res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8" });
+      await new Promise((resolve, reject) => {
+        res.write(JSON.stringify({ type: "delta", text }) + "\n", (error) => error ? reject(error) : resolve());
+      });
+    };
+    try {
+      signal.throwIfAborted();
+      const answer = await send(request, { signal, delta });
+      if (signal.aborted) return;
+      if (answer === null) return fail(409);
+      if (typeof answer === "string") await delta(answer);
+      return res.end(JSON.stringify({ type: "done", ...metadata }) + "\n");
+    } catch {
+      if (signal.aborted) return;
+      if (!res.headersSent) return fail(502);
+      return res.end(JSON.stringify({ type: "error" }) + "\n");
+    } finally {
+      res.off("close", abort);
+    }
+  }
+  try {
+    const answer = await send(request);
+    if (answer === null) return fail(409);
+    const { prUnavailable, ...sources } = metadata;
+    return json({ answer, ...(chat ? sources : metadata) });
+  } catch {
+    return fail(502);
+  }
+}
+
+export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) {
+  const subscribe = collect.liveStamp && liveEvents(collect.liveStamp);
+  const extraOrigins = parseAllowedOrigins(allowedOrigins);
+  const withTaskAsk = (settings) => collect.ai.prepareTaskAsk
+    ? { ...settings, taskAsk: { apple: collect.ai.taskAskApple } }
+    : settings;
+  return createServer(async (req, res) => {
+    const address = host + ":" + req.socket.localPort;
+    const origin = req.headers.host === address
+      ? "http://" + address
+      : extraOrigins.get(req.headers.host);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    const fail = (status) => res.writeHead(status).end();
+    if (!origin || (req.headers.origin && req.headers.origin !== origin))
+      return fail(403);
+    const json = (data) =>
+      res
+        .writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
+        .end(JSON.stringify(data));
+    try {
+      const url = new URL(req.url, origin);
+      if (isConversationRoute(url.pathname))
+        return await serveConversations({ req, res, url, service: collect.conversations, origin, readJson });
+      if (url.pathname.startsWith("/api/v2/") && isV2Write(req.method, url.pathname))
+        return await serveV2Write({ req, res, url, collect, origin, readJson });
+      if (
+        req.method === "POST" &&
+        ["/api/settings", "/api/generate", "/api/ask", "/api/task-ask"].includes(url.pathname)
+      ) {
+        if (
+          req.headers.origin !== origin ||
+          req.headers["content-type"] !== "application/json"
+        )
+          return fail(403);
+        let input;
+        try {
+          input = await readJson(req, ["/api/ask", "/api/task-ask"].includes(url.pathname) ? conversationBodyLimit : undefined);
+        } catch {
+          return fail(400);
+        }
+        if (url.pathname === "/api/settings") {
+          try {
+            return json(withTaskAsk(await collect.ai.save(input)));
+          } catch {
+            return fail(400);
+          }
+        }
+        if (url.pathname === "/api/ask") {
+          if (!url.searchParams.has("q")) {
+            if (!validChat(input)) return fail(400);
+            let range;
+            try {
+              range = chatRange(url.searchParams, input, Date.now());
+            } catch {
+              return fail(400);
+            }
+            const metrics = input.engine === "metrics";
+            const model = metrics ? null : await collect.ai?.prepareChat?.(input.engine, input.route);
+            if (!metrics && !model) return fail(409);
+            if (res.destroyed) return;
+            if (!metrics && input.includeReference === false) {
+              const { question, turns } = input;
+              return await sendAsk(req, res, model, { question, turns }, { sources: [], prUnavailable: false }, json, fail, true);
+            }
+            const snapshot = await collect((range.to - range.from) / 86400000, range, 60, false, false, input);
+            if (metrics) {
+              const { answer, sources } = chatMetrics(snapshot, range, input);
+              return await sendAsk(req, res, async () => answer, null, { sources, prUnavailable: false }, json, fail, true);
+            }
+            const { request, sources } = chatContext(snapshot, range, input);
+            return await sendAsk(req, res, model, request, { sources, prUnavailable: false }, json, fail, true);
+          }
+          const q = url.searchParams.get("q")?.trim() ?? "";
+          if (Object.keys(input).length !== 0 || !q || q.length > 500) return fail(400);
+          try {
+            const range = parseRange(url.searchParams, Date.now());
+            const seconds = Number(url.searchParams.get("refresh") ?? 60);
+            if (!Number.isSafeInteger(seconds) || seconds < 0) return fail(400);
+            const snapshot = await collect((range.to - range.from) / 86400000, range, seconds, url.searchParams.get("force") === "1");
+            const routed = await collect.ai?.ask?.(q) ?? q;
+            return json(ask(snapshot, routed));
+          } catch {
+            return fail(503);
+          }
+        }
+        if (url.pathname === "/api/task-ask") {
+          if (!input || !validTaskAsk(input) || !url.searchParams.has("from") || !url.searchParams.has("to"))
+            return fail(400);
+          let range;
+          try {
+            range = parseRange(url.searchParams, Date.now());
+          } catch {
+            return fail(400);
+          }
+          const snapshot = await collect((range.to - range.from) / 86400000, range, 60, false, true);
+          const row = (snapshot.explore?.rows ?? []).find(({ id }) => id === input.taskId);
+          if (!row) return fail(404);
+          const send = await collect.ai?.prepareTaskAsk?.(input.engine, input.route);
+          if (!send) return fail(409);
+          let pr;
+          if (input.includePr && Number.isSafeInteger(row.pr) && row.pr > 0) {
+            try {
+              pr = await collect.pr.raw(row.pr);
+            } catch {}
+          }
+          const { request, sources, truncated } = taskAskContext(row, pr, input);
+          return await sendAsk(req, res, send, request, {
+            sources, prUnavailable: input.includePr && !pr, ...(truncated && { truncated }),
+          }, json, fail);
+        }
+        const { provider, model, mode, kind, title, body, operation } = input;
+        const effort = input.effort ?? "default";
+        if (
+          !["summary", "translation", "list-title-translation", "detail-title-translation"].includes(operation) ||
+          !["auto", "manual", "detail", "list"].includes(mode) ||
+          (kind === "review" && !validReviewTranslation(input))
+        )
+          return fail(400);
+        const current = await collect.ai.settings();
+        const route = routeForOperation(current, operation);
+        if (
+          route.provider !== provider ||
+          route.model !== model ||
+          (route.effort ?? "default") !== effort ||
+          route.mode !== mode
+        )
+          return fail(409);
+        try {
+          return json(
+            await collect.ai.generate({ kind, title, body, operation, effort, mode, provider, model }),
+          );
+        } catch {
+          return fail(502);
+        }
+      }
+      if (req.method !== "GET") return fail(405);
+      if (url.pathname === "/api/v2/stream") {
+        if (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")
+          return fail(403);
+        return subscribe ? subscribe(res) : fail(404);
+      }
+      if (url.pathname === "/metrics" && prometheus && typeof collect.prometheus === "function") {
+        const body = renderPrometheusMetrics(buildPrometheusMetrics(await collect.prometheus()));
+        return res
+          .writeHead(200, { "Content-Type": prometheusContentType })
+          .end(body);
+      }
+      if (url.pathname === "/api/settings")
+        return json(withTaskAsk(await collect.ai.settings()));
+      if (url.pathname === "/api/pr") {
+        const number = url.searchParams.get("number");
+        if (!/^[1-9]\d{0,9}$/.test(number)) return fail(400);
+        return json(
+          await collect.pr(
+            Number(number),
+            url.searchParams.get("quick") === "1",
+          ),
+        );
+      }
+      if (url.pathname === "/favicon.ico") return res.writeHead(204).end();
+      const file = files.get(url.pathname);
+      if (file) {
+        const body = await readFile(
+          new URL("./" + assets + "/" + file[0], import.meta.url),
+        );
+        return res
+          .writeHead(200, { "Content-Type": file[1] + "; charset=utf-8" })
+          .end(body);
+      }
+      if (url.pathname.startsWith("/api/v2/"))
+        return await serveV2({ req, res, url, collect, now: Date.now() });
+      if (!["/api/overview", "/api/ask"].includes(url.pathname))
+        return fail(404);
+      let range;
+      try {
+        range = parseRange(url.searchParams, Date.now());
+      } catch {
+        return fail(400);
+      }
+      const q = (url.searchParams.get("q") ?? "").trim();
+      if (url.pathname === "/api/ask" && (!q || q.length > 500))
+        return fail(400);
+      const seconds = Number(url.searchParams.get("refresh") ?? 60);
+      if (!Number.isSafeInteger(seconds) || seconds < 0) return fail(400);
+      const snapshot = await collect(
+        (range.to - range.from) / 86400000,
+        range,
+        seconds,
+        url.searchParams.get("force") === "1",
+      );
+      const data = url.pathname === "/api/ask" ? ask(snapshot, q) : snapshot;
+      return res
+        .writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
+        .end(JSON.stringify(data));
+    } catch {
+      return fail(503);
+    }
+  });
+}
+
+if (
+  process.argv[1] &&
+  pathToFileURL(process.argv[1]).href === import.meta.url
+) {
+  const port = Number(process.env.PORT ?? 4310);
+  const collect = await collector(process.argv[2] ?? process.cwd(), { VEGA_SWR: "1", ...process.env });
+  dashboard(collect, {
+    allowedOrigins: process.env.VEGA_ALLOWED_ORIGIN,
+    prometheus: process.env.VEGA_PROMETHEUS === "1",
+  }).listen(port, host, () =>
+    process.stdout.write("Vega · http://" + host + ":" + port + "/\n"),
+  );
+}

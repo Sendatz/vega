@@ -1,0 +1,35 @@
+.axis-help {
+  color: var(--ink-secondary);
+  max-inline-size: 25ch;
+}
+
+@media (pointer: coarse) {
+  .chart-tools .segmented button,
+  .chart-tools .toggle,
+  .chart-foot .legend-toggle {
+    min-height: 48px;
+    min-width: 48px;
+  }
+}
+
+.time-plot-touch .echart,
+.time-plot-touch .echart * { touch-action: pan-x pan-y pinch-zoom; }
+.time-plot-scroll { overflow-x: auto; overflow-y: hidden; }
+.time-plot-scroll:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.time-plot-window { position: relative; }
+.time-plot-scale { position: absolute; inset: 0 12px 0 auto; pointer-events: none; }
+.time-plot-scale span {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  padding: 0 2px;
+  background: var(--surface-raised);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.time-plot-hint {
+  color: var(--ink-secondary);
+  font-size: var(--type-caption);
+  line-height: 20px;
+  text-align: end;
+}

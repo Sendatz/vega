@@ -1,0 +1,150 @@
+:root {
+  color-scheme: light dark;
+
+  --surface-canvas: light-dark(#f4f6f8, #0c1117);
+  --surface-container-lowest: light-dark(#ffffff, #151b23);
+  --surface-container-low: light-dark(#f8fafc, #1a212b);
+  --surface-container: light-dark(#edf1f5, #222a35);
+  --surface-container-high: light-dark(#e2e8ee, #2a3441);
+  --surface-container-highest: light-dark(#d5dde6, #354050);
+  --surface-sunken: light-dark(#e9edf2, #0a0f15);
+  --surface-hover: color-mix(in srgb, var(--ink-primary) 5%, transparent);
+  --surface-inverse: light-dark(#17202b, #d9e2ee);
+  --scrim: light-dark(#17202b59, #02040a99);
+
+  --state-hover: color-mix(in srgb, var(--ink-primary) 6%, transparent);
+  --state-pressed: color-mix(in srgb, var(--ink-primary) 11%, transparent);
+  --state-accent-hover: color-mix(in srgb, var(--accent) 10%, transparent);
+
+  --border-subtle: light-dark(#dce3ea, #2d3745);
+  --border-card: light-dark(#d8e0e8, #303b49);
+  --border-control: light-dark(#68768a, #78869b);
+  --border-strong: light-dark(#4e5c70, #9aa8bd);
+
+  --ink-primary: light-dark(#17202b, #edf2f8);
+  --ink-secondary: light-dark(#4c5a6c, #aeb9c9);
+  --ink-tertiary: light-dark(#647184, #8f9cad);
+  --ink-control: light-dark(#354154, #d7dfea);
+  --ink-subdued: light-dark(#4f5c6e, #b4c0d0);
+  --ink-disabled: light-dark(#8791a1, #667386);
+  --ink-inverse: #edf2f8;
+
+  --accent: light-dark(#355bd6, #9db8ff);
+  --accent-hover: light-dark(#294cbd, #c0d0ff);
+  --accent-ink: light-dark(#2e50bd, #b7c9ff);
+  --accent-container: light-dark(#e9efff, #26334f);
+  --accent-container-hover: light-dark(#dce7ff, #314266);
+  --accent-border: light-dark(#355bd6, #9db8ff);
+  --on-accent: light-dark(#ffffff, #10182b);
+
+  --status-positive: light-dark(#087456, #66d9b7);
+  --status-positive-container: light-dark(#e2f5ed, #173930);
+  --status-warning: light-dark(#8f5107, #f0bd72);
+  --status-warning-container: light-dark(#fff2da, #3d3020);
+  --status-negative: light-dark(#b3313d, #ff95a0);
+  --status-negative-container: light-dark(#fdeaec, #432630);
+  --status-info: light-dark(#245fa9, #91c4fa);
+  --status-info-container: light-dark(#e7f1fd, #1e334e);
+  --status-warning-banner: light-dark(#fff6e5, #30261d);
+  --status-warning-banner-border: light-dark(#dfbe83, #604832);
+  --status-warning-banner-ink: light-dark(#74420f, #f5cd95);
+  --status-live: light-dark(#087456, #5ed5ae);
+  --status-live-halo: light-dark(#e1f4ec, #19382f);
+  --status-stale: light-dark(#98480f, #eba16c);
+  --status-syncing: light-dark(#355bd6, #9db8ff);
+  --on-status-fill: light-dark(#ffffff, #101820);
+
+  --stage-created: light-dark(#6f7f94, #96a5ba);
+  --stage-base-result-recorded: light-dark(#b96c10, #e8a94e);
+  --stage-in-progress: light-dark(#355bd6, #9db8ff);
+  --stage-checks-passed: light-dark(#2476ad, #69b4ec);
+  --stage-review-passed: light-dark(#087456, #55c9a9);
+  --stage-merged: light-dark(#4f7526, #8fbc59);
+  --stage-stopped: light-dark(#b3313d, #f08290);
+
+  --chart-grid: light-dark(#e0e6ec, #2e3846);
+  --chart-axis: var(--ink-secondary);
+  --chart-primary: var(--accent);
+  --chart-neutral: light-dark(#6f7f94, #8f9cad);
+  --chart-reference: light-dark(#8f5107, #f0bd72);
+  --chart-previous: light-dark(#7f8b9e, #7d899c);
+  --chart-cursor: light-dark(#8aa1d8, #7186b6);
+  --chart-negative: var(--status-negative);
+
+  --shadow-card: 0 1px 2px light-dark(#17202b0d, #00000038);
+  --shadow: var(--shadow-card);
+  --shadow-raised:
+    0 1px 2px light-dark(#17202b14, #00000042),
+    0 0 0 1px light-dark(#17202b08, #ffffff08);
+  --shadow-popover:
+    0 16px 40px light-dark(#17202b24, #02040a75),
+    0 2px 8px light-dark(#17202b12, #02040a40);
+  --shadow-tooltip: 0 6px 20px light-dark(#17202b24, #02040a66);
+  --shadow-dialog: 0 24px 80px light-dark(#0c15242e, #02040a80);
+
+  --type-display: 30px;
+  --type-title: 21px;
+  --type-headline: 16px;
+  --type-body-large: 16px;
+  --type-body: 14px;
+  --type-label: 14px;
+  --type-caption: 12.5px;
+  --type-axis: 12.5px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 650;
+  --weight-bold: 700;
+
+  --control-h: 36px;
+  --control-h-sm: 28px;
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-full: 999px;
+
+  --z-sticky: 1;
+  --z-toolbar: 2;
+  --z-docked: 3;
+  --z-context-bar: 4;
+  --z-top-bar: 5;
+  --z-popover: 4;
+  --z-overlay: 10;
+  --z-modal: 11;
+  --z-confirm: 20;
+
+  --focus-ring-color: light-dark(#355bd6, #9db8ff);
+  --focus-ring: 2px solid var(--focus-ring-color);
+  --focus-offset: 2px;
+
+  --ink: var(--ink-primary);
+  --muted: var(--ink-secondary);
+  --line: var(--border-subtle);
+  --violet: var(--accent);
+  --tint: var(--accent-container);
+  --paper: var(--surface-container-lowest);
+  --canvas: var(--surface-canvas);
+  --control-line: var(--border-control);
+  --hover: var(--surface-hover);
+  --negative: var(--status-negative);
+  --on-violet: var(--on-accent);
+  --bad: var(--status-negative);
+  --amber: var(--status-warning);
+
+  accent-color: var(--accent);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+:root {
+  --surface-raised: light-dark(#ffffff, #1c2430);
+  --segment-track: light-dark(#e6ebf1, #101720);
+  --kbd-surface: light-dark(#ffffffcc, #1c2430);
+  --kbd-border: light-dark(#bfcbe0, #4a5a78);
+  --border-divider: light-dark(#e4e9ee, #2a3441);
+  --border-accent-soft: light-dark(#bfcaee, #4d5d87);
+  --on-inverse: #ffffff;
+}
