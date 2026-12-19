@@ -1250,10 +1250,15 @@ function staleCheckNote(gate: GateProof, seen: WorkObservation, now: string): st
   if (seen.branchHeadSha !== undefined && seen.branchHeadSha !== gate.headSha) return 'checks stale';
   const { exception } = gate;
   if (exception === undefined) return undefined;
-  const time = Date.parse(now);
-  if (time >= Date.parse(exception.signedAt) && time < Date.parse(exception.expiresAt)) return undefined;
   const merged = seen.remote.available ? seen.remote.pr?.state === 'merged' : seen.headIsAncestorOfTrunk === true;
-  return merged ? undefined : 'Policy exception is expired or not yet valid. Run new checks.';
+  if (merged) return undefined;
+  const time = Date.parse(now);
+  if (!(time >= Date.parse(exception.signedAt) && time < Date.parse(exception.expiresAt))) {
+    return 'Policy exception is expired or not yet valid. Run new checks.';
+  }
+  return seen.exceptionBaseUnproven === true
+    ? 'The policy exception comparison base could not be proven. Run new checks.'
+    : undefined;
 }
 
 export function reconcile(
