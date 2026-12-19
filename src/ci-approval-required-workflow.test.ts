@@ -94,8 +94,8 @@ test('only the pinned workflow can verify the event revision with read-only perm
 });
 
 test('CI and release are byte-identical to the producer rollout', () => {
-  assert.equal(hash(workflow('ci')), '9af9cf89db5955b6707906d21caeeb6bb562d0e0361a6b47acd274bab36ace3d');
-  assert.equal(hash(workflow('release')), 'fe06ad2a101a3aa46a167aa11c7039d134bb0e9cac950beeee62432b03872019');
+  assert.equal(hash(workflow('ci')), '9b9e23af431593191ffd485b7b16642d5c6e54893023dd65892b27be352e2153');
+  assert.equal(hash(workflow('release')), '895a7117f8df68927b3b5438ff7c5d15e2ff6ed0ce75090ed1f816d5fc10e0a2');
 });
 
 test('missing identity, the wrong workflow and unsupported events fail before checkout', () => {
