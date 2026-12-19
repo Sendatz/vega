@@ -1256,8 +1256,9 @@ function staleCheckNote(gate: GateProof, seen: WorkObservation, now: string): st
   if (!(time >= Date.parse(exception.signedAt) && time < Date.parse(exception.expiresAt))) {
     return 'Policy exception is expired or not yet valid. Run new checks.';
   }
-  return seen.exceptionBaseUnproven === true
-    ? 'The policy exception comparison base could not be proven. Run new checks.'
+  if (seen.exceptionBaseUnproven === true) return 'The policy exception comparison base could not be proven. Run new checks.';
+  return seen.exceptionUnconfirmed === true
+    ? 'The policy exception could not be confirmed under the current policy and root authorization. Run new checks.'
     : undefined;
 }
 

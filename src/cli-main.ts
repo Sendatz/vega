@@ -102,6 +102,7 @@ import { selectAffectedTestUnits } from './core/test-impact.js';
 import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './core/report.js';
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
+import { taskExceptionValid } from './core/task-exception.js';
 import { appendTaskException } from './core/work-exception.js';
 import { matchesRejectedChange } from './core/review-rejection.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
@@ -4077,7 +4078,8 @@ async function observeSnapshot(
   const remoteDeadlineMs = Date.now() + 15_000;
   const observe = async (item: WorkItem, skipRemote?: boolean): Promise<WorkObservation> => {
     const ledgerRecord = item.stage === 'review-passed' ? findVerdict(sharedLedger.records, item.verdict.prRef) : undefined;
-    const currentPolicyHash = item.stage === 'review-passed'
+    const checkedException = options.targetId === undefined && item.stage === 'checks-passed' ? item.gate.exception : undefined;
+    const currentPolicyHash = item.stage === 'review-passed' || checkedException !== undefined
       ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir).catch(() => undefined)
       : undefined;
     const trunkRef = discoveredTrunk === `refs/heads/${item.binding.branch}` || discoveredTrunk === undefined
@@ -4097,7 +4099,11 @@ async function observeSnapshot(
       ...(skipRemote === undefined ? {} : { skipRemote }),
     });
     const { headIsAncestorOfTrunk, ...withoutAncestry } = seen;
-    return trunkRef === undefined ? withoutAncestry : seen;
+    const observation = trunkRef === undefined ? withoutAncestry : seen;
+    const unconfirmed = checkedException !== undefined && (currentPolicyHash === undefined || !taskExceptionValid(
+      checkedException, { ...checkedException.target, policyHash: currentPolicyHash }, authPolicy, new Date().toISOString(),
+    ));
+    return unconfirmed ? { ...observation, exceptionUnconfirmed: true } : observation;
   };
   const grouped = options.skipRemote !== true && target === undefined && openItems.length >= 2;
   let observed: Readonly<Record<string, WorkObservation>>;
