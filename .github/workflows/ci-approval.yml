@@ -1,0 +1,40 @@
+name: CI executable config approval producer
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out trusted producer
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Produce approval record
+        id: produce
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SVEGA_APPROVED_CONFIG_SHA256: ${{ vars.SVEGA_APPROVED_CONFIG_SHA256 }}
+        run: node scripts/ci-approval-producer.mjs --event-path "$GITHUB_EVENT_PATH" --out approval-record.json --github-output "$GITHUB_OUTPUT"
+      - name: Upload approval record
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.produce.outputs.artifact-name }}
+          path: approval-record.json
+          if-no-files-found: error
+          retention-days: 30
