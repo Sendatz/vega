@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
-import { constants, createWriteStream, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { constants, createWriteStream, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
-import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
+import { writeTextAtomic } from './cache.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
@@ -108,10 +108,9 @@ function isRegistration(value: unknown): value is PackRegistration {
 }
 
 export async function loadPackRegistry(path = defaultPackRegistryPath()): Promise<readonly PackRegistration[]> {
-  if (isDefinitelyMissingPath(path)) return [];
   let raw: unknown;
   try {
-    raw = JSON.parse(await readFile(path, 'utf8'));
+    raw = JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
     if (hasErrorCode(error, 'ENOENT')) return [];
     throw error;

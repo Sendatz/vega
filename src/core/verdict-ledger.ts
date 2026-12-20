@@ -98,8 +98,9 @@ function rememberBounded<V>(cache: Map<string, V>, key: string, value: V): void 
   cache.set(key, value);
 }
 
-async function commitPairCacheKey(worktreeRoot: string, base: string, head: string): Promise<string | undefined> {
-  if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head)) return undefined;
+const inflightCommitPairKeys = new Map<string, Promise<string | undefined>>();
+
+async function computeCommitPairCacheKey(worktreeRoot: string, base: string, head: string): Promise<string | undefined> {
   const env = ambientEnv();
   if (env.GIT_CONFIG_COUNT || env.GIT_CONFIG_PARAMETERS) return undefined;
   const dirs = await resolveLocalGitDirs(worktreeRoot);
@@ -114,6 +115,18 @@ async function commitPairCacheKey(worktreeRoot: string, base: string, head: stri
   if (verifiedBase !== base || verifiedHead !== head) return undefined;
   const cfg = statSync(join(dirs.commonDir, 'config'), { throwIfNoEntry: false });
   return `${dirs.commonDir}\0${cfg?.mtimeMs ?? 0}:${cfg?.size ?? 0}\0${base}\0${head}`;
+}
+
+function commitPairCacheKey(worktreeRoot: string, base: string, head: string): Promise<string | undefined> {
+  if (!/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head)) return Promise.resolve(undefined);
+  const inflightKey = `${worktreeRoot}\0${base}\0${head}`;
+  const existing = inflightCommitPairKeys.get(inflightKey);
+  if (existing !== undefined) return existing;
+  const pending = computeCommitPairCacheKey(worktreeRoot, base, head).finally(() => {
+    inflightCommitPairKeys.delete(inflightKey);
+  });
+  inflightCommitPairKeys.set(inflightKey, pending);
+  return pending;
 }
 
 export async function computeGitPatchId(

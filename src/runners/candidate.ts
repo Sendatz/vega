@@ -3,10 +3,11 @@ import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { copyTemplateDirSync } from '../core/cache.js';
+import { isSystemGitActive } from '../core/git.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 
 export interface Candidate {
@@ -1076,37 +1077,8 @@ function tryParseCleanMaterializedCheckout(
   return { listing: Buffer.concat(listingChunks), clean };
 }
 
-const trustedCandidateGitDirs: ReadonlySet<string> = new Set(['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin']);
-
-function resolveExecutableInfoOnPath(
-  binary: string,
-  rawPath: string | undefined,
-): { readonly candidate: string; readonly resolved: string } | undefined {
-  if (!rawPath || process.platform === 'win32') return undefined;
-  for (const dir of rawPath.split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, binary);
-    const st = statSync(candidate, { throwIfNoEntry: false });
-    if (st?.isFile() && (st.mode & 0o111) !== 0) {
-      try {
-        return { candidate, resolved: realpathSync(candidate) };
-      } catch {
-        return { candidate, resolved: candidate };
-      }
-    }
-  }
-  return undefined;
-}
-
-const initialSystemGitPath = resolveExecutableInfoOnPath('git', process.env.PATH)?.resolved;
-
 function isSystemGitCandidateActive(): boolean {
-  if (process.platform === 'win32') return false;
-  const info = resolveExecutableInfoOnPath('git', ambientEnv().PATH);
-  if (info === undefined) return false;
-  if (initialSystemGitPath !== undefined && info.resolved === initialSystemGitPath) return true;
-  return trustedCandidateGitDirs.has(dirname(info.candidate))
-    && /^(?:\/usr\/|\/bin\/|\/opt\/homebrew\/|\/Library\/|\/Applications\/)/.test(info.resolved);
+  return isSystemGitActive();
 }
 
 interface PendingMaterializeFile {
