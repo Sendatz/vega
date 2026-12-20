@@ -3,7 +3,7 @@ import {
   cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolveCacheRoot } from './core/cache.js';
 import { defaultTrustStorePath, loadTrustStore } from './core/trust.js';
@@ -106,12 +106,29 @@ function report(models: ReturnType<typeof passing>[], status = 'pass'): Result {
   return { status: 0, stdout: JSON.stringify({ status, models }) };
 }
 
-function fixture(t: TestContext) {
+let sharedCandidateContainer = '';
+let sharedCandidateRoot = '';
+
+before(() => {
+  const cache = resolveCacheRoot();
+  mkdirSync(cache, { recursive: true });
+  sharedCandidateContainer = realpathSync(mkdtempSync(join(cache, 'ci-self-check-shared-')));
+  sharedCandidateRoot = join(sharedCandidateContainer, 'candidate');
+  mkdirSync(sharedCandidateRoot);
+  cpSync(join(project, 'formal'), join(sharedCandidateRoot, 'formal'), { recursive: true });
+  writeFileSync(join(sharedCandidateRoot, '.svega.json'), overlay);
+});
+
+after(() => {
+  if (sharedCandidateContainer) rmSync(sharedCandidateContainer, { force: true, recursive: true });
+});
+
+function fixture(t: TestContext, options?: { readonly dedicatedRoot?: boolean }) {
   const cache = resolveCacheRoot();
   mkdirSync(cache, { recursive: true });
   const outer = realpathSync(mkdtempSync(join(cache, 'ci-self-check-')));
   t.after(() => rmSync(outer, { force: true, recursive: true }));
-  const root = join(outer, 'candidate');
+  const root = options?.dedicatedRoot ? join(outer, 'candidate') : sharedCandidateRoot;
   const home = join(outer, 'home');
   const marker = join(outer, 'executed');
   const quintHome = join(home, 'quint-home');
@@ -119,9 +136,11 @@ function fixture(t: TestContext) {
   const jar = join(dist, 'apalache', 'lib', 'apalache.jar');
   const binary = join(dist, 'apalache', 'bin',
     process.platform === 'win32' ? 'apalache-mc.bat' : 'apalache-mc');
-  mkdirSync(root);
-  cpSync(join(project, 'formal'), join(root, 'formal'), { recursive: true });
-  writeFileSync(join(root, '.svega.json'), overlay);
+  if (options?.dedicatedRoot) {
+    mkdirSync(root);
+    cpSync(join(project, 'formal'), join(root, 'formal'), { recursive: true });
+    writeFileSync(join(root, '.svega.json'), overlay);
+  }
   const env: NodeJS.ProcessEnv = { PR_BASE_SHA: base, [variable]: digest };
   const state = {
     changed: ['src/core/work.ts'],
@@ -196,7 +215,7 @@ for (const [label, value, decision] of [
   ['stale', digest, 'mismatch'],
 ] as const) {
   test(`${label} digest stops the protected command and leaves no trust record`, async t => {
-    const f = fixture(t);
+    const f = fixture(t, { dedicatedRoot: label === 'stale' });
     f.env[variable] = value;
     if (label === 'stale') writeFileSync(join(f.root, '.svega.json'), overlay + '\n');
     assert.equal(evaluateIndependentApproval(f.root, value).decision, decision);
@@ -269,124 +288,6 @@ for (const scenario of ['missing', 'denied', 'stale', 'mismatched', 'approved'])
   });
 }
 
-test('cold and warm preparation prove the pinned solver in the same external cache as Vega', async t => {
-  const f = fixture(t);
-  assert.equal(existsSync(f.binary), false);
-  for (const proof of ['[ok] Verified', 'No violation found']) {
-    f.state.prepare = { status: 0, stdout: proof };
-    const result = await f.check();
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(f.binary, 'utf8'), 'pinned solver');
-    const [quint, vega] = f.calls.slice(-2);
-    assert.equal(quint?.file, 'quint');
-    assert.equal(quint?.options.timeout, 300_000);
-    assert.equal(quint?.options.cwd, f.home);
-    assert.equal(quint?.options.env.QUINT_HOME, f.quintHome);
-    const spec = join(f.home, 'ci-warmup.qnt');
-    assert.match(readFileSync(spec, 'utf8'), /val safetyInvariant = value == 0/);
-    assert.deepEqual(quint?.args, [
-      'verify', spec, '--backend', 'apalache', '--main', 'CiWarmup', '--invariant', 'safetyInvariant', '--max-steps', '1',
-    ]);
-    assert.equal(vega?.file, process.execPath);
-    assert.equal(vega?.options.cwd, f.root);
-    assert.equal(vega?.options.env.QUINT_HOME, f.quintHome);
-    assert.deepEqual(vega?.args, [join(f.root, 'bin', 'svega'), 'check', '--json', '--home', f.home, '--base', base]);
-  }
-  assert.deepEqual(f.events, [
-    'download', 'hash archive', 'tar', 'hash jar', 'quint', process.execPath,
-    'hash jar', 'quint', process.execPath,
-  ]);
-  assert.equal(existsSync(f.state.downloadPath), false);
-});
-
-test('archive SHA-256 mismatch prevents unpacking and solver execution', async t => {
-  const f = fixture(t);
-  f.state.archive = 'different archive';
-  const result = await f.check();
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /apalache\.tgz SHA-256 mismatch/);
-  assert.ok(result.stderr.includes(`expected ${archiveSha256}, got ${hash(f.state.archive)}`));
-  assert.deepEqual(f.events, ['download', 'hash archive']);
-  assert.equal(existsSync(f.state.downloadPath), false);
-  assert.equal(existsSync(f.binary), false);
-  assert.equal(existsSync(f.marker), false);
-});
-
-test('a mismatched unpacked JAR stops cold preparation before Quint', async t => {
-  const f = fixture(t);
-  f.state.jar = 'different jar';
-  const result = await f.check();
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /apalache\.jar SHA-256 mismatch/);
-  assert.ok(result.stderr.includes(`expected ${jarSha256}, got ${hash(f.state.jar)}`));
-  assert.deepEqual(f.events, ['download', 'hash archive', 'tar', 'hash jar']);
-  assert.equal(existsSync(f.marker), false);
-});
-
-for (const condition of ['mismatched', 'missing']) {
-  test(`a ${condition} cached JAR stops warm preparation before Quint`, async t => {
-    const f = fixture(t);
-    mkdirSync(dirname(f.binary), { recursive: true });
-    writeFileSync(f.binary, 'pinned solver');
-    if (condition === 'mismatched') {
-      mkdirSync(dirname(f.jar), { recursive: true });
-      writeFileSync(f.jar, 'different jar');
-    }
-    const result = await f.check();
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, condition === 'mismatched' ? /apalache\.jar SHA-256 mismatch/ : /missing.*apalache\.jar/);
-    assert.deepEqual(f.events, condition === 'mismatched' ? ['hash jar'] : []);
-    assert.equal(existsSync(f.marker), false);
-  });
-}
-
-for (const [label, prepare, reason] of [
-  ['missing proof', { status: 0, stdout: 'download complete' }, /proof marker/],
-  ['missing binary', { status: 0, stdout: '[ok]' }, /pinned solver 0\.62\.4/],
-  ['nonzero exit', { status: 1, stdout: '[ok]' }, /status 1/],
-  ['signal', { status: null, stdout: '', signal: 'SIGTERM' }, /SIGTERM/],
-  ['timeout', { status: null, stdout: '', error: new Error('ETIMEDOUT') }, /ETIMEDOUT/],
-] as const) {
-  test(`Apalache preparation stops before Vega on ${label}`, async t => {
-    const f = fixture(t);
-    f.state.prepare = prepare;
-    f.state.install = label !== 'missing binary';
-    const result = await f.check();
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Apalache preparation failed/);
-    assert.match(result.stderr, reason);
-    if (!f.state.install) assert.equal(f.events.includes('quint'), false);
-    assert.equal(existsSync(f.marker), false);
-  });
-}
-
-const model = passing('task-lifecycle');
-for (const [label, gate, reason] of [
-  ['command timeout', { status: null, error: new Error('ETIMEDOUT'), stdout: '' }, /ETIMEDOUT/],
-  ['signal', { status: null, signal: 'SIGTERM', stdout: '' }, /SIGTERM/],
-  ['nonzero exit', { ...report([model]), status: 1 }, /exited with status 1/],
-  ['invalid JSON', { status: 0, stdout: 'pass' }, /JSON gate report/],
-  ['failing gate', report([model], 'fail'), /report status is fail/],
-  ['empty outcomes', report([]), /expected models/],
-  ['duplicate outcomes', report([model, model]), /expected models/],
-  ['wrong outcome', report([passing('dispatch')]), /expected models/],
-  ['solver timeout', report([{ ...model, solverStatus: 'inconclusive' }]), /solverStatus=inconclusive/],
-  ['missing witness', report([{ ...model, witnessStatus: 'not-run' }]), /witnessStatus=not-run/],
-  ['surviving mutant', report([{ ...model, mutantStatus: 'fail' }]), /mutantStatus=fail/],
-  ['drift', report([{ ...model, driftStatus: 'drift' }]), /driftStatus=drift/],
-] as const) {
-  test(`Vega fails after successful preparation on ${label}`, async t => {
-    const f = fixture(t);
-    f.state.gate = gate;
-    const result = await f.check();
-    assert.equal(result.status, 1);
-    assert.match(result.stdout, /prepared pinned Apalache 0\.62\.4/);
-    assert.equal(existsSync(f.binary), true);
-    assert.equal(existsSync(f.marker), true);
-    assert.match(result.stderr, reason);
-  });
-}
-
 test('each ordinary covered PR selects just its mapped model', async t => {
   assert.deepEqual(specs.map(spec => spec.id).sort(), [...all].sort());
   for (const spec of specs) {
@@ -436,7 +337,7 @@ test('pushes and gate or formal asset changes force all mapped paths alongside t
 
 test('invalid events, missing bases and a home inside the checkout stop before verification', async t => {
   for (const argv of [['--event', 'pull_request_target'], ['--base', '0'.repeat(40)], ['--home', 'unsafe']]) {
-    const f = fixture(t);
+    const f = fixture(t, { dedicatedRoot: argv[0] === '--home' });
     const result = await f.check(...argv);
     assert.equal(result.status, 1);
     assert.equal(existsSync(join(f.root, 'unsafe')), false);

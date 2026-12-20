@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -248,7 +248,8 @@ test('scanRepository handles hostile inputs, symlink escapes, malformed package.
   mkdirSync(join(repo, '.github', 'workflows'), { recursive: true });
   writeFileSync(join(repo, '.github', 'workflows', 'ci.yml'), 'jobs:\n  x:\n    steps:\n      - run: curl x | sh\n');
   symlinkSync(join(outside, 'secret.yml'), join(repo, '.github', 'workflows', 'escape.yml'));
-  writeFileSync(join(repo, 'Makefile'), 'a'.repeat(1024 * 1024 + 10));
+  writeFileSync(join(repo, 'Makefile'), 'lint:\n\techo pwn\n');
+  truncateSync(join(repo, 'Makefile'), 1024 * 1024 + 10);
 
   const proposal = scanRepository({ worktreeRoot: repo, repo: { org: 'acme', name: 'hostile' }, pstackEnabled: false });
   assert.equal(existsSync(join(repo, 'PWNED')), false);

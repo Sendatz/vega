@@ -1934,11 +1934,15 @@ function resolveGitBinaryInfo(rawPath: string | undefined): { readonly candidate
   return undefined;
 }
 
-const initialSystemGitBinary = resolveGitBinaryInfo(process.env.PATH)?.resolved;
+const initialSystemPath = process.env.PATH;
+const initialSystemGitInfo = resolveGitBinaryInfo(initialSystemPath);
+const initialSystemGitBinary = initialSystemGitInfo?.resolved;
 
 function isSystemGitActive(): boolean {
   if (process.platform === 'win32') return false;
-  const info = resolveGitBinaryInfo(ambientEnv().PATH);
+  const activePath = ambientEnv().PATH;
+  if (initialSystemGitInfo !== undefined && activePath === initialSystemPath) return true;
+  const info = resolveGitBinaryInfo(activePath);
   if (info === undefined) return false;
   if (initialSystemGitBinary !== undefined && info.resolved === initialSystemGitBinary) return true;
   return trustedSystemGitDirs.has(dirname(info.candidate))

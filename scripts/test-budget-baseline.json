@@ -5,8 +5,8 @@
     "cases": 64,
     "sourceBytes": 131072,
     "moduleBytes": 12582912,
-    "fsOps": 16384,
-    "fixtureBytes": 4194304,
+    "fsOps": 2048,
+    "fixtureBytes": 2097152,
     "spawnAttempts": 0,
     "workerStarts": 0,
     "realTimerRequests": 0,
@@ -24,7 +24,8 @@
       "limits": {
         "cases": 32,
         "sourceBytes": 63285,
-        "fsOps": 27648
+        "fsOps": 27648,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -35,7 +36,9 @@
     "src/adapters/remote-version.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 8802
+        "sourceBytes": 8802,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -47,7 +50,9 @@
       "limits": {
         "cases": 9,
         "sourceBytes": 15272,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -58,7 +63,9 @@
     "src/check-tests.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 9949
+        "sourceBytes": 9949,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -70,7 +77,9 @@
       "limits": {
         "cases": 41,
         "sourceBytes": 50988,
-        "networkAttempts": 862
+        "networkAttempts": 862,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -81,7 +90,9 @@
     "src/ci-approval-gate.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 8346
+        "sourceBytes": 8346,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -93,7 +104,9 @@
       "limits": {
         "cases": 8,
         "sourceBytes": 3665,
-        "networkAttempts": 252
+        "networkAttempts": 252,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -104,7 +117,9 @@
       "limits": {
         "cases": 10,
         "sourceBytes": 17811,
-        "networkAttempts": 326
+        "networkAttempts": 326,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -116,7 +131,9 @@
       "limits": {
         "cases": 9,
         "sourceBytes": 7333,
-        "networkAttempts": 216
+        "networkAttempts": 216,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -129,7 +146,8 @@
         "cases": 2,
         "sourceBytes": 3463,
         "fsOps": 69632,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -142,7 +160,8 @@
         "cases": 1,
         "sourceBytes": 2382,
         "fsOps": 89088,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -153,7 +172,9 @@
     "src/cli-agents-execution-lock.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 4160
+        "sourceBytes": 4160,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -163,7 +184,9 @@
     "src/cli-architecture-cases.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 8356
+        "sourceBytes": 8356,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -174,7 +197,9 @@
     "src/cli-architecture.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 5974
+        "sourceBytes": 5974,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -186,7 +211,8 @@
       "limits": {
         "cases": 16,
         "sourceBytes": 15583,
-        "fsOps": 20480
+        "fsOps": 20480,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -197,7 +223,9 @@
     "src/cli-dispatch-claim.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 8793
+        "sourceBytes": 8793,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -208,7 +236,9 @@
     "src/cli-dispatch-recovery.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 23215
+        "sourceBytes": 23215,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -219,7 +249,9 @@
     "src/cli-doctor-coverage.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 6595
+        "sourceBytes": 6595,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -231,7 +263,8 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 7910,
-        "fsOps": 27648
+        "fsOps": 27648,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -243,7 +276,8 @@
       "limits": {
         "cases": 17,
         "sourceBytes": 24859,
-        "fsOps": 32768
+        "fsOps": 32768,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -255,7 +289,9 @@
       "limits": {
         "cases": 6,
         "sourceBytes": 10233,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -266,7 +302,9 @@
     "src/cli-feature-current.test.ts": {
       "limits": {
         "cases": 11,
-        "sourceBytes": 6776
+        "sourceBytes": 6776,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -277,7 +315,9 @@
     "src/cli-feature-patch.test.ts": {
       "limits": {
         "cases": 10,
-        "sourceBytes": 12569
+        "sourceBytes": 12569,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -289,7 +329,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 7854,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -300,7 +342,9 @@
     "src/cli-fix-feedback.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 6290
+        "sourceBytes": 6290,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -311,7 +355,9 @@
     "src/cli-gate-admission.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 8265
+        "sourceBytes": 8265,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -322,7 +368,9 @@
     "src/cli-landing-admission.test.ts": {
       "limits": {
         "cases": 15,
-        "sourceBytes": 17864
+        "sourceBytes": 17864,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -347,7 +395,8 @@
       "limits": {
         "cases": 10,
         "sourceBytes": 21609,
-        "fsOps": 51200
+        "fsOps": 51200,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -358,7 +407,9 @@
     "src/cli-landing-confirmation.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 9141
+        "sourceBytes": 9141,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -369,7 +420,9 @@
     "src/cli-landing-explicit.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 15569
+        "sourceBytes": 15569,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -380,7 +433,9 @@
     "src/cli-mission-native.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 12617
+        "sourceBytes": 12617,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -405,7 +460,8 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 23072,
-        "fsOps": 21504
+        "fsOps": 21504,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -417,7 +473,8 @@
       "limits": {
         "cases": 2,
         "sourceBytes": 21341,
-        "fsOps": 59392
+        "fsOps": 59392,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -428,7 +485,9 @@
     "src/cli-observation-utf8.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 4580
+        "sourceBytes": 4580,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -439,7 +498,9 @@
     "src/cli-pack-synth.test.ts": {
       "limits": {
         "cases": 17,
-        "sourceBytes": 15811
+        "sourceBytes": 15811,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -450,7 +511,9 @@
     "src/cli-plan-next.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 11304
+        "sourceBytes": 11304,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -462,7 +525,8 @@
       "limits": {
         "cases": 52,
         "sourceBytes": 19594,
-        "fsOps": 54272
+        "fsOps": 54272,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -486,7 +550,9 @@
     "src/cli-policy-workflow.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 4855
+        "sourceBytes": 4855,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -498,7 +564,8 @@
       "limits": {
         "cases": 3,
         "sourceBytes": 13067,
-        "fsOps": 54272
+        "fsOps": 54272,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -510,7 +577,8 @@
       "limits": {
         "cases": 2,
         "sourceBytes": 6777,
-        "fsOps": 21504
+        "fsOps": 21504,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -522,7 +590,8 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 14704,
-        "fsOps": 32768
+        "fsOps": 32768,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -534,7 +603,8 @@
       "limits": {
         "cases": 6,
         "sourceBytes": 11163,
-        "fsOps": 41984
+        "fsOps": 41984,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -545,7 +615,9 @@
     "src/cli-resolve-hold.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 9990
+        "sourceBytes": 9990,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -557,7 +629,8 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 7522,
-        "fsOps": 36864
+        "fsOps": 36864,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -568,7 +641,9 @@
     "src/cli-review-read.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 6506
+        "sourceBytes": 6506,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -579,7 +654,9 @@
     "src/cli-review-rejection.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 6218
+        "sourceBytes": 6218,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -591,7 +668,8 @@
       "limits": {
         "cases": 1,
         "sourceBytes": 13174,
-        "fsOps": 22528
+        "fsOps": 22528,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -603,7 +681,8 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 7023,
-        "fsOps": 22528
+        "fsOps": 22528,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -616,7 +695,8 @@
         "cases": 10,
         "sourceBytes": 18786,
         "fsOps": 93184,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -627,7 +707,9 @@
     "src/cli-runtime-receipt.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 3984
+        "sourceBytes": 3984,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -638,7 +720,9 @@
     "src/cli-scope-decision.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 7522
+        "sourceBytes": 7522,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -650,7 +734,8 @@
       "limits": {
         "cases": 7,
         "sourceBytes": 13090,
-        "fsOps": 36864
+        "fsOps": 36864,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -661,7 +746,9 @@
     "src/cli-task-check-worker.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 8045
+        "sourceBytes": 8045,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -673,7 +760,8 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 12144,
-        "fsOps": 24576
+        "fsOps": 24576,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -684,7 +772,9 @@
     "src/cli-task-exception-base.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 4052
+        "sourceBytes": 4052,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -696,7 +786,8 @@
       "limits": {
         "cases": 7,
         "sourceBytes": 7752,
-        "fsOps": 37888
+        "fsOps": 37888,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -708,7 +799,8 @@
       "limits": {
         "cases": 3,
         "sourceBytes": 8779,
-        "fsOps": 31744
+        "fsOps": 31744,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -721,7 +813,8 @@
         "cases": 3,
         "sourceBytes": 8887,
         "fsOps": 46080,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -733,7 +826,8 @@
       "limits": {
         "cases": 11,
         "sourceBytes": 7687,
-        "fsOps": 72704
+        "fsOps": 72704,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -744,7 +838,9 @@
     "src/cli-task-model-retry.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 8294
+        "sourceBytes": 8294,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -755,7 +851,9 @@
     "src/cli-task-model.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 6377
+        "sourceBytes": 6377,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -767,7 +865,8 @@
       "limits": {
         "cases": 16,
         "sourceBytes": 21975,
-        "fsOps": 39936
+        "fsOps": 39936,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -778,7 +877,9 @@
     "src/cli-test-affected.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 9093
+        "sourceBytes": 9093,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -789,7 +890,9 @@
     "src/cli-test-gate-claim.test.ts": {
       "limits": {
         "cases": 3,
-        "sourceBytes": 4633
+        "sourceBytes": 4633,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -801,7 +904,8 @@
       "limits": {
         "cases": 10,
         "sourceBytes": 7252,
-        "fsOps": 32768
+        "fsOps": 32768,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -812,7 +916,9 @@
     "src/cli-tracker-scout.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 11630
+        "sourceBytes": 11630,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -824,7 +930,9 @@
       "limits": {
         "cases": 3,
         "sourceBytes": 8414,
-        "networkAttempts": 12
+        "networkAttempts": 12,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -837,7 +945,8 @@
         "cases": 16,
         "sourceBytes": 33609,
         "fsOps": 54272,
-        "networkAttempts": 36
+        "networkAttempts": 36,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -848,7 +957,9 @@
     "src/cli-watch-post-merge-config.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 7952
+        "sourceBytes": 7952,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -859,7 +970,9 @@
     "src/cli-watch-post-merge-holds.test.ts": {
       "limits": {
         "cases": 3,
-        "sourceBytes": 9100
+        "sourceBytes": 9100,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -870,7 +983,9 @@
     "src/cli-watch-post-merge-recheck.test.ts": {
       "limits": {
         "cases": 3,
-        "sourceBytes": 5362
+        "sourceBytes": 5362,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -881,7 +996,9 @@
     "src/cli-watch-post-merge.test.ts": {
       "limits": {
         "cases": 15,
-        "sourceBytes": 20318
+        "sourceBytes": 20318,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -892,7 +1009,9 @@
     "src/cli-wave-shared.test.ts": {
       "limits": {
         "cases": 23,
-        "sourceBytes": 6990
+        "sourceBytes": 6990,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -918,7 +1037,9 @@
       "limits": {
         "cases": 7,
         "sourceBytes": 7005,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -929,7 +1050,9 @@
     "src/core/config-trust.test.ts": {
       "limits": {
         "cases": 31,
-        "sourceBytes": 37827
+        "sourceBytes": 37827,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -941,7 +1064,9 @@
       "limits": {
         "cases": 7,
         "sourceBytes": 9813,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -952,7 +1077,9 @@
       "limits": {
         "cases": 8,
         "sourceBytes": 13445,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -963,7 +1090,9 @@
     "src/core/doctor-pack-cache.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 11936
+        "sourceBytes": 11936,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -975,7 +1104,8 @@
       "limits": {
         "cases": 2,
         "sourceBytes": 7194,
-        "fixtureBytes": 24903680
+        "fixtureBytes": 24903680,
+        "fsOps": 16384
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -987,7 +1117,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 6481,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -998,7 +1130,9 @@
     "src/core/evolve.test.ts": {
       "limits": {
         "cases": 14,
-        "sourceBytes": 23891
+        "sourceBytes": 23891,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1010,7 +1144,9 @@
       "limits": {
         "cases": 12,
         "sourceBytes": 7089,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -1021,7 +1157,9 @@
       "limits": {
         "cases": 21,
         "sourceBytes": 19694,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1033,7 +1171,9 @@
       "limits": {
         "cases": 22,
         "sourceBytes": 6256,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1045,7 +1185,9 @@
       "limits": {
         "cases": 1,
         "sourceBytes": 2153,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1057,7 +1199,9 @@
       "limits": {
         "cases": 78,
         "sourceBytes": 15927,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1068,7 +1212,9 @@
     "src/core/landing-exception.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 13363
+        "sourceBytes": 13363,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1079,7 +1225,9 @@
     "src/core/landing-guard-exception.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 10014
+        "sourceBytes": 10014,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1090,7 +1238,9 @@
     "src/core/landing-guard.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 25239
+        "sourceBytes": 25239,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1102,7 +1252,9 @@
       "limits": {
         "cases": 11,
         "sourceBytes": 10501,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1114,7 +1266,9 @@
       "limits": {
         "cases": 2,
         "sourceBytes": 4409,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1126,7 +1280,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 10978,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1138,7 +1294,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 9459,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1150,7 +1308,9 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 9550,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1162,7 +1322,9 @@
       "limits": {
         "cases": 42,
         "sourceBytes": 50257,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1174,7 +1336,9 @@
       "limits": {
         "cases": 6,
         "sourceBytes": 6998,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1186,7 +1350,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 6956,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1197,7 +1363,9 @@
     "src/core/review-rejection.test.ts": {
       "limits": {
         "cases": 11,
-        "sourceBytes": 10865
+        "sourceBytes": 10865,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1209,7 +1377,9 @@
       "limits": {
         "cases": 17,
         "sourceBytes": 15540,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1220,7 +1390,9 @@
     "src/core/test-impact.test.ts": {
       "limits": {
         "cases": 3,
-        "sourceBytes": 6620
+        "sourceBytes": 6620,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1232,14 +1404,17 @@
       "limits": {
         "cases": 74,
         "sourceBytes": 10324,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       }
     },
     "src/core/verdict-landing.test.ts": {
       "limits": {
         "cases": 68,
         "sourceBytes": 78667,
-        "fsOps": 31744
+        "fsOps": 31744,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1250,7 +1425,9 @@
     "src/core/verdict-ledger-suppression.test.ts": {
       "limits": {
         "cases": 18,
-        "sourceBytes": 6531
+        "sourceBytes": 6531,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1261,7 +1438,9 @@
     "src/core/verdict-standalone.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 7695
+        "sourceBytes": 7695,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -1272,7 +1451,9 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 8615,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -1283,7 +1464,9 @@
       "limits": {
         "cases": 29,
         "sourceBytes": 33225,
-        "moduleBytes": 8388608
+        "moduleBytes": 8388608,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -1295,7 +1478,8 @@
         "cases": 17,
         "sourceBytes": 68510,
         "fsOps": 88064,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1319,7 +1503,9 @@
     "src/replay-location.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 3795
+        "sourceBytes": 3795,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1330,7 +1516,9 @@
     "src/run-tests.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 9534
+        "sourceBytes": 9534,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1341,7 +1529,9 @@
     "src/runners/architecture-cat-file.test.ts": {
       "limits": {
         "cases": 13,
-        "sourceBytes": 4876
+        "sourceBytes": 4876,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1352,7 +1542,9 @@
     "src/runners/architecture-revision.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 5186
+        "sourceBytes": 5186,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1363,7 +1555,9 @@
     "src/runners/architecture-sources.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 6476
+        "sourceBytes": 6476,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1374,7 +1568,9 @@
     "src/runners/architecture-tree.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 5556
+        "sourceBytes": 5556,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1385,7 +1581,9 @@
     "src/runners/architecture.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 9441
+        "sourceBytes": 9441,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1397,7 +1595,8 @@
       "limits": {
         "cases": 35,
         "sourceBytes": 56857,
-        "fsOps": 80896
+        "fsOps": 80896,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1408,7 +1607,9 @@
     "src/runners/caller-records.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 6736
+        "sourceBytes": 6736,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1419,7 +1620,9 @@
     "src/runners/caller-snapshot.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 8435
+        "sourceBytes": 8435,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1430,7 +1633,9 @@
     "src/runners/candidate-checkout.test.ts": {
       "limits": {
         "cases": 19,
-        "sourceBytes": 17002
+        "sourceBytes": 17002,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1441,7 +1646,9 @@
     "src/runners/candidate-evaluation.test.ts": {
       "limits": {
         "cases": 12,
-        "sourceBytes": 12900
+        "sourceBytes": 12900,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1452,7 +1659,9 @@
     "src/runners/candidate-group.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 7288
+        "sourceBytes": 7288,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1464,7 +1673,8 @@
       "limits": {
         "cases": 26,
         "sourceBytes": 20841,
-        "fsOps": 20480
+        "fsOps": 20480,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1476,7 +1686,8 @@
       "limits": {
         "cases": 47,
         "sourceBytes": 46758,
-        "fixtureBytes": 13369344
+        "fixtureBytes": 13369344,
+        "fsOps": 16384
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1487,7 +1698,9 @@
     "src/runners/custom-check-execution.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 6105
+        "sourceBytes": 6105,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1498,7 +1711,9 @@
     "src/runners/direct-node-launch.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 5386
+        "sourceBytes": 5386,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1509,7 +1724,9 @@
     "src/runners/direct-node-spec.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 5532
+        "sourceBytes": 5532,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1520,7 +1737,9 @@
     "src/runners/driver-record.test.ts": {
       "limits": {
         "cases": 15,
-        "sourceBytes": 10955
+        "sourceBytes": 10955,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1532,7 +1751,8 @@
       "limits": {
         "cases": 12,
         "sourceBytes": 8704,
-        "fsOps": 20480
+        "fsOps": 20480,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1544,7 +1764,9 @@
       "limits": {
         "cases": 6,
         "sourceBytes": 9518,
-        "networkAttempts": 58
+        "networkAttempts": 58,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1557,7 +1779,8 @@
         "cases": 6,
         "sourceBytes": 12207,
         "fsOps": 20480,
-        "networkAttempts": 32
+        "networkAttempts": 32,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1570,7 +1793,8 @@
         "cases": 5,
         "sourceBytes": 8746,
         "fsOps": 21504,
-        "networkAttempts": 38
+        "networkAttempts": 38,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1582,7 +1806,9 @@
       "limits": {
         "cases": 2,
         "sourceBytes": 2928,
-        "networkAttempts": 4
+        "networkAttempts": 4,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1594,7 +1820,9 @@
       "limits": {
         "cases": 3,
         "sourceBytes": 8070,
-        "networkAttempts": 18
+        "networkAttempts": 18,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1606,7 +1834,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 6716,
-        "networkAttempts": 10
+        "networkAttempts": 10,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1618,7 +1848,9 @@
       "limits": {
         "cases": 8,
         "sourceBytes": 9873,
-        "networkAttempts": 40
+        "networkAttempts": 40,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1630,7 +1862,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 6782,
-        "networkAttempts": 12
+        "networkAttempts": 12,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1643,7 +1877,8 @@
         "cases": 10,
         "sourceBytes": 13351,
         "fsOps": 29696,
-        "networkAttempts": 58
+        "networkAttempts": 58,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1655,7 +1890,9 @@
       "limits": {
         "cases": 8,
         "sourceBytes": 9726,
-        "networkAttempts": 12
+        "networkAttempts": 12,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1666,7 +1903,9 @@
     "src/runners/feature-exercise.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 7328
+        "sourceBytes": 7328,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1677,7 +1916,9 @@
     "src/runners/feature-paths.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 5153
+        "sourceBytes": 5153,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1689,7 +1930,9 @@
       "limits": {
         "cases": 9,
         "sourceBytes": 7436,
-        "networkAttempts": 14
+        "networkAttempts": 14,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1700,7 +1943,9 @@
     "src/runners/feature-scope.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 6679
+        "sourceBytes": 6679,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1711,7 +1956,9 @@
     "src/runners/feature-service.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 6513
+        "sourceBytes": 6513,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1722,7 +1969,9 @@
     "src/runners/feature-session.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 6745
+        "sourceBytes": 6745,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1734,7 +1983,9 @@
       "limits": {
         "cases": 19,
         "sourceBytes": 16484,
-        "blockingWaits": 4
+        "blockingWaits": 4,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1745,7 +1996,9 @@
     "src/runners/feature-tree-state.test.ts": {
       "limits": {
         "cases": 13,
-        "sourceBytes": 6030
+        "sourceBytes": 6030,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1757,13 +2010,17 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 4275,
-        "networkAttempts": 42
+        "networkAttempts": 42,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       }
     },
     "src/runners/fold-spec-loads.test.ts": {
       "limits": {
         "cases": 32,
-        "sourceBytes": 30016
+        "sourceBytes": 30016,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1775,7 +2032,9 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 4412,
-        "networkAttempts": 8
+        "networkAttempts": 8,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1786,7 +2045,9 @@
     "src/runners/generic-entry-evidence.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 3390
+        "sourceBytes": 3390,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1797,7 +2058,9 @@
     "src/runners/generic-test-execution.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 3419
+        "sourceBytes": 3419,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1808,7 +2071,9 @@
     "src/runners/landed-candidate.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 8417
+        "sourceBytes": 8417,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1819,7 +2084,9 @@
     "src/runners/local-commit.test.ts": {
       "limits": {
         "cases": 22,
-        "sourceBytes": 15257
+        "sourceBytes": 15257,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1831,7 +2098,8 @@
       "limits": {
         "cases": 12,
         "sourceBytes": 13404,
-        "fsOps": 43008
+        "fsOps": 43008,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1843,7 +2111,8 @@
       "limits": {
         "cases": 9,
         "sourceBytes": 11650,
-        "fsOps": 22528
+        "fsOps": 22528,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -1853,7 +2122,9 @@
     "src/runners/node-reports.test.ts": {
       "limits": {
         "cases": 18,
-        "sourceBytes": 22784
+        "sourceBytes": 22784,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1865,7 +2136,9 @@
       "limits": {
         "cases": 8,
         "sourceBytes": 14296,
-        "networkAttempts": 18
+        "networkAttempts": 18,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1876,7 +2149,9 @@
     "src/runners/report-files.test.ts": {
       "limits": {
         "cases": 37,
-        "sourceBytes": 28029
+        "sourceBytes": 28029,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1887,7 +2162,9 @@
     "src/runners/repro-execution.test.ts": {
       "limits": {
         "cases": 10,
-        "sourceBytes": 4285
+        "sourceBytes": 4285,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1898,7 +2175,9 @@
     "src/runners/repro-node-match.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 9654
+        "sourceBytes": 9654,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1909,7 +2188,9 @@
     "src/runners/repro-root.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 4899
+        "sourceBytes": 4899,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1920,7 +2201,9 @@
     "src/runners/repro-spec-targets.test.ts": {
       "limits": {
         "cases": 17,
-        "sourceBytes": 18117
+        "sourceBytes": 18117,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1931,7 +2214,9 @@
     "src/runners/repro-tap-targets.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 8068
+        "sourceBytes": 8068,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1942,7 +2227,9 @@
     "src/runners/spec-assertion-failures.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 8754
+        "sourceBytes": 8754,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1953,7 +2240,9 @@
     "src/runners/spec-file-selection.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 8024
+        "sourceBytes": 8024,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1964,7 +2253,9 @@
     "src/runners/spec-location.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 7380
+        "sourceBytes": 7380,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1975,7 +2266,9 @@
     "src/runners/specialized-runners.test.ts": {
       "limits": {
         "cases": 30,
-        "sourceBytes": 48884
+        "sourceBytes": 48884,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1986,7 +2279,9 @@
     "src/runners/step-launch.test.ts": {
       "limits": {
         "cases": 15,
-        "sourceBytes": 9707
+        "sourceBytes": 9707,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -1997,7 +2292,9 @@
     "src/runners/test-budget-candidate.test.ts": {
       "limits": {
         "cases": 3,
-        "sourceBytes": 16755
+        "sourceBytes": 16755,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2008,7 +2305,9 @@
     "src/runners/test-budget-node.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 12252
+        "sourceBytes": 12252,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2020,7 +2319,8 @@
       "limits": {
         "cases": 55,
         "sourceBytes": 49998,
-        "fsOps": 51200
+        "fsOps": 51200,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2031,7 +2331,9 @@
     "src/runners/ts-assertion-sites.test.ts": {
       "limits": {
         "cases": 42,
-        "sourceBytes": 8668
+        "sourceBytes": 8668,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2042,7 +2344,9 @@
     "src/runners/ts-js-env.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 9767
+        "sourceBytes": 9767,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2053,7 +2357,9 @@
     "src/runners/ts-js-test-execution.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 5970
+        "sourceBytes": 5970,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2064,7 +2370,9 @@
     "src/runners/ts-policy-inventory.test.ts": {
       "limits": {
         "cases": 13,
-        "sourceBytes": 8157
+        "sourceBytes": 8157,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2077,7 +2385,8 @@
         "cases": 9,
         "sourceBytes": 11213,
         "fsOps": 24576,
-        "networkAttempts": 32
+        "networkAttempts": 32,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2089,7 +2398,9 @@
       "limits": {
         "cases": 5,
         "sourceBytes": 7656,
-        "networkAttempts": 10
+        "networkAttempts": 10,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2101,7 +2412,9 @@
       "limits": {
         "cases": 4,
         "sourceBytes": 3500,
-        "networkAttempts": 6
+        "networkAttempts": 6,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2113,7 +2426,9 @@
       "limits": {
         "cases": 9,
         "sourceBytes": 8647,
-        "networkAttempts": 10
+        "networkAttempts": 10,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2124,7 +2439,9 @@
     "src/runners/work-exception-base.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 10717
+        "sourceBytes": 10717,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2135,7 +2452,9 @@
     "src/runners/work-exception-prereview.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 12236
+        "sourceBytes": 12236,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2146,7 +2465,9 @@
     "src/runners/work-observation-pool.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 9090
+        "sourceBytes": 9090,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -2156,7 +2477,9 @@
     "src/runners/work-remote-pool.test.ts": {
       "limits": {
         "cases": 16,
-        "sourceBytes": 19947
+        "sourceBytes": 19947,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "realTimerRequests",
@@ -2166,7 +2489,9 @@
     "src/runners/work.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 14688
+        "sourceBytes": 14688,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2177,7 +2502,9 @@
     "src/self-gate.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 3158
+        "sourceBytes": 3158,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2188,7 +2515,9 @@
     "src/skills-contract.test.ts": {
       "limits": {
         "cases": 12,
-        "sourceBytes": 13065
+        "sourceBytes": 13065,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2199,7 +2528,9 @@
     "src/test-timings.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 8577
+        "sourceBytes": 8577,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2223,7 +2554,9 @@
     "src/work-proof-check-scope.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 5776
+        "sourceBytes": 5776,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2234,7 +2567,9 @@
     "src/work-proof-command.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 2874
+        "sourceBytes": 2874,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",
@@ -2245,7 +2580,9 @@
     "src/work-proof-custom-mode.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 6912
+        "sourceBytes": 6912,
+        "fsOps": 16384,
+        "fixtureBytes": 4194304
       },
       "unboundedEffects": [
         "spawnAttempts",

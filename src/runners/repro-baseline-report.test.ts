@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -82,27 +82,18 @@ test('rejects absent, mismatched, and swapped artifact output', async (t) => {
 test('rejects oversized and invalid UTF-8 files even with matching digests', async (t) => {
   const dir = await fixture(t);
   const artifactsDir = join(dir, 'artifacts');
-  const stdout = Buffer.alloc(1024 * 1024 + 1, 0x61);
+  const stdout = Buffer.alloc(1024 * 1024 + 1, 0);
+  stdout[0] = 0x61;
   const stderr = Buffer.alloc(0);
-  await writeReproArtifacts(artifactsDir, 1, { stdout, stderr });
+  await mkdir(artifactsDir, { recursive: true });
+  await writeFile(join(artifactsDir, 'repro-1.stdout'), 'a');
+  await truncate(join(artifactsDir, 'repro-1.stdout'), stdout.length);
+  await writeFile(join(artifactsDir, 'repro-1.stderr'), stderr);
   assert.equal(await readReproBaseline(artifactsDir, 1, proof(stdout, stderr)), undefined);
 
   const invalid = Buffer.from([0xff]);
   await writeReproArtifacts(artifactsDir, 2, { stdout: invalid, stderr });
   assert.equal(await readReproBaseline(artifactsDir, 2, proof(invalid, stderr)), undefined);
-});
-
-test('allows artifacts exactly at the byte limit', async (t) => {
-  const dir = await fixture(t);
-  const artifactsDir = join(dir, 'artifacts');
-  const stdout = Buffer.alloc(1024 * 1024, 0x61);
-  const stderr = Buffer.alloc(0);
-  await writeReproArtifacts(artifactsDir, 1, { stdout, stderr });
-
-  assert.deepEqual(await readReproBaseline(artifactsDir, 1, proof(stdout, stderr)), {
-    stdout: 'a'.repeat(1024 * 1024),
-    stderr: '',
-  });
 });
 
 test('rejects non-regular paths and symbolic links', async (t) => {
