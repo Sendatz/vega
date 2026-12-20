@@ -5,9 +5,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
+
+const cleanGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ATTR_NOSYSTEM: '1',
+};
 
 function git(root: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const fast = tryExecGitSyncInProcess(root, args, cleanGitEnv);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', args, { cwd: root, env: cleanGitEnv, encoding: 'utf8' }).trim();
 }
 
 function fixture(): { readonly root: string; readonly home: string; readonly cache: string; cleanup: () => void } {
@@ -46,8 +56,11 @@ function gh(root: string, response: string): void {
 function run(data: ReturnType<typeof fixture>, argv: readonly string[]) {
   return runCliInProcess(argv, {
     cwd: data.root,
-    env: { ...process.env, HOME: data.home, SVEGA_CACHE_DIR: data.cache,
-      GH_CALL_LOG: join(data.root, '..', 'gh.calls'), PATH: `${join(data.root, '..', 'bin')}:${process.env.PATH ?? ''}` },
+    env: {
+      ...process.env, HOME: data.home, SVEGA_CACHE_DIR: data.cache,
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
+      GH_CALL_LOG: join(data.root, '..', 'gh.calls'), PATH: `${join(data.root, '..', 'bin')}:${process.env.PATH ?? ''}`,
+    },
   });
 }
 

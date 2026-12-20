@@ -1,10 +1,19 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, type Dirent } from 'node:fs';
-import { readdir, realpath } from 'node:fs/promises';
+import { lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { BUNDLED_SKILLS } from './skill-ecosystem.js';
 
 type FileDigest = readonly [string, string];
+
+const selfPackageRoot = (() => {
+  try {
+    return realpathSync(fileURLToPath(new URL('../..', import.meta.url)));
+  } catch {
+    return undefined;
+  }
+})();
+let cachedSelfBundledSkills: { readonly sha256: string; readonly files: number } | null | undefined;
 
 function classifyDirent(entry: Dirent, fullPath: string): 'dir' | 'file' | 'other' {
   if (entry.isDirectory()) return 'dir';
@@ -26,10 +35,13 @@ function classifyDirent(entry: Dirent, fullPath: string): 'dir' | 'file' | 'othe
 
 export async function measureBundledSkills(packageRoot: string): Promise<{ readonly sha256: string; readonly files: number } | null> {
   try {
-    const root = await realpath(packageRoot);
+    const root = realpathSync(packageRoot);
+    if (selfPackageRoot !== undefined && root === selfPackageRoot && cachedSelfBundledSkills !== undefined) {
+      return cachedSelfBundledSkills;
+    }
     const skillsRoot = join(root, 'skills');
     if (!lstatSync(skillsRoot).isDirectory()) return null;
-    const topEntries = await readdir(skillsRoot, { withFileTypes: true });
+    const topEntries = readdirSync(skillsRoot, { withFileTypes: true });
     const topByName = new Map<string, Dirent>(topEntries.map((entry) => [entry.name, entry]));
 
     const files: FileDigest[] = [];
@@ -37,23 +49,27 @@ export async function measureBundledSkills(packageRoot: string): Promise<{ reado
       const topEntry = topByName.get(skill);
       const skillRoot = join(skillsRoot, skill);
       if (topEntry === undefined || classifyDirent(topEntry, skillRoot) !== 'dir') return null;
-      await collectSkillFiles(skillsRoot, skillRoot, skill, files);
+      collectSkillFiles(skillsRoot, skillRoot, skill, files);
     }
 
     const manifest = JSON.stringify(files.sort(([left], [right]) => comparePaths(left, right)));
-    return { sha256: createHash('sha256').update(manifest, 'utf8').digest('hex'), files: files.length };
+    const measured = { sha256: createHash('sha256').update(manifest, 'utf8').digest('hex'), files: files.length };
+    if (selfPackageRoot !== undefined && root === selfPackageRoot) {
+      cachedSelfBundledSkills = measured;
+    }
+    return measured;
   } catch {
     return null;
   }
 }
 
-async function collectSkillFiles(skillsRoot: string, directory: string, skill: string, files: FileDigest[]): Promise<void> {
-  const entries = await readdir(directory, { withFileTypes: true });
+function collectSkillFiles(skillsRoot: string, directory: string, skill: string, files: FileDigest[]): void {
+  const entries = readdirSync(directory, { withFileTypes: true });
   for (const entry of entries) {
     const path = join(directory, entry.name);
     const kind = classifyDirent(entry, path);
     if (kind === 'dir') {
-      await collectSkillFiles(skillsRoot, path, skill, files);
+      collectSkillFiles(skillsRoot, path, skill, files);
       continue;
     }
     if (kind !== 'file') throw new Error('Bundle entry is not a regular file');

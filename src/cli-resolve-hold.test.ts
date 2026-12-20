@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { listAutomationHolds, recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
 import { resolveRepoStateDir } from './core/cache.js';
+import { defaultWorkExecutor, type WorkExecutor } from './runners/work.js';
 
 let sharedGhShim: string | undefined;
 
@@ -20,15 +21,48 @@ function getSharedGhShim(): string {
   writeFileSync(shim, `#!/bin/sh
 dir="\${0%/*}"
 printf '%s\\n' "$PWD|$*" >> "$dir/calls.log"
-if [ -f "$dir/pause" ]; then
-  : > "$dir/ready"
-  while [ ! -f "$dir/continue" ]; do sleep 0.02; done
-fi
 IFS= read -r _out < "$dir/payload.out" || [ -n "$_out" ]
 printf '%s' "$_out"
 `, { mode: 0o755 });
   sharedGhShim = shim;
   return shim;
+}
+
+function createPausedGhBarrier(callsLog: string, login = 'reviewer', admin = true) {
+  let notifyReady: (() => void) | undefined;
+  let notifyContinue: (() => void) | undefined;
+  const ready = new Promise<void>((resolve) => { notifyReady = resolve; });
+  const gate = new Promise<void>((resolve) => { notifyContinue = resolve; });
+  const payload = JSON.stringify({
+    data: { viewer: { login }, repository: { nameWithOwner: 'acme/widget', viewerCanAdminister: admin } },
+  });
+  const workExecutor: WorkExecutor = async (command, args, options) => {
+    if (command === 'gh') {
+      appendFileSync(callsLog, `${options.cwd}|${args.join(' ')}\n`);
+      notifyReady?.();
+      await gate;
+      const outBuf = Buffer.from(payload, 'utf8');
+      const emptyBuf = Buffer.alloc(0);
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: outBuf,
+        stderr: emptyBuf,
+        stdoutDigest: createHash('sha256').update(outBuf).digest('hex'),
+        stderrDigest: createHash('sha256').update(emptyBuf).digest('hex'),
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        durationMs: 0,
+      };
+    }
+    return defaultWorkExecutor(command, args, options);
+  };
+  return {
+    workExecutor,
+    waitUntilReady: () => ready,
+    resume: () => { notifyContinue?.(); },
+  };
 }
 
 function fixture(t: test.TestContext) {
@@ -52,15 +86,20 @@ function fixture(t: test.TestContext) {
   setOrigins('https://github.com/acme/widget.git');
   const stateDir = resolveRepoStateDir(join(repo, '.git'), env);
   const calls = join(bin, 'calls.log');
-  const run = (args: readonly string[]) => runCliInProcess(args, { cwd: repo, env, timeoutMs: 60_000 });
-  const installGh = (login = 'reviewer', admin = true, pause = false) => {
+  const run = (args: readonly string[], workExecutor?: WorkExecutor) =>
+    runCliInProcess(args, {
+      cwd: repo,
+      env,
+      timeoutMs: 60_000,
+      ...(workExecutor === undefined ? {} : { workExecutor }),
+    });
+  const installGh = (login = 'reviewer', admin = true) => {
     mkdirSync(bin, { recursive: true });
     rmSync(join(bin, 'gh'), { force: true });
     symlinkSync(getSharedGhShim(), join(bin, 'gh'));
     writeFileSync(join(bin, 'payload.out'), JSON.stringify({
       data: { viewer: { login }, repository: { nameWithOwner: 'acme/widget', viewerCanAdminister: admin } },
     }));
-    if (pause) writeFileSync(join(bin, 'pause'), '');
   };
   const callCount = () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').length : 0);
   return { root, repo, home, cache, bin, calls, stateDir, run, installGh, setOrigins, callCount };
@@ -82,11 +121,6 @@ function resolveArgs(id: string) {
 function snapshot(path: string): string {
   if (!existsSync(path)) return 'absent';
   return JSON.stringify(readFileSync(path));
-}
-
-async function waitForFile(path: string) {
-  for (let attempt = 0; attempt < 500 && !existsSync(path); attempt++) await delay(10);
-  assert.equal(existsSync(path), true, 'fake gh must start');
 }
 
 test('resolves only the requested active hold after verifying the repository administrator', async (t) => {
@@ -162,11 +196,12 @@ test('supports explicit home and cwd options around global CLI options', async (
 test('rejects a concurrent hold resolution after administrator verification', async (t) => {
   const task = fixture(t);
   const { holdDir, first } = await seed(task.stateDir);
-  task.installGh('reviewer', true, true);
-  const running = task.run(resolveArgs(first.id));
-  await waitForFile(join(task.bin, 'ready'));
+  task.installGh();
+  const barrier = createPausedGhBarrier(task.calls);
+  const running = task.run(resolveArgs(first.id), barrier.workExecutor);
+  await barrier.waitUntilReady();
   await resolveAutomationHold(holdDir, first.id, 'another-operator', 'resolved concurrently');
-  writeFileSync(join(task.bin, 'continue'), 'continue');
+  barrier.resume();
   const result = await running;
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /changed during operator verification/u);
@@ -176,11 +211,12 @@ test('rejects a concurrent hold resolution after administrator verification', as
 test('rejects a repository origin change after administrator verification', async (t) => {
   const task = fixture(t);
   const { holdDir, first, second } = await seed(task.stateDir);
-  task.installGh('reviewer', true, true);
-  const running = task.run(resolveArgs(first.id));
-  await waitForFile(join(task.bin, 'ready'));
+  task.installGh();
+  const barrier = createPausedGhBarrier(task.calls);
+  const running = task.run(resolveArgs(first.id), barrier.workExecutor);
+  await barrier.waitUntilReady();
   task.setOrigins('https://github.com/acme/changed.git');
-  writeFileSync(join(task.bin, 'continue'), 'continue');
+  barrier.resume();
   const result = await running;
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /changed during operator verification/u);

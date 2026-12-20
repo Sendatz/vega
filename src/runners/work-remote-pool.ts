@@ -1,7 +1,7 @@
 import type { WorkItem, WorkRemoteObservation } from '../types.js';
 import { discoveredPrIndexes, parseRemoteBatch } from './work-remote-batch.js';
 import { readObservationGroup, readObservationRepo, type ObservationQueryOptions } from './work-remote-query.js';
-import { defaultWorkExecutor, type WorkExecResult, type WorkExecutor } from './work.js';
+import { defaultWorkExecutor, isImmediateWorkExecutor, readImmediateWorkExecResult, type WorkExecResult, type WorkExecutor } from './work.js';
 
 const HOLD: WorkRemoteObservation = { available: false, reason: 'remote observation is incomplete or ambiguous' };
 const MAX_GROUP_SIZE = 20;
@@ -79,6 +79,38 @@ function createDeadlineExecutor(
       return timedOutResult();
     }
     const callDeadline = startedAt + timeoutMs;
+    if (isImmediateWorkExecutor(executor)) {
+      try {
+        const execPromise = executor(command, args, { ...options, timeoutMs });
+        const immediate = readImmediateWorkExecResult(execPromise);
+        let result: WorkExecResult;
+        if (immediate !== undefined) {
+          result = immediate;
+        } else {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<WorkExecResult>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve(timedOutResult());
+            }, timeoutMs);
+          });
+          try {
+            result = await Promise.race([execPromise, timeout]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        }
+        const time = currentTime(now);
+        if (time === undefined || time >= callDeadline) {
+          timedOut = true;
+          return timedOutResult();
+        }
+        if (result.timedOut) timedOut = true;
+        return result;
+      } catch {
+        return failedResult();
+      }
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<WorkExecResult>((resolve) => {
       timer = setTimeout(() => {

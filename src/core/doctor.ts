@@ -1,5 +1,5 @@
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { readdir, realpath } from 'node:fs/promises';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -224,7 +224,7 @@ export async function listWorktreeRoots(root: string): Promise<readonly string[]
     }
     try {
       const extraCandidates: string[] = [];
-      const entries = await readdir(wtBase, { withFileTypes: true });
+      const entries = readdirSync(wtBase, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         const entryDir = join(wtBase, entry.name);
@@ -253,10 +253,23 @@ export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolea
   return wt !== undefined;
 }
 
+const turnPathRealpathMemo = new Map<string, string | null>();
+let turnPathMemoClearScheduled = false;
+
+function scheduleTurnPathMemoClear(): void {
+  if (turnPathMemoClearScheduled) return;
+  turnPathMemoClearScheduled = true;
+  setImmediate(() => {
+    turnPathMemoClearScheduled = false;
+    turnPathRealpathMemo.clear();
+  }).unref();
+}
+
 export async function assertOutsideResolvedWorktrees(roots: readonly string[], ...paths: readonly string[]): Promise<void> {
   if (paths.length === 0 || roots.length === 0) return;
+  scheduleTurnPathMemoClear();
   const seenTargets = new Set<string>();
-  const pathRealpathMemo = new Map<string, string | null>();
+  const pathRealpathMemo = turnPathRealpathMemo;
   const findDeepestAncestor = (target: string):
     | { readonly kind: 'missing'; readonly resolved: string }
     | { readonly kind: 'resolved'; readonly anc: string; readonly resolved: string }

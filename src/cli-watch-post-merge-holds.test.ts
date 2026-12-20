@@ -49,10 +49,17 @@ esac
   return shim;
 }
 
+const cleanGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ATTR_NOSYSTEM: '1',
+};
+
 function git(root: string, ...args: string[]): string {
-  const fast = tryExecGitSyncInProcess(root, args);
+  const fast = tryExecGitSyncInProcess(root, args, cleanGitEnv);
   if (fast !== undefined) return fast.trim();
-  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  return execFileSync('git', args, { cwd: root, env: cleanGitEnv, encoding: 'utf8' }).trim();
 }
 
 function setup() {
@@ -93,6 +100,9 @@ else process.exit(1);
     XDG_CONFIG_HOME: config,
     XDG_CACHE_HOME: xdgCache,
     SVEGA_CACHE_DIR: cache,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
     GH_CALL_LOG: ghLog,
     SVEGA_MERGE_SHA: landed,
     PATH: `${nodeBin}:${bin}:${process.env.PATH ?? ''}`,

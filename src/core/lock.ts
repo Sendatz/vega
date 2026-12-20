@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensureDir } from './cache.js';
 
 export interface LockHandle {
   readonly path: string;
@@ -63,9 +62,9 @@ function hasCode(error: unknown, ...codes: string[]): boolean {
     && typeof error.code === 'string' && codes.includes(error.code);
 }
 
-async function readLockOwner(path: string): Promise<(LockHandle & { readonly pid: number }) | undefined> {
+function readLockOwnerSync(path: string): (LockHandle & { readonly pid: number }) | undefined {
   try {
-    const files = await readdir(path);
+    const files = readdirSync(path);
     if (files.length === 0) return undefined;
     const [ownerFile] = files;
     const ownerPid = ownerFile === undefined ? undefined : /^([1-9]\d*)-[a-f0-9-]{36}\.pid$/.exec(ownerFile)?.[1];
@@ -92,17 +91,22 @@ function pidIsAlive(pid: number): boolean {
 
 export async function acquireLock(lockDir: string, name: string): Promise<LockHandle> {
   if (!name || /[/\\\0]/.test(name)) throw new Error(`Invalid lock name: ${name}`);
-  await ensureDir(lockDir);
   const path = join(lockDir, `${name}.lock`);
   const ownerFile = `${process.pid}-${randomUUID()}.pid`;
-  const temporary = await mkdtemp(join(lockDir, '.svega-lock-'));
+  let temporary: string;
+  try {
+    temporary = mkdtempSync(join(lockDir, '.svega-lock-'));
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error;
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    temporary = mkdtempSync(join(lockDir, '.svega-lock-'));
+  }
   let moved = false;
   try {
-    await writeFile(join(temporary, ownerFile), '');
+    writeFileSync(join(temporary, ownerFile), '');
     for (;;) {
       try {
-        // Rename publishes a complete lock and cannot replace a nonempty lock directory.
-        await rename(temporary, path);
+        renameSync(temporary, path);
         moved = true;
         activeInProcessLocks.add(path);
         bumpInProcessLockEpoch(path);
@@ -110,23 +114,23 @@ export async function acquireLock(lockDir: string, name: string): Promise<LockHa
       } catch (error) {
         if (!hasCode(error, 'EEXIST', 'ENOTEMPTY')) throw error;
       }
-      const owner = await readLockOwner(path);
+      const owner = readLockOwnerSync(path);
       if (owner === undefined) continue;
       if (pidIsAlive(owner.pid)) throw new Error(`Lock ${name} is held by PID ${owner.pid}`);
       await releaseLock(owner);
     }
   } finally {
-    if (!moved) await rm(temporary, { recursive: true, force: true });
+    if (!moved) rmSync(temporary, { recursive: true, force: true });
   }
 }
 
 export async function listStaleLocks(lockDir: string): Promise<string[]> {
   try {
     const stale: string[] = [];
-    for (const entry of await readdir(lockDir, { withFileTypes: true })) {
+    for (const entry of readdirSync(lockDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.endsWith('.lock')) continue;
       const path = join(lockDir, entry.name);
-      const owner = await readLockOwner(path);
+      const owner = readLockOwnerSync(path);
       if (owner === undefined || !pidIsAlive(owner.pid)) stale.push(path);
     }
     return stale.sort();
@@ -138,12 +142,12 @@ export async function listStaleLocks(lockDir: string): Promise<string[]> {
 
 export async function releaseLock({ path, ownerFile }: LockHandle): Promise<void> {
   try {
-    await unlink(join(path, ownerFile));
+    unlinkSync(join(path, ownerFile));
   } catch (error) {
     if (!hasCode(error, 'ENOENT')) throw error;
   }
   try {
-    await rmdir(path);
+    rmdirSync(path);
   } catch (error) {
     if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
   } finally {

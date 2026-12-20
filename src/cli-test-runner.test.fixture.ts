@@ -12,7 +12,7 @@ import { runCli } from './cli-main.js';
 import { copyTemplateDirSync } from './core/cache.js';
 import { resolvedInitialSystemGitPath, tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
 import { withAmbientEnv } from './core/signing-env.js';
-import { defaultWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
+import { defaultWorkExecutor, immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
 
 const execFileAsync = promisify(execFile);
 const cliEntrypoint = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -273,7 +273,7 @@ function tryEvalSimpleGhShimOnPath(
     const candidate = join(dir, 'gh');
     const st = statSync(candidate, { throwIfNoEntry: false });
     if (st === undefined) continue;
-    if (st.isFile() && st.size <= 256 && (st.mode & 0o111) !== 0) {
+    if (st.isFile() && st.size <= 1024 && (st.mode & 0o111) !== 0) {
       let text = '';
       try { text = readFileSync(candidate, 'utf8'); } catch { return undefined; }
       if (
@@ -283,6 +283,54 @@ function tryEvalSimpleGhShimOnPath(
         const logPath = options.env.SVEGA_TEST_GH_LOG;
         if (logPath) appendFileSync(logPath, `${args.join(' ')}\n`);
         return buildWorkExecResult(1, '');
+      }
+      if (
+        text.includes('printf \'%s\\n\' "$PWD|$*" >> "$dir/calls.log"')
+        && text.includes('IFS= read -r _out < "$dir/payload.out"')
+        && statSync(join(dir, 'pause'), { throwIfNoEntry: false }) === undefined
+        && statSync(join(dir, 'payload.out'), { throwIfNoEntry: false })?.isFile()
+      ) {
+        appendFileSync(join(dir, 'calls.log'), `${options.cwd}|${args.join(' ')}\n`);
+        const payload = readFileSync(join(dir, 'payload.out'), 'utf8').replace(/\r?\n.*$/s, '');
+        return buildWorkExecResult(0, payload);
+      }
+      const ghCallLog = options.env.GH_CALL_LOG;
+      if (ghCallLog && text.includes('>> "$GH_CALL_LOG"')) {
+        if (text.includes('SVEGA_TEST_MERGE_COMMIT')) {
+          appendFileSync(ghCallLog, `${args.join(' ')}\n`);
+          if (args[0] === 'pr') {
+            return buildWorkExecResult(0, `{"state":"MERGED","mergeCommit":{"oid":"${options.env.SVEGA_TEST_MERGE_COMMIT ?? ''}"},"baseRefName":"main","changedFiles":1}\n`);
+          }
+          if (args[0] === 'repo') return buildWorkExecResult(0, '{"nameWithOwner":"test/repo"}\n');
+          if (args[0] === 'api') return buildWorkExecResult(1, '', 'unavailable\n');
+          return buildWorkExecResult(1, '');
+        }
+        const recheckMatch = /pr\) printf '%s\\n' '([^']+)' ;;/.exec(text);
+        if (recheckMatch?.[1] !== undefined && text.includes(`repo) printf '%s\\n' '{"nameWithOwner":"test/repo"}' ;;`)) {
+          appendFileSync(ghCallLog, `${args.join(' ')}\n`);
+          if (args[0] === 'pr') return buildWorkExecResult(0, `${recheckMatch[1]}\n`);
+          if (args[0] === 'repo') return buildWorkExecResult(0, '{"nameWithOwner":"test/repo"}\n');
+          if (args[0] === 'api') return buildWorkExecResult(1, '', 'unavailable\n');
+          return buildWorkExecResult(1, '');
+        }
+        if (text.includes('SVEGA_PR_KIND') && text.includes('synthetic private fixture error')) {
+          appendFileSync(ghCallLog, `["${args[0] ?? ''}"]\n`);
+          if (args[0] === 'pr') {
+            const kind = options.env.SVEGA_PR_KIND ?? '';
+            const sha = options.env.SVEGA_MERGE_SHA ?? '';
+            const out = kind === 'open'
+              ? '{"state":"OPEN"}'
+              : kind === 'unknown'
+                ? '{"state":"WHAT"}'
+                : kind === 'missing-branch'
+                  ? `{"state":"MERGED","mergeCommit":{"oid":"${sha}"},"changedFiles":1}`
+                  : `{"state":"MERGED","mergeCommit":{"oid":"${sha}"},"baseRefName":"main","changedFiles":1}`;
+            return buildWorkExecResult(0, out);
+          }
+          if (args[0] === 'repo') return buildWorkExecResult(0, '{"nameWithOwner":"test/repo"}');
+          if (args[0] === 'api') return buildWorkExecResult(1, '', 'synthetic private fixture error');
+          return buildWorkExecResult(1, '');
+        }
       }
     }
     return undefined;
@@ -612,7 +660,7 @@ async function tryRunInProcessNodeScript(
   return buildWorkExecResult(0, stdoutText, stderrText);
 }
 
-const inProcessCliWorkExecutor: WorkExecutor = async (command, args, execOptions) => {
+const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor((command, args, execOptions) => {
   if (command === 'gh') {
     const fakeGh = tryRunInstalledFakeGhInProcess(args, execOptions, (helperPath, helperArgs) => {
       let syncRes: WorkExecResult | undefined;
@@ -650,20 +698,20 @@ const inProcessCliWorkExecutor: WorkExecutor = async (command, args, execOptions
       } catch {}
       return syncRes;
     });
-    if (fakeGh !== undefined) return fakeGh;
+    if (fakeGh !== undefined) return immediateWorkExecResult(fakeGh);
     const simpleGh = tryEvalSimpleGhShimOnPath(args, execOptions);
-    if (simpleGh !== undefined) return simpleGh;
+    if (simpleGh !== undefined) return immediateWorkExecResult(simpleGh);
   }
   if ((command === '/bin/sh' || command === 'sh') && args.length === 2 && args[0] === '-c' && args[1] !== undefined) {
     const shRes = tryEvalSimpleShellProbe(args[1], execOptions);
-    if (shRes !== undefined) return shRes;
+    if (shRes !== undefined) return immediateWorkExecResult(shRes);
   }
   if (command === process.execPath || basename(command) === 'node' || basename(command) === 'node.exe') {
-    const nodeRes = await tryRunInProcessNodeScript(args, execOptions);
-    if (nodeRes !== undefined) return nodeRes;
+    return tryRunInProcessNodeScript(args, execOptions).then((nodeRes) =>
+      nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
   }
   return defaultWorkExecutor(command, args, execOptions);
-};
+});
 
 export async function runCliInProcess(
   argv: readonly string[],
@@ -672,6 +720,7 @@ export async function runCliInProcess(
     readonly env?: NodeJS.ProcessEnv;
     readonly input?: string;
     readonly timeoutMs?: number;
+    readonly workExecutor?: WorkExecutor;
   } = {},
 ): Promise<CliRunResult> {
   if (options.env?.NODE_OPTIONS) {
@@ -706,7 +755,7 @@ export async function runCliInProcess(
     ...(options.input === undefined ? {} : { stdin: singleChunkStream(options.input) }),
     stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
     stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
-    workExecutor: inProcessCliWorkExecutor,
+    workExecutor: options.workExecutor ?? inProcessCliWorkExecutor,
   });
   const code = options.env !== undefined ? await withAmbientEnv(options.env, execute) : await execute();
   return { code, status: code, stdout, stderr };

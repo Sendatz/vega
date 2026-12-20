@@ -5,6 +5,7 @@ import { dirname, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 
 const nodeBin = dirname(process.execPath);
 
@@ -23,8 +24,17 @@ interface History {
   readonly laterMain: string;
 }
 
+const cleanGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ATTR_NOSYSTEM: '1',
+};
+
 function git(root: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const fast = tryExecGitSyncInProcess(root, args, cleanGitEnv);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', args, { cwd: root, env: cleanGitEnv, encoding: 'utf8' }).trim();
 }
 
 function fixture(): Fixture {
@@ -137,7 +147,8 @@ test('stops a changed landing configuration before selecting features or writing
   assert.equal(history.firstParent, git(data.root, 'rev-parse', `${history.mergeCommit}^1`));
   assert.equal(git(data.root, 'rev-parse', 'HEAD'), history.laterMain);
   assert.notEqual(readFileSync(join(data.root, '.svega.json'), 'utf8'),
-    execFileSync('git', ['show', `${history.mergeCommit}:.svega.json`], { cwd: data.root, encoding: 'utf8' }));
+    tryExecGitSyncInProcess(data.root, ['show', `${history.mergeCommit}:.svega.json`], cleanGitEnv)
+      ?? execFileSync('git', ['show', `${history.mergeCommit}:.svega.json`], { cwd: data.root, env: cleanGitEnv, encoding: 'utf8' }));
 
   const outcome = await run(data, bin, history.mergeCommit);
 
