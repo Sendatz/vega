@@ -18,7 +18,8 @@
 4. Zero-bloat, Zero-MCP core: Node.js >= 22 + Git only. Orchestrators (`orca`, `t3`, `conductor`, `superset`, `vibe-kanban`), cloud CLIs (`aws`, `gcloud`), and `pstack` are strictly optional.
 5. Repository Trust boundary: never auto-execute arbitrary shell commands declared inside a cloned repository (`.svega.json` or untrusted packs) without matching SHA-256 trust approval.
 6. Keep comments to zero unless documenting a non-obvious external constraint. Prefer clear names and small functions.
-7. Every change must pass `npm run check` (`tsc --noEmit && node scripts/self-gate.mjs && tsc && node --test "dist/**/*.test.js"`).
+7. Every change must pass `npm run check` (`tsc --noEmit && node scripts/self-gate.mjs && npm run build && npm test`) and `node scripts/tarball-smoke.mjs`.
+8. Deterministic Test Budget (`testBudget`): every new test unit must satisfy `scripts/test-budget-baseline.json` `newUnitDefaults` (`spawnAttempts: 0`, `workerStarts: 0`, `realTimerRequests: 0`, `requestedDelayMs: 0`, `blockingWaits: 0`, `networkAttempts: 0`, `cases <= 64`, `sourceBytes <= 131072`, `moduleBytes <= 12582912`, `fsOps <= 2048`, `fixtureBytes <= 2097152`). Never add entries to `legacyUnits` or raise any baseline/ratchet ceiling, preserve exact `test('...')` titles when splitting test files, never mutate global `process.env` across tests, and re-anchor `formal/manifest.json` `syncedCommitSha` whenever modifying a mapped `coveredFiles` source. See `docs/architecture/test-budget.md`.
 
 ## Commands
 

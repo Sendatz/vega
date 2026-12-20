@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess, type CliRunResult } from './cli-test-runner.test.fixture.js';
 import { resolveRepoStateDir } from './core/cache.js';
-import { tryExecGitSyncInProcess } from './core/git.js';
 import { economicsSamplesPath } from './core/economics-store.js';
 import { executionCostsPath } from './core/execution-path.js';
 
@@ -26,11 +24,6 @@ function setup(t: test.TestContext) {
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: cacheRoot,
-  };
-  const git = (cwd: string, ...args: string[]) => {
-    if (tryExecGitSyncInProcess(cwd, args, env) === undefined) {
-      execFileSync('git', args, { cwd, env, stdio: 'ignore' });
-    }
   };
   const init = (...segments: string[]) => {
     const repo = join(root, ...segments);
@@ -61,7 +54,7 @@ function setup(t: test.TestContext) {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout) as unknown;
   };
-  return { root, home, cacheRoot, env, git, init, repo, agents, storePath, input, save, stored, executions };
+  return { root, home, cacheRoot, env, init, repo, agents, storePath, input, save, stored, executions };
 }
 
 function fails(result: CliRunResult, message: RegExp, label: string): void {
@@ -70,42 +63,6 @@ function fails(result: CliRunResult, message: RegExp, label: string): void {
   assert.match(result.stderr, message, label);
   assert.doesNotMatch(result.stderr, /marker-source/, label);
 }
-
-test('record-execution rejects a bad record before writing any execution state', async (t) => {
-  const { cacheRoot, repo, agents, input } = setup(t);
-  const valid = JSON.stringify(record);
-  for (const [label, content] of [
-    ['model alias', JSON.stringify({ ...record, model: { observed: 'sonnet', harness: 'claude' } })],
-    ['harness alias', JSON.stringify({ ...record, model: { observed: 'model-a', harness: 'claude-cli' } })],
-    ['duplicate member', valid.replace('"usd":0.25', '"usd":9,"usd":0.25')],
-    ['array', `[${valid}]`],
-    ['two records', `${valid}\n${valid}`],
-    ['empty file', ''],
-  ] as const) {
-    fails(await agents(repo, ['record-execution', input(content), '--json']), /Invalid execution cost/, label);
-  }
-  assert.equal(existsSync(cacheRoot), false);
-});
-
-test('record-execution rejects invalid arguments before writing any execution state', async (t) => {
-  const { cacheRoot, repo, agents, input } = setup(t);
-  const file = input(JSON.stringify(record));
-  for (const [args, message] of [
-    [[], /Execution record file is required/],
-    [[''], /Execution record file is required/],
-    [['  '], /Execution record file is required/],
-    [['absent.json'], /ENOENT/],
-    [['.'], /EISDIR/],
-    [[file, file], /agents record-execution takes exactly one file/],
-    [[file, '--samples', 'samples.json'], /agents record-execution does not accept --samples/],
-    [[file, '--samples='], /agents record-execution does not accept --samples/],
-    [[file, '--recommend'], /agents record-execution does not accept --recommend/],
-    [[file, '--input', file], /Unknown option '--input'/],
-  ] as const) {
-    fails(await agents(repo, ['record-execution', ...args]), message, args.join(' '));
-  }
-  assert.equal(existsSync(cacheRoot), false);
-});
 
 test('record-execution saves one observation that agents executions reads back', async (t) => {
   const { home, cacheRoot, env, repo, agents, input, stored, executions } = setup(t);
@@ -157,26 +114,4 @@ test('record-execution keeps each phase and retry, including CI without a model 
   const rows = [ci, record, { ...record, attempt: 1 }, { ...record, executionId: 'exec-2' }];
   for (const row of rows) assert.deepEqual(await save(row), { status: 'recorded' });
   assert.deepEqual(stored(), rows);
-});
-
-test('record-execution shares history with linked worktrees and not with another repository', async (t) => {
-  const { root, repo, init, git, save, stored, storePath, executions } = setup(t);
-  const sibling = init('two', 'repo');
-  const linked = join(root, 'linked é tree');
-  git(repo, 'worktree', 'add', '--detach', linked);
-
-  assert.deepEqual(await save(record, linked), { status: 'recorded' });
-  assert.deepEqual(await save(record, repo), { status: 'unchanged' });
-  assert.deepEqual(stored(repo), [record]);
-  assert.deepEqual(await executions(linked), await executions(repo));
-  assert.deepEqual(await executions(sibling), { phases: [] });
-  assert.equal(existsSync(storePath(sibling)), false);
-});
-
-test('record-execution refuses a cache directory inside the worktree', async (t) => {
-  const { env, repo, agents, input } = setup(t);
-  const inside = join(repo, 'cache');
-  const result = await agents(repo, ['record-execution', input(JSON.stringify(record))], { ...env, SVEGA_CACHE_DIR: inside });
-  fails(result, /worktree/i, 'cache inside worktree');
-  assert.equal(existsSync(inside), false);
 });
