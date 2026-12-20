@@ -16,7 +16,7 @@ import {
   execGit, resolveLocalGitDirs, tryComputeSmallStablePatchId, tryDiffLooseRawEntries,
   tryReadLooseBlobUtf8ByOid, tryReadLooseCommitFileUtf8, tryResolveLooseCommit,
 } from './git.js';
-import { acquireLock, releaseLock } from './lock.js';
+import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockRelease } from './lock.js';
 import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
 import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
@@ -1132,15 +1132,19 @@ export async function loadVerdictLedger(ledgerPath: string): Promise<readonly Ve
 }
 
 async function withLedgerLock<T>(ledgerPath: string, operation: () => Promise<T>): Promise<T> {
+  const lockDir = dirname(ledgerPath);
+  const name = basename(ledgerPath);
   const deadline = performance.now() + 5_000;
   for (;;) {
-    const lock = await acquireLock(dirname(ledgerPath), basename(ledgerPath)).catch((error: unknown) => {
+    const epochBefore = readInProcessLockEpoch(lockDir, name);
+    const lock = await acquireLock(lockDir, name).catch((error: unknown) => {
       if (error instanceof Error && / is held by PID \d+$/.test(error.message) && performance.now() < deadline) {
         return undefined;
       }
       throw error;
     });
     if (lock === undefined) {
+      if (await waitForInProcessLockRelease(lockDir, name, epochBefore)) continue;
       await delay(10);
       continue;
     }

@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { basename, dirname, join } from 'node:path';
 import { isAgentHarness, type AgentHarness } from './agent-router.js';
 import { ensureDir } from './cache.js';
-import { acquireLock, releaseLock } from './lock.js';
+import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockRelease } from './lock.js';
 import type { LockHandle } from './lock.js';
 import { latestPerRun, type ModelRunSample } from './routing-economics.js';
 import { classifyTaskModel } from './task-model.js';
@@ -75,11 +75,13 @@ export async function acquireEconomicsLock(filePath: string): Promise<LockHandle
   const name = basename(filePath);
   const deadline = Date.now() + 5000;
   for (;;) {
+    const epochBefore = readInProcessLockEpoch(lockDir, name);
     try {
       return await acquireLock(lockDir, name);
     } catch (error) {
       const held = error instanceof Error && error.message.startsWith(`Lock ${name} is held by PID `);
       if (!held || Date.now() >= deadline) throw error;
+      if (await waitForInProcessLockRelease(lockDir, name, epochBefore)) continue;
       await delay(Math.min(deadline - Date.now(), 15 + Math.floor(Math.random() * 25)));
     }
   }

@@ -30,7 +30,7 @@ import type {
 import { isAgentHarness } from './agent-router.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { isGateRuntimeReceipt } from './gate-runtime-receipt.js';
-import { acquireLock, releaseLock } from './lock.js';
+import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockRelease } from './lock.js';
 import type { LockHandle } from './lock.js';
 import { mergeHold } from './merge-hold.js';
 import type { MergeHold } from './merge-hold.js';
@@ -741,23 +741,34 @@ export async function loadWorkStore(storePath: string): Promise<WorkStore> {
   return decoded;
 }
 
+export interface WorkLockClock {
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
 export async function acquireWorkLockWithRetry(
   lockDir: string,
   name = 'work',
   timeoutMs = 5000,
+  clock?: WorkLockClock,
 ): Promise<LockHandle> {
-  const deadline = Date.now() + timeoutMs;
+  const readNow = clock?.now ?? Date.now;
+  const deadline = readNow() + timeoutMs;
   for (;;) {
+    const epochBefore = readInProcessLockEpoch(lockDir, name);
     try {
       return await acquireLock(lockDir, name);
     } catch (error) {
       const held = error instanceof Error && error.message.startsWith(`Lock ${name} is held by PID `);
-      if (!held || Date.now() >= deadline) throw error;
-      const remaining = deadline - Date.now();
+      if (!held || readNow() >= deadline) throw error;
       const sameProcess = error.message.includes(`PID ${process.pid}`);
+      if (sameProcess && clock?.sleep === undefined && await waitForInProcessLockRelease(lockDir, name, epochBefore)) {
+        continue;
+      }
+      const remaining = deadline - readNow();
       const jitter = sameProcess ? 1 + Math.floor(Math.random() * 4) : 15 + Math.floor(Math.random() * 25);
       const waitMs = Math.min(remaining, jitter);
-      if (waitMs > 0) await delay(waitMs);
+      if (waitMs > 0) await (clock?.sleep ?? delay)(waitMs);
     }
   }
 }
@@ -765,9 +776,9 @@ export async function acquireWorkLockWithRetry(
 export async function updateWorkStore<T>(
   storePath: string,
   mutate: (store: WorkStore) => { readonly store: WorkStore; readonly result: T } | Promise<{ readonly store: WorkStore; readonly result: T }>,
-  options: { readonly lockTimeoutMs?: number } = {},
+  options: { readonly lockTimeoutMs?: number; readonly now?: () => number; readonly sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<T> {
-  const lock = await acquireWorkLockWithRetry(dirname(storePath), 'work', options.lockTimeoutMs ?? 5000);
+  const lock = await acquireWorkLockWithRetry(dirname(storePath), 'work', options.lockTimeoutMs ?? 5000, options);
   try {
     const current = await loadWorkStore(storePath);
     const { store: next, result } = await mutate(current);

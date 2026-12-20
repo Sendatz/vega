@@ -117,7 +117,7 @@ export function copyDirSync(
 ): void {
   mkdirSync(destinationDir, { recursive: true });
   for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
-    if (insideGitDir && entry.name.endsWith('.lock')) continue;
+    if (insideGitDir && (entry.name.endsWith('.lock') || entry.name.startsWith('tmp_pack_') || entry.name.startsWith('tmp_obj_'))) continue;
     const srcPath = join(sourceDir, entry.name);
     const destPath = join(destinationDir, entry.name);
     if (entry.isDirectory()) {
@@ -133,9 +133,15 @@ export function copyDirSync(
     } else if (entry.isFile()) {
       try {
         copyFileSync(srcPath, destPath, constants.COPYFILE_FICLONE);
-      } catch {
+      } catch (err) {
+        if (insideGitDir && err instanceof Error && 'code' in err && err.code === 'ENOENT') continue;
         rmSync(destPath, { force: true });
-        copyFileSync(srcPath, destPath, constants.COPYFILE_FICLONE);
+        try {
+          copyFileSync(srcPath, destPath, constants.COPYFILE_FICLONE);
+        } catch (retryErr) {
+          if (insideGitDir && retryErr instanceof Error && 'code' in retryErr && retryErr.code === 'ENOENT') continue;
+          throw retryErr;
+        }
       }
     }
   }

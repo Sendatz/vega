@@ -70,7 +70,8 @@ function branchesFrom(args: readonly string[]): string[] {
   return args.flatMap((argument) => argument.startsWith('b') && argument.includes('=') ? [argument.slice(argument.indexOf('=') + 1)] : []);
 }
 
-test('queries 151 items in stable groups with at most two requests in flight', async () => {
+test('queries 151 items in stable groups with at most two requests in flight', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const items = Array.from({ length: 151 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   let active = 0;
   let maximum = 0;
@@ -116,7 +117,8 @@ test('does not discover after an expired deadline and rejects an invalid deadlin
   assert.equal(calls, 0);
 });
 
-test('holds when the clock becomes nonfinite after a response', async () => {
+test('holds when the clock becomes nonfinite after a response', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   let reads = 0;
   const executor: WorkExecutor = async () => result(REPO_JSON);
   const observed = await observeRemoteGroups([item('one', 'feature/one')], {
@@ -156,7 +158,8 @@ test('times out a stalled request and rejects a response arriving exactly at the
   assert.equal(atCutoff[0]?.available, false);
 });
 
-test('rejects repo and group results at or after the per-call cutoff', async () => {
+test('rejects repo and group results at or after the per-call cutoff', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   for (const cutoff of [5_000, 5_001]) {
     for (const phase of ['repo', 'group'] as const) {
       let clock = 0;
@@ -172,7 +175,8 @@ test('rejects repo and group results at or after the per-call cutoff', async () 
   }
 });
 
-test('rejects backwards clock readings', async () => {
+test('rejects backwards clock readings', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   let reads = 0;
   const executor: WorkExecutor = async (_command, args) => result(
     args[0] === 'repo' ? REPO_JSON : group(['feature/one']),
@@ -250,7 +254,8 @@ test('retires only a timed-out lane and keeps its peer reading later groups', as
   assert.equal(observed[0]?.available, false);
 });
 
-test('keeps valid observations from other groups when one group is malformed', async () => {
+test('keeps valid observations from other groups when one group is malformed', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const items = Array.from({ length: 21 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   let groupCall = 0;
   const executor: WorkExecutor = async (_command, args) => {
@@ -263,7 +268,8 @@ test('keeps valid observations from other groups when one group is malformed', a
   assert.equal(observed[20]?.available, false);
 });
 
-test('maps phase-inverted results to the original item order', async () => {
+test('maps phase-inverted results to the original item order', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const items = Array.from({ length: 21 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   let groupCall = 0;
   let releaseFirst: () => void = () => {};
@@ -286,7 +292,8 @@ test('maps phase-inverted results to the original item order', async () => {
   assert.equal(observed[20]?.available && observed[20].pr?.number, 220);
 });
 
-test('marks duplicate discoveries unavailable across chunk boundaries', async () => {
+test('marks duplicate discoveries unavailable across chunk boundaries', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const items = Array.from({ length: 21 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   const executor: WorkExecutor = async (_command, args) => {
     if (args[0] === 'repo') return result(REPO_JSON);
@@ -297,7 +304,8 @@ test('marks duplicate discoveries unavailable across chunk boundaries', async ()
   assert.equal(observed[20]?.available, false);
 });
 
-test('holds all members when a raw discovery is ambiguous inside another batch', async () => {
+test('holds all members when a raw discovery is ambiguous inside another batch', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   for (const duplicateIndexes of [[0, 1, 20], [0, 20, 21]]) {
     const items = Array.from({ length: 22 }, (_, index) => item(`id-${index}`, `feature/${index}`));
     let releaseFirst: () => void = () => {};
@@ -324,7 +332,8 @@ test('holds all members when a raw discovery is ambiguous inside another batch',
   }
 });
 
-test('counts repeated raw nodes for one item as one discovered index', async () => {
+test('counts repeated raw nodes for one item as one discovered index', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const items = Array.from({ length: 21 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   const executor: WorkExecutor = async (_command, args) => {
     if (args[0] === 'repo') return result(REPO_JSON);
@@ -356,7 +365,8 @@ test('counts repeated raw nodes for one item as one discovered index', async () 
   assert.equal(observed[20]?.available && observed[20].pr?.number, 800);
 });
 
-test('holds across batches when an ambiguous partial discovery shares a reserved PR', async () => {
+test('holds across batches when an ambiguous partial discovery shares a reserved PR', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const stopped: WorkItem = {
     ...item('stopped', 'feature/stopped', 77),
     stage: 'stopped',
@@ -391,7 +401,8 @@ test('holds across batches when an ambiguous partial discovery shares a reserved
   assert.equal(observed[21]?.available, false);
 });
 
-test('holds duplicate task IDs, branches, and known PR reservations', async () => {
+test('holds duplicate task IDs, branches, and known PR reservations', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const items = [
     item('same', 'feature/one'),
     item('same', 'feature/two'),
@@ -409,7 +420,8 @@ test('holds duplicate task IDs, branches, and known PR reservations', async () =
   assert.equal(observed[6]?.available, true);
 });
 
-test('does not query terminal tasks and retains their known PR reservations', async () => {
+test('does not query terminal tasks and retains their known PR reservations', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const stopped: WorkItem = {
     ...item('stopped', 'feature/stopped', 500),
     stage: 'stopped',

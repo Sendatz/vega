@@ -726,18 +726,36 @@ test('work store validates schema, decodes legacy wire stages/reasons, resolves 
   assert.equal(cleared.activeRun, undefined);
 
   const handle = await acquireLock(dir, 'work');
-  setTimeout(() => { void releaseLock(handle); }, 80);
+  let releaseClock = 0;
+  let released = false;
   const id = await updateWorkStore(storePath, (store) => {
     const alloc = allocateWorkId(store);
     const created = createWork({ title: 'After lock', kind: 'change', ownerId: 'ana', binding: BINDING }, alloc.id, T0);
     return { store: { ...store, nextSeq: alloc.nextSeq, items: [created] }, result: alloc.id };
-  }, { lockTimeoutMs: 2000 });
+  }, {
+    lockTimeoutMs: 2000,
+    now: () => releaseClock,
+    sleep: async (ms) => {
+      releaseClock += ms;
+      if (releaseClock >= 80 && !released) {
+        released = true;
+        await releaseLock(handle);
+      }
+    },
+  });
   assert.equal(id, 'task-1');
 
   const held = await acquireLock(dir, 'work');
   t.after(() => releaseLock(held));
+  let expireClock = 0;
   await assert.rejects(
-    () => updateWorkStore(storePath, (store) => ({ store, result: undefined }), { lockTimeoutMs: 60 }),
+    () => updateWorkStore(storePath, (store) => ({ store, result: undefined }), {
+      lockTimeoutMs: 60,
+      now: () => expireClock,
+      sleep: async (ms) => {
+        expireClock += ms;
+      },
+    }),
     /Lock work is held by PID/,
   );
 });

@@ -59,7 +59,7 @@ test('only the producer uses pull_request_target and reads the approval variable
 
 for (const scenario of scenarios) {
   test(`producer artifact reaches the consumer for ${scenario.label}`, async t => {
-    const { root, candidate, env, evidence, headRepo } = await produceArtifact(t, scenario);
+    const { root, candidate, env, evidence, headRepo } = await produceArtifact(t, scenario, { inMemoryFetch: true });
     const result = join(root, 'consumer-output');
     assert.equal(evidence.decision, scenario.decision);
     assert.equal(evidence.reason, scenario.reason);

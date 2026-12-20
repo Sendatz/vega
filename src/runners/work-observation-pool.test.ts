@@ -90,7 +90,8 @@ function local(headSha = HEAD): WorkObservation {
   };
 }
 
-test('observes 151 items with four local calls at most and preserves input keyed results under reversed completion', async () => {
+test('observes 151 items with four local calls at most and preserves input keyed results under reversed completion', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const items = Array.from({ length: 151 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   const releases: Array<() => void> = [];
   let entered = 0;
@@ -124,7 +125,8 @@ test('observes 151 items with four local calls at most and preserves input keyed
   for (const [index, entry] of items.entries()) assert.equal(observed[entry.id]?.branchHeadSha, index.toString(16).padStart(40, '0'));
 });
 
-test('keeps local fields and replaces only remote with the grouped observation', async () => {
+test('keeps local fields and replaces only remote with the grouped observation', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const entry = item('one', 'feature/one', 10);
   const observed = await observeTaskPool([entry], {
     cwd: ROOT, env: ENV, deadlineMs: Date.now() + 60_000,
@@ -137,7 +139,8 @@ test('keeps local fields and replaces only remote with the grouped observation',
   });
 });
 
-test('preserves a genuine absence of a pull request and local ancestry', async () => {
+test('preserves a genuine absence of a pull request and local ancestry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const observed = await observeTaskPool([item('one', 'feature/one')], {
     cwd: ROOT, env: ENV, deadlineMs: Date.now() + 60_000,
     executor: executor(() => JSON.stringify({ data: { repository: {
@@ -149,7 +152,8 @@ test('preserves a genuine absence of a pull request and local ancestry', async (
   assert.deepEqual(observed.one, { ...local(), remote: { available: true } });
 });
 
-test('holds ambiguous remote observations and omits local ancestry', async () => {
+test('holds ambiguous remote observations and omits local ancestry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const observed = await observeTaskPool([item('one', 'feature/one')], {
     cwd: ROOT, env: ENV, deadlineMs: Date.now() + 60_000,
     executor: executor(() => JSON.stringify({ data: { repository: {} } })),
@@ -164,7 +168,8 @@ test('holds ambiguous remote observations and omits local ancestry', async () =>
   assert.equal(observed.one.remote.available, false);
 });
 
-test('holds a merged PR whose actual local branch head is stale', async () => {
+test('holds a merged PR whose actual local branch head is stale', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const entry = item('one', 'feature/one', 10, true);
   const observed = await observeTaskPool([entry], {
     cwd: ROOT, env: ENV, deadlineMs: Date.now() + 60_000,
@@ -180,7 +185,8 @@ test('holds a merged PR whose actual local branch head is stale', async () => {
   });
 });
 
-test('keeps an exact merged observation and does not mutate the input item', async () => {
+test('keeps an exact merged observation and does not mutate the input item', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const entry = item('one', 'feature/one', 10, true);
   const before = structuredClone(entry);
   const observed = await observeTaskPool([entry], {
@@ -193,7 +199,8 @@ test('keeps an exact merged observation and does not mutate the input item', asy
   assert.deepEqual(entry, before);
 });
 
-test('rejects any local callback error', async () => {
+test('rejects any local callback error', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   await assert.rejects(observeTaskPool([item('one', 'feature/one')], {
     cwd: ROOT, env: ENV, deadlineMs: Date.now() + 60_000,
     executor: executor(() => JSON.stringify({ data: { repository: { nameWithOwner: REPOSITORY } } })),

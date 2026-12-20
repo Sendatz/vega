@@ -8,6 +8,56 @@ export interface LockHandle {
   readonly ownerFile: string;
 }
 
+const activeInProcessLocks = new Set<string>();
+const inProcessLockEpochs = new Map<string, number>();
+const inProcessLockWaiters = new Map<string, Set<() => void>>();
+const inProcessContentionListeners = new Map<string, Set<() => void>>();
+
+function bumpInProcessLockEpoch(path: string): void {
+  inProcessLockEpochs.set(path, (inProcessLockEpochs.get(path) ?? 0) + 1);
+}
+
+export function readInProcessLockEpoch(lockDir: string, name: string): number {
+  return inProcessLockEpochs.get(join(lockDir, `${name}.lock`)) ?? 0;
+}
+
+function notifyWaiters(map: Map<string, Set<() => void>>, path: string): void {
+  const listeners = map.get(path);
+  if (listeners === undefined) return;
+  map.delete(path);
+  for (const listener of listeners) listener();
+}
+
+export function waitForInProcessLockRelease(lockDir: string, name: string, epochBefore?: number): Promise<boolean> {
+  const path = join(lockDir, `${name}.lock`);
+  if (!activeInProcessLocks.has(path)) {
+    const progressed = epochBefore !== undefined && (inProcessLockEpochs.get(path) ?? 0) !== epochBefore;
+    return Promise.resolve(progressed);
+  }
+  return new Promise<boolean>((resolve) => {
+    let waiters = inProcessLockWaiters.get(path);
+    if (waiters === undefined) {
+      waiters = new Set();
+      inProcessLockWaiters.set(path, waiters);
+    }
+    waiters.add(() => resolve(true));
+    notifyWaiters(inProcessContentionListeners, path);
+  });
+}
+
+export function waitForInProcessLockContention(lockDir: string, name: string): Promise<void> {
+  const path = join(lockDir, `${name}.lock`);
+  if ((inProcessLockWaiters.get(path)?.size ?? 0) > 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let listeners = inProcessContentionListeners.get(path);
+    if (listeners === undefined) {
+      listeners = new Set();
+      inProcessContentionListeners.set(path, listeners);
+    }
+    listeners.add(resolve);
+  });
+}
+
 function hasCode(error: unknown, ...codes: string[]): boolean {
   return error instanceof Error && 'code' in error
     && typeof error.code === 'string' && codes.includes(error.code);
@@ -46,12 +96,16 @@ export async function acquireLock(lockDir: string, name: string): Promise<LockHa
   const path = join(lockDir, `${name}.lock`);
   const ownerFile = `${process.pid}-${randomUUID()}.pid`;
   const temporary = await mkdtemp(join(lockDir, '.svega-lock-'));
+  let moved = false;
   try {
     await writeFile(join(temporary, ownerFile), '');
     for (;;) {
       try {
         // Rename publishes a complete lock and cannot replace a nonempty lock directory.
         await rename(temporary, path);
+        moved = true;
+        activeInProcessLocks.add(path);
+        bumpInProcessLockEpoch(path);
         return { path, ownerFile };
       } catch (error) {
         if (!hasCode(error, 'EEXIST', 'ENOTEMPTY')) throw error;
@@ -62,7 +116,7 @@ export async function acquireLock(lockDir: string, name: string): Promise<LockHa
       await releaseLock(owner);
     }
   } finally {
-    await rm(temporary, { recursive: true, force: true });
+    if (!moved) await rm(temporary, { recursive: true, force: true });
   }
 }
 
@@ -92,5 +146,9 @@ export async function releaseLock({ path, ownerFile }: LockHandle): Promise<void
     await rmdir(path);
   } catch (error) {
     if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
+  } finally {
+    activeInProcessLocks.delete(path);
+    bumpInProcessLockEpoch(path);
+    notifyWaiters(inProcessLockWaiters, path);
   }
 }

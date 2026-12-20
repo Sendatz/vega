@@ -3,7 +3,10 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { featureEnvironment, type FeatureEnvironment, type FeatureEnvironmentInput } from './feature-environment.js';
 
-type FeatureWorkspaceInput = Omit<FeatureEnvironmentInput, 'featureDir' | 'port'> & { readonly runDir: string };
+type FeatureWorkspaceInput = Omit<FeatureEnvironmentInput, 'featureDir' | 'port'> & {
+  readonly runDir: string;
+  readonly reservePort?: () => Promise<number>;
+};
 
 type FeatureWorkspace = FeatureEnvironment & { readonly featureDir: string; readonly port: number };
 
@@ -29,7 +32,7 @@ async function freePort(): Promise<number> {
 export async function prepareFeatureWorkspace(input: FeatureWorkspaceInput): Promise<FeatureWorkspace> {
   const featureDir = await mkdtemp(join(input.runDir, `${safeName(input.featureId)}-`));
   try {
-    const port = await freePort();
+    const port = await (input.reservePort ?? freePort)();
     const environment = featureEnvironment({ ...input, featureDir, port });
     const { workdir, tmpDir, evidenceDir, serviceEvidenceDir } = environment;
     for (const dir of [workdir, tmpDir, evidenceDir, serviceEvidenceDir]) await mkdir(dir, { mode: 0o700 });

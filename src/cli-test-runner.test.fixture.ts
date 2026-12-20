@@ -14,6 +14,7 @@ const cliEntrypoint = fileURLToPath(new URL('./cli.js', import.meta.url));
 let cachedGitBinary: string | undefined;
 let templateRootDir: string | undefined;
 let emptyMainGitTemplate: string | undefined;
+const seenCommittedRepoKeys = new Set<string>();
 const committedRepoTemplates = new Map<string, string>();
 
 function ensureTemplateRoot(): string {
@@ -65,30 +66,33 @@ export function initEmptyMainGitRepo(
   user = { name: 'Test User', email: 'test@example.com' },
 ): void {
   if (
+    (process.platform === 'darwin' || process.platform === 'linux')
+    && !/[\r\n]/.test(user.name)
+    && !/[\r\n]/.test(user.email)
+  ) {
+    const dotGit = join(targetRepoDir, '.git');
+    for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
+      mkdirSync(join(dotGit, sub), { recursive: true });
+    }
+    writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
+    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+    writeFileSync(
+      join(dotGit, 'config'),
+      `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\tname = ${user.name}\n\temail = ${user.email}\n`,
+    );
+    return;
+  }
+  if (
     emptyMainGitTemplate === undefined
     && user.name === 'Test User'
     && user.email === 'test@example.com'
   ) {
     const tpl = join(ensureTemplateRoot(), 'empty-main');
-    if (process.platform === 'darwin' || process.platform === 'linux') {
-      const dotGit = join(tpl, '.git');
-      for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
-        mkdirSync(join(dotGit, sub), { recursive: true });
-      }
-      writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
-      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
-      writeFileSync(
-        join(dotGit, 'config'),
-        `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\tname = ${user.name}\n\temail = ${user.email}\n`,
-      );
-      emptyMainGitTemplate = dotGit;
-    } else {
-      mkdirSync(tpl, { recursive: true });
-      execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: tpl, env: cleanTemplateGitEnv });
-      execFileSync('git', ['config', 'user.name', user.name], { cwd: tpl, env: cleanTemplateGitEnv });
-      execFileSync('git', ['config', 'user.email', user.email], { cwd: tpl, env: cleanTemplateGitEnv });
-      emptyMainGitTemplate = join(tpl, '.git');
-    }
+    mkdirSync(tpl, { recursive: true });
+    execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: tpl, env: cleanTemplateGitEnv });
+    execFileSync('git', ['config', 'user.name', user.name], { cwd: tpl, env: cleanTemplateGitEnv });
+    execFileSync('git', ['config', 'user.email', user.email], { cwd: tpl, env: cleanTemplateGitEnv });
+    emptyMainGitTemplate = join(tpl, '.git');
   }
   mkdirSync(targetRepoDir, { recursive: true });
   if (emptyMainGitTemplate !== undefined && user.name === 'Test User' && user.email === 'test@example.com') {
@@ -106,28 +110,32 @@ export function initCommittedGitRepo(
   commitMessage = 'init',
 ): void {
   const key = JSON.stringify([commitMessage, Object.entries(files).sort(([a], [b]) => a.localeCompare(b))]);
-  let tpl = committedRepoTemplates.get(key);
-  if (tpl === undefined && committedRepoTemplates.size < 16) {
-    tpl = join(ensureTemplateRoot(), `committed-${committedRepoTemplates.size}`);
-    initEmptyMainGitRepo(tpl);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(tpl, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content);
-    }
-    if (tryCommitAllLooseSync(tpl, { message: commitMessage, allowEmpty: Object.keys(files).length === 0 }) === undefined) {
-      if (Object.keys(files).length > 0) {
-        execFileSync('git', ['add', '.'], { cwd: tpl, env: cleanTemplateGitEnv });
-        execFileSync('git', ['commit', '-qm', commitMessage], { cwd: tpl, env: cleanTemplateGitEnv });
-      } else {
-        execFileSync('git', ['commit', '--allow-empty', '-qm', commitMessage], { cwd: tpl, env: cleanTemplateGitEnv });
+  if (seenCommittedRepoKeys.has(key)) {
+    let tpl = committedRepoTemplates.get(key);
+    if (tpl === undefined && committedRepoTemplates.size < 16) {
+      tpl = join(ensureTemplateRoot(), `committed-${committedRepoTemplates.size}`);
+      initEmptyMainGitRepo(tpl);
+      for (const [rel, content] of Object.entries(files)) {
+        const abs = join(tpl, rel);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, content);
       }
+      if (tryCommitAllLooseSync(tpl, { message: commitMessage, allowEmpty: Object.keys(files).length === 0 }) === undefined) {
+        if (Object.keys(files).length > 0) {
+          execFileSync('git', ['add', '.'], { cwd: tpl, env: cleanTemplateGitEnv });
+          execFileSync('git', ['commit', '-qm', commitMessage], { cwd: tpl, env: cleanTemplateGitEnv });
+        } else {
+          execFileSync('git', ['commit', '--allow-empty', '-qm', commitMessage], { cwd: tpl, env: cleanTemplateGitEnv });
+        }
+      }
+      committedRepoTemplates.set(key, tpl);
     }
-    committedRepoTemplates.set(key, tpl);
-  }
-  if (tpl !== undefined) {
-    copyTemplateDirSync(tpl, targetRepoDir);
-    return;
+    if (tpl !== undefined) {
+      copyTemplateDirSync(tpl, targetRepoDir);
+      return;
+    }
+  } else {
+    seenCommittedRepoKeys.add(key);
   }
   initEmptyMainGitRepo(targetRepoDir);
   for (const [rel, content] of Object.entries(files)) {
