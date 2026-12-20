@@ -5,7 +5,7 @@ import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat,
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import { copyTemplateDirSync } from '../core/cache.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 
@@ -35,6 +35,7 @@ interface Source {
   readonly shallow: string;
   readonly objectFormat: string;
   readonly headContainsTrunk: boolean;
+  readonly hasPackFiles: boolean;
 }
 
 const execFileAsync = promisify(execFile);
@@ -102,9 +103,17 @@ export async function localCommit(repoRoot: string, sha: string, parent: '' | '^
   if (isSystemGitCandidateActive()) {
     const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
     const expectedLen = fastMeta?.objectFormat === 'sha256' ? 64 : 40;
-    if (fastMeta !== undefined && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined) {
+    if (fastMeta !== undefined) {
+      let shallowSet: Set<string> | undefined;
+      if (statSync(fastMeta.shallow, { throwIfNoEntry: false })?.isFile()) {
+        try {
+          shallowSet = new Set(readFileSync(fastMeta.shallow, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+        } catch {
+          shallowSet = undefined;
+        }
+      }
       if (sha.length !== expectedLen) {
-        if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) return undefined;
+        if (!fastMeta.hasPackFiles) return undefined;
       } else {
         const raw = tryInflateLooseObject(fastMeta.objectsChain, sha, expectedLen);
         if (raw !== undefined) {
@@ -112,12 +121,13 @@ export async function localCommit(repoRoot: string, sha: string, parent: '' | '^
           const info = tryReadLooseCommitInfo(fastMeta.objectsChain, sha, expectedLen);
           if (info !== undefined) {
             if (parent === '') return sha;
+            if (shallowSet?.has(sha)) return undefined;
             const firstParent = info.parents[0];
             if (firstParent === undefined) return undefined;
             if (tryReadLooseCommitInfo(fastMeta.objectsChain, firstParent, expectedLen) !== undefined) return firstParent;
-            if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) return undefined;
+            if (!fastMeta.hasPackFiles) return undefined;
           }
-        } else if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) {
+        } else if (!fastMeta.hasPackFiles) {
           return undefined;
         }
       }
@@ -191,10 +201,6 @@ function tryInflateLooseObject(objectsDirs: readonly string[], sha: string, expe
   return undefined;
 }
 
-function tryInflateLooseSha1(objectsDirs: readonly string[], sha: string): Buffer | undefined {
-  return tryInflateLooseObject(objectsDirs, sha, 40);
-}
-
 function tryReadLooseCommitInfo(
   objectsDirs: readonly string[],
   sha: string,
@@ -222,20 +228,14 @@ function tryReadLooseCommitInfo(
   return tree === undefined ? undefined : { tree, parents };
 }
 
-function tryReadLooseSha1CommitInfo(
-  objectsDirs: readonly string[],
-  sha: string,
-): { readonly tree: string; readonly parents: readonly string[] } | undefined {
-  return tryReadLooseCommitInfo(objectsDirs, sha, 40);
-}
-
-function tryIsLooseSha1Ancestor(
+function tryIsLooseAncestor(
   objectsDirs: readonly string[],
   ancestorSha: string,
   descendantSha: string,
+  expectedLen = 40,
   maxVisits = 64,
 ): boolean | undefined {
-  if (tryReadLooseSha1CommitInfo(objectsDirs, ancestorSha) === undefined) return undefined;
+  if (tryReadLooseCommitInfo(objectsDirs, ancestorSha, expectedLen) === undefined) return undefined;
   if (ancestorSha === descendantSha) return true;
   const visited = new Set<string>([descendantSha]);
   const queue: string[] = [descendantSha];
@@ -243,7 +243,7 @@ function tryIsLooseSha1Ancestor(
     if (visited.size > maxVisits) return undefined;
     const cur = queue.shift();
     if (cur === undefined) break;
-    const info = tryReadLooseSha1CommitInfo(objectsDirs, cur);
+    const info = tryReadLooseCommitInfo(objectsDirs, cur, expectedLen);
     if (info === undefined) return undefined;
     for (const parent of info.parents) {
       if (parent === ancestorSha) return true;
@@ -448,18 +448,21 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
   for (const sha of [baseSha, headSha, trunkSha]) {
     if (!fullOid.test(sha)) throw new Error(`Expected a full lowercase commit ID: ${sha}`);
   }
+  if (!statSync(input.repoRoot, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Repository directory does not exist: ${input.repoRoot}`);
+  }
   const fastMeta = await resolveCandidateSourceMetadata(input.repoRoot);
-  const canFastVerify = fastMeta !== undefined && fastMeta.objectFormat === 'sha1';
+  const canFastVerify = fastMeta !== undefined && (fastMeta.objectFormat === 'sha1' || fastMeta.objectFormat === 'sha256');
+  const expectedLen = fastMeta?.objectFormat === 'sha256' ? 64 : 40;
   const canFastRejectNonCommit = canFastVerify
     && !fastMeta.hasPackFiles
-    && !fastMeta.hasPromisor
     && statSync(join(fastMeta.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) === undefined;
   const canFastAncestry = canFastVerify
     && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined;
   for (const sha of new Set([baseSha, headSha, trunkSha])) {
-    if (canFastVerify && tryReadLooseSha1CommitInfo(fastMeta.objectsChain, sha) !== undefined) continue;
+    if (canFastVerify && tryReadLooseCommitInfo(fastMeta.objectsChain, sha, expectedLen) !== undefined) continue;
     if (canFastRejectNonCommit) {
-      const raw = tryInflateLooseSha1(fastMeta.objectsChain, sha);
+      const raw = tryInflateLooseObject(fastMeta.objectsChain, sha, expectedLen);
       if (raw === undefined || (raw.subarray(0, 7).toString('latin1') !== 'commit ' && raw.subarray(0, 4).toString('latin1') !== 'tag ')) {
         throw new Error(`Not a commit in the target repository: ${sha}`);
       }
@@ -470,7 +473,7 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
   let baseIsAncestorOfHead = baseSha === headSha;
   for (const tip of new Set([headSha, trunkSha])) {
     if (tip === baseSha) continue;
-    const fastAnc = canFastAncestry ? tryIsLooseSha1Ancestor(fastMeta.objectsChain, baseSha, tip) : undefined;
+    const fastAnc = canFastAncestry ? tryIsLooseAncestor(fastMeta.objectsChain, baseSha, tip, expectedLen) : undefined;
     if (fastAnc === false || (fastAnc !== true && !(await isAncestor(input.repoRoot, env, baseSha, tip)))) {
       throw new Error(`Base ${baseSha} is not an ancestor of ${tip}`);
     }
@@ -485,6 +488,7 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
       shallow: fastMeta.shallow,
       objectFormat: fastMeta.objectFormat,
       headContainsTrunk,
+      hasPackFiles: fastMeta.hasPackFiles,
     };
   }
   const gitPath = async (name: string): Promise<string> => resolve(input.repoRoot, await read('rev-parse', '--git-path', name));
@@ -500,6 +504,7 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
     shallow: await gitPath('shallow'),
     objectFormat: await read('rev-parse', '--show-object-format'),
     headContainsTrunk,
+    hasPackFiles: true,
   };
 }
 
@@ -547,16 +552,18 @@ function getSharedGitSkeleton(objectFormat: string): string | undefined {
       });
     }
     const tplDir = join(sharedGitSkeletonRoot, objectFormat);
-    if (objectFormat === 'sha1' && (process.platform === 'darwin' || process.platform === 'linux')) {
+    if ((objectFormat === 'sha1' || objectFormat === 'sha256') && (process.platform === 'darwin' || process.platform === 'linux')) {
       const dotGit = join(tplDir, '.git');
       for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
         mkdirSync(join(dotGit, sub), { recursive: true });
       }
       writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
       const ignoreCaseLine = process.platform === 'darwin' ? '\tignorecase = true\n' : '';
+      const repoVer = objectFormat === 'sha256' ? '1' : '0';
+      const extBlock = objectFormat === 'sha256' ? '[extensions]\n\tobjectformat = sha256\n' : '';
       writeFileSync(
         join(dotGit, 'config'),
-        `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${ignoreCaseLine}\thooksPath = /dev/null\n\tprecomposeunicode = false\n`,
+        `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${ignoreCaseLine}\thooksPath = /dev/null\n\tprecomposeunicode = false\n${extBlock}`,
       );
       sharedGitSkeletons.set(objectFormat, dotGit);
       return dotGit;
@@ -592,8 +599,10 @@ async function createSharedRepository(directory: string, source: Source): Promis
 function parseLooseTreeEntries(
   objectsDirs: readonly string[],
   treeOid: string,
+  expectedLen = 40,
 ): Map<string, { readonly mode: string; readonly oid: string }> | undefined {
-  const raw = tryInflateLooseSha1(objectsDirs, treeOid);
+  const oidByteLen = expectedLen === 64 ? 32 : 20;
+  const raw = tryInflateLooseObject(objectsDirs, treeOid, expectedLen);
   if (raw === undefined) return undefined;
   const nul = raw.indexOf(0);
   if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return undefined;
@@ -603,7 +612,7 @@ function parseLooseTreeEntries(
     const sp = raw.indexOf(0x20, offset);
     if (sp < 0) return undefined;
     const entryNul = raw.indexOf(0x00, sp + 1);
-    if (entryNul < 0 || entryNul + 21 > raw.length) return undefined;
+    if (entryNul < 0 || entryNul + 1 + oidByteLen > raw.length) return undefined;
     const mode = raw.subarray(offset, sp).toString('latin1');
     if (mode === '160000') return undefined;
     const nameBytes = raw.subarray(sp + 1, entryNul);
@@ -611,9 +620,9 @@ function parseLooseTreeEntries(
       if (byte < 0x20 || byte >= 0x7f) return undefined;
     }
     const name = nameBytes.toString('latin1');
-    const oid = raw.subarray(entryNul + 1, entryNul + 21).toString('hex');
+    const oid = raw.subarray(entryNul + 1, entryNul + 1 + oidByteLen).toString('hex');
     entries.set(name, { mode: mode === '040000' ? '40000' : mode, oid });
-    offset = entryNul + 21;
+    offset = entryNul + 1 + oidByteLen;
   }
   return entries;
 }
@@ -622,6 +631,7 @@ function tryDiffLooseTrees(
   objectsDirs: readonly string[],
   treeA: string,
   treeB: string,
+  expectedLen = 40,
 ): string[] | undefined {
   if (treeA === treeB) return [];
   let visited = 0;
@@ -629,7 +639,7 @@ function tryDiffLooseTrees(
   const collectAll = (treeOid: string, prefix: string): boolean => {
     visited += 1;
     if (visited > 128) return false;
-    const entries = parseLooseTreeEntries(objectsDirs, treeOid);
+    const entries = parseLooseTreeEntries(objectsDirs, treeOid, expectedLen);
     if (entries === undefined) return false;
     for (const [name, entry] of entries) {
       const full = prefix === '' ? name : `${prefix}/${name}`;
@@ -644,8 +654,8 @@ function tryDiffLooseTrees(
   const walkPair = (oidA: string, oidB: string, prefix: string): boolean => {
     visited += 1;
     if (visited > 128) return false;
-    const mapA = parseLooseTreeEntries(objectsDirs, oidA);
-    const mapB = parseLooseTreeEntries(objectsDirs, oidB);
+    const mapA = parseLooseTreeEntries(objectsDirs, oidA, expectedLen);
+    const mapB = parseLooseTreeEntries(objectsDirs, oidB, expectedLen);
     if (mapA === undefined || mapB === undefined) return false;
     const names = new Set([...mapA.keys(), ...mapB.keys()]);
     for (const name of names) {
@@ -683,12 +693,274 @@ function tryDiffLooseTrees(
   return walkPair(treeA, treeB, '') ? [...changed].sort() : undefined;
 }
 
+function flattenLooseCandidateTree(
+  objectsDirs: readonly string[],
+  treeOid: string,
+  expectedLen: number,
+): Map<string, { readonly mode: string; readonly oid: string }> | undefined {
+  const out = new Map<string, { readonly mode: string; readonly oid: string }>();
+  let visited = 0;
+  const walk = (oid: string, prefix: string): boolean => {
+    visited += 1;
+    if (visited > 128 || out.size > 64) return false;
+    const entries = parseLooseTreeEntries(objectsDirs, oid, expectedLen);
+    if (entries === undefined) return false;
+    for (const [name, entry] of entries) {
+      if (name === '.gitattributes' || name === '.gitignore') return false;
+      const full = prefix === '' ? name : `${prefix}/${name}`;
+      if (entry.mode === '40000') {
+        if (!walk(entry.oid, full)) return false;
+      } else if (entry.mode === '100644' || entry.mode === '100755') {
+        out.set(full, entry);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  return walk(treeOid, '') ? out : undefined;
+}
+
+function tryFindUniqueLooseMergeBase(
+  objectsDirs: readonly string[],
+  shaA: string,
+  shaB: string,
+  expectedLen: number,
+): string | undefined {
+  const collectAncestors = (start: string): Map<string, readonly string[]> | undefined => {
+    const map = new Map<string, readonly string[]>();
+    const queue = [start];
+    while (queue.length > 0) {
+      if (map.size > 64) return undefined;
+      const cur = queue.shift();
+      if (cur === undefined || map.has(cur)) continue;
+      const info = tryReadLooseCommitInfo(objectsDirs, cur, expectedLen);
+      if (info === undefined) return undefined;
+      map.set(cur, info.parents);
+      for (const p of info.parents) {
+        if (!map.has(p)) queue.push(p);
+      }
+    }
+    return map;
+  };
+  const ancA = collectAncestors(shaA);
+  const ancB = collectAncestors(shaB);
+  if (ancA === undefined || ancB === undefined) return undefined;
+  const common = [...ancA.keys()].filter((c) => ancB.has(c));
+  if (common.length === 0) return undefined;
+  const dominated = new Set<string>();
+  for (const c of common) {
+    const queue = [...(ancA.get(c) ?? [])];
+    while (queue.length > 0) {
+      const p = queue.shift();
+      if (p === undefined || dominated.has(p)) continue;
+      dominated.add(p);
+      for (const gp of ancA.get(p) ?? []) queue.push(gp);
+    }
+  }
+  const best = common.filter((c) => !dominated.has(c));
+  return best.length === 1 ? best[0] : undefined;
+}
+
+function writeLooseCandidateObjectSync(
+  objectsDir: string,
+  payload: Buffer,
+  hashAlg: 'sha1' | 'sha256',
+): string {
+  const oid = createHash(hashAlg).update(payload).digest('hex');
+  const dir = join(objectsDir, oid.slice(0, 2));
+  const dest = join(dir, oid.slice(2));
+  if (!statSync(dest, { throwIfNoEntry: false })?.isFile()) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(dest, deflateSync(payload));
+  }
+  return oid;
+}
+
+function writeLooseCandidateTreeFromFlatMap(
+  objectsDir: string,
+  files: ReadonlyMap<string, { readonly mode: string; readonly oid: string }>,
+  hashAlg: 'sha1' | 'sha256',
+): string {
+  interface NodeDir {
+    readonly subdirs: Map<string, NodeDir>;
+    readonly leaves: Map<string, { readonly mode: string; readonly oid: string }>;
+  }
+  const root: NodeDir = { subdirs: new Map(), leaves: new Map() };
+  for (const [relPath, entry] of files) {
+    const parts = relPath.split('/');
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      if (seg === undefined) continue;
+      let next = cur.subdirs.get(seg);
+      if (next === undefined) {
+        next = { subdirs: new Map(), leaves: new Map() };
+        cur.subdirs.set(seg, next);
+      }
+      cur = next;
+    }
+    const leaf = parts[parts.length - 1];
+    if (leaf !== undefined) cur.leaves.set(leaf, entry);
+  }
+  const serialize = (node: NodeDir): string => {
+    const items: { readonly sortKey: Buffer; readonly record: Buffer }[] = [];
+    for (const [name, child] of node.subdirs) {
+      const childHex = serialize(child);
+      items.push({
+        sortKey: Buffer.from(`${name}/`, 'utf8'),
+        record: Buffer.concat([Buffer.from(`40000 ${name}\0`, 'utf8'), Buffer.from(childHex, 'hex')]),
+      });
+    }
+    for (const [name, leaf] of node.leaves) {
+      items.push({
+        sortKey: Buffer.from(name, 'utf8'),
+        record: Buffer.concat([Buffer.from(`${leaf.mode} ${name}\0`, 'utf8'), Buffer.from(leaf.oid, 'hex')]),
+      });
+    }
+    items.sort((a, b) => Buffer.compare(a.sortKey, b.sortKey));
+    const body = Buffer.concat(items.map((item) => item.record));
+    const payload = Buffer.concat([Buffer.from(`tree ${body.length}\0`, 'latin1'), body]);
+    return writeLooseCandidateObjectSync(objectsDir, payload, hashAlg);
+  };
+  return serialize(root);
+}
+
+function tryMergeLooseCandidateInProcess(
+  directory: string,
+  trunkSha: string,
+  headSha: string,
+  objectsDirs: readonly string[],
+  objectFormat: 'sha1' | 'sha256',
+): string | undefined {
+  if (!isSystemGitCandidateActive()) return undefined;
+  const expectedLen = objectFormat === 'sha256' ? 64 : 40;
+  const baseSha = tryFindUniqueLooseMergeBase(objectsDirs, trunkSha, headSha, expectedLen);
+  if (baseSha === undefined) return undefined;
+  const baseTreeSha = tryReadLooseCommitInfo(objectsDirs, baseSha, expectedLen)?.tree;
+  const trunkTreeSha = tryReadLooseCommitInfo(objectsDirs, trunkSha, expectedLen)?.tree;
+  const headTreeSha = tryReadLooseCommitInfo(objectsDirs, headSha, expectedLen)?.tree;
+  if (baseTreeSha === undefined || trunkTreeSha === undefined || headTreeSha === undefined) return undefined;
+  const baseMap = flattenLooseCandidateTree(objectsDirs, baseTreeSha, expectedLen);
+  const trunkMap = flattenLooseCandidateTree(objectsDirs, trunkTreeSha, expectedLen);
+  const headMap = flattenLooseCandidateTree(objectsDirs, headTreeSha, expectedLen);
+  if (baseMap === undefined || trunkMap === undefined || headMap === undefined) return undefined;
+
+  const sameEntry = (
+    a: { readonly mode: string; readonly oid: string } | undefined,
+    b: { readonly mode: string; readonly oid: string } | undefined,
+  ): boolean => a !== undefined && b !== undefined && a.mode === b.mode && a.oid === b.oid;
+
+  const pairExactRenames = (
+    sideMap: ReadonlyMap<string, { readonly mode: string; readonly oid: string }>,
+  ): { readonly baseToSide: Map<string, string>; readonly sideAdditionsUsed: Set<string> } | undefined => {
+    const deleted = [...baseMap.entries()].filter(([p]) => !sideMap.has(p));
+    const added = [...sideMap.entries()].filter(([p]) => !baseMap.has(p));
+    const delByKey = new Map<string, string[]>();
+    for (const [p, e] of deleted) {
+      const k = `${e.mode}:${e.oid}`;
+      delByKey.set(k, [...(delByKey.get(k) ?? []), p]);
+    }
+    const addByKey = new Map<string, string[]>();
+    for (const [p, e] of added) {
+      const k = `${e.mode}:${e.oid}`;
+      addByKey.set(k, [...(addByKey.get(k) ?? []), p]);
+    }
+    const baseToSide = new Map<string, string>();
+    const sideAdditionsUsed = new Set<string>();
+    for (const [k, ds] of delByKey) {
+      const as = addByKey.get(k);
+      if (as === undefined) continue;
+      if (ds.length !== 1 || as.length !== 1 || ds[0] === undefined || as[0] === undefined) return undefined;
+      baseToSide.set(ds[0], as[0]);
+      sideAdditionsUsed.add(as[0]);
+    }
+    return { baseToSide, sideAdditionsUsed };
+  };
+
+  const trunkRenames = pairExactRenames(trunkMap);
+  const headRenames = pairExactRenames(headMap);
+  if (trunkRenames === undefined || headRenames === undefined) return undefined;
+
+  const merged = new Map<string, { readonly mode: string; readonly oid: string }>();
+  for (const [basePath, baseEntry] of baseMap) {
+    const tPath = trunkMap.has(basePath) ? basePath : trunkRenames.baseToSide.get(basePath);
+    const hPath = headMap.has(basePath) ? basePath : headRenames.baseToSide.get(basePath);
+    const tEntry = tPath === undefined ? undefined : trunkMap.get(tPath);
+    const hEntry = hPath === undefined ? undefined : headMap.get(hPath);
+    if (tEntry === undefined && hEntry === undefined) continue;
+    if (tEntry === undefined || hEntry === undefined || tPath === undefined || hPath === undefined) {
+      if (tEntry === undefined && hPath === basePath && sameEntry(hEntry, baseEntry)) continue;
+      if (hEntry === undefined && tPath === basePath && sameEntry(tEntry, baseEntry)) continue;
+      return undefined;
+    }
+    let finalPath: string;
+    if (tPath === hPath) finalPath = tPath;
+    else if (tPath === basePath) finalPath = hPath;
+    else if (hPath === basePath) finalPath = tPath;
+    else return undefined;
+
+    let finalEntry: { readonly mode: string; readonly oid: string };
+    if (sameEntry(tEntry, hEntry)) finalEntry = tEntry;
+    else if (sameEntry(tEntry, baseEntry)) finalEntry = hEntry;
+    else if (sameEntry(hEntry, baseEntry)) finalEntry = tEntry;
+    else return undefined;
+
+    if (merged.has(finalPath)) return undefined;
+    merged.set(finalPath, finalEntry);
+  }
+
+  for (const [tPath, tEntry] of trunkMap) {
+    if (baseMap.has(tPath) || trunkRenames.sideAdditionsUsed.has(tPath)) continue;
+    const other = headMap.get(tPath);
+    if (other !== undefined && !baseMap.has(tPath) && !headRenames.sideAdditionsUsed.has(tPath)) {
+      if (!sameEntry(tEntry, other)) return undefined;
+    }
+    if (merged.has(tPath) && !sameEntry(merged.get(tPath), tEntry)) return undefined;
+    merged.set(tPath, tEntry);
+  }
+  for (const [hPath, hEntry] of headMap) {
+    if (baseMap.has(hPath) || headRenames.sideAdditionsUsed.has(hPath)) continue;
+    if (merged.has(hPath)) {
+      if (!sameEntry(merged.get(hPath), hEntry)) return undefined;
+      continue;
+    }
+    merged.set(hPath, hEntry);
+  }
+
+  const allDirs = new Set<string>();
+  for (const p of merged.keys()) {
+    const parts = p.split('/');
+    for (let i = 1; i < parts.length; i++) allDirs.add(parts.slice(0, i).join('/'));
+  }
+  for (const p of merged.keys()) {
+    if (allDirs.has(p)) return undefined;
+  }
+
+  const localObjects = join(directory, '.git', 'objects');
+  const mergedTree = writeLooseCandidateTreeFromFlatMap(localObjects, merged, objectFormat);
+  if (mergedTree === headTreeSha) return headSha;
+  if (tryIsLooseAncestor(objectsDirs, headSha, trunkSha, expectedLen) === true) return trunkSha;
+  const commitBody = Buffer.from(
+    `tree ${mergedTree}\nparent ${trunkSha}\nparent ${headSha}\nauthor svega <svega@localhost> 0 +0000\ncommitter svega <svega@localhost> 0 +0000\n\nsvega candidate\n`,
+    'utf8',
+  );
+  const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
+  return writeLooseCandidateObjectSync(localObjects, commitPayload, objectFormat);
+}
+
 async function merge(directory: string, trunkSha: string, headSha: string, source: Source): Promise<string> {
   if (trunkSha === headSha || source.headContainsTrunk) return headSha;
   const objectsDirs = [join(directory, '.git', 'objects'), ...source.objectsChain];
-  const canFastAnc = source.objectFormat === 'sha1' && statSync(source.shallow, { throwIfNoEntry: false }) === undefined;
-  const fastTrunkInHead = canFastAnc ? tryIsLooseSha1Ancestor(objectsDirs, trunkSha, headSha) : undefined;
+  const isKnownFormat = source.objectFormat === 'sha1' || source.objectFormat === 'sha256';
+  const expectedLen = source.objectFormat === 'sha256' ? 64 : 40;
+  const canFastAnc = isKnownFormat && statSync(source.shallow, { throwIfNoEntry: false }) === undefined;
+  const fastTrunkInHead = canFastAnc ? tryIsLooseAncestor(objectsDirs, trunkSha, headSha, expectedLen) : undefined;
   if (fastTrunkInHead === true) return headSha;
+  if (canFastAnc && (source.objectFormat === 'sha1' || source.objectFormat === 'sha256')) {
+    const fastMerged = tryMergeLooseCandidateInProcess(directory, trunkSha, headSha, objectsDirs, source.objectFormat);
+    if (fastMerged !== undefined) return fastMerged;
+  }
   const env = isolatedEnvironment();
   if (fastTrunkInHead === undefined && await isAncestor(directory, env, trunkSha, headSha)) return headSha;
   const args = [`--attr-source=${trunkSha}`, 'merge-tree', '--write-tree', trunkSha, headSha];
@@ -697,10 +969,10 @@ async function merge(directory: string, trunkSha: string, headSha: string, sourc
     throw error;
   });
   const tree = output.trim();
-  const headTree = (source.objectFormat === 'sha1' ? tryReadLooseSha1CommitInfo(objectsDirs, headSha)?.tree : undefined)
+  const headTree = (isKnownFormat ? tryReadLooseCommitInfo(objectsDirs, headSha, expectedLen)?.tree : undefined)
     ?? (await git(directory, env, ['rev-parse', `${headSha}^{tree}`])).trim();
   if (tree === headTree) return headSha;
-  const fastHeadInTrunk = canFastAnc ? tryIsLooseSha1Ancestor(objectsDirs, headSha, trunkSha) : undefined;
+  const fastHeadInTrunk = canFastAnc ? tryIsLooseAncestor(objectsDirs, headSha, trunkSha, expectedLen) : undefined;
   if (fastHeadInTrunk === true || (fastHeadInTrunk === undefined && await isAncestor(directory, env, headSha, trunkSha))) {
     return trunkSha;
   }
@@ -845,20 +1117,29 @@ interface PendingMaterializeFile {
   readonly bytes: Buffer;
 }
 
-function tryMaterializeSmallSha1Candidate(
+function tryMaterializeSmallCandidate(
   directory: string,
+  objectFormat: 'sha1' | 'sha256',
   candidateTreeSha: string,
   objectsDirs: readonly string[],
+  hasPackFiles: boolean,
 ): boolean {
   if (!isSystemGitCandidateActive()) return false;
+  const expectedLen = objectFormat === 'sha256' ? 64 : 40;
+  const oidByteLen = objectFormat === 'sha256' ? 32 : 20;
+  const flagsOffset = 40 + oidByteLen;
+  const nameOffset = 42 + oidByteLen;
   const files: PendingMaterializeFile[] = [];
   const dirsToCreate: string[] = [];
   let visitedTrees = 0;
   const walkTree = (treeOid: string, prefix: string): boolean => {
     visitedTrees += 1;
     if (visitedTrees > 128 || files.length > 64) return false;
-    const raw = tryInflateLooseSha1(objectsDirs, treeOid);
-    if (raw === undefined) return false;
+    const raw = tryInflateLooseObject(objectsDirs, treeOid, expectedLen);
+    if (raw === undefined) {
+      if (!hasPackFiles) throw new Error(`Cannot materialize the candidate: missing tree object ${treeOid}`);
+      return false;
+    }
     const nul = raw.indexOf(0);
     if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return false;
     const seenLower = new Set<string>();
@@ -867,7 +1148,7 @@ function tryMaterializeSmallSha1Candidate(
       const sp = raw.indexOf(0x20, offset);
       if (sp < 0) return false;
       const entryNul = raw.indexOf(0x00, sp + 1);
-      if (entryNul < 0 || entryNul + 21 > raw.length) return false;
+      if (entryNul < 0 || entryNul + 1 + oidByteLen > raw.length) return false;
       const mode = raw.subarray(offset, sp).toString('latin1');
       const nameBytes = raw.subarray(sp + 1, entryNul);
       if (nameBytes.length === 0) return false;
@@ -881,22 +1162,25 @@ function tryMaterializeSmallSha1Candidate(
       const lower = name.toLowerCase();
       if (seenLower.has(lower)) return false;
       seenLower.add(lower);
-      const oidBuf = Buffer.from(raw.subarray(entryNul + 1, entryNul + 21));
+      const oidBuf = Buffer.from(raw.subarray(entryNul + 1, entryNul + 1 + oidByteLen));
       const oidHex = oidBuf.toString('hex');
-      offset = entryNul + 21;
+      offset = entryNul + 1 + oidByteLen;
       const rel = prefix === '' ? name : `${prefix}/${name}`;
       if (mode === '40000' || mode === '040000') {
         dirsToCreate.push(rel);
         if (!walkTree(oidHex, rel)) return false;
       } else if (mode === '100644' || mode === '100755') {
         if (files.length >= 64) return false;
-        const blobObj = tryInflateLooseSha1(objectsDirs, oidHex);
-        if (blobObj === undefined) return false;
+        const blobObj = tryInflateLooseObject(objectsDirs, oidHex, expectedLen);
+        if (blobObj === undefined) {
+          if (!hasPackFiles) throw new Error(`Cannot materialize the candidate: missing blob object ${oidHex}`);
+          return false;
+        }
         const blobNul = blobObj.indexOf(0);
         if (blobNul < 5 || blobObj.subarray(0, 5).toString('latin1') !== 'blob ') return false;
         const bytes = blobObj.subarray(blobNul + 1);
         if (bytes.length > 524_288) return false;
-        if (!createHash('sha1').update(blobObj).digest().equals(oidBuf)) return false;
+        if (!createHash(objectFormat).update(blobObj).digest().equals(oidBuf)) return false;
         files.push({
           relPath: rel,
           pathBuf: Buffer.from(rel, 'latin1'),
@@ -929,7 +1213,7 @@ function tryMaterializeSmallSha1Candidate(
     const key = `${st.dev}:${st.ino}`;
     if (owners.has(key)) return false;
     owners.set(key, file.relPath);
-    const entryLen = (62 + file.pathBuf.length + 8) & ~7;
+    const entryLen = (nameOffset + file.pathBuf.length + 8) & ~7;
     const entry = Buffer.alloc(entryLen);
     entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
     entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
@@ -942,8 +1226,8 @@ function tryMaterializeSmallSha1Candidate(
     entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
     entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
     file.oidBuf.copy(entry, 40);
-    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
-    file.pathBuf.copy(entry, 62);
+    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), flagsOffset);
+    file.pathBuf.copy(entry, nameOffset);
     entryBuffers.push(entry);
   }
   const header = Buffer.alloc(12);
@@ -951,7 +1235,7 @@ function tryMaterializeSmallSha1Candidate(
   header.writeUInt32BE(2, 4);
   header.writeUInt32BE(files.length, 8);
   const body = Buffer.concat([header, ...entryBuffers]);
-  const trailer = createHash('sha1').update(body).digest();
+  const trailer = createHash(objectFormat).update(body).digest();
   writeFileSync(join(directory, '.git', 'index'), Buffer.concat([body, trailer]));
   return true;
 }
@@ -961,8 +1245,12 @@ async function checkout(
   objectFormat: string,
   candidateTreeSha: string,
   objectsDirs: readonly string[],
+  hasPackFiles: boolean,
 ): Promise<void> {
-  if (objectFormat === 'sha1' && tryMaterializeSmallSha1Candidate(directory, candidateTreeSha, objectsDirs)) {
+  if (
+    (objectFormat === 'sha1' || objectFormat === 'sha256')
+    && tryMaterializeSmallCandidate(directory, objectFormat, candidateTreeSha, objectsDirs, hasPackFiles)
+  ) {
     return;
   }
   const env = isolatedEnvironment();
@@ -986,17 +1274,19 @@ async function snapshot(directory: string, input: CandidateInput, source: Source
   const { baseSha, headSha, trunkSha } = input;
   const candidateSha = await merge(directory, trunkSha, headSha, source);
   const objectsDirs = [join(directory, '.git', 'objects'), ...source.objectsChain];
-  const candidateTreeSha = (source.objectFormat === 'sha1' ? tryReadLooseSha1CommitInfo(objectsDirs, candidateSha)?.tree : undefined)
+  const isKnownFormat = source.objectFormat === 'sha1' || source.objectFormat === 'sha256';
+  const expectedLen = source.objectFormat === 'sha256' ? 64 : 40;
+  const candidateTreeSha = (isKnownFormat ? tryReadLooseCommitInfo(objectsDirs, candidateSha, expectedLen)?.tree : undefined)
     ?? (await run('rev-parse', `${candidateSha}^{tree}`)).trim();
   await writeFile(join(directory, '.git', 'HEAD'), `${candidateSha}\n`);
-  if (input.materialize === true) await checkout(directory, source.objectFormat, candidateTreeSha, objectsDirs);
+  if (input.materialize === true) await checkout(directory, source.objectFormat, candidateTreeSha, objectsDirs, source.hasPackFiles);
   let changedPaths: string[] | undefined;
   if (trunkSha === candidateSha) {
     changedPaths = [];
-  } else if (source.objectFormat === 'sha1') {
-    const trunkTreeSha = tryReadLooseSha1CommitInfo(objectsDirs, trunkSha)?.tree;
+  } else if (isKnownFormat) {
+    const trunkTreeSha = tryReadLooseCommitInfo(objectsDirs, trunkSha, expectedLen)?.tree;
     if (trunkTreeSha !== undefined) {
-      changedPaths = tryDiffLooseTrees(objectsDirs, trunkTreeSha, candidateTreeSha);
+      changedPaths = tryDiffLooseTrees(objectsDirs, trunkTreeSha, candidateTreeSha, expectedLen);
     }
   }
   if (changedPaths === undefined) {

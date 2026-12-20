@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 import { resolveCacheRoot } from './cache.js';
 import { resolveGitCommonDirectory } from './git-common-dir.js';
+import { tryExecGitSyncInProcess, tryQueryGitCommonDirSync } from './git.js';
 
 const execFileAsync = promisify(execFile);
 const skip = process.platform === 'win32';
@@ -15,7 +16,21 @@ const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) =
 
 function runner(overrides: NodeJS.ProcessEnv = {}) {
   return async (cwd: string, args: readonly string[]): Promise<string> => {
-    const { stdout } = await execFileAsync('git', args, { cwd, env: { ...baseEnv, ...overrides } });
+    const env: NodeJS.ProcessEnv = {
+      ...baseEnv,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ATTR_NOSYSTEM: '1',
+      ...overrides,
+    };
+    const queried = tryQueryGitCommonDirSync(cwd, args, env);
+    if (queried !== undefined) {
+      if (queried.ok) return queried.stdout;
+      throw new Error('fatal: not a git repository');
+    }
+    const fast = tryExecGitSyncInProcess(cwd, args, env);
+    if (fast !== undefined) return fast;
+    const { stdout } = await execFileAsync('git', args, { cwd, env });
     return stdout;
   };
 }

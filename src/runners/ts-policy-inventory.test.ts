@@ -9,6 +9,13 @@ import { execGit } from '../core/git.js';
 import { detectWorkspaceRoots } from '../core/stack-detector.js';
 import { runTsJsPolicyAudit } from './ts-js.js';
 
+for (const name of Object.keys(process.env)) {
+  if (name.startsWith('GIT_')) delete process.env[name];
+}
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+process.env.GIT_ATTR_NOSYSTEM = '1';
+
 const bad = 'export const value = (input?: string) => input!;\n';
 
 async function put(root: string, file: string, contents = bad): Promise<void> {

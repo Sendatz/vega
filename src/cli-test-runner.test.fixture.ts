@@ -72,7 +72,7 @@ export function initEmptyMainGitRepo(
     && !/[\r\n]/.test(user.email)
   ) {
     const dotGit = join(targetRepoDir, '.git');
-    for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
+    for (const sub of ['objects/pack', 'refs/heads', 'refs/tags']) {
       mkdirSync(join(dotGit, sub), { recursive: true });
     }
     writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');

@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 144,
-    "maxTotalLegacyCases": 1497,
-    "maxTotalLegacySourceBytes": 2088786
+    "maxLegacyUnits": 134,
+    "maxTotalLegacyCases": 1356,
+    "maxTotalLegacySourceBytes": 1956351
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -28,19 +28,6 @@
         "fixtureBytes": 4194304,
         "spawnAttempts": 34
       }
-    },
-    "src/adapters/remote-version.test.ts": {
-      "limits": {
-        "cases": 5,
-        "sourceBytes": 8802,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
     },
     "src/capability-contract.test.ts": {
       "limits": {
@@ -340,15 +327,6 @@
         "fsOps": 54272,
         "fixtureBytes": 4194304,
         "spawnAttempts": 334
-      }
-    },
-    "src/cli-policy-uncomment.test.ts": {
-      "limits": {
-        "cases": 11,
-        "sourceBytes": 7738,
-        "fsOps": 24576,
-        "fixtureBytes": 5242880,
-        "spawnAttempts": 28
       }
     },
     "src/cli-policy-workflow.test.ts": {
@@ -831,16 +809,6 @@
         "spawnAttempts": 40
       }
     },
-    "src/core/git-common-dir.test.ts": {
-      "limits": {
-        "cases": 22,
-        "sourceBytes": 6256,
-        "moduleBytes": 8388608,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 39
-      }
-    },
     "src/core/git-environment.test.ts": {
       "limits": {
         "cases": 1,
@@ -925,15 +893,6 @@
         "spawnAttempts": 62
       }
     },
-    "src/core/verdict-landing.test.ts": {
-      "limits": {
-        "cases": 42,
-        "sourceBytes": 51590,
-        "fsOps": 20480,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 60
-      }
-    },
     "src/inverted-pyramid.test.ts": {
       "limits": {
         "cases": 17,
@@ -1010,24 +969,6 @@
         "requestedDelayMs"
       ]
     },
-    "src/runners/caller-records.test.ts": {
-      "limits": {
-        "cases": 8,
-        "sourceBytes": 6736,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 74
-      }
-    },
-    "src/runners/caller-snapshot.test.ts": {
-      "limits": {
-        "cases": 9,
-        "sourceBytes": 8435,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 45
-      }
-    },
     "src/runners/candidate-checkout.test.ts": {
       "limits": {
         "cases": 19,
@@ -1035,15 +976,6 @@
         "fsOps": 16384,
         "fixtureBytes": 4194304,
         "spawnAttempts": 152
-      }
-    },
-    "src/runners/candidate-evaluation.test.ts": {
-      "limits": {
-        "cases": 12,
-        "sourceBytes": 12900,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 34
       }
     },
     "src/runners/candidate.test.ts": {
@@ -1352,15 +1284,6 @@
         "spawnAttempts": 10
       }
     },
-    "src/runners/landed-candidate.test.ts": {
-      "limits": {
-        "cases": 7,
-        "sourceBytes": 8417,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 77
-      }
-    },
     "src/runners/local-commit.test.ts": {
       "limits": {
         "cases": 22,
@@ -1368,15 +1291,6 @@
         "fsOps": 16384,
         "fixtureBytes": 4194304,
         "spawnAttempts": 88
-      }
-    },
-    "src/runners/mission-scope.test.ts": {
-      "limits": {
-        "cases": 12,
-        "sourceBytes": 13404,
-        "fsOps": 43008,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 277
       }
     },
     "src/runners/node-reports.test.ts": {
@@ -1568,15 +1482,6 @@
         "fsOps": 16384,
         "fixtureBytes": 4194304,
         "spawnAttempts": 13
-      }
-    },
-    "src/runners/ts-policy-inventory.test.ts": {
-      "limits": {
-        "cases": 13,
-        "sourceBytes": 8157,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 16
       }
     },
     "src/runners/verified-candidate-before.test.ts": {

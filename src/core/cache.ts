@@ -51,14 +51,11 @@ export async function prospectivePath(path: string): Promise<string> {
 }
 
 export function isDefinitelyMissingPath(targetPath: string): boolean {
-  if (lstatSync(targetPath, { throwIfNoEntry: false }) !== undefined) return false;
-  let cur = dirname(resolve(targetPath));
-  for (;;) {
-    const st = statSync(cur, { throwIfNoEntry: false });
-    if (st !== undefined) return st.isDirectory();
-    const parent = dirname(cur);
-    if (parent === cur) return false;
-    cur = parent;
+  try {
+    lstatSync(targetPath);
+    return false;
+  } catch (error) {
+    return error instanceof Error && 'code' in error && error.code === 'ENOENT';
   }
 }
 

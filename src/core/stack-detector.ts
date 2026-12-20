@@ -18,36 +18,59 @@ export function computeWorktreeId(worktreeRoot: string): string {
   return createHash('sha256').update(worktreeRoot).digest('hex').slice(0, 12);
 }
 
+function readRootEntries(worktreeRoot: string): { readonly files: ReadonlySet<string>; readonly dirs: ReadonlySet<string> } {
+  const files = new Set<string>();
+  const dirs = new Set<string>();
+  let entries;
+  try {
+    entries = readdirSync(worktreeRoot, { withFileTypes: true });
+  } catch {
+    return { files, dirs };
+  }
+  for (const entry of entries) {
+    if (entry.isFile()) files.add(entry.name);
+    else if (entry.isDirectory()) dirs.add(entry.name);
+    else if (entry.isSymbolicLink()) {
+      const st = statSync(join(worktreeRoot, entry.name), { throwIfNoEntry: false });
+      if (st?.isFile()) files.add(entry.name);
+      else if (st?.isDirectory()) dirs.add(entry.name);
+    }
+  }
+  return { files, dirs };
+}
+
 export function detectPackageManager(worktreeRoot: string): PackageManager | undefined {
+  const root = readRootEntries(worktreeRoot);
   for (const [file, manager] of lockfiles) {
-    if (isFile(join(worktreeRoot, file))) return manager;
+    if (root.files.has(file)) return manager;
   }
 
-  const manifestPath = join(worktreeRoot, 'package.json');
-  if (!isFile(manifestPath)) return undefined;
+  if (!root.files.has('package.json')) return undefined;
   const field = readManifest(worktreeRoot)?.packageManager;
   const manager = typeof field === 'string' ? field.split('@', 1)[0] : undefined;
   return manager === 'pnpm' || manager === 'yarn' || manager === 'bun' ? manager : 'npm';
 }
 
 export function detectWorkspaceRoots(worktreeRoot: string): readonly string[] {
-  return declaredWorkspaceRoots(worktreeRoot) ?? inferredSourceRoots(worktreeRoot);
+  const root = readRootEntries(worktreeRoot);
+  return declaredWorkspaceRoots(worktreeRoot, root) ?? inferredSourceRoots(worktreeRoot, root);
 }
 
 export function isInferredWorkspaceRoots(worktreeRoot: string, workspaceRoots: readonly string[]): boolean {
   if (workspaceRoots.length === 0) return true;
-  if (declaredWorkspaceRoots(worktreeRoot) !== undefined) return false;
-  const inferred = inferredSourceRoots(worktreeRoot);
+  const root = readRootEntries(worktreeRoot);
+  if (declaredWorkspaceRoots(worktreeRoot, root) !== undefined) return false;
+  const inferred = inferredSourceRoots(worktreeRoot, root);
   return inferred.length === workspaceRoots.length && inferred.every((name, index) => name === workspaceRoots[index]);
 }
 
-function declaredWorkspaceRoots(worktreeRoot: string): readonly string[] | undefined {
-  const workspaceFile = join(worktreeRoot, 'pnpm-workspace.yaml');
-  if (isFile(workspaceFile)) {
-    const packages = readPnpmPackages(readFileSync(workspaceFile, 'utf8'));
+function declaredWorkspaceRoots(worktreeRoot: string, root = readRootEntries(worktreeRoot)): readonly string[] | undefined {
+  if (root.files.has('pnpm-workspace.yaml')) {
+    const packages = readPnpmPackages(readFileSync(join(worktreeRoot, 'pnpm-workspace.yaml'), 'utf8'));
     if (packages !== undefined) return packages;
   }
 
+  if (!root.files.has('package.json')) return undefined;
   const workspaces = readManifest(worktreeRoot)?.workspaces;
   const packages = isRecord(workspaces) ? workspaces.packages : workspaces;
   if (Array.isArray(packages)) {
@@ -57,10 +80,10 @@ function declaredWorkspaceRoots(worktreeRoot: string): readonly string[] | undef
   return undefined;
 }
 
-function inferredSourceRoots(worktreeRoot: string): readonly string[] {
-  const nextRoots = ['app', 'pages'].filter((name) => isDirectory(join(worktreeRoot, name)));
+function inferredSourceRoots(_worktreeRoot: string, root: { readonly dirs: ReadonlySet<string> }): readonly string[] {
+  const nextRoots = ['app', 'pages'].filter((name) => root.dirs.has(name));
   if (nextRoots.length > 0) return nextRoots;
-  return isDirectory(join(worktreeRoot, 'src')) ? ['src'] : [];
+  return root.dirs.has('src') ? ['src'] : [];
 }
 
 export function detectStack(worktreeRoot: string): StackId {

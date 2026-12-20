@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { tryExecGitSyncInProcess } from '../core/git.js';
+import { withAmbientEnv } from '../core/signing-env.js';
 import {
   checkRemoteVersion,
   compareSemver,
@@ -36,14 +38,25 @@ test('compareSemver orders major, minor, patch, and prerelease versions', () => 
 test('detectInstallMethod identifies git checkout, npm-git, npm-registry, and unknown roots', async (t) => {
   const checkoutDir = await tempDir(t);
   await writeFile(join(checkoutDir, 'package.json'), JSON.stringify({ name: '@sendatz/vega', version: '0.3.0' }));
-  execFileSync('git', ['init', '-b', 'main'], { cwd: checkoutDir });
-  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: checkoutDir });
-  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: checkoutDir });
-  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/Sendatz/vega.git'], { cwd: checkoutDir });
-  execFileSync('git', ['add', 'package.json'], { cwd: checkoutDir });
-  execFileSync('git', ['commit', '-m', 'init'], { cwd: checkoutDir });
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+  };
+  const runFixtureGit = (args: readonly string[]) => {
+    if (tryExecGitSyncInProcess(checkoutDir, args, gitEnv) === undefined) {
+      execFileSync('git', args, { cwd: checkoutDir, env: gitEnv });
+    }
+  };
+  runFixtureGit(['init', '-q', '-b', 'main']);
+  runFixtureGit(['config', 'user.email', 'test@example.invalid']);
+  runFixtureGit(['config', 'user.name', 'Test']);
+  runFixtureGit(['remote', 'add', 'origin', 'https://github.com/Sendatz/vega.git']);
+  runFixtureGit(['add', 'package.json']);
+  runFixtureGit(['commit', '-qm', 'init']);
 
-  const checkoutInfo = await detectInstallMethod(checkoutDir);
+  const checkoutInfo = await withAmbientEnv(gitEnv, () => detectInstallMethod(checkoutDir));
   assert.equal(checkoutInfo.installMethod, 'checkout');
   assert.match(checkoutInfo.installedCommit ?? '', /^[0-9a-f]{40}$/);
   assert.equal(checkoutInfo.dirtyCheckout, false);
@@ -178,6 +191,10 @@ test('checkRemoteVersion handles rate limits, timeouts, malformed JSON, oversize
     installedVersion: '0.3.0',
     channel: 'github-main',
     timeoutMs: 20,
+    scheduleTimeout: (onTimeout) => {
+      queueMicrotask(onTimeout);
+      return () => {};
+    },
     installInfo: { installMethod: 'unknown' },
     fetchImpl: stubFetch((_url, init) => new Promise((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => {

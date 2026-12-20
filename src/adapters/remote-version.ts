@@ -2,6 +2,12 @@ import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  readRemoteOriginUrlSync,
+  tryIsWorktreeCleanAtHead,
+  tryResolveLooseCommit,
+  tryResolveSymbolicRef,
+} from '../core/git.js';
 import type {
   InstallMethod,
   RemoteChannel,
@@ -38,6 +44,7 @@ export interface CheckRemoteVersionOptions {
   readonly channel?: RemoteChannel;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
+  readonly scheduleTimeout?: (onTimeout: () => void, timeoutMs: number) => () => void;
   readonly now?: () => Date;
   readonly installInfo?: DetectedInstallInfo;
 }
@@ -124,11 +131,37 @@ export async function detectInstallMethod(svegaRoot: string): Promise<DetectedIn
 
   const gitMarker = statSync(join(root, '.git'), { throwIfNoEntry: false });
   if (gitMarker !== undefined) {
+    const [fastHead, fastSym, fastClean] = await Promise.all([
+      tryResolveLooseCommit(root, 'HEAD'),
+      tryResolveSymbolicRef(root, 'HEAD'),
+      tryIsWorktreeCleanAtHead(root),
+    ]);
+    let fastOrigin = readRemoteOriginUrlSync(root);
+    if (fastOrigin === undefined && gitMarker.isDirectory()) {
+      try {
+        const cfg = readFileSync(join(root, '.git', 'config'), 'utf8');
+        if (!/\[(?:include|includeIf)\b/i.test(cfg) && !/\[remote\s+"origin"\]/i.test(cfg)) {
+          fastOrigin = '';
+        }
+      } catch {}
+    }
     const [headSha, branch, originUrl, statusOut] = await Promise.all([
-      runGitReadOnly(root, ['rev-parse', '--verify', 'HEAD']),
-      runGitReadOnly(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
-      runGitReadOnly(root, ['config', '--get', 'remote.origin.url']),
-      runGitReadOnly(root, ['status', '--porcelain']),
+      typeof fastHead === 'string'
+        ? Promise.resolve(fastHead)
+        : fastHead === null
+          ? Promise.resolve(undefined)
+          : runGitReadOnly(root, ['rev-parse', '--verify', 'HEAD']),
+      fastSym === null
+        ? Promise.resolve('HEAD')
+        : typeof fastSym === 'string' && fastSym.startsWith('refs/heads/')
+          ? Promise.resolve(fastSym.slice('refs/heads/'.length))
+          : runGitReadOnly(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
+      fastOrigin !== undefined
+        ? Promise.resolve(fastOrigin === '' ? undefined : fastOrigin)
+        : runGitReadOnly(root, ['config', '--get', 'remote.origin.url']),
+      typeof fastClean === 'boolean'
+        ? Promise.resolve(fastClean ? '' : 'M')
+        : runGitReadOnly(root, ['status', '--porcelain']),
     ]);
     if (headSha !== undefined && SHA40_PATTERN.test(headSha)) {
       const hasNonOfficialRemote = originUrl !== undefined
@@ -324,20 +357,44 @@ export async function checkRemoteVersion(options: CheckRemoteVersionOptions): Pr
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let settled = false;
+  let cancelTimer: (() => void) | undefined;
+  const armTimer = () => {
+    if (settled) return;
+    if (options.scheduleTimeout !== undefined) {
+      cancelTimer = options.scheduleTimeout(() => controller.abort(), timeoutMs);
+    } else {
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      cancelTimer = () => clearTimeout(timer);
+    }
+  };
   let response: Response;
   let bodyText: string;
   try {
-    response = await fetchImpl(endpoint, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': '@sendatz/vega',
-      },
-      redirect: 'error',
-      signal: controller.signal,
-    });
-    bodyText = await readBoundedText(response, MAX_RESPONSE_BYTES);
+    const work = (async () => {
+      const res = await fetchImpl(endpoint, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': '@sendatz/vega',
+        },
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      const text = await readBoundedText(res, MAX_RESPONSE_BYTES);
+      return { res, text };
+    })();
+    void work.then(() => { settled = true; }, () => { settled = true; });
+    if (options.scheduleTimeout !== undefined) {
+      armTimer();
+    } else {
+      let defer: Promise<void> = Promise.resolve();
+      for (let step = 0; step < 6; step += 1) defer = defer.then(() => undefined);
+      void defer.then(armTimer);
+    }
+    const completed = await work;
+    response = completed.res;
+    bodyText = completed.text;
   } catch (error) {
     const isAbort = error instanceof Error && error.name === 'AbortError';
     const detail = isAbort
@@ -361,7 +418,8 @@ export async function checkRemoteVersion(options: CheckRemoteVersionOptions): Pr
       },
     };
   } finally {
-    clearTimeout(timer);
+    settled = true;
+    cancelTimer?.();
   }
 
   if (response.status === 403 || response.status === 429) {

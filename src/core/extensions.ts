@@ -41,16 +41,29 @@ export interface WorkflowSuggestion {
 }
 
 export function discoverRepoConventions(worktreeRoot: string): readonly DiscoveredConventionFile[] {
-  const instructions = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md']
-    .filter((path) => lstatSync(join(worktreeRoot, path), { throwIfNoEntry: false })?.isFile())
-    .map((path) => convention(path, 'instructions', 'any'));
-  if (lstatSync(join(worktreeRoot, 'CONTRIBUTING.md'), { throwIfNoEntry: false })?.isFile()) {
+  const rootEntries = readDirectory(worktreeRoot);
+  const rootFiles = new Set<string>();
+  const rootDirs = new Set<string>();
+  for (const entry of rootEntries) {
+    if (entry.isFile()) rootFiles.add(entry.name);
+    if (entry.isDirectory() || entry.isSymbolicLink()) rootDirs.add(entry.name);
+  }
+  const instructions: DiscoveredConventionFile[] = [];
+  for (const path of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
+    if (rootFiles.has(path)) instructions.push(convention(path, 'instructions', 'any'));
+  }
+  if (rootDirs.has('.github') && lstatSync(join(worktreeRoot, '.github/copilot-instructions.md'), { throwIfNoEntry: false })?.isFile()) {
+    instructions.push(convention('.github/copilot-instructions.md', 'instructions', 'any'));
+  }
+  if (rootFiles.has('CONTRIBUTING.md')) {
     instructions.push(convention('CONTRIBUTING.md', 'contributing', 'any'));
   }
 
   const templates: string[] = [];
   for (const directory of ['', '.github', 'docs']) {
-    for (const entry of readDirectory(join(worktreeRoot, directory))) {
+    if (directory !== '' && !rootDirs.has(directory)) continue;
+    const entries = directory === '' ? rootEntries : readDirectory(join(worktreeRoot, directory));
+    for (const entry of entries) {
       const path = directory ? `${directory}/${entry.name}` : entry.name;
       if (entry.isFile() && /^pull_request_template\.(?:md|markdown|txt)$/i.test(entry.name)) templates.push(path);
       if (entry.isDirectory() && /^pull_request_template$/i.test(entry.name)) {
@@ -58,8 +71,9 @@ export function discoverRepoConventions(worktreeRoot: string): readonly Discover
       }
     }
   }
-  const rules = ['.agents/rules', '.claude/rules', '.cursor/rules']
-    .flatMap((directory) => markdownFiles(worktreeRoot, directory));
+  const rules = (['.agents', '.claude', '.cursor'] as const)
+    .filter((dir) => rootDirs.has(dir))
+    .flatMap((dir) => markdownFiles(worktreeRoot, `${dir}/rules`));
 
   return [
     ...instructions,
@@ -69,11 +83,22 @@ export function discoverRepoConventions(worktreeRoot: string): readonly Discover
 }
 
 export function discoverRepoSkills(worktreeRoot: string): readonly DiscoveredRepoSkill[] {
-  if (!statSync(worktreeRoot, { throwIfNoEntry: false })?.isDirectory()) return [];
-  const root = realpathSync.native(worktreeRoot);
+  let root: string;
+  try {
+    root = realpathSync.native(worktreeRoot);
+  } catch (error) {
+    if (isRecord(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return [];
+    throw error;
+  }
+  const rootDirs = new Set(
+    readDirectory(root)
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .map((entry) => entry.name),
+  );
   const sources: readonly DiscoveredRepoSkill['source'][] = ['claude', 'agents', 'cursor'];
   const skills: DiscoveredRepoSkill[] = [];
   for (const source of sources) {
+    if (!rootDirs.has(`.${source}`)) continue;
     const directory = `.${source}/skills`;
     const names = readDirectory(join(root, directory))
       .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
@@ -130,7 +155,6 @@ function markdownFiles(root: string, directory: string): readonly string[] {
 }
 
 function readDirectory(path: string): readonly Dirent[] {
-  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return [];
   try {
     return readdirSync(path, { withFileTypes: true });
   } catch (error) {
