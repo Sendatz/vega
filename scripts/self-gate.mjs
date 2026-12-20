@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { lstat, readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import ts from 'typescript';
@@ -505,9 +505,21 @@ async function execGitSafe(args) {
   }
 }
 
+function sameResolvedPath(left, right) {
+  if (!left || !right) return false;
+  try {
+    return realpathSync(resolve(left)) === realpathSync(resolve(right));
+  } catch {
+    return resolve(left) === resolve(right);
+  }
+}
+
 async function resolveGitComparisonBases() {
+  const isPrimaryActionsWorkspace = process.env.GITHUB_ACTIONS === 'true'
+    && Boolean(process.env.GITHUB_WORKSPACE)
+    && sameResolvedPath(repoRoot, process.env.GITHUB_WORKSPACE);
   if (!existsSync(join(repoRoot, '.git'))) {
-    if (process.env.GITHUB_ACTIONS === 'true' || process.env.SVEGA_REQUIRE_GIT_BASE === '1') {
+    if (isPrimaryActionsWorkspace || process.env.SVEGA_REQUIRE_GIT_BASE === '1') {
       return { error: 'Git repository metadata is required to verify monotonic test-budget ratchet.' };
     }
     return { shas: [] };
