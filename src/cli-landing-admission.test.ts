@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { promisify } from 'node:util';
+import { deflateSync } from 'node:zlib';
 import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js';
 import { checkReviewedCandidate } from './cli-features.js';
+import { initEmptyMainGitRepo } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
 import type { EvaluatedTrunkImpact, LandingExecutor } from './core/landing.js';
 import { isLandingPrView, isLandingRepoView } from './core/landing-view.test.fixture.js';
@@ -13,7 +15,6 @@ import type { RequiredCheckList } from './core/required-ci.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 
-const run = promisify(execFile);
 const HEAD = '2b240d5683fdb06e5a3198f8aeb6c77878389e58';
 const TRUNK = 'b'.repeat(40);
 const MERGED = 'd'.repeat(40);
@@ -124,9 +125,23 @@ function unusedExecutor(calls: () => void): LandingExecutor {
   };
 }
 
-async function git(root: string, ...args: string[]): Promise<string> {
-  const { stdout } = await run('git', args, { cwd: root });
-  return stdout.trim();
+function writeLooseObject(root: string, type: 'tree' | 'commit', payload: Buffer): string {
+  const raw = Buffer.concat([Buffer.from(`${type} ${payload.length}\0`, 'utf8'), payload]);
+  const oid = createHash('sha1').update(raw).digest('hex');
+  const dir = join(root, '.git', 'objects', oid.slice(0, 2));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, oid.slice(2)), deflateSync(raw));
+  return oid;
+}
+
+function writeCommitTree(root: string, tree: string, parents: readonly string[], message: string): string {
+  const parentLines = parents.map((parent) => `parent ${parent}\n`).join('');
+  const stamp = 'S Vega Test <svega@example.invalid> 1700000000 +0000';
+  return writeLooseObject(
+    root,
+    'commit',
+    Buffer.from(`tree ${tree}\n${parentLines}author ${stamp}\ncommitter ${stamp}\n\n${message}\n`, 'utf8'),
+  );
 }
 
 async function queueFixture(t: test.TestContext) {
@@ -136,13 +151,11 @@ async function queueFixture(t: test.TestContext) {
   t.after(async () => {
     await rm(root, { recursive: true, force: true });
   });
-  await git(root, 'init', '-q');
-  await git(root, 'config', 'user.name', 'S Vega Test');
-  await git(root, 'config', 'user.email', 'svega@example.invalid');
-  await git(root, 'commit', '--allow-empty', '-m', 'trunk');
-  const trunk = await git(root, 'rev-parse', 'HEAD');
-  const tree = await git(root, 'rev-parse', 'HEAD^{tree}');
-  const invalidGroup = await git(root, 'commit-tree', tree, '-m', 'queue group without the trunk parent');
+  initEmptyMainGitRepo(root, { name: 'S Vega Test', email: 'svega@example.invalid' });
+  const tree = writeLooseObject(root, 'tree', Buffer.alloc(0));
+  const trunk = writeCommitTree(root, tree, [], 'trunk');
+  writeFileSync(join(root, '.git', 'refs', 'heads', 'main'), `${trunk}\n`);
+  const invalidGroup = writeCommitTree(root, tree, [], 'queue group without the trunk parent');
   return { root, trunk, tree, invalidGroup };
 }
 

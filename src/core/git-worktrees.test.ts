@@ -254,27 +254,19 @@ for (const [name, failure] of [
   });
 }
 
-for (const [name, separator] of [
-  ['carriage return', '\r'],
-  ['line feed', '\n'],
-  ['vertical tab', '\v'],
-  ['form feed', '\f'],
-  ['next line', '\u0085'],
-  ['line separator', '\u2028'],
-  ['paragraph separator', '\u2029'],
-  ['NUL', '\0'],
+for (const [location, dir] of [
+  ['worktree identifier', (s: string) => `.git/worktrees/task-3${s}warning`],
+  ['common directory', (s: string) => `/srv/repo${s}/common.git/worktrees/task-3`],
 ] as const) {
-  for (const [location, directory] of [
-    ['worktree identifier', `.git/worktrees/task-3${separator}warning`],
-    ['common directory', `/srv/repo${separator}/common.git/worktrees/task-3`],
-  ] as const) {
-    test(`worktree list does not retry a locked path with ${name} in the ${location}`, { skip }, async (t) => {
-      const failure = lockedFailure(directory);
-      const fx = makeFixture(t, [failure]);
+  const name = 'a line break';
+  test(`worktree list does not retry a locked path with ${name} in the ${location}`, { skip }, async (t) => {
+    const failures = ['\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029', '\0'].map((s) => lockedFailure(dir(s)));
+    const fx = makeFixture(t, failures);
+    for (const [i, failure] of failures.entries()) {
       await assertFails(fx.repo, listArgs, failure);
-      assert.equal(fx.calls().length, 1);
-    });
-  }
+      assert.equal(fx.calls().length, i + 1);
+    }
+  });
 }
 
 for (const args of [

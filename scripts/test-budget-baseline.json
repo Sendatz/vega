@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 177,
-    "maxTotalLegacyCases": 1849,
-    "maxTotalLegacySourceBytes": 2492265
+    "maxLegacyUnits": 174,
+    "maxTotalLegacyCases": 1741,
+    "maxTotalLegacySourceBytes": 2381265
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -291,15 +291,6 @@
         "requestedDelayMs"
       ]
     },
-    "src/cli-landing-admission.test.ts": {
-      "limits": {
-        "cases": 15,
-        "sourceBytes": 17864,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 11
-      }
-    },
     "src/cli-landing-base.test.ts": {
       "limits": {
         "cases": 8,
@@ -325,15 +316,6 @@
         "realTimerRequests",
         "requestedDelayMs"
       ]
-    },
-    "src/cli-landing-confirmation.test.ts": {
-      "limits": {
-        "cases": 7,
-        "sourceBytes": 9141,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 22
-      }
     },
     "src/cli-landing-explicit.test.ts": {
       "limits": {
@@ -894,10 +876,10 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 88,
-        "sourceBytes": 161769,
-        "fsOps": 167936,
-        "fixtureBytes": 77856768,
+        "cases": 54,
+        "sourceBytes": 118026,
+        "fsOps": 131072,
+        "fixtureBytes": 62914560,
         "networkAttempts": 22
       },
       "unboundedEffects": [
@@ -1008,10 +990,10 @@
     },
     "src/core/git-worktrees.test.ts": {
       "limits": {
-        "cases": 78,
-        "sourceBytes": 15927,
+        "cases": 64,
+        "sourceBytes": 15817,
         "moduleBytes": 8388608,
-        "fsOps": 16384,
+        "fsOps": 8192,
         "fixtureBytes": 4194304
       },
       "unboundedEffects": [
@@ -1141,9 +1123,9 @@
     },
     "src/core/verdict-landing.test.ts": {
       "limits": {
-        "cases": 68,
-        "sourceBytes": 78667,
-        "fsOps": 31744,
+        "cases": 42,
+        "sourceBytes": 51590,
+        "fsOps": 20480,
         "fixtureBytes": 4194304,
         "spawnAttempts": 60
       }
@@ -1976,15 +1958,6 @@
         "fsOps": 16384,
         "fixtureBytes": 4194304,
         "spawnAttempts": 8
-      }
-    },
-    "src/skills-contract.test.ts": {
-      "limits": {
-        "cases": 12,
-        "sourceBytes": 13065,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 6
       }
     },
     "src/test-timings.test.ts": {

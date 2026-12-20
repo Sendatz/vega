@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import test from 'node:test';
+import { deflateSync } from 'node:zlib';
 import { checkReviewedCandidate } from './cli-features.js';
 import { prepareLandingConfirmation } from './cli-landing-confirmation.js';
+import { initEmptyMainGitRepo } from './cli-test-runner.test.fixture.js';
 import { executeReviewedLanding, type EvaluatedTrunkImpact, type LandingExecutor } from './core/landing.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
-const run = promisify(execFile);
 const HEAD = '2b240d5683fdb06e5a3198f8aeb6c77878389e58';
 const TRUNK = 'b'.repeat(40);
 const TREE = 'c'.repeat(40);
@@ -28,20 +29,32 @@ const eligible: ReadValue = {
 };
 const target = { prNumber: 42, headSha: HEAD, trunkSha: TRUNK, mergeQueue: false } as const;
 
-async function git(root: string, ...args: string[]): Promise<string> {
-  const { stdout } = await run('git', args, { cwd: root });
-  return stdout.trim();
+function writeLooseObject(root: string, type: 'tree' | 'commit', payload: Buffer): string {
+  const raw = Buffer.concat([Buffer.from(`${type} ${payload.length}\0`, 'utf8'), payload]);
+  const oid = createHash('sha1').update(raw).digest('hex');
+  const dir = join(root, '.git', 'objects', oid.slice(0, 2));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, oid.slice(2)), deflateSync(raw));
+  return oid;
+}
+
+function commitTree(root: string, tree: string, parents: readonly string[], message: string): string {
+  const parentLines = parents.map((parent) => `parent ${parent}\n`).join('');
+  const stamp = 'S Vega Test <svega@example.invalid> 1700000000 +0000';
+  return writeLooseObject(
+    root,
+    'commit',
+    Buffer.from(`tree ${tree}\n${parentLines}author ${stamp}\ncommitter ${stamp}\n\n${message}\n`, 'utf8'),
+  );
 }
 
 async function queueFixture() {
   const root = await mkdtemp(join(tmpdir(), 'svega-landing-confirmation-'));
-  await git(root, 'init', '-q');
-  await git(root, 'config', 'user.name', 'S Vega Test');
-  await git(root, 'config', 'user.email', 'svega@example.invalid');
-  await git(root, 'commit', '--allow-empty', '-m', 'trunk');
-  const trunk = await git(root, 'rev-parse', 'HEAD');
-  const tree = await git(root, 'rev-parse', 'HEAD^{tree}');
-  const group = await git(root, 'commit-tree', tree, '-p', trunk, '-m', 'merge group');
+  initEmptyMainGitRepo(root, { name: 'S Vega Test', email: 'svega@example.invalid' });
+  const tree = writeLooseObject(root, 'tree', Buffer.alloc(0));
+  const trunk = commitTree(root, tree, [], 'trunk');
+  writeFileSync(join(root, '.git', 'refs', 'heads', 'main'), `${trunk}\n`);
+  const group = commitTree(root, tree, [trunk], 'merge group');
   return { root, trunk, tree, group, close: () => rm(root, { recursive: true, force: true }) };
 }
 
@@ -121,13 +134,13 @@ test('queue confirmation checks real merge-group commits on both reads and pins 
     });
     assert.equal(await confirm({ prNumber: 42, headSha: HEAD, trunkSha: fixture.trunk, mergeQueue: true }), true);
 
-    const otherGroup = await git(fixture.root, 'commit-tree', fixture.tree, '-p', fixture.trunk, '-m', 'other queue event');
+    const otherGroup = commitTree(fixture.root, fixture.tree, [fixture.trunk], 'other queue event');
     env.SVEGA_MERGE_GROUP_SHA = otherGroup;
     assert.equal(await confirm({ prNumber: 42, headSha: HEAD, trunkSha: fixture.trunk, mergeQueue: true }), false);
     assert.equal(reads, 3);
     env.SVEGA_MERGE_GROUP_SHA = fixture.group;
 
-    const staleParent = await git(fixture.root, 'commit-tree', fixture.tree, '-p', fixture.group, '-m', 'stale parent');
+    const staleParent = commitTree(fixture.root, fixture.tree, [fixture.group], 'stale parent');
     const stale = setup(async () => queued, { repoRoot: fixture.root, trunkSha: fixture.trunk, mergeQueue: true,
       env: { SVEGA_MERGE_GROUP_SHA: staleParent, SVEGA_MERGE_GROUP_BASE_SHA: fixture.trunk } });
     await assert.rejects(stale, { message: 'Reviewed candidate confirmation could not be prepared.' });
@@ -157,7 +170,7 @@ test('late confirmation refusal after CI creates zero landing writes', async () 
     const confirm = await setup(async () => ({ ...eligible, candidateTreeSha: fixture.tree }), {
       repoRoot: fixture.root, trunkSha: fixture.trunk, mergeQueue: true, env,
     });
-    const otherGroup = await git(fixture.root, 'commit-tree', fixture.tree, '-p', fixture.trunk, '-m', 'changed queue event');
+    const otherGroup = commitTree(fixture.root, fixture.tree, [fixture.trunk], 'changed queue event');
     const queuedImpact: EvaluatedTrunkImpact = { ...impact, evaluatedRefs: { head: HEAD, trunk: fixture.trunk } };
     let admissionCalls = 0;
     const refused = async (value: Parameters<typeof confirm>[0]) => {

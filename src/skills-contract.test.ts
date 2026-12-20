@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
@@ -84,9 +85,50 @@ function parseFrontmatter(text: string): ReadonlyMap<string, string> {
   return fields;
 }
 
+let cachedTrackedFiles: ReadonlySet<string> | undefined;
+
+function resolveGitIndexPath(root: string): string {
+  const dotGit = join(root, '.git');
+  if (statSync(dotGit, { throwIfNoEntry: false })?.isFile()) {
+    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'));
+    if (match?.[1] !== undefined) return resolve(root, match[1].trim(), 'index');
+  }
+  return join(dotGit, 'index');
+}
+
+function parseGitIndexPaths(indexBuf: Buffer): ReadonlySet<string> | undefined {
+  if (indexBuf.length < 32 || indexBuf.subarray(0, 4).toString('latin1') !== 'DIRC') return undefined;
+  const version = indexBuf.readUInt32BE(4);
+  if (version !== 2 && version !== 3) return undefined;
+  const count = indexBuf.readUInt32BE(8);
+  const limit = indexBuf.length - 20;
+  const paths = new Set<string>();
+  let offset = 12;
+  for (let i = 0; i < count; i++) {
+    if (offset + 62 >= limit) return undefined;
+    const flags = indexBuf.readUInt16BE(offset + 60);
+    const headerLen = (flags & 0x4000) !== 0 ? 64 : 62;
+    const nul = indexBuf.indexOf(0, offset + headerLen);
+    if (nul < 0 || nul >= limit) return undefined;
+    paths.add(indexBuf.subarray(offset + headerLen, nul).toString('utf8'));
+    offset += ((nul - offset) + 8) & ~7;
+  }
+  return paths;
+}
+
 function trackedFiles(): ReadonlySet<string> {
+  if (cachedTrackedFiles !== undefined) return cachedTrackedFiles;
+  const indexPath = resolveGitIndexPath(project);
+  if (statSync(indexPath, { throwIfNoEntry: false })?.isFile()) {
+    const parsed = parseGitIndexPaths(readFileSync(indexPath));
+    if (parsed !== undefined) {
+      cachedTrackedFiles = parsed;
+      return parsed;
+    }
+  }
   const output = execFileSync('git', ['ls-files', '-z'], { cwd: project, encoding: 'utf8' });
-  return new Set(output.split('\0').filter(Boolean));
+  cachedTrackedFiles = new Set(output.split('\0').filter(Boolean));
+  return cachedTrackedFiles;
 }
 
 async function collectSkillFiles(excludePackTemplates: boolean): Promise<string[]> {
