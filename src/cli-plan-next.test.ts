@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { runCli } from './cli-main.js';
 import { runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { withAmbientEnv } from './core/signing-env.js';
 
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 function snapshot() {
   return {
     schemaVersion: 1,
@@ -42,12 +41,29 @@ function sandbox(t: test.TestContext) {
     runCliInProcess(argv, { cwd: root, env, input });
   const run = (args: readonly string[], input = '') => invoke(['task', 'plan-next', ...args], input);
   const plan = (value: unknown) => run(['--json'], JSON.stringify(value));
-  const stdinProbe = (argv: readonly string[], input = '') => {
-    const preload = "Object.defineProperty(process,'stdin',{get(){throw new Error('PLAN_NEXT_STDIN_PROBE_FIRED')}})";
-    const { status, stdout, stderr } = spawnSync(process.execPath,
-      ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, cli, ...argv],
-      { cwd: root, env, input, encoding: 'utf8' });
-    return { code: status, stdout, stderr };
+  const stdinProbe = async (argv: readonly string[], _input = '') => {
+    const origDesc = Object.getOwnPropertyDescriptor(process, 'stdin');
+    Object.defineProperty(process, 'stdin', {
+      configurable: true,
+      get() {
+        throw new Error('PLAN_NEXT_STDIN_PROBE_FIRED');
+      },
+    });
+    let stdout = '';
+    let stderr = '';
+    try {
+      const code = await withAmbientEnv(env, () => runCli(argv, {
+        cwd: root,
+        env,
+        stdout: (chunk) => { stdout += chunk; },
+        stderr: (chunk) => { stderr += chunk; },
+      }));
+      return { code, stdout, stderr };
+    } finally {
+      if (origDesc !== undefined) {
+        Object.defineProperty(process, 'stdin', origDesc);
+      }
+    }
   };
   return { root, env, invoke, run, plan, stdinProbe };
 }
@@ -133,9 +149,9 @@ test('plan-next accepts global JSON before the command and keeps unrelated task 
   assert.deepEqual(readdirSync(root), []);
 });
 
-test('plan-next rejects invalid grammar before reading stdin', (t) => {
+test('plan-next rejects invalid grammar before reading stdin', async (t) => {
   const { root, stdinProbe } = sandbox(t);
-  const result = stdinProbe(['task', 'plan-next', '--json', '--home', 'sentinel-secret']);
+  const result = await stdinProbe(['task', 'plan-next', '--json', '--home', 'sentinel-secret']);
   assert.notEqual(result.code, 0);
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'svega: Usage: svega task plan-next --json\n');
@@ -151,7 +167,7 @@ test('plan-next rejects non-allowlisted raw flags even when help is present', as
     ['-hh'],
     ['--json', '--json', '--help'],
   ]) {
-    const result = stdinProbe(['task', 'plan-next', ...args]);
+    const result = await stdinProbe(['task', 'plan-next', ...args]);
     assert.notEqual(result.code, 0);
     assert.equal(result.stdout, '');
     assert.equal(result.stderr, 'svega: Usage: svega task plan-next --json\n');
@@ -165,9 +181,9 @@ test('plan-next rejects non-allowlisted raw flags even when help is present', as
   assert.deepEqual(readdirSync(root), []);
 });
 
-test('plan-next stdin probe detects a valid request reading stdin', (t) => {
+test('plan-next stdin probe detects a valid request reading stdin', async (t) => {
   const { stdinProbe } = sandbox(t);
-  const result = stdinProbe(['task', 'plan-next', '--json'], JSON.stringify(snapshot()));
+  const result = await stdinProbe(['task', 'plan-next', '--json'], JSON.stringify(snapshot()));
   assert.notEqual(result.code, 0);
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'svega: PLAN_NEXT_STDIN_PROBE_FIRED\n');

@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -250,9 +250,50 @@ export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolea
 }
 
 export async function assertOutsideResolvedWorktrees(roots: readonly string[], ...paths: readonly string[]): Promise<void> {
-  if (paths.length === 0) return;
+  if (paths.length === 0 || roots.length === 0) return;
+  const seenTargets = new Set<string>();
+  const dirRealpathMemo = new Map<string, string | null>();
+  const resolveProspective = async (rawPath: string): Promise<string> => {
+    const target = resolve(rawPath);
+    let cur = target;
+    for (;;) {
+      const cached = dirRealpathMemo.get(cur);
+      if (cached !== undefined) {
+        if (cached !== null) return cur === target ? cached : resolve(cached, relative(cur, target));
+      } else {
+        const st = statSync(cur, { throwIfNoEntry: false });
+        if (st !== undefined) {
+          if (cur === target) {
+            try {
+              const resolved = realpathSync(cur);
+              if (st.isDirectory()) dirRealpathMemo.set(cur, resolved);
+              return resolved;
+            } catch {
+              break;
+            }
+          }
+          if (!st.isDirectory()) break;
+          try {
+            const resolved = realpathSync(cur);
+            dirRealpathMemo.set(cur, resolved);
+            return resolve(resolved, relative(cur, target));
+          } catch {
+            break;
+          }
+        }
+        dirRealpathMemo.set(cur, null);
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return prospectivePath(target);
+  };
   for (const path of paths) {
-    const resolvedPath = await prospectivePath(resolve(path));
+    const target = resolve(path);
+    if (seenTargets.has(target)) continue;
+    seenTargets.add(target);
+    const resolvedPath = await resolveProspective(path);
     if (roots.some((worktree) => isPathInsideRoot(worktree, resolvedPath))) {
       throw new Error(`Svega state must be outside the target repository worktrees: ${path}`);
     }

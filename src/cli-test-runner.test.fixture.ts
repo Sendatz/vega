@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { runCli } from './cli-main.js';
 import { copyTemplateDirSync } from './core/cache.js';
 import { tryCommitAllLooseSync } from './core/git.js';
+import { withAmbientEnv } from './core/signing-env.js';
 
 const execFileAsync = promisify(execFile);
 const cliEntrypoint = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -113,22 +114,25 @@ export function initCommittedGitRepo(
   if (seenCommittedRepoKeys.has(key)) {
     let tpl = committedRepoTemplates.get(key);
     if (tpl === undefined && committedRepoTemplates.size < 16) {
-      tpl = join(ensureTemplateRoot(), `committed-${committedRepoTemplates.size}`);
-      initEmptyMainGitRepo(tpl);
+      const tplDir = join(ensureTemplateRoot(), `committed-${committedRepoTemplates.size}`);
+      tpl = tplDir;
+      initEmptyMainGitRepo(tplDir);
       for (const [rel, content] of Object.entries(files)) {
-        const abs = join(tpl, rel);
+        const abs = join(tplDir, rel);
         mkdirSync(dirname(abs), { recursive: true });
         writeFileSync(abs, content);
       }
-      if (tryCommitAllLooseSync(tpl, { message: commitMessage, allowEmpty: Object.keys(files).length === 0 }) === undefined) {
+      const committed = withAmbientEnv(cleanTemplateGitEnv, () =>
+        tryCommitAllLooseSync(tplDir, { message: commitMessage, allowEmpty: Object.keys(files).length === 0 }));
+      if (committed === undefined) {
         if (Object.keys(files).length > 0) {
-          execFileSync('git', ['add', '.'], { cwd: tpl, env: cleanTemplateGitEnv });
-          execFileSync('git', ['commit', '-qm', commitMessage], { cwd: tpl, env: cleanTemplateGitEnv });
+          execFileSync('git', ['add', '.'], { cwd: tplDir, env: cleanTemplateGitEnv });
+          execFileSync('git', ['commit', '-qm', commitMessage], { cwd: tplDir, env: cleanTemplateGitEnv });
         } else {
-          execFileSync('git', ['commit', '--allow-empty', '-qm', commitMessage], { cwd: tpl, env: cleanTemplateGitEnv });
+          execFileSync('git', ['commit', '--allow-empty', '-qm', commitMessage], { cwd: tplDir, env: cleanTemplateGitEnv });
         }
       }
-      committedRepoTemplates.set(key, tpl);
+      committedRepoTemplates.set(key, tplDir);
     }
     if (tpl !== undefined) {
       copyTemplateDirSync(tpl, targetRepoDir);
@@ -143,7 +147,9 @@ export function initCommittedGitRepo(
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content);
   }
-  if (tryCommitAllLooseSync(targetRepoDir, { message: commitMessage, allowEmpty: Object.keys(files).length === 0 }) !== undefined) {
+  const fastCommitted = withAmbientEnv(cleanTemplateGitEnv, () =>
+    tryCommitAllLooseSync(targetRepoDir, { message: commitMessage, allowEmpty: Object.keys(files).length === 0 }));
+  if (fastCommitted !== undefined) {
     return;
   }
   if (Object.keys(files).length > 0) {
@@ -204,12 +210,13 @@ export async function runCliInProcess(
   }
   let stdout = '';
   let stderr = '';
-  const code = await runCli(argv, {
+  const execute = () => runCli(argv, {
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.input === undefined ? {} : { stdin: singleChunkStream(options.input) }),
     stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
     stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
   });
+  const code = options.env !== undefined ? await withAmbientEnv(options.env, execute) : await execute();
   return { code, status: code, stdout, stderr };
 }

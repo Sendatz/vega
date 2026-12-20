@@ -174,6 +174,17 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
     return url !== undefined && url !== '' ? `${url}\n` : undefined;
   }
   if (
+    sub === 'config'
+    && (
+      (args.length === 2 && (args[1] === 'user.email' || args[1] === 'user.name'))
+      || (args.length === 3 && args[1] === '--get' && (args[2] === 'user.email' || args[2] === 'user.name'))
+    )
+  ) {
+    const key = args[args.length - 1];
+    const value = readLocalUserIdentitySync(cwd, key === 'user.name' ? 'name' : 'email');
+    if (value !== undefined) return `${value}\n`;
+  }
+  if (
     sub === 'symbolic-ref'
     && ((args.length === 3 && (args[1] === '--quiet' || args[1] === '--short') && args[2] === 'HEAD') || (args.length === 2 && args[1] === 'HEAD'))
   ) {
@@ -1916,6 +1927,7 @@ export async function computeModelTriggerPaths(worktreeRoot: string, baseSha: st
 }
 
 const trustedSystemGitDirs: ReadonlySet<string> = new Set(['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin']);
+const gitRealpathMemo = new Map<string, { readonly ino: number; readonly mtimeMs: number; readonly resolved: string }>();
 
 function resolveGitBinaryInfo(rawPath: string | undefined): { readonly candidate: string; readonly resolved: string } | undefined {
   if (!rawPath || process.platform === 'win32') return undefined;
@@ -1924,8 +1936,15 @@ function resolveGitBinaryInfo(rawPath: string | undefined): { readonly candidate
     const candidate = join(dir, 'git');
     const st = statSync(candidate, { throwIfNoEntry: false });
     if (st?.isFile() && (st.mode & 0o111) !== 0) {
+      const cached = gitRealpathMemo.get(candidate);
+      if (cached !== undefined && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs) {
+        return { candidate, resolved: cached.resolved };
+      }
       try {
-        return { candidate, resolved: realpathSync(candidate) };
+        const resolved = realpathSync(candidate);
+        if (gitRealpathMemo.size > 256) gitRealpathMemo.clear();
+        gitRealpathMemo.set(candidate, { ino: st.ino, mtimeMs: st.mtimeMs, resolved });
+        return { candidate, resolved };
       } catch {
         return { candidate, resolved: candidate };
       }
@@ -1934,13 +1953,42 @@ function resolveGitBinaryInfo(rawPath: string | undefined): { readonly candidate
   return undefined;
 }
 
+function readLocalUserIdentitySync(cwd: string, field: 'name' | 'email'): string | undefined {
+  const env = ambientEnv();
+  if (!isSystemGitActive() || hasGitEnvOverride() || env.GIT_CONFIG_COUNT || env.GIT_CONFIG_PARAMETERS) return undefined;
+  const dirs = resolveLocalGitDirsSync(cwd);
+  if (dirs === undefined) return undefined;
+  if (dirs.gitDir !== dirs.commonDir && statSync(join(dirs.gitDir, 'config.worktree'), { throwIfNoEntry: false }) !== undefined) {
+    return undefined;
+  }
+  let localCfg = '';
+  try {
+    localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+  } catch {
+    return undefined;
+  }
+  const parsed = parsePlainLocalCommitConfig(localCfg);
+  if (parsed === undefined) return undefined;
+  const value = field === 'name' ? parsed.userName : parsed.userEmail;
+  return value !== undefined && value !== '' ? value : undefined;
+}
+
 const initialSystemPath = process.env.PATH;
 const initialSystemGitInfo = resolveGitBinaryInfo(initialSystemPath);
 const initialSystemGitBinary = initialSystemGitInfo?.resolved;
+const nodeExecDirPrefix = `${dirname(process.execPath)}${delimiter}`;
+const nodePrefixedMatchesSystem = initialSystemPath !== undefined
+  && initialSystemGitBinary !== undefined
+  && resolveGitBinaryInfo(`${nodeExecDirPrefix}${initialSystemPath}`)?.resolved === initialSystemGitBinary;
 
 function isSystemGitActive(): boolean {
   if (process.platform === 'win32') return false;
-  const activePath = ambientEnv().PATH;
+  let activePath = ambientEnv().PATH;
+  if (nodePrefixedMatchesSystem && activePath !== undefined) {
+    while (activePath.startsWith(nodeExecDirPrefix)) {
+      activePath = activePath.slice(nodeExecDirPrefix.length);
+    }
+  }
   if (initialSystemGitInfo !== undefined && activePath === initialSystemPath) return true;
   const info = resolveGitBinaryInfo(activePath);
   if (info === undefined) return false;

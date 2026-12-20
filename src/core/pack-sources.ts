@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
@@ -138,7 +138,7 @@ async function openRegularFile(path: string) {
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error(`Unsupported pack entry: ${path}`);
-    return { handle, executable: stat.mode & 0o111 };
+    return { handle, executable: stat.mode & 0o111, size: stat.size };
   } catch (error) {
     await handle.close();
     throw error;
@@ -146,8 +146,11 @@ async function openRegularFile(path: string) {
 }
 
 export async function computeFileSha256(file: string): Promise<string> {
-  const { handle } = await openRegularFile(file);
+  const { handle, size } = await openRegularFile(file);
   try {
+    if (size <= 262_144) {
+      return createHash('sha256').update(await handle.readFile()).digest('hex');
+    }
     const hash = createHash('sha256');
     for await (const chunk of handle.createReadStream({ autoClose: false })) {
       if (Buffer.isBuffer(chunk)) hash.update(chunk);
@@ -172,8 +175,16 @@ type ArtifactContent =
   | { readonly gzip: false; readonly sha256: string; readonly executable: number; readonly bytes: Buffer };
 
 async function readArtifactContent(path: string): Promise<ArtifactContent> {
-  const { handle, executable } = await openRegularFile(path);
+  const { handle, executable, size } = await openRegularFile(path);
   try {
+    if (size <= 262_144) {
+      const bytes = await handle.readFile();
+      const gzip = bytes.length >= 2 && isGzip(bytes);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      return gzip
+        ? { gzip: true, sha256, executable }
+        : { gzip: false, sha256, executable, bytes };
+    }
     const prefix = Buffer.alloc(2);
     await handle.read(prefix, 0, prefix.length, 0);
     const gzip = isGzip(prefix);
@@ -373,7 +384,9 @@ export async function bundlePolicyPack(
     const tarball = join(stage, 'bundle');
     await captureDirectory(source, pack);
     await readPackManifest(pack);
-    await exec('tar', ['-czf', tarball, '-C', pack, '.'], tarOptions);
+    if (!(await tryPackSimpleTarGzInProcess(pack, tarball))) {
+      await exec('tar', ['-czf', tarball, '-C', pack, '.'], tarOptions);
+    }
     const sha256 = await computeFileSha256(tarball);
     await writeFile(join(stage, 'checksum'), sha256 + '\n', { mode: 0o600 });
     await publishBundle(output, stage);
@@ -505,6 +518,98 @@ function isSystemTarActive(): boolean {
   return firstTar !== undefined && trustedSystemTarDirs.has(dirname(firstTar));
 }
 
+function splitUstarPath(tarPath: string): { readonly name: Buffer; readonly prefix: Buffer } | undefined {
+  const full = Buffer.from(tarPath, 'utf8');
+  if (full.length <= 100) return { name: full, prefix: Buffer.alloc(0) };
+  for (let i = 0; i < tarPath.length; i++) {
+    if (tarPath[i] !== '/') continue;
+    const prefix = Buffer.from(tarPath.slice(0, i), 'utf8');
+    const name = Buffer.from(tarPath.slice(i + 1), 'utf8');
+    if (prefix.length > 0 && prefix.length <= 155 && name.length > 0 && name.length <= 100) {
+      return { name, prefix };
+    }
+  }
+  return undefined;
+}
+
+function buildUstarHeader(
+  split: { readonly name: Buffer; readonly prefix: Buffer },
+  isDir: boolean,
+  execBit: boolean,
+  size: number,
+  mtimeSec: number,
+): Buffer {
+  const header = Buffer.alloc(512, 0);
+  split.name.copy(header, 0);
+  header.write(isDir || execBit ? '0000755\0' : '0000644\0', 100, 'latin1');
+  header.write('0000000\0', 108, 'latin1');
+  header.write('0000000\0', 116, 'latin1');
+  header.write(`${(isDir ? 0 : size).toString(8).padStart(11, '0')}\0`, 124, 'latin1');
+  header.write(`${mtimeSec.toString(8).padStart(11, '0')}\0`, 136, 'latin1');
+  header.fill(0x20, 148, 156);
+  header[156] = isDir ? 0x35 : 0x30;
+  header.write('ustar\0', 257, 'latin1');
+  header.write('00', 263, 'latin1');
+  header.write('root\0', 265, 'latin1');
+  header.write('root\0', 297, 'latin1');
+  header.write('0000000\0', 329, 'latin1');
+  header.write('0000000\0', 337, 'latin1');
+  split.prefix.copy(header, 345);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i] ?? 0;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+  return header;
+}
+
+async function tryPackSimpleTarGzInProcess(packDir: string, tarballPath: string): Promise<boolean> {
+  if (!isSystemTarActive()) return false;
+  const blocks: Buffer[] = [];
+  let totalBytes = 0;
+  const rootStat = await lstat(packDir);
+  const rootMtime = Math.min(0o77777777777, Math.max(0, Math.floor(rootStat.mtimeMs / 1000)));
+  const rootSplit = splitUstarPath('./');
+  if (rootSplit === undefined) return false;
+  blocks.push(buildUstarHeader(rootSplit, true, true, 0, rootMtime));
+
+  const walk = async (currentDir: string, relPrefix: string): Promise<boolean> => {
+    const dirEntries = (await readdir(currentDir, { withFileTypes: true }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of dirEntries) {
+      if (entry.name.includes('\\') || /[\x00-\x1f\x7f]/.test(entry.name)) return false;
+      const fullPath = join(currentDir, entry.name);
+      const rel = relPrefix === '' ? entry.name : `${relPrefix}/${entry.name}`;
+      const st = await lstat(fullPath);
+      const mtimeSec = Math.min(0o77777777777, Math.max(0, Math.floor(st.mtimeMs / 1000)));
+      if (st.isDirectory()) {
+        const split = splitUstarPath(`./${rel}/`);
+        if (split === undefined) return false;
+        blocks.push(buildUstarHeader(split, true, true, 0, mtimeSec));
+        if (!(await walk(fullPath, rel))) return false;
+      } else if (st.isFile()) {
+        totalBytes += st.size;
+        if (totalBytes > 16 * 1024 * 1024 || st.size > 0o77777777777) return false;
+        const split = splitUstarPath(`./${rel}`);
+        if (split === undefined) return false;
+        const data = await readFile(fullPath);
+        blocks.push(buildUstarHeader(split, false, (st.mode & 0o111) !== 0, data.length, mtimeSec));
+        if (data.length > 0) {
+          blocks.push(data);
+          const rem = data.length % 512;
+          if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (!(await walk(packDir, ''))) return false;
+  blocks.push(Buffer.alloc(1024, 0));
+  await writeFile(tarballPath, gzipSync(Buffer.concat(blocks)), { mode: 0o600 });
+  return true;
+}
+
 function readTarFieldUtf8(block: Buffer, start: number, len: number): string | undefined {
   const slice = block.subarray(start, start + len);
   const nul = slice.indexOf(0);
@@ -608,15 +713,25 @@ async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string)
   }
   const extracted = join(stage, 'extracted');
   await mkdir(extracted, { mode: 0o700 });
+  const createdDirs = new Set<string>([extracted]);
+  const ensureExtractedDir = (dir: string): void => {
+    if (createdDirs.has(dir)) return;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    let cur = dir;
+    while (!createdDirs.has(cur) && cur.startsWith(`${extracted}${sep}`)) {
+      createdDirs.add(cur);
+      cur = dirname(cur);
+    }
+  };
   for (const entry of entries) {
     const dest = resolve(extracted, entry.relPath);
     if (!dest.startsWith(`${extracted}${sep}`)) {
       throw new Error('Archive entry escapes the policy pack directory');
     }
     if (entry.isDir) {
-      mkdirSync(dest, { recursive: true, mode: 0o700 });
+      ensureExtractedDir(dest);
     } else {
-      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      ensureExtractedDir(dirname(dest));
       writeFileSync(dest, entry.data, { mode: entry.exec ? 0o700 : 0o600 });
     }
   }
