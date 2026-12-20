@@ -1,4 +1,4 @@
-import { constants, type Stats } from 'node:fs';
+import { constants, type Dirent, type Stats } from 'node:fs';
 import { open, lstat, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { measureBuild, type BuildIdentity } from './build-identity.js';
@@ -45,11 +45,32 @@ const requireRegular = async (path: string): Promise<void> => {
   if (metadata.isSymbolicLink() || !metadata.isFile()) throw new TypeError();
 };
 
+const classifyEntry = async (entry: Dirent, fullPath: string): Promise<'dir' | 'file' | 'symlink' | 'other'> => {
+  if (entry.isSymbolicLink()) return 'symlink';
+  if (entry.isDirectory()) return 'dir';
+  if (entry.isFile()) return 'file';
+  if (entry.isSocket() || entry.isFIFO() || entry.isBlockDevice() || entry.isCharacterDevice()) return 'other';
+  const metadata = await lstat(fullPath);
+  if (metadata.isSymbolicLink()) return 'symlink';
+  if (metadata.isDirectory()) return 'dir';
+  if (metadata.isFile()) return 'file';
+  return 'other';
+};
+
+const requireDirectoryEntriesWithoutSymlinks = async (dirPath: string): Promise<void> => {
+  for (const entry of await readdir(dirPath, { withFileTypes: true })) {
+    const childPath = join(dirPath, entry.name);
+    const kind = await classifyEntry(entry, childPath);
+    if (kind === 'symlink') throw new TypeError();
+    if (kind === 'dir') await requireDirectoryEntriesWithoutSymlinks(childPath);
+  }
+};
+
 const requireTreeWithoutSymlinks = async (path: string): Promise<void> => {
   const metadata = await lstat(path);
   if (metadata.isSymbolicLink()) throw new TypeError();
   if (!metadata.isDirectory()) return;
-  for (const name of await readdir(path)) await requireTreeWithoutSymlinks(join(path, name));
+  await requireDirectoryEntriesWithoutSymlinks(path);
 };
 
 const sameFileVersion = (left: Stats, right: Stats): boolean =>

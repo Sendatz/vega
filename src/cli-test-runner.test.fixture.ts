@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { tryRunInstalledFakeGhInProcess } from './cli-landing.test.fixture.js';
 import { runCli } from './cli-main.js';
 import { copyTemplateDirSync } from './core/cache.js';
-import { resolvedInitialSystemGitPath, tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
+import { resolvedInitialSystemGitPath, tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { withAmbientEnv } from './core/signing-env.js';
 import { defaultWorkExecutor, immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
@@ -299,7 +299,11 @@ function tryEvalSimpleGhShimOnPath(
       if (st === undefined) continue;
       if (!st.isFile() || st.size > 8192 || (st.mode & 0o111) === 0) return undefined;
       try { text = readFileSync(candidate, 'utf8'); } catch { return undefined; }
-      if (text !== '#!/bin/sh\nexit 1\n' && (text.includes('read -r branch < "$root_dir/branch"') || text.includes('"$root_dir/gh-api.cjs"'))) {
+      if (text !== '#!/bin/sh\nexit 1\n' && (
+        text.includes('read -r branch < "$root_dir/branch"')
+        || text.includes('"$root_dir/gh-api.cjs"')
+        || text.includes('read -r expected_head')
+      )) {
         immutableSharedGhShimMemo.set(candidate, text);
       }
     }
@@ -400,6 +404,53 @@ function tryEvalSimpleGhShimOnPath(
           return buildWorkExecResult(0, JSON.stringify({ data: { repository } }));
         }
         return buildWorkExecResult(1, '');
+      }
+      if (text.includes('< "$bin_dir/gh-state"') && text.includes('read -r expected_head') && text.includes('example/repo')) {
+        const stateFile = join(dir, 'gh-state');
+        if (!statSync(stateFile, { throwIfNoEntry: false })?.isFile()) return undefined;
+        const [trunk = '', expectedHead = ''] = readFileSync(stateFile, 'utf8').split(/\r?\n/);
+        const head = (tryResolveLooseHeadSync(options.cwd) ?? tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'HEAD'], options.env) ?? '').trim();
+        if (!head) return undefined;
+        if (head !== expectedHead) {
+          return buildWorkExecResult(1, '', `head mismatch: ${head} != ${expectedHead}\n`);
+        }
+        if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
+          return buildWorkExecResult(0, `{"nameWithOwner":"example/repo","defaultBranchRef":{"name":"main","target":{"oid":"${trunk}"}},"url":"https://github.com/example/repo"}\n`);
+        }
+        if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json' && args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid') {
+          return buildWorkExecResult(0, `{"state":"OPEN","mergedAt":null,"baseRefName":"main","headRefOid":"${head}","baseRefOid":"${trunk}"}\n`);
+        }
+        if (
+          args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === 'svega/task-1' && args[3] === '--json'
+          && (args[4] === 'number,state,headRefOid' || args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')
+        ) {
+          return buildWorkExecResult(0, `{"number":42,"state":"OPEN","baseRefName":"main","baseRefOid":"${trunk}","headRefName":"svega/task-1","headRefOid":"${head}","statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}\n`);
+        }
+        if (args.length >= 2 && args[0] === 'api') {
+          if (args.some((a) => a === '--hostname' || a.startsWith('--hostname='))) {
+            const ciRes = requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head });
+            if (ciRes === undefined) return buildWorkExecResult(1, '', `Unexpected gh invocation: ${args.join(' ')}\n`);
+            return buildWorkExecResult(0, `${JSON.stringify(ciRes)}\n`);
+          }
+          if (args.length === 2 && args[1] === 'repos/example/repo/branches/main') {
+            return buildWorkExecResult(0, `{"name":"main","commit":{"sha":"${trunk}"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}\n`);
+          }
+          if (args.length === 4 && args[1] === 'repos/example/repo/rules/branches/main?per_page=100' && args[2] === '--paginate' && args[3] === '--slurp') {
+            return buildWorkExecResult(0, '[[]]\n');
+          }
+          if (
+            args.length === 12 && args[1] === 'graphql' && args[2] === '--paginate' && args[3] === '--slurp'
+            && args[4] === '-f' && (args[5] ?? '').startsWith('query=')
+            && args[6] === '-f' && args[7] === 'owner=example' && args[8] === '-f' && args[9] === 'repo=repo'
+            && args[10] === '-f' && args[11] === `oid=${head}`
+          ) {
+            const normQ = (args[5] ?? '').slice('query='.length).trim().replace(/\s+/g, ' ');
+            if (normQ === EXPECTED_ROLLUP_QUERY_NORM) {
+              return buildWorkExecResult(0, `[{"data":{"repository":{"object":{"oid":"${head}","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]\n`);
+            }
+          }
+        }
+        return buildWorkExecResult(1, '', `Unexpected gh invocation: ${args.join(' ')}\n`);
       }
       if (text.includes('< "$bin_dir/gh-state"') && text.includes('flag_file="$bin_dir/merged.flag"')) {
         const stateFile = join(dir, 'gh-state');

@@ -305,6 +305,8 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
   if (paths.length === 0 || roots.length === 0) return;
   scheduleTurnPathMemoClear();
   const seenTargets = new Set<string>();
+  const missingEntries = new Set<string>();
+  const nonDirResolvedEntries = new Map<string, string>();
   const pathRealpathMemo = turnPathRealpathMemo;
   const findDeepestAncestor = (target: string):
     | { readonly anc: string; readonly resolved: string }
@@ -336,8 +338,20 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
         const seg = parts[i];
         if (seg === undefined) break;
         cur = join(cur, seg);
+        if (missingEntries.has(cur)) {
+          const out = resolve(curResolved, ...parts.slice(i));
+          turnPathResolvedTargetMemo.set(target, out);
+          return out;
+        }
+        const knownNonDir = nonDirResolvedEntries.get(cur);
+        if (knownNonDir !== undefined) {
+          const out = i === parts.length - 1 ? knownNonDir : resolve(knownNonDir, ...parts.slice(i + 1));
+          turnPathResolvedTargetMemo.set(target, out);
+          return out;
+        }
         const st = lstatSync(cur, { throwIfNoEntry: false });
         if (st === undefined) {
+          missingEntries.add(cur);
           const out = resolve(curResolved, ...parts.slice(i));
           turnPathResolvedTargetMemo.set(target, out);
           return out;
@@ -351,6 +365,7 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
         if (st.isDirectory()) {
           pathRealpathMemo.set(cur, curResolved);
         } else {
+          nonDirResolvedEntries.set(cur, curResolved);
           const out = i === parts.length - 1 ? curResolved : resolve(curResolved, ...parts.slice(i + 1));
           turnPathResolvedTargetMemo.set(target, out);
           return out;
