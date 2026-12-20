@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
@@ -26,9 +26,12 @@ export async function makeCheckedTask(t: TestContext) {
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
   }, root);
+  const nodeBin = join(root, 'node-bin');
+  mkdirSync(nodeBin);
+  symlinkSync(process.execPath, join(nodeBin, 'node'));
   const env: NodeJS.ProcessEnv = {
     ...offline,
-    PATH: [dirname(process.execPath), offline.PATH ?? '', '/usr/bin', '/bin'].join(delimiter),
+    PATH: [nodeBin, offline.PATH ?? ''].join(delimiter),
   };
   const git = (cwd: string, ...args: string[]) => {
     const fast = tryExecGitSyncInProcess(cwd, args, env);
@@ -48,8 +51,8 @@ export async function makeCheckedTask(t: TestContext) {
   await svega('task', 'add', 'Extend notes', '--change', '--expected-result', 'notes are extended', '--owner', 'implementer');
   if (process.platform !== 'win32') {
     await svega(
-      'task', 'reproduce', 'task-1', '--accept-passing-base', '--', 'sh', '-c',
-      `grep -Eq "export const v = [1-9]" notes.js && printf "TAP version 13\\n# Subtest: notes exports a positive integer\\nok 1 - notes exports a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"`,
+      'task', 'reproduce', 'task-1', '--accept-passing-base', '--', '/bin/sh', '-c',
+      `PATH=/usr/bin:/bin; grep -Eq "export const v = [1-9]" notes.js && printf "TAP version 13\\n# Subtest: notes exports a positive integer\\nok 1 - notes exports a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"`,
     );
   } else {
     await svega('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '-e', `
