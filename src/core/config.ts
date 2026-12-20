@@ -1,8 +1,8 @@
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CustomResolverConfig, PstackMode, PstackState, SvegaGlobalConfig } from '../types.js';
-import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
+import { writeTextAtomic } from './cache.js';
 import { isValidSemver } from './policy-pack.js';
 
 export function defaultSvegaConfigDir(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -66,12 +66,9 @@ export async function loadSvegaConfig(path = defaultSvegaConfigPath()): Promise<
   readonly source: 'file' | 'default';
   readonly path: string;
 }> {
-  if (isDefinitelyMissingPath(path)) {
-    return { config: createDefaultSvegaConfig(), source: 'default', path };
-  }
   let raw: unknown;
   try {
-    raw = JSON.parse(await readFile(path, 'utf8'));
+    raw = JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
       return { config: createDefaultSvegaConfig(), source: 'default', path };

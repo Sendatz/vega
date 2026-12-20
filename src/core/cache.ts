@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
-import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import type { CachePaths, StackId } from '../types.js';
@@ -22,21 +22,13 @@ export async function prospectivePath(path: string): Promise<string> {
   const target = resolve(path);
   let cur = target;
   for (;;) {
-    const st = statSync(cur, { throwIfNoEntry: false });
-    if (st !== undefined) {
-      if (cur === target) {
-        try {
-          return realpathSync(cur);
-        } catch {
-          break;
-        }
-      }
-      if (!st.isDirectory()) break;
-      try {
-        return resolve(realpathSync(cur), relative(cur, target));
-      } catch {
-        break;
-      }
+    try {
+      const resolved = realpathSync(cur);
+      if (cur === target) return resolved;
+      return resolve(resolved, relative(cur, target));
+    } catch (err) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') break;
     }
     const parent = dirname(cur);
     if (parent === cur) break;
@@ -60,9 +52,8 @@ export function isDefinitelyMissingPath(targetPath: string): boolean {
 }
 
 export async function readJsonIfExists(path: string): Promise<unknown> {
-  if (isDefinitelyMissingPath(path)) return undefined;
   try {
-    const data: unknown = JSON.parse(await readFile(path, 'utf8'));
+    const data: unknown = JSON.parse(readFileSync(path, 'utf8'));
     return data;
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;

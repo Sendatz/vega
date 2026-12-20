@@ -1,5 +1,5 @@
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { readdir, readFile, realpath } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { readdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +22,7 @@ import type {
   UpgradePlan,
   UpgradeScope,
 } from '../types.js';
-import { isDefinitelyMissingPath, prospectivePath, readJsonIfExists, resolveCachePaths } from './cache.js';
+import { prospectivePath, readJsonIfExists, resolveCachePaths } from './cache.js';
 export { prospectivePath };
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
 import { execGit, gitPrimaryRepoRoot, gitWorktreeRoot, readRemoteOriginUrlFast, resolveLocalGitDirs, tryListWorktreeFilesFast, tryResolveLooseCommit } from './git.js';
@@ -188,9 +188,8 @@ function resolvePackageVersion(svegaRoot: string): string | undefined {
 
 export async function readRepoConfigText(root: string): Promise<string | undefined> {
   const path = join(root, '.svega.json');
-  if (isDefinitelyMissingPath(path)) return undefined;
   try {
-    return await readFile(path, 'utf8');
+    return readFileSync(path, 'utf8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
     throw error;
@@ -213,27 +212,32 @@ function isPathInsideRoot(root: string, candidate: string): boolean {
 }
 
 export async function listWorktreeRoots(root: string): Promise<readonly string[]> {
-  const dirs = await resolveLocalGitDirs(root);
+  const resolvedRoot = resolve(root);
+  const dirs = await resolveLocalGitDirs(resolvedRoot);
   if (dirs !== undefined && basename(dirs.commonDir) === '.git') {
     const primaryRoot = dirname(dirs.commonDir);
-    if (statSync(join(primaryRoot, '.git'), { throwIfNoEntry: false })?.isDirectory()) {
-      const candidates = new Set<string>([root, primaryRoot]);
-      const wtBase = join(dirs.commonDir, 'worktrees');
-      if (!statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
-        return Promise.all([...candidates].map((path) => prospectivePath(resolve(path))));
+    const rootReal = resolvedRoot === primaryRoot ? primaryRoot : await prospectivePath(resolvedRoot);
+    const resolvedSet = new Set<string>([primaryRoot, rootReal]);
+    const wtBase = join(dirs.commonDir, 'worktrees');
+    if (!statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
+      return [...resolvedSet];
+    }
+    try {
+      const extraCandidates: string[] = [];
+      const entries = await readdir(wtBase, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const entryDir = join(wtBase, entry.name);
+        const gitdirText = readFileSync(join(entryDir, 'gitdir'), 'utf8');
+        const wtDotGit = resolve(entryDir, gitdirText.replace(/\r?\n$/, ''));
+        const wtRoot = basename(wtDotGit) === '.git' ? dirname(wtDotGit) : wtDotGit;
+        if (!resolvedSet.has(wtRoot)) extraCandidates.push(wtRoot);
       }
-      try {
-        const entries = await readdir(wtBase, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          const entryDir = join(wtBase, entry.name);
-          const gitdirText = await readFile(join(entryDir, 'gitdir'), 'utf8');
-          const wtDotGit = resolve(entryDir, gitdirText.replace(/\r?\n$/, ''));
-          candidates.add(basename(wtDotGit) === '.git' ? dirname(wtDotGit) : wtDotGit);
-        }
-        return Promise.all([...candidates].map((path) => prospectivePath(resolve(path))));
-      } catch {
+      for (const resolvedExtra of await Promise.all(extraCandidates.map((path) => prospectivePath(resolve(path))))) {
+        resolvedSet.add(resolvedExtra);
       }
+      return [...resolvedSet];
+    } catch {
     }
   }
   const registered = await execGit(root, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
@@ -252,36 +256,74 @@ export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolea
 export async function assertOutsideResolvedWorktrees(roots: readonly string[], ...paths: readonly string[]): Promise<void> {
   if (paths.length === 0 || roots.length === 0) return;
   const seenTargets = new Set<string>();
-  const dirRealpathMemo = new Map<string, string | null>();
-  const resolveProspective = async (rawPath: string): Promise<string> => {
-    const target = resolve(rawPath);
+  const pathRealpathMemo = new Map<string, string | null>();
+  const findDeepestAncestor = (target: string):
+    | { readonly kind: 'missing'; readonly resolved: string }
+    | { readonly kind: 'resolved'; readonly anc: string; readonly resolved: string }
+    | undefined => {
+    let walk = target;
+    let sawMissingAncestor = false;
+    for (;;) {
+      const hit = pathRealpathMemo.get(walk);
+      if (hit === null) {
+        sawMissingAncestor = true;
+      } else if (typeof hit === 'string') {
+        if (walk === target || sawMissingAncestor) {
+          return { kind: 'missing', resolved: walk === target ? hit : resolve(hit, relative(walk, target)) };
+        }
+        return { kind: 'resolved', anc: walk, resolved: hit };
+      }
+      const parent = dirname(walk);
+      if (parent === walk) return undefined;
+      walk = parent;
+    }
+  };
+  const resolveProspective = async (target: string): Promise<string> => {
+    const fastAnc = findDeepestAncestor(target);
+    if (fastAnc !== undefined) {
+      if (fastAnc.kind === 'missing') return fastAnc.resolved;
+      const parts = relative(fastAnc.anc, target).split(sep).filter(Boolean);
+      let cur = fastAnc.anc;
+      let curResolved = fastAnc.resolved;
+      for (let i = 0; i < parts.length; i += 1) {
+        const seg = parts[i];
+        if (seg === undefined) break;
+        cur = join(cur, seg);
+        const st = lstatSync(cur, { throwIfNoEntry: false });
+        if (st === undefined) {
+          pathRealpathMemo.set(cur, null);
+          return resolve(curResolved, ...parts.slice(i));
+        }
+        if (st.isSymbolicLink()) return prospectivePath(target);
+        curResolved = join(curResolved, seg);
+        if (st.isDirectory()) {
+          pathRealpathMemo.set(cur, curResolved);
+        } else {
+          return i === parts.length - 1 ? curResolved : resolve(curResolved, ...parts.slice(i + 1));
+        }
+      }
+      return curResolved;
+    }
     let cur = target;
     for (;;) {
-      const cached = dirRealpathMemo.get(cur);
+      const cached = pathRealpathMemo.get(cur);
       if (cached !== undefined) {
-        if (cached !== null) return cur === target ? cached : resolve(cached, relative(cur, target));
+        if (cached !== null) {
+          return cur === target ? cached : resolve(cached, relative(cur, target));
+        }
       } else {
         const st = statSync(cur, { throwIfNoEntry: false });
         if (st !== undefined) {
-          if (cur === target) {
-            try {
-              const resolved = realpathSync(cur);
-              if (st.isDirectory()) dirRealpathMemo.set(cur, resolved);
-              return resolved;
-            } catch {
-              break;
-            }
-          }
-          if (!st.isDirectory()) break;
+          if (cur !== target && !st.isDirectory()) break;
           try {
             const resolved = realpathSync(cur);
-            dirRealpathMemo.set(cur, resolved);
-            return resolve(resolved, relative(cur, target));
+            if (st.isDirectory()) pathRealpathMemo.set(cur, resolved);
+            return cur === target ? resolved : resolve(resolved, relative(cur, target));
           } catch {
             break;
           }
         }
-        dirRealpathMemo.set(cur, null);
+        pathRealpathMemo.set(cur, null);
       }
       const parent = dirname(cur);
       if (parent === cur) break;
@@ -293,7 +335,7 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
     const target = resolve(path);
     if (seenTargets.has(target)) continue;
     seenTargets.add(target);
-    const resolvedPath = await resolveProspective(path);
+    const resolvedPath = await resolveProspective(target);
     if (roots.some((worktree) => isPathInsideRoot(worktree, resolvedPath))) {
       throw new Error(`Svega state must be outside the target repository worktrees: ${path}`);
     }

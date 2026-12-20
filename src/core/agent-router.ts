@@ -1,9 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
-import { isDefinitelyMissingPath } from './cache.js';
 
 export type AgentHarness = 'claude' | 'codex' | 'opencode' | 'cursor' | 'build' | 'gemini' | 'devin';
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
@@ -417,10 +416,9 @@ function validateConfig(value: unknown): asserts value is AgentRoutingConfig {
 }
 
 export async function loadAgentRoutingConfig(path = defaultAgentConfigPath()): Promise<AgentRoutingConfig | undefined> {
-  if (isDefinitelyMissingPath(path)) return undefined;
   let source: string;
   try {
-    source = await readFile(path, 'utf8');
+    source = readFileSync(path, 'utf8');
   } catch (error) {
     if (isRecord(error) && error.code === 'ENOENT') return undefined;
     throw error;

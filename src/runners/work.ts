@@ -21,7 +21,13 @@ import type {
 } from '../types.js';
 import { ensureDir } from '../core/cache.js';
 import { hasExercisingCheck } from '../core/check-evidence.js';
-import { tryFindUniqueLooseMergeBase, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
+import {
+  tryExecGitResultInProcess,
+  tryFindUniqueLooseMergeBase,
+  tryIsLooseCommitAncestor,
+  tryIsWorktreeCleanAtHead,
+  tryResolveLooseCommit,
+} from '../core/git.js';
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import { evaluateTrunkImpact } from '../core/landing.js';
 import { rejectedLinkedWorkChangeReason } from '../core/review-history.js';
@@ -193,6 +199,25 @@ export function defaultWorkExecutor(
   args: readonly string[],
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
 ): Promise<WorkExecResult> {
+  if (command === 'git') {
+    const fastGit = tryExecGitResultInProcess(options.cwd, args, options.env);
+    if (fastGit !== undefined) {
+      const outBuf = fastGit.stdout === '' ? Buffer.alloc(0) : Buffer.from(fastGit.stdout, 'utf8');
+      const errBuf = fastGit.stderr === '' ? Buffer.alloc(0) : Buffer.from(fastGit.stderr, 'utf8');
+      return Promise.resolve({
+        exitCode: fastGit.exitCode,
+        signal: null,
+        timedOut: false,
+        stdout: outBuf,
+        stderr: errBuf,
+        stdoutDigest: outBuf.length === 0 ? emptySha256 : sha256Hex(outBuf),
+        stderrDigest: errBuf.length === 0 ? emptySha256 : sha256Hex(errBuf),
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        durationMs: 0,
+      });
+    }
+  }
   const pathStatus = classifyBareCommandOnPosixPath(command, options.env.PATH);
   if (pathStatus === 'missing') {
     const errBuf = Buffer.from(`spawn ${command} ENOENT`, 'utf8');

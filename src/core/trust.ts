@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { TrustRecord, TrustStatus, TrustStore } from '../types.js';
-import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
+import { writeTextAtomic } from './cache.js';
 
 export function defaultTrustStorePath(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   const xdgConfigHome = env.XDG_CONFIG_HOME;
@@ -66,12 +66,9 @@ function validateTrustStore(value: unknown): TrustStore {
 }
 
 export async function loadTrustStore(path = defaultTrustStorePath()): Promise<TrustStore> {
-  if (isDefinitelyMissingPath(path)) {
-    return { version: 1, repos: {}, trustedSources: [] };
-  }
   let raw: unknown;
   try {
-    raw = JSON.parse(await readFile(path, 'utf8'));
+    raw = JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
       return { version: 1, repos: {}, trustedSources: [] };

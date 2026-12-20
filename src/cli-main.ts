@@ -45,7 +45,7 @@ import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaul
 import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import {
   computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot,
-  readRemoteOriginUrlFast, tryAddLinkedWorktreeInProcess, tryDiffLooseRawEntries, tryDiffLooseTreeNumstat,
+  readRemoteOriginUrlFast, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryDiffLooseRawEntries, tryDiffLooseTreeNumstat,
   tryFindUniqueLooseMergeBase, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryListWorktreeFilesFast,
   tryReadLooseCommitTree, tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit, tryResolveSymbolicRef,
 } from './core/git.js';
@@ -182,6 +182,7 @@ export interface CliIO {
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly remoteFetch?: typeof fetch;
+  readonly workExecutor?: WorkExecutor;
 }
 
 const svegaRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -2867,6 +2868,8 @@ async function autopilotState(
 }
 
 async function gitCommonDir(root: string): Promise<string> {
+  const localDirs = await resolveLocalGitDirs(root);
+  if (localDirs !== undefined) return localDirs.commonDir;
   const env = ambientEnv();
   if (!env.GIT_DIR && !env.GIT_COMMON_DIR && !env.GIT_WORK_TREE) {
     const dotGitPath = join(root, '.git');
@@ -3267,7 +3270,7 @@ function runLanding(
   const { mergeQueue, unattended } = landingFlags(args);
   return runCliLanding({
     ...input, mergeQueue, riskAutoOnly: unattended, repoRoot: root, env: args.env,
-    executor: makeGhExecutor(args.env), dryRun: args.flag('dry-run'),
+    executor: makeGhExecutor(args.env, args.io.workExecutor), dryRun: args.flag('dry-run'),
     readCandidate: async () => {
       const [{ records, legacyRoots }, { items }, headSha, trunk] = await Promise.all([
         loadSharedVerdictLedgerReadOnly(state.ledger, state.legacy),
@@ -3396,7 +3399,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const advice = next === undefined ? '' : `\nnext: ${next}`;
   if (result === undefined) {
     if (mode === 'full' && impact.action === 'merge') {
-      const preview = await previewMergeWithRequiredCi(root, prNumber, impact, args.env);
+      const preview = await previewMergeWithRequiredCi(root, prNumber, impact, args.env, args.io.workExecutor);
       if (preview.hold !== undefined) {
         const report = formatLandingReportText(impact).replace(/^Trunk impact: merge$/m, 'Trunk impact: hold-required-ci');
         const retry = `${mergeHoldMessage(preview.hold)}; then run svega pr check-merge --pr ${prNumber}`;
@@ -3428,7 +3431,7 @@ async function watchPostMerge(args: Invocation): Promise<number> {
   const overlap = releaseChecks.filter((name) => expectedChecks.includes(name));
   if (overlap.length > 0) throw new Error(`--release-check must not repeat --expected-check: ${[...new Set(overlap)].join(', ')}`);
   const cwd = await repoRoot(args.cwd);
-  const executor = makeGhExecutor(args.env);
+  const executor = makeGhExecutor(args.env, args.io.workExecutor);
   const gh = async (...ghArgs: string[]) => (await executor('gh', ghArgs, { cwd })).stdout;
   const landing = await readLanding(gh, prNumber);
   const record = async (assessment?: { readonly ci: LandedChecks; readonly release: LandedChecks; readonly features: LandedRecheck }) => {
@@ -3571,7 +3574,7 @@ async function resolveHold(args: Invocation): Promise<number> {
   const initialHolds = await listAutomationHolds(dir);
   if (!initialHolds.some((hold) => hold.id === id)) throw new Error('No active automation hold with that ID');
   const origin = await singleOrigin(state.root);
-  const executor = makeGhExecutor(args.env);
+  const executor = makeGhExecutor(args.env, args.io.workExecutor);
   await assertHoldOperator(origin, operator, async (...argv: string[]) =>
     (await executor('gh', argv, { cwd: state.root })).stdout);
   const currentHolds = await listAutomationHolds(dir);
@@ -4082,9 +4085,9 @@ async function resolveExternalWorkBinding(
   return { ownership: 'external', worktreeRoot: worktreePath, branch, baseRef, baseSha };
 }
 
-function makeGhExecutor(env: NodeJS.ProcessEnv) {
+function makeGhExecutor(env: NodeJS.ProcessEnv, workExecutor: WorkExecutor = defaultWorkExecutor) {
   return async (command: string, cmdArgs: readonly string[], options: { readonly cwd: string }) => {
-    const result = await defaultWorkExecutor(command, cmdArgs, { cwd: options.cwd, env, timeoutMs: 30_000 });
+    const result = await workExecutor(command, cmdArgs, { cwd: options.cwd, env, timeoutMs: 30_000 });
     if (result.timedOut || result.exitCode !== 0) {
       const detail = result.stderr.toString('utf8').trim() || `${command} exited ${result.exitCode ?? 'unknown'}`;
       throw new Error(detail);
@@ -4093,8 +4096,15 @@ function makeGhExecutor(env: NodeJS.ProcessEnv) {
   };
 }
 
-function readWorkPrRequiredCi(repoRoot: string, prNumber: number, headSha: string, trunkSha: string, env: NodeJS.ProcessEnv) {
-  return readPrRequiredCi({ repoRoot, prNumber, headSha, trunkSha, executor: makeGhExecutor(env) });
+function readWorkPrRequiredCi(
+  repoRoot: string,
+  prNumber: number,
+  headSha: string,
+  trunkSha: string,
+  env: NodeJS.ProcessEnv,
+  workExecutor?: WorkExecutor,
+) {
+  return readPrRequiredCi({ repoRoot, prNumber, headSha, trunkSha, executor: makeGhExecutor(env, workExecutor) });
 }
 
 type LandingPreview = Awaited<ReturnType<typeof evaluateTrunkImpact>>;
@@ -4105,13 +4115,14 @@ async function previewMergeWithRequiredCi(
   prNumber: number,
   impact: LandingPreview,
   env: NodeJS.ProcessEnv,
+  workExecutor?: WorkExecutor,
 ): Promise<{ readonly impact: LandingPreview | HeldLandingPreview; readonly hold?: MergeHold }> {
   if (impact.action !== 'merge') return { impact };
 
   const refs = impact.evaluatedRefs;
   const requiredCi: RequiredCiVerdict = refs === undefined
     ? { status: 'runs-unreadable', reason: 'Required CI refs are unavailable.' }
-    : await readWorkPrRequiredCi(repoRoot, prNumber, refs.head, refs.trunk, env);
+    : await readWorkPrRequiredCi(repoRoot, prNumber, refs.head, refs.trunk, env, workExecutor);
   const hold = mergeHold(requiredCi, impact.action);
   return hold === undefined
     ? { impact }
@@ -4155,11 +4166,12 @@ function isDiscoveryFailure(result: WorkExecResult): boolean {
 async function observeGroupedTasks(
   items: readonly WorkItem[],
   options: Parameters<typeof observeTaskPool>[1],
+  workExecutor: WorkExecutor = defaultWorkExecutor,
 ): Promise<Readonly<Record<string, WorkObservation>>> {
   const locals = new Map<string, WorkObservation>();
   let discoveryFailed = false;
   const executor: WorkExecutor = async (command, commandArgs, execOptions) => {
-    const result = await defaultWorkExecutor(command, commandArgs, execOptions);
+    const result = await workExecutor(command, commandArgs, execOptions);
     if (commandArgs[0] === 'repo' && result.durationMs < execOptions.timeoutMs && Date.now() < options.deadlineMs) {
       discoveryFailed = isDiscoveryFailure(result);
     }
@@ -4192,13 +4204,16 @@ async function boundBaseBranch(root: string, { baseRef, baseSha, branch }: WorkI
       const sym = await tryResolveSymbolicRef(root, baseRef);
       if (sym === null) {
         fastRefSha = await tryResolveLooseCommit(root, baseRef);
+        if (fastRefSha === null) return undefined;
         if (typeof fastRefSha === 'string') ref = baseRef;
       } else if (typeof sym === 'string') {
         fastRefSha = await tryResolveLooseCommit(root, sym);
+        if (fastRefSha === null) return undefined;
         if (typeof fastRefSha === 'string') ref = sym;
       }
     } else if (/^[A-Za-z0-9._/-]+$/.test(baseRef) && !baseRef.includes('..') && !/^[0-9a-f]{40}$/.test(baseRef)) {
       const candidateSha = await tryResolveLooseCommit(root, baseRef);
+      if (candidateSha === null) return undefined;
       if (typeof candidateSha === 'string' && await tryResolveSymbolicRef(root, `refs/heads/${baseRef}`) === null) {
         fastRefSha = candidateSha;
         ref = `refs/heads/${baseRef}`;
@@ -4264,6 +4279,7 @@ async function observeSnapshot(
       remoteTimeoutMs: 5000,
       remoteDeadlineMs,
       ...(skipRemote === undefined ? {} : { skipRemote }),
+      ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
     });
     const { headIsAncestorOfTrunk, ...withoutAncestry } = seen;
     const observation = trunkRef === undefined ? withoutAncestry : seen;
@@ -4280,7 +4296,7 @@ async function observeSnapshot(
       env: args.env,
       deadlineMs: remoteDeadlineMs,
       local: (item) => observe(item, true),
-    });
+    }, args.io.workExecutor);
   } else {
     const serial: Record<string, WorkObservation> = {};
     for (const item of openItems) serial[item.id] = await observe(item, options.skipRemote);
@@ -4514,10 +4530,12 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
           claimed.binding.baseSha,
           (detachedPath) => runReproCommand({
             argv, cwd: detachedPath, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: true,
+            ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
           }),
         )
       : await runReproCommand({
           argv, cwd: validatedWorktree, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: false,
+          ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
         });
 
     const artifacts = await writeReproArtifacts(workArtifactsDir(state.evidenceDir, storedId), attempt, output);
@@ -4807,8 +4825,11 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       if (fast !== undefined) return fast;
       return execGit(worktreeRoot, ['merge-base', '--is-ancestor', ancestor, descendant]).then(() => true, () => false);
     };
-    const refBase = (await tryFindUniqueLooseMergeBase(worktreeRoot, headSha, claimed.binding.baseRef))
-      ?? (await execGit(worktreeRoot, ['merge-base', headSha, claimed.binding.baseRef]).catch(() => '')).trim();
+    const fastBaseResolved = await tryResolveLooseCommit(worktreeRoot, claimed.binding.baseRef);
+    const refBase = fastBaseResolved === null
+      ? ''
+      : (await tryFindUniqueLooseMergeBase(worktreeRoot, headSha, claimed.binding.baseRef))
+        ?? (await execGit(worktreeRoot, ['merge-base', headSha, claimed.binding.baseRef]).catch(() => '')).trim();
     // Once the head contains newer trunk, gate and review the delta that lands: merge-base(head, baseRef).
     const gateBaseSha = !await isAncestor(claimed.binding.baseSha, headSha)
       ? refBase || claimed.binding.baseSha
@@ -4836,6 +4857,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
               scratchRoot: reproScratch,
               baseSha: gateBaseSha,
               isolated,
+              ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
             });
             if (claimed.kind !== 'bug' || !isNodeTestRepro(reproProof.command)) return output;
             const matchedFailure = await matchesNodeRepro({
@@ -5544,7 +5566,7 @@ async function workLand(
   }
 
   const worktreeRoot = await realpath(item.binding.worktreeRoot);
-  const ghExecutor = makeGhExecutor(args.env);
+  const ghExecutor = makeGhExecutor(args.env, args.io.workExecutor);
   const prNumber = await resolvePrNumberForWork(item, worktreeRoot, ghExecutor);
   if (prNumber === undefined) {
     const nextLine = `gh pr create --head ${item.binding.branch}`;
@@ -5566,7 +5588,7 @@ async function workLand(
     const seen = observations[storedId] ?? { worktreeExists: true, branchHeadSha: patch.headSha, clean: true, remote: { available: true } };
     const next = nextAction({ ...item, pr: prNumber }, seen, { svegaRoot, trunkRef: args.value('trunk') ?? item.binding.baseRef, landingAction: impact.action });
     if (mode === 'full' && impact.action === 'merge') {
-      const preview = await previewMergeWithRequiredCi(worktreeRoot, prNumber, impact, args.env);
+      const preview = await previewMergeWithRequiredCi(worktreeRoot, prNumber, impact, args.env, args.io.workExecutor);
       if (preview.hold !== undefined) {
         const nextLine = `${mergeHoldMessage(preview.hold)}; then run svega task check-merge ${displayId}`;
         const report = formatLandingReportText(impact).replace(/^Trunk impact: merge$/m, 'Trunk impact: hold-required-ci');
@@ -5823,7 +5845,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
         const prNumber = item.pr ?? (seen.remote.available ? seen.remote.pr?.number : undefined);
         const refs = impact.evaluatedRefs;
         if (impact.action === 'merge' && prNumber !== undefined && refs !== undefined && refs.head.length > 0 && refs.trunk.length > 0) {
-          requiredCi = await readWorkPrRequiredCi(wtRoot, prNumber, refs.head, refs.trunk, args.env);
+          requiredCi = await readWorkPrRequiredCi(wtRoot, prNumber, refs.head, refs.trunk, args.env, args.io.workExecutor);
         }
       } catch (error) {
         outcome = { error };
@@ -6000,6 +6022,19 @@ async function work(args: Invocation): Promise<number> {
   if (action === 'plan-waves') return workPlanWaves(args);
   if (action === 'plan-next') return workPlanNext(args);
   if (action === 'check-worker') return workCheckWorker(args);
+  if (action === 'add') {
+    required(args.positionals[1], 'Task title');
+    if (args.flag('bug') && args.flag('change')) throw new Error('Choose either --bug or --change');
+    const model = args.value('model');
+    const harness = args.value('harness');
+    requireTaskIdentity({
+      ...(model === undefined ? {} : { model }),
+      ...(harness === undefined ? {} : { harness }),
+    });
+  } else if (action === 'run-checks') {
+    required(args.positionals[1], 'Task ID');
+    declaredRetryIdentity(args);
+  }
   const state = await workState(args);
   if (action === 'dispatch') return workDispatch(args, state);
   switch (action) {
@@ -7131,6 +7166,7 @@ function normalizedPolicyHash(
 function resolvePullRequestViaGh(
   root: string,
   env: NodeJS.ProcessEnv,
+  workExecutor: WorkExecutor = defaultWorkExecutor,
 ): (selector: PullRequestSelector) => Promise<ResolvedPullRequest | undefined> {
   return async (selector) => {
     const targetArgs = selector.type === 'number'
@@ -7139,33 +7175,26 @@ function resolvePullRequestViaGh(
         ? [selector.branch]
         : [];
     const args = ['pr', 'view', ...targetArgs, '--json', 'number,headRefName,baseRefName,headRefOid'];
-    return new Promise((resolvePromise) => {
-      execFile('gh', args, { cwd: root, env, timeout: GH_PR_VIEW_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout) => {
-        if (error !== null) {
-          resolvePromise(undefined);
-          return;
-        }
-        try {
-          const parsed: unknown = JSON.parse(stdout);
-          if (!isRecord(parsed)
-            || typeof parsed.number !== 'number' || !Number.isSafeInteger(parsed.number) || parsed.number <= 0
-            || typeof parsed.headRefName !== 'string' || !parsed.headRefName.trim()
-            || typeof parsed.baseRefName !== 'string' || !parsed.baseRefName.trim()) {
-            resolvePromise(undefined);
-            return;
-          }
-          const headSha = typeof parsed.headRefOid === 'string' && parsed.headRefOid.trim() ? parsed.headRefOid.trim() : undefined;
-          resolvePromise({
-            number: parsed.number,
-            headBranch: parsed.headRefName.trim(),
-            baseBranch: parsed.baseRefName.trim(),
-            ...(headSha === undefined ? {} : { headSha }),
-          });
-        } catch {
-          resolvePromise(undefined);
-        }
-      });
-    });
+    const result = await workExecutor('gh', args, { cwd: root, env, timeoutMs: GH_PR_VIEW_TIMEOUT_MS }).catch(() => undefined);
+    if (result === undefined || result.timedOut || result.exitCode !== 0) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(result.stdout.toString('utf8'));
+      if (!isRecord(parsed)
+        || typeof parsed.number !== 'number' || !Number.isSafeInteger(parsed.number) || parsed.number <= 0
+        || typeof parsed.headRefName !== 'string' || !parsed.headRefName.trim()
+        || typeof parsed.baseRefName !== 'string' || !parsed.baseRefName.trim()) {
+        return undefined;
+      }
+      const headSha = typeof parsed.headRefOid === 'string' && parsed.headRefOid.trim() ? parsed.headRefOid.trim() : undefined;
+      return {
+        number: parsed.number,
+        headBranch: parsed.headRefName.trim(),
+        baseBranch: parsed.baseRefName.trim(),
+        ...(headSha === undefined ? {} : { headSha }),
+      };
+    } catch {
+      return undefined;
+    }
   };
 }
 
@@ -7327,7 +7356,7 @@ async function hook(args: Invocation): Promise<number> {
             workItems,
             policyHash,
             authPolicy: hookAuth,
-            resolvePullRequest: resolvePullRequestViaGh(hookRepo.root, args.env),
+            resolvePullRequest: resolvePullRequestViaGh(hookRepo.root, args.env, args.io.workExecutor),
             ...(hookPolicy.testBudget === undefined ? {} : {
               verifyTestBudget: async ({ baseSha, headSha, trunkSha: liveTrunkSha, record }) => {
                 const signingKey = hookAuth.verifierSigningKey ?? hookAuth.signingKey;

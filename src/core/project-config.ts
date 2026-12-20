@@ -1,9 +1,8 @@
-import { realpathSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { StackId } from '../types.js';
-import { isDefinitelyMissingPath, writeTextAtomic } from './cache.js';
+import { writeTextAtomic } from './cache.js';
 import { normalizePolicyPackCapabilities, type PolicyPackCapabilities } from './policy-pack.js';
 
 export interface ProjectScopeConfig {
@@ -79,9 +78,8 @@ function validateProjectScopeConfig(value: unknown): ProjectScopeConfig {
 }
 
 async function readJson(path: string): Promise<unknown> {
-  if (isDefinitelyMissingPath(path)) return undefined;
   try {
-    const value: unknown = JSON.parse(await readFile(path, 'utf8'));
+    const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
     return value;
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
