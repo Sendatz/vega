@@ -8,7 +8,9 @@ const fullCommitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 async function assertCommitId(repoRoot: string, commit: string): Promise<void> {
   const invalid = `Invalid commit id "${commit}"`;
   if (!fullCommitId.test(commit)) throw new Error(invalid);
-  if (commit.length === 40 && await tryResolveLooseCommit(repoRoot, commit) === commit) return;
+  const fast = await tryResolveLooseCommit(repoRoot, commit);
+  if (fast === commit) return;
+  if (fast === null) throw new Error(invalid);
   const verified = await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${commit}^{commit}`])
     .catch((cause: unknown) => { throw new Error(invalid, { cause }); });
   if (verified.trim() !== commit) throw new Error(invalid);

@@ -16,11 +16,11 @@ export async function testedTreeChanged(tree: string, revision: string): Promise
     if (top.trim() !== tree) return true;
     const fastClean = await tryIsWorktreeCleanAtCommit(tree, revision);
     if (fastClean !== undefined) return !fastClean;
-    const [head, status] = await Promise.all([
-      tryResolveLooseCommit(tree, 'HEAD').then((fast) => typeof fast === 'string' ? fast : execGit(tree, ['rev-parse', 'HEAD'])),
-      worktreeState(tree),
-    ]);
-    return head.trim() !== revision || status !== '';
+    const fastHead = await tryResolveLooseCommit(tree, 'HEAD');
+    if (fastHead === null) return true;
+    const head = typeof fastHead === 'string' ? fastHead : (await execGit(tree, ['rev-parse', 'HEAD'])).trim();
+    if (head !== revision) return true;
+    return (await worktreeState(tree)) !== '';
   } catch {
     return true;
   }
