@@ -319,6 +319,35 @@ export interface TestBudgetReceipt {
   readonly signature?: string;
 }
 
+export type ScarceEffectMetric =
+  | 'spawnAttempts'
+  | 'workerStarts'
+  | 'realTimerRequests'
+  | 'requestedDelayMs'
+  | 'blockingWaits'
+  | 'networkAttempts';
+
+export type LegacyEffectFlag = 'spawn' | 'worker' | 'timer' | 'wait' | 'network';
+
+export interface TestBudgetRatchetCeilings {
+  readonly maxLegacyUnits: number;
+  readonly maxTotalLegacyCases: number;
+  readonly maxTotalLegacySourceBytes: number;
+}
+
+export interface NormalizedLegacyUnitBudget {
+  readonly limits: CostLimits;
+  readonly unboundedEffects: readonly ScarceEffectMetric[];
+}
+
+export interface NormalizedTestBudgetBaseline {
+  readonly schemaVersion: 1 | 2;
+  readonly boundary: string;
+  readonly newUnitDefaults: CostLimits;
+  readonly ratchetCeilings: TestBudgetRatchetCeilings;
+  readonly legacyUnits: Readonly<Record<string, NormalizedLegacyUnitBudget>>;
+}
+
 export type VerifyTargetKind = 'web' | 'api' | 'cli' | 'library';
 export type VerifySurfaceKind = VerifyTargetKind;
 export type VerifyDriverKind = 'cli' | 'web' | 'api' | 'mobile' | 'custom';

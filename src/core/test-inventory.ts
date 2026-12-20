@@ -5,7 +5,8 @@ import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import {
-  execGit, resolveRepositoryObjectsDirs, tryListWorktreeFilesFast,
+  execGit, resolveRepositoryObjectsDirs, tryIsWorktreeCleanAtHead, tryListLooseCommitTreeEntries,
+  tryListWorktreeFilesFast,
 } from './git.js';
 
 export type TestLanguageFamily = 'js-ts' | 'python' | 'go' | 'dart' | 'rust';
@@ -203,20 +204,30 @@ export async function collectRevisionTestInventory(
   worktreeRoot: string,
   revision: string,
 ): Promise<TestInventorySnapshot> {
-  const rawTree = await execGit(worktreeRoot, ['ls-tree', '-r', '-z', '--full-tree', revision]);
   const candidates: { readonly path: string; readonly family: TestLanguageFamily; readonly blobOid: string }[] = [];
-  for (const record of rawTree.split('\0')) {
-    if (record === '') continue;
-    const tab = record.indexOf('\t');
-    if (tab < 0) continue;
-    const meta = record.slice(0, tab).trim().split(/\s+/);
-    const type = meta[1];
-    const oid = meta[2];
-    const filePath = record.slice(tab + 1);
-    if (type !== 'blob' || oid === undefined) continue;
-    const family = classifyRecognizedTestPath(filePath);
-    if (family === undefined) continue;
-    candidates.push({ path: filePath, family, blobOid: oid });
+  const fastTree = await tryListLooseCommitTreeEntries(worktreeRoot, revision);
+  if (fastTree !== undefined) {
+    for (const item of fastTree) {
+      if (item.mode !== '100644' && item.mode !== '100755') continue;
+      const family = classifyRecognizedTestPath(item.path);
+      if (family === undefined) continue;
+      candidates.push({ path: item.path, family, blobOid: item.oid });
+    }
+  } else {
+    const rawTree = await execGit(worktreeRoot, ['ls-tree', '-r', '-z', '--full-tree', revision]);
+    for (const record of rawTree.split('\0')) {
+      if (record === '') continue;
+      const tab = record.indexOf('\t');
+      if (tab < 0) continue;
+      const meta = record.slice(0, tab).trim().split(/\s+/);
+      const type = meta[1];
+      const oid = meta[2];
+      const filePath = record.slice(tab + 1);
+      if (type !== 'blob' || oid === undefined) continue;
+      const family = classifyRecognizedTestPath(filePath);
+      if (family === undefined) continue;
+      candidates.push({ path: filePath, family, blobOid: oid });
+    }
   }
   const sizes = await readGitBlobSizes(worktreeRoot, candidates.map((item) => item.blobOid));
   const entries: TestUnitInventoryEntry[] = candidates.map((item) => {
@@ -236,8 +247,10 @@ export async function collectWorkingTreeTestInventory(
   const allPaths = fastPaths !== undefined
     ? [...fastPaths]
     : [...new Set((await execGit(worktreeRoot, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean))];
-  const statusOut = await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']);
-  const provisional = statusOut.trim().length > 0;
+  const fastClean = await tryIsWorktreeCleanAtHead(worktreeRoot);
+  const provisional = fastClean !== undefined
+    ? !fastClean
+    : (await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all'])).trim().length > 0;
 
   const recognized: { readonly path: string; readonly family: TestLanguageFamily }[] = [];
   for (const relPath of allPaths) {

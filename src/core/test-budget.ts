@@ -4,6 +4,10 @@ import type {
   ResolvedModeBudget, ResolvedPolicySet, TestBudgetAdapter, TestBudgetGateOutcome,
 } from '../types.js';
 import {
+  auditBaselineAgainstInventory, compareTestBudgetBaselines, isTestBudgetBaselinePath,
+  readRevisionTestBudgetBaseline, readWorkingTreeTestBudgetBaseline, type LoadedTestBudgetBaseline,
+} from './test-budget-baseline.js';
+import {
   classifyRecognizedTestPath, collectRevisionTestInventory, collectWorkingTreeTestInventory, pairTestInventoryUnits,
   type TestInventorySnapshot,
 } from './test-inventory.js';
@@ -27,7 +31,6 @@ const scarceEffectMetrics: ReadonlySet<CostMetric> = new Set([
   'requestedDelayMs',
   'blockingWaits',
   'networkAttempts',
-  'fsOps',
   'fuel',
 ]);
 
@@ -199,6 +202,13 @@ function fixHintForMetric(metric: CostMetric, isSuite: boolean): string {
       return 'Use deterministic virtual/mock timers or explicit promise/event coordination instead of real wall-clock waits.';
     case 'networkAttempts':
       return 'Inject an in-memory transport fake instead of opening real network sockets in unit tests.';
+    case 'fsOps':
+    case 'fixtureBytes':
+      return 'Use small in-memory fixtures or shared read-only templates instead of high-churn filesystem I/O in unit tests.';
+    case 'moduleBytes':
+      return 'Import narrow leaf/core modules instead of pulling heavyweight compiler or CLI bundles into unit tests.';
+    case 'fuel':
+      return 'Move heavy computation out of unit tests or inject deterministic precomputed fixtures.';
     default:
       return 'Reduce per-test resource footprint to stay within the deterministic test budget.';
   }
@@ -416,6 +426,65 @@ export function compareBudgetObservations(input: {
   return { kind: 'pass', evidenceDigest, scope, coverage };
 }
 
+function evaluateBaselineGateFindings(
+  baseBaseline: LoadedTestBudgetBaseline,
+  headBaseline: LoadedTestBudgetBaseline,
+  headInventory: TestInventorySnapshot,
+): readonly GateFinding[] {
+  const findings: GateFinding[] = [];
+  const pushFinding = (file: string, ruleId: string, message: string, fixHint: string): void => {
+    findings.push({ tool: 'test-budget', ruleId, file, line: 1, severity: 'error', message, fixHint });
+  };
+  const ratchetHint = 'Do not loosen test-budget baseline ceilings or add legacy exemptions; write pure zero-effect unit tests.';
+
+  if (headBaseline.kind === 'invalid') {
+    for (const err of headBaseline.errors) {
+      pushFinding(headBaseline.path, 'test-budget/baseline-schema', err, ratchetHint);
+    }
+    return findings;
+  }
+
+  if (baseBaseline.kind === 'present' && headBaseline.kind === 'absent') {
+    pushFinding(
+      baseBaseline.path,
+      'test-budget/baseline-removed',
+      `Test-budget baseline ${baseBaseline.path} cannot be deleted once established at base.`,
+      `Restore ${baseBaseline.path} and tighten legacy debt monotonically.`,
+    );
+    return findings;
+  }
+
+  if (headBaseline.kind === 'present') {
+    if (baseBaseline.kind === 'present') {
+      if (baseBaseline.path !== headBaseline.path) {
+        pushFinding(
+          headBaseline.path,
+          'test-budget/baseline-ratchet',
+          `Test-budget baseline path changed from ${baseBaseline.path} to ${headBaseline.path}.`,
+          `Keep the established baseline path ${baseBaseline.path}.`,
+        );
+      }
+      for (const violation of compareTestBudgetBaselines(baseBaseline.baseline, headBaseline.baseline)) {
+        pushFinding(headBaseline.path, 'test-budget/baseline-ratchet', violation, ratchetHint);
+      }
+    } else if (baseBaseline.kind === 'absent' && Object.keys(headBaseline.baseline.legacyUnits).length > 0) {
+      pushFinding(
+        headBaseline.path,
+        'test-budget/baseline-ratchet',
+        `New test-budget baseline ${headBaseline.path} cannot introduce grandfathered legacyUnits exemptions.`,
+        'Initialize new test-budget baselines with empty legacyUnits or ratify migration separately.',
+      );
+    } else if (baseBaseline.kind === 'invalid') {
+      for (const err of baseBaseline.errors) {
+        pushFinding(baseBaseline.path, 'test-budget/baseline-schema', `Base baseline invalid: ${err}`, ratchetHint);
+      }
+    }
+    findings.push(...auditBaselineAgainstInventory(headBaseline.baseline, headBaseline.path, headInventory));
+  }
+
+  return findings;
+}
+
 export async function runStructuralTestBudgetGate(options: {
   readonly worktreeRoot: string;
   readonly baseSha: string;
@@ -432,35 +501,49 @@ export async function runStructuralTestBudgetGate(options: {
   const explicitConfigured = options.policy.testBudget !== undefined;
   const modeBudgets = resolveEffectiveModeBudgets(options.policy, options.effectivePreset);
   const modeEntries = Object.entries(modeBudgets);
-  if (modeEntries.length === 0) {
+  const touchesBaseline = options.changedFiles?.some((file) => isTestBudgetBaselinePath(file)) ?? false;
+  if (modeEntries.length === 0 && !touchesBaseline) {
     return { outcomes: [], blockingFindings: [], totalDurationMs: 0 };
   }
   if (
     !explicitConfigured
     && options.headRevision === undefined
     && options.changedFiles !== undefined
+    && !touchesBaseline
     && !options.changedFiles.some((file) => classifyRecognizedTestPath(file) !== undefined)
   ) {
     return { outcomes: [], blockingFindings: [], totalDurationMs: 0 };
   }
 
-  const [baseInventory, headInventory] = await Promise.all([
+  const [baseInventory, headInventory, baseBaseline, headBaseline] = await Promise.all([
     collectRevisionTestInventory(options.worktreeRoot, options.baseSha),
     options.headRevision !== undefined
       ? collectRevisionTestInventory(options.worktreeRoot, options.headRevision)
       : collectWorkingTreeTestInventory(options.worktreeRoot),
+    readRevisionTestBudgetBaseline(options.worktreeRoot, options.baseSha),
+    options.headRevision !== undefined
+      ? readRevisionTestBudgetBaseline(options.worktreeRoot, options.headRevision)
+      : readWorkingTreeTestBudgetBaseline(options.worktreeRoot),
   ]);
 
+  const baselineFindings = evaluateBaselineGateFindings(baseBaseline, headBaseline, headInventory);
   const baseObservation = observationFromStructuralInventory(baseInventory);
   const headObservation = observationFromStructuralInventory(headInventory);
 
   const outcomes: TestBudgetGateOutcome[] = [];
-  const blockingFindings: GateFinding[] = [];
+  const blockingFindings: GateFinding[] = [...baselineFindings];
 
-  for (const [mode, budget] of modeEntries) {
+  const effectiveEntries: readonly (readonly [string, ModeBudget])[] = modeEntries.length > 0
+    ? modeEntries
+    : (baselineFindings.length > 0 ? [['unit', { adapter: 'auto' }]] : []);
+
+  for (let idx = 0; idx < effectiveEntries.length; idx += 1) {
+    const entry = effectiveEntries[idx];
+    if (entry === undefined) continue;
+    const [mode, budget] = entry;
     const modeStart = performance.now();
     const adapter: TestBudgetAdapter = budget.adapter ?? 'auto';
-    const decision = compareBudgetObservations({
+    let decision = compareBudgetObservations({
       mode,
       budget,
       scope: 'structural',
@@ -471,6 +554,13 @@ export async function runStructuralTestBudgetGate(options: {
     });
     if (decision.kind === 'violation') {
       blockingFindings.push(...decision.findings);
+    }
+    const attachBaselineToMode = baselineFindings.length > 0 && (mode === 'unit' || idx === 0);
+    if (attachBaselineToMode) {
+      const mergedModeFindings = decision.kind === 'violation'
+        ? [...baselineFindings, ...decision.findings]
+        : [...baselineFindings];
+      decision = { kind: 'violation', findings: mergedModeFindings };
     }
     outcomes.push({
       mode,

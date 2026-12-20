@@ -7,7 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import type ts from 'typescript';
 import type {
-  CachePaths, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding, PendingRuleApproval, RejectedChange,
+  Assurance, CachePaths, CostLimits, CostMetric, CountersignRecord, ExecutionCostMetrics, GateLooseningFinding,
+  ModeBudget, PackOrigin, PendingRuleApproval, PolicyPreset, RejectedChange, ResolvedModeBudget, ResolvedTestBudget,
   VerdictAuthPolicy, VerdictRecord,
 } from '../types.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
@@ -21,6 +22,10 @@ import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
 import { isExceptionReceipt, taskExceptionValid } from './task-exception.js';
+import { resolveEffectiveModeBudgets } from './test-budget.js';
+import {
+  compareTestBudgetBaselines, isTestBudgetBaselinePath, readRevisionTestBudgetBaseline,
+} from './test-budget-baseline.js';
 import { computeConfigHash } from './trust.js';
 import { parseTaskId } from './work.js';
 
@@ -207,9 +212,9 @@ export async function changedPaths(worktreeRoot: string, range: string): Promise
     const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, twoDots[1], twoDots[2]);
     if (fastRaw !== undefined && (!fastRaw.some((e) => e.status === 'D') || !fastRaw.some((e) => e.status === 'A'))) {
       return fastRaw.map((entry): ChangedPath => {
-        if (entry.status === 'A') return { after: entry.path, afterIsGitlink: false };
+        if (entry.status === 'A') return { after: entry.path, afterIsGitlink: entry.newMode === '160000' };
         if (entry.status === 'D') return { before: entry.path };
-        return { before: entry.path, after: entry.path, afterIsGitlink: false };
+        return { before: entry.path, after: entry.path, afterIsGitlink: entry.newMode === '160000' };
       });
     }
   }
@@ -324,14 +329,16 @@ const scriptFile = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 const tsconfigFile = /^tsconfig[^/]*\.json$/;
 const policyFile = /^(?:\.svega\.json|svega-pack\.json|\.dependency-cruiser\..+)$/;
 const workflowFile = /^\.github\/workflows\//;
+const selfGateScriptFile = /^scripts\/self-gate\.[^/]+$/;
+const testRunnerScriptFile = /^scripts\/run-tests\.[^/]+$/;
 
 function isPolicyFile(path: string): boolean {
   const name = basename(path);
-  return policyFile.test(name) || tsconfigFile.test(name) || /^scripts\/self-gate\.[^/]+$/.test(path);
+  return policyFile.test(name) || tsconfigFile.test(name) || selfGateScriptFile.test(path) || isTestBudgetBaselinePath(path);
 }
 
 export function isGateConfigPath(path: string): boolean {
-  return isPolicyFile(path) || isCheckFile(path) || path.startsWith('.github/actions/');
+  return isPolicyFile(path) || isCheckFile(path) || testRunnerScriptFile.test(path) || path.startsWith('.github/actions/');
 }
 const policyCollections = new Set([
   'checks', 'rules', 'requiredChecks', 'requiredRules', 'forbidden', 'allowed',
@@ -455,8 +462,64 @@ function isSafeTsconfigChange(before: Record<string, unknown>, after: Record<str
 const packFields = ['packs', 'selectedPacks', 'extends'];
 const presetStrength = ['off', 'standard', 'strict'];
 const assuranceStrength = ['observed', 'enforced'];
+const syntheticOrigin: PackOrigin = { packId: 'verdict-ledger', scope: 'repo', source: 'verdict-ledger' };
 
-function testBudgetLoosening(before: unknown, after: unknown): string[] {
+function asPolicyPreset(value: unknown): PolicyPreset {
+  return value === 'off' || value === 'standard' || value === 'strict' ? value : 'standard';
+}
+
+function toSyntheticResolvedTestBudget(raw: Record<string, unknown>): ResolvedTestBudget | undefined {
+  if (!isObject(raw.modes)) return undefined;
+  const modes: Record<string, ResolvedModeBudget> = {};
+  for (const [modeName, rawMode] of Object.entries(raw.modes)) {
+    if (!isObject(rawMode)) continue;
+    const unit: Partial<Record<CostMetric, number>> = {};
+    if (isObject(rawMode.unit)) {
+      for (const [k, v] of Object.entries(rawMode.unit)) {
+        if (typeof v === 'number') unit[k as CostMetric] = v;
+      }
+    }
+    const suite: Partial<Record<CostMetric, number>> = {};
+    if (isObject(rawMode.suite)) {
+      for (const [k, v] of Object.entries(rawMode.suite)) {
+        if (typeof v === 'number') suite[k as CostMetric] = v;
+      }
+    }
+    const req: Partial<Record<CostMetric, Assurance>> = {};
+    if (isObject(rawMode.require)) {
+      for (const [k, v] of Object.entries(rawMode.require)) {
+        if (v === 'observed' || v === 'enforced') req[k as CostMetric] = v;
+      }
+    }
+    const baseMode: ModeBudget = {
+      ...(isString(rawMode.adapter) ? { adapter: rawMode.adapter as NonNullable<ModeBudget['adapter']> } : {}),
+      ...(rawMode.existingCases === 'capped' || rawMode.existingCases === 'nonincreasing'
+        ? { existingCases: rawMode.existingCases }
+        : {}),
+      ...(isObject(rawMode.require) ? { require: req as Readonly<Partial<Record<CostMetric, Assurance>>> } : {}),
+      ...(isObject(rawMode.unit) ? { unit: unit as CostLimits } : {}),
+      ...(isObject(rawMode.suite) ? { suite: suite as CostLimits } : {}),
+    };
+    modes[modeName] = {
+      ...baseMode,
+      origins: [syntheticOrigin],
+      locked: raw.enforce === 'locked',
+    };
+  }
+  return {
+    version: 1,
+    enforce: raw.enforce === 'locked' ? 'locked' : 'default',
+    modes,
+    origins: [syntheticOrigin],
+  };
+}
+
+function testBudgetLoosening(
+  before: unknown,
+  after: unknown,
+  beforePresetRaw?: unknown,
+  afterPresetRaw?: unknown,
+): string[] {
   if (!isObject(before)) return [];
   if (!isObject(after)) return ['Removed testBudget'];
   const details: string[] = [];
@@ -504,6 +567,31 @@ function testBudgetLoosening(before: unknown, after: unknown): string[] {
       }
     }
   }
+
+  const oldResolved = toSyntheticResolvedTestBudget(before);
+  const newResolved = toSyntheticResolvedTestBudget(after);
+  if (oldResolved !== undefined && newResolved !== undefined) {
+    const oldEff = resolveEffectiveModeBudgets({ testBudget: oldResolved }, asPolicyPreset(beforePresetRaw));
+    const newEff = resolveEffectiveModeBudgets({ testBudget: newResolved }, asPolicyPreset(afterPresetRaw));
+    for (const [modeName, oldEffMode] of Object.entries(oldEff)) {
+      const newEffMode = newEff[modeName];
+      if (newEffMode === undefined) continue;
+      const rawOldMode = isObject(oldModes[modeName]) ? oldModes[modeName] : {};
+      for (const bucket of ['unit', 'suite'] as const) {
+        const rawOldBucket = isObject(rawOldMode[bucket]) ? rawOldMode[bucket] : {};
+        const oldBucket = oldEffMode[bucket] ?? {};
+        const newBucket = newEffMode[bucket] ?? {};
+        for (const [metric, prevLimit] of Object.entries(oldBucket)) {
+          if (typeof prevLimit !== 'number' || Object.hasOwn(rawOldBucket, metric)) continue;
+          const nextLimit = newBucket[metric as CostMetric];
+          if (typeof nextLimit === 'number' && nextLimit > prevLimit) {
+            details.push(`Raised testBudget.modes.${modeName}.${bucket}.${metric}: ${prevLimit} to ${nextLimit}`);
+          }
+        }
+      }
+    }
+  }
+
   return details;
 }
 
@@ -534,17 +622,116 @@ function policyConfigLoosening(before: Record<string, unknown>, after: Record<st
     && presetStrength.indexOf(before.policyPreset) > presetStrength.indexOf(after.policyPreset)) {
     details.push(`Weakened policyPreset: ${before.policyPreset} to ${after.policyPreset}`);
   }
-  details.push(...testBudgetLoosening(before.testBudget, after.testBudget));
+  details.push(...testBudgetLoosening(before.testBudget, after.testBudget, before.policyPreset, after.policyPreset));
   return details;
+}
+
+function extractPinnedMaxConstants(tsCompiler: TypeScriptCompiler, path: string, source: string): ReadonlyMap<string, number> {
+  const out = new Map<string, number>();
+  if (source === '') return out;
+  const file = tsCompiler.createSourceFile(path, source, tsCompiler.ScriptTarget.Latest);
+  for (const stmt of file.statements) {
+    if (!tsCompiler.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!tsCompiler.isIdentifier(decl.name) || !decl.name.text.startsWith('PINNED_MAX_')) continue;
+      if (decl.initializer !== undefined && tsCompiler.isNumericLiteral(decl.initializer)) {
+        const parsed = Number(decl.initializer.text);
+        if (Number.isSafeInteger(parsed)) out.set(decl.name.text, parsed);
+      }
+    }
+  }
+  return out;
+}
+
+function selfGatePinLoosening(tsCompiler: TypeScriptCompiler, path: string, before: string, after: string): string[] {
+  const oldPins = extractPinnedMaxConstants(tsCompiler, path, before);
+  const newPins = extractPinnedMaxConstants(tsCompiler, path, after);
+  const details: string[] = [];
+  for (const [name, oldVal] of oldPins) {
+    const newVal = newPins.get(name);
+    if (newVal === undefined) {
+      details.push(`Removed ${name}`);
+    } else if (newVal > oldVal) {
+      details.push(`Raised ${name}: ${oldVal} to ${newVal}`);
+    }
+  }
+  return details;
+}
+
+async function baselinePolicyLoosening(
+  root: string,
+  base: string,
+  head: string,
+  change: ChangedPath,
+  file: string,
+): Promise<{ readonly finding?: GateLooseningFinding; readonly safeTightening: boolean }> {
+  if (change.afterIsGitlink === true) {
+    return {
+      finding: { kind: 'policy-weakened', file, detail: 'Replaced test-budget baseline with gitlink' },
+      safeTightening: false,
+    };
+  }
+  const [baseLoaded, headLoaded] = await Promise.all([
+    readRevisionTestBudgetBaseline(root, base),
+    readRevisionTestBudgetBaseline(root, head),
+  ]);
+  if (headLoaded.kind === 'invalid') {
+    return {
+      finding: { kind: 'policy-weakened', file, detail: headLoaded.errors.join(', ') },
+      safeTightening: false,
+    };
+  }
+  if (baseLoaded.kind === 'present' && headLoaded.kind === 'absent') {
+    return {
+      finding: { kind: 'policy-weakened', file: baseLoaded.path, detail: 'Removed test-budget baseline' },
+      safeTightening: false,
+    };
+  }
+  if (baseLoaded.kind === 'present' && headLoaded.kind === 'present') {
+    const details: string[] = [];
+    if (baseLoaded.path !== headLoaded.path) {
+      details.push(`Replaced test-budget baseline path: ${baseLoaded.path} to ${headLoaded.path}`);
+    }
+    details.push(...compareTestBudgetBaselines(baseLoaded.baseline, headLoaded.baseline));
+    if (details.length > 0) {
+      return {
+        finding: { kind: 'policy-weakened', file, detail: details.join(', ') },
+        safeTightening: false,
+      };
+    }
+    return { safeTightening: change.before === change.after };
+  }
+  if (baseLoaded.kind === 'absent' && headLoaded.kind === 'present') {
+    if (Object.keys(headLoaded.baseline.legacyUnits).length > 0) {
+      return {
+        finding: {
+          kind: 'policy-weakened',
+          file,
+          detail: 'Added grandfathered legacyUnits exemptions without base baseline',
+        },
+        safeTightening: false,
+      };
+    }
+    return { safeTightening: true };
+  }
+  return { safeTightening: false };
 }
 
 async function policyLoosening(
   root: string, base: string, head: string, change: ChangedPath,
-): Promise<GateLooseningFinding | undefined> {
+): Promise<{ readonly finding?: GateLooseningFinding; readonly safeBaselineChange?: boolean }> {
   const beforePath = change.before !== undefined && isPolicyFile(change.before) ? change.before : undefined;
   const afterPath = change.after !== undefined && isPolicyFile(change.after) ? change.after : undefined;
   const file = afterPath ?? beforePath;
-  if (file === undefined) return undefined;
+  if (file === undefined) return {};
+  if ((beforePath !== undefined && isTestBudgetBaselinePath(beforePath))
+    || (afterPath !== undefined && isTestBudgetBaselinePath(afterPath))) {
+    const baselineRes = await baselinePolicyLoosening(root, base, head, change, file);
+    return {
+      ...(baselineRes.finding === undefined ? {} : { finding: baselineRes.finding }),
+      safeBaselineChange: baselineRes.safeTightening,
+    };
+  }
   const [before, after] = await Promise.all([
     readRevisionFile(root, base, beforePath), readRevisionFile(root, head, afterPath),
   ]);
@@ -554,19 +741,22 @@ async function policyLoosening(
   const added = removedEntries(newPolicy.weakened, oldPolicy.weakened);
   const removed = removedEntries(oldPolicy.enforced, newPolicy.enforced);
   const details = [...added.map((entry) => `Added ${entry}`), ...removed.map((entry) => `Removed ${entry}`)];
+  if (selfGateScriptFile.test(file)) {
+    details.push(...selfGatePinLoosening(tsCompiler, file, before, after));
+  }
   const oldConfig = file.endsWith('.json') ? configObject(tsCompiler, beforePath ?? file, before) : undefined;
   const newConfig = file.endsWith('.json') ? configObject(tsCompiler, afterPath ?? file, after) : undefined;
   if (tsconfigFile.test(basename(file))) {
     if (oldConfig !== undefined && newConfig !== undefined) details.push(...tsconfigLoosening(oldConfig, newConfig));
     if (details.length === 0 && before !== after && (beforePath !== afterPath || oldConfig === undefined
       || newConfig === undefined || !isSafeTsconfigChange(oldConfig, newConfig))) {
-      return { kind: 'gate-config-modified', file, detail: 'Modified TypeScript compiler configuration' };
+      return { finding: { kind: 'gate-config-modified', file, detail: 'Modified TypeScript compiler configuration' } };
     }
   } else if (oldConfig !== undefined && newConfig !== undefined) {
     details.push(...policyConfigLoosening(oldConfig, newConfig));
   }
-  if (details.length > 0) return { kind: 'policy-weakened', file, detail: details.join(', ') };
-  return undefined;
+  if (details.length > 0) return { finding: { kind: 'policy-weakened', file, detail: details.join(', ') } };
+  return {};
 }
 
 function packageScripts(contents: string): Record<string, string> {
@@ -829,11 +1019,12 @@ export async function detectGateLoosening(
     mayContainSuppression = suppression.test(combinedPatch);
   }
   for (const change of changes) {
-    const weakened = await policyLoosening(worktreeRoot, base, head, change);
+    const policyRes = await policyLoosening(worktreeRoot, base, head, change);
+    const weakened = policyRes.finding;
     if (weakened !== undefined) findings.push(weakened);
     const disabled = await checkLoosening(worktreeRoot, base, head, change);
     if (disabled !== undefined) findings.push(disabled);
-    if (weakened === undefined && disabled === undefined) {
+    if (weakened === undefined && disabled === undefined && policyRes.safeBaselineChange !== true) {
       const modified = await unclassifiedGateChange(worktreeRoot, base, head, change);
       if (modified !== undefined) findings.push(modified);
     }

@@ -1407,6 +1407,49 @@ function readLooseBlobBytesInDirs(objectsDirs: readonly string[], oid: string, m
   return raw.subarray(nul + 1);
 }
 
+export interface LooseCommitTreeEntry {
+  readonly path: string;
+  readonly mode: string;
+  readonly oid: string;
+}
+
+export async function tryListLooseCommitTreeEntries(
+  worktreeRoot: string,
+  refOrSha: string,
+): Promise<readonly LooseCommitTreeEntry[] | undefined> {
+  const resolved = /^[0-9a-f]{40}$/.test(refOrSha)
+    ? refOrSha
+    : await tryResolveLooseCommit(worktreeRoot, refOrSha);
+  if (typeof resolved !== 'string' || !/^[0-9a-f]{40}$/.test(resolved)) return undefined;
+  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const rootTree = readLooseCommitTreeInDirs(objectsDirs, resolved);
+  if (rootTree === undefined) return undefined;
+  const out: LooseCommitTreeEntry[] = [];
+  let visited = 0;
+  const walk = (treeOid: string, prefix: string): boolean => {
+    visited += 1;
+    if (visited > 512 || out.length > 4096) return false;
+    const map = parseLooseTreeMapInDirs(objectsDirs, treeOid);
+    if (map === undefined) return false;
+    for (const [name, entry] of map) {
+      const full = prefix === '' ? name : `${prefix}/${name}`;
+      if (entry.mode === '040000') {
+        if (!walk(entry.oid, full)) return false;
+      } else {
+        out.push({ path: full, mode: entry.mode, oid: entry.oid });
+      }
+    }
+    return true;
+  };
+  if (!walk(rootTree, '')) return undefined;
+  out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out;
+}
+
 export async function tryReadLooseBlobUtf8ByOid(worktreeRoot: string, blobOid: string): Promise<string | undefined> {
   if (!/^[0-9a-f]{40}$/.test(blobOid)) return undefined;
   const dirs = await resolveLocalGitDirs(worktreeRoot);
