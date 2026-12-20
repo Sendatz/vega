@@ -11,6 +11,7 @@ import {
   classifyRecognizedTestPath, collectRevisionTestInventory, collectWorkingTreeTestInventory, pairTestInventoryUnits,
   type TestInventorySnapshot,
 } from './test-inventory.js';
+import { computeTestModuleFootprints } from './test-module-footprint.js';
 
 export interface UnitBudgetObservation {
   readonly path: string;
@@ -57,6 +58,7 @@ const suiteOrderedMetrics: readonly CostMetric[] = [
 const STANDARD_UNIT_DEFAULTS: CostLimits = {
   cases: 64,
   sourceBytes: 131_072,
+  moduleBytes: 12_582_912,
   spawnAttempts: 0,
   workerStarts: 0,
   realTimerRequests: 0,
@@ -68,6 +70,7 @@ const STANDARD_UNIT_DEFAULTS: CostLimits = {
 const STRICT_UNIT_DEFAULTS: CostLimits = {
   cases: 32,
   sourceBytes: 65_536,
+  moduleBytes: 8_388_608,
   spawnAttempts: 0,
   workerStarts: 0,
   realTimerRequests: 0,
@@ -427,6 +430,8 @@ export function compareBudgetObservations(input: {
 }
 
 function evaluateBaselineGateFindings(
+  worktreeRoot: string,
+  headIsWorkingTree: boolean,
   baseBaseline: LoadedTestBudgetBaseline,
   headBaseline: LoadedTestBudgetBaseline,
   headInventory: TestInventorySnapshot,
@@ -479,7 +484,19 @@ function evaluateBaselineGateFindings(
         pushFinding(baseBaseline.path, 'test-budget/baseline-schema', `Base baseline invalid: ${err}`, ratchetHint);
       }
     }
-    findings.push(...auditBaselineAgainstInventory(headBaseline.baseline, headBaseline.path, headInventory));
+    const hasModuleCaps = headIsWorkingTree && (
+      headBaseline.baseline.newUnitDefaults.moduleBytes !== undefined
+      || Object.values(headBaseline.baseline.legacyUnits).some((u) => u.limits.moduleBytes !== undefined)
+    );
+    const footprints = hasModuleCaps
+      ? computeTestModuleFootprints({
+          worktreeRoot,
+          units: headInventory.units
+            .filter((u) => u.family === 'js-ts')
+            .map((u) => ({ unitPath: u.path })),
+        })
+      : undefined;
+    findings.push(...auditBaselineAgainstInventory(headBaseline.baseline, headBaseline.path, headInventory, footprints));
   }
 
   return findings;
@@ -526,7 +543,13 @@ export async function runStructuralTestBudgetGate(options: {
       : readWorkingTreeTestBudgetBaseline(options.worktreeRoot),
   ]);
 
-  const baselineFindings = evaluateBaselineGateFindings(baseBaseline, headBaseline, headInventory);
+  const baselineFindings = evaluateBaselineGateFindings(
+    options.worktreeRoot,
+    options.headRevision === undefined,
+    baseBaseline,
+    headBaseline,
+    headInventory,
+  );
   const baseObservation = observationFromStructuralInventory(baseInventory);
   const headObservation = observationFromStructuralInventory(headInventory);
 

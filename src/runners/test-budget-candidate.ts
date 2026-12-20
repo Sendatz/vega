@@ -8,6 +8,9 @@ import {
   type SuiteBudgetObservation,
 } from '../core/test-budget.js';
 import {
+  compareTestBudgetBaselines, readRevisionTestBudgetBaseline, readWorkingTreeTestBudgetBaseline,
+} from '../core/test-budget-baseline.js';
+import {
   computeBaselineObservationCacheKey, computePortableTestBudgetPolicyDigest, createTestBudgetReceipt,
   readCachedBaselineObservation, readStoredTestBudgetReceipt, testBudgetReceiptFilePath,
   verifyTestBudgetReceipt, writeCachedBaselineObservation, writeStoredTestBudgetReceipt,
@@ -151,6 +154,34 @@ export async function issueCandidateTestBudget(
     }, async (candidate): Promise<CandidateTestBudgetResult> => {
       const candidateTreeSha = candidate.candidateTreeSha;
       const trunkTreeSha = await resolveCommitTreeSha(options.repoRoot, options.trunkSha);
+      const [trunkBaseline, candBaseline] = await Promise.all([
+        readRevisionTestBudgetBaseline(options.repoRoot, options.trunkSha),
+        readWorkingTreeTestBudgetBaseline(candidate.repoRoot),
+      ]);
+      const baselineRatchetFailures: string[] = [];
+      if (candBaseline.kind === 'invalid') {
+        baselineRatchetFailures.push(...candBaseline.errors.map((e) => `${candBaseline.path}: ${e}`));
+      } else if (trunkBaseline.kind === 'present' && candBaseline.kind === 'absent') {
+        baselineRatchetFailures.push(`${trunkBaseline.path}: test-budget baseline cannot be deleted once established on trunk.`);
+      } else if (trunkBaseline.kind === 'present' && candBaseline.kind === 'present') {
+        if (trunkBaseline.path !== candBaseline.path) {
+          baselineRatchetFailures.push(`${candBaseline.path}: test-budget baseline path changed from ${trunkBaseline.path}.`);
+        }
+        baselineRatchetFailures.push(
+          ...compareTestBudgetBaselines(trunkBaseline.baseline, candBaseline.baseline).map((v) => `${candBaseline.path}: ${v}`),
+        );
+      } else if (trunkBaseline.kind === 'absent' && candBaseline.kind === 'present' && Object.keys(candBaseline.baseline.legacyUnits).length > 0) {
+        baselineRatchetFailures.push(`${candBaseline.path}: new test-budget baseline cannot introduce grandfathered legacyUnits exemptions.`);
+      }
+      if (baselineRatchetFailures.length > 0) {
+        return {
+          valid: false,
+          candidateTreeSha,
+          policyDigest,
+          reasons: baselineRatchetFailures,
+          baselineCacheHits,
+        };
+      }
       const scratchParent = join(cacheRoot, 'test-budget', 'v1', 'scratch');
       await mkdir(scratchParent, { recursive: true, mode: 0o700 });
       const scratchRoot = await mkdtemp(join(scratchParent, 'run-'));

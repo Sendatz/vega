@@ -402,6 +402,16 @@ For stateful transitions such as retries, permission revocation, concurrent job 
 
 ---
 
+## Deterministic test budgets
+
+Prevent suite slowdown across continuous small merges without flaky wall-clock pass/fail thresholds by configuring `testBudget` in a rule pack or `.svega.json` (with an optional monotonic ratchet baseline at `.svega-test-budget.json` or `scripts/test-budget-baseline.json`):
+
+- **Zero scarce effects on unit tests:** New and pure unit tests default to `cases <= 64` (`32` in `strict`), `sourceBytes <= 128 KiB` (`64 KiB` in `strict`), literal transitive `moduleBytes <= 12 MiB` (`8 MiB` in `strict`), and `0` `spawnAttempts`, `workerStarts`, `realTimerRequests`, `requestedDelayMs`, `blockingWaits`, and `networkAttempts`. Opt-in `fsOps` and `fixtureBytes` caps bound direct public `node:fs` / `node:fs/promises` / `FileHandle` activity while excluding Node loader and compile-cache internals.
+- **Monotonic legacy ratchet:** Existing grandfathered integration tests in `schemaVersion: 2` baselines can tighten or graduate to pure zero-effect defaults, while `svega check`, `detectGateLoosening`, and candidate budget verification reject new legacy exemptions, raised per-unit ceilings, or newly added effect permissions against the base revision.
+- **Explicit boundaries:** `moduleBytes` measures the deduplicated literal runtime import closure (`literal-import-closure-v1`, excluding erased TypeScript `import type` / `export type`); unresolved, query-aliased, or root-escaping specifiers report `partial` (`incomplete`). General cross-architecture V8 CPU instruction metering (`fuel`) is marked `unsupported` (`incomplete` when explicitly required) rather than synthesized as zero; a process watchdog handles hangs as `incomplete`.
+
+---
+
 ## Command map
 
 `svega --help` lists the seven primary commands. Run `svega help --all` for every command, or `svega <command> --help` for options.

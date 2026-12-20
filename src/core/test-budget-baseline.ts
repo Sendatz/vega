@@ -7,6 +7,7 @@ import type {
 } from '../types.js';
 import { execGit, tryListLooseCommitTreeEntries, tryReadLooseBlobUtf8ByOid } from './git.js';
 import { classifyRecognizedTestPath, type TestInventorySnapshot } from './test-inventory.js';
+import type { UnitModuleFootprint } from './test-module-footprint.js';
 
 export const CONVENTIONAL_TEST_BUDGET_BASELINE_PATHS = [
   '.svega-test-budget.json',
@@ -857,6 +858,7 @@ export function auditBaselineAgainstInventory(
   baseline: NormalizedTestBudgetBaseline,
   baselinePath: string,
   inventory: TestInventorySnapshot,
+  moduleFootprints?: ReadonlyMap<string, UnitModuleFootprint>,
 ): readonly GateFinding[] {
   const findings: GateFinding[] = [];
   const byPath = new Map(inventory.units.map((u) => [u.path, u]));
@@ -887,23 +889,47 @@ export function auditBaselineAgainstInventory(
         fixHint: 'Keep test units small and focused; split new scenarios into pure zero-effect unit test files.',
       });
     }
+    const maxModBytes = legacy.limits.moduleBytes;
+    const modFootprint = moduleFootprints?.get(unitPath);
+    if (maxModBytes !== undefined && modFootprint !== undefined && modFootprint.moduleBytes > maxModBytes) {
+      findings.push({
+        tool: 'test-budget',
+        ruleId: 'test-budget/moduleBytes',
+        file: unitPath,
+        line: 1,
+        severity: 'error',
+        message: `${unitPath} (${modFootprint.moduleBytes} moduleBytes) exceeds its ratcheted moduleBytes ceiling (${maxModBytes}).`,
+        fixHint: 'Import narrow leaf/core modules instead of pulling heavier dependency graphs into legacy test units.',
+      });
+    }
   }
 
   const defaultMaxBytes = baseline.newUnitDefaults.sourceBytes;
-  if (defaultMaxBytes !== undefined) {
-    for (const unit of inventory.units) {
-      if (unit.family !== 'js-ts' || Object.hasOwn(baseline.legacyUnits, unit.path)) continue;
-      if (unit.sourceBytes > defaultMaxBytes) {
-        findings.push({
-          tool: 'test-budget',
-          ruleId: 'test-budget/sourceBytes',
-          file: unit.path,
-          line: 1,
-          severity: 'error',
-          message: `${unit.path} (${unit.sourceBytes} bytes) exceeds pure unit sourceBytes budget (${defaultMaxBytes}).`,
-          fixHint: 'Split independent scenarios into focused pure unit test files.',
-        });
-      }
+  const defaultMaxModBytes = baseline.newUnitDefaults.moduleBytes;
+  for (const unit of inventory.units) {
+    if (unit.family !== 'js-ts' || Object.hasOwn(baseline.legacyUnits, unit.path)) continue;
+    if (defaultMaxBytes !== undefined && unit.sourceBytes > defaultMaxBytes) {
+      findings.push({
+        tool: 'test-budget',
+        ruleId: 'test-budget/sourceBytes',
+        file: unit.path,
+        line: 1,
+        severity: 'error',
+        message: `${unit.path} (${unit.sourceBytes} bytes) exceeds pure unit sourceBytes budget (${defaultMaxBytes}).`,
+        fixHint: 'Split independent scenarios into focused pure unit test files.',
+      });
+    }
+    const modFootprint = moduleFootprints?.get(unit.path);
+    if (defaultMaxModBytes !== undefined && modFootprint !== undefined && modFootprint.moduleBytes > defaultMaxModBytes) {
+      findings.push({
+        tool: 'test-budget',
+        ruleId: 'test-budget/moduleBytes',
+        file: unit.path,
+        line: 1,
+        severity: 'error',
+        message: `${unit.path} (${modFootprint.moduleBytes} moduleBytes) exceeds pure unit moduleBytes budget (${defaultMaxModBytes}).`,
+        fixHint: 'Import narrow leaf/core modules instead of pulling heavyweight compiler or CLI bundles into unit tests.',
+      });
     }
   }
 

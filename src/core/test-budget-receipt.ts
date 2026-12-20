@@ -409,11 +409,13 @@ export function computeBaselineObservationCacheKey(input: {
     throw new Error('Full non-zero treeSha is required for baseline cache key.');
   }
   return sha256Hex(canonicalJson({
-    version: 1,
+    version: 2,
     treeSha: input.treeSha,
     mode: input.mode,
     command: input.command,
     nodeVersion: input.nodeVersion,
+    platform: process.platform,
+    arch: process.arch,
   }));
 }
 
