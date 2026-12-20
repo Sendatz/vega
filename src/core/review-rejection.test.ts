@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { RejectedChange } from '../types.js';
-import { execGit } from './git.js';
+import { tryCommitAllLooseSync, tryReadLooseCommitTree } from './git.js';
 import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
+import { withAmbientEnv } from './signing-env.js';
 import { computeDeltaFingerprint } from './verdict-ledger.js';
+
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_ATTR_NOSYSTEM: '1',
+};
 
 const head = 'a'.repeat(40);
 const otherHead = 'b'.repeat(40);
@@ -139,23 +148,26 @@ test('does not equate distinct bytes, whitespace, or malformed legacy optional f
 test('accepts the real empty delta produced for an unchanged commit without matching by sentinel alone', async (t) => {
   const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'svega');
   await mkdir(cache, { recursive: true });
-  const directory = await mkdtemp(join(cache, 'review-rejection-'));
+  const directory = await realpath(await mkdtemp(join(cache, 'review-rejection-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const repo = join(directory, 'repo');
-  await mkdir(repo);
-  const git = (...args: string[]) => execGit(repo, args);
-  await git('init', '-b', 'main');
-  await git('config', 'user.name', 'Review Rejection Test');
-  await git('config', 'user.email', 'review-rejection@example.test');
-  await git('config', 'commit.gpgSign', 'false');
-  await git('config', 'core.hooksPath', join(directory, 'no-hooks'));
-  await writeFile(join(repo, 'file.txt'), 'content\n');
-  await git('add', 'file.txt');
-  await git('commit', '-m', 'base');
-  const headSha = (await git('rev-parse', 'HEAD')).trim();
-  const treeSha = (await git('rev-parse', 'HEAD^{tree}')).trim();
-  const firstDelta = await computeDeltaFingerprint(repo, headSha, headSha);
-  const secondDelta = await computeDeltaFingerprint(repo, headSha, headSha);
+  const dotGit = join(repo, '.git');
+  for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
+    mkdirSync(join(dotGit, sub), { recursive: true });
+  }
+  writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
+  const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+  writeFileSync(
+    join(dotGit, 'config'),
+    `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\tname = Review Rejection Test\n\temail = review-rejection@example.test\n`,
+  );
+  writeFileSync(join(repo, 'file.txt'), 'content\n');
+  const headSha = withAmbientEnv(isolatedGitEnv, () => tryCommitAllLooseSync(repo, { message: 'base' }));
+  assert.ok(headSha !== undefined);
+  const treeSha = await withAmbientEnv(isolatedGitEnv, () => tryReadLooseCommitTree(repo, headSha));
+  assert.ok(treeSha !== undefined);
+  const firstDelta = await withAmbientEnv(isolatedGitEnv, () => computeDeltaFingerprint(repo, headSha, headSha));
+  const secondDelta = await withAmbientEnv(isolatedGitEnv, () => computeDeltaFingerprint(repo, headSha, headSha));
   assert.equal(firstDelta, 'empty');
   assert.equal(firstDelta.length, 5);
   assert.equal(secondDelta, firstDelta);

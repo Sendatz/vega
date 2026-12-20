@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './git.js';
+import { withAmbientEnv } from './signing-env.js';
 import { runStructuralTestBudgetGate } from './test-budget.js';
 import {
   compareTestBudgetBaselines, effectiveUnitMetricCeiling, findDuplicateJsonKey,
@@ -14,6 +15,12 @@ import {
 import { detectGateLoosening } from './verdict-ledger.js';
 
 const posixOnly = { skip: process.platform === 'win32' };
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_ATTR_NOSYSTEM: '1',
+};
 
 async function createLooseGitFixture(
   t: TestContext,
@@ -37,9 +44,9 @@ async function createLooseGitFixture(
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content);
   }
-  const baseSha = tryCommitAllLooseSync(repo, { message: 'initial' });
+  const baseSha = withAmbientEnv(isolatedGitEnv, () => tryCommitAllLooseSync(repo, { message: 'initial' }));
   assert.ok(baseSha !== undefined);
-  assert.equal(tryResolveLooseHeadSync(repo), baseSha);
+  assert.equal(withAmbientEnv(isolatedGitEnv, () => tryResolveLooseHeadSync(repo)), baseSha);
   return { repo, baseSha };
 }
 
@@ -246,7 +253,7 @@ test('readWorkingTreeTestBudgetBaseline rejects symlinks and ambiguous dual base
   }
 });
 
-test('runStructuralTestBudgetGate and detectGateLoosening catch baseline, self-gate, runner, and preset-override tampering', posixOnly, async (t) => {
+test('runStructuralTestBudgetGate and detectGateLoosening catch baseline, self-gate, runner, and preset-override tampering', posixOnly, (t) => withAmbientEnv(isolatedGitEnv, async () => {
   const baseBaseline = {
     schemaVersion: 1,
     newUnitDefaults: { maxCases: 64, maxSourceBytes: 131072, allowedEffects: [] },
@@ -357,4 +364,4 @@ test('runStructuralTestBudgetGate and detectGateLoosening catch baseline, self-g
     effectivePreset: 'standard',
   });
   assert.deepEqual(structuralTightened.blockingFindings, []);
-});
+}));

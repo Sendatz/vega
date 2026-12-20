@@ -225,10 +225,17 @@ test('trail appends reclaim a PID-bearing lock left by a dead process', async (t
   const outcome = await temporaryCache(t);
   const lockDir = join(outcome, 'trail.jsonl.locks');
   await mkdir(lockDir);
-  const child = spawnSync(process.execPath, ['-e', '']);
-  assert.equal(child.status, 0);
-  assert.ok(child.pid > 0);
-  await writeFile(join(lockDir, `${child.pid}-abandoned.lock`), '1');
+  let deadPid = 999_999;
+  while (deadPid > 2) {
+    try {
+      process.kill(deadPid, 0);
+      deadPid -= 1;
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ESRCH') break;
+      deadPid -= 1;
+    }
+  }
+  await writeFile(join(lockDir, `${deadPid}-abandoned.lock`), '1');
   const entry = { timestamp: '2026-12-04T00:00:00Z', jobId: 'recovered', status: 'succeeded' } as const;
   await appendOutcomeTrail(outcome, entry);
   assert.deepEqual(await readOutcomeTrail(outcome), [entry]);
