@@ -11,6 +11,7 @@ import { tryRunInstalledFakeGhInProcess } from './cli-landing.test.fixture.js';
 import { runCli } from './cli-main.js';
 import { copyTemplateDirSync } from './core/cache.js';
 import { resolvedInitialSystemGitPath, tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { withAmbientEnv } from './core/signing-env.js';
 import { defaultWorkExecutor, immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
 
@@ -262,6 +263,27 @@ function tryEvalSimpleShellProbe(
   return undefined;
 }
 
+const EXPECTED_ROLLUP_QUERY_NORM = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }';
+
+export function evalSimpleGhShimInProcess(
+  binDir: string,
+  args: readonly string[],
+  cwd = binDir,
+  env: NodeJS.ProcessEnv = { PATH: binDir },
+): { readonly status: number; readonly stdout: string; readonly stderr: string } {
+  const res = tryEvalSimpleGhShimOnPath(args, { cwd, env: { ...env, PATH: binDir } });
+  if (res === undefined) {
+    throw new Error(`evalSimpleGhShimInProcess: unrecognized gh shim in ${binDir}`);
+  }
+  return {
+    status: res.exitCode ?? 1,
+    stdout: res.stdout.toString('utf8'),
+    stderr: res.stderr.toString('utf8'),
+  };
+}
+
+const immutableSharedGhShimMemo = new Map<string, string>();
+
 function tryEvalSimpleGhShimOnPath(
   args: readonly string[],
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
@@ -271,14 +293,246 @@ function tryEvalSimpleGhShimOnPath(
   for (const dir of rawPath.split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, 'gh');
-    const st = statSync(candidate, { throwIfNoEntry: false });
-    if (st === undefined) continue;
-    if (st.isFile() && st.size <= 8192 && (st.mode & 0o111) !== 0) {
-      let text = '';
+    let text = immutableSharedGhShimMemo.get(candidate);
+    if (text === undefined) {
+      const st = statSync(candidate, { throwIfNoEntry: false });
+      if (st === undefined) continue;
+      if (!st.isFile() || st.size > 8192 || (st.mode & 0o111) === 0) return undefined;
       try { text = readFileSync(candidate, 'utf8'); } catch { return undefined; }
+      if (text !== '#!/bin/sh\nexit 1\n' && (text.includes('read -r branch < "$root_dir/branch"') || text.includes('"$root_dir/gh-api.cjs"'))) {
+        immutableSharedGhShimMemo.set(candidate, text);
+      }
+    }
+    {
       const literalPrintf = /^#!\/bin\/sh\nprintf '%s(\\n)?' '([^']*)'\n?$/.exec(text);
       if (literalPrintf !== null && literalPrintf[2] !== undefined) {
         return buildWorkExecResult(0, `${literalPrintf[2]}${literalPrintf[1] ? '\n' : ''}`);
+      }
+      if (text === '#!/bin/sh\nprintf "error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com\\n" >&2\nexit 1\n') {
+        return buildWorkExecResult(1, '', 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "To get started with GitHub CLI, please run:  gh auth login\\n" >&2; exit 4; fi\nexit 1\n') {
+        return args[0] === 'repo' && args[1] === 'view'
+          ? buildWorkExecResult(4, '', 'To get started with GitHub CLI, please run:  gh auth login\n')
+          : buildWorkExecResult(1, '');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "no git remotes found\\n" >&2; exit 1; fi\nexit 1\n') {
+        return args[0] === 'repo' && args[1] === 'view'
+          ? buildWorkExecResult(1, '', 'no git remotes found\n')
+          : buildWorkExecResult(1, '');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "none of the git remotes configured for this repository point to a known GitHub host\\n" >&2; exit 1; fi\nexit 1\n') {
+        return args[0] === 'repo' && args[1] === 'view'
+          ? buildWorkExecResult(1, '', 'none of the git remotes configured for this repository point to a known GitHub host\n')
+          : buildWorkExecResult(1, '');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":"; printf "HTTP 502\\n" >&2; exit 1; fi\nexit 1\n') {
+        return args[0] === 'repo' && args[1] === 'view'
+          ? buildWorkExecResult(1, '{"nameWithOwner":', 'HTTP 502\n')
+          : buildWorkExecResult(1, '');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "not json"; exit 0; fi\nexit 1\n') {
+        return args[0] === 'repo' && args[1] === 'view'
+          ? buildWorkExecResult(0, 'not json')
+          : buildWorkExecResult(1, '');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "offline" >&2; exit 1; fi\nexit 1\n') {
+        if (args[0] === 'repo' && args[1] === 'view') return buildWorkExecResult(0, '{"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}');
+        if (args[0] === 'api' && args[1] === 'graphql') return buildWorkExecResult(1, '', 'offline');
+        return buildWorkExecResult(1, '');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com\\n" >&2; exit 1; fi\nexit 1\n') {
+        if (args[0] === 'repo' && args[1] === 'view') return buildWorkExecResult(0, '{"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}');
+        if (args[0] === 'api' && args[1] === 'graphql') return buildWorkExecResult(1, '', 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n');
+        return buildWorkExecResult(1, '');
+      }
+      if (text === '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "not json"; exit 0; fi\nexit 1\n') {
+        if (args[0] === 'repo' && args[1] === 'view') return buildWorkExecResult(0, '{"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}');
+        if (args[0] === 'api' && args[1] === 'graphql') return buildWorkExecResult(0, 'not json');
+        return buildWorkExecResult(1, '');
+      }
+      if (text.includes('printf \'{"data":{"repository":{"nameWithOwner":"org/repo"\'') && text.includes('b[0-9]*=*)')) {
+        if (args[0] === 'repo' && args[1] === 'view') {
+          return buildWorkExecResult(0, '{"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}');
+        }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          const isMismatched = text.includes("[ 'mismatched' = mismatched ]");
+          const head = 'a'.repeat(40);
+          let out = '{"data":{"repository":{"nameWithOwner":"org/repo"';
+          let idx = 0;
+          for (const arg of args) {
+            if (/^b[0-9]+=/.test(arg)) {
+              const br = arg.slice(arg.indexOf('=') + 1);
+              if (isMismatched && br === 'svega/task-1') {
+                out += `,"q${idx}":{"nodes":[{"number":5,"state":"MERGED","headRefOid":"${head}","headRefName":"${br}","mergedAt":"2026-01-01T00:00:00Z","mergeCommit":{"oid":"${head}"},"isCrossRepository":false,"baseRepository":{"nameWithOwner":"org/repo"},"commits":{"nodes":[{"commit":{"oid":"${head}","statusCheckRollup":null}}]}}],"pageInfo":{"hasNextPage":false}}`;
+              } else {
+                out += `,"q${idx}":{"nodes":[],"pageInfo":{"hasNextPage":false}}`;
+              }
+              idx += 1;
+            }
+          }
+          out += '}}}';
+          return buildWorkExecResult(0, out);
+        }
+        return buildWorkExecResult(1, '', `unexpected gh args: ${args.join(' ')}`);
+      }
+      if (text.includes('SVEGA_GH_BIN') && text.includes('Changed during observation')) {
+        const storePathFile = join(dir, 'store-path');
+        const changedFlag = join(dir, 'changed.flag');
+        if (
+          statSync(storePathFile, { throwIfNoEntry: false })?.isFile()
+          && !statSync(changedFlag, { throwIfNoEntry: false })
+          && ((args[0] === 'repo' && args[1] === 'view') || (args[0] === 'pr' && args[1] === 'view'))
+        ) {
+          const storePath = readFileSync(storePathFile, 'utf8').trim();
+          const store = JSON.parse(readFileSync(storePath, 'utf8')) as { items: Array<{ title: string }> };
+          if (store.items[0] !== undefined) store.items[0].title = 'Changed during observation';
+          writeFileSync(storePath, `${JSON.stringify(store, null, 2)}\n`);
+          writeFileSync(changedFlag, 'changed');
+        }
+        if (args[0] === 'repo' && args[1] === 'view') {
+          return buildWorkExecResult(0, JSON.stringify({ nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' }));
+        }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          const branches = args.filter((a) => /^b[0-9]+=/.test(a));
+          const repository: Record<string, unknown> = { nameWithOwner: 'org/repo' };
+          branches.forEach((_, i) => { repository[`q${i}`] = { nodes: [], pageInfo: { hasNextPage: false } }; });
+          return buildWorkExecResult(0, JSON.stringify({ data: { repository } }));
+        }
+        return buildWorkExecResult(1, '');
+      }
+      if (text.includes('< "$bin_dir/gh-state"') && text.includes('flag_file="$bin_dir/merged.flag"')) {
+        const stateFile = join(dir, 'gh-state');
+        if (!statSync(stateFile, { throwIfNoEntry: false })?.isFile()) return undefined;
+        const [mode = '', branch = '', head = '', trunk = ''] = readFileSync(stateFile, 'utf8').split(/\r?\n/);
+        const flagFile = join(dir, 'merged.flag');
+        if (args.length >= 2 && args[0] === 'api') {
+          if (args.some((a) => a === '--hostname' || a.startsWith('--hostname='))) {
+            const ciRes = requiredCiFixture(args, { repo: 'org/repo', branch: 'main', head, trunk });
+            if (ciRes !== undefined) return buildWorkExecResult(0, JSON.stringify(ciRes));
+            return buildWorkExecResult(1, '', `unexpected gh args: ${args.join(' ')}`);
+          }
+          if (args.length === 2 && args[1] === 'repos/org/repo/branches/main') {
+            return buildWorkExecResult(0, `{"name":"main","commit":{"sha":"${trunk}"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}`);
+          }
+          if (args.length === 4 && args[1] === 'repos/org/repo/rules/branches/main?per_page=100' && args[2] === '--paginate' && args[3] === '--slurp') {
+            return buildWorkExecResult(0, '[[]]');
+          }
+          if (
+            args.length === 12 && args[1] === 'graphql' && args[2] === '--paginate' && args[3] === '--slurp'
+            && args[4] === '-f' && (args[5] ?? '').startsWith('query=')
+            && args[6] === '-f' && args[7] === 'owner=org' && args[8] === '-f' && args[9] === 'repo=repo'
+            && args[10] === '-f' && args[11] === `oid=${head}`
+          ) {
+            const normQ = (args[5] ?? '').slice('query='.length).trim().replace(/\s+/g, ' ');
+            if (normQ === EXPECTED_ROLLUP_QUERY_NORM) {
+              return buildWorkExecResult(0, `[{"data":{"repository":{"object":{"oid":"${head}","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]`);
+            }
+          }
+          return buildWorkExecResult(1, '', `unexpected gh args: ${args.join(' ')}`);
+        }
+        if (args.length >= 2 && args[0] === 'repo' && args[1] === 'view') {
+          return buildWorkExecResult(0, `{"defaultBranchRef":{"name":"main","target":{"oid":"${trunk}"}},"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}`);
+        }
+        if (args.length >= 2 && args[0] === 'pr' && args[1] === 'merge') {
+          writeFileSync(flagFile, '1');
+          return buildWorkExecResult(0, '');
+        }
+        if (args.length >= 2 && args[0] === 'pr' && args[1] === 'view') {
+          const target = args[2] ?? '';
+          if (target !== '42' && target !== branch) {
+            return buildWorkExecResult(1, '', 'no pull requests found');
+          }
+          if (statSync(flagFile, { throwIfNoEntry: false })?.isFile() && mode === 'merged') {
+            return buildWorkExecResult(0, `{"number":42,"state":"MERGED","baseRefName":"main","baseRefOid":"${trunk}","headRefOid":"${head}","mergedAt":"2026-01-01T06:00:00.000Z","mergeCommit":{"oid":"${'9'.repeat(40)}"},"statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}`);
+          }
+          return buildWorkExecResult(0, `{"number":42,"state":"OPEN","baseRefName":"main","baseRefOid":"${trunk}","headRefOid":"${head}","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}`);
+        }
+        return buildWorkExecResult(1, '', `unexpected gh args: ${args.join(' ')}`);
+      }
+      if (text.includes('read -r branch < "$root_dir/branch"')) {
+        const rootDir = dirname(dir);
+        const branchFile = join(rootDir, 'branch');
+        if (!statSync(branchFile, { throwIfNoEntry: false })?.isFile()) return undefined;
+        const branch = readFileSync(branchFile, 'utf8').trim();
+        const isRelease = text.includes('repos/lab/repo/branches/release');
+        const trunkBranch = isRelease ? 'release' : 'main';
+        const repoGitDir = join(rootDir, 'repo', '.git');
+        let head = '';
+        let trunk = '';
+        const hFile = join(repoGitDir, 'refs', 'heads', branch);
+        const tFile = join(repoGitDir, 'refs', 'remotes', 'origin', trunkBranch);
+        try { head = readFileSync(hFile, 'utf8').trim(); } catch {
+          head = (tryExecGitSyncInProcess(options.cwd, ['rev-parse', `refs/heads/${branch}`], options.env) ?? '').trim();
+        }
+        try { trunk = readFileSync(tFile, 'utf8').trim(); } catch {
+          trunk = (tryExecGitSyncInProcess(options.cwd, ['rev-parse', `refs/remotes/origin/${trunkBranch}`], options.env) ?? '').trim();
+        }
+        if (!head || !trunk) return undefined;
+        if (text.includes('"$root_dir/gh-api.cjs"')) {
+          if (args.length >= 2 && args[0] === 'api') {
+            if (args.some((a) => a === '--hostname' || a.startsWith('--hostname='))) {
+              const ciRes = requiredCiFixture(args, { repo: 'lab/repo', branch: 'main', head, trunk });
+              return ciRes !== undefined ? buildWorkExecResult(0, JSON.stringify(ciRes)) : buildWorkExecResult(1, '');
+            }
+            if (args.length === 2 && args[1] === 'repos/lab/repo/branches/main') {
+              return buildWorkExecResult(0, `{"name":"main","commit":{"sha":"${trunk}"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}`);
+            }
+            if (args.length === 4 && args[1] === 'repos/lab/repo/rules/branches/main?per_page=100' && args[2] === '--paginate' && args[3] === '--slurp') {
+              return buildWorkExecResult(0, '[[]]');
+            }
+            if (
+              args.length === 12 && args[1] === 'graphql' && args[2] === '--paginate' && args[3] === '--slurp'
+              && args[4] === '-f' && (args[5] ?? '').startsWith('query=')
+              && args[6] === '-f' && args[7] === 'owner=lab' && args[8] === '-f' && args[9] === 'repo=repo'
+              && args[10] === '-f' && args[11] === `oid=${head}`
+            ) {
+              const normQ = (args[5] ?? '').slice('query='.length).trim().replace(/\s+/g, ' ');
+              if (normQ === EXPECTED_ROLLUP_QUERY_NORM) {
+                return buildWorkExecResult(0, `[{"data":{"repository":{"object":{"oid":"${head}","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]`);
+              }
+            }
+            return buildWorkExecResult(1, '');
+          }
+          if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
+            return buildWorkExecResult(0, `{"defaultBranchRef":{"name":"main","target":{"oid":"${trunk}"}},"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}`);
+          }
+          if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json') {
+            if (args[4] === 'number,state,headRefOid') return buildWorkExecResult(0, `{"number":42,"state":"OPEN","headRefOid":"${head}"}`);
+            if (args[4] === 'number,headRefName,baseRefName,headRefOid') return buildWorkExecResult(0, `{"number":42,"headRefName":"${branch}","baseRefName":"main","headRefOid":"${head}"}`);
+            if (args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup') {
+              return buildWorkExecResult(0, `{"number":42,"state":"OPEN","headRefOid":"${head}","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}`);
+            }
+          }
+          if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === '42' && args[3] === '--json') {
+            if (args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid' || args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup') {
+              return buildWorkExecResult(0, `{"number":42,"state":"OPEN","baseRefName":"main","baseRefOid":"${trunk}","headRefOid":"${head}","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS"}]}`);
+            }
+            if (args[4] === 'state,mergedAt,baseRefName,headRefOid,mergeCommit') {
+              return buildWorkExecResult(0, `{"number":42,"state":"OPEN","baseRefName":"main","headRefOid":"${head}","mergedAt":null,"mergeCommit":null}`);
+            }
+          }
+          return buildWorkExecResult(1, '');
+        }
+        if (args[0] === 'api') {
+          if (args[1] === `repos/lab/repo/branches/${trunkBranch}`) {
+            return buildWorkExecResult(0, `{"name":"${trunkBranch}","commit":{"sha":"${trunk}"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}`);
+          }
+          if (args[1] === `repos/lab/repo/rules/branches/${trunkBranch}?per_page=100`) {
+            return buildWorkExecResult(0, '[[]]');
+          }
+          if (args[1] === 'graphql') {
+            return buildWorkExecResult(0, `[{"data":{"repository":{"object":{"oid":"${head}","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]`);
+          }
+          return buildWorkExecResult(1, '');
+        }
+        if (args[0] === 'repo') {
+          return buildWorkExecResult(0, `{"defaultBranchRef":{"name":"${trunkBranch}","target":{"oid":"${trunk}"}},"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}`);
+        }
+        if (args[1] === 'view') {
+          return buildWorkExecResult(0, `{"number":42,"state":"OPEN","baseRefName":"${trunkBranch}","baseRefOid":"${trunk}","headRefOid":"${head}","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}`);
+        }
+        return buildWorkExecResult(1, '');
       }
       if (text.includes('FAKE_GH_PR') && text.includes('FAKE_GH_BRANCH') && text.includes('FAKE_GH_SHA')) {
         if (
@@ -815,7 +1069,7 @@ async function tryRunInProcessNodeScript(
   return buildWorkExecResult(0, stdoutText, stderrText);
 }
 
-const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor((command, args, execOptions) => {
+export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor((command, args, execOptions) => {
   if (command === 'gh') {
     const fakeGh = tryRunInstalledFakeGhInProcess(args, execOptions, (helperPath, helperArgs) => {
       let syncRes: WorkExecResult | undefined;

@@ -1,5 +1,4 @@
-import { constants, readFileSync } from 'node:fs';
-import { appendFile, open } from 'node:fs/promises';
+import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FormalLastRunSummary, GateReport, StackId, TestRunResult } from '../types.js';
 import { ensureDir, readJsonIfExists, writeJsonAtomic } from './cache.js';
@@ -18,14 +17,14 @@ export async function appendTestTiming(evidenceDir: string, entry: TestTiming): 
   if (!O_NOFOLLOW) return;
   await ensureDir(evidenceDir);
   const path = join(evidenceDir, 'test-timings.jsonl');
-  const file = await open(path, O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_WRONLY, 0o600);
+  const fd = openSync(path, O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_WRONLY, 0o600);
   try {
-    const info = await file.stat();
+    const info = fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600) return;
     const { timestamp, mode, status, durationMs, worktreeId } = entry;
-    await file.appendFile(`${JSON.stringify({ timestamp, mode, status, durationMs, worktreeId })}\n`);
+    writeSync(fd, `${JSON.stringify({ timestamp, mode, status, durationMs, worktreeId })}\n`);
   } finally {
-    await file.close();
+    closeSync(fd);
   }
 }
 
@@ -42,7 +41,7 @@ export async function appendGateLog(evidenceDir: string, entry: GateLogEntry): P
     .map((field) => field.replace(/[\\\t\r\n]/g, (character) => `\\${escapeCodes[character]}`))
     .join('\t');
   await ensureDir(evidenceDir);
-  await appendFile(join(evidenceDir, 'gate-log.tsv'), `${row}\n`, { mode: 0o600 });
+  appendFileSync(join(evidenceDir, 'gate-log.tsv'), `${row}\n`, { mode: 0o600 });
 }
 
 function isStackId(value: string): value is StackId {

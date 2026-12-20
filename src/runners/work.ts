@@ -21,6 +21,7 @@ import type {
 import { ensureDir } from '../core/cache.js';
 import { hasExercisingCheck } from '../core/check-evidence.js';
 import {
+  clearSyncTurnGitCache,
   tryExecGitResultInProcess,
   tryFindUniqueLooseMergeBase,
   tryIsLooseCommitAncestor,
@@ -279,6 +280,7 @@ export function defaultWorkExecutor(
     const finish = (exitCode: number | null, signal: string | null) => {
       if (settled) return;
       settled = true;
+      clearSyncTurnGitCache();
       clearTimeout(timer);
       if (killTimer !== undefined) clearTimeout(killTimer);
       const out = stdout.finish();

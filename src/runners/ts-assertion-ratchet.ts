@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { readCommittedSources } from '../core/committed-sources.js';
@@ -7,21 +7,53 @@ import { applyRatchet } from '../core/ratchet.js';
 import type { ChangedScope, GateFinding, RatchetedCheckResult, RawCheckOutput } from '../types.js';
 import { isInside } from './generic.js';
 
+function readSimpleCrlfFilterState(root: string, file: string): { readonly ok: boolean; readonly cleanCrlf: boolean } {
+  if (existsSync(join(root, '.gitattributes'))) {
+    let raw = '';
+    try { raw = readFileSync(join(root, '.gitattributes'), 'utf8'); } catch { return { ok: false, cleanCrlf: false }; }
+    if (raw.trim() !== '*.ts binary') return { ok: false, cleanCrlf: false };
+  }
+  let infoEolCrlf = false;
+  const infoAttrPath = join(root, '.git', 'info', 'attributes');
+  if (existsSync(infoAttrPath)) {
+    let raw = '';
+    try { raw = readFileSync(infoAttrPath, 'utf8'); } catch { return { ok: false, cleanCrlf: false }; }
+    if (raw.trim() !== '*.ts text eol=crlf') return { ok: false, cleanCrlf: false };
+    infoEolCrlf = file.endsWith('.ts');
+  }
+  let autocrlf = false;
+  const cfgPath = join(root, '.git', 'config');
+  if (existsSync(cfgPath)) {
+    let cfg = '';
+    try { cfg = readFileSync(cfgPath, 'utf8'); } catch { return { ok: false, cleanCrlf: false }; }
+    if (/\[(?:include|includeIf|filter)\b|^\s*(?:eol|attributesfile)\s*=/im.test(cfg)) return { ok: false, cleanCrlf: false };
+    const m = /^\s*autocrlf\s*=\s*(\S+)\s*$/im.exec(cfg);
+    if (m?.[1] !== undefined) {
+      const v = m[1].toLowerCase();
+      if (v === 'true') autocrlf = true;
+      else if (v !== 'false') return { ok: false, cleanCrlf: false };
+    }
+  }
+  return { ok: true, cleanCrlf: autocrlf || infoEolCrlf };
+}
+
 function trySynthesizeSingleHunkDiff(
   root: string,
   file: string,
   base: string,
   current: Buffer,
 ): string | undefined {
-  if (current.length > 65_536 || base.length > 65_536 || current.includes(0) || current.includes(0x0d) || base.includes('\r')) {
+  if (current.length > 65_536 || base.length > 65_536 || current.includes(0)) {
     return undefined;
   }
   if (file.includes('"') || file.includes('\\') || /[\x00-\x1f\x7f]/.test(file)) return undefined;
-  if (existsSync(join(root, '.gitattributes')) || existsSync(join(root, '.git', 'info', 'attributes'))) {
-    return undefined;
-  }
-  const curText = current.toString('utf8');
-  if (curText.includes('\ufffd')) return undefined;
+  const filterState = readSimpleCrlfFilterState(root, file);
+  if (!filterState.ok) return undefined;
+  const rawCurText = current.toString('utf8');
+  if (rawCurText.includes('\ufffd')) return undefined;
+  const curText = filterState.cleanCrlf && !base.includes('\r')
+    ? rawCurText.replaceAll('\r\n', '\n')
+    : rawCurText;
   const oldLines = base.length === 0 ? [] : (base.match(/[^\n]*\n|[^\n]+/g) ?? []);
   const newLines = curText.length === 0 ? [] : (curText.match(/[^\n]*\n|[^\n]+/g) ?? []);
   const hunks = computeUniqueAnchorDiffHunks(oldLines, newLines) ?? computeSmallExactDiffHunks(oldLines, newLines);

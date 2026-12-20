@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join, resolve, win32 } from 'node:path';
 import type { GuardVerdict, ResolvedPolicySet } from '../types.js';
 import { evaluateBashCommand, evaluateWritePath } from '../core/guard-engine.js';
@@ -93,6 +93,7 @@ export type HookResult = {
 );
 
 function gitValue(cwd: string, args: readonly string[]): string {
+  if (statSync(cwd, { throwIfNoEntry: false }) === undefined) return '';
   try {
     return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {
@@ -128,7 +129,10 @@ export function scopePolicyForHook(
   config?: ProjectScopeConfig,
 ): ResolvedPolicySet | undefined {
   if (policy === undefined || config === undefined) return policy;
-  const remoteUrl = readRemoteOriginUrlSync(repoRoot) ?? gitValue(cwd, ['config', '--get', 'remote.origin.url']);
+  const fastOrigin = readRemoteOriginUrlSync(repoRoot);
+  const remoteUrl = fastOrigin !== undefined
+    ? fastOrigin
+    : (gitWorktreeRootSync(repoRoot) === '' ? '' : gitValue(cwd, ['config', '--get', 'remote.origin.url']));
   const scope = matchWorkspaceScope({ cwd, config, remoteUrl, hasOverlayFile: existsSync(join(repoRoot, '.svega.json')) });
   if (scope.managed) return policy;
   const { landing, ...rest } = policy;

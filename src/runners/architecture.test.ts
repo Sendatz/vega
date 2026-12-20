@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
+import { deflateSync } from 'node:zlib';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { parseArchitecturePolicy } from '../core/architecture-policy.js';
 import { tryExecGitSyncInProcess } from '../core/git.js';
@@ -35,7 +37,8 @@ function commit(root: string, files: Record<string, string>, message: string): s
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), text);
   }
-  git(root, 'add', '-A');
+  const keys = Object.keys(files);
+  git(root, 'add', ...(keys.length > 0 && keys.length <= 8 ? keys : ['-A']));
   git(root, 'commit', '-q', '-m', message);
   return git(root, 'rev-parse', 'HEAD');
 }
@@ -103,6 +106,39 @@ test('audit ratchets: violations already present at base do not block', async (t
   assert.equal(result.findings[0]?.introduced, false);
 });
 
+function writeGitObject(root: string, type: 'blob' | 'tree' | 'commit', body: Buffer): Buffer {
+  const payload = Buffer.concat([Buffer.from(`${type} ${body.length}\0`, 'latin1'), body]);
+  const oid = createHash('sha1').update(payload).digest();
+  const hex = oid.toString('hex');
+  const dir = join(root, '.git', 'objects', hex.slice(0, 2));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, hex.slice(2)), deflateSync(payload));
+  return oid;
+}
+
+function commitWithVirtualCoreLarge(root: string, parentSha: string, largeSource: string): string {
+  const treeEntry = (mode: string, name: string, oid: Buffer): Buffer =>
+    Buffer.concat([Buffer.from(`${mode} ${name}\0`, 'utf8'), oid]);
+  const dataOid = writeGitObject(root, 'blob', Buffer.from(coreFiles['src/core/data.ts'], 'utf8'));
+  const largeOid = writeGitObject(root, 'blob', Buffer.from(largeSource, 'utf8'));
+  const viewOid = writeGitObject(root, 'blob', Buffer.from(coreFiles['src/ui/view.ts'], 'utf8'));
+  const coreTree = writeGitObject(root, 'tree', Buffer.concat([
+    treeEntry('100644', 'data.ts', dataOid),
+    treeEntry('100644', 'large.ts', largeOid),
+  ]));
+  const uiTree = writeGitObject(root, 'tree', treeEntry('100644', 'view.ts', viewOid));
+  const srcTree = writeGitObject(root, 'tree', Buffer.concat([
+    treeEntry('40000', 'core', coreTree),
+    treeEntry('40000', 'ui', uiTree),
+  ]));
+  const rootTree = writeGitObject(root, 'tree', treeEntry('40000', 'src', srcTree));
+  const commitBody = Buffer.from(
+    `tree ${rootTree.toString('hex')}\nparent ${parentSha}\nauthor t <t@example.com> 1700000000 +0000\ncommitter t <t@example.com> 1700000000 +0000\n\nlarge\n`,
+    'utf8',
+  );
+  return writeGitObject(root, 'commit', commitBody).toString('hex');
+}
+
 test('audit analyzes a tracked source one byte past 1 MiB like one at 1 MiB', async (t) => {
   const root = await repo(t);
   const policy = parseArchitecturePolicy(policyInput);
@@ -110,7 +146,7 @@ test('audit analyzes a tracked source one byte past 1 MiB like one at 1 MiB', as
   const forbidden = "export { view } from '../ui/view.js';\n";
 
   for (const bytes of [1024 * 1024, 1024 * 1024 + 1]) {
-    const headSha = commit(root, { 'src/core/large.ts': forbidden + ' '.repeat(bytes - forbidden.length) }, `${bytes} bytes`);
+    const headSha = commitWithVirtualCoreLarge(root, baseSha, forbidden + ' '.repeat(bytes - forbidden.length));
     const result = await audit({ repoRoot: root, baseSha, headSha, policy });
     assert.equal(result.status, 'fail', `${bytes} bytes`);
     assert.deepEqual(result.blocking.map((finding) => finding.ruleId), ['architecture/forbidden-edge'], `${bytes} bytes`);

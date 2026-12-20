@@ -177,10 +177,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const selfDoctorPackageRoot = (() => {
+  try {
+    return realpathSync(new URL('../..', import.meta.url));
+  } catch {
+    return undefined;
+  }
+})();
+let cachedSelfDoctorVersion: string | undefined;
+
 function resolvePackageVersion(svegaRoot: string): string | undefined {
+  if (selfDoctorPackageRoot !== undefined && svegaRoot === selfDoctorPackageRoot && cachedSelfDoctorVersion !== undefined) {
+    return cachedSelfDoctorVersion;
+  }
   try {
     const raw: unknown = JSON.parse(readFileSync(join(svegaRoot, 'package.json'), 'utf8'));
-    return isRecord(raw) && typeof raw.version === 'string' && raw.version.trim() !== '' ? raw.version.trim() : undefined;
+    const ver = isRecord(raw) && typeof raw.version === 'string' && raw.version.trim() !== '' ? raw.version.trim() : undefined;
+    if (ver !== undefined && selfDoctorPackageRoot !== undefined && svegaRoot === selfDoctorPackageRoot) {
+      cachedSelfDoctorVersion = ver;
+    }
+    return ver;
   } catch {
     return undefined;
   }
@@ -253,15 +269,35 @@ export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolea
   return wt !== undefined;
 }
 
-const turnPathRealpathMemo = new Map<string, string | null>();
+const turnPathRealpathMemo = new Map<string, string>();
+const turnPathResolvedTargetMemo = new Map<string, string>();
 let turnPathMemoClearScheduled = false;
+let doctorCliScopeDepth = 0;
+
+export function clearDoctorTurnCache(): void {
+  turnPathRealpathMemo.clear();
+  turnPathResolvedTargetMemo.clear();
+}
+
+export function enterDoctorCliTurnScope(): void {
+  clearDoctorTurnCache();
+  doctorCliScopeDepth += 1;
+}
+
+export function leaveDoctorCliTurnScope(): void {
+  if (doctorCliScopeDepth > 0) doctorCliScopeDepth -= 1;
+  clearDoctorTurnCache();
+}
 
 function scheduleTurnPathMemoClear(): void {
-  if (turnPathMemoClearScheduled) return;
+  if (doctorCliScopeDepth > 0 || turnPathMemoClearScheduled) return;
   turnPathMemoClearScheduled = true;
   setImmediate(() => {
     turnPathMemoClearScheduled = false;
-    turnPathRealpathMemo.clear();
+    if (doctorCliScopeDepth === 0) {
+      turnPathRealpathMemo.clear();
+      turnPathResolvedTargetMemo.clear();
+    }
   }).unref();
 }
 
@@ -271,20 +307,13 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
   const seenTargets = new Set<string>();
   const pathRealpathMemo = turnPathRealpathMemo;
   const findDeepestAncestor = (target: string):
-    | { readonly kind: 'missing'; readonly resolved: string }
-    | { readonly kind: 'resolved'; readonly anc: string; readonly resolved: string }
+    | { readonly anc: string; readonly resolved: string }
     | undefined => {
     let walk = target;
-    let sawMissingAncestor = false;
     for (;;) {
       const hit = pathRealpathMemo.get(walk);
-      if (hit === null) {
-        sawMissingAncestor = true;
-      } else if (typeof hit === 'string') {
-        if (walk === target || sawMissingAncestor) {
-          return { kind: 'missing', resolved: walk === target ? hit : resolve(hit, relative(walk, target)) };
-        }
-        return { kind: 'resolved', anc: walk, resolved: hit };
+      if (hit !== undefined) {
+        return { anc: walk, resolved: hit };
       }
       const parent = dirname(walk);
       if (parent === walk) return undefined;
@@ -292,9 +321,14 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
     }
   };
   const resolveProspective = async (target: string): Promise<string> => {
+    const exactHit = turnPathResolvedTargetMemo.get(target);
+    if (exactHit !== undefined) return exactHit;
     const fastAnc = findDeepestAncestor(target);
     if (fastAnc !== undefined) {
-      if (fastAnc.kind === 'missing') return fastAnc.resolved;
+      if (fastAnc.anc === target) {
+        turnPathResolvedTargetMemo.set(target, fastAnc.resolved);
+        return fastAnc.resolved;
+      }
       const parts = relative(fastAnc.anc, target).split(sep).filter(Boolean);
       let cur = fastAnc.anc;
       let curResolved = fastAnc.resolved;
@@ -304,45 +338,55 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
         cur = join(cur, seg);
         const st = lstatSync(cur, { throwIfNoEntry: false });
         if (st === undefined) {
-          pathRealpathMemo.set(cur, null);
-          return resolve(curResolved, ...parts.slice(i));
+          const out = resolve(curResolved, ...parts.slice(i));
+          turnPathResolvedTargetMemo.set(target, out);
+          return out;
         }
-        if (st.isSymbolicLink()) return prospectivePath(target);
+        if (st.isSymbolicLink()) {
+          const out = await prospectivePath(target);
+          turnPathResolvedTargetMemo.set(target, out);
+          return out;
+        }
         curResolved = join(curResolved, seg);
         if (st.isDirectory()) {
           pathRealpathMemo.set(cur, curResolved);
         } else {
-          return i === parts.length - 1 ? curResolved : resolve(curResolved, ...parts.slice(i + 1));
+          const out = i === parts.length - 1 ? curResolved : resolve(curResolved, ...parts.slice(i + 1));
+          turnPathResolvedTargetMemo.set(target, out);
+          return out;
         }
       }
+      turnPathResolvedTargetMemo.set(target, curResolved);
       return curResolved;
     }
     let cur = target;
     for (;;) {
       const cached = pathRealpathMemo.get(cur);
       if (cached !== undefined) {
-        if (cached !== null) {
-          return cur === target ? cached : resolve(cached, relative(cur, target));
+        const out = cur === target ? cached : resolve(cached, relative(cur, target));
+        turnPathResolvedTargetMemo.set(target, out);
+        return out;
+      }
+      const st = statSync(cur, { throwIfNoEntry: false });
+      if (st !== undefined) {
+        if (cur !== target && !st.isDirectory()) break;
+        try {
+          const resolved = realpathSync(cur);
+          if (st.isDirectory()) pathRealpathMemo.set(cur, resolved);
+          const out = cur === target ? resolved : resolve(resolved, relative(cur, target));
+          turnPathResolvedTargetMemo.set(target, out);
+          return out;
+        } catch {
+          break;
         }
-      } else {
-        const st = statSync(cur, { throwIfNoEntry: false });
-        if (st !== undefined) {
-          if (cur !== target && !st.isDirectory()) break;
-          try {
-            const resolved = realpathSync(cur);
-            if (st.isDirectory()) pathRealpathMemo.set(cur, resolved);
-            return cur === target ? resolved : resolve(resolved, relative(cur, target));
-          } catch {
-            break;
-          }
-        }
-        pathRealpathMemo.set(cur, null);
       }
       const parent = dirname(cur);
       if (parent === cur) break;
       cur = parent;
     }
-    return prospectivePath(target);
+    const out = await prospectivePath(target);
+    turnPathResolvedTargetMemo.set(target, out);
+    return out;
   };
   for (const path of paths) {
     const target = resolve(path);

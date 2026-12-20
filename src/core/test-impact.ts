@@ -1,5 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { lstat, readFile } from 'node:fs/promises';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, join, posix, relative, resolve } from 'node:path';
 import ts from 'typescript';
@@ -386,16 +385,13 @@ export async function selectAffectedTestUnits(
 
   const normalizedFiles = [...new Set(rawFiles.map(normalizeRelPath))];
   const worktreeModuleTexts = new Map<string, string>();
-  await Promise.all(
-    normalizedFiles.filter(isRuntimeJsTsModulePath).map(async (relPath) => {
-      const abs = join(worktreeRoot, relPath);
-      const st = await lstat(abs).catch(() => undefined);
-      if (st?.isFile()) {
-        const content = await readFile(abs, 'utf8').catch(() => undefined);
-        if (content !== undefined) worktreeModuleTexts.set(relPath, content);
-      }
-    }),
-  );
+  for (const relPath of normalizedFiles) {
+    if (!isRuntimeJsTsModulePath(relPath)) continue;
+    const abs = join(worktreeRoot, relPath);
+    if (lstatSync(abs, { throwIfNoEntry: false })?.isFile()) {
+      try { worktreeModuleTexts.set(relPath, readFileSync(abs, 'utf8')); } catch {}
+    }
+  }
 
   const baseModuleTexts = new Map<string, string>();
   await Promise.all(

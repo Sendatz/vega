@@ -12,12 +12,14 @@ import { formatPolicyExplainText, mergePolicyPacks, validatePolicyPack } from '.
 import { computeDeltaFingerprint, computeGitPatchId, resolveCommit } from './verdict-ledger.js';
 
 async function gitFixture(t: test.TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const root = await mkdtemp(join(tmpdir(), 'svega-landing-guard-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1' };
   const git = (...args: string[]) => {
-    const fast = tryExecGitSyncInProcess(root, args);
+    const fast = tryExecGitSyncInProcess(root, args, gitEnv);
     if (fast !== undefined) return fast.trim();
-    return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+    return execFileSync('git', args, { cwd: root, env: gitEnv, encoding: 'utf8' }).trim();
   };
   git('init', '-q', '-b', 'main');
   git('config', 'user.name', 'Test');
@@ -437,11 +439,13 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
   assert.equal(thrownError.action, 'block');
   assert.match(thrownError.reason, /Could not verify review evidence: gh crashed/);
 
-  const timedOut = await evaluateLandingGuard({
+  const timedOutPromise = evaluateLandingGuard({
     intent: { kind: 'pr-merge', selector: { type: 'number', number: 41 } },
     repoRoot: root, rule, ledger: [], workItems: [], policyHash: 'policy-hash-1',
     resolvePullRequest: () => new Promise(() => undefined), deadlineMs: 50,
   });
+  t.mock.timers.tick(50);
+  const timedOut = await timedOutPromise;
   assert.equal(timedOut.action, 'block');
   assert.match(timedOut.reason, /Could not verify review evidence: Timed out/);
 });

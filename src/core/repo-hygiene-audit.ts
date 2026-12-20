@@ -1,4 +1,4 @@
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type ts from 'typescript';
 import { dependencyCruiserConfigs } from './stack-detector.js';
@@ -32,10 +32,10 @@ const scriptFile = /\.(?:[mc]?[jt]s|[jt]sx)$/;
 const testFile = /\.(?:test|spec)\.[^/]+$/i;
 const suppressionMarker = /@ts-(?:ignore|expect-error|nocheck)|eslint-disable/;
 
-async function findDepcruiseConfig(worktreeRoot: string): Promise<string | undefined> {
+function findDepcruiseConfig(worktreeRoot: string): string | undefined {
   for (const name of dependencyCruiserConfigs) {
     try {
-      if ((await lstat(join(worktreeRoot, name))).isFile()) return name;
+      if (lstatSync(join(worktreeRoot, name)).isFile()) return name;
     } catch (cause) {
       if (!(cause instanceof Error && 'code' in cause && cause.code === 'ENOENT')) throw cause;
     }
@@ -43,12 +43,12 @@ async function findDepcruiseConfig(worktreeRoot: string): Promise<string | undef
   return undefined;
 }
 
-async function listScriptFiles(worktreeRoot: string, directory = ''): Promise<string[]> {
+function listScriptFiles(worktreeRoot: string, directory = ''): string[] {
   const files: string[] = [];
-  for (const entry of await readdir(join(worktreeRoot, directory), { withFileTypes: true })) {
+  for (const entry of readdirSync(join(worktreeRoot, directory), { withFileTypes: true })) {
     const path = directory === '' ? entry.name : `${directory}/${entry.name}`;
     if (entry.isDirectory() && !skippedDirectories.has(entry.name)) {
-      files.push(...await listScriptFiles(worktreeRoot, path));
+      files.push(...listScriptFiles(worktreeRoot, path));
     } else if (entry.isFile() && scriptFile.test(entry.name)) {
       files.push(path);
     }
@@ -101,15 +101,15 @@ function penalized(count: number): number {
 export async function auditRepoHygiene(
   { worktreeRoot, maxFileLines = defaultMaxFileLines }: { readonly worktreeRoot: string; readonly maxFileLines?: number },
 ): Promise<RepoHygieneReport> {
-  const depcruiseConfigPath = await findDepcruiseConfig(worktreeRoot);
-  const files = await listScriptFiles(worktreeRoot);
+  const depcruiseConfigPath = findDepcruiseConfig(worktreeRoot);
+  const files = listScriptFiles(worktreeRoot);
   const sourceFiles = files.filter((file) => !testFile.test(file));
   const oversizedFiles: OversizedFile[] = [];
   let suppressionCount = 0;
   if (sourceFiles.length > 0) {
     const tsCompiler = await loadTypeScript();
     for (const file of sourceFiles) {
-      const source = await readFile(join(worktreeRoot, file), 'utf8');
+      const source = readFileSync(join(worktreeRoot, file), 'utf8');
       const lines = splitLines(source);
       if (lines.length > maxFileLines) oversizedFiles.push({ file, lines: lines.length });
       suppressionCount += countSuppressions(tsCompiler, file, source);
