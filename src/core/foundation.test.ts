@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, type TestContext } from 'node:test';
 import type { ChangedScope, GateFinding, RawCheckOutput } from '../types.js';
 import { appendGateLog, readGateLog } from './audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, writeJsonAtomic } from './cache.js';
-import { computeChangedScope, execGit, gitWorktreeRoot, parseUnifiedDiff } from './git.js';
+import { computeChangedScope, execGit, gitWorktreeRoot, parseUnifiedDiff, tryExecGitSyncInProcess } from './git.js';
 import { acquireLock, listStaleLocks, releaseLock } from './lock.js';
 import { appendOutcomeTrail, readOutcomeTrail, type TrailEntry } from './outcome-trail.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './ratchet.js';
@@ -37,11 +38,48 @@ async function temporaryDirectory(context: TestContext): Promise<string> {
   return directory;
 }
 
+const savedGitEnv: Record<string, string | undefined> = {};
+before(() => {
+  for (const key of ['GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_ATTR_NOSYSTEM']) {
+    savedGitEnv[key] = process.env[key];
+  }
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+  process.env.GIT_ATTR_NOSYSTEM = '1';
+});
+after(() => {
+  for (const [key, value] of Object.entries(savedGitEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
 function fixtureGit(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com',
-    '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', ...args], {
-    cwd, encoding: 'utf8',
-  }).trimEnd();
+  const full = [
+    '-c', 'user.name=Test',
+    '-c', 'user.email=test@example.com',
+    '-c', 'commit.gpgSign=false',
+    '-c', 'core.hooksPath=/dev/null',
+    ...args,
+  ];
+  const fast = tryExecGitSyncInProcess(cwd, full);
+  if (fast === undefined) {
+    throw new Error(`Unexpected external git call in pure foundation test: git ${args.join(' ')}`);
+  }
+  return fast.trimEnd();
+}
+
+function findDeadPid(): number {
+  for (let candidate = 999_999; candidate > 10_000; candidate -= 73) {
+    try {
+      process.kill(candidate, 0);
+    } catch (err) {
+      if (err instanceof Error && 'code' in err && err.code === 'ESRCH') {
+        return candidate;
+      }
+    }
+  }
+  throw new Error('Could not find an unused PID');
 }
 
 test('round-trips outcome trail run IDs and files and rejects invalid metadata', async (t) => {
@@ -156,6 +194,7 @@ test('includes every line when a staged deletion is recreated untracked', async 
   await writeFile(join(repo, 'new.ts'), 'unterminated');
   await writeFile(join(repo, 'empty.ts'), '');
   await writeFile(join(repo, 'binary.dat'), Buffer.from([0, 10, 42]));
+  await mkdir(join(repo, '.git', 'info'), { recursive: true });
   await writeFile(join(repo, '.git', 'info', 'exclude'), 'ignored.ts\n');
   await writeFile(join(repo, 'ignored.ts'), 'ignored\n');
 
@@ -243,11 +282,9 @@ test('permits only one live lock owner and releases its own lock', async (contex
 test('reclaims a dead process lock when contenders race', async (context) => {
   const lockDir = join(await temporaryDirectory(context), 'locks');
   assert.deepEqual(await listStaleLocks(lockDir), []);
-  execFileSync(process.execPath, [
-    '--input-type=module', '-e',
-    'const { acquireLock } = await import(process.argv[1]); await acquireLock(process.argv[2], "gate");',
-    new URL('./lock.js', import.meta.url).href, lockDir,
-  ]);
+  const staleGateLock = join(lockDir, 'gate.lock');
+  mkdirSync(staleGateLock, { recursive: true, mode: 0o700 });
+  writeFileSync(join(staleGateLock, `${findDeadPid()}-${randomUUID()}.pid`), '');
   const live = await acquireLock(lockDir, 'other');
   assert.deepEqual(await listStaleLocks(lockDir), [join(lockDir, 'gate.lock')]);
 

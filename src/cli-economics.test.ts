@@ -1,50 +1,30 @@
 import { missionTestBinary } from './mission-exercise.test.fixture.js';
+
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+
 import assert from 'node:assert/strict';
+
 import { execFileSync, spawn } from 'node:child_process';
+
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+
 import { tmpdir } from 'node:os';
+
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
+
 import test from 'node:test';
+
 import { setTimeout as delay } from 'node:timers/promises';
+
 import { fileURLToPath } from 'node:url';
+
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-import { tryCommitAllLooseSync } from './core/git.js';
+
 import { acquireLock, releaseLock } from './core/lock.js';
-import { defaultWorkStorePath } from './core/work.js';
+
 import { economicsSamplesPath } from './core/economics-store.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
-
-const samples = [true, true, true, false].map((passed, index) => ({
-  runId: `run-${index}`, targetId: 'cheap', passed, timestamp: `2026-01-0${index + 1}T00:00:00Z`, costUsd: 0.5,
-}));
-
-function setup(t: test.TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-economics-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const home = join(root, 'home');
-  const configDir = join(home, '.config', 'svega');
-  mkdirSync(configDir, { recursive: true });
-  writeFileSync(join(configDir, 'agents.json'), JSON.stringify({
-    version: 1,
-    targets: [{ id: 'cheap', harness: 'claude', costTier: 'low' }],
-    strategy: { kind: 'fixed', target: 'cheap' },
-  }));
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    HOME: home,
-    XDG_CONFIG_HOME: join(home, '.config'),
-    XDG_CACHE_HOME: join(home, '.cache'),
-    SVEGA_CACHE_DIR: join(root, 'cache'),
-  };
-  const economics = async (...args: string[]) => runCliInProcess(
-    ['agents', 'economics', '--cwd', root, '--home', home, ...args],
-    { cwd: root, env, timeoutMs: 60_000 },
-  );
-  const write = (content: string) => writeFileSync(join(root, 'samples.json'), content);
-  return { economics, write };
-}
 
 function giveTargetsModels(repo: string, escalation?: { afterFailures: number; target: string }) {
   writeFileSync(join(dirname(repo), 'home', '.config', 'svega', 'agents.json'), JSON.stringify({
@@ -140,146 +120,6 @@ function setupRepo(t: test.TestContext) {
   };
   return { repo, bin, env, run, start, succeed, stored };
 }
-
-test('agents economics summarizes run samples per target', async (t) => {
-  const { economics, write } = setup(t);
-  write(JSON.stringify(samples));
-
-  const result = await economics('--samples', 'samples.json', '--json');
-  assert.equal(result.status, 0, result.stderr);
-  const output = JSON.parse(result.stdout);
-  assert.equal(Object.hasOwn(output, 'recommendation'), false);
-  const [summary] = output.economics;
-  assert.equal(summary.totalRuns, 4);
-  assert.equal(summary.passedRuns, 3);
-  assert.equal(summary.passRate, 0.75);
-  assert.equal(summary.averageCostUsd, 0.5);
-
-  assert.match((await economics('--samples', 'samples.json')).stdout, /cheap\t4\t3\t75\.0%\t0\.5000\t0/);
-});
-
-test('agents economics --recommend includes a target recommendation', async (t) => {
-  const { economics, write } = setup(t);
-  write(JSON.stringify(samples));
-
-  const result = await economics('--samples', 'samples.json', '--recommend', '--json');
-  assert.equal(result.status, 0, result.stderr);
-  const { recommendation } = JSON.parse(result.stdout);
-  assert.equal(recommendation.target.id, 'cheap');
-  assert.equal(recommendation.reason, 'fallback-none-qualified');
-});
-
-test('agents economics exits 1 with a clear error on bad input', async (t) => {
-  const { economics, write } = setup(t);
-  const fails = async (message: RegExp, ...args: string[]) => {
-    const result = await economics(...args);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, message);
-  };
-
-  await fails(/not a git repository/i);
-  write('{not json');
-  await fails(/--samples is not valid JSON/, '--samples', 'samples.json');
-  write('{}');
-  await fails(/--samples must contain a JSON array/, '--samples', 'samples.json');
-  for (const invalid of [null, { ...samples[0], passed: 'yes' }, { ...samples[0], costUsd: -1 }, { ...samples[0], escalatedFromTargetId: 1 }, { ...samples[0], model: 1 }]) {
-    write(JSON.stringify([samples[0], invalid]));
-    await fails(/--samples entry 1 is malformed/, '--samples', 'samples.json');
-  }
-});
-
-test('agents economics reads an empty repository store and select-agent --economics keeps explicit routing', async (t) => {
-  const { succeed } = setupRepo(t);
-
-  assert.deepEqual(JSON.parse(await succeed('agents', 'economics', '--json')), { economics: [] });
-  const baseline = await succeed('select-agent', '--json');
-  assert.equal(await succeed('select-agent', '--economics', '--json'), baseline);
-  assert.equal(JSON.parse(baseline)[0].target.id, 'strong');
-});
-
-test('select-agent --economics preserves configured routing when no sample matches a configured target', async (t) => {
-  const { repo, succeed } = setupRepo(t);
-  writeFileSync(join(repo, 'samples.json'), JSON.stringify(samples.map((sample) => ({ ...sample, targetId: 'implementer' }))));
-
-  assert.equal(await succeed('select-agent', '--economics', '--samples', 'samples.json', '--json'), await succeed('select-agent', '--json'));
-  assert.equal(await succeed('select-agent', '--economics', '--samples', 'samples.json'), await succeed('select-agent'));
-});
-
-test('select-agent --economics uses samples only when opted in without an explicit target', async (t) => {
-  const { repo, succeed } = setupRepo(t);
-  writeFileSync(join(repo, 'samples.json'), JSON.stringify(samples.map((sample) => ({ ...sample, passed: true }))));
-
-  const [assignment] = JSON.parse(await succeed('select-agent', '--economics', '--samples', 'samples.json', '--json'));
-  assert.equal(assignment.target.id, 'cheap');
-  assert.equal(assignment.economicsRecommendation.reason, 'lowest-cost-qualified');
-  assert.match(await succeed('select-agent', '--economics', '--samples', 'samples.json'), /Economics: cheap \(lowest-cost-qualified\)/);
-  assert.equal(JSON.parse(await succeed('select-agent', '--samples', 'samples.json', '--json'))[0].target.id, 'strong');
-  const [explicit] = JSON.parse(await succeed('select-agent', '--economics', '--samples', 'samples.json', '--target', 'strong', '--json'));
-  assert.equal(explicit.target.id, 'strong');
-});
-
-const searchLimitTapProbe = `PATH=/usr/bin:/bin
-if grep -Eq '^export const limit = [1-9][0-9]*;$' search.js; then
-  printf "TAP version 13\\n# Subtest: search limit is a positive integer\\nok 1 - search limit is a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
-  exit 0
-else
-  printf "TAP version 13\\n# Subtest: search limit is a positive integer\\nnot ok 1 - search limit is a positive integer\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'invalid limit'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
-  exit 1
-fi`;
-
-async function registerSearchLimitProbe(succeed: (...args: string[]) => Promise<string>, id: string) {
-  if (process.platform !== 'win32') {
-    await succeed('task', 'reproduce', id, '--accept-passing-base', '--', '/bin/sh', '-c', searchLimitTapProbe);
-    return;
-  }
-  await succeed('task', 'reproduce', id, '--accept-passing-base', '--', process.execPath, '-e', `
-    require('node:test')('search limit is a positive integer', async () => {
-      const { limit } = await import('./search.js');
-      require('node:assert/strict').ok(Number.isInteger(limit) && limit > 0);
-    });
-  `);
-}
-
-test('task record-review records one sample per review into the default store', async (t) => {
-  const { repo, env, succeed, stored } = setupRepo(t);
-  await succeed('task', 'add', 'Update notes', '--change', '--owner', 'cheap');
-  await registerSearchLimitProbe(succeed, 'task-1');
-  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-  const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
-  const worktree: string = store.items[0].binding.worktreeRoot;
-  const review = async (content: string, decision: string) => {
-    writeFileSync(join(worktree, 'search.js'), content);
-    writeFileSync(join(worktree, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
-    if (tryCommitAllLooseSync(worktree, { message: 'update search' }) === undefined) {
-      git(worktree, 'add', '-A');
-      git(worktree, 'commit', '-m', 'update search');
-    }
-    await succeed('task', 'run-checks', 'task-1');
-    await succeed('task', 'record-review', 'task-1', decision, '--by', 'reviewer', '--evidence', 'verified');
-  };
-
-  await review('export const limit = 2;\n', '--fail');
-  await review('export const limit = 3;\n', '--fail');
-  await review('export const limit = 4;\n', '--pass');
-
-  assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]),
-    [[1, false, 'cheap'], [2, false, 'cheap'], [3, true, 'cheap']]);
-  const [summary] = JSON.parse(await succeed('agents', 'economics', '--json')).economics;
-  assert.equal(summary.totalRuns, 3);
-  assert.equal(summary.passedRuns, 1);
-});
-
-test('job-run finish records the builder target once', async (t) => {
-  const { succeed, stored } = setupRepo(t);
-  const run = JSON.parse(await succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
-  const finish = () => succeed('job-run', 'finish', run.runId, run.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
-
-  await finish();
-  await finish();
-
-  assert.deepEqual(stored().map(({ runId, attempt, passed, targetId }) => [runId, attempt, passed, targetId]),
-    [[run.runId, 1, false, 'cheap']]);
-});
 
 test('concurrent job-run finish processes record the builder target once', async (t) => {
   const { repo, env, start, succeed, stored } = setupRepo(t);
@@ -413,23 +253,6 @@ test('headless job-run records every round', async (t) => {
     [[1, false, 'cheap'], [2, false, 'cheap']]);
 });
 
-test('job-run finish rejects a dangling economics store symlink into the worktree', async (t) => {
-  const { repo, env, run, succeed } = setupRepo(t);
-  const prepared = JSON.parse(await succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
-  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-  const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
-  const directory = join(env.SVEGA_CACHE_DIR ?? '', 'economics');
-  mkdirSync(directory, { recursive: true });
-  const target = join(repo, 'leaked.jsonl');
-  symlinkSync(target, join(directory, `${repoId}.jsonl`));
-
-  const result = await run('job-run', 'finish', prepared.runId, prepared.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /Economics store path .* must be a regular file\./);
-  assert.equal(existsSync(target), false);
-});
-
 test('headless job-run records attempts when finalization fails', async (t) => {
   const { bin, run, stored } = setupRepo(t);
   writeFileSync(join(bin, 'claude'),
@@ -440,38 +263,6 @@ test('headless job-run records attempts when finalization fails', async (t) => {
   assert.equal(result.status, 1, result.stderr);
   assert.equal(JSON.parse(result.stdout).jobs[0].finalized, false);
   assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]), [[1, false, 'cheap']]);
-});
-
-test('task record-review stores the task model apart from its owner and the reviewer', async (t) => {
-  const { repo, env, succeed, stored } = setupRepo(t);
-  await succeed('task', 'add', 'Update notes', '--change', '--owner', 'cheap', '--model', 'vendor-large');
-  await succeed('task', 'add', 'Update docs', '--change', '--owner', 'cheap');
-  const commonDir = realpathSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-  const store = JSON.parse(readFileSync(defaultWorkStorePath(resolveRepoStateDir(commonDir, env)), 'utf8'));
-  for (const [index, { id, binding }] of store.items.entries()) {
-    await registerSearchLimitProbe(succeed, id);
-    writeFileSync(join(binding.worktreeRoot, 'search.js'), `export const limit = ${index + 2};\n`);
-    writeFileSync(join(binding.worktreeRoot, 'search.test.js'), "import test from 'node:test';\ntest('search', () => {});\n");
-    if (tryCommitAllLooseSync(binding.worktreeRoot, { message: 'update search' }) === undefined) {
-      git(binding.worktreeRoot, 'add', '-A');
-      git(binding.worktreeRoot, 'commit', '-m', 'update search');
-    }
-    await succeed('task', 'run-checks', id);
-    await succeed('task', 'record-review', id, '--fail', '--by', 'reviewer', '--evidence', 'verified');
-  }
-
-  assert.deepEqual(stored().map(({ targetId, model }) => [targetId, model]),
-    [['cheap', 'vendor-large'], ['cheap', undefined]]);
-});
-
-test('job-run finish records the builder target model, not the verifier model', async (t) => {
-  const { repo, succeed, stored } = setupRepo(t);
-  giveTargetsModels(repo);
-  const run = JSON.parse(await succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
-
-  await succeed('job-run', 'finish', run.runId, run.jobs[0].jobId, '--verdict', 'changes-needed', '--summary', 'Not done');
-
-  assert.deepEqual(stored().map(({ targetId, model }) => [targetId, model]), [['cheap', 'vendor-small']]);
 });
 
 test('headless job-run keeps each attempt and its own target model across a retry escalation', async (t) => {

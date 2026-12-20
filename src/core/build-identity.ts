@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { Dirent } from 'node:fs';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -42,19 +43,32 @@ const requireRegularFile = async (path: string): Promise<void> => {
   if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error(`expected regular file: ${path}`);
 };
 
+const classifyEntry = async (entry: Dirent, fullPath: string): Promise<'dir' | 'file' | 'symlink' | 'other'> => {
+  if (entry.isSymbolicLink()) return 'symlink';
+  if (entry.isDirectory()) return 'dir';
+  if (entry.isFile()) return 'file';
+  if (entry.isSocket() || entry.isFIFO() || entry.isBlockDevice() || entry.isCharacterDevice()) return 'other';
+  const metadata = await lstat(fullPath);
+  if (metadata.isSymbolicLink()) return 'symlink';
+  if (metadata.isDirectory()) return 'dir';
+  if (metadata.isFile()) return 'file';
+  return 'other';
+};
+
 const collectDistModules = async (root: string, directory = ''): Promise<ModuleFile[]> => {
   const absolute = join(root, 'dist', directory);
-  const names = await readdir(absolute);
-  const nested = await Promise.all(names.map(async (name): Promise<ModuleFile[]> => {
+  const entries = await readdir(absolute, { withFileTypes: true });
+  const nested = await Promise.all(entries.map(async (entry): Promise<ModuleFile[]> => {
+    const name = entry.name;
     const relativePath = directory.length === 0 ? name : `${directory}/${name}`;
     const path = join(absolute, name);
-    const metadata = await lstat(path);
-    if (metadata.isSymbolicLink()) throw new Error(`symlinks are not allowed in dist: ${relativePath}`);
-    if (metadata.isDirectory()) {
+    const kind = await classifyEntry(entry, path);
+    if (kind === 'symlink') throw new Error(`symlinks are not allowed in dist: ${relativePath}`);
+    if (kind === 'dir') {
       return collectDistModules(root, relativePath);
     }
     if (
-      metadata.isFile() &&
+      kind === 'file' &&
       /\.(?:js|mjs|cjs)$/.test(name) &&
       !relativePath.split('/').some((component) => /\.test\./i.test(component) || /\.map$/i.test(component))
     ) {

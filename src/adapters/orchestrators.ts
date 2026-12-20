@@ -7,6 +7,7 @@ import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import {
   execGit, gitWorktreeRoot, gitWorktreeRootSync, isSimpleValidBranchName, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess,
   tryIsLooseCommitAncestor, tryListWorktreeRecordsFast, tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit,
+  trySafeDeleteLooseBranchInProcess,
 } from '../core/git.js';
 import { releaseLock } from '../core/lock.js';
 import { ambientEnv } from '../core/signing-env.js';
@@ -347,6 +348,7 @@ export async function removeIsolatedWorktree(
       }
     }
     if (!deleteBranch) return;
+    if (await trySafeDeleteLooseBranchInProcess(repoRoot, branch)) return;
     const refs = await execGit(repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref]);
     if (refs.split('\n').includes(ref)) await execGit(repoRoot, ['branch', '-d', '--', branch]);
   });

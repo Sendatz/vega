@@ -7,7 +7,8 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { stripVTControlCharacters } from 'node:util';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import {
-  execGit, tryDiffLooseRawEntries, tryIsWorktreeCleanAtHead, tryListWorkingChangedFilesFast, tryResolveLooseCommit,
+  execGit, tryDiffLooseRawEntries, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryListWorkingChangedFilesFast,
+  tryResolveLooseCommit,
 } from '../core/git.js';
 import { discoverModelCatalog, isDangerousVerificationArg, matchCoveredPaths } from '../core/model-catalog.js';
 import type {
@@ -587,10 +588,13 @@ async function evaluateModelDrift(
   }
   const sha = entry.syncedCommitSha;
   const covered = [...new Set(entry.coveredFiles.map((file) => relative(root, resolve(root, file)).split(sep).join('/')))].sort();
-  const verified = /^[a-f0-9]{4,64}$/i.test(sha)
-    ? await execGit(root, ['rev-parse', '--verify', '--end-of-options', `${sha}^{commit}`])
-      .then((resolved) => resolved.trim(), () => undefined)
-    : undefined;
+  const fastVerified = /^[a-f0-9]{4,64}$/i.test(sha)
+    ? await tryResolveLooseCommit(root, sha.toLowerCase())
+    : null;
+  const verified = fastVerified !== undefined
+    ? (fastVerified ?? undefined)
+    : await execGit(root, ['rev-parse', '--verify', '--end-of-options', `${sha}^{commit}`])
+      .then((resolved) => resolved.trim(), () => undefined);
   if (verified === undefined) {
     return {
       driftStatus: 'unverifiable',
@@ -598,8 +602,14 @@ async function evaluateModelDrift(
       detail: `Could not verify synced commit ${sha}.`,
     };
   }
-  const isAncestor = await execGit(root, ['merge-base', '--is-ancestor', verified, 'HEAD'])
-    .then(() => true, () => false);
+  const headSha = await tryResolveLooseCommit(root, 'HEAD');
+  const fastAncestor = typeof headSha === 'string'
+    ? await tryIsLooseCommitAncestor(root, verified, headSha)
+    : undefined;
+  const isAncestor = fastAncestor !== undefined
+    ? fastAncestor
+    : await execGit(root, ['merge-base', '--is-ancestor', verified, 'HEAD'])
+      .then(() => true, () => false);
   if (!isAncestor) {
     return {
       driftStatus: 'unverifiable',
@@ -607,7 +617,6 @@ async function evaluateModelDrift(
       detail: `Synced commit ${sha} is not an ancestor of HEAD.`,
     };
   }
-  const headSha = await tryResolveLooseCommit(root, 'HEAD');
   const fastCommitted = typeof headSha === 'string'
     ? await tryDiffLooseRawEntries(root, verified, headSha)
     : undefined;
