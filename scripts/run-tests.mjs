@@ -4,6 +4,11 @@ import { glob, stat } from 'node:fs/promises';
 import { homedir, availableParallelism, loadavg, setPriority } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  BASELINE_UNIT_METRICS, effectiveUnitMetricCeiling, parseTestBudgetBaseline,
+} from '../dist/core/test-budget-baseline.js';
+import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.js';
+import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 
 const phase5File = 'dist/phase5-mutants.test.js';
 const unsplitFiles = new Set([
@@ -385,22 +390,26 @@ function ensureShardFilterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const filterPath = join(dir, 'lpt-shard-filter-v3.mjs');
+  const filterPath = join(dir, 'lpt-shard-filter-v4.mjs');
   const source = [
     'import { AsyncLocalStorage } from "node:async_hooks";',
     'import * as childProcess from "node:child_process";',
     'import * as dgram from "node:dgram";',
     'import * as dns from "node:dns";',
+    'import * as fs from "node:fs";',
+    'import * as fsp from "node:fs/promises";',
     'import * as http from "node:http";',
     'import * as https from "node:https";',
     'import * as nodeModule from "node:module";',
     'import * as net from "node:net";',
-    'import { relative } from "node:path";',
+    'import { relative, resolve } from "node:path";',
     'import * as timers from "node:timers";',
     'import * as timersPromises from "node:timers/promises";',
-    'import { fileURLToPath } from "node:url";',
+    'import { fileURLToPath, pathToFileURL } from "node:url";',
     'import { promisify } from "node:util";',
     'import * as workerThreads from "node:worker_threads";',
+    '',
+    buildSharedObserverRuntimeSource(),
     '',
     'const compileCacheDir = process.env.SVEGA_WORKER_COMPILE_CACHE;',
     'const workerRoot = process.env.SVEGA_WORKER_ROOT || process.cwd();',
@@ -437,7 +446,7 @@ function ensureShardFilterFile() {
     'function ensureEntry(unit) {',
     '  let rec = effectsByUnit.get(unit);',
     '  if (!rec) {',
-    '    rec = { spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {} };',
+    '    rec = { spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, fsOps: 0, fixtureBytes: 0, first: {} };',
     '    effectsByUnit.set(unit, rec);',
     '  }',
     '  return rec;',
@@ -493,40 +502,67 @@ function ensureShardFilterFile() {
     '  }',
     '}',
     '',
-    'const customPromisify = promisify.custom;',
+    'const reqBuiltin = nodeModule.createRequire(import.meta.url);',
+    'const fsMut = reqBuiltin("node:fs");',
+    'const fspMut = reqBuiltin("node:fs/promises");',
+    'const rawStatSync = fsMut.statSync;',
+    'installFsObserver({',
+    '  fsMut,',
+    '  fspMut,',
+    '  rawStatSync,',
+    '  preloadMarker: "lpt-shard-filter-",',
+    '  rootDir: workerRoot,',
+    '  onFsCharge(metric, amount, detail, caller) {',
+    '    if (!(amount > 0)) return;',
+    '    let unit = unitStore.getStore();',
+    '    if (!unit) {',
+    '      if (targetSet.has(caller.relPath)) {',
+    '        unit = caller.relPath;',
+    '      } else {',
+    '        try {',
+    '          const mapped = urlToRootUnit.get(pathToFileURL(resolve(workerRoot, caller.relPath)).href);',
+    '          if (mapped && targetSet.has(mapped)) unit = mapped;',
+    '        } catch {}',
+    '        if (!unit) unit = loadingUnit;',
+    '      }',
+    '    }',
+    '    if (!unit || !targetSet.has(unit)) return;',
+    '    const rec = ensureEntry(unit);',
+    '    rec[metric] = (rec[metric] || 0) + amount;',
+    '    if (!rec.first[metric]) {',
+    '      rec.first[metric] = `${detail} at ${caller.callerLocation}`;',
+    '    }',
+    '  },',
+    '});',
+    '',
     'let inSpawn = false;',
-    'const wrapSpawn = (orig, label) => {',
-    '  const fn = function(...args) {',
-    '    if (inSpawn) return orig.apply(this, args);',
+    'const wrapSpawn = (orig, label) => cloneBuiltinCallable(',
+    '  orig,',
+    '  label,',
+    '  function(target, args) {',
+    '    if (inSpawn) return Reflect.apply(target, this, args);',
     '    inSpawn = true;',
     '    try {',
     '      const cmd = typeof args[0] === "string" ? args[0] : label;',
     '      recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 48)}`);',
-    '      return orig.apply(this, args);',
+    '      return Reflect.apply(target, this, args);',
     '    } finally {',
     '      inSpawn = false;',
     '    }',
-    '  };',
-    '  if (orig && typeof orig[customPromisify] === "function") {',
-    '    const origCustom = orig[customPromisify];',
-    '    Object.defineProperty(fn, customPromisify, {',
-    '      configurable: true,',
-    '      value: function(...args) {',
-    '        if (inSpawn) return origCustom.apply(this, args);',
-    '        inSpawn = true;',
-    '        try {',
-    '          const cmd = typeof args[0] === "string" ? args[0] : label;',
-    '          recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 48)}`);',
-    '          return origCustom.apply(this, args);',
-    '        } finally {',
-    '          inSpawn = false;',
-    '        }',
-    '      },',
-    '    });',
-    '  }',
-    '  return fn;',
-    '};',
-    'const cpMut = nodeModule.createRequire(import.meta.url)("node:child_process");',
+    '  },',
+    '  (origCustom) => function(...cArgs) {',
+    '    if (inSpawn) return Reflect.apply(origCustom, this, cArgs);',
+    '    inSpawn = true;',
+    '    try {',
+    '      const cmd = typeof cArgs[0] === "string" ? cArgs[0] : label;',
+    '      recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 48)}`);',
+    '      return Reflect.apply(origCustom, this, cArgs);',
+    '    } finally {',
+    '      inSpawn = false;',
+    '    }',
+    '  },',
+    ');',
+    'const cpMut = reqBuiltin("node:child_process");',
     'cpMut.spawn = wrapSpawn(cpMut.spawn, "spawn");',
     'cpMut.spawnSync = wrapSpawn(cpMut.spawnSync, "spawnSync");',
     'cpMut.exec = wrapSpawn(cpMut.exec, "exec");',
@@ -535,7 +571,7 @@ function ensureShardFilterFile() {
     'cpMut.execFileSync = wrapSpawn(cpMut.execFileSync, "execFileSync");',
     'cpMut.fork = wrapSpawn(cpMut.fork, "fork");',
     '',
-    'const wtMut = nodeModule.createRequire(import.meta.url)("node:worker_threads");',
+    'const wtMut = reqBuiltin("node:worker_threads");',
     'const OrigWorker = wtMut.Worker;',
     'class BudgetedWorker extends OrigWorker {',
     '  constructor(filename, options) {',
@@ -558,45 +594,32 @@ function ensureShardFilterFile() {
     '    inTimer = false;',
     '  }',
     '};',
-    'const tmMut = nodeModule.createRequire(import.meta.url)("node:timers");',
-    'const origSetTimeout = globalThis.setTimeout;',
-    'const origSetInterval = globalThis.setInterval;',
-    'const wrappedSetTimeout = function(fn, delay, ...rest) {',
-    '  chargeTimer("setTimeout", delay);',
-    '  return origSetTimeout.call(this, fn, delay, ...rest);',
-    '};',
-    'Object.assign(wrappedSetTimeout, origSetTimeout);',
-    'if (origSetTimeout && typeof origSetTimeout[customPromisify] === "function") {',
-    '  const origCustomTimeout = origSetTimeout[customPromisify];',
-    '  Object.defineProperty(wrappedSetTimeout, customPromisify, {',
-    '    configurable: true,',
-    '    value: function(delay, ...rest) {',
-    '      chargeTimer("promisify(setTimeout)", delay);',
-    '      return origCustomTimeout.call(this, delay, ...rest);',
-    '    },',
-    '  });',
-    '}',
-    'const wrappedSetInterval = function(fn, delay, ...rest) {',
-    '  chargeTimer("setInterval", delay);',
-    '  return origSetInterval.call(this, fn, delay, ...rest);',
-    '};',
-    'Object.assign(wrappedSetInterval, origSetInterval);',
+    'const tmMut = reqBuiltin("node:timers");',
+    'const wrappedSetTimeout = cloneBuiltinCallable(',
+    '  globalThis.setTimeout,',
+    '  "setTimeout",',
+    '  function(target, args) { chargeTimer("setTimeout", args[1]); return Reflect.apply(target, this, args); },',
+    '  (origCustom) => function(...cArgs) { chargeTimer("promisify(setTimeout)", cArgs[0]); return Reflect.apply(origCustom, this, cArgs); },',
+    ');',
+    'const wrappedSetInterval = cloneBuiltinCallable(',
+    '  globalThis.setInterval,',
+    '  "setInterval",',
+    '  function(target, args) { chargeTimer("setInterval", args[1]); return Reflect.apply(target, this, args); },',
+    ');',
     'globalThis.setTimeout = wrappedSetTimeout;',
     'globalThis.setInterval = wrappedSetInterval;',
     'tmMut.setTimeout = wrappedSetTimeout;',
     'tmMut.setInterval = wrappedSetInterval;',
     '',
-    'const tmpMut = nodeModule.createRequire(import.meta.url)("node:timers/promises");',
-    'const origPSetTimeout = tmpMut.setTimeout;',
-    'const origPSetInterval = tmpMut.setInterval;',
-    'tmpMut.setTimeout = function(delay, ...rest) {',
-    '  chargeTimer("timers/promises.setTimeout", delay);',
-    '  return origPSetTimeout.call(this, delay, ...rest);',
-    '};',
-    'tmpMut.setInterval = function(delay, ...rest) {',
-    '  chargeTimer("timers/promises.setInterval", delay);',
-    '  return origPSetInterval.call(this, delay, ...rest);',
-    '};',
+    'const tmpMut = reqBuiltin("node:timers/promises");',
+    'tmpMut.setTimeout = cloneBuiltinCallable(tmpMut.setTimeout, "setTimeout", function(target, args) {',
+    '  chargeTimer("timers/promises.setTimeout", args[0]);',
+    '  return Reflect.apply(target, this, args);',
+    '});',
+    'tmpMut.setInterval = cloneBuiltinCallable(tmpMut.setInterval, "setInterval", function(target, args) {',
+    '  chargeTimer("timers/promises.setInterval", args[0]);',
+    '  return Reflect.apply(target, this, args);',
+    '});',
     'if (tmpMut.scheduler && typeof tmpMut.scheduler.wait === "function") {',
     '  const origWait = tmpMut.scheduler.wait.bind(tmpMut.scheduler);',
     '  tmpMut.scheduler.wait = function(delay, ...rest) {',
@@ -628,27 +651,21 @@ function ensureShardFilterFile() {
     '  inNet = true;',
     '  try { recordEffect("networkAttempts", 1, label); } finally { inNet = false; }',
     '};',
-    'const netMut = nodeModule.createRequire(import.meta.url)("node:net");',
+    'const netMut = reqBuiltin("node:net");',
     'const origSocketConnect = netMut.Socket.prototype.connect;',
     'netMut.Socket.prototype.connect = function(...args) { chargeNet("net.Socket.connect"); return origSocketConnect.apply(this, args); };',
-    'const httpMut = nodeModule.createRequire(import.meta.url)("node:http");',
-    'const origHttpReq = httpMut.request;',
-    'httpMut.request = function(...args) { chargeNet("http.request"); return origHttpReq.apply(this, args); };',
-    'const httpsMut = nodeModule.createRequire(import.meta.url)("node:https");',
-    'const origHttpsReq = httpsMut.request;',
-    'httpsMut.request = function(...args) { chargeNet("https.request"); return origHttpsReq.apply(this, args); };',
-    'const dnsMut = nodeModule.createRequire(import.meta.url)("node:dns");',
-    'const origLookup = dnsMut.lookup;',
-    'const wrappedLookup = function(...args) { chargeNet("dns.lookup"); return origLookup.apply(this, args); };',
-    'if (origLookup && typeof origLookup[customPromisify] === "function") {',
-    '  const origCustomLookup = origLookup[customPromisify];',
-    '  Object.defineProperty(wrappedLookup, customPromisify, {',
-    '    configurable: true,',
-    '    value: function(...args) { chargeNet("dns.lookup"); return origCustomLookup.apply(this, args); },',
-    '  });',
-    '}',
-    'dnsMut.lookup = wrappedLookup;',
-    'const dgramMut = nodeModule.createRequire(import.meta.url)("node:dgram");',
+    'const httpMut = reqBuiltin("node:http");',
+    'httpMut.request = cloneBuiltinCallable(httpMut.request, "request", function(target, args) { chargeNet("http.request"); return Reflect.apply(target, this, args); });',
+    'const httpsMut = reqBuiltin("node:https");',
+    'httpsMut.request = cloneBuiltinCallable(httpsMut.request, "request", function(target, args) { chargeNet("https.request"); return Reflect.apply(target, this, args); });',
+    'const dnsMut = reqBuiltin("node:dns");',
+    'dnsMut.lookup = cloneBuiltinCallable(',
+    '  dnsMut.lookup,',
+    '  "lookup",',
+    '  function(target, args) { chargeNet("dns.lookup"); return Reflect.apply(target, this, args); },',
+    '  (origCustom) => function(...cArgs) { chargeNet("dns.lookup"); return Reflect.apply(origCustom, this, cArgs); },',
+    ');',
+    'const dgramMut = reqBuiltin("node:dgram");',
     'const origDgramSend = dgramMut.Socket.prototype.send;',
     'dgramMut.Socket.prototype.send = function(...args) { chargeNet("dgram.send"); return origDgramSend.apply(this, args); };',
     'if (typeof globalThis.fetch === "function") {',
@@ -660,7 +677,7 @@ function ensureShardFilterFile() {
     '  };',
     '}',
     'nodeModule.syncBuiltinESMExports();',
-    'void childProcess; void dgram; void dns; void http; void https; void net; void timers; void timersPromises; void workerThreads;',
+    'void childProcess; void dgram; void dns; void fs; void fsp; void http; void https; void net; void timers; void timersPromises; void workerThreads;',
     '',
     'nodeModule.registerHooks({',
     '  resolve(specifier, context, nextResolve) {',
@@ -936,10 +953,20 @@ for (let i = 0; i < results.length; i++) {
     for (const [distRel, eff] of parsed.effects ?? []) {
       let agg = observedEffects.get(distRel);
       if (agg === undefined) {
-        agg = { spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {} };
+        agg = {
+          spawnAttempts: 0,
+          workerStarts: 0,
+          realTimerRequests: 0,
+          requestedDelayMs: 0,
+          blockingWaits: 0,
+          networkAttempts: 0,
+          fsOps: 0,
+          fixtureBytes: 0,
+          first: {},
+        };
         observedEffects.set(distRel, agg);
       }
-      for (const k of ['spawnAttempts', 'workerStarts', 'realTimerRequests', 'requestedDelayMs', 'blockingWaits', 'networkAttempts']) {
+      for (const k of ['spawnAttempts', 'workerStarts', 'realTimerRequests', 'requestedDelayMs', 'blockingWaits', 'networkAttempts', 'fsOps', 'fixtureBytes']) {
         agg[k] += eff[k] ?? 0;
         if (!agg.first[k] && eff.first?.[k]) agg.first[k] = eff.first[k];
       }
@@ -961,80 +988,138 @@ for (let i = 0; i < results.length; i++) {
   }
 }
 
+const primaryBaselinePath = join(process.cwd(), 'scripts', 'test-budget-baseline.json');
+const rootBaselinePath = join(process.cwd(), '.svega-test-budget.json');
+const baselinePath = existsSync(primaryBaselinePath)
+  ? primaryBaselinePath
+  : (existsSync(rootBaselinePath) ? rootBaselinePath : undefined);
+
+const needFootprints = Boolean(process.env.SVEGA_MEASURE_BUDGET_PATH) || baselinePath !== undefined;
+const moduleFootprints = needFootprints
+  ? computeTestModuleFootprints({
+      worktreeRoot: process.cwd(),
+      units: targetFiles.map((distRel) => ({ unitPath: mapDistToSourceUnit(distRel), runnablePath: distRel })),
+    })
+  : new Map();
+
 if (process.env.SVEGA_MEASURE_BUDGET_PATH) {
   const dump = {};
   for (const distRel of [...targetFiles].sort()) {
     const unitPath = mapDistToSourceUnit(distRel);
     const sourceBytes = existsSync(unitPath) ? readFileSync(unitPath).byteLength : 0;
     const cases = observedCases.get(distRel) ?? 0;
+    const moduleBytes = moduleFootprints.get(unitPath)?.moduleBytes ?? 0;
     const eff = observedEffects.get(distRel) ?? {
-      spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {},
+      spawnAttempts: 0,
+      workerStarts: 0,
+      realTimerRequests: 0,
+      requestedDelayMs: 0,
+      blockingWaits: 0,
+      networkAttempts: 0,
+      fsOps: 0,
+      fixtureBytes: 0,
+      first: {},
     };
-    dump[unitPath] = { cases, sourceBytes, ...eff };
+    dump[unitPath] = { cases, sourceBytes, moduleBytes, ...eff };
   }
   mkdirSync(dirname(process.env.SVEGA_MEASURE_BUDGET_PATH), { recursive: true });
   writeFileSync(process.env.SVEGA_MEASURE_BUDGET_PATH, JSON.stringify(dump, null, 2) + '\n');
 }
 
+const metricHints = {
+  cases: 'Split independent scenarios into focused pure unit test files or use parameterized table inputs.',
+  sourceBytes: 'Keep test units small and focused; avoid growing legacy integration test files.',
+  moduleBytes: 'Import narrow leaf/core modules instead of pulling heavyweight compiler or CLI bundles into unit tests.',
+  fsOps: 'Use small in-memory fixtures or shared read-only templates instead of high-churn filesystem loops.',
+  fixtureBytes: 'Keep fixture reads and writes compact instead of writing multi-megabyte temporary payloads.',
+  spawnAttempts: 'Call the in-process entrypoint or inject an in-memory command port instead of spawning child processes.',
+  workerStarts: 'Run unit logic directly in-process instead of starting worker_threads.',
+  realTimerRequests: 'Use t.mock.timers or deterministic promise coordination instead of real wall-clock timers.',
+  requestedDelayMs: 'Use t.mock.timers or virtual clocks instead of real wall-clock timer delays.',
+  blockingWaits: 'Replace Atomics.wait / blocking waits with deterministic in-memory synchronization.',
+  networkAttempts: 'Inject an in-memory transport fake instead of opening real network sockets.',
+};
+
 const budgetViolations = [];
-const baselinePath = join(process.cwd(), 'scripts', 'test-budget-baseline.json');
-if (existsSync(baselinePath) && !hasWorkerError && totalFail === 0) {
-  const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
-  const defaultUnit = baseline.newUnitDefaults ?? {
-    maxCases: 64,
-    maxSourceBytes: 131072,
-  };
-  const legacyUnits = baseline.legacyUnits ?? {};
-  const effectRules = [
-    { metric: 'spawnAttempts', flag: 'spawn', hint: 'Call the in-process entrypoint or inject an in-memory command port instead of spawning child processes.' },
-    { metric: 'workerStarts', flag: 'worker', hint: 'Run unit logic directly in-process instead of starting worker_threads.' },
-    { metric: 'realTimerRequests', flag: 'timer', hint: 'Use t.mock.timers or deterministic promise coordination instead of real wall-clock timers.' },
-    { metric: 'blockingWaits', flag: 'wait', hint: 'Replace Atomics.wait / blocking waits with deterministic in-memory synchronization.' },
-    { metric: 'networkAttempts', flag: 'network', hint: 'Inject an in-memory transport fake instead of opening real network sockets.' },
-  ];
-
-  for (const distRel of targetFiles) {
-    const unitPath = mapDistToSourceUnit(distRel);
-    const sourceBytes = existsSync(unitPath) ? readFileSync(unitPath).byteLength : 0;
-    const cases = observedCases.get(distRel) ?? 0;
-    const eff = observedEffects.get(distRel) ?? {
-      spawnAttempts: 0, workerStarts: 0, realTimerRequests: 0, requestedDelayMs: 0, blockingWaits: 0, networkAttempts: 0, first: {},
-    };
-    const legacy = Object.hasOwn(legacyUnits, unitPath) ? legacyUnits[unitPath] : undefined;
-    const maxCases = legacy?.maxCases ?? defaultUnit.maxCases ?? 64;
-    const maxSourceBytes = legacy?.maxSourceBytes ?? defaultUnit.maxSourceBytes ?? 131072;
-    const allowedEffects = new Set(legacy?.allowedEffects ?? []);
-
-    if (cases > maxCases) {
-      budgetViolations.push({
-        unitPath,
-        rule: 'test-budget/cases',
-        message: legacy
-          ? `exceeded ratcheted legacy cases ceiling: observed ${cases}, allowed ${maxCases}`
-          : `exceeded new-unit cases budget: observed ${cases}, allowed ${maxCases}`,
-        hint: 'Split independent scenarios into focused pure unit test files or use parameterized table inputs.',
-      });
-    }
-    if (sourceBytes > maxSourceBytes) {
-      budgetViolations.push({
-        unitPath,
-        rule: 'test-budget/sourceBytes',
-        message: legacy
-          ? `exceeded ratcheted legacy sourceBytes ceiling: observed ${sourceBytes}, allowed ${maxSourceBytes}`
-          : `exceeded new-unit sourceBytes budget: observed ${sourceBytes}, allowed ${maxSourceBytes}`,
-        hint: 'Keep test units small and focused; avoid growing legacy integration test files.',
-      });
-    }
-    for (const rule of effectRules) {
-      const val = eff[rule.metric] ?? 0;
-      if (val > 0 && !allowedEffects.has(rule.flag)) {
-        const firstDetail = eff.first?.[rule.metric] ? ` (first: ${eff.first[rule.metric]})` : '';
+if (baselinePath !== undefined && !hasWorkerError && totalFail === 0) {
+  if (existsSync(primaryBaselinePath) && existsSync(rootBaselinePath)) {
+    budgetViolations.push({
+      unitPath: '.svega-test-budget.json',
+      rule: 'test-budget/baseline-schema',
+      message: 'ambiguous test-budget baseline: both .svega-test-budget.json and scripts/test-budget-baseline.json exist',
+      hint: 'Keep a single canonical test-budget baseline file per repository.',
+    });
+  } else {
+    const parsedBaseline = parseTestBudgetBaseline(readFileSync(baselinePath, 'utf8'));
+    if (!parsedBaseline.ok) {
+      for (const err of parsedBaseline.errors) {
         budgetViolations.push({
-          unitPath,
-          rule: `test-budget/${rule.metric}`,
-          message: `${legacy ? 'introduced forbidden' : 'exceeded new-unit'} ${rule.metric} budget: observed ${val}, allowed 0${firstDetail}`,
-          hint: rule.hint,
+          unitPath: relative(process.cwd(), baselinePath).split(sep).join('/'),
+          rule: 'test-budget/baseline-schema',
+          message: err,
+          hint: 'Fix the test-budget baseline schema without loosening ratcheted ceilings.',
         });
+      }
+    } else {
+      const normalizedBaseline = parsedBaseline.baseline;
+      for (const distRel of targetFiles) {
+        const unitPath = mapDistToSourceUnit(distRel);
+        const sourceBytes = existsSync(unitPath) ? readFileSync(unitPath).byteLength : 0;
+        const cases = observedCases.get(distRel) ?? 0;
+        const footprint = moduleFootprints.get(unitPath);
+        const eff = observedEffects.get(distRel) ?? {
+          spawnAttempts: 0,
+          workerStarts: 0,
+          realTimerRequests: 0,
+          requestedDelayMs: 0,
+          blockingWaits: 0,
+          networkAttempts: 0,
+          fsOps: 0,
+          fixtureBytes: 0,
+          first: {},
+        };
+        const isLegacy = Object.hasOwn(normalizedBaseline.legacyUnits, unitPath);
+        const observedMap = {
+          cases,
+          sourceBytes,
+          moduleBytes: footprint?.moduleBytes ?? 0,
+          fsOps: eff.fsOps ?? 0,
+          fixtureBytes: eff.fixtureBytes ?? 0,
+          spawnAttempts: eff.spawnAttempts ?? 0,
+          workerStarts: eff.workerStarts ?? 0,
+          realTimerRequests: eff.realTimerRequests ?? 0,
+          requestedDelayMs: eff.requestedDelayMs ?? 0,
+          blockingWaits: eff.blockingWaits ?? 0,
+          networkAttempts: eff.networkAttempts ?? 0,
+        };
+
+        for (const metric of BASELINE_UNIT_METRICS) {
+          const cap = effectiveUnitMetricCeiling(normalizedBaseline, unitPath, metric);
+          if (cap === 'unbounded') continue;
+          if (metric === 'moduleBytes' && footprint && footprint.unresolvedSpecifiers.length > 0) {
+            budgetViolations.push({
+              unitPath,
+              rule: 'test-budget/moduleBytes',
+              message: `unresolved literal module specifiers prevent deterministic moduleBytes certification: ${footprint.unresolvedSpecifiers.slice(0, 3).join(', ')}`,
+              hint: metricHints.moduleBytes,
+            });
+            continue;
+          }
+          const val = observedMap[metric] ?? 0;
+          if (val > cap) {
+            const firstDetail = eff.first?.[metric] ? ` (first: ${eff.first[metric]})` : '';
+            budgetViolations.push({
+              unitPath,
+              rule: `test-budget/${metric}`,
+              message: isLegacy
+                ? (cap === 0
+                    ? `introduced forbidden ${metric} budget: observed ${val}, allowed 0${firstDetail}`
+                    : `exceeded ratcheted legacy ${metric} ceiling: observed ${val}, allowed ${cap}${firstDetail}`)
+                : `exceeded new-unit ${metric} budget: observed ${val}, allowed ${cap}${firstDetail}`,
+              hint: metricHints[metric] ?? 'Stay within the deterministic unit test budget.',
+            });
+          }
+        }
       }
     }
   }

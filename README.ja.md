@@ -402,6 +402,16 @@ CI の設定、マージキュー、保留の範囲については [Verified Cha
 
 ---
 
+## 決定論的テストバジェット（`testBudget`）
+
+実行環境によって揺れる実時間（wall-clock）の合否閾値を使わずに、大量の小規模 PR マージでテストが徐々に重くなるのを防ぐため、ルールセットまたは `.svega.json` の `testBudget`（および `.svega-test-budget.json` または `scripts/test-budget-baseline.json` の単調ラチェットベースライン）でテスト単位の計算資源・副作用を制限できます。
+
+- **純粋ユニットテストの副作用ゼロ強制:** 新規および純粋ユニットテストは既定で `cases <= 64`（`strict` は `32`）、`sourceBytes <= 128 KiB`（`strict` は `64 KiB`）、リテラル実行時依存閉包 `moduleBytes <= 12 MiB`（`strict` は `8 MiB`）、および `spawnAttempts`・`workerStarts`・`realTimerRequests`・`requestedDelayMs`・`blockingWaits`・`networkAttempts` がすべて `0` に制限されます。さらに `fsOps` と `fixtureBytes` により、Node 内部ローダーや V8 コンパイルキャッシュを除外した直接の `node:fs` / `node:fs/promises` / `FileHandle` 呼び出し回数と読み書きバイト数の上限を設定できます。
+- **既存レガシーテストの単調ラチェット:** `schemaVersion: 2` ベースラインに登録された既存テストは上限の引き下げまたは純粋テストへの卒業のみが許可され、ベースコミット比での新規レガシー登録・個別上限の引き上げ・許可副作用の追加は `svega check`・`detectGateLoosening`・候補検証でブロックされます。
+- **計測境界と非対応領域の明示:** `moduleBytes` は TypeScript の `import type` / `export type` を除いた静的リテラル依存グラフ（`literal-import-closure-v1`）を計測し、未解決・クエリ付き・ワークツリー外参照は `partial`（`incomplete`）として扱います。アーキテクチャ間で決定論的に保証できない汎用 V8 命令数（`fuel`）は偽の `0` を返さず `unsupported`（要求時は `incomplete`）とし、無限ループ等のハングはプロセス監視タイムアウトで `incomplete` として分離します。
+
+---
+
 ## コマンド一覧
 
 `svega --help` は主要 7 コマンドを表示します。全コマンドは `svega help --all`、個別オプションは `svega <command> --help` で確認できます。

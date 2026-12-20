@@ -12,13 +12,19 @@ import {
   type SuiteBudgetObservation, type UnitBudgetObservation,
 } from '../core/test-budget.js';
 import {
+  BASELINE_UNIT_METRICS, compareTestBudgetBaselines, effectiveUnitMetricCeiling,
+  readRevisionTestBudgetBaseline, readWorkingTreeTestBudgetBaseline,
+} from '../core/test-budget-baseline.js';
+import {
   buildTestInventorySnapshot, classifyRecognizedTestPath, collectRevisionTestInventory, collectWorkingTreeTestInventory,
   type TestInventorySnapshot, type TestUnitInventoryEntry,
 } from '../core/test-inventory.js';
+import { computeTestModuleFootprints, MODULE_FOOTPRINT_BOUNDARY } from '../core/test-module-footprint.js';
 import type {
-  Assurance, BudgetDecision, CostMetric, MetricReading, ModeBudget, TestBudgetFirstEffect, TestBudgetPlan,
-  TestBudgetRunReport, TestExecutionEvidence,
+  Assurance, BudgetDecision, CostMetric, MetricReading, ModeBudget, NormalizedTestBudgetBaseline,
+  TestBudgetFirstEffect, TestBudgetPlan, TestBudgetRunReport, TestExecutionEvidence,
 } from '../types.js';
+import { buildSharedObserverRuntimeSource } from './test-budget-preload-source.js';
 
 export interface ObservedNodeTestInput {
   readonly worktreeRoot: string;
@@ -107,7 +113,8 @@ function buildPreloadModuleSource(): string {
     'import * as childProcess from "node:child_process";',
     'import * as dgram from "node:dgram";',
     'import * as dns from "node:dns";',
-    'import { appendFileSync, readFileSync } from "node:fs";',
+    'import * as fs from "node:fs";',
+    'import * as fsp from "node:fs/promises";',
     'import * as http from "node:http";',
     'import * as https from "node:https";',
     'import * as nodeModule from "node:module";',
@@ -118,6 +125,8 @@ function buildPreloadModuleSource(): string {
     'import { fileURLToPath } from "node:url";',
     'import { promisify } from "node:util";',
     'import * as workerThreads from "node:worker_threads";',
+    '',
+    buildSharedObserverRuntimeSource(),
     '',
     'const primaryCfgPath = process.env.SVEGA_BUDGET_UNIT_CONFIG;',
     'const descendantCfgPath = process.env.SVEGA_BUDGET_DESCENDANT_CONFIG;',
@@ -130,15 +139,34 @@ function buildPreloadModuleSource(): string {
     '}',
     'const cfgPath = primaryCfgPath || descendantCfgPath;',
     'if (cfgPath) {',
+    '  const reqBuiltin = nodeModule.createRequire(import.meta.url);',
+    '  const fsMut = reqBuiltin("node:fs");',
+    '  const fspMut = reqBuiltin("node:fs/promises");',
+    '  const rawAppendFileSync = fsMut.appendFileSync;',
+    '  const rawReadFileSync = fsMut.readFileSync;',
+    '  const rawStatSync = fsMut.statSync;',
     '  const isDescendant = !primaryCfgPath && Boolean(descendantCfgPath);',
-    '  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));',
+    '  const cfg = JSON.parse(rawReadFileSync(cfgPath, "utf8"));',
     '  let seq = 0;',
     '  const writeEvent = (payload) => {',
-    '    appendFileSync(cfg.preloadLogPath, JSON.stringify({ v: 1, nonce: cfg.nonce, unitId: cfg.unitId, pid: process.pid, seq: ++seq, ...(isDescendant ? { descendant: true } : {}), ...payload }) + "\\n");',
+    '    rawAppendFileSync(cfg.preloadLogPath, JSON.stringify({ v: 1, nonce: cfg.nonce, unitId: cfg.unitId, pid: process.pid, seq: ++seq, ...(isDescendant ? { descendant: true } : {}), ...payload }) + "\\n");',
+    '  };',
+    '  const fsAccum = { fsOps: 0, fixtureBytes: 0, first: {} };',
+    '  let flushedFs = false;',
+    '  const flushFsTotals = () => {',
+    '    if (flushedFs) return;',
+    '    flushedFs = true;',
+    '    for (const metric of ["fsOps", "fixtureBytes"]) {',
+    '      const amt = fsAccum[metric];',
+    '      if (amt > 0) {',
+    '        const first = fsAccum.first[metric];',
+    '        writeEvent({ kind: "effect", metric, amount: amt, detail: first?.detail || metric, ...(first?.callerLocation ? { callerLocation: first.callerLocation } : {}) });',
+    '      }',
+    '    }',
     '  };',
     '  writeEvent({ kind: "start" });',
     '  process.on("exit", (code) => {',
-    '    try { writeEvent({ kind: "exit", code: typeof code === "number" ? code : 0 }); } catch {}',
+    '    try { flushFsTotals(); writeEvent({ kind: "exit", code: typeof code === "number" ? code : 0 }); } catch {}',
     '  });',
     '',
     '  const extractCaller = () => {',
@@ -156,8 +184,8 @@ function buildPreloadModuleSource(): string {
     '    return undefined;',
     '  };',
     '',
-    '  const recordEffect = (metric, amount, detail) => {',
-    '    const callerLocation = extractCaller();',
+    '  const recordEffect = (metric, amount, detail, explicitCaller) => {',
+    '    const callerLocation = explicitCaller ?? extractCaller();',
     '    writeEvent({ kind: "effect", metric, amount, detail, ...(callerLocation ? { callerLocation } : {}) });',
     '    if (cfg.enforcedZero && cfg.enforcedZero[metric] === true && amount > 0) {',
     '      const err = new Error(`test-budget denied ${metric} (${detail})${callerLocation ? " at " + callerLocation : ""}`);',
@@ -165,6 +193,27 @@ function buildPreloadModuleSource(): string {
     '      throw err;',
     '    }',
     '  };',
+    '',
+    '  installFsObserver({',
+    '    fsMut,',
+    '    fspMut,',
+    '    rawStatSync,',
+    '    preloadMarker: "vega-budget-preload.mjs",',
+    '    rootDir: cfg.worktreeRoot,',
+    '    onFsCharge(metric, amount, detail, caller) {',
+    '      if (!(amount > 0)) return;',
+    '      fsAccum[metric] = (fsAccum[metric] || 0) + amount;',
+    '      if (!fsAccum.first[metric]) {',
+    '        fsAccum.first[metric] = { detail, callerLocation: caller.callerLocation };',
+    '      }',
+    '      if (cfg.enforcedZero && cfg.enforcedZero[metric] === true) {',
+    '        flushFsTotals();',
+    '        const err = new Error(`test-budget denied ${metric} (${detail}) at ${caller.callerLocation}`);',
+    '        err.code = "ERR_SVEGA_BUDGET_DENIED";',
+    '        throw err;',
+    '      }',
+    '    },',
+    '  });',
     '',
     '  const injectDescendantEnv = (envInput) => {',
     '    const base = envInput ? { ...envInput } : { ...process.env };',
@@ -174,41 +223,35 @@ function buildPreloadModuleSource(): string {
     '    return base;',
     '  };',
     '',
-    '  const customPromisify = promisify.custom;',
     '  let inSpawn = false;',
-    '  const wrapSpawnFn = (orig, label, envPatcher) => {',
-    '    const fn = function(...args) {',
-    '      if (inSpawn) return orig.apply(this, args);',
+    '  const wrapSpawnFn = (orig, label, envPatcher) => cloneBuiltinCallable(',
+    '    orig,',
+    '    label,',
+    '    function(target, args) {',
+    '      if (inSpawn) return Reflect.apply(target, this, args);',
     '      inSpawn = true;',
     '      try {',
     '        const cmd = typeof args[0] === "string" ? args[0] : label;',
     '        recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 64)}`);',
     '        const patchedArgs = envPatcher ? envPatcher(args) : args;',
-    '        return orig.apply(this, patchedArgs);',
+    '        return Reflect.apply(target, this, patchedArgs);',
     '      } finally {',
     '        inSpawn = false;',
     '      }',
-    '    };',
-    '    if (orig && typeof orig[customPromisify] === "function") {',
-    '      const origCustom = orig[customPromisify];',
-    '      Object.defineProperty(fn, customPromisify, {',
-    '        configurable: true,',
-    '        value: function(...args) {',
-    '          if (inSpawn) return origCustom.apply(this, args);',
-    '          inSpawn = true;',
-    '          try {',
-    '            const cmd = typeof args[0] === "string" ? args[0] : label;',
-    '            recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 64)}`);',
-    '            const patchedArgs = envPatcher ? envPatcher(args) : args;',
-    '            return origCustom.apply(this, patchedArgs);',
-    '          } finally {',
-    '            inSpawn = false;',
-    '          }',
-    '        },',
-    '      });',
-    '    }',
-    '    return fn;',
-    '  };',
+    '    },',
+    '    (origCustom) => function(...cArgs) {',
+    '      if (inSpawn) return Reflect.apply(origCustom, this, cArgs);',
+    '      inSpawn = true;',
+    '      try {',
+    '        const cmd = typeof cArgs[0] === "string" ? cArgs[0] : label;',
+    '        recordEffect("spawnAttempts", 1, `${label}:${String(cmd).slice(0, 64)}`);',
+    '        const patchedArgs = envPatcher ? envPatcher(cArgs) : cArgs;',
+    '        return Reflect.apply(origCustom, this, patchedArgs);',
+    '      } finally {',
+    '        inSpawn = false;',
+    '      }',
+    '    },',
+    '  );',
     '',
     '  const patchLastOpts = (args, optIdx) => {',
     '    const copy = [...args];',
@@ -238,7 +281,7 @@ function buildPreloadModuleSource(): string {
     '    return copy;',
     '  };',
     '',
-    '  const cpMut = nodeModule.createRequire(import.meta.url)("node:child_process");',
+    '  const cpMut = reqBuiltin("node:child_process");',
     '  cpMut.spawn = wrapSpawnFn(cpMut.spawn, "spawn", (a) => Array.isArray(a[1]) ? patchLastOpts(a, 2) : patchLastOpts(a, 1));',
     '  cpMut.spawnSync = wrapSpawnFn(cpMut.spawnSync, "spawnSync", (a) => Array.isArray(a[1]) ? patchLastOpts(a, 2) : patchLastOpts(a, 1));',
     '  cpMut.exec = wrapSpawnFn(cpMut.exec, "exec", patchVarOpts);',
@@ -247,7 +290,7 @@ function buildPreloadModuleSource(): string {
     '  cpMut.execFileSync = wrapSpawnFn(cpMut.execFileSync, "execFileSync", (a) => Array.isArray(a[1]) ? patchLastOpts(a, 2) : patchLastOpts(a, 1));',
     '  cpMut.fork = wrapSpawnFn(cpMut.fork, "fork", patchVarOpts);',
     '',
-    '  const wtMut = nodeModule.createRequire(import.meta.url)("node:worker_threads");',
+    '  const wtMut = reqBuiltin("node:worker_threads");',
     '  const OrigWorker = wtMut.Worker;',
     '  class BudgetedWorker extends OrigWorker {',
     '    constructor(filename, options) {',
@@ -271,45 +314,32 @@ function buildPreloadModuleSource(): string {
     '    }',
     '  };',
     '',
-    '  const tmMut = nodeModule.createRequire(import.meta.url)("node:timers");',
-    '  const origSetTimeout = globalThis.setTimeout;',
-    '  const origSetInterval = globalThis.setInterval;',
-    '  const wrappedSetTimeout = function(fn, delay, ...rest) {',
-    '    chargeTimer("setTimeout", delay);',
-    '    return origSetTimeout.call(this, fn, delay, ...rest);',
-    '  };',
-    '  Object.assign(wrappedSetTimeout, origSetTimeout);',
-    '  if (origSetTimeout && typeof origSetTimeout[customPromisify] === "function") {',
-    '    const origCustomTimeout = origSetTimeout[customPromisify];',
-    '    Object.defineProperty(wrappedSetTimeout, customPromisify, {',
-    '      configurable: true,',
-    '      value: function(delay, ...rest) {',
-    '        chargeTimer("promisify(setTimeout)", delay);',
-    '        return origCustomTimeout.call(this, delay, ...rest);',
-    '      },',
-    '    });',
-    '  }',
-    '  const wrappedSetInterval = function(fn, delay, ...rest) {',
-    '    chargeTimer("setInterval", delay);',
-    '    return origSetInterval.call(this, fn, delay, ...rest);',
-    '  };',
-    '  Object.assign(wrappedSetInterval, origSetInterval);',
+    '  const tmMut = reqBuiltin("node:timers");',
+    '  const wrappedSetTimeout = cloneBuiltinCallable(',
+    '    globalThis.setTimeout,',
+    '    "setTimeout",',
+    '    function(target, args) { chargeTimer("setTimeout", args[1]); return Reflect.apply(target, this, args); },',
+    '    (origCustom) => function(...cArgs) { chargeTimer("promisify(setTimeout)", cArgs[0]); return Reflect.apply(origCustom, this, cArgs); },',
+    '  );',
+    '  const wrappedSetInterval = cloneBuiltinCallable(',
+    '    globalThis.setInterval,',
+    '    "setInterval",',
+    '    function(target, args) { chargeTimer("setInterval", args[1]); return Reflect.apply(target, this, args); },',
+    '  );',
     '  globalThis.setTimeout = wrappedSetTimeout;',
     '  globalThis.setInterval = wrappedSetInterval;',
     '  tmMut.setTimeout = wrappedSetTimeout;',
     '  tmMut.setInterval = wrappedSetInterval;',
     '',
-    '  const tmpMut = nodeModule.createRequire(import.meta.url)("node:timers/promises");',
-    '  const origPSetTimeout = tmpMut.setTimeout;',
-    '  const origPSetInterval = tmpMut.setInterval;',
-    '  tmpMut.setTimeout = function(delay, ...rest) {',
-    '    chargeTimer("timers/promises.setTimeout", delay);',
-    '    return origPSetTimeout.call(this, delay, ...rest);',
-    '  };',
-    '  tmpMut.setInterval = function(delay, ...rest) {',
-    '    chargeTimer("timers/promises.setInterval", delay);',
-    '    return origPSetInterval.call(this, delay, ...rest);',
-    '  };',
+    '  const tmpMut = reqBuiltin("node:timers/promises");',
+    '  tmpMut.setTimeout = cloneBuiltinCallable(tmpMut.setTimeout, "setTimeout", function(target, args) {',
+    '    chargeTimer("timers/promises.setTimeout", args[0]);',
+    '    return Reflect.apply(target, this, args);',
+    '  });',
+    '  tmpMut.setInterval = cloneBuiltinCallable(tmpMut.setInterval, "setInterval", function(target, args) {',
+    '    chargeTimer("timers/promises.setInterval", args[0]);',
+    '    return Reflect.apply(target, this, args);',
+    '  });',
     '  if (tmpMut.scheduler && typeof tmpMut.scheduler.wait === "function") {',
     '    const origWait = tmpMut.scheduler.wait.bind(tmpMut.scheduler);',
     '    tmpMut.scheduler.wait = function(delay, ...rest) {',
@@ -341,42 +371,43 @@ function buildPreloadModuleSource(): string {
     '    inNet = true;',
     '    try { recordEffect("networkAttempts", 1, label); } finally { inNet = false; }',
     '  };',
-    '  const netMut = nodeModule.createRequire(import.meta.url)("node:net");',
+    '  const netMut = reqBuiltin("node:net");',
     '  const origSocketConnect = netMut.Socket.prototype.connect;',
     '  netMut.Socket.prototype.connect = function(...args) {',
     '    chargeNet("net.Socket.connect");',
     '    return origSocketConnect.apply(this, args);',
     '  };',
-    '  const httpMut = nodeModule.createRequire(import.meta.url)("node:http");',
-    '  const origHttpReq = httpMut.request;',
-    '  httpMut.request = function(...args) { chargeNet("http.request"); return origHttpReq.apply(this, args); };',
-    '  const httpsMut = nodeModule.createRequire(import.meta.url)("node:https");',
-    '  const origHttpsReq = httpsMut.request;',
-    '  httpsMut.request = function(...args) { chargeNet("https.request"); return origHttpsReq.apply(this, args); };',
-    '  const dnsMut = nodeModule.createRequire(import.meta.url)("node:dns");',
-    '  const origLookup = dnsMut.lookup;',
-    '  const wrappedLookup = function(...args) {',
-    '    chargeNet("dns.lookup");',
-    '    return origLookup.apply(this, args);',
-    '  };',
-    '  if (origLookup && typeof origLookup[customPromisify] === "function") {',
-    '    const origCustomLookup = origLookup[customPromisify];',
-    '    Object.defineProperty(wrappedLookup, customPromisify, {',
-    '      configurable: true,',
-    '      value: function(...args) { chargeNet("dns.lookup"); return origCustomLookup.apply(this, args); },',
-    '    });',
-    '  }',
-    '  dnsMut.lookup = wrappedLookup;',
-    '  const dgramMut = nodeModule.createRequire(import.meta.url)("node:dgram");',
+    '  const httpMut = reqBuiltin("node:http");',
+    '  httpMut.request = cloneBuiltinCallable(httpMut.request, "request", function(target, args) {',
+    '    chargeNet("http.request");',
+    '    return Reflect.apply(target, this, args);',
+    '  });',
+    '  const httpsMut = reqBuiltin("node:https");',
+    '  httpsMut.request = cloneBuiltinCallable(httpsMut.request, "request", function(target, args) {',
+    '    chargeNet("https.request");',
+    '    return Reflect.apply(target, this, args);',
+    '  });',
+    '  const dnsMut = reqBuiltin("node:dns");',
+    '  dnsMut.lookup = cloneBuiltinCallable(',
+    '    dnsMut.lookup,',
+    '    "lookup",',
+    '    function(target, args) { chargeNet("dns.lookup"); return Reflect.apply(target, this, args); },',
+    '    (origCustom) => function(...cArgs) { chargeNet("dns.lookup"); return Reflect.apply(origCustom, this, cArgs); },',
+    '  );',
+    '  const dgramMut = reqBuiltin("node:dgram");',
     '  const origDgramSend = dgramMut.Socket.prototype.send;',
     '  dgramMut.Socket.prototype.send = function(...args) { chargeNet("dgram.send"); return origDgramSend.apply(this, args); };',
     '  if (typeof globalThis.fetch === "function") {',
     '    const origFetch = globalThis.fetch;',
-    '    globalThis.fetch = function(...args) { chargeNet("fetch"); return origFetch.apply(this, args); };',
+    '    globalThis.fetch = function(...args) {',
+    '      chargeNet("fetch");',
+    '      inTimer = true;',
+    '      try { return origFetch.apply(this, args); } finally { inTimer = false; }',
+    '    };',
     '  }',
     '',
     '  nodeModule.syncBuiltinESMExports();',
-    '  void childProcess; void dgram; void dns; void http; void https; void net; void timers; void timersPromises; void workerThreads;',
+    '  void childProcess; void dgram; void dns; void fs; void fsp; void http; void https; void net; void timers; void timersPromises; void workerThreads;',
     '}',
     '',
   ].join('\n');
@@ -592,13 +623,27 @@ function buildEnforcedZeroMap(budget: ModeBudget): Readonly<Partial<Record<CostM
   const req = budget.require ?? {};
   const lim = budget.unit ?? {};
   const out: Partial<Record<CostMetric, boolean>> = {};
-  for (const metric of ['spawnAttempts', 'workerStarts', 'realTimerRequests', 'requestedDelayMs', 'blockingWaits', 'networkAttempts'] as const) {
+  for (const metric of [
+    'spawnAttempts',
+    'workerStarts',
+    'realTimerRequests',
+    'requestedDelayMs',
+    'blockingWaits',
+    'networkAttempts',
+    'fsOps',
+    'fixtureBytes',
+  ] as const) {
     if (req[metric] === 'enforced' && lim[metric] === 0) {
       out[metric] = true;
     }
   }
   return out;
 }
+
+const UNSUPPORTED_FUEL_READING: MetricReading = {
+  kind: 'unsupported',
+  reason: 'General cross-architecture deterministic CPU instruction metering is unsupported on V8',
+};
 
 export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise<ObservedNodeTreeResult> {
   const { worktreeRoot, scratchDir, executable, nodeArgs, explicitFiles, stdoutReporter, env, mode, budget } = input;
@@ -615,12 +660,16 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
         units: { kind: 'known', assurance: 'observed', value: 0, boundary: 'inventory-file-count' },
         cases: { kind: 'known', assurance: 'observed', value: 0, boundary: 'node-test-reporter-v1' },
         sourceBytes: { kind: 'known', assurance: 'observed', value: 0, boundary: 'git-blob-bytes' },
-        spawnAttempts: { kind: 'known', assurance: enforcedZero.spawnAttempts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
-        workerStarts: { kind: 'known', assurance: enforcedZero.workerStarts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
-        realTimerRequests: { kind: 'known', assurance: enforcedZero.realTimerRequests ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
-        requestedDelayMs: { kind: 'known', assurance: enforcedZero.requestedDelayMs ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
-        blockingWaits: { kind: 'known', assurance: enforcedZero.blockingWaits ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
-        networkAttempts: { kind: 'known', assurance: enforcedZero.networkAttempts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v1' },
+        moduleBytes: { kind: 'known', assurance: 'observed', value: 0, boundary: MODULE_FOOTPRINT_BOUNDARY },
+        fsOps: { kind: 'known', assurance: enforcedZero.fsOps ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        fixtureBytes: { kind: 'known', assurance: enforcedZero.fixtureBytes ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        spawnAttempts: { kind: 'known', assurance: enforcedZero.spawnAttempts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        workerStarts: { kind: 'known', assurance: enforcedZero.workerStarts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        realTimerRequests: { kind: 'known', assurance: enforcedZero.realTimerRequests ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        requestedDelayMs: { kind: 'known', assurance: enforcedZero.requestedDelayMs ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        blockingWaits: { kind: 'known', assurance: enforcedZero.blockingWaits ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        networkAttempts: { kind: 'known', assurance: enforcedZero.networkAttempts ? 'enforced' : 'observed', value: 0, boundary: 'node-preload-v2' },
+        fuel: UNSUPPORTED_FUEL_READING,
       },
       provisional: headInventory.provisional,
     };
@@ -637,6 +686,15 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
       stderr: '',
     };
   }
+
+  const moduleFootprints = computeTestModuleFootprints({
+    worktreeRoot,
+    units: plannedTargets.map((t) => ({ unitPath: t.unit.path, runnablePath: t.runnablePath })),
+  });
+  const checkedInBaseline = await readWorkingTreeTestBudgetBaseline(worktreeRoot);
+  const activeBaseline: NormalizedTestBudgetBaseline | undefined = checkedInBaseline.kind === 'present'
+    ? checkedInBaseline.baseline
+    : undefined;
 
   const budgetDir = join(scratchDir, 'vega-budget');
   await ensureDir(budgetDir);
@@ -690,6 +748,14 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
       const reporterLogPath = join(budgetDir, `unit-${idx}.reporter.jsonl`);
       const unitCfgPath = join(budgetDir, `unit-${idx}.cfg.json`);
       const repCfgPath = join(budgetDir, `unit-${idx}.rep.cfg.json`);
+      const unitEnforcedZero: Partial<Record<CostMetric, boolean>> = {};
+      for (const [metricKey, enabled] of Object.entries(enforcedZero)) {
+        if (enabled !== true) continue;
+        const typedMetric = metricKey as CostMetric;
+        if (activeBaseline === undefined || effectiveUnitMetricCeiling(activeBaseline, unit.path, typedMetric) === 0) {
+          unitEnforcedZero[typedMetric] = true;
+        }
+      }
       await Promise.all([
         writeFile(unitCfgPath, JSON.stringify({
           nonce,
@@ -697,7 +763,7 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
           worktreeRoot,
           preloadLogPath,
           preloadUrl,
-          enforcedZero,
+          enforcedZero: unitEnforcedZero,
         }), { mode: 0o600 }),
         writeFile(repCfgPath, JSON.stringify({
           nonce,
@@ -757,14 +823,18 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
   let totalRegisteredCases = 0;
   let anyChildFailed = false;
 
-  const suiteEffectSums: Record<'spawnAttempts' | 'workerStarts' | 'realTimerRequests' | 'requestedDelayMs' | 'blockingWaits' | 'networkAttempts', number> = {
+  const suiteEffectSums: Record<'spawnAttempts' | 'workerStarts' | 'realTimerRequests' | 'requestedDelayMs' | 'blockingWaits' | 'networkAttempts' | 'fsOps' | 'fixtureBytes', number> = {
     spawnAttempts: 0,
     workerStarts: 0,
     realTimerRequests: 0,
     requestedDelayMs: 0,
     blockingWaits: 0,
     networkAttempts: 0,
+    fsOps: 0,
+    fixtureBytes: 0,
   };
+  let suiteModuleBytesSum = 0;
+  let suiteModuleBytesIncompleteReason: string | undefined;
 
   for (const art of artifacts) {
     if (art.exitCode !== 0 || art.signal !== null) anyChildFailed = true;
@@ -813,26 +883,28 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
       continue;
     }
 
-    const uniqueCases = new Set<string>();
+    let caseEventCount = 0;
     for (const rec of reporterRecords) {
       if (rec.kind !== 'case' || rec.key === undefined) continue;
-      uniqueCases.add(rec.key);
+      caseEventCount += 1;
       if (rec.disposition === 'pass') totalExecutedPassed += 1;
       else if (rec.disposition === 'fail') totalFailed += 1;
       else if (rec.disposition === 'skip' || rec.disposition === 'todo') totalSkipped += 1;
       else if (rec.disposition === 'cancelled') totalCancelled += 1;
     }
 
-    const unitCases = uniqueCases.size;
+    const unitCases = caseEventCount;
     totalRegisteredCases += unitCases;
 
-    const counts: Record<'spawnAttempts' | 'workerStarts' | 'realTimerRequests' | 'requestedDelayMs' | 'blockingWaits' | 'networkAttempts', number> = {
+    const counts: Record<'spawnAttempts' | 'workerStarts' | 'realTimerRequests' | 'requestedDelayMs' | 'blockingWaits' | 'networkAttempts' | 'fsOps' | 'fixtureBytes', number> = {
       spawnAttempts: 0,
       workerStarts: 0,
       realTimerRequests: 0,
       requestedDelayMs: 0,
       blockingWaits: 0,
       networkAttempts: 0,
+      fsOps: 0,
+      fixtureBytes: 0,
     };
 
     const unitEffects: TestBudgetFirstEffect[] = [];
@@ -861,16 +933,39 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
       firstEffects[art.unit.path] = unitEffects;
     }
 
-    const assuranceFor = (m: keyof typeof counts): Assurance => (enforcedZero[m] === true ? 'enforced' : 'observed');
+    const assuranceFor = (m: keyof typeof counts): Assurance => {
+      if (enforcedZero[m] !== true) return 'observed';
+      if (activeBaseline !== undefined && effectiveUnitMetricCeiling(activeBaseline, art.unit.path, m) !== 0) {
+        return 'observed';
+      }
+      return 'enforced';
+    };
+    const footprint = moduleFootprints.get(art.unit.path);
+    let moduleBytesReading: MetricReading;
+    if (footprint === undefined) {
+      moduleBytesReading = { kind: 'partial', reason: `unable to resolve module closure for ${art.unit.path}` };
+      suiteModuleBytesIncompleteReason ??= `unable to resolve module closure for ${art.unit.path}`;
+    } else if (footprint.unresolvedSpecifiers.length > 0) {
+      const reason = `unresolved imports in ${art.unit.path}: ${footprint.unresolvedSpecifiers.slice(0, 3).join(', ')}`;
+      moduleBytesReading = { kind: 'partial', reason };
+      suiteModuleBytesIncompleteReason ??= reason;
+    } else {
+      moduleBytesReading = { kind: 'known', assurance: 'observed', value: footprint.moduleBytes, boundary: MODULE_FOOTPRINT_BOUNDARY };
+      suiteModuleBytesSum += footprint.moduleBytes;
+    }
     const metrics: Partial<Record<CostMetric, MetricReading>> = {
       cases: { kind: 'known', assurance: 'observed', value: unitCases, boundary: 'node-test-reporter-v1' },
       sourceBytes: { kind: 'known', assurance: 'observed', value: art.unit.sourceBytes, boundary: 'git-blob-bytes' },
-      spawnAttempts: { kind: 'known', assurance: assuranceFor('spawnAttempts'), value: counts.spawnAttempts, boundary: 'node-preload-v1' },
-      workerStarts: { kind: 'known', assurance: assuranceFor('workerStarts'), value: counts.workerStarts, boundary: 'node-preload-v1' },
-      realTimerRequests: { kind: 'known', assurance: assuranceFor('realTimerRequests'), value: counts.realTimerRequests, boundary: 'node-preload-v1' },
-      requestedDelayMs: { kind: 'known', assurance: assuranceFor('requestedDelayMs'), value: counts.requestedDelayMs, boundary: 'node-preload-v1' },
-      blockingWaits: { kind: 'known', assurance: assuranceFor('blockingWaits'), value: counts.blockingWaits, boundary: 'node-preload-v1' },
-      networkAttempts: { kind: 'known', assurance: assuranceFor('networkAttempts'), value: counts.networkAttempts, boundary: 'node-preload-v1' },
+      moduleBytes: moduleBytesReading,
+      fsOps: { kind: 'known', assurance: assuranceFor('fsOps'), value: counts.fsOps, boundary: 'node-preload-v2' },
+      fixtureBytes: { kind: 'known', assurance: assuranceFor('fixtureBytes'), value: counts.fixtureBytes, boundary: 'node-preload-v2' },
+      spawnAttempts: { kind: 'known', assurance: assuranceFor('spawnAttempts'), value: counts.spawnAttempts, boundary: 'node-preload-v2' },
+      workerStarts: { kind: 'known', assurance: assuranceFor('workerStarts'), value: counts.workerStarts, boundary: 'node-preload-v2' },
+      realTimerRequests: { kind: 'known', assurance: assuranceFor('realTimerRequests'), value: counts.realTimerRequests, boundary: 'node-preload-v2' },
+      requestedDelayMs: { kind: 'known', assurance: assuranceFor('requestedDelayMs'), value: counts.requestedDelayMs, boundary: 'node-preload-v2' },
+      blockingWaits: { kind: 'known', assurance: assuranceFor('blockingWaits'), value: counts.blockingWaits, boundary: 'node-preload-v2' },
+      networkAttempts: { kind: 'known', assurance: assuranceFor('networkAttempts'), value: counts.networkAttempts, boundary: 'node-preload-v2' },
+      fuel: UNSUPPORTED_FUEL_READING,
     };
 
     unitObservations.push({
@@ -885,18 +980,30 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
     ? buildTestInventorySnapshot(plannedUnits, headInventory.provisional)
     : headInventory;
 
+  const suiteAssuranceFor = (m: keyof typeof suiteEffectSums): Assurance => (
+    enforcedZero[m] === true
+    && plannedUnits.every((u) => activeBaseline === undefined || effectiveUnitMetricCeiling(activeBaseline, u.path, m) === 0)
+      ? 'enforced'
+      : 'observed'
+  );
   const observation: SuiteBudgetObservation = {
     units: unitObservations,
     suiteMetrics: {
       units: { kind: 'known', assurance: 'observed', value: effectiveInventory.totalUnits, boundary: 'inventory-file-count' },
       cases: { kind: 'known', assurance: 'observed', value: totalRegisteredCases, boundary: 'node-test-reporter-v1' },
       sourceBytes: { kind: 'known', assurance: 'observed', value: effectiveInventory.totalSourceBytes, boundary: 'git-blob-bytes' },
-      spawnAttempts: { kind: 'known', assurance: enforcedZero.spawnAttempts ? 'enforced' : 'observed', value: suiteEffectSums.spawnAttempts, boundary: 'node-preload-v1' },
-      workerStarts: { kind: 'known', assurance: enforcedZero.workerStarts ? 'enforced' : 'observed', value: suiteEffectSums.workerStarts, boundary: 'node-preload-v1' },
-      realTimerRequests: { kind: 'known', assurance: enforcedZero.realTimerRequests ? 'enforced' : 'observed', value: suiteEffectSums.realTimerRequests, boundary: 'node-preload-v1' },
-      requestedDelayMs: { kind: 'known', assurance: enforcedZero.requestedDelayMs ? 'enforced' : 'observed', value: suiteEffectSums.requestedDelayMs, boundary: 'node-preload-v1' },
-      blockingWaits: { kind: 'known', assurance: enforcedZero.blockingWaits ? 'enforced' : 'observed', value: suiteEffectSums.blockingWaits, boundary: 'node-preload-v1' },
-      networkAttempts: { kind: 'known', assurance: enforcedZero.networkAttempts ? 'enforced' : 'observed', value: suiteEffectSums.networkAttempts, boundary: 'node-preload-v1' },
+      moduleBytes: suiteModuleBytesIncompleteReason !== undefined
+        ? { kind: 'partial', reason: suiteModuleBytesIncompleteReason }
+        : { kind: 'known', assurance: 'observed', value: suiteModuleBytesSum, boundary: MODULE_FOOTPRINT_BOUNDARY },
+      fsOps: { kind: 'known', assurance: suiteAssuranceFor('fsOps'), value: suiteEffectSums.fsOps, boundary: 'node-preload-v2' },
+      fixtureBytes: { kind: 'known', assurance: suiteAssuranceFor('fixtureBytes'), value: suiteEffectSums.fixtureBytes, boundary: 'node-preload-v2' },
+      spawnAttempts: { kind: 'known', assurance: suiteAssuranceFor('spawnAttempts'), value: suiteEffectSums.spawnAttempts, boundary: 'node-preload-v2' },
+      workerStarts: { kind: 'known', assurance: suiteAssuranceFor('workerStarts'), value: suiteEffectSums.workerStarts, boundary: 'node-preload-v2' },
+      realTimerRequests: { kind: 'known', assurance: suiteAssuranceFor('realTimerRequests'), value: suiteEffectSums.realTimerRequests, boundary: 'node-preload-v2' },
+      requestedDelayMs: { kind: 'known', assurance: suiteAssuranceFor('requestedDelayMs'), value: suiteEffectSums.requestedDelayMs, boundary: 'node-preload-v2' },
+      blockingWaits: { kind: 'known', assurance: suiteAssuranceFor('blockingWaits'), value: suiteEffectSums.blockingWaits, boundary: 'node-preload-v2' },
+      networkAttempts: { kind: 'known', assurance: suiteAssuranceFor('networkAttempts'), value: suiteEffectSums.networkAttempts, boundary: 'node-preload-v2' },
+      fuel: UNSUPPORTED_FUEL_READING,
     },
     provisional: effectiveInventory.provisional,
   };
@@ -1004,6 +1111,85 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
     };
   }
 
+  const headBaselineLoaded = await readWorkingTreeTestBudgetBaseline(worktreeRoot);
+  if (headBaselineLoaded.kind === 'invalid') {
+    const decision: BudgetDecision = {
+      kind: 'violation',
+      findings: headBaselineLoaded.errors.map((err) => ({
+        tool: 'test-budget',
+        ruleId: 'test-budget/baseline-schema',
+        file: headBaselineLoaded.path,
+        line: 1,
+        severity: 'error',
+        message: err,
+        fixHint: 'Fix the test-budget baseline schema without loosening ratcheted ceilings.',
+      })),
+    };
+    combinedStderr = [combinedStderr, ...headBaselineLoaded.errors].filter(Boolean).join('\n');
+    return {
+      exitCode: 1,
+      stdout: observed.stdout,
+      stderr: combinedStderr,
+      execution: observed.execution,
+      budget: {
+        mode: plan.mode,
+        adapter: 'node-test',
+        observed: true,
+        decision,
+        totalUnits: observed.plannedUnits.length,
+        totalCases: observed.totalCases,
+        ...(Object.keys(observed.firstEffects).length === 0 ? {} : { firstEffects: observed.firstEffects }),
+      },
+    };
+  }
+  if (plan.baseSha !== undefined) {
+    const baseBaselineLoaded = await readRevisionTestBudgetBaseline(worktreeRoot, plan.baseSha).catch(() => ({ kind: 'absent' as const }));
+    const ratchetErrors: string[] = [];
+    if (baseBaselineLoaded.kind === 'present' && headBaselineLoaded.kind === 'absent') {
+      ratchetErrors.push(`Test-budget baseline ${baseBaselineLoaded.path} cannot be deleted once established at base.`);
+    } else if (baseBaselineLoaded.kind === 'present' && headBaselineLoaded.kind === 'present') {
+      if (baseBaselineLoaded.path !== headBaselineLoaded.path) {
+        ratchetErrors.push(`Test-budget baseline path changed from ${baseBaselineLoaded.path} to ${headBaselineLoaded.path}.`);
+      }
+      ratchetErrors.push(...compareTestBudgetBaselines(baseBaselineLoaded.baseline, headBaselineLoaded.baseline));
+    } else if (baseBaselineLoaded.kind === 'absent' && headBaselineLoaded.kind === 'present' && Object.keys(headBaselineLoaded.baseline.legacyUnits).length > 0) {
+      ratchetErrors.push(`New test-budget baseline ${headBaselineLoaded.path} cannot introduce grandfathered legacyUnits exemptions.`);
+    }
+    if (ratchetErrors.length > 0) {
+      const targetPath = headBaselineLoaded.kind === 'present'
+        ? headBaselineLoaded.path
+        : (baseBaselineLoaded.kind === 'present' ? baseBaselineLoaded.path : '.svega-test-budget.json');
+      const decision: BudgetDecision = {
+        kind: 'violation',
+        findings: ratchetErrors.map((msg) => ({
+          tool: 'test-budget',
+          ruleId: 'test-budget/baseline-ratchet',
+          file: targetPath,
+          line: 1,
+          severity: 'error',
+          message: msg,
+          fixHint: 'Do not loosen test-budget baseline ceilings or add legacy exemptions.',
+        })),
+      };
+      combinedStderr = [combinedStderr, ...ratchetErrors].filter(Boolean).join('\n');
+      return {
+        exitCode: 1,
+        stdout: observed.stdout,
+        stderr: combinedStderr,
+        execution: observed.execution,
+        budget: {
+          mode: plan.mode,
+          adapter: 'node-test',
+          observed: true,
+          decision,
+          totalUnits: observed.plannedUnits.length,
+          totalCases: observed.totalCases,
+          ...(Object.keys(observed.firstEffects).length === 0 ? {} : { firstEffects: observed.firstEffects }),
+        },
+      };
+    }
+  }
+
   const fullHeadInventory = await collectWorkingTreeTestInventory(worktreeRoot);
   const rawBaseInventory = plan.baseSha !== undefined
     ? await collectRevisionTestInventory(worktreeRoot, plan.baseSha).catch(() => fullHeadInventory)
@@ -1017,30 +1203,115 @@ export async function runObservedNodeTestPlan(input: ObservedNodeTestInput): Pro
     : rawBaseInventory;
 
   const baseStructural = observationFromStructuralInventory(effectiveBaseInventory);
-  const baseWithZeroDefaults: SuiteBudgetObservation = {
-    ...baseStructural,
-    units: baseStructural.units.map((u) => ({
-      ...u,
-      metrics: {
-        ...u.metrics,
+  const checkedBaseline = headBaselineLoaded.kind === 'present' ? headBaselineLoaded.baseline : undefined;
+  const headByPath = new Map(observed.observation.units.map((u) => [u.path, u]));
+
+  const buildUnitBaselineMetrics = (unitPath: string, fallbackSourceBytes: MetricReading | undefined): Readonly<Partial<Record<CostMetric, MetricReading>>> => {
+    if (checkedBaseline === undefined) {
+      return {
+        ...(fallbackSourceBytes === undefined ? {} : { sourceBytes: fallbackSourceBytes }),
         cases: { kind: 'known', assurance: 'observed', value: plan.budget.unit?.cases ?? 64, boundary: 'policy-cap-default' },
+        moduleBytes: { kind: 'known', assurance: 'observed', value: plan.budget.unit?.moduleBytes ?? 12_582_912, boundary: 'policy-cap-default' },
+        fsOps: { kind: 'known', assurance: 'observed', value: plan.budget.unit?.fsOps ?? 16_384, boundary: 'policy-cap-default' },
+        fixtureBytes: { kind: 'known', assurance: 'observed', value: plan.budget.unit?.fixtureBytes ?? 4_194_304, boundary: 'policy-cap-default' },
         spawnAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
         workerStarts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
         realTimerRequests: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
         requestedDelayMs: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
         blockingWaits: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
         networkAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      },
+      };
+    }
+    const out: Partial<Record<CostMetric, MetricReading>> = {};
+    const headUnit = headByPath.get(unitPath);
+    for (const metric of BASELINE_UNIT_METRICS) {
+      const cap = effectiveUnitMetricCeiling(checkedBaseline, unitPath, metric);
+      if (cap === 'unbounded') {
+        const observedReading = headUnit?.metrics[metric];
+        const val = observedReading?.kind === 'known' ? observedReading.value : Number.MAX_SAFE_INTEGER;
+        out[metric] = { kind: 'known', assurance: 'observed', value: val, boundary: 'ratified-legacy-unbounded' };
+      } else {
+        out[metric] = { kind: 'known', assurance: 'observed', value: cap, boundary: 'ratified-baseline-cap' };
+      }
+    }
+    return out;
+  };
+
+  const baseWithZeroDefaults: SuiteBudgetObservation = {
+    ...baseStructural,
+    units: baseStructural.units.map((u) => ({
+      ...u,
+      metrics: buildUnitBaselineMetrics(u.path, u.metrics.sourceBytes),
     })),
     suiteMetrics: {
       ...baseStructural.suiteMetrics,
       cases: { kind: 'known', assurance: 'observed', value: plan.budget.suite?.cases ?? 65_536, boundary: 'policy-cap-default' },
-      spawnAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      workerStarts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      realTimerRequests: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      requestedDelayMs: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      blockingWaits: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
-      networkAttempts: { kind: 'known', assurance: 'observed', value: 0, boundary: 'zero-default' },
+      moduleBytes: {
+        kind: 'known',
+        assurance: 'observed',
+        value: plan.budget.suite?.moduleBytes ?? Number.MAX_SAFE_INTEGER,
+        boundary: 'policy-cap-default',
+      },
+      fsOps: {
+        kind: 'known',
+        assurance: 'observed',
+        value: plan.budget.suite?.fsOps ?? Number.MAX_SAFE_INTEGER,
+        boundary: 'policy-cap-default',
+      },
+      fixtureBytes: {
+        kind: 'known',
+        assurance: 'observed',
+        value: plan.budget.suite?.fixtureBytes ?? Number.MAX_SAFE_INTEGER,
+        boundary: 'policy-cap-default',
+      },
+      spawnAttempts: {
+        kind: 'known',
+        assurance: 'observed',
+        value: checkedBaseline !== undefined
+          ? (observed.observation.suiteMetrics.spawnAttempts?.kind === 'known' ? observed.observation.suiteMetrics.spawnAttempts.value : 0)
+          : 0,
+        boundary: checkedBaseline !== undefined ? 'ratified-baseline-suite' : 'zero-default',
+      },
+      workerStarts: {
+        kind: 'known',
+        assurance: 'observed',
+        value: checkedBaseline !== undefined
+          ? (observed.observation.suiteMetrics.workerStarts?.kind === 'known' ? observed.observation.suiteMetrics.workerStarts.value : 0)
+          : 0,
+        boundary: checkedBaseline !== undefined ? 'ratified-baseline-suite' : 'zero-default',
+      },
+      realTimerRequests: {
+        kind: 'known',
+        assurance: 'observed',
+        value: checkedBaseline !== undefined
+          ? (observed.observation.suiteMetrics.realTimerRequests?.kind === 'known' ? observed.observation.suiteMetrics.realTimerRequests.value : 0)
+          : 0,
+        boundary: checkedBaseline !== undefined ? 'ratified-baseline-suite' : 'zero-default',
+      },
+      requestedDelayMs: {
+        kind: 'known',
+        assurance: 'observed',
+        value: checkedBaseline !== undefined
+          ? (observed.observation.suiteMetrics.requestedDelayMs?.kind === 'known' ? observed.observation.suiteMetrics.requestedDelayMs.value : 0)
+          : 0,
+        boundary: checkedBaseline !== undefined ? 'ratified-baseline-suite' : 'zero-default',
+      },
+      blockingWaits: {
+        kind: 'known',
+        assurance: 'observed',
+        value: checkedBaseline !== undefined
+          ? (observed.observation.suiteMetrics.blockingWaits?.kind === 'known' ? observed.observation.suiteMetrics.blockingWaits.value : 0)
+          : 0,
+        boundary: checkedBaseline !== undefined ? 'ratified-baseline-suite' : 'zero-default',
+      },
+      networkAttempts: {
+        kind: 'known',
+        assurance: 'observed',
+        value: checkedBaseline !== undefined
+          ? (observed.observation.suiteMetrics.networkAttempts?.kind === 'known' ? observed.observation.suiteMetrics.networkAttempts.value : 0)
+          : 0,
+        boundary: checkedBaseline !== undefined ? 'ratified-baseline-suite' : 'zero-default',
+      },
     },
   };
 
