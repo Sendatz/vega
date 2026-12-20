@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { defaultWorkStorePath } from './core/work.js';
+import { makeFixture, type RepoFixture } from './work-cli.test.fixture.js';
+
+const MODEL = 'claude-sonnet-5-5';
+const catalog = [
+  { id: MODEL, resolvedModel: MODEL, label: 'Sonnet 5.5' },
+  { id: 'claude-opus-5-5', resolvedModel: 'claude-opus-5-5', label: 'Opus 5.5' },
+];
+
+interface Bound {
+  readonly fx: RepoFixture;
+  readonly worktree: string;
+}
+
+interface Store {
+  readonly items: readonly Record<string, unknown>[];
+}
+
+const storePath = (fx: RepoFixture): string => defaultWorkStorePath(fx.stateDir());
+
+async function bound(t: Parameters<typeof makeFixture>[0]): Promise<Bound> {
+  const fx = makeFixture(t);
+  const worktree = join(fx.root, 'external work ü');
+  fx.git(fx.repo, 'worktree', 'add', '-b', 'external', worktree, 'main');
+  const added = await fx.run(['task', 'add', 'Update notes', '--model', MODEL, '--harness', 'claude',
+    '--worktree', worktree, '--branch', 'external']);
+  assert.equal(added.code, 0, added.stderr);
+  return { fx, worktree };
+}
+
+const observed = (worktree: string, overrides: Record<string, unknown> = {}): Record<string, unknown> =>
+  ({ harness: 'claude', workerId: 'worker-1', worktree, display: 'Sonnet 5.5', catalog, ...overrides });
+
+function save(fx: RepoFixture, value: unknown): string {
+  writeFileSync(join(fx.repo, 'observation.json'), typeof value === 'string' ? value : JSON.stringify(value));
+  return 'observation.json';
+}
+
+function snapshotGitSubdir(dir: string): readonly string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { recursive: true })
+    .map(String)
+    .sort()
+    .map((rel) => {
+      const full = join(dir, rel);
+      return statSync(full).isFile() ? `${rel}:${readFileSync(full, 'utf8')}` : `${rel}/`;
+    });
+}
+
+const snapshot = (fx: RepoFixture) => ({
+  store: readFileSync(storePath(fx), 'utf8'),
+  refs: snapshotGitSubdir(join(fx.repo, '.git', 'refs')),
+  worktrees: snapshotGitSubdir(join(fx.repo, '.git', 'worktrees')),
+});
+
+test('old and model-only rows stay unverified and never borrow identity from the file', async (t) => {
+  const { fx, worktree } = await bound(t);
+  const file = save(fx, observed(worktree, { model: MODEL }));
+  const store = JSON.parse(readFileSync(storePath(fx), 'utf8')) as Store;
+
+  for (const drop of [['model', 'harness'], ['harness']]) {
+    const items = store.items.map((item) => ({
+      ...Object.fromEntries(Object.entries(item).filter(([key]) => !drop.includes(key))), ownerId: MODEL,
+    }));
+    writeFileSync(storePath(fx), JSON.stringify({ ...store, items }));
+    const before = snapshot(fx);
+    const result = await fx.run(['task', 'check-worker', 'task-1', 'worker-1', file, '--json']);
+    assert.equal(result.code, 1, drop.join());
+    assert.deepEqual(JSON.parse(result.stdout), { kind: 'unverified', reason: 'request' }, drop.join());
+    assert.deepEqual(snapshot(fx), before);
+  }
+
+  const ambiguous = store.items.map((item) => ({
+    ...Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'harness')), model: 'sonnet',
+  }));
+  writeFileSync(storePath(fx), JSON.stringify({ ...store, items: ambiguous }));
+  const result = await fx.run(['task', 'check-worker', 'task-1', 'worker-1', file]);
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, 'unverified: request\n');
+});
+
+test('check-worker rejects bad commands and files without leaking them or writing', async (t) => {
+  const { fx, worktree } = await bound(t);
+  const file = save(fx, observed(worktree));
+  writeFileSync(join(fx.repo, 'duplicate.json'), `{"workerId":"secret-worker",${JSON.stringify(observed(worktree)).slice(1)}`);
+  writeFileSync(join(fx.repo, 'broken.json'), '{"secret-worker":');
+  writeFileSync(join(fx.repo, 'rounded.json'), '{"secret-worker":9007199254740993}');
+  const before = snapshot(fx);
+  const run = ['task', 'check-worker'];
+  const rejected: readonly (readonly [readonly string[], RegExp])[] = [
+    [run, /exactly three/],
+    [[...run, 'task-1', 'worker-1'], /exactly three/],
+    [[...run, 'task-1', 'worker-1', file, 'extra'], /exactly three/],
+    [[...run, 'task-1', 'worker-1', file, '--', 'extra'], /exactly three/],
+    [[...run, 'task-9', 'worker-1', file], /No task task-9/],
+    [[...run, 'nope', 'worker-1', file], /Invalid task ID/],
+    [[...run, 'task-1', 'worker-1', 'secret-missing.json'], /Could not read the observation file/],
+    [[...run, 'task-1', 'worker-1', 'duplicate.json'], /unique keys/],
+    [[...run, 'task-1', 'worker-1', 'broken.json'], /unique keys/],
+    [[...run, 'task-1', 'worker-1', 'rounded.json'], /unique keys/],
+    [[...run, 'task-1', 'worker-1', file, '--model', MODEL], /Unknown option '--model'/],
+    [[...run, 'task-1', 'worker-1', file, '--harness', 'claude'], /Unknown option '--harness'/],
+    [[...run, 'task-1', 'worker-1', file, '--bug'], /Unknown option '--bug'/],
+    [[...run, 'task-1', 'worker-1', file, '--nope'], /Unknown option '--nope'/],
+    [[...run, 'task-1', 'worker-1', file, '--json', '--json'], /--json may be given only once/],
+    [[...run, 'task-1', 'worker-1', file, '--cwd', fx.repo], /--cwd may be given only once/],
+    [['task', 'check-workers', 'task-1', 'worker-1', file], /Task action must be one of/],
+  ];
+
+  for (const [args, message] of rejected) {
+    const result = await fx.run(args);
+    const label = args.join(' ');
+    assert.equal(result.code, 1, label);
+    assert.match(result.stderr, message, label);
+    assert.equal(result.stdout, '', label);
+    assert.doesNotMatch(result.stderr, /secret|observation\.json|external work/, label);
+  }
+
+  assert.deepEqual(snapshot(fx), before);
+  const help = await fx.run(['task', '--help']);
+  assert.match(help.stdout, /svega task check-worker <task-id> <worker-id> <observation-file>/);
+});

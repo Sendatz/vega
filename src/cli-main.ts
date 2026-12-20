@@ -2835,8 +2835,13 @@ function amount(value: string, label: string): number {
   return number;
 }
 
-async function autopilotState(args: Invocation, cwd = args.cwd) {
-  const root = await repoRoot(cwd);
+async function autopilotState(
+  args: Invocation,
+  cwd = args.cwd,
+  preResolvedRoot?: string,
+  extraOutsidePaths?: (evidenceDir: string) => readonly string[],
+) {
+  const root = preResolvedRoot ?? await repoRoot(cwd);
   const [repoCommonDir, discoveredRoots] = await Promise.all([gitCommonDir(root), listWorktreeRoots(root)]);
   const roots = [...new Set(discoveredRoots)].sort();
   const legacy = roots.map((root) => {
@@ -2845,8 +2850,9 @@ async function autopilotState(args: Invocation, cwd = args.cwd) {
   });
   const evidenceDir = resolveRepoStateDir(repoCommonDir, args.env);
   const ledger = defaultVerdictLedgerPath({ evidenceDir });
+  const extraPaths = extraOutsidePaths === undefined ? [] : extraOutsidePaths(evidenceDir);
   await assertOutsideResolvedWorktrees(roots, resolveCacheRoot(args.env), evidenceDir, ledger, `${ledger}.lock`, legacyVerdictRootsPath(ledger),
-    ...legacy.flatMap(({ fleet, ledger }) => [fleet, ledger]));
+    ...legacy.flatMap(({ fleet, ledger }) => [fleet, ledger]), ...extraPaths);
   return { root, roots, repoCommonDir, evidenceDir, ledger, legacy };
 }
 
@@ -3914,16 +3920,20 @@ async function fleet(args: Invocation): Promise<number> {
 }
 
 async function workState(args: Invocation) {
+  let root: string;
   try {
-    await gitWorktreeRoot(args.cwd);
+    root = await repoRoot(args.cwd);
   } catch {
     throw new Error('Run svega task inside a Git repository.');
   }
-  const state = await autopilotState(args);
+  const state = await autopilotState(args, args.cwd, root, (evidenceDir) => [
+    dirname(evidenceDir),
+    defaultWorkStorePath(evidenceDir),
+    join(evidenceDir, 'work.lock'),
+  ]);
   const storePath = defaultWorkStorePath(state.evidenceDir);
   const cacheRoot = resolveCacheRoot(args.env);
   const repoCacheRoot = dirname(state.evidenceDir);
-  await assertOutsideResolvedWorktrees(state.roots, cacheRoot, repoCacheRoot, state.evidenceDir, storePath, join(state.evidenceDir, 'work.lock'));
   return { ...state, storePath, cacheRoot, repoCacheRoot };
 }
 

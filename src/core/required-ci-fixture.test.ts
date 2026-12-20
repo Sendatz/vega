@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { requiredCiFixture } from './required-ci.test.fixture.js';
 
 const repo = 'acme/widget';
@@ -90,8 +90,8 @@ test('rejects control and whitespace characters in hostnames while allowing port
   for (const hostname of ['github\u0085.example', 'github.\u009fexample', 'github\u00a0.example']) {
     assert.equal(run([...branchArgs, '--hostname', hostname]), undefined);
     const serialized = `(${requiredCiFixture.toString()})(${JSON.stringify([...branchArgs, '--hostname', hostname])},${JSON.stringify(identity)})`;
-    const output = execFileSync(process.execPath, ['-e', `process.stdout.write(JSON.stringify(${serialized}) ?? 'undefined')`], { encoding: 'utf8' });
-    assert.equal(output, 'undefined');
+    const evaluated: unknown = runInNewContext(serialized, Object.create(null) as Record<string, unknown>);
+    assert.equal(evaluated, undefined);
   }
 
   const controls = Array.from({ length: 0xa0 }, (_, codePoint) => String.fromCodePoint(codePoint))
@@ -103,8 +103,8 @@ test('rejects control and whitespace characters in hostnames while allowing port
 
 test('serialized function runs as a standalone Node expression without evaluation', () => {
   const serialized = `(${requiredCiFixture.toString()})(['api', 'repos/acme/widget/branches/feature%2Fci-fixture'], {repo:'acme/widget',branch:'feature/ci-fixture',trunk:'${trunk}',head:'${head}'})`;
-  const output = execFileSync(process.execPath, ['-e', `process.stdout.write(JSON.stringify(${serialized}))`], { encoding: 'utf8' });
-  assert.deepEqual(JSON.parse(output), {
+  const json = String(runInNewContext(`JSON.stringify(${serialized})`, Object.create(null) as Record<string, unknown>));
+  assert.deepEqual(JSON.parse(json), {
     name: branch,
     commit: { sha: trunk },
     protection: { required_status_checks: { contexts: ['unit'], checks: [{ context: 'unit', app_id: 15368 }] } },

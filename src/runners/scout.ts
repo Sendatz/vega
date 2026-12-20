@@ -1,7 +1,9 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { readJsonIfExists } from '../core/cache.js';
-import { computeChangedScope, execGit, gitWorktreeRoot } from '../core/git.js';
+import {
+  computeChangedScope, execGit, gitWorktreeRoot, tryDiffTreeSingleCommitFiles, tryReadLinearLooseHistory, tryResolveLooseCommit,
+} from '../core/git.js';
 import { rankCandidates } from '../core/outcome-trail.js';
 import type { StoredCandidate } from '../core/outcome-trail.js';
 import { matchesBlockedCommand, matchesPolicyPattern } from '../core/policy-pack.js';
@@ -136,10 +138,33 @@ async function findBugs(options: ScoutOptions, repoRoot: string): Promise<readon
   return [...findings.values()];
 }
 
-async function findDebt(repoRoot: string): Promise<readonly ScoutSuggestion[]> {
+async function readRecentChurnFiles(repoRoot: string): Promise<readonly string[]> {
+  const fastHead = await tryResolveLooseCommit(repoRoot, 'HEAD');
+  if (fastHead === null) return [];
+  if (typeof fastHead === 'string') {
+    const fastHistory = await tryReadLinearLooseHistory(repoRoot, fastHead, 100);
+    if (fastHistory !== undefined) {
+      const files: string[] = [];
+      let allLoose = true;
+      for (const commit of fastHistory) {
+        const changed = await tryDiffTreeSingleCommitFiles(repoRoot, commit.ref);
+        if (changed === undefined) {
+          allLoose = false;
+          break;
+        }
+        files.push(...changed);
+      }
+      if (allLoose) return files;
+    }
+  }
   const log = await execGit(repoRoot, ['log', '-100', '--format=', '--name-only', '-z', '--no-renames', '--']);
+  return log.split('\0');
+}
+
+async function findDebt(repoRoot: string): Promise<readonly ScoutSuggestion[]> {
+  const logFiles = await readRecentChurnFiles(repoRoot);
   const churn = new Map<string, number>();
-  for (const file of log.split('\0')) {
+  for (const file of logFiles) {
     if (sourceFile.test(file)) churn.set(file, (churn.get(file) ?? 0) + 1);
   }
   const debt: ScoutSuggestion[] = [];
