@@ -121,7 +121,8 @@ async function runDepcruise() {
 
 const PINNED_MAX_LEGACY_UNITS = 90;
 const PINNED_MAX_LEGACY_CASES = 902;
-const PINNED_MAX_LEGACY_BYTES = 1_236_884;
+const PINNED_MAX_LEGACY_BYTES = 1_236_855;
+const PINNED_MAX_UNBOUNDED_UNITS = 29;
 const ALL_SCARCE_METRICS = [
   'spawnAttempts',
   'workerStarts',
@@ -649,6 +650,15 @@ async function auditTestBudgetBaseline() {
   ) {
     return fail(
       `ratchetCeilings exceed pinned monotone limits (maxLegacyUnits<=${PINNED_MAX_LEGACY_UNITS}, maxTotalLegacyCases<=${PINNED_MAX_LEGACY_CASES}, maxTotalLegacySourceBytes<=${PINNED_MAX_LEGACY_BYTES}).`,
+    );
+  }
+
+  const unboundedUnits = Object.entries(current.legacyUnits)
+    .filter(([, entry]) => entry.unboundedEffects.length > 0)
+    .map(([unitPath]) => unitPath);
+  if (unboundedUnits.length > PINNED_MAX_UNBOUNDED_UNITS) {
+    return fail(
+      `unboundedEffects count (${unboundedUnits.length}) exceeds PINNED_MAX_UNBOUNDED_UNITS (${PINNED_MAX_UNBOUNDED_UNITS}): ${unboundedUnits.join(", ")}.`,
     );
   }
 
