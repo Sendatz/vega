@@ -234,7 +234,7 @@ function tryEvalSimpleShellProbe(
       ? buildWorkExecResult(0, decodeShellPrintfEscapes(okRaw))
       : buildWorkExecResult(1, decodeShellPrintfEscapes(failRaw));
   }
-  const andTapMatch = /^grep -Eq "([^"]+)" ([A-Za-z0-9_./-]+) && printf "([^"]+)"$/.exec(script);
+  const andTapMatch = /^(?:PATH=\/usr\/bin:\/bin;\s*)?grep -Eq "([^"]+)" ([A-Za-z0-9_./-]+) && printf "([^"]+)"$/.exec(script);
   if (andTapMatch !== null) {
     const [, pattern = '', file = '', okRaw = ''] = andTapMatch;
     let content = '';
@@ -273,9 +273,164 @@ function tryEvalSimpleGhShimOnPath(
     const candidate = join(dir, 'gh');
     const st = statSync(candidate, { throwIfNoEntry: false });
     if (st === undefined) continue;
-    if (st.isFile() && st.size <= 1024 && (st.mode & 0o111) !== 0) {
+    if (st.isFile() && st.size <= 8192 && (st.mode & 0o111) !== 0) {
       let text = '';
       try { text = readFileSync(candidate, 'utf8'); } catch { return undefined; }
+      const literalPrintf = /^#!\/bin\/sh\nprintf '%s(\\n)?' '([^']*)'\n?$/.exec(text);
+      if (literalPrintf !== null && literalPrintf[2] !== undefined) {
+        return buildWorkExecResult(0, `${literalPrintf[2]}${literalPrintf[1] ? '\n' : ''}`);
+      }
+      if (text.includes('FAKE_GH_PR') && text.includes('FAKE_GH_BRANCH') && text.includes('FAKE_GH_SHA')) {
+        if (
+          args[0] === 'pr' && args[1] === 'view'
+          && Boolean(options.env.FAKE_GH_PR)
+          && (args[2] === options.env.FAKE_GH_BRANCH || args[2] === options.env.FAKE_GH_PR)
+        ) {
+          return buildWorkExecResult(
+            0,
+            `{"number":${options.env.FAKE_GH_PR},"state":"OPEN","headRefOid":"${options.env.FAKE_GH_SHA ?? ''}","statusCheckRollup":[]}`,
+          );
+        }
+        return buildWorkExecResult(1, '', 'no pull requests found\n');
+      }
+      if (text.includes('commits.proj.out') && text.includes('commits.raw.out') && text.includes('"$dir/../gh.log"')) {
+        appendFileSync(join(dir, '..', 'gh.log'), `${JSON.stringify(args)}\n`);
+        if (args[0] === 'pr') {
+          if (statSync(join(dir, 'pr.err'), { throwIfNoEntry: false })?.isFile()) {
+            return buildWorkExecResult(1, '', readFileSync(join(dir, 'pr.err'), 'utf8'));
+          }
+          return buildWorkExecResult(0, readFileSync(join(dir, 'pr.out'), 'utf8'));
+        }
+        if (args[0] === 'repo') {
+          if (statSync(join(dir, 'repo.err'), { throwIfNoEntry: false })?.isFile()) {
+            return buildWorkExecResult(1, '', readFileSync(join(dir, 'repo.err'), 'utf8'));
+          }
+          return buildWorkExecResult(0, readFileSync(join(dir, 'repo.out'), 'utf8'));
+        }
+        if (args[0] === 'api') {
+          const projection = '{total_count,check_runs:[.check_runs[] | {id,head_sha,name,status,conclusion,details_url}]}';
+          const isProj = args.some((a, idx) => idx > 0 && args[idx - 1] === '--jq' && a === projection);
+          const hasCommits = args.some((a) => a.includes('/commits/'));
+          const hasJobs = args.some((a) => a.includes('/actions/jobs/'));
+          const hasAnn = args.some((a) => a.includes('/annotations?'));
+          if (hasCommits) {
+            if (statSync(join(dir, 'api.err'), { throwIfNoEntry: false })?.isFile()) {
+              return buildWorkExecResult(1, '', readFileSync(join(dir, 'api.err'), 'utf8'));
+            }
+            return buildWorkExecResult(0, readFileSync(join(dir, isProj ? 'commits.proj.out' : 'commits.raw.out'), 'utf8'));
+          }
+          if (hasJobs) return buildWorkExecResult(0, readFileSync(join(dir, 'job.out'), 'utf8'));
+          if (hasAnn) return buildWorkExecResult(0, readFileSync(join(dir, 'ann.out'), 'utf8'));
+        }
+        return buildWorkExecResult(1, '', 'unexpected gh call');
+      }
+      if (text.includes('"$dir/calls.jsonl"') && text.includes('"$dir/resp_graphql.out"')) {
+        const emitFirstLine = (file: string): string => readFileSync(join(dir, file), 'utf8').split(/\r?\n/)[0] ?? '';
+        if (text.includes('"$dir/pr42.out"') && text.includes('"$dir/prBranch.out"')) {
+          appendFileSync(join(dir, 'calls.jsonl'), `${JSON.stringify(args)}\n`);
+          if (args[0] === 'repo' && args[1] === 'view') {
+            return buildWorkExecResult(0, emitFirstLine('repo.out'));
+          }
+          if (args[0] === 'pr' && args[1] === 'view') {
+            if (args[2] !== '42' && args[2] !== 'svega/task-1') {
+              return buildWorkExecResult(1, '', 'no pull requests found');
+            }
+            if (statSync(join(dir, 'pr.unreadable'), { throwIfNoEntry: false })?.isFile()) {
+              return buildWorkExecResult(1, '', 'no pull requests found');
+            }
+            return buildWorkExecResult(0, emitFirstLine(args[2] === '42' ? 'pr42.out' : 'prBranch.out'));
+          }
+          if (args[0] === 'api') {
+            const reqKey = args[1] ?? '';
+            if (reqKey === 'graphql') return buildWorkExecResult(0, emitFirstLine('resp_graphql.out'));
+            if (reqKey === 'repos/org/repo/branches/main') {
+              if (statSync(join(dir, 'branch.unreadable'), { throwIfNoEntry: false })?.isFile()) {
+                return buildWorkExecResult(1, '', 'branch unavailable');
+              }
+              return buildWorkExecResult(0, emitFirstLine('resp_branch.out'));
+            }
+            if (reqKey === 'repos/org/repo/rules/branches/main?per_page=100') {
+              return buildWorkExecResult(0, emitFirstLine('resp_rules.out'));
+            }
+            return buildWorkExecResult(0, 'null');
+          }
+          return buildWorkExecResult(97, '', `write or unexpected gh operation blocked: ${args.join(' ')}`);
+        }
+        if (text.includes('"$dir/pr.out"')) {
+          appendFileSync(join(dir, 'calls.jsonl'), `${JSON.stringify(args)}\n`);
+          if (args[0] === 'repo' && args[1] === 'view') {
+            if (statSync(join(dir, 'repo.fail'), { throwIfNoEntry: false })?.isFile()) {
+              return buildWorkExecResult(1, '', 'unavailable');
+            }
+            return buildWorkExecResult(0, emitFirstLine('repo.out'));
+          }
+          if (args[0] === 'pr' && args[1] === 'view') {
+            return buildWorkExecResult(0, emitFirstLine('pr.out'));
+          }
+          if (args[0] === 'api') {
+            if (args[1] === 'graphql') {
+              if (statSync(join(dir, 'runs.fail'), { throwIfNoEntry: false })?.isFile()) {
+                return buildWorkExecResult(1, '', 'unavailable');
+              }
+              return buildWorkExecResult(0, emitFirstLine('resp_graphql.out'));
+            }
+            if (args[1] === 'repos/org/repo/branches/main') return buildWorkExecResult(0, emitFirstLine('resp_branch.out'));
+            if (args[1] === 'repos/org/repo/rules/branches/main?per_page=100') return buildWorkExecResult(0, emitFirstLine('resp_rules.out'));
+          }
+          return buildWorkExecResult(1, '', `unavailable or unexpected: ${args.join(' ')}`);
+        }
+      }
+      if (
+        text.includes('SVEGA_TEST_GH_BRANCH')
+        && text.includes('SVEGA_TEST_GH_NUMBER')
+        && text.includes('repos/lab/repo/branches/main')
+      ) {
+        const logPath = options.env.SVEGA_TEST_GH_LOG;
+        if (logPath) appendFileSync(logPath, `${JSON.stringify(args)}\n`);
+        const reject = () => buildWorkExecResult(1, '', 'unexpected gh call');
+        const branchFile = options.env.SVEGA_TEST_GH_BRANCH;
+        if (!branchFile || !statSync(branchFile, { throwIfNoEntry: false })?.isFile()) return reject();
+        const branch = readFileSync(branchFile, 'utf8').split(/\r?\n/)[0] ?? '';
+        const curBranch = (tryExecGitSyncInProcess(options.cwd, ['symbolic-ref', '--short', 'HEAD'], options.env) ?? '').trim();
+        if (!curBranch || curBranch !== branch) return reject();
+        const head = (tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'HEAD'], options.env) ?? '').trim();
+        const trunk = (tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'refs/heads/main'], options.env) ?? '').trim();
+        if (!head || !trunk) return undefined;
+        const numFile = options.env.SVEGA_TEST_GH_NUMBER;
+        const hasLinked = Boolean(numFile && statSync(numFile, { throwIfNoEntry: false })?.isFile());
+        const linked = hasLinked && numFile ? (readFileSync(numFile, 'utf8').split(/\r?\n/)[0] ?? '') : '';
+        if (
+          args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json'
+          && (args[4] === 'number,state,headRefOid' || args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')
+        ) {
+          if (!hasLinked) return buildWorkExecResult(1, '', 'no pull requests found');
+          return buildWorkExecResult(0, `{"number":${linked},"state":"OPEN","headRefOid":"${head}","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[]}`);
+        }
+        if (linked !== '42' && linked !== '43') return reject();
+        if (args[0] === 'api') {
+          if (args.length === 4 && args[1] === 'repos/lab/repo/branches/main' && args[2] === '--hostname' && args[3] === 'github.com') {
+            return buildWorkExecResult(0, `{"name":"main","commit":{"sha":"${trunk}"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}`);
+          }
+          if (args.length === 6 && args[1] === 'repos/lab/repo/rules/branches/main?per_page=100' && args[2] === '--paginate' && args[3] === '--slurp' && args[4] === '--hostname' && args[5] === 'github.com') {
+            return buildWorkExecResult(0, '[[]]');
+          }
+          if (
+            args.length === 14 && args[1] === 'graphql' && args[2] === '--paginate' && args[3] === '--slurp'
+            && args[4] === '-f' && args[6] === '-f' && args[7] === 'owner=lab' && args[8] === '-f' && args[9] === 'repo=repo'
+            && args[10] === '-f' && args[11] === `oid=${head}` && args[12] === '--hostname' && args[13] === 'github.com'
+          ) {
+            return buildWorkExecResult(0, `[{"data":{"repository":{"object":{"oid":"${head}","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]`);
+          }
+          return reject();
+        }
+        if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
+          return buildWorkExecResult(0, `{"defaultBranchRef":{"name":"main","target":{"oid":"${trunk}"}},"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}`);
+        }
+        if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === linked && args[3] === '--json' && args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid') {
+          return buildWorkExecResult(0, `{"state":"OPEN","mergedAt":null,"baseRefName":"main","headRefOid":"${head}","baseRefOid":"${trunk}"}`);
+        }
+        return reject();
+      }
       if (
         text === '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SVEGA_TEST_GH_LOG"\nexit 1\n'
         || text === '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SVEGA_TEST_GH_LOG"\nexit 1'

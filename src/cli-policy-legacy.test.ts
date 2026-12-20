@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { copyTemplateDirSync, resolveCachePaths } from './core/cache.js';
 import { tryExecGitSyncInProcess, tryRefreshWorktreeIndexStatCacheSync } from './core/git.js';
 import { findingFingerprint } from './core/ratchet.js';
@@ -39,22 +39,13 @@ function getOrCreatePolicyRepoTemplate(specSource: string): { readonly dir: stri
   const existing = policyRepoTemplates.get(specSource);
   if (existing !== undefined) return existing;
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'svega-policy-tpl-')));
-  initEmptyMainGitRepo(dir);
-  const set = (file: string, content: string) => {
-    mkdirSync(dirname(join(dir, file)), { recursive: true });
-    writeFileSync(join(dir, file), content);
-  };
-  set('package.json', '{"name":"test-app","dependencies":{"@nestjs/core":"1.0.0"}}');
-  set('src/main.ts', 'export const existing = (x?: number) => x!;\n');
-  set(spec, specSource);
-  set(sibling, clean);
-  const git = (...args: string[]) => execFileSync('git', [
-    '-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', ...args,
-  ], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
-  git('add', '.');
-  git('commit', '-qm', 'base');
-  const base = git('rev-parse', 'HEAD').trim();
+  initCommittedGitRepo(dir, {
+    'package.json': '{"name":"test-app","dependencies":{"@nestjs/core":"1.0.0"}}',
+    'src/main.ts': 'export const existing = (x?: number) => x!;\n',
+    [spec]: specSource,
+    [sibling]: clean,
+  }, 'base');
+  const base = readFileSync(join(dir, '.git', 'refs', 'heads', 'main'), 'utf8').trim();
   const created = { dir, base };
   policyRepoTemplates.set(specSource, created);
   return created;
