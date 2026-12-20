@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,15 +6,24 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ExceptionTarget, VerdictAuthPolicy, VerdictRecord } from '../types.js';
 import { copyDirSync } from './cache.js';
+import { tryExecGitSyncInProcess, tryReadLooseCommitTree } from './git.js';
 import {
   evaluateTrunkImpact, executeReviewedLanding, executeSafeLanding, formatLandingReportText,
   type EvaluatedTrunkImpact, type LandingExecutor, type SafeLandingInput,
 } from './landing.js';
 import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
 import { requiredCiFixture } from './required-ci.test.fixture.js';
+import { withAmbientEnv } from './signing-env.js';
 import { exceptionSummary } from './task-exception-text.js';
 import { createTaskException } from './task-exception.js';
 import { computeVerdictReceiptDigest, signReceiptDigest } from './verdict-ledger.js';
+
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_ATTR_NOSYSTEM: '1',
+};
 
 const SIGNED = '2020-01-02T00:00:00.000Z';
 const NOW = '2020-01-02T00:30:00.000Z';
@@ -37,12 +45,13 @@ function clock(t: TestContext): void {
 let cachedLandingExceptionTpl: {
   readonly repoDir: string;
   readonly base: string;
+  readonly baseTree: string;
   readonly head: string;
   readonly moved: string;
   readonly tree: string;
 } | undefined;
 
-function getLandingExceptionTemplate() {
+async function getLandingExceptionTemplate() {
   if (cachedLandingExceptionTpl !== undefined) return cachedLandingExceptionTpl;
   const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-landing-exc-tpl-')));
   process.once('exit', () => {
@@ -50,25 +59,30 @@ function getLandingExceptionTemplate() {
   });
   const repoDir = join(tplRoot, 'repo');
   mkdirSync(join(repoDir, 'src'), { recursive: true });
-  const g = (...args: string[]) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' }).trim();
+  const g = (...args: string[]) => {
+    const full = ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgSign=false', ...args];
+    const fast = tryExecGitSyncInProcess(repoDir, full, isolatedGitEnv);
+    assert.ok(fast !== undefined, `Expected in-process git for ${args.join(' ')}`);
+    return fast.trim();
+  };
   const c = (file: string, content: string) => {
     writeFileSync(join(repoDir, file), content);
     g('add', '.');
     g('commit', '-q', '-m', file);
     return g('rev-parse', 'HEAD');
   };
-  g('init', '--template=', '-q', '-b', 'main');
-  g('config', 'user.name', 'Test');
-  g('config', 'user.email', 'test@example.test');
-  g('config', 'commit.gpgSign', 'false');
-  g('config', 'core.hooksPath', '/dev/null');
+  g('init', '-q', '-b', 'main');
   const base = c('src/index.ts', 'export const value = 1;\n');
   g('checkout', '-q', '-b', 'change');
   const head = c('src/index.ts', 'export const value = 2;\n');
   g('checkout', '-q', 'main');
   const moved = c('unrelated.md', 'trunk moved\n');
-  const tree = g('rev-parse', `${head}^{tree}`);
-  cachedLandingExceptionTpl = { repoDir, base, head, moved, tree };
+  const [tree, baseTree] = await withAmbientEnv(isolatedGitEnv, () => Promise.all([
+    tryReadLooseCommitTree(repoDir, head),
+    tryReadLooseCommitTree(repoDir, base),
+  ]));
+  assert.ok(tree !== undefined && baseTree !== undefined);
+  cachedLandingExceptionTpl = { repoDir, base, baseTree, head, moved, tree };
   return cachedLandingExceptionTpl;
 }
 
@@ -76,10 +90,9 @@ async function fixture(t: TestContext) {
   const parent = await mkdtemp(join(tmpdir(), 'svega landing ü '));
   t.after(() => rm(parent, { recursive: true, force: true }));
   const root = join(parent, 'a dir ü');
-  const tpl = getLandingExceptionTemplate();
+  const tpl = await getLandingExceptionTemplate();
   copyDirSync(tpl.repoDir, root);
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-  return { root, git, base: tpl.base, head: tpl.head, moved: tpl.moved, tree: tpl.tree };
+  return { root, base: tpl.base, baseTree: tpl.baseTree, head: tpl.head, moved: tpl.moved, tree: tpl.tree };
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -107,11 +120,11 @@ function record(repo: Fixture, change: Partial<ExceptionTarget> | 'none' = {}): 
 }
 
 function evaluate(repo: Fixture, verdictRecord: VerdictRecord, trunkRef: string): Promise<EvaluatedTrunkImpact> {
-  return evaluateTrunkImpact({
+  return withAmbientEnv(isolatedGitEnv, () => evaluateTrunkImpact({
     worktreeRoot: repo.root, baseRef: repo.base, headRef: repo.head, trunkRef, rebasedCount: 0, verdictRecord,
     currentHeadSha: repo.head, currentPatchId: 'patch', currentBaseSha: repo.base, currentDeltaFingerprint: 'delta',
     currentPolicyHash: POLICY, authPolicy: auth,
-  });
+  }));
 }
 
 function github(repo: Fixture, onCiRead: () => void = () => {}, rules: readonly { readonly type: string }[] = []) {
@@ -182,7 +195,7 @@ test('a moved trunk or another tree requires a fresh review', async (t) => {
   for (const [label, verdict, trunk] of [
     ['moved trunk', record(repo), repo.moved],
     ['trunk at head', record(repo), repo.head],
-    ['another tree', record(repo, { treeSha: repo.git('rev-parse', `${repo.base}^{tree}`) }), repo.base],
+    ['another tree', record(repo, { treeSha: repo.baseTree }), repo.base],
   ] as const) {
     const impact = await evaluate(repo, verdict, trunk);
     assert.equal(impact.action, 'blocked-no-verdict', label);

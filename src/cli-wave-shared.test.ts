@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { parseWaveTasks } from './cli-wave-tasks.js';
 import { partitionTaskWaves } from './core/task-wave-planner.js';
 
@@ -80,30 +79,27 @@ for (const [name, input, message] of refusedByPlanner) {
   test(name, () => assert.throws(() => plan(input), { message }));
 }
 
-const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
-
-function svega(t: test.TestContext, input: unknown, ...flags: string[]) {
+async function svega(t: test.TestContext, input: unknown, ...flags: string[]) {
   const root = mkdtempSync(join(tmpdir(), 'svega-wave-shared-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const env: NodeJS.ProcessEnv = {
     ...process.env, HOME: join(root, 'home'), XDG_CONFIG_HOME: join(root, 'config'), XDG_CACHE_HOME: join(root, 'xdg-cache'), SVEGA_CACHE_DIR: join(root, 'cache'),
   };
-  const result = spawnSync(process.execPath, [cli, 'task', 'plan-waves', '--tasks', '-', ...flags], { cwd: root, env, input: JSON.stringify(input), encoding: 'utf8' });
-  assert.equal(result.signal, null);
+  const result = await runCliInProcess(['task', 'plan-waves', '--tasks', '-', ...flags], { cwd: root, env, input: JSON.stringify(input) });
   assert.equal(typeof result.status, 'number');
   assert.deepEqual(readdirSync(root), []);
   return result;
 }
 
-test('C1 the CLI plans the roadmap example in two waves', (t) => {
-  const result = svega(t, [{ id: 'one', ownedPaths: ['src/a.ts'], resources: ['shared'] }, { id: 'two', ownedPaths: ['src/b.ts'], resources: ['shared'] }]);
+test('C1 the CLI plans the roadmap example in two waves', async (t) => {
+  const result = await svega(t, [{ id: 'one', ownedPaths: ['src/a.ts'], resources: ['shared'] }, { id: 'two', ownedPaths: ['src/b.ts'], resources: ['shared'] }]);
   assert.equal(result.stderr, '');
   assert.equal(result.status, 0);
   assert.equal(result.stdout, 'Wave 1: one\nWave 2: two\n');
 });
 
-test('C2 the CLI refuses features that are not an array before planning', (t) => {
-  const result = svega(t, [{ id: 'one', ownedPaths: [], features: 'shared' }], '--json');
+test('C2 the CLI refuses features that are not an array before planning', async (t) => {
+  const result = await svega(t, [{ id: 'one', ownedPaths: [], features: 'shared' }], '--json');
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'svega: Task 1 needs features as an array of strings\n');

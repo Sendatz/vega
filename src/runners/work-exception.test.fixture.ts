@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { exceptionTargetId } from '../core/task-exception-target.js';
 import { tryExecGitSyncInProcess } from '../core/git.js';
+import { withAmbientEnv } from '../core/signing-env.js';
 import { computeDeltaFingerprint, computeGitPatchId, recordVerdict } from '../core/verdict-ledger.js';
 import { appendTaskException } from '../core/work-exception.js';
 import { applyGate, applyVerdict, reconcile } from '../core/work.js';
@@ -50,13 +51,20 @@ export interface BuiltScenario {
   readonly cleanup: () => void;
 }
 
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_ATTR_NOSYSTEM: '1',
+};
+
 function createRepository() {
   const root = mkdtempSync(join(tmpdir(), 'svega observe ü '));
   const git = (...args: string[]): string => {
     const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args];
-    const fast = tryExecGitSyncInProcess(root, full);
+    const fast = withAmbientEnv(isolatedGitEnv, () => tryExecGitSyncInProcess(root, full));
     if (fast !== undefined) return fast.trim();
-    return execFileSync('git', full, { cwd: root, encoding: 'utf8' }).trim();
+    return execFileSync('git', full, { cwd: root, env: isolatedGitEnv, encoding: 'utf8' }).trim();
   };
   const commit = (file: string, text: string): string => {
     writeFileSync(join(root, file), text);
@@ -72,6 +80,7 @@ function createRepository() {
 }
 
 async function buildScenario(excepted = true): Promise<BuiltScenario> {
+  return withAmbientEnv(isolatedGitEnv, async () => {
   const repo = createRepository();
   const ledger = mkdtempSync(join(tmpdir(), 'svega observe ledger '));
   const { root, base, head } = repo;
@@ -131,12 +140,13 @@ async function buildScenario(excepted = true): Promise<BuiltScenario> {
   assert.ok(reviewed.stage === 'review-passed');
   let seq = 0;
   const another = async (change: Partial<typeof input> & { readonly exception?: ExceptionReceipt }) =>
-    recordVerdict(join(ledger, `other-${++seq}.json`), { ...input, ...change }, auth);
+    withAmbientEnv(isolatedGitEnv, () => recordVerdict(join(ledger, `other-${++seq}.json`), { ...input, ...change }, auth));
   const cleanup = () => {
     rmSync(root, { recursive: true, force: true });
     rmSync(ledger, { recursive: true, force: true });
   };
   return { ...repo, ledger, target, passed, reviewed, record, receipt, another, cleanup };
+  });
 }
 
 export function createScenarioLoader() {
@@ -157,10 +167,10 @@ export function createScenarioLoader() {
 }
 
 export function observe(item: WorkItem, ledgerRecord?: VerdictRecord): Promise<WorkObservation> {
-  return observeWork({
-    item, trunkRef: 'main', skipRemote: true, authPolicy: auth, currentPolicyHash: POLICY_HASH,
+  return withAmbientEnv(isolatedGitEnv, () => observeWork({
+    item, trunkRef: 'main', skipRemote: true, authPolicy: auth, currentPolicyHash: POLICY_HASH, env: isolatedGitEnv,
     ...(ledgerRecord === undefined ? {} : { ledgerRecord }),
-  });
+  }));
 }
 
 export async function assertInvalidated(item: Reviewed, record: VerdictRecord | undefined, reason: string, label: string) {

@@ -6,8 +6,16 @@ import { tmpdir } from 'node:os';
 import test, { after, before } from 'node:test';
 import { initCommittedGitRepo } from '../cli-test-runner.test.fixture.js';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
+import { withAmbientEnv } from '../core/signing-env.js';
 import type { GateReport } from '../types.js';
 import { prepareMission, runMissionGate, type PreparedMissionJob } from './mission.js';
+
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_ATTR_NOSYSTEM: '1',
+};
 
 const routing: AgentRoutingConfig = {
   version: 1,
@@ -30,12 +38,12 @@ before(async () => {
   sharedCacheRoot = join(sharedDirectory, 'cache');
   mkdirSync(repoRoot, { recursive: true });
   initCommittedGitRepo(repoRoot, { 'src/change.ts': 'base\n', 'README.md': 'base\n' }, 'Base');
-  const run = await prepareMission({
+  const run = await withAmbientEnv(isolatedGitEnv, () => prepareMission({
     repoRoot,
     cacheRoot: sharedCacheRoot,
     routing,
     jobs: [{ id: 'work', role: 'implement' }],
-  });
+  }));
   sharedRunId = run.runId;
   sharedJob = run.jobs[0];
 });
@@ -67,12 +75,12 @@ async function gate(options: {
     await mkdir(dirname(join(job.worktreePath, file)), { recursive: true });
     await writeFile(join(job.worktreePath, file), 'changed\n');
   }
-  return runMissionGate({
+  return withAmbientEnv(isolatedGitEnv, () => runMissionGate({
     cacheRoot: sharedCacheRoot,
     runId: sharedRunId,
     jobId: job.jobId,
     gateVerifier: async () => ({ passed: options.passed ?? true, ...(options.results === undefined ? {} : { checks: options.results }) }),
-  });
+  }));
 }
 
 test('requires an exercising check for a successful check-only code mission', async () => {
@@ -97,12 +105,12 @@ test('requires exercising evidence for mixed documentation and code changes', as
   const job = await resetJobWorktree();
   await writeFile(join(job.worktreePath, 'README.md'), 'docs\n');
   await writeFile(join(job.worktreePath, 'src/change.ts'), 'changed\n');
-  const outcome = await runMissionGate({
+  const outcome = await withAmbientEnv(isolatedGitEnv, () => runMissionGate({
     cacheRoot: sharedCacheRoot,
     runId: sharedRunId,
     jobId: job.jobId,
     gateVerifier: async () => ({ passed: true, checks: staticCheck }),
-  });
+  }));
   assert.equal(outcome.status, 'fail');
   assert.deepEqual(outcome.diff.changedFiles, ['README.md', 'src/change.ts']);
 });

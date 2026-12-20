@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { tryCommitAllLooseSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryIsWorktreeCleanAtCommit, tryResolveLooseHeadSync } from './core/git.js';
+import { withAmbientEnv } from './core/signing-env.js';
 
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
-}
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_ATTR_NOSYSTEM: '1',
+};
 
 function commit(root: string, files: Readonly<Record<string, string>>, message: string): string {
   for (const [path, text] of Object.entries(files)) {
@@ -17,17 +20,15 @@ function commit(root: string, files: Readonly<Record<string, string>>, message: 
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, text);
   }
-  if (tryCommitAllLooseSync(root, { message }) === undefined) {
-    git(root, 'add', '-A');
-    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', message);
-  }
-  return git(root, 'rev-parse', 'HEAD');
+  const sha = withAmbientEnv(isolatedGitEnv, () => tryCommitAllLooseSync(root, { message }));
+  assert.ok(sha !== undefined);
+  return sha;
 }
 
 async function invoke(repo: string, policy: string, base: string, head: string) {
   const result = await runCliInProcess(
     ['audit-architecture', '--cwd', repo, '--policy', policy, '--base', base, '--head', head, '--json'],
-    { cwd: repo, env: process.env },
+    { cwd: repo, env: isolatedGitEnv },
   );
   return { code: result.code, stdout: result.stdout, stderr: result.stderr };
 }
@@ -79,7 +80,8 @@ test('audit-architecture CLI reports policy findings and previews from committed
     'src/core/values.ts': 'export class Shape {}\n',
     'src/lib/index.ts': 'export const library = true;\n',
   }, 'clean baseline');
-  const base = git(repo, 'rev-parse', 'HEAD');
+  const base = withAmbientEnv(isolatedGitEnv, () => tryResolveLooseHeadSync(repo));
+  assert.ok(base !== undefined);
 
   const mixed = commit(repo, {
     'src/app/allowed.ts': "import type { Shape } from '../core/type-api.js';\nexport type Allowed = Shape;\n",
@@ -90,7 +92,7 @@ test('audit-architecture CLI reports policy findings and previews from committed
     'src/core/leak.ts': "import { app } from '../app/use.js';\nexport const leak = app;\n",
   }, 'introduce architecture cases');
 
-  const worktreeBefore = git(repo, 'status', '--porcelain', '--untracked-files=all');
+  assert.equal(await withAmbientEnv(isolatedGitEnv, () => tryIsWorktreeCleanAtCommit(repo, mixed)), true);
   const mixedInvocation = await invoke(repo, policyPath, base, mixed);
   const mixedJson = resultOf(mixedInvocation);
   assert.equal(mixedInvocation.code, 1);
@@ -116,7 +118,7 @@ test('audit-architecture CLI reports policy findings and previews from committed
     ['src/app/duplicate.ts', 'oldFetch as second', 'fetchData as second'],
     ['src/app/value-target.ts', 'oldShape as localShape', 'Shape as localShape'],
   ]);
-  assert.equal(git(repo, 'status', '--porcelain', '--untracked-files=all'), worktreeBefore);
+  assert.equal(await withAmbientEnv(isolatedGitEnv, () => tryIsWorktreeCleanAtCommit(repo, mixed)), true);
 
   const repeated = await invoke(repo, policyPath, base, mixed);
   assert.equal(repeated.code, mixedInvocation.code);
@@ -130,7 +132,8 @@ test('audit-architecture CLI reports policy findings and previews from committed
     'src/app/value-target.ts': 'export const valueTarget = true;\n',
     'src/core/leak.ts': 'export const leak = true;\n',
   }, 'remove architecture violations');
-  const cleanBefore = [git(repo, 'status', '--porcelain', '--untracked-files=all'), readFileSync(join(repo, 'src/app/use.ts'), 'utf8')];
+  const cleanBefore = readFileSync(join(repo, 'src/app/use.ts'), 'utf8');
+  assert.equal(await withAmbientEnv(isolatedGitEnv, () => tryIsWorktreeCleanAtCommit(repo, clean)), true);
   const cleanAudit = await invoke(repo, policyPath, mixed, clean);
   assert.equal(cleanAudit.code, 0, cleanAudit.stderr);
   const cleanJson = resultOf(cleanAudit);
@@ -138,7 +141,8 @@ test('audit-architecture CLI reports policy findings and previews from committed
   assert.deepEqual(cleanJson.findings, []);
   assert.deepEqual(cleanJson.blocking, []);
   assert.deepEqual(cleanJson.migrationPreview, []);
-  assert.deepEqual([git(repo, 'status', '--porcelain', '--untracked-files=all'), readFileSync(join(repo, 'src/app/use.ts'), 'utf8')], cleanBefore);
+  assert.equal(await withAmbientEnv(isolatedGitEnv, () => tryIsWorktreeCleanAtCommit(repo, clean)), true);
+  assert.equal(readFileSync(join(repo, 'src/app/use.ts'), 'utf8'), cleanBefore);
 
   const reintroduced = commit(repo, {
     'src/app/reintroduced.ts': "import { oldFetch } from '../core/data.js';\nexport const value = oldFetch;\n",

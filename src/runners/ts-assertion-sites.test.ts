@@ -1,27 +1,54 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 import type { LineRange } from '../types.js';
 import { matchingAssertionLocations } from './ts-assertion-sites.js';
 
 function zeroContextDiff(base: string, current: string): string {
   if (base === current) return '';
-  const directory = mkdtempSync(join(tmpdir(), 'svega-assertion-sites-'));
-  try {
-    writeFileSync(join(directory, 'base'), base);
-    writeFileSync(join(directory, 'current'), current);
-    const result = spawnSync('git', [
-      'diff', '--no-index', '--no-ext-diff', '--no-color', '--text', '--unified=0', '--inter-hunk-context=0',
-      'base', 'current',
-    ], { cwd: directory, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
-    assert.equal(result.status, 1, result.stderr);
-    return result.stdout;
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
+  const a = base.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const b = current.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const n = a.length;
+  const m = b.length;
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const row = dp[i];
+    const nextRow = dp[i + 1];
+    if (!row || !nextRow) continue;
+    for (let j = m - 1; j >= 0; j -= 1) {
+      row[j] = a[i] === b[j]
+        ? 1 + (nextRow[j + 1] ?? 0)
+        : Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
+    }
   }
+  const formatRange = (start: number, count: number): string =>
+    count === 0 ? `${start},0` : count === 1 ? `${start + 1}` : `${start + 1},${count}`;
+  const formatLine = (marker: '-' | '+', line: string): string =>
+    line.endsWith('\n') ? `${marker}${line}` : `${marker}${line}\n\\ No newline at end of file\n`;
+
+  let out = 'diff --git a/base b/current\n--- a/base\n+++ b/current\n';
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    const bStart = i;
+    const cStart = j;
+    while (i < n || j < m) {
+      if (i < n && j < m && a[i] === b[j]) break;
+      if (i < n && (j === m || (dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0))) {
+        i += 1;
+      } else {
+        j += 1;
+      }
+    }
+    out += `@@ -${formatRange(bStart, i - bStart)} +${formatRange(cStart, j - cStart)} @@\n`;
+    for (let k = bStart; k < i; k += 1) out += formatLine('-', a[k] ?? '');
+    for (let k = cStart; k < j; k += 1) out += formatLine('+', b[k] ?? '');
+  }
+  return out;
 }
 
 function matching(

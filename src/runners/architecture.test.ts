@@ -7,6 +7,7 @@ import type { TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { parseArchitecturePolicy } from '../core/architecture-policy.js';
 import { tryExecGitSyncInProcess } from '../core/git.js';
+import { withAmbientEnv } from '../core/signing-env.js';
 import { runArchitectureAudit } from './architecture.js';
 
 const policyInput = {
@@ -39,15 +40,10 @@ function commit(root: string, files: Record<string, string>, message: string): s
   return git(root, 'rev-parse', 'HEAD');
 }
 
+const audit = (arg: Parameters<typeof runArchitectureAudit>[0]) =>
+  withAmbientEnv({ ...process.env, ...isolatedGitEnv }, () => runArchitectureAudit(arg));
+
 async function repo(t: TestContext): Promise<string> {
-  const previous = Object.fromEntries(Object.keys(isolatedGitEnv).map((key) => [key, process.env[key]]));
-  Object.assign(process.env, isolatedGitEnv);
-  t.after(() => {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
   const root = mkdtempSync(join(cacheRoot, 'architecture-audit-test-'));
@@ -71,7 +67,7 @@ test('audit blocks edges and retired imports introduced between real git commits
     'src/core/leak.ts': "import { view } from '../ui/view.js';\nexport const leak = view;\n",
     'src/ui/legacy.ts': "import { oldFetch as load } from '../core/data.js';\nexport const legacy = load();\n",
   }, 'invalid');
-  const invalid = await runArchitectureAudit({ repoRoot: root, baseSha, headSha: invalidSha, policy });
+  const invalid = await audit({ repoRoot: root, baseSha, headSha: invalidSha, policy });
   assert.equal(invalid.status, 'fail');
   assert.deepEqual(invalid.blocking.map((finding) => [finding.ruleId, finding.file, finding.line]), [
     ['architecture/forbidden-edge', 'src/core/leak.ts', 1],
@@ -86,7 +82,7 @@ test('audit blocks edges and retired imports introduced between real git commits
     'src/core/leak.ts': 'export const leak = 1;\n',
     'src/ui/legacy.ts': "import { fetchData as load } from '../core/data.js';\nexport const legacy = load();\n",
   }, 'nearest valid');
-  const valid = await runArchitectureAudit({ repoRoot: root, baseSha, headSha: validSha, policy });
+  const valid = await audit({ repoRoot: root, baseSha, headSha: validSha, policy });
   assert.equal(valid.status, 'pass');
   assert.deepEqual(valid.blocking, []);
   assert.deepEqual(readdirSync(root).sort(), before);
@@ -101,7 +97,7 @@ test('audit ratchets: violations already present at base do not block', async (t
     'src/core/leak.ts': "import { view } from '../ui/view.js';\nexport const leak = view;\n",
   }, 'base with violation');
   const headSha = commit(root, { 'src/core/other.ts': 'export const other = 2;\n' }, 'unrelated');
-  const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+  const result = await audit({ repoRoot: root, baseSha, headSha, policy });
   assert.equal(result.status, 'pass');
   assert.equal(result.findings.length, 1);
   assert.equal(result.findings[0]?.introduced, false);
@@ -115,7 +111,7 @@ test('audit analyzes a tracked source one byte past 1 MiB like one at 1 MiB', as
 
   for (const bytes of [1024 * 1024, 1024 * 1024 + 1]) {
     const headSha = commit(root, { 'src/core/large.ts': forbidden + ' '.repeat(bytes - forbidden.length) }, `${bytes} bytes`);
-    const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+    const result = await audit({ repoRoot: root, baseSha, headSha, policy });
     assert.equal(result.status, 'fail', `${bytes} bytes`);
     assert.deepEqual(result.blocking.map((finding) => finding.ruleId), ['architecture/forbidden-edge'], `${bytes} bytes`);
   }
@@ -142,7 +138,7 @@ test('a tracked declaration file is a dependency target under TypeScript extensi
     'src/ui/permitted.ts': uses('../core/a.js'),
   }, 'imports');
 
-  const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+  const result = await audit({ repoRoot: root, baseSha, headSha, policy });
   assert.deepEqual(result.blocking.map((finding) => [finding.ruleId, finding.file]), [
     ['architecture/forbidden-edge', 'src/core/bare.ts'],
     ['architecture/forbidden-edge', 'src/core/cjs.ts'],
@@ -159,15 +155,15 @@ test('an invalid base or head revision is reported under its own label', async (
   const missing = 'no-such-revision';
 
   await assert.rejects(
-    runArchitectureAudit({ repoRoot: root, baseSha: missing, headSha: sha, policy }),
+    audit({ repoRoot: root, baseSha: missing, headSha: sha, policy }),
     (error: Error) => error.message === `Invalid --base revision "${missing}"`,
   );
   await assert.rejects(
-    runArchitectureAudit({ repoRoot: root, baseSha: sha, headSha: missing, policy }),
+    audit({ repoRoot: root, baseSha: sha, headSha: missing, policy }),
     (error: Error) => error.message === `Invalid --head revision "${missing}"`,
   );
   await assert.rejects(
-    runArchitectureAudit({ repoRoot: root, baseSha: '-n', headSha: sha, policy }),
+    audit({ repoRoot: root, baseSha: '-n', headSha: sha, policy }),
     (error: Error) => error.message === 'Invalid --base revision "-n"',
   );
 });
@@ -185,7 +181,7 @@ test('the checked-out tree and index cannot affect either snapshot', async (t) =
   git(root, 'add', 'src/core/untracked.ts');
   const dirtyState = [git(root, 'status', '--porcelain', '--untracked-files=all'), readFileSync(join(root, 'src/core/data.ts'), 'utf8')];
 
-  const result = await runArchitectureAudit({ repoRoot: root, baseSha, headSha, policy });
+  const result = await audit({ repoRoot: root, baseSha, headSha, policy });
   assert.equal(result.status, 'pass');
   assert.deepEqual(result.blocking, []);
   assert.deepEqual(result.findings, []);

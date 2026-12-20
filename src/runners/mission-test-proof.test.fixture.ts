@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
 import { tryCommitAllLooseSync } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
@@ -36,6 +36,7 @@ export const execution = { status: 'success' as const, format: 'tap' as const, t
 
 export const isolatedGitEnv: NodeJS.ProcessEnv = {
   ...process.env,
+  PATH: `${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`,
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_ATTR_NOSYSTEM: '1',
