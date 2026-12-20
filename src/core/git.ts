@@ -2341,12 +2341,21 @@ export async function tryRemoveLinkedWorktreeInProcess(
   return true;
 }
 
+interface CachedLinkedGitDirs {
+  readonly ino: bigint;
+  readonly mtimeNs: bigint;
+  readonly size: bigint;
+  readonly dirs: { readonly gitDir: string; readonly commonDir: string };
+}
+
+const linkedGitDirsCache = new Map<string, CachedLinkedGitDirs>();
+
 function resolveLocalGitDirsSync(
   worktreeRoot: string,
 ): { readonly gitDir: string; readonly commonDir: string } | undefined {
   if (hasGitEnvOverride()) return undefined;
   const dotGitPath = join(worktreeRoot, '.git');
-  const dotGit = lstatSync(dotGitPath, { throwIfNoEntry: false });
+  const dotGit = lstatSync(dotGitPath, { bigint: true, throwIfNoEntry: false });
   if (dotGit?.isDirectory()) {
     if (statSync(join(dotGitPath, 'commondir'), { throwIfNoEntry: false }) !== undefined) return undefined;
     if (!statSync(join(dotGitPath, 'HEAD'), { throwIfNoEntry: false })?.isFile()) return undefined;
@@ -2360,16 +2369,30 @@ function resolveLocalGitDirsSync(
   }
   if (dotGit?.isFile()) {
     try {
-      const text = readFileSync(dotGitPath, 'utf8');
+      const canonicalDotGit = realpathSync(dotGitPath);
+      const cached = linkedGitDirsCache.get(canonicalDotGit);
+      if (
+        cached !== undefined
+        && cached.ino === dotGit.ino
+        && cached.mtimeNs === dotGit.mtimeNs
+        && cached.size === dotGit.size
+        && statSync(join(cached.dirs.gitDir, 'HEAD'), { throwIfNoEntry: false })?.isFile()
+      ) {
+        return cached.dirs;
+      }
+      const text = readFileSync(canonicalDotGit, 'utf8');
       if (!text.startsWith('gitdir: ')) return undefined;
-      const gitDir = realpathSync(resolve(worktreeRoot, text.slice('gitdir: '.length).replace(/\r?\n$/, '')));
+      const gitDir = realpathSync(resolve(dirname(canonicalDotGit), text.slice('gitdir: '.length).replace(/\r?\n$/, '')));
       const commonFile = join(gitDir, 'commondir');
       const commonDir = statSync(commonFile, { throwIfNoEntry: false })?.isFile()
         ? realpathSync(resolve(gitDir, readFileSync(commonFile, 'utf8').replace(/\r?\n$/, '')))
         : gitDir;
       if (!statSync(join(gitDir, 'HEAD'), { throwIfNoEntry: false })?.isFile()) return undefined;
       if (!statSync(join(commonDir, 'objects'), { throwIfNoEntry: false })?.isDirectory()) return undefined;
-      return { gitDir, commonDir };
+      const dirs = { gitDir, commonDir };
+      if (linkedGitDirsCache.size >= 256) linkedGitDirsCache.clear();
+      linkedGitDirsCache.set(canonicalDotGit, { ino: dotGit.ino, mtimeNs: dotGit.mtimeNs, size: dotGit.size, dirs });
+      return dirs;
     } catch {
       return undefined;
     }

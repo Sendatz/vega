@@ -2,10 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { VerdictAuthPolicy, VerdictRecord } from '../types.js';
 import { resolveCacheRoot, writeJsonAtomic } from './cache.js';
-import { acquireLock, releaseLock } from './lock.js';
+import { acquireLock, releaseLock, waitForInProcessLockContention } from './lock.js';
 import {
   computeVerdictReceiptDigest, loadVerdictLedger, recordStandaloneVerdict, recordVerdict, signReceiptDigest,
 } from './verdict-ledger.js';
@@ -160,7 +159,7 @@ test('checks rejection history under the ledger lock', async (t) => {
   const failed = { ...input(a, { decision: 'fail', liveEvidence: [] }), recordedAt: '2026-10-01T12:00:00Z', rejectionHistory: [a] };
   const denied = assert.rejects(record(ledger, a), { message: rejection });
   try {
-    await delay(50);
+    await waitForInProcessLockContention(dirname(ledger), basename(ledger));
     await writeJsonAtomic(ledger, [failed]);
   } finally {
     await releaseLock(lock);

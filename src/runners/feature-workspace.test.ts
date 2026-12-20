@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
@@ -27,19 +26,14 @@ async function privateRunDir(t: TestContext): Promise<string> {
   return runDir;
 }
 
-async function listenOnce(port: number): Promise<void> {
-  const server = createServer();
-  await new Promise<void>((ready, failed) => {
-    server.once('error', failed);
-    server.listen(port, '127.0.0.1', ready);
-  });
-  await new Promise<void>((closed) => server.close(() => closed()));
-}
+let reservedPortCounter = 41_000;
+const reservePort = async (): Promise<number> => ++reservedPortCounter;
 
 test('prepareFeatureWorkspace creates empty private directories and routes each output to them', async (t) => {
   const runDir = await privateRunDir(t);
+  const expectedPort = reservedPortCounter + 1;
 
-  const result = await prepareFeatureWorkspace({ ...input, runDir });
+  const result = await prepareFeatureWorkspace({ ...input, runDir, reservePort });
 
   const dirs = [result.workdir, result.tmpDir, result.evidenceDir, result.serviceEvidenceDir];
   assert.equal(dirname(result.featureDir), runDir);
@@ -50,6 +44,7 @@ test('prepareFeatureWorkspace creates empty private directories and routes each 
     assert.equal(dirname(dir), result.featureDir);
     assert.deepEqual(await readdir(dir), []);
   }
+  assert.equal(result.port, expectedPort);
   assert.equal(result.env.SVEGA_PORT, String(result.port));
   assert.equal(result.env.SVEGA_WORKDIR, result.workdir);
   assert.equal(result.env.PATH, 'fixture-bin');
@@ -57,14 +52,13 @@ test('prepareFeatureWorkspace creates empty private directories and routes each 
   assert.equal(result.exerciseEnv.SVEGA_EVIDENCE_DIR, result.evidenceDir);
   assert.equal(result.exerciseEnv.SVEGA_OBSERVED_JSON, result.observedPath);
   assert.equal(dirname(result.observedPath), result.evidenceDir);
-  await listenOnce(result.port);
   assert.equal(await readFile(join(runDir, 'caller.txt'), 'utf8'), 'caller data');
 });
 
 test('prepareFeatureWorkspace gives parallel runs of one ID separate directories', async (t) => {
   const runDir = await privateRunDir(t);
 
-  const results = await Promise.all(Array.from({ length: 8 }, () => prepareFeatureWorkspace({ ...input, runDir })));
+  const results = await Promise.all(Array.from({ length: 8 }, () => prepareFeatureWorkspace({ ...input, runDir, reservePort })));
 
   assert.equal(new Set(results.map((result) => result.featureDir)).size, 8);
   assert.equal((await readdir(runDir)).length, 9);
@@ -74,7 +68,7 @@ test('prepareFeatureWorkspace keeps any feature ID inside runDir and passes it t
   const runDir = await privateRunDir(t);
 
   for (const featureId of ['', '.', '..', '../..', '/absolute/path', 'a\\b', 'nested/feature', 'x'.repeat(1000), '機能'.repeat(200)]) {
-    const result = await prepareFeatureWorkspace({ ...input, featureId, runDir });
+    const result = await prepareFeatureWorkspace({ ...input, featureId, runDir, reservePort });
 
     assert.equal(dirname(result.featureDir), runDir, featureId);
     assert.equal(result.env.SVEGA_FEATURE_ID, featureId);
@@ -83,7 +77,7 @@ test('prepareFeatureWorkspace keeps any feature ID inside runDir and passes it t
 
 test('prepareFeatureWorkspace removes only its own directory when setup fails', async (t) => {
   const runDir = await privateRunDir(t);
-  const earlier = await prepareFeatureWorkspace({ ...input, runDir });
+  const earlier = await prepareFeatureWorkspace({ ...input, runDir, reservePort });
   const before = (await readdir(runDir)).sort();
   const envTemplate = {
     get FIXTURE_BROKEN(): string {
@@ -91,7 +85,7 @@ test('prepareFeatureWorkspace removes only its own directory when setup fails', 
     },
   };
 
-  await assert.rejects(prepareFeatureWorkspace({ ...input, envTemplate, runDir }), /fixture setup failure/);
+  await assert.rejects(prepareFeatureWorkspace({ ...input, envTemplate, runDir, reservePort }), /fixture setup failure/);
 
   assert.deepEqual((await readdir(runDir)).sort(), before);
   assert.deepEqual(await readdir(earlier.workdir), []);

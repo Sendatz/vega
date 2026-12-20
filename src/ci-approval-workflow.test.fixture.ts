@@ -73,13 +73,46 @@ const scenarios: Scenario[] = [
   { label: 'empty covered set', empty: true, decision: 'not-required', reason: 'no-executable-config' },
 ];
 
-async function githubFixture(t: TestContext, files: ReadonlyMap<string, string>, secondParent: string) {
+async function githubFixture(
+  t: TestContext,
+  files: ReadonlyMap<string, string>,
+  secondParent: string,
+  inMemoryFetch = false,
+) {
   const prefix = `/repos/${repository}`;
   const responses = new Map<string, string | Buffer>([
     [`${prefix}/git/matching-refs/pull/41/merge`, JSON.stringify([{ ref: 'refs/pull/41/merge', object: { type: 'commit', sha: merge } }])],
     [`${prefix}/commits/${merge}`, JSON.stringify({ sha: merge, parents: [{ sha: testedBase }, { sha: secondParent }] })],
     [`${prefix}/actions/workflows/ci-approval.yml/runs`, JSON.stringify({ workflow_runs: [run] })],
   ]);
+  if (inMemoryFetch) {
+    t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
+    t.mock.method(globalThis, 'fetch', async (inputUrl: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof inputUrl === 'string' ? inputUrl : inputUrl instanceof URL ? inputUrl.href : inputUrl.url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const authHeader = new Headers(init?.headers).get('authorization');
+      if (method === 'GET' && authHeader === 'Bearer fixture') {
+        const body = responses.get(url.pathname);
+        if (body !== undefined) {
+          return typeof body === 'string' ? new Response(body, { status: 200 }) : new Response(new Uint8Array(body), { status: 200 });
+        }
+        const contents = `${prefix}/contents/`;
+        if (url.pathname.startsWith(contents) && url.searchParams.get('ref') === merge) {
+          const text = files.get(url.pathname.slice(contents.length));
+          if (text === undefined) return new Response('', { status: 404 });
+          return new Response(JSON.stringify({ type: 'file', content: Buffer.from(text).toString('base64') }), { status: 200 });
+        }
+      }
+      return new Response('', { status: 403 });
+    });
+    return {
+      url: 'https://api.github.test',
+      publish(name: string, record: Buffer) {
+        responses.set(`${prefix}/actions/runs/123/artifacts`, JSON.stringify({ artifacts: [{ id: 789, name }] }));
+        responses.set(`${prefix}/actions/artifacts/789/zip`, recordArchive(record));
+      },
+    };
+  }
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://localhost');
     if (request.method === 'GET' && request.headers.authorization === 'Bearer fixture') {
@@ -108,7 +141,11 @@ async function githubFixture(t: TestContext, files: ReadonlyMap<string, string>,
   };
 }
 
-export async function produceArtifact(t: TestContext, scenario: Scenario) {
+export async function produceArtifact(
+  t: TestContext,
+  scenario: Scenario,
+  options?: { readonly inMemoryFetch?: boolean },
+) {
   const cache = resolveCacheRoot();
   await ensureDir(cache);
   const root = mkdtempSync(join(cache, 'ci-approval-workflow-'));
@@ -130,7 +167,7 @@ export async function produceArtifact(t: TestContext, scenario: Scenario) {
     },
   }));
 
-  const api = await githubFixture(t, files, scenario.secondParent ?? head);
+  const api = await githubFixture(t, files, scenario.secondParent ?? head, options?.inMemoryFetch === true);
   const env = { GITHUB_API_URL: api.url, GITHUB_REPOSITORY: repository, GITHUB_TOKEN: 'fixture' };
   const produced = await runCiApprovalProducer({
     argv: ['--event-path', event, '--out', record, '--github-output', output],

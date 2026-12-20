@@ -25,16 +25,16 @@ const origin = { packId: 'approved', scope: 'project' } as const;
 const entry = { id: 'rename', driverId: 'reader', coveredFiles: ['old.txt', 'new.txt'], required: true, origin };
 const policyDigest = 'a'.repeat(64);
 
-interface PostMergeTemplatePair {
+interface TemplatePair {
   readonly baseDir: string;
   readonly mergedDir: string;
   readonly mergeCommitSha: string;
 }
 
-const postMergeTemplates = new Map<'sha1' | 'sha256', PostMergeTemplatePair>();
+const tplMap = new Map<'sha1' | 'sha256', TemplatePair>();
 
-function getPostMergeTemplatePair(format: 'sha1' | 'sha256'): PostMergeTemplatePair {
-  const existing = postMergeTemplates.get(format);
+function getTemplatePair(format: 'sha1' | 'sha256'): TemplatePair {
+  const existing = tplMap.get(format);
   if (existing !== undefined) return existing;
   const tplCache = resolveCacheRoot();
   mkdirSync(tplCache, { recursive: true });
@@ -47,7 +47,7 @@ function getPostMergeTemplatePair(format: 'sha1' | 'sha256'): PostMergeTemplateP
   const g = (cwd: string, ...args: string[]) => {
     const full = [
       '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
-      '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', ...args,
+      '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', '-c', 'gc.autoDetach=false', '-c', 'maintenance.auto=false', ...args,
     ];
     return (tryExecGitSyncInProcess(cwd, full) ?? execFileSync('git', full, { cwd, encoding: 'utf8' })).trim();
   };
@@ -66,8 +66,8 @@ function getPostMergeTemplatePair(format: 'sha1' | 'sha256'): PostMergeTemplateP
   g(mergedDir, 'commit', '-qm', 'advance main');
   g(mergedDir, 'merge', '-q', '--no-ff', '-m', 'merge', 'feature');
   const mergeCommitSha = g(mergedDir, 'rev-parse', 'HEAD');
-  const pair: PostMergeTemplatePair = { baseDir, mergedDir, mergeCommitSha };
-  postMergeTemplates.set(format, pair);
+  const pair: TemplatePair = { baseDir, mergedDir, mergeCommitSha };
+  tplMap.set(format, pair);
   return pair;
 }
 
@@ -79,7 +79,7 @@ async function fixture(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
   const repoRoot = join(root, 'caller');
   const cacheRoot = join(root, 'external');
   const calls = join(root, 'calls');
-  const tplPair = getPostMergeTemplatePair(format);
+  const tplPair = getTemplatePair(format);
   copyDirSync(tplPair.baseDir, repoRoot);
   const git = async (...args: string[]) => (await execGit(repoRoot, [
     '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args,
