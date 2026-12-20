@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { execGit } from './core/git.js';
+import { withAmbientEnv } from './core/signing-env.js';
 import type { GateReport } from './types.js';
 
 const asserted = 'export const size = (value?: string): number => value!.length;\n';
@@ -14,13 +15,15 @@ function createFixture(sources: Readonly<Record<string, string>>) {
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   mkdirSync(home);
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
-    ...(process.platform === 'win32' ? {} : { PATH: '/usr/bin:/bin' }),
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
   };
   initCommittedGitRepo(repo, {
     'package.json': '{"private":true}\n',
@@ -29,17 +32,17 @@ function createFixture(sources: Readonly<Record<string, string>>) {
   }, 'Add TypeScript project');
   const run = (...args: string[]) => runCliInProcess([...args, '--cwd', repo, '--home', home, '--json'], { cwd: repo, env });
   const cleanup = () => rmSync(root, { recursive: true, force: true });
-  return { repo, run, cleanup };
+  return { repo, env, run, cleanup };
 }
 
 async function createRecordedRunner(sources: Readonly<Record<string, string>>) {
-  const { repo, run, cleanup } = createFixture(sources);
+  const { repo, env, run, cleanup } = createFixture(sources);
   const baseline = await run('baseline', 'record');
   assert.equal(baseline.code, 0, baseline.stderr || baseline.stdout);
   const exec = async (...args: string[]) => {
     const result = await run(...args);
     const report = JSON.parse(result.stdout) as GateReport;
-    assert.equal(await execGit(repo, ['status', '--porcelain', '--untracked-files=all']), '');
+    assert.equal(await withAmbientEnv(env, () => execGit(repo, ['status', '--porcelain', '--untracked-files=all'])), '');
     return {
       code: result.code,
       status: report.status,

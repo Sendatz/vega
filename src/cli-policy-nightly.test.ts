@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { execGit } from './core/git.js';
+import { withAmbientEnv } from './core/signing-env.js';
 import type { GateReport } from './types.js';
 
 const asserted = 'export const size = (value?: string): number => value!.length;\n';
@@ -22,13 +23,15 @@ before(async () => {
   const repo = join(sharedRoot, 'repo');
   const home = join(sharedRoot, 'home');
   mkdirSync(home);
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
-    ...(process.platform === 'win32' ? {} : { PATH: '/usr/bin:/bin' }),
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(sharedRoot, 'cache'),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
   };
   initCommittedGitRepo(repo, {
     'package.json': '{"private":true}\n',
@@ -42,7 +45,7 @@ before(async () => {
   sharedExec = async (...args: string[]) => {
     const result = await run(...args);
     const report = JSON.parse(result.stdout) as GateReport;
-    assert.equal(await execGit(repo, ['status', '--porcelain', '--untracked-files=all']), '');
+    assert.equal(await withAmbientEnv(env, () => execGit(repo, ['status', '--porcelain', '--untracked-files=all'])), '');
     return {
       code: result.code,
       status: report.status,
