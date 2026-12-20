@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 100,
-    "maxTotalLegacyCases": 1213,
-    "maxTotalLegacySourceBytes": 1635328
+    "maxLegacyUnits": 91,
+    "maxTotalLegacyCases": 1093,
+    "maxTotalLegacySourceBytes": 1483654
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -185,45 +185,6 @@
         "requestedDelayMs"
       ]
     },
-    "src/cli-landing-base.test.ts": {
-      "limits": {
-        "cases": 8,
-        "sourceBytes": 23333,
-        "fsOps": 104448,
-        "fixtureBytes": 6029312
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-landing-carry.test.ts": {
-      "limits": {
-        "cases": 10,
-        "sourceBytes": 21609,
-        "fsOps": 51200,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-landing-explicit.test.ts": {
-      "limits": {
-        "cases": 5,
-        "sourceBytes": 15569,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
     "src/cli-mission-native.test.ts": {
       "limits": {
         "cases": 7,
@@ -268,15 +229,6 @@
         "spawnAttempts": 5
       }
     },
-    "src/cli-policy-legacy.test.ts": {
-      "limits": {
-        "cases": 52,
-        "sourceBytes": 19594,
-        "fsOps": 54272,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 334
-      }
-    },
     "src/cli-risk-landing.test.ts": {
       "limits": {
         "cases": 10,
@@ -297,19 +249,6 @@
         "sourceBytes": 8887,
         "fsOps": 46080,
         "networkAttempts": 4,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-task-observation-pool.test.ts": {
-      "limits": {
-        "cases": 16,
-        "sourceBytes": 21975,
-        "fsOps": 39936,
         "fixtureBytes": 4194304
       },
       "unboundedEffects": [
@@ -443,32 +382,6 @@
         "requestedDelayMs"
       ]
     },
-    "src/core/landing-guard-exception.test.ts": {
-      "limits": {
-        "cases": 6,
-        "sourceBytes": 10014,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/core/landing-guard.test.ts": {
-      "limits": {
-        "cases": 4,
-        "sourceBytes": 25239,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
     "src/core/pack-sources.test.ts": {
       "limits": {
         "cases": 4,
@@ -546,24 +459,6 @@
         "fsOps": 16384,
         "fixtureBytes": 4194304,
         "spawnAttempts": 12
-      }
-    },
-    "src/runners/architecture-cat-file.test.ts": {
-      "limits": {
-        "cases": 13,
-        "sourceBytes": 4876,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 25
-      }
-    },
-    "src/runners/architecture.test.ts": {
-      "limits": {
-        "cases": 6,
-        "sourceBytes": 9441,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 10
       }
     },
     "src/runners/autonomous-loop.test.ts": {
@@ -1184,15 +1079,10 @@
     "src/work-cli.test.ts": {
       "limits": {
         "cases": 12,
-        "sourceBytes": 46063,
-        "fsOps": 108544,
+        "sourceBytes": 46039,
+        "fsOps": 24576,
         "fixtureBytes": 6029312
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+      }
     },
     "src/work-proof-custom-mode.test.ts": {
       "limits": {

@@ -1,4 +1,4 @@
-import { realpath } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GateRuntimeCliReceipt, GateRuntimeReceipt } from '../types.js';
 import { isGateRuntimeReceipt } from './gate-runtime-receipt.js';
@@ -15,7 +15,8 @@ async function captureCli(packageRoot: string, entryFile: string | undefined): P
   if (identity.status !== 'matches') return { status: identity.status };
   if (identity.build === null || identity.entryRealpath === null) return { status: 'invalid' };
 
-  const root = await realpath(packageRoot).catch(() => null);
+  let root: string | null = null;
+  try { root = realpathSync(packageRoot); } catch {}
   if (root === null) return { status: 'unavailable' };
 
   const binEntry = join(root, 'bin', 'svega');

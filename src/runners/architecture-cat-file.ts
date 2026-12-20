@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
-import { tryReadLooseObjectsBatch } from '../core/git.js';
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
+import { gitWorktreeRootSync, isSystemGitActive, tryReadLooseObjectsBatch } from '../core/git.js';
 
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -12,6 +14,20 @@ export async function readArchitectureBatch(repoRoot: string, objects: readonly 
     ids.push(object);
   }
   if (ids.length === 0) return Buffer.alloc(0);
+  if (isSystemGitActive()) {
+    if (statSync(repoRoot, { throwIfNoEntry: false }) === undefined) {
+      const err = new Error('spawn git ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    }
+    if (
+      gitWorktreeRootSync(repoRoot) === ''
+      && statSync(join(repoRoot, 'HEAD'), { throwIfNoEntry: false }) === undefined
+      && statSync(join(repoRoot, 'objects'), { throwIfNoEntry: false }) === undefined
+    ) {
+      throw new Error('git cat-file failed: fatal: not a git repository (or any of the parent directories): .git\n');
+    }
+  }
   const fast = await tryReadLooseObjectsBatch(repoRoot, ids);
   if (fast !== undefined) return fast;
   return new Promise((resolve, reject) => {

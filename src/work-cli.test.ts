@@ -1,21 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { evalSimpleGhShimInProcess } from './cli-test-runner.test.fixture.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath, workArtifactsDir } from './core/work.js';
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
-function sha256(text: string): string {
-  return createHash('sha256').update(text).digest('hex');
-}
-
-function lastNonEmptyLine(stdout: string): string {
-  return stdout.trimEnd().split('\n').filter((line) => line.trim().length > 0).at(-1) ?? '';
-}
+const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+const lastNonEmptyLine = (s: string): string => s.trimEnd().split('\n').filter((l) => l.trim().length > 0).at(-1) ?? '';
 
 let sharedWorkCliGhShim: string | undefined;
 
@@ -122,8 +117,7 @@ test('fake gh returns required CI reads only for matching fixture arguments', (t
   const head = 'a'.repeat(40);
   const trunk = 'b'.repeat(40);
   const binDir = makeFakeGhDir(fx.root, 'merged', branch, head, trunk);
-  const gh = join(binDir, 'gh');
-  const runGh = (...args: string[]) => spawnSync(gh, args, { encoding: 'utf8' });
+  const runGh = (...args: string[]) => evalSimpleGhShimInProcess(binDir, args, fx.repo, fx.env);
 
   const repoRead = runGh('repo', 'view');
   assert.equal(repoRead.status, 0, repoRead.stderr);

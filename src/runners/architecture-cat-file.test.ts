@@ -1,11 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { deflateSync } from 'node:zlib';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { readArchitectureBatch } from './architecture-cat-file.js';
+
+const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1' };
+
+function git(cwd: string, ...args: string[]): string {
+  const fast = tryExecGitSyncInProcess(cwd, args, gitEnv);
+  if (fast !== undefined) return fast.trim();
+  return execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+}
 
 async function tempDir(t: TestContext): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'svega-cat-file-test-'));
@@ -15,14 +26,17 @@ async function tempDir(t: TestContext): Promise<string> {
 
 async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1'): Promise<string> {
   const dir = await tempDir(t);
-  execFileSync('git', ['init', '-q', `--object-format=${format}`], { cwd: dir });
+  git(dir, 'init', '-q', `--object-format=${format}`);
   return dir;
 }
 
-function writeBlob(repo: string, content: Buffer): string {
-  const path = join(repo, 'blob-fixture');
-  writeFileSync(path, content);
-  return execFileSync('git', ['hash-object', '-w', '--no-filters', '--', path], { cwd: repo, encoding: 'utf8' }).trim();
+function writeBlob(repo: string, content: Buffer, format: 'sha1' | 'sha256' = 'sha1'): string {
+  const payload = Buffer.concat([Buffer.from(`blob ${content.length}\0`, 'latin1'), content]);
+  const oid = createHash(format).update(payload).digest('hex');
+  const dir = join(repo, '.git', 'objects', oid.slice(0, 2));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, oid.slice(2)), deflateSync(payload));
+  return oid;
 }
 
 function record(object: string, content: Buffer): Buffer {
@@ -62,7 +76,7 @@ test('returns records in request order, including repeats', async (t) => {
 test('reads 64 character object IDs from a SHA-256 repository', async (t) => {
   const repo = await repository(t, 'sha256');
   const content = Buffer.from('sha256\n');
-  const object = writeBlob(repo, content);
+  const object = writeBlob(repo, content, 'sha256');
   assert.equal(object.length, 64);
   await assertBytes(repo, [object], record(object, content));
 });

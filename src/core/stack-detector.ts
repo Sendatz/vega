@@ -87,7 +87,8 @@ function inferredSourceRoots(_worktreeRoot: string, root: { readonly dirs: Reado
 }
 
 export function detectStack(worktreeRoot: string): StackId {
-  const manifest = readManifest(worktreeRoot);
+  const root = readRootEntries(worktreeRoot);
+  const manifest = root.files.has('package.json') ? readManifest(worktreeRoot) : undefined;
   const dependencies = new Set(
     [manifest?.dependencies, manifest?.devDependencies, manifest?.peerDependencies, manifest?.optionalDependencies]
       .filter(isRecord)
@@ -97,17 +98,20 @@ export function detectStack(worktreeRoot: string): StackId {
   if (dependencies.has('next')) return 'nextjs';
   if (dependencies.has('@nestjs/core')) return 'nestjs';
   if (dependencies.has('vue') && (dependencies.has('vite') || dependencies.has('vue-tsc'))) return 'vue';
-  if (isFile(join(worktreeRoot, 'pubspec.yaml'))) return 'flutter';
+  if (root.files.has('pubspec.yaml')) return 'flutter';
   if (dependencies.has('@modelcontextprotocol/sdk')) return 'mcp';
-  if (isDirectory(worktreeRoot) && hasTerraformFiles(worktreeRoot)) return 'infra';
-  if (isFile(join(worktreeRoot, 'tsconfig.json')) || dependencies.has('typescript')) return 'node-ts';
+  if ([...root.files].some((name) => name.endsWith('.tf')) || hasSubdirTerraformFiles(worktreeRoot, root.dirs)) return 'infra';
+  if (root.files.has('tsconfig.json') || dependencies.has('typescript')) return 'node-ts';
   return 'generic';
 }
 
 const ignoredTerraformDirs = new Set(['.git', '.terraform', 'node_modules']);
 
-function hasTerraformFiles(worktreeRoot: string): boolean {
-  const directories = [worktreeRoot];
+function hasSubdirTerraformFiles(worktreeRoot: string, rootDirs: ReadonlySet<string>): boolean {
+  const directories: string[] = [];
+  for (const name of rootDirs) {
+    if (!ignoredTerraformDirs.has(name)) directories.push(join(worktreeRoot, name));
+  }
   for (let directory = directories.pop(); directory !== undefined; directory = directories.pop()) {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       if (entry.isFile() && entry.name.endsWith('.tf')) return true;
@@ -165,14 +169,6 @@ function readYamlString(value: string): string {
     }
   }
   return text;
-}
-
-function isFile(path: string): boolean {
-  return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
-}
-
-function isDirectory(path: string): boolean {
-  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
 }
 
 function readManifest(worktreeRoot: string): Record<string, unknown> | undefined {

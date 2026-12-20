@@ -125,7 +125,7 @@ async function buildSharedGuardFixture(): Promise<SharedGuardFixture> {
 }
 
 async function fixture(t: TestContext): Promise<SharedGuardFixture> {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(NOW) });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse(NOW) });
   sharedGuardFixturePromise ??= buildSharedGuardFixture();
   return sharedGuardFixturePromise;
 }

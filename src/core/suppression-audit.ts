@@ -1,4 +1,4 @@
-import { lstat, readFile } from 'node:fs/promises';
+import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { ChangedScope, GateFinding, LineRange, RawCheckOutput } from '../types.js';
 
@@ -47,8 +47,8 @@ export async function runSuppressionAudit(
     const relativePath = relative(worktreeRoot, path);
     if (relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) continue;
     try {
-      if (!(await lstat(path)).isFile()) continue;
-      const source = await readFile(path);
+      if (!lstatSync(path).isFile()) continue;
+      const source = readFileSync(path);
       if (!source.includes(0)) {
         for (const finding of scanSuppressions(file, source.toString('utf8'), ranges)) findings.push(finding);
       }

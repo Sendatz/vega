@@ -34,7 +34,7 @@ import { listAutomationHolds, resolveAutomationHold } from './core/automation-ho
 import { assertHoldOperator } from './cli-hold-operator.js';
 import { parseHoldResolution } from './cli-hold-resolution.js';
 import { recordLandedHolds } from './core/landed-hold-store.js';
-import { assertOutsideResolvedWorktrees, assertOutsideWorktree, environmentForHome, featureCoverageCheck, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, listWorktreeRoots, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
+import { assertOutsideResolvedWorktrees, assertOutsideWorktree, enterDoctorCliTurnScope, environmentForHome, featureCoverageCheck, formatDoctorReportText, inspectUpgradeState, isInsideAnyGitWorktree, leaveDoctorCliTurnScope, listWorktreeRoots, prospectivePath, readRepoConfigText, runDoctor } from './core/doctor.js';
 import type { DoctorReport } from './core/doctor.js';
 import { applyEvolvedRulesToPack, auditRedundantProse, buildEvolveReport, formatEvolveReportMarkdown,
   formatEvolveReportText, mineMistakeClasses } from './core/evolve.js';
@@ -44,8 +44,8 @@ import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaul
   saveFleetStore, transitionFleetStage, upsertFleetItem } from './core/fleet.js';
 import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import {
-  computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot, gitWorktreeRootSync,
-  readRemoteOriginUrlFast, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryDiffLooseRawEntries, tryDiffLooseTreeNumstat,
+  computeChangedScope, computeModelTriggerPaths, enterGitCliTurnScope, execGit, gitPrimaryRepoRoot, gitWorktreeRoot, gitWorktreeRootSync,
+  leaveGitCliTurnScope, readRemoteOriginUrlFast, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryDiffLooseRawEntries, tryDiffLooseTreeNumstat,
   tryFindUniqueLooseMergeBase, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryListWorktreeFilesFast,
   tryReadLooseCommitTree, tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit, tryResolveSymbolicRef,
 } from './core/git.js';
@@ -755,13 +755,18 @@ async function configure(args: Invocation): Promise<number> {
   return 0;
 }
 
-async function repositoryConfigHash(root: string, raw: string | undefined) {
-  let rootEntries: readonly { readonly name: string; isFile(): boolean; isSymbolicLink(): boolean }[];
+type RootDirentLike = { readonly name: string; isFile(): boolean; isSymbolicLink(): boolean };
+
+function readRootEntriesSafe(root: string): readonly RootDirentLike[] | undefined {
   try {
-    rootEntries = readdirSync(root, { withFileTypes: true });
+    return readdirSync(root, { withFileTypes: true });
   } catch {
-    rootEntries = [];
+    return undefined;
   }
+}
+
+async function repositoryConfigHash(root: string, raw: string | undefined, preReadEntries?: readonly RootDirentLike[]) {
+  const rootEntries = preReadEntries ?? readRootEntriesSafe(root) ?? [];
   const candidateNames = new Set<string>(
     rootEntries.filter((e) => e.isFile() || e.isSymbolicLink()).map((e) => e.name),
   );
@@ -934,17 +939,24 @@ async function repository(
 ) {
   const root = preResolved?.root ?? await repoRoot(cwd);
   const identityBase = identityRoot ?? root;
-  const configOutsidePaths = [
-    dirname(args.configDir),
-    args.configDir,
-    ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json'].map((file) => join(args.configDir, file)),
-  ];
+  const configDirStat = lstatSync(args.configDir, { throwIfNoEntry: false });
+  const configDirPresent = configDirStat !== undefined;
+  const configOutsidePaths = configDirPresent
+    ? [
+      dirname(args.configDir),
+      args.configDir,
+      ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json'].map((file) => join(args.configDir, file)),
+    ]
+    : [dirname(args.configDir), args.configDir];
   if (preResolved !== undefined) {
     await assertOutsideResolvedWorktrees(preResolved.roots, ...configOutsidePaths);
   } else {
     await assertOutsideWorktree(root, ...configOutsidePaths);
   }
-  const configDirPresent = lstatSync(args.configDir, { throwIfNoEntry: false }) !== undefined;
+  const rootEntries = readRootEntriesSafe(root);
+  const rootCandidateFiles = rootEntries === undefined
+    ? undefined
+    : new Set(rootEntries.filter((e) => e.isFile() || e.isSymbolicLink()).map((e) => e.name));
   const configPath = join(args.configDir, 'config.json');
   const trustPath = join(args.configDir, 'trust.json');
   const projectsPath = join(args.configDir, 'projects.json');
@@ -952,14 +964,18 @@ async function repository(
     configDirPresent
       ? loadSvegaConfig(configPath)
       : Promise.resolve({ config: createDefaultSvegaConfig(), source: 'default' as const, path: configPath }),
-    readRepoConfigText(root),
+    rootCandidateFiles !== undefined && !rootCandidateFiles.has('.svega.json')
+      ? Promise.resolve(undefined)
+      : readRepoConfigText(root),
     configDirPresent
       ? loadTrustStore(trustPath)
       : Promise.resolve({ version: 1 as const, repos: {}, trustedSources: [] }),
     configDirPresent
       ? loadProjectScopeConfig(projectsPath)
       : Promise.resolve({ config: createDefaultProjectScopeConfig(), source: 'default' as const, path: projectsPath }),
-    readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
+    rootCandidateFiles !== undefined && !rootCandidateFiles.has('package.json')
+      ? Promise.resolve(undefined)
+      : readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
     readRemoteOriginUrlFast(identityBase, args.home, args.env),
   ]);
   const overlay = raw === undefined ? undefined : parseRepoOverlayConfig(raw, join(root, '.svega.json'));
@@ -974,7 +990,7 @@ async function repository(
     ? ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
       .flatMap((key) => isRecord(manifest[key]) ? Object.keys(manifest[key]) : [])
     : [];
-  const inputs = await repositoryConfigHash(root, raw);
+  const inputs = await repositoryConfigHash(root, raw, rootEntries);
   return { root, ...(identityRoot === undefined ? {} : { identityRoot: identityBase }), global, overlay,
     trust: await repositoryTrust(approvalRoot ?? root, inputs, store, identityBase), store, projects, scope,
     stack, name: identity.repoName, org: identity.org, dependencies, configDirPresent };
@@ -8181,6 +8197,8 @@ function validatePlanNextTaskUsage(args: readonly string[], hasSeparator: boolea
 }
 
 export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<number> {
+  enterGitCliTurnScope();
+  enterDoctorCliTurnScope();
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
   try {
@@ -8323,5 +8341,8 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
   } catch (error) {
     write(stderr, `svega: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
+  } finally {
+    leaveGitCliTurnScope();
+    leaveDoctorCliTurnScope();
   }
 }

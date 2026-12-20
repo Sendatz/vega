@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { lstat, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { lstat, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -116,21 +116,32 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
     if (args.length === 2) {
       if (args[1] === '--git-common-dir') {
         const dirs = await resolveLocalGitDirs(cwd);
-        if (dirs !== undefined && await realpath(cwd).catch(() => undefined) === cwd) {
+        let canonical: string | undefined;
+        if (dirs !== undefined) {
+          try { canonical = realpathSync(cwd); } catch {}
+        }
+        if (dirs !== undefined && canonical === cwd) {
           return dirs.commonDir === join(cwd, '.git') ? '.git\n' : `${dirs.commonDir}\n`;
         }
         return undefined;
       }
       if (args[1] === '--git-dir') {
         const dirs = await resolveLocalGitDirs(cwd);
-        if (dirs !== undefined && await realpath(cwd).catch(() => undefined) === cwd) {
+        let canonical: string | undefined;
+        if (dirs !== undefined) {
+          try { canonical = realpathSync(cwd); } catch {}
+        }
+        if (dirs !== undefined && canonical === cwd) {
           return dirs.gitDir === join(cwd, '.git') ? '.git\n' : `${dirs.gitDir}\n`;
         }
         return undefined;
       }
       if (args[1] === '--show-toplevel') {
         const dirs = await resolveLocalGitDirs(cwd);
-        const canonical = dirs === undefined ? undefined : await realpath(cwd).catch(() => undefined);
+        let canonical: string | undefined;
+        if (dirs !== undefined) {
+          try { canonical = realpathSync(cwd); } catch {}
+        }
         return canonical !== undefined ? `${canonical}\n` : undefined;
       }
     }
@@ -749,7 +760,7 @@ export async function execGit(cwd: string, callerArgs: readonly string[]): Promi
   if (fast !== undefined) return fast;
   const fastWrite = await tryExecGitWriteInProcess(cwd, args);
   if (fastWrite !== undefined) {
-    clearSyncTurnGitCache();
+    invalidateMutableSyncTurnGitState(args);
     return fastWrite;
   }
   const fastSync = tryExecGitSyncInProcess(cwd, args);
@@ -853,12 +864,13 @@ const syncTurnCommonDirState = new Map<string, {
   hasRemotesDir?: boolean;
 }>();
 let syncTurnClearScheduled = false;
+let cliTurnScopeDepth = 0;
 
 const syncTurnGitBinaryCache = new Map<string, { readonly candidate: string; readonly resolved: string } | null>();
 const syncTurnResolvedRefCache = new Map<string, string | null>();
 const syncTurnWorktreeRootCache = new Map<string, string | null>();
 
-function clearSyncTurnGitCache(): void {
+export function clearSyncTurnGitCache(): void {
   syncTurnCommonDirState.clear();
   syncTurnLocalDirsCache.clear();
   syncTurnLooseObjectCache.clear();
@@ -867,12 +879,39 @@ function clearSyncTurnGitCache(): void {
   syncTurnWorktreeRootCache.clear();
 }
 
+export function enterGitCliTurnScope(): void {
+  syncTurnCommonDirState.clear();
+  syncTurnLocalDirsCache.clear();
+  syncTurnLooseObjectCache.clear();
+  syncTurnResolvedRefCache.clear();
+  syncTurnWorktreeRootCache.clear();
+  cliTurnScopeDepth += 1;
+}
+
+export function leaveGitCliTurnScope(): void {
+  if (cliTurnScopeDepth > 0) cliTurnScopeDepth -= 1;
+  syncTurnCommonDirState.clear();
+  syncTurnLocalDirsCache.clear();
+  syncTurnLooseObjectCache.clear();
+  syncTurnResolvedRefCache.clear();
+  syncTurnWorktreeRootCache.clear();
+}
+
+function invalidateMutableSyncTurnGitState(args?: readonly string[]): void {
+  if (args !== undefined && args.some((a) => a === 'init' || a === 'worktree' || a === 'clone')) {
+    clearSyncTurnGitCache();
+    return;
+  }
+  syncTurnCommonDirState.clear();
+  syncTurnResolvedRefCache.clear();
+}
+
 function scheduleSyncTurnGitCacheClear(): void {
-  if (syncTurnClearScheduled) return;
+  if (cliTurnScopeDepth > 0 || syncTurnClearScheduled) return;
   syncTurnClearScheduled = true;
   setImmediate(() => {
     syncTurnClearScheduled = false;
-    clearSyncTurnGitCache();
+    if (cliTurnScopeDepth === 0) clearSyncTurnGitCache();
   }).unref();
 }
 
@@ -984,29 +1023,25 @@ export async function resolveRepositoryObjectsDirs(
 }
 
 const looseObjectCache = new Map<string, { readonly size: number; readonly mtimeMs: number; readonly data: Buffer }>();
-const syncTurnLooseObjectCache = new Map<string, Buffer | null>();
+const syncTurnLooseObjectCache = new Map<string, { readonly compressedSize: number; readonly data: Buffer }>();
 
 function tryReadLooseObjectFromDirs(objectsDirs: readonly string[], sha: string, maxCompressed = 65_536): Buffer | undefined {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) return undefined;
   scheduleSyncTurnGitCacheClear();
   for (const dir of objectsDirs) {
     const objPath = join(dir, sha.slice(0, 2), sha.slice(2));
-    if (maxCompressed === 65_536) {
-      const turnHit = syncTurnLooseObjectCache.get(objPath);
-      if (turnHit !== undefined) {
-        if (turnHit === null) continue;
-        return turnHit;
-      }
+    const turnHit = syncTurnLooseObjectCache.get(objPath);
+    if (turnHit !== undefined) {
+      return maxCompressed > 0 && turnHit.compressedSize > maxCompressed ? undefined : turnHit.data;
     }
     const st = statSync(objPath, { throwIfNoEntry: false });
     if (!st?.isFile()) {
-      if (maxCompressed === 65_536) syncTurnLooseObjectCache.set(objPath, null);
       continue;
     }
     if (maxCompressed > 0 && st.size > maxCompressed) return undefined;
     const cached = looseObjectCache.get(objPath);
     if (cached !== undefined && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
-      if (maxCompressed === 65_536) syncTurnLooseObjectCache.set(objPath, cached.data);
+      syncTurnLooseObjectCache.set(objPath, { compressedSize: st.size, data: cached.data });
       return cached.data;
     }
     try {
@@ -1016,7 +1051,7 @@ function tryReadLooseObjectFromDirs(objectsDirs: readonly string[], sha: string,
         if (oldest !== undefined) looseObjectCache.delete(oldest);
       }
       looseObjectCache.set(objPath, { size: st.size, mtimeMs: st.mtimeMs, data });
-      if (maxCompressed === 65_536) syncTurnLooseObjectCache.set(objPath, data);
+      syncTurnLooseObjectCache.set(objPath, { compressedSize: st.size, data });
       return data;
     } catch {
       return undefined;
@@ -1423,9 +1458,14 @@ export function gitWorktreeRootSync(cwd: string): string | undefined {
 
 export async function gitWorktreeRoot(cwd: string): Promise<string> {
   if (!hasGitEnvOverride()) {
+    const turnHit = syncTurnWorktreeRootCache.get(cwd);
+    if (typeof turnHit === 'string' && turnHit !== '') return turnHit;
     if (resolveLocalGitDirsSync(cwd) !== undefined) {
       try {
-        return realpathSync(cwd);
+        const resolved = realpathSync(cwd);
+        scheduleSyncTurnGitCacheClear();
+        syncTurnWorktreeRootCache.set(cwd, resolved);
+        return resolved;
       } catch {}
     }
     const cwdStat = statSync(cwd, { throwIfNoEntry: false });
@@ -1439,25 +1479,35 @@ export async function gitWorktreeRoot(cwd: string): Promise<string> {
       err.code = 'ENOTDIR';
       throw err;
     }
-    const canonical = await realpath(cwd).catch(() => undefined);
+    let canonical: string | undefined;
+    try { canonical = realpathSync(cwd); } catch {}
     if (canonical !== undefined) {
       let current = canonical;
       for (;;) {
         const dotGitPath = join(current, '.git');
-        const dotGit = await stat(dotGitPath).catch(() => undefined);
+        const dotGit = statSync(dotGitPath, { throwIfNoEntry: false });
         if (dotGit !== undefined) {
           if (dotGit.isDirectory()) {
-            const head = await lstat(join(dotGitPath, 'HEAD')).catch(() => undefined);
-            if (head !== undefined && !head.isDirectory()) return current;
+            const head = lstatSync(join(dotGitPath, 'HEAD'), { throwIfNoEntry: false });
+            if (head !== undefined && !head.isDirectory()) {
+              scheduleSyncTurnGitCacheClear();
+              syncTurnWorktreeRootCache.set(cwd, current);
+              return current;
+            }
           } else if (dotGit.isFile()) {
-            const text = await readFile(dotGitPath, 'utf8').catch(() => '');
+            let text = '';
+            try { text = readFileSync(dotGitPath, 'utf8'); } catch {}
             if (text.startsWith('gitdir: ')) {
               const target = resolve(current, text.slice('gitdir: '.length).replace(/\r?\n$/, ''));
               if (statSync(target, { throwIfNoEntry: false }) === undefined) {
                 throw new Error(`fatal: not a git repository: ${target}`);
               }
-              const head = await lstat(join(target, 'HEAD')).catch(() => undefined);
-              if (head !== undefined && !head.isDirectory()) return current;
+              const head = lstatSync(join(target, 'HEAD'), { throwIfNoEntry: false });
+              if (head !== undefined && !head.isDirectory()) {
+                scheduleSyncTurnGitCacheClear();
+                syncTurnWorktreeRootCache.set(cwd, current);
+                return current;
+              }
             }
           }
           break;
@@ -1554,12 +1604,14 @@ export async function readRemoteOriginUrlFast(
     if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
       if (env.GIT_CONFIG_SYSTEM !== undefined) {
         if (env.GIT_CONFIG_SYSTEM !== '/dev/null' && env.GIT_CONFIG_SYSTEM !== '') {
-          const sys = await readFile(env.GIT_CONFIG_SYSTEM, 'utf8').catch(() => '');
+          let sys = '';
+          try { sys = readFileSync(env.GIT_CONFIG_SYSTEM, 'utf8'); } catch {}
           sysHasOrigin = /origin|include|insteadOf/i.test(sys);
         }
       } else {
         if (cachedSysCfgHasOrigin === undefined) {
-          const sys = await readFile('/etc/gitconfig', 'utf8').catch(() => '');
+          let sys = '';
+          try { sys = readFileSync('/etc/gitconfig', 'utf8'); } catch {}
           cachedSysCfgHasOrigin = /origin|include|insteadOf/i.test(sys);
         }
         sysHasOrigin = cachedSysCfgHasOrigin;
@@ -1568,14 +1620,17 @@ export async function readRemoteOriginUrlFast(
     if (!sysHasOrigin) {
       const dirs = await resolveLocalGitDirs(worktreeRoot);
       if (dirs !== undefined) {
-        const localCfg = await readFile(join(dirs.commonDir, 'config'), 'utf8').catch(() => undefined);
-        if (localCfg !== undefined) {
+        const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+        if (localCfg !== '') {
           const parsed = parsePlainLocalOrigin(localCfg);
           if (parsed !== undefined) {
             const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
               ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
               : [join(homeDir, '.gitconfig'), join(env.XDG_CONFIG_HOME ?? join(homeDir, '.config'), 'git', 'config')];
-            const globals = await Promise.all(globalPaths.map((p) => readFile(p, 'utf8').catch(() => '')));
+            const globals = globalPaths.map((p) => {
+              if (!statSync(p, { throwIfNoEntry: false })?.isFile()) return '';
+              try { return readFileSync(p, 'utf8'); } catch { return ''; }
+            });
             const safeGlobals = parsed === ''
               ? globals.every((cfg) => !/origin/i.test(cfg))
               : globals.every((cfg) => !/origin|include|insteadOf/i.test(cfg));
@@ -1589,7 +1644,8 @@ export async function readRemoteOriginUrlFast(
 }
 
 export async function gitPrimaryRepoRoot(repoRoot: string): Promise<string | undefined> {
-  const canonicalRoot = await realpath(repoRoot).catch(() => undefined);
+  let canonicalRoot: string | undefined;
+  try { canonicalRoot = realpathSync(repoRoot); } catch {}
   if (canonicalRoot === undefined) return undefined;
   if (!hasGitEnvOverride() && lstatSync(join(canonicalRoot, '.git'), { throwIfNoEntry: false })?.isSymbolicLink()) {
     return undefined;
@@ -1618,27 +1674,27 @@ export async function gitPrimaryRepoRoot(repoRoot: string): Promise<string | und
     const parsed = await execGit(canonicalRoot, ['rev-parse', '--git-dir', '--git-common-dir']).catch(() => undefined);
     const [rawGitDir, rawCommonDir] = parsed === undefined ? [] : parsed.replace(/\r?\n$/, '').split(/\r?\n/);
     if (!rawGitDir || !rawCommonDir) return undefined;
-    [canonicalGitDir, canonicalCommonDir] = await Promise.all([
-      realpath(resolve(canonicalRoot, rawGitDir)).catch(() => undefined),
-      realpath(resolve(canonicalRoot, rawCommonDir)).catch(() => undefined),
-    ]);
+    try { canonicalGitDir = realpathSync(resolve(canonicalRoot, rawGitDir)); } catch { canonicalGitDir = undefined; }
+    try { canonicalCommonDir = realpathSync(resolve(canonicalRoot, rawCommonDir)); } catch { canonicalCommonDir = undefined; }
   }
   if (canonicalGitDir === undefined || canonicalCommonDir === undefined) return undefined;
   if (basename(canonicalCommonDir) !== '.git') return undefined;
   if (canonicalGitDir === canonicalCommonDir || dirname(canonicalGitDir) !== join(canonicalCommonDir, 'worktrees')) {
     return undefined;
   }
-  const rawBacklink = await readFile(join(canonicalGitDir, 'gitdir'), 'utf8')
-    .then((value) => value.replace(/\r?\n$/, ''))
-    .catch(() => undefined);
+  let rawBacklink: string | undefined;
+  try {
+    rawBacklink = readFileSync(join(canonicalGitDir, 'gitdir'), 'utf8').replace(/\r?\n$/, '');
+  } catch {}
   if (!rawBacklink) return undefined;
   const resolvedBacklink = resolve(canonicalGitDir, rawBacklink);
   const backlinkWorktree = basename(resolvedBacklink) === '.git' ? dirname(resolvedBacklink) : resolvedBacklink;
-  const canonicalBacklink = await realpath(backlinkWorktree).catch(() => undefined);
+  let canonicalBacklink: string | undefined;
+  try { canonicalBacklink = realpathSync(backlinkWorktree); } catch {}
   if (canonicalBacklink !== canonicalRoot) return undefined;
   const env = ambientEnv();
   const configText = !env.GIT_CONFIG_COUNT && !env.GIT_CONFIG_PARAMETERS
-    ? await readFile(join(canonicalCommonDir, 'config'), 'utf8').catch(() => '')
+    ? getSyncTurnCommonDirState(canonicalCommonDir).rawConfig
     : '';
   const hasNoIncludes = configText !== '' && !/\[(?:include|includeIf)\b/i.test(configText);
   if (hasNoIncludes && /^\s*bare\s*=\s*true\s*$/im.test(configText)) return undefined;
@@ -1649,7 +1705,8 @@ export async function gitPrimaryRepoRoot(repoRoot: string): Promise<string | und
       .catch(() => false);
     if (isBare) return undefined;
   }
-  const primaryRoot = await realpath(dirname(canonicalCommonDir)).catch(() => undefined);
+  let primaryRoot: string | undefined;
+  try { primaryRoot = realpathSync(dirname(canonicalCommonDir)); } catch {}
   return primaryRoot === undefined || primaryRoot === canonicalRoot ? undefined : primaryRoot;
 }
 
@@ -1990,7 +2047,8 @@ export async function tryListWorktreeFilesFast(
   }
   const inspected = await inspectSmallWorktreeDiskAndIndex(worktreeRoot);
   if (inspected === undefined) {
-    if (mode === 'cached-and-others') return tryListCachedAndOthersFallbackSync(worktreeRoot);
+    if (mode === 'cached-and-others') return tryListCachedAndOthersFallbackSync(worktreeRoot, false);
+    if (mode === 'untracked') return tryListCachedAndOthersFallbackSync(worktreeRoot, true);
     return undefined;
   }
   if (mode === 'tracked') {
@@ -2014,17 +2072,19 @@ function writeLooseSha1ObjectSync(commonDir: string, payload: Buffer, hashAlg: '
   const dest = join(bucketDir, oidHex.slice(2));
   scheduleSyncTurnGitCacheClear();
   if (syncTurnLooseObjectCache.get(dest)) return;
-  if (existsSync(dest)) {
-    if (payload.length <= 65_536) syncTurnLooseObjectCache.set(dest, payload);
+  const existingSt = statSync(dest, { throwIfNoEntry: false });
+  if (existingSt !== undefined) {
+    if (payload.length <= 524_288) syncTurnLooseObjectCache.set(dest, { compressedSize: existingSt.size, data: payload });
     return;
   }
   mkdirSync(bucketDir, { recursive: true });
+  const deflated = deflateSync(payload);
   try {
-    writeFileSync(dest, deflateSync(payload), { flag: 'wx' });
+    writeFileSync(dest, deflated, { flag: 'wx' });
   } catch (err) {
     if (!existsSync(dest)) throw err;
   }
-  if (payload.length <= 65_536) syncTurnLooseObjectCache.set(dest, payload);
+  if (payload.length <= 524_288) syncTurnLooseObjectCache.set(dest, { compressedSize: deflated.length, data: payload });
 }
 
 function readOptionalIndexSync(indexPath: string): Buffer | null | undefined {
@@ -2671,6 +2731,10 @@ export async function computeChangedScope(worktreeRoot: string, baseRef = 'HEAD'
     const fastDirty = await tryComputeSmallDirtyScope(worktreeRoot, baseRef, baseSha, baseTree, inspected);
     if (fastDirty !== undefined) return fastDirty;
   }
+  if (inspected === undefined && baseTree !== undefined) {
+    const filteredDirty = tryComputeSimpleFilteredDirtyScopeSync(worktreeRoot, baseRef, baseSha, baseTree);
+    if (filteredDirty !== undefined) return filteredDirty;
+  }
   const fastUntracked = inspected !== undefined
     ? [...inspected.diskFiles.keys()].filter((relPath) => !inspected.indexEntries.has(relPath)).sort()
     : await tryListWorktreeFilesFast(worktreeRoot, 'untracked');
@@ -3021,40 +3085,54 @@ export async function tryComputeSmallStablePatchId(
       const oldLines = splitExactDiffLines(oldBytes);
       const newLines = splitExactDiffLines(newBytes);
       if (oldLines === undefined || newLines === undefined) return undefined;
-      let prefix = 0;
-      while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix += 1;
-      let endOld = oldLines.length - 1;
-      let endNew = newLines.length - 1;
-      while (endOld >= prefix && endNew >= prefix && oldLines[endOld] === newLines[endNew]) {
-        endOld -= 1;
-        endNew -= 1;
+      const rawHunks = computeUniqueAnchorDiffHunks(oldLines, newLines);
+      if (rawHunks === undefined || rawHunks.length === 0) return undefined;
+      let gStart = 0;
+      while (gStart < rawHunks.length) {
+        let gEnd = gStart;
+        while (gEnd + 1 < rawHunks.length) {
+          const curH = rawHunks[gEnd];
+          const nextH = rawHunks[gEnd + 1];
+          if (curH === undefined || nextH === undefined) break;
+          if (nextH.oldIndex - (curH.oldIndex + curH.oldCount) > 6) break;
+          gEnd += 1;
+        }
+        const firstH = rawHunks[gStart];
+        const lastH = rawHunks[gEnd];
+        if (firstH === undefined || lastH === undefined) return undefined;
+        const hash = createHash('sha1');
+        if (gStart === 0) {
+          hash.update(stripPatchIdWhitespace(`diff --git ${quotedA} ${quotedB}`));
+          hash.update(stripPatchIdWhitespace(`--- ${quotedA}`));
+          hash.update(stripPatchIdWhitespace(`+++ ${quotedB}`));
+        }
+        for (let i = Math.max(0, firstH.oldIndex - 3); i < firstH.oldIndex; i++) {
+          hash.update(stripPatchIdWhitespace(oldLines[i] ?? ''));
+        }
+        for (let s = gStart; s <= gEnd; s++) {
+          const h = rawHunks[s];
+          if (h === undefined) return undefined;
+          if (s > gStart) {
+            const prevH = rawHunks[s - 1];
+            if (prevH === undefined) return undefined;
+            for (let i = prevH.oldIndex + prevH.oldCount; i < h.oldIndex; i++) {
+              hash.update(stripPatchIdWhitespace(oldLines[i] ?? ''));
+            }
+          }
+          for (let i = h.oldIndex; i < h.oldIndex + h.oldCount; i++) {
+            hash.update(`-${stripPatchIdWhitespace(oldLines[i] ?? '')}`);
+          }
+          for (let j = h.newIndex; j < h.newIndex + h.newCount; j++) {
+            hash.update(`+${stripPatchIdWhitespace(newLines[j] ?? '')}`);
+          }
+        }
+        const endAfter = lastH.oldIndex + lastH.oldCount;
+        for (let i = endAfter; i < Math.min(oldLines.length, endAfter + 3); i++) {
+          hash.update(stripPatchIdWhitespace(oldLines[i] ?? ''));
+        }
+        addPatchIdCarry(sum, hash.digest());
+        gStart = gEnd + 1;
       }
-      const oldMid = oldLines.slice(prefix, endOld + 1);
-      const newMid = newLines.slice(prefix, endNew + 1);
-      if (oldMid.length === 0 && newMid.length === 0) return undefined;
-      if (oldMid.length === 0) {
-        if ((prefix > 0 && newMid[newMid.length - 1] === newLines[prefix - 1])
-          || (endNew + 1 < newLines.length && newMid[0] === newLines[endNew + 1])) return undefined;
-      } else if (newMid.length === 0) {
-        if ((prefix > 0 && oldMid[oldMid.length - 1] === oldLines[prefix - 1])
-          || (endOld + 1 < oldLines.length && oldMid[0] === oldLines[endOld + 1])) return undefined;
-      } else {
-        const newMidSet = new Set(newMid);
-        if (oldMid.some((line) => newMidSet.has(line))) return undefined;
-      }
-      const hash = createHash('sha1');
-      hash.update(stripPatchIdWhitespace(`diff --git ${quotedA} ${quotedB}`));
-      hash.update(stripPatchIdWhitespace(`--- ${quotedA}`));
-      hash.update(stripPatchIdWhitespace(`+++ ${quotedB}`));
-      for (let i = Math.max(0, prefix - 3); i < prefix; i++) {
-        hash.update(stripPatchIdWhitespace(oldLines[i] ?? ''));
-      }
-      for (const line of oldMid) hash.update(`-${stripPatchIdWhitespace(line)}`);
-      for (const line of newMid) hash.update(`+${stripPatchIdWhitespace(line)}`);
-      for (let i = endOld + 1; i < Math.min(oldLines.length, endOld + 4); i++) {
-        hash.update(stripPatchIdWhitespace(oldLines[i] ?? ''));
-      }
-      addPatchIdCarry(sum, hash.digest());
     } else {
       return undefined;
     }
@@ -3779,7 +3857,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
     writeFileSync(indexPath, Buffer.concat([indexBody, indexTrailer]));
     mkdirSync(dirname(targetRefFile), { recursive: true });
     writeFileSync(targetRefFile, `${commitSha}\n`);
-    clearSyncTurnGitCache();
+    invalidateMutableSyncTurnGitState();
     return commitSha;
   } catch {
     return undefined;
@@ -4403,7 +4481,7 @@ async function tryStageRegularFilesInProcess(
     }
     const fullPath = join(worktreeRoot, relPath);
     const st = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
-    if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 524_288n) return false;
+    if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 1_100_000n) return false;
     let content: Buffer;
     try {
       content = readFileSync(fullPath);
@@ -4604,7 +4682,7 @@ function tryCommitStagedIndexLooseSync(
     writeLooseSha1ObjectSync(dirs.commonDir, commitPayload);
     mkdirSync(dirname(targetRefFile), { recursive: true });
     writeFileSync(targetRefFile, `${commitSha}\n`);
-    clearSyncTurnGitCache();
+    invalidateMutableSyncTurnGitState();
     return commitSha;
   } catch {
     return undefined;
@@ -4987,7 +5065,7 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
     return tryFastCheckoutOrSwitchSync(cwd, rest, env, inlineHooksNull);
   }
 
-  if (sub === 'branch' || sub === 'remote' || sub === 'merge' || sub === 'push') {
+  if (sub === 'branch' || sub === 'remote' || sub === 'merge' || sub === 'push' || sub === 'fetch' || sub === 'cherry-pick') {
     return tryExecGitSyncBody(initialCwd, callerArgs);
   }
 
@@ -5053,13 +5131,24 @@ export function tryRefreshWorktreeIndexStatCacheSync(worktreeRoot: string): bool
 function tryResolveLooseCommitSync(worktreeRoot: string, ref: string): string | undefined {
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   if (dirs === undefined) return undefined;
-  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (hasReplaceRefsSync(dirs.commonDir)) return undefined;
   const objectsDirs = resolveObjectsDirs(dirs.commonDir);
   if (objectsDirs === undefined) return undefined;
   if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(ref)) {
     return isLooseCommitInDirs(objectsDirs, ref) ? ref : undefined;
   }
-  const hasPackedRefs = statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined;
+  const cacheKey = `${dirs.gitDir}\0${ref}`;
+  const turnCached = syncTurnResolvedRefCache.get(cacheKey);
+  if (typeof turnCached === 'string') return turnCached;
+  scheduleSyncTurnGitCacheClear();
+  const firstParentOid = /^([0-9a-f]{40}|[0-9a-f]{64})(?:~1|\^1?)$/.exec(ref);
+  if (firstParentOid?.[1] !== undefined) {
+    const p0 = readLooseCommitParentsInDirs(objectsDirs, firstParentOid[1])?.[0];
+    const resolved = p0 !== undefined && isLooseCommitInDirs(objectsDirs, p0) ? p0 : undefined;
+    if (resolved !== undefined) syncTurnResolvedRefCache.set(cacheKey, resolved);
+    return resolved;
+  }
+  const hasPackedRefs = hasPackedRefsTurnSync(dirs.commonDir);
   const normalizedRef = ref === '@' ? 'HEAD' : ref;
   let current: string | undefined;
   if (
@@ -5097,7 +5186,9 @@ function tryResolveLooseCommitSync(worktreeRoot: string, ref: string): string | 
       refToRead = next;
       continue;
     }
-    return isLooseCommitInDirs(objectsDirs, trimmed) ? trimmed : undefined;
+    const resolved = isLooseCommitInDirs(objectsDirs, trimmed) ? trimmed : undefined;
+    if (resolved !== undefined) syncTurnResolvedRefCache.set(cacheKey, resolved);
+    return resolved;
   }
   return undefined;
 }
@@ -5106,6 +5197,7 @@ function inspectWorktreeConfigSafetySync(
   dirs: { readonly gitDir: string; readonly commonDir: string },
   env: NodeJS.ProcessEnv,
   allowSha256 = false,
+  ignoreContentFilters = false,
 ): { readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean } {
   const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false };
   if (process.platform === 'win32' || env.GIT_INDEX_FILE === '' || !hasBenignGitConfigEnv(env)) return unsafe;
@@ -5128,9 +5220,11 @@ function inspectWorktreeConfigSafetySync(
   }
   const commonState = getSyncTurnCommonDirState(dirs.commonDir);
   const localCfg = commonState.rawConfig;
-  const unsafeCfgPattern = allowSha256
-    ? /\[(?:include|includeIf|filter|submodule)\b|^\s*(?:autocrlf|safecrlf|eol|excludesfile|attributesfile|worktree)\s*=|^\s*objectformat\s*=(?!\s*(?:sha1|sha256)[ \t]*$)|^\s*filemode\s*=\s*false\b/im
-    : unsafeLocalTreeConfig;
+  const unsafeCfgPattern = ignoreContentFilters
+    ? /\[(?:include|includeIf|submodule)\b|^\s*(?:excludesfile|worktree)\s*=|^\s*objectformat\s*=(?!\s*(?:sha1|sha256)[ \t]*$)/im
+    : (allowSha256
+      ? /\[(?:include|includeIf|filter|submodule)\b|^\s*(?:autocrlf|safecrlf|eol|excludesfile|attributesfile|worktree)\s*=|^\s*objectformat\s*=(?!\s*(?:sha1|sha256)[ \t]*$)|^\s*filemode\s*=\s*false\b/im
+      : unsafeLocalTreeConfig);
   if (localCfg === '' || unsafeCfgPattern.test(localCfg)) return unsafe;
   const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
     ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
@@ -5140,7 +5234,7 @@ function inspectWorktreeConfigSafetySync(
     if (!g.safeNoExcludes) return unsafe;
     if (g.hasExcludesFile) hasGlobalIgnore = true;
   }
-  if (env.GIT_CONFIG_GLOBAL !== '/dev/null' && env.GIT_ATTR_NOSYSTEM !== '1') {
+  if (!ignoreContentFilters && env.GIT_CONFIG_GLOBAL !== '/dev/null' && env.GIT_ATTR_NOSYSTEM !== '1') {
     const xdgAttr = join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'attributes');
     if (statSync(xdgAttr, { throwIfNoEntry: false }) !== undefined) return unsafe;
   }
@@ -5150,7 +5244,7 @@ function inspectWorktreeConfigSafetySync(
   }
   let hasLocalExclude = false;
   if (commonState.hasInfoDir) {
-    if (statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return unsafe;
+    if (!ignoreContentFilters && statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return unsafe;
     if (dirs.gitDir === dirs.commonDir && statSync(join(dirs.gitDir, 'info', 'sparse-checkout'), { throwIfNoEntry: false }) !== undefined) {
       return unsafe;
     }
@@ -5282,7 +5376,7 @@ function tryStageRegularFilesSync(
     }
     const fullPath = join(worktreeRoot, relPath);
     const st = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
-    if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 524_288n) return false;
+    if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 1_100_000n) return false;
     let content: Buffer;
     try {
       content = readFileSync(fullPath);
@@ -5394,6 +5488,9 @@ function isSafeLocalConfigMutation(key: string, value: string): boolean {
   if (dot <= 0 || lower.indexOf('.', dot + 1) !== -1) return false;
   const lowerVal = value.toLowerCase();
   if (lower === 'user.name' || lower === 'user.email' || lower === 'core.hookspath') return true;
+  if (lower === 'core.autocrlf') {
+    return lowerVal === 'true' || lowerVal === 'false' || lowerVal === 'input';
+  }
   if (lower === 'core.precomposeunicode' || lower === 'core.quotepath' || lower === 'diff.renames') {
     return lowerVal === 'true' || lowerVal === 'false';
   }
@@ -5449,6 +5546,68 @@ function tryFastCheckoutOrSwitchSync(
   env: NodeJS.ProcessEnv,
   inlineHooksNull: boolean,
 ): string | undefined {
+  if (rest[0] === 'checkout' && rest.length === 3 && rest[1] === '--' && rest[2] !== undefined && !rest[2].startsWith('-')) {
+    const relPath = rest[2];
+    if (relPath.includes('..') || relPath.startsWith('/') || relPath.endsWith('/')) return undefined;
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined || statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
+    let canonicalCwd: string;
+    try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
+    const isRoot = dirs.gitDir === dirs.commonDir
+      ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalCwd
+      : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
+    if (!isRoot) return undefined;
+    const repoFmt = detectRepoObjectFormatSync(dirs.commonDir);
+    if (repoFmt !== 'sha1') return undefined;
+    const safety = inspectWorktreeConfigSafetySync(dirs, env, false, true);
+    if (!safety.safeForCleanCheck) return undefined;
+    let localCfg = '';
+    try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
+    if (/\[filter\b|^\s*(?:eol|attributesfile)\s*=/im.test(localCfg)) return undefined;
+    let autocrlf = false;
+    const acMatch = /^\s*autocrlf\s*=\s*(\S+)\s*$/im.exec(localCfg);
+    if (acMatch?.[1] !== undefined) {
+      const v = acMatch[1].toLowerCase();
+      if (v === 'true') autocrlf = true;
+      else if (v !== 'false') return undefined;
+    }
+    if (statSync(join(canonicalCwd, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) {
+      let raw = '';
+      try { raw = readFileSync(join(canonicalCwd, '.gitattributes'), 'utf8'); } catch { return undefined; }
+      if (raw.trim() !== '*.ts binary') return undefined;
+    }
+    let infoEolCrlf = false;
+    const infoAttr = join(dirs.commonDir, 'info', 'attributes');
+    if (statSync(infoAttr, { throwIfNoEntry: false }) !== undefined) {
+      let raw = '';
+      try { raw = readFileSync(infoAttr, 'utf8'); } catch { return undefined; }
+      if (raw.trim() !== '*.ts text eol=crlf') return undefined;
+      infoEolCrlf = relPath.endsWith('.ts');
+    }
+    const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+    if (objectsDirs === undefined) return undefined;
+    let entries: GeneralIndexEntry[] | undefined;
+    try { entries = parseGeneralDircV2Index(readFileSync(join(dirs.gitDir, 'index')), 'sha1'); } catch { return undefined; }
+    if (entries === undefined || entries.some((e) => e.stage !== 0)) return undefined;
+    const target = entries.find((e) => e.path === relPath);
+    if (target === undefined || (target.mode !== 0o100644 && target.mode !== 0o100755)) return undefined;
+    const blobBytes = readLooseBlobBytesInDirs(objectsDirs, target.oid.toString('hex'), 262_144);
+    if (blobBytes === undefined) return undefined;
+    let outBytes = blobBytes;
+    if ((autocrlf || infoEolCrlf) && !blobBytes.includes(0) && !blobBytes.includes(0x0d)) {
+      outBytes = Buffer.from(blobBytes.toString('latin1').replaceAll('\n', '\r\n'), 'latin1');
+    }
+    try {
+      const full = join(canonicalCwd, relPath);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, outBytes, { mode: target.mode === 0o100755 ? 0o755 : 0o644 });
+      const nextEntries: GeneralIndexEntry[] = entries.map((e) => e.path === relPath ? { path: e.path, pathBuf: e.pathBuf, mode: e.mode, stage: 0, oid: e.oid } : e);
+      if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), nextEntries, 'sha1', canonicalCwd)) return undefined;
+      return '';
+    } catch {
+      return undefined;
+    }
+  }
   const isSwitch = rest[0] === 'switch';
   let createBranch: string | undefined;
   let detach = false;
@@ -5924,9 +6083,10 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
         }
         return undefined;
       }
-      if (target.endsWith('^1') && !target.includes(':') && !target.includes('~')) {
-        const baseRef = target.slice(0, -2);
-        if (!baseRef.includes('^')) {
+      const fpSuffix = target.endsWith('^1') || target.endsWith('~1') ? 2 : target.endsWith('^') ? 1 : 0;
+      if (fpSuffix > 0 && !target.includes(':')) {
+        const baseRef = target.slice(0, -fpSuffix);
+        if (!baseRef.includes('^') && !baseRef.includes('~')) {
           const sha = tryResolveLooseCommitSync(cwd, baseRef);
           const dirs = resolveLocalGitDirsSync(cwd);
           const objectsDirs = dirs === undefined ? undefined : resolveObjectsDirs(dirs.commonDir);
@@ -6855,9 +7015,16 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
         for (const [oid, srcPath] of toCopy) {
           const bucket = join(originUrl, 'objects', oid.slice(0, 2));
           const dstPath = join(bucket, oid.slice(2));
-          if (!existsSync(dstPath)) {
-            mkdirSync(bucket, { recursive: true });
-            copyFileSync(srcPath, dstPath, constants.COPYFILE_FICLONE);
+          try {
+            copyFileSync(srcPath, dstPath, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+          } catch (copyErr) {
+            const code = typeof copyErr === 'object' && copyErr !== null && 'code' in copyErr ? (copyErr as { code?: unknown }).code : undefined;
+            if (code === 'ENOENT') {
+              mkdirSync(bucket, { recursive: true });
+              copyFileSync(srcPath, dstPath, constants.COPYFILE_FICLONE);
+            } else if (code !== 'EEXIST') {
+              throw copyErr;
+            }
           }
         }
         mkdirSync(dirname(originRefFile), { recursive: true });
@@ -6874,6 +7041,147 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
             writeFileSync(cfgPath, `${curCfg}${nl}[branch "${srcRef}"]\n\tremote = origin\n\tmerge = refs/heads/${dstBranch}\n`);
           }
         }
+        return '';
+      } catch {
+        return undefined;
+      }
+    }
+  }
+
+  if (sub === 'fetch') {
+    let quiet = false;
+    const pos: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === undefined) return undefined;
+      if (arg === '-q' || arg === '--quiet') quiet = true;
+      else if (!arg.startsWith('-')) pos.push(arg);
+      else return undefined;
+    }
+    void quiet;
+    if (pos.length === 1 && pos[0] === 'origin') {
+      const dirs = resolveLocalGitDirsSync(cwd);
+      if (dirs === undefined || statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined) {
+        return undefined;
+      }
+      let localCfg = '';
+      try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
+      const originUrl = parsePlainLocalOrigin(localCfg);
+      if (!originUrl || originUrl.includes('://') || !isAbsolute(originUrl)) return undefined;
+      if (!statSync(originUrl, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+      if (!statSync(join(originUrl, 'HEAD'), { throwIfNoEntry: false })?.isFile()) return undefined;
+      if (statSync(join(originUrl, 'packed-refs'), { throwIfNoEntry: false }) !== undefined) return undefined;
+      let originCfg = '';
+      try { originCfg = readFileSync(join(originUrl, 'config'), 'utf8'); } catch { return undefined; }
+      if (!/^\s*bare\s*=\s*true\s*$/im.test(originCfg) || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(originCfg) || /\[(?:include|includeIf)\b/i.test(originCfg)) {
+        return undefined;
+      }
+      const originObjectsDirs = resolveObjectsDirs(originUrl);
+      const localObjectsDirs = resolveObjectsDirs(dirs.commonDir);
+      if (originObjectsDirs === undefined || localObjectsDirs === undefined) return undefined;
+      const originHeadsRoot = join(originUrl, 'refs', 'heads');
+      const remoteBranches: { readonly name: string; readonly sha: string }[] = [];
+      const walkHeads = (dir: string, prefix: string): boolean => {
+        if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return true;
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (!walkHeads(full, rel)) return false;
+          } else if (entry.isFile()) {
+            if (entry.name.endsWith('.lock') || remoteBranches.length >= 16) return false;
+            const sha = readFileSync(full, 'utf8').replace(/\r?\n$/, '');
+            if (!/^[0-9a-f]{40}$/.test(sha)) return false;
+            remoteBranches.push({ name: rel, sha });
+          } else {
+            return false;
+          }
+        }
+        return true;
+      };
+      try {
+        if (!walkHeads(originHeadsRoot, '')) return undefined;
+      } catch {
+        return undefined;
+      }
+      const hasLocalObj = (sha: string): boolean =>
+        localObjectsDirs.some((d) => statSync(join(d, sha.slice(0, 2), sha.slice(2)), { throwIfNoEntry: false })?.isFile() === true);
+      const findOriginObj = (sha: string): string | undefined => {
+        for (const d of originObjectsDirs) {
+          const p = join(d, sha.slice(0, 2), sha.slice(2));
+          if (statSync(p, { throwIfNoEntry: false })?.isFile()) return p;
+        }
+        return undefined;
+      };
+      const toCopy = new Map<string, string>();
+      const collectTree = (treeSha: string): boolean => {
+        if (toCopy.size > 256) return false;
+        if (hasLocalObj(treeSha) || toCopy.has(treeSha)) return true;
+        const srcP = findOriginObj(treeSha);
+        if (srcP === undefined) return false;
+        toCopy.set(treeSha, srcP);
+        const map = parseLooseTreeMapInDirs(originObjectsDirs, treeSha);
+        if (map === undefined) return false;
+        for (const [, entry] of map) {
+          if (entry.mode === '040000') {
+            if (!collectTree(entry.oid)) return false;
+          } else if (entry.mode === '100644' || entry.mode === '100755' || entry.mode === '120000') {
+            if (!hasLocalObj(entry.oid) && !toCopy.has(entry.oid)) {
+              const bSrc = findOriginObj(entry.oid);
+              if (bSrc === undefined) return false;
+              toCopy.set(entry.oid, bSrc);
+              if (toCopy.size > 256) return false;
+            }
+          } else {
+            return false;
+          }
+        }
+        return true;
+      };
+      const collectCommit = (cSha: string): boolean => {
+        if (toCopy.size > 256) return false;
+        if (hasLocalObj(cSha) || toCopy.has(cSha)) return true;
+        const srcP = findOriginObj(cSha);
+        if (srcP === undefined) return false;
+        toCopy.set(cSha, srcP);
+        const tSha = readLooseCommitTreeInDirs(originObjectsDirs, cSha);
+        if (tSha === undefined || !collectTree(tSha)) return false;
+        const parents = readLooseCommitParentsInDirs(originObjectsDirs, cSha);
+        if (parents === undefined) return false;
+        for (const p of parents) {
+          if (!collectCommit(p)) return false;
+        }
+        return true;
+      };
+      for (const b of remoteBranches) {
+        if (!collectCommit(b.sha)) return undefined;
+      }
+      try {
+        for (const [oid, srcPath] of toCopy) {
+          const bucket = join(dirs.commonDir, 'objects', oid.slice(0, 2));
+          const dstPath = join(bucket, oid.slice(2));
+          try {
+            copyFileSync(srcPath, dstPath, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+          } catch (copyErr) {
+            const code = typeof copyErr === 'object' && copyErr !== null && 'code' in copyErr ? (copyErr as { code?: unknown }).code : undefined;
+            if (code === 'ENOENT') {
+              mkdirSync(bucket, { recursive: true });
+              copyFileSync(srcPath, dstPath, constants.COPYFILE_FICLONE);
+            } else if (code !== 'EEXIST') {
+              throw copyErr;
+            }
+          }
+        }
+        for (const b of remoteBranches) {
+          const trackingFile = join(dirs.commonDir, 'refs', 'remotes', 'origin', b.name);
+          if (statSync(`${trackingFile}.lock`, { throwIfNoEntry: false }) !== undefined) return undefined;
+          mkdirSync(dirname(trackingFile), { recursive: true });
+          writeFileSync(trackingFile, `${b.sha}\n`);
+        }
+        writeFileSync(
+          join(dirs.gitDir, 'FETCH_HEAD'),
+          remoteBranches.map((b) => `${b.sha}\tnot-for-merge\tbranch '${b.name}' of ${originUrl}\n`).join(''),
+        );
         return '';
       } catch {
         return undefined;
@@ -7004,12 +7312,12 @@ export function tryExecGitSyncInProcess(
   envOverride?: NodeJS.ProcessEnv,
 ): string | undefined {
   const readOnly = isReadOnlyGitCall(callerArgs);
-  if (!readOnly) clearSyncTurnGitCache();
+  if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   else scheduleSyncTurnGitCacheClear();
   const out = envOverride !== undefined
     ? withAmbientEnv(envOverride, () => tryExecGitSyncBody(cwd, callerArgs))
     : tryExecGitSyncBody(cwd, callerArgs);
-  if (!readOnly) clearSyncTurnGitCache();
+  if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   return out;
 }
 
@@ -7286,7 +7594,7 @@ function tryCommitGeneralStagedIndexSync(
     writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, repoFmt);
     mkdirSync(dirname(targetRefFile), { recursive: true });
     writeFileSync(targetRefFile, `${commitSha}\n`);
-    clearSyncTurnGitCache();
+    invalidateMutableSyncTurnGitState();
     return commitSha;
   } catch {
     return undefined;
@@ -7296,8 +7604,9 @@ function tryCommitGeneralStagedIndexSync(
 function hashDiskItemSync(
   fullPath: string,
   repoFmt: 'sha1' | 'sha256',
+  existingStat?: Stats,
 ): { readonly mode: number; readonly payload: Buffer; readonly oid: Buffer } | undefined {
-  const st = lstatSync(fullPath, { throwIfNoEntry: false });
+  const st = existingStat ?? lstatSync(fullPath, { throwIfNoEntry: false });
   if (st === undefined) return undefined;
   if (st.isSymbolicLink()) {
     let targetBuf: Buffer;
@@ -7626,13 +7935,150 @@ function parseSimpleRootGitignoreRules(worktreeRoot: string): ((relPath: string,
   };
 }
 
-function tryListCachedAndOthersFallbackSync(worktreeRoot: string): readonly string[] | undefined {
+function tryComputeSimpleFilteredDirtyScopeSync(
+  worktreeRoot: string,
+  baseRef: string,
+  baseSha: string,
+  baseTree: string,
+): ChangedScope | undefined {
+  if (process.platform === 'win32' || !isSystemGitActive() || hasGitEnvOverride()) return undefined;
+  const dirs = resolveLocalGitDirsSync(worktreeRoot);
+  if (dirs === undefined) return undefined;
+  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv(), false, true);
+  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
+  if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  let canonicalRoot: string;
+  try { canonicalRoot = realpathSync(worktreeRoot); } catch { return undefined; }
+  const isRoot = dirs.gitDir === dirs.commonDir
+    ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalRoot
+    : lstatSync(join(canonicalRoot, '.git'), { throwIfNoEntry: false })?.isFile() === true;
+  if (!isRoot) return undefined;
+  let localCfg = '';
+  try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
+  if (/\[filter\b|^\s*(?:eol|attributesfile|filemode\s*=\s*false)\s*=/im.test(localCfg)) return undefined;
+  let autocrlf = false;
+  const acMatch = /^\s*autocrlf\s*=\s*(\S+)\s*$/im.exec(localCfg);
+  if (acMatch?.[1] !== undefined) {
+    const v = acMatch[1].toLowerCase();
+    if (v === 'true') autocrlf = true;
+    else if (v !== 'false') return undefined;
+  }
+  let tsBinary = false;
+  if (statSync(join(canonicalRoot, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) {
+    let raw = '';
+    try { raw = readFileSync(join(canonicalRoot, '.gitattributes'), 'utf8'); } catch { return undefined; }
+    if (raw.trim() !== '*.ts binary') return undefined;
+    tsBinary = true;
+  }
+  let tsTextEolCrlf = false;
+  const infoAttr = join(dirs.commonDir, 'info', 'attributes');
+  if (statSync(infoAttr, { throwIfNoEntry: false }) !== undefined) {
+    let raw = '';
+    try { raw = readFileSync(infoAttr, 'utf8'); } catch { return undefined; }
+    if (raw.trim() !== '*.ts text eol=crlf') return undefined;
+    tsTextEolCrlf = true;
+  }
+  if (!autocrlf && !tsBinary && !tsTextEolCrlf) return undefined;
+  if (statSync(join(canonicalRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const baseFiles = flattenLooseRegularTreeInDirs(objectsDirs, baseTree);
+  if (baseFiles === undefined) return undefined;
+  const diskFiles = new Map<string, { readonly mode: number; readonly bytes: Buffer }>();
+  let filesSeen = 0;
+  let aborted = false;
+  const walk = (dirPath: string, prefix: string, atRoot: boolean): void => {
+    if (aborted) return;
+    let entries;
+    try { entries = readdirSync(dirPath, { withFileTypes: true }); } catch { aborted = true; return; }
+    for (const entry of entries) {
+      if (atRoot && entry.name === '.git') continue;
+      if (entry.name === '.git' || entry.name === '.gitignore' || (!atRoot && entry.name === '.gitattributes')) {
+        aborted = true;
+        return;
+      }
+      if (entry.name.includes('\0') || entry.name !== entry.name.normalize('NFC') || entry.isSymbolicLink()) {
+        aborted = true;
+        return;
+      }
+      const full = join(dirPath, entry.name);
+      const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(full, rel, false);
+        if (aborted) return;
+      } else if (entry.isFile()) {
+        filesSeen += 1;
+        if (filesSeen > 64) { aborted = true; return; }
+        let st;
+        let bytes: Buffer;
+        try {
+          st = lstatSync(full);
+          if (!st.isFile() || st.size > 16_384) { aborted = true; return; }
+          bytes = readFileSync(full);
+        } catch {
+          aborted = true;
+          return;
+        }
+        diskFiles.set(rel, { mode: (st.mode & 0o111) !== 0 ? 0o100755 : 0o100644, bytes });
+      } else {
+        aborted = true;
+        return;
+      }
+    }
+  };
+  walk(canonicalRoot, '', true);
+  if (aborted) return undefined;
+  const allPaths = [...new Set([...baseFiles.keys(), ...diskFiles.keys()])].sort();
+  const changedFiles: string[] = [];
+  const changedLines = new Map<string, LineRange[]>();
+  for (const relPath of allPaths) {
+    const baseEntry = baseFiles.get(relPath);
+    const diskEntry = diskFiles.get(relPath);
+    if (diskEntry === undefined) {
+      changedFiles.push(relPath);
+      continue;
+    }
+    const isBinary = tsBinary && relPath.endsWith('.ts');
+    const cleanCrlf = !isBinary && (autocrlf || (tsTextEolCrlf && relPath.endsWith('.ts')));
+    if (baseEntry === undefined) {
+      changedFiles.push(relPath);
+      const bytes = diskEntry.bytes;
+      if (bytes.length === 0 || bytes.includes(0)) continue;
+      const lines = bytes.toString('utf8').split('\n');
+      const count = lines.length - (lines.at(-1) === '' ? 1 : 0);
+      if (count > 0) changedLines.set(relPath, [{ start: 1, end: count }]);
+      continue;
+    }
+    const oldBytes = readLooseBlobBytesInDirs(objectsDirs, baseEntry.oid.toString('hex'));
+    if (oldBytes === undefined || oldBytes.length > 16_384 || oldBytes.includes(0) || diskEntry.bytes.includes(0)) {
+      return undefined;
+    }
+    const normNewBytes = cleanCrlf && !oldBytes.includes(0x0d)
+      ? Buffer.from(diskEntry.bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')
+      : diskEntry.bytes;
+    if (baseEntry.mode === diskEntry.mode && oldBytes.equals(normNewBytes)) continue;
+    changedFiles.push(relPath);
+    if (isBinary) continue;
+    const oldLines = splitLatin1Lines(oldBytes);
+    const newLines = splitLatin1Lines(normNewBytes);
+    const hunks = computeUniqueAnchorDiffHunks(oldLines, newLines) ?? computeSmallExactDiffHunks(oldLines, newLines);
+    if (hunks === undefined) return undefined;
+    const ranges: LineRange[] = [];
+    for (const h of hunks) {
+      if (h.newCount > 0) ranges.push({ start: h.newIndex + 1, end: h.newIndex + h.newCount });
+    }
+    if (ranges.length > 0) changedLines.set(relPath, ranges);
+  }
+  return { baseRef, baseSha, changedFiles, changedLines };
+}
+
+function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly = false): readonly string[] | undefined {
   if (process.platform === 'win32' || !isSystemGitActive() || hasGitEnvOverride()) return undefined;
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   if (dirs === undefined) return undefined;
   const repoFmt = detectRepoObjectFormatSync(dirs.commonDir);
   if (repoFmt === undefined) return undefined;
-  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv());
+  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv(), false, true);
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
   let canonicalRoot: string;
   try { canonicalRoot = realpathSync(worktreeRoot); } catch { return undefined; }
@@ -7657,7 +8103,7 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string): readonly stri
     }
   }
 
-  const out = new Set<string>(cachedPaths);
+  const out = untrackedOnly ? new Set<string>() : new Set<string>(cachedPaths);
   let visited = 0;
   let aborted = false;
   const walk = (dirPath: string, prefix: string, atRoot: boolean): void => {
@@ -7810,7 +8256,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
         walkDisk(full, rel, false);
         if (aborted) return;
       } else if (st.isFile() || st.isSymbolicLink()) {
-        const hashed = hashDiskItemSync(full, repoFmt);
+        const hashed = hashDiskItemSync(full, repoFmt, st);
         if (hashed === undefined) { aborted = true; return; }
         diskFiles.set(rel, { mode: hashed.mode, oid: hashed.oid });
       } else if (st.isSocket()) {
@@ -8263,13 +8709,67 @@ function tryMergeTwoLooseFlatTreesSync(
     else if (pB === basePath) finalPath = pA;
     else return undefined;
 
+    let finalEntry: { readonly mode: number; readonly oid: Buffer } | undefined;
     if (!same(eA, eB) && !same(eA, baseEntry) && !same(eB, baseEntry)) {
-      if (pA === basePath && pB === basePath && mapBase.size === 1 && mapA.size === 1 && mapB.size === 1) {
-        return { kind: 'conflict', path: basePath, base: baseEntry, ours: eA, theirs: eB };
+      if (eA.mode === baseEntry.mode && eB.mode === baseEntry.mode) {
+        const baseBytes = readLooseBlobBytesInDirs(objectsDirs, baseEntry.oid.toString('hex'));
+        const bytesA = readLooseBlobBytesInDirs(objectsDirs, eA.oid.toString('hex'));
+        const bytesB = readLooseBlobBytesInDirs(objectsDirs, eB.oid.toString('hex'));
+        if (
+          baseBytes !== undefined && bytesA !== undefined && bytesB !== undefined
+          && baseBytes.length <= 8000 && bytesA.length <= 8000 && bytesB.length <= 8000
+          && !baseBytes.includes(0) && !bytesA.includes(0) && !bytesB.includes(0)
+        ) {
+          const baseLines = splitExactDiffLines(baseBytes);
+          const linesA = splitExactDiffLines(bytesA);
+          const linesB = splitExactDiffLines(bytesB);
+          if (baseLines !== undefined && linesA !== undefined && linesB !== undefined) {
+            const hunksA = computeUniqueAnchorDiffHunks(baseLines, linesA);
+            const hunksB = computeUniqueAnchorDiffHunks(baseLines, linesB);
+            if (hunksA !== undefined && hunksB !== undefined) {
+              let separated = true;
+              for (const ha of hunksA) {
+                for (const hb of hunksB) {
+                  const aEnd = ha.oldIndex + ha.oldCount;
+                  const bEnd = hb.oldIndex + hb.oldCount;
+                  if (!(aEnd < hb.oldIndex || bEnd < ha.oldIndex)) {
+                    separated = false;
+                    break;
+                  }
+                }
+                if (!separated) break;
+              }
+              if (separated) {
+                const combined = [
+                  ...hunksA.map((h) => ({ h, src: linesA })),
+                  ...hunksB.map((h) => ({ h, src: linesB })),
+                ].sort((x, y) => x.h.oldIndex - y.h.oldIndex);
+                const outLines: string[] = [];
+                let curOld = 0;
+                for (const { h, src } of combined) {
+                  for (let i = curOld; i < h.oldIndex; i++) outLines.push(baseLines[i] ?? '');
+                  for (let j = h.newIndex; j < h.newIndex + h.newCount; j++) outLines.push(src[j] ?? '');
+                  curOld = h.oldIndex + h.oldCount;
+                }
+                for (let i = curOld; i < baseLines.length; i++) outLines.push(baseLines[i] ?? '');
+                const mergedContent = Buffer.from(outLines.join(''), 'utf8');
+                const blobPayload = Buffer.concat([Buffer.from(`blob ${mergedContent.length}\0`, 'latin1'), mergedContent]);
+                writeLooseSha1ObjectSync(commonDir, blobPayload, repoFmt);
+                finalEntry = { mode: baseEntry.mode, oid: createHash(repoFmt).update(blobPayload).digest() };
+              }
+            }
+          }
+        }
       }
-      return undefined;
+      if (finalEntry === undefined) {
+        if (pA === basePath && pB === basePath && mapBase.size === 1 && mapA.size === 1 && mapB.size === 1) {
+          return { kind: 'conflict', path: basePath, base: baseEntry, ours: eA, theirs: eB };
+        }
+        return undefined;
+      }
+    } else {
+      finalEntry = same(eA, eB) ? eA : same(eA, baseEntry) ? eB : eA;
     }
-    const finalEntry = same(eA, eB) ? eA : same(eA, baseEntry) ? eB : eA;
     if (merged.has(finalPath)) return undefined;
     merged.set(finalPath, finalEntry);
   }
@@ -8598,6 +9098,7 @@ function tryExecExtendedWave8GitSubcommandSync(
   if (sub === 'merge') {
     let quiet = false;
     let noFf = false;
+    let noEdit = false;
     let msg: string | undefined;
     let targetArg: string | undefined;
     for (let i = 1; i < rest.length; i++) {
@@ -8605,6 +9106,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       if (arg === undefined) return undefined;
       if (arg === '-q' || arg === '--quiet') quiet = true;
       else if (arg === '--no-ff') noFf = true;
+      else if (arg === '--no-edit') noEdit = true;
       else if (arg === '-m') {
         msg = rest[++i];
         if (msg === undefined) return undefined;
@@ -8636,6 +9138,48 @@ function tryExecExtendedWave8GitSubcommandSync(
     const otherSha = tryResolveLooseCommitSync(canonicalCwd, targetArg);
     const objectsDirs = resolveObjectsDirs(dirs.commonDir);
     if (headSha === undefined || otherSha === undefined || objectsDirs === undefined) return undefined;
+    if (!noFf && (noEdit || msg !== undefined)) {
+      if (isCleanWorktreeAtHeadSync(canonicalCwd, dirs, headSha, env) === undefined) return undefined;
+      if (headSha === otherSha || checkLooseAncestryInDirs(objectsDirs, otherSha, headSha) === true) {
+        return quiet ? '' : 'Already up to date.\n';
+      }
+      if (checkLooseAncestryInDirs(objectsDirs, headSha, otherSha) === true) {
+        let headRaw = '';
+        try { headRaw = readFileSync(join(dirs.gitDir, 'HEAD'), 'utf8').replace(/\r?\n$/, ''); } catch { return undefined; }
+        const refFile = headRaw.startsWith('ref: refs/heads/')
+          ? join(dirs.commonDir, headRaw.slice('ref: '.length))
+          : (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headRaw) ? join(dirs.gitDir, 'HEAD') : undefined);
+        if (refFile === undefined) return undefined;
+        const headTreeSha = readLooseCommitTreeInDirs(objectsDirs, headSha);
+        const otherTreeSha = readLooseCommitTreeInDirs(objectsDirs, otherSha);
+        const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, repoFmt);
+        const otherFlat = otherTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, otherTreeSha, repoFmt);
+        if (headFlat === undefined || otherFlat === undefined) return undefined;
+        try {
+          for (const oldPath of headFlat.keys()) {
+            if (!otherFlat.has(oldPath)) {
+              const fullOld = join(canonicalCwd, oldPath);
+              if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
+            }
+          }
+          const nextIdx: GeneralIndexEntry[] = [];
+          for (const [relPath, entry] of otherFlat) {
+            const full = join(canonicalCwd, relPath);
+            mkdirSync(dirname(full), { recursive: true });
+            const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
+            if (bytes === undefined) return undefined;
+            writeFileSync(full, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
+            nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
+          }
+          if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), nextIdx, repoFmt, canonicalCwd)) return undefined;
+          mkdirSync(dirname(refFile), { recursive: true });
+          writeFileSync(refFile, `${otherSha}\n`);
+          return quiet ? '' : 'Fast-forward\n';
+        } catch {
+          return undefined;
+        }
+      }
+    }
     const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, dirs.commonDir, repoFmt, headSha, otherSha);
     if (outcome === undefined) return undefined;
     if (outcome.kind === 'conflict') {
@@ -8649,14 +9193,16 @@ function tryExecExtendedWave8GitSubcommandSync(
       writeFileSync(join(dirs.gitDir, 'MERGE_HEAD'), `${otherSha}\n`);
       throw new Error(`CONFLICT (content): Merge conflict in ${outcome.path}`);
     }
-    if (!noFf) return undefined;
+    if (!noFf && !noEdit && msg === undefined) return undefined;
     const authorName = env.GIT_AUTHOR_NAME ?? inline.inlineName ?? parsedLocal.userName;
     const authorEmail = env.GIT_AUTHOR_EMAIL ?? inline.inlineEmail ?? parsedLocal.userEmail;
     if (!authorName || !authorEmail || /[\r\n<>]/.test(authorName) || /[\r\n<>]/.test(authorEmail)) return undefined;
     let headRaw = '';
     try { headRaw = readFileSync(join(dirs.gitDir, 'HEAD'), 'utf8').replace(/\r?\n$/, ''); } catch { return undefined; }
-    if (!headRaw.startsWith('ref: refs/heads/')) return undefined;
-    const refFile = join(dirs.commonDir, headRaw.slice('ref: '.length));
+    const refFile = headRaw.startsWith('ref: refs/heads/')
+      ? join(dirs.commonDir, headRaw.slice('ref: '.length))
+      : (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headRaw) ? join(dirs.gitDir, 'HEAD') : undefined);
+    if (refFile === undefined) return undefined;
     const headTreeSha = readLooseCommitTreeInDirs(objectsDirs, headSha);
     const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, repoFmt);
     if (headFlat === undefined) return undefined;
@@ -8689,6 +9235,89 @@ function tryExecExtendedWave8GitSubcommandSync(
       mkdirSync(dirname(refFile), { recursive: true });
       writeFileSync(refFile, `${commitSha}\n`);
       return quiet ? '' : 'Merge made by the \'ort\' strategy.\n';
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (sub === 'cherry-pick') {
+    let quiet = false;
+    let pickArg: string | undefined;
+    for (let i = 1; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === undefined) return undefined;
+      if (arg === '-q' || arg === '--quiet') quiet = true;
+      else if (!arg.startsWith('-') && pickArg === undefined) pickArg = arg;
+      else return undefined;
+    }
+    if (pickArg === undefined) return undefined;
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined || statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined) return undefined;
+    if (statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
+    let canonicalCwd: string;
+    try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
+    let localCfg = '';
+    try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
+    const repoFmt = detectRepoObjectFormatSync(dirs.commonDir);
+    if (repoFmt !== 'sha1' || localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg)) return undefined;
+    const parsedLocal = parsePlainLocalCommitConfig(localCfg);
+    if (parsedLocal === undefined) return undefined;
+    if (!inline.inlineGpgFalse && ((parsedLocal.gpgSign !== undefined && parsedLocal.gpgSign !== 'false') || inspectGlobalHooksOrGpgSync(env).hasGpgSign)) return undefined;
+    const headSha = tryResolveLooseCommitSync(canonicalCwd, 'HEAD');
+    const pickSha = tryResolveLooseCommitSync(canonicalCwd, pickArg);
+    const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+    if (headSha === undefined || pickSha === undefined || objectsDirs === undefined) return undefined;
+    if (isCleanWorktreeAtHeadSync(canonicalCwd, dirs, headSha, env) === undefined) return undefined;
+    const parents = readLooseCommitParentsInDirs(objectsDirs, pickSha);
+    if (parents?.length !== 1 || parents[0] === undefined) return undefined;
+    let headRaw = '';
+    try { headRaw = readFileSync(join(dirs.gitDir, 'HEAD'), 'utf8').replace(/\r?\n$/, ''); } catch { return undefined; }
+    if (!headRaw.startsWith('ref: refs/heads/')) return undefined;
+    const refFile = join(dirs.commonDir, headRaw.slice('ref: '.length));
+    const committerName = env.GIT_COMMITTER_NAME ?? inline.inlineName ?? parsedLocal.userName;
+    const committerEmail = env.GIT_COMMITTER_EMAIL ?? inline.inlineEmail ?? parsedLocal.userEmail;
+    if (!committerName || !committerEmail || /[\r\n<>]/.test(committerName) || /[\r\n<>]/.test(committerEmail)) return undefined;
+    const commitRaw = tryReadLooseObjectFromDirs(objectsDirs, pickSha);
+    if (commitRaw === undefined) return undefined;
+    const nul = commitRaw.indexOf(0);
+    const commitStr = nul > 0 ? commitRaw.subarray(nul + 1).toString('utf8') : '';
+    const sepPos = commitStr.indexOf('\n\n');
+    const authorLine = commitStr.slice(0, Math.max(0, sepPos)).split('\n').find((l) => l.startsWith('author '));
+    const msg = sepPos >= 0 ? commitStr.slice(sepPos + 2) : '';
+    if (!authorLine || !msg) return undefined;
+    const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, dirs.commonDir, 'sha1', headSha, pickSha, parents[0]);
+    if (outcome?.kind !== 'clean') return undefined;
+    const headTreeSha = readLooseCommitTreeInDirs(objectsDirs, headSha);
+    const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, 'sha1');
+    if (headFlat === undefined) return undefined;
+    const ts = Math.floor(Date.now() / 1000);
+    const commitBody = Buffer.from(
+      `tree ${outcome.treeSha}\nparent ${headSha}\n${authorLine}\ncommitter ${committerName} <${committerEmail}> ${ts} +0000\n\n${msg}`,
+      'utf8',
+    );
+    const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
+    const commitSha = createHash('sha1').update(commitPayload).digest('hex');
+    try {
+      writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, 'sha1');
+      for (const oldPath of headFlat.keys()) {
+        if (!outcome.flat.has(oldPath)) {
+          const fullOld = join(canonicalCwd, oldPath);
+          if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
+        }
+      }
+      const nextIdx: GeneralIndexEntry[] = [];
+      for (const [relPath, entry] of outcome.flat) {
+        const full = join(canonicalCwd, relPath);
+        mkdirSync(dirname(full), { recursive: true });
+        const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
+        if (bytes === undefined) return undefined;
+        writeFileSync(full, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
+        nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
+      }
+      if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), nextIdx, 'sha1', canonicalCwd)) return undefined;
+      mkdirSync(dirname(refFile), { recursive: true });
+      writeFileSync(refFile, `${commitSha}\n`);
+      return quiet ? '' : `[detached ${commitSha.slice(0, 7)}] ${msg.split('\n')[0] ?? ''}\n`;
     } catch {
       return undefined;
     }
@@ -9489,9 +10118,9 @@ export function tryExecGitResultInProcess(
     return undefined;
   };
   const readOnly = isReadOnlyGitCall(callerArgs);
-  if (!readOnly) clearSyncTurnGitCache();
+  if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   else scheduleSyncTurnGitCacheClear();
   const out = envOverride !== undefined ? withAmbientEnv(envOverride, run) : run();
-  if (!readOnly) clearSyncTurnGitCache();
+  if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   return out;
 }
