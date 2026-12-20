@@ -1,27 +1,51 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { tryExecGitSyncInProcess } from '../core/git.js';
+import { deflateSync, inflateSync } from 'node:zlib';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from '../core/git.js';
+import { withAmbientEnv } from '../core/signing-env.js';
 import { readArchitectureSources } from './architecture-sources.js';
 
-function git(cwd: string, ...args: string[]): string {
-  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
-  const fast = tryExecGitSyncInProcess(cwd, full);
-  if (fast !== undefined) return fast.trim();
-  return execFileSync('git', full, {
-    cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
-  }).trim();
-}
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  PATH: `${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ATTR_NOSYSTEM: '1',
+};
 
 const objectFormats = [['sha1', 40], ['sha256', 64]] as const;
 
+function writeLooseObject(repo: string, payload: Buffer, format: 'sha1' | 'sha256'): string {
+  const oid = createHash(format).update(payload).digest('hex');
+  const bucket = join(repo, '.git', 'objects', oid.slice(0, 2));
+  const dest = join(bucket, oid.slice(2));
+  if (!existsSync(dest)) {
+    mkdirSync(bucket, { recursive: true });
+    writeFileSync(dest, deflateSync(payload));
+  }
+  return oid;
+}
+
+function readLooseType(repo: string, oid: string): string {
+  const raw = inflateSync(readFileSync(join(repo, '.git', 'objects', oid.slice(0, 2), oid.slice(2))));
+  return raw.subarray(0, raw.indexOf(0x20)).toString('latin1');
+}
+
+function readCommitTreeOid(repo: string, commitSha: string): string {
+  const raw = inflateSync(readFileSync(join(repo, '.git', 'objects', commitSha.slice(0, 2), commitSha.slice(2))));
+  const tree = /^commit \d+\0tree ([0-9a-f]{40}|[0-9a-f]{64})\n/.exec(raw.subarray(0, 128).toString('latin1'))?.[1];
+  assert.ok(tree !== undefined);
+  return tree;
+}
+
 async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1'): Promise<string> {
-  const repo = await mkdtemp(join(tmpdir(), 'svega-architecture-sources-test-'));
+  const repo = await realpath(await mkdtemp(join(tmpdir(), 'svega-architecture-sources-test-')));
   t.after(() => rm(repo, { recursive: true, force: true }));
-  git(repo, 'init', '-q', `--object-format=${format}`);
+  assert.notEqual(tryExecGitSyncInProcess(repo, ['init', '-q', '-b', 'main', `--object-format=${format}`], isolatedGitEnv), undefined);
   return repo;
 }
 
@@ -31,20 +55,30 @@ async function write(repo: string, path: string, body: string): Promise<void> {
 }
 
 function commitAll(repo: string): string {
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '--allow-empty', '-m', 'c');
-  return git(repo, 'rev-parse', 'HEAD');
+  const sha = withAmbientEnv(isolatedGitEnv, () =>
+    tryCommitAllLooseSync(repo, {
+      message: 'c',
+      allowEmpty: true,
+      authorName: 't',
+      authorEmail: 't@example.invalid',
+    }));
+  assert.ok(sha !== undefined);
+  return sha;
 }
 
+const readArch = (repo: string, commit: string) =>
+  withAmbientEnv(isolatedGitEnv, () => readArchitectureSources(repo, commit));
+
 async function sourcesOf(repo: string, commit: string): Promise<Record<string, string>> {
-  return Object.fromEntries(await readArchitectureSources(repo, commit));
+  return Object.fromEntries(await readArch(repo, commit));
 }
 
 async function dirtyState(repo: string, paths: readonly string[]): Promise<string[]> {
+  const head = withAmbientEnv(isolatedGitEnv, () => tryResolveLooseHeadSync(repo));
+  assert.ok(head !== undefined);
   return [
-    git(repo, 'rev-parse', 'HEAD'),
-    git(repo, 'status', '--porcelain', '--untracked-files=all'),
-    git(repo, 'ls-files', '--stage'),
+    head,
+    (await readFile(join(repo, '.git', 'index'))).toString('base64'),
     ...await Promise.all(paths.map((path) => readFile(join(repo, path), 'utf8'))),
   ];
 }
@@ -77,7 +111,7 @@ test('reads each requested revision and leaves a dirty tree unchanged', async (t
   const second = commitAll(repo);
   await write(repo, 'edited.ts', 'unstaged\n');
   await write(repo, 'staged.ts', 'staged\n');
-  git(repo, 'add', 'staged.ts');
+  assert.notEqual(tryExecGitSyncInProcess(repo, ['add', 'staged.ts'], isolatedGitEnv), undefined);
   await rm(join(repo, 'added.ts'));
   await write(repo, 'untracked.ts', 'untracked\n');
   const dirtyPaths = ['edited.ts', 'staged.ts', 'untracked.ts'];
@@ -95,8 +129,8 @@ test('returns an empty map for a commit without sources', async (t) => {
   const documented = commitAll(repo);
   await write(repo, 'untracked.ts', 'untracked\n');
 
-  assert.deepEqual(await readArchitectureSources(repo, empty), new Map());
-  assert.deepEqual(await readArchitectureSources(repo, documented), new Map());
+  assert.deepEqual(await readArch(repo, empty), new Map());
+  assert.deepEqual(await readArch(repo, documented), new Map());
 });
 
 test('rejects anything but a full commit id of an existing object', async (t) => {
@@ -105,9 +139,9 @@ test('rejects anything but a full commit id of an existing object', async (t) =>
   const commit = commitAll(repo);
 
   for (const invalid of ['', 'HEAD', commit.slice(0, 7), commit.toUpperCase(), `${commit}^{tree}`]) {
-    await assert.rejects(readArchitectureSources(repo, invalid), /Invalid commit id/, JSON.stringify(invalid));
+    await assert.rejects(readArch(repo, invalid), /Invalid commit id/, JSON.stringify(invalid));
   }
-  await assert.rejects(readArchitectureSources(repo, '0'.repeat(40)), Error);
+  await assert.rejects(readArch(repo, '0'.repeat(40)), Error);
 });
 
 for (const [format, length] of objectFormats) {
@@ -118,7 +152,7 @@ for (const [format, length] of objectFormats) {
 
     assert.match(commit, new RegExp(`^[0-9a-f]{${length}}$`));
     assert.deepEqual(await sourcesOf(repo, commit), { 'a.ts': 'a\n' });
-    if (length > 40) await assert.rejects(readArchitectureSources(repo, commit.slice(0, 40)), /Invalid commit id/);
+    if (length > 40) await assert.rejects(readArch(repo, commit.slice(0, 40)), /Invalid commit id/);
   });
 }
 
@@ -127,17 +161,19 @@ for (const [format] of objectFormats) {
     const repo = await repository(t, format);
     await write(repo, 'a.ts', 'a\n');
     const commit = commitAll(repo);
-    git(repo, 'tag', '-a', '-m', 'release', 'v1', commit);
+    const tagBody = Buffer.from(`object ${commit}\ntype commit\ntag v1\ntagger t <t@example.invalid> 0 +0000\n\nrelease\n`, 'utf8');
+    const tagOid = writeLooseObject(repo, Buffer.concat([Buffer.from(`tag ${tagBody.length}\0`, 'latin1'), tagBody]), format);
+    writeFileSync(join(repo, '.git', 'refs', 'tags', 'v1'), `${tagOid}\n`);
     const ids = {
-      tree: git(repo, 'rev-parse', `${commit}^{tree}`),
-      blob: git(repo, 'rev-parse', `${commit}:a.ts`),
-      tag: git(repo, 'rev-parse', 'refs/tags/v1'),
+      tree: readCommitTreeOid(repo, commit),
+      blob: createHash(format).update('blob 2\0a\n').digest('hex'),
+      tag: tagOid,
     };
 
     for (const [type, id] of Object.entries(ids)) {
       assert.match(id, /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
-      assert.equal(git(repo, 'cat-file', '-t', id), type);
-      await assert.rejects(readArchitectureSources(repo, id), /Invalid commit id/, type);
+      assert.equal(readLooseType(repo, id), type);
+      await assert.rejects(readArch(repo, id), /Invalid commit id/, type);
     }
     assert.deepEqual(await sourcesOf(repo, commit), { 'a.ts': 'a\n' });
   });
@@ -147,8 +183,8 @@ test('keeps a read failure after the commit is verified', async (t) => {
   const repo = await repository(t);
   await write(repo, 'a.ts', 'a\n');
   const commit = commitAll(repo);
-  const tree = git(repo, 'rev-parse', `${commit}^{tree}`);
+  const tree = readCommitTreeOid(repo, commit);
   await rm(join(repo, '.git', 'objects', tree.slice(0, 2), tree.slice(2)));
 
-  await assert.rejects(readArchitectureSources(repo, commit), (error: Error) => !/Invalid commit id/.test(error.message));
+  await assert.rejects(readArch(repo, commit), (error: Error) => !/Invalid commit id/.test(error.message));
 });

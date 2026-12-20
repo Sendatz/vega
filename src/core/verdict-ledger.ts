@@ -907,8 +907,124 @@ interface AddedLine {
   readonly text: string;
 }
 
+function splitPatienceLines(text: string): readonly string[] | undefined {
+  if (text === '') return [];
+  if (text.length > 65_536 || text.includes('\0')) return undefined;
+  return text.match(/[^\n]*\n|[^\n]+/g) ?? [];
+}
+
+function stripTrailingLf(line: string): string {
+  return line.endsWith('\n') ? line.slice(0, -1) : line;
+}
+
+function computePatienceAddedLines(
+  oldLines: readonly string[],
+  newLines: readonly string[],
+): AddedLine[] | undefined {
+  if (oldLines.length > 512 || newLines.length > 512) return undefined;
+  const out: AddedLine[] = [];
+  const solve = (oStart: number, oEnd: number, nStart: number, nEnd: number, depth: number): boolean => {
+    if (depth > 32) return false;
+    let pO = oStart;
+    let pN = nStart;
+    while (pO < oEnd && pN < nEnd && oldLines[pO] === newLines[pN]) {
+      pO += 1;
+      pN += 1;
+    }
+    let sO = oEnd - 1;
+    let sN = nEnd - 1;
+    while (sO >= pO && sN >= pN && oldLines[sO] === newLines[sN]) {
+      sO -= 1;
+      sN -= 1;
+    }
+    if (pO > sO) {
+      for (let idx = pN; idx <= sN; idx++) {
+        const raw = newLines[idx];
+        if (raw === undefined) return false;
+        out.push({ number: idx + 1, text: stripTrailingLf(raw) });
+      }
+      return true;
+    }
+    if (pN > sN) return true;
+    const oldCounts = new Map<string, { count: number; idx: number }>();
+    for (let i = pO; i <= sO; i++) {
+      const line = oldLines[i];
+      if (line === undefined) return false;
+      const prev = oldCounts.get(line);
+      if (prev !== undefined) prev.count += 1;
+      else oldCounts.set(line, { count: 1, idx: i });
+    }
+    const newCounts = new Map<string, { count: number; idx: number }>();
+    let hasSharedLine = false;
+    for (let j = pN; j <= sN; j++) {
+      const line = newLines[j];
+      if (line === undefined) return false;
+      if (oldCounts.has(line)) hasSharedLine = true;
+      const prev = newCounts.get(line);
+      if (prev !== undefined) prev.count += 1;
+      else newCounts.set(line, { count: 1, idx: j });
+    }
+    if (!hasSharedLine) {
+      for (let idx = pN; idx <= sN; idx++) {
+        const raw = newLines[idx];
+        if (raw === undefined) return false;
+        out.push({ number: idx + 1, text: stripTrailingLf(raw) });
+      }
+      return true;
+    }
+    const anchors: { readonly oldIdx: number; readonly newIdx: number }[] = [];
+    let prevNewIdx = pN - 1;
+    for (let i = pO; i <= sO; i++) {
+      const line = oldLines[i];
+      if (line === undefined) return false;
+      const oInfo = oldCounts.get(line);
+      const nInfo = newCounts.get(line);
+      if (oInfo?.count === 1 && nInfo?.count === 1) {
+        if (nInfo.idx <= prevNewIdx) return false;
+        prevNewIdx = nInfo.idx;
+        anchors.push({ oldIdx: i, newIdx: nInfo.idx });
+      }
+    }
+    if (anchors.length === 0) return false;
+    let curO = pO;
+    let curN = pN;
+    for (const anchor of anchors) {
+      if (!solve(curO, anchor.oldIdx, curN, anchor.newIdx, depth + 1)) return false;
+      curO = anchor.oldIdx + 1;
+      curN = anchor.newIdx + 1;
+    }
+    return solve(curO, sO + 1, curN, sN + 1, depth + 1);
+  };
+  return solve(0, oldLines.length, 0, newLines.length, 0) ? out : undefined;
+}
+
+async function tryAddedLinesLoose(
+  worktreeRoot: string,
+  range: string,
+  change: ChangedPath,
+): Promise<AddedLine[] | undefined> {
+  if (change.after === undefined) return [];
+  const m = /^([0-9a-f]{40})\.\.([0-9a-f]{40})$/.exec(range);
+  if (!m?.[1] || !m[2]) return undefined;
+  const [, baseSha, headSha] = m;
+  const newText = await tryReadLooseCommitFileUtf8(worktreeRoot, headSha, change.after);
+  if (newText === undefined) return undefined;
+  const newLines = splitPatienceLines(newText);
+  if (newLines === undefined) return undefined;
+  if (change.before === undefined) {
+    return newLines.map((raw, idx) => ({ number: idx + 1, text: stripTrailingLf(raw) }));
+  }
+  const oldText = await tryReadLooseCommitFileUtf8(worktreeRoot, baseSha, change.before);
+  if (oldText === undefined) return undefined;
+  const oldLines = splitPatienceLines(oldText);
+  if (oldLines === undefined) return undefined;
+  return computePatienceAddedLines(oldLines, newLines);
+}
+
 async function addedLines(worktreeRoot: string, range: string, change: ChangedPath): Promise<AddedLine[]> {
   if (change.after === undefined) return [];
+  const fast = await tryAddedLinesLoose(worktreeRoot, range, change);
+  if (fast !== undefined) return fast;
   const paths = [...new Set([change.before, change.after].filter(isString))];
   const patch = await execGit(worktreeRoot, [
     '-c', 'diff.interHunkContext=0', '-c', 'diff.suppressBlankEmpty=false',
@@ -1014,7 +1130,7 @@ export async function detectGateLoosening(
   let addedTests: string[] = [];
   const changes = await changedPaths(worktreeRoot, range);
   let mayContainSuppression = !knownCleanOfSuppressions && changes.some((c) => c.after !== undefined);
-  if (mayContainSuppression && changes.filter((c) => c.after !== undefined).length > 1) {
+  if (mayContainSuppression && fastRaw === undefined && changes.filter((c) => c.after !== undefined).length > 1) {
     const combinedPatch = await execGit(worktreeRoot, [
       '-c', 'diff.interHunkContext=0', '-c', 'diff.suppressBlankEmpty=false',
       'diff', '--no-ext-diff', '--no-textconv', '--no-color',

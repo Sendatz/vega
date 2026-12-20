@@ -1,27 +1,39 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { tryExecGitSyncInProcess } from '../core/git.js';
+import { deflateSync, inflateSync } from 'node:zlib';
+import { execGit, tryCommitAllLooseSync, tryExecGitSyncInProcess } from '../core/git.js';
+import { withAmbientEnv } from '../core/signing-env.js';
 import { listArchitectureBlobs } from './architecture-tree.js';
 
-function git(cwd: string, ...args: string[]): string {
-  const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', ...args];
-  const fast = tryExecGitSyncInProcess(cwd, full);
-  if (fast !== undefined) return fast.trim();
-  return execFileSync('git', full, {
-    cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
-  }).trim();
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  PATH: `${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ATTR_NOSYSTEM: '1',
+};
+
+function writeLooseObject(repo: string, payload: Buffer, format: 'sha1' | 'sha256' = 'sha1'): string {
+  const oid = createHash(format).update(payload).digest('hex');
+  const bucket = join(repo, '.git', 'objects', oid.slice(0, 2));
+  const dest = join(bucket, oid.slice(2));
+  if (!existsSync(dest)) {
+    mkdirSync(bucket, { recursive: true });
+    writeFileSync(dest, deflateSync(payload));
+  }
+  return oid;
 }
 
-async function repository(t: TestContext, ...initArgs: string[]): Promise<string> {
-  const repo = await mkdtemp(join(tmpdir(), 'svega-architecture-tree-test-'));
+async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1'): Promise<string> {
+  const repo = await realpath(await mkdtemp(join(tmpdir(), 'svega-architecture-tree-test-')));
   t.after(() => rm(repo, { recursive: true, force: true }));
-  git(repo, 'init', '-q', ...initArgs);
-  git(repo, 'config', 'core.fileMode', 'true');
-  git(repo, 'config', 'core.symlinks', 'true');
+  assert.notEqual(tryExecGitSyncInProcess(repo, ['init', '-q', '-b', 'main', `--object-format=${format}`], isolatedGitEnv), undefined);
+  assert.notEqual(tryExecGitSyncInProcess(repo, ['config', 'core.fileMode', 'true'], isolatedGitEnv), undefined);
+  assert.notEqual(tryExecGitSyncInProcess(repo, ['config', 'core.symlinks', 'true'], isolatedGitEnv), undefined);
   return repo;
 }
 
@@ -31,18 +43,27 @@ async function write(repo: string, path: string, body: string): Promise<void> {
 }
 
 function commitAll(repo: string): string {
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'c');
-  return git(repo, 'rev-parse', 'HEAD');
+  const sha = withAmbientEnv(isolatedGitEnv, () =>
+    tryCommitAllLooseSync(repo, {
+      message: 'c',
+      authorName: 't',
+      authorEmail: 't@example.invalid',
+    }));
+  assert.ok(sha !== undefined);
+  return sha;
 }
 
 async function blobsOf(repo: string, commit: string): Promise<{ path: string; object: string }[]> {
-  return [...await listArchitectureBlobs(repo, commit)].sort((a, b) => (a.path < b.path ? -1 : 1));
+  return [...await withAmbientEnv(isolatedGitEnv, () => listArchitectureBlobs(repo, commit))]
+    .sort((a, b) => (a.path < b.path ? -1 : 1));
 }
 
-function expected(repo: string, files: Readonly<Record<string, string>>): { path: string; object: string }[] {
+function expected(files: Readonly<Record<string, string>>, format: 'sha1' | 'sha256' = 'sha1'): { path: string; object: string }[] {
   return Object.entries(files)
-    .map(([path, body]) => ({ path, object: execFileSync('git', ['hash-object', '--stdin'], { cwd: repo, input: body, encoding: 'utf8' }).trim() }))
+    .map(([path, body]) => ({
+      path,
+      object: createHash(format).update(`blob ${Buffer.byteLength(body)}\0`).update(body).digest('hex'),
+    }))
     .sort((a, b) => (a.path < b.path ? -1 : 1));
 }
 
@@ -58,7 +79,7 @@ test('lists committed source blobs with nested, tab and LF paths intact', async 
   for (const [path, body] of Object.entries(sources)) await write(repo, path, body);
   const commit = commitAll(repo);
 
-  assert.deepEqual(await blobsOf(repo, commit), expected(repo, sources));
+  assert.deepEqual(await blobsOf(repo, commit), expected(sources));
 });
 
 test('keeps regular and executable files and drops symlinks, gitlinks and non-source files', async (t) => {
@@ -70,15 +91,33 @@ test('keeps regular and executable files and drops symlinks, gitlinks and non-so
   await write(repo, 'data.json', '{}\n');
   await symlink('plain.ts', join(repo, 'link.ts'));
   const first = commitAll(repo);
-  git(repo, 'update-index', '--add', '--cacheinfo', `160000,${first},vendor.ts`);
-  git(repo, 'commit', '-q', '-m', 'gitlink');
-  const commit = git(repo, 'rev-parse', 'HEAD');
-  assert.deepEqual(
-    git(repo, 'ls-tree', '-r', commit, '--', 'link.ts', 'run.js', 'vendor.ts').split('\n').map((line) => line.slice(0, 6)),
-    ['120000', '100755', '160000'],
-  );
 
-  assert.deepEqual(await blobsOf(repo, commit), expected(repo, { 'plain.ts': 'plain\n', 'run.js': 'run\n' }));
+  const firstRaw = inflateSync(readFileSync(join(repo, '.git', 'objects', first.slice(0, 2), first.slice(2))));
+  const firstTree = /^commit \d+\0tree ([0-9a-f]{40})\n/.exec(firstRaw.subarray(0, 96).toString('latin1'))?.[1];
+  assert.ok(firstTree !== undefined);
+  const treeRaw = inflateSync(readFileSync(join(repo, '.git', 'objects', firstTree.slice(0, 2), firstTree.slice(2))));
+  const treeBody = Buffer.concat([
+    treeRaw.subarray(treeRaw.indexOf(0) + 1),
+    Buffer.from('160000 vendor.ts\0', 'utf8'),
+    Buffer.from(first, 'hex'),
+  ]);
+  const nextTree = writeLooseObject(repo, Buffer.concat([Buffer.from(`tree ${treeBody.length}\0`, 'latin1'), treeBody]));
+  const commitBody = Buffer.from(
+    `tree ${nextTree}\nparent ${first}\nauthor t <t@example.invalid> 0 +0000\ncommitter t <t@example.invalid> 0 +0000\n\ngitlink\n`,
+    'utf8',
+  );
+  const commit = writeLooseObject(repo, Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]));
+  writeFileSync(join(repo, '.git', 'refs', 'heads', 'main'), `${commit}\n`);
+
+  const listing = await withAmbientEnv(isolatedGitEnv, () => execGit(repo, ['ls-tree', '-r', '-z', '--full-tree', commit]));
+  const selected = listing
+    .split('\0')
+    .filter(Boolean)
+    .filter((line) => ['link.ts', 'run.js', 'vendor.ts'].includes(line.split('\t')[1] ?? ''))
+    .map((line) => line.slice(0, 6));
+  assert.deepEqual(selected, ['120000', '100755', '160000']);
+
+  assert.deepEqual(await blobsOf(repo, commit), expected({ 'plain.ts': 'plain\n', 'run.js': 'run\n' }));
 });
 
 test('reads the committed snapshot, not the index or the working tree', async (t) => {
@@ -89,10 +128,10 @@ test('reads the committed snapshot, not the index or the working tree', async (t
   await write(repo, 'src/edited.ts', 'after\n');
   await rm(join(repo, 'src/removed.ts'));
   await write(repo, 'src/staged.ts', 'staged\n');
-  git(repo, 'add', '-A');
+  assert.notEqual(tryExecGitSyncInProcess(repo, ['add', '-A'], isolatedGitEnv), undefined);
   await write(repo, 'src/untracked.ts', 'untracked\n');
 
-  assert.deepEqual(await blobsOf(repo, commit), expected(repo, { 'src/edited.ts': 'before\n', 'src/removed.ts': 'removed\n' }));
+  assert.deepEqual(await blobsOf(repo, commit), expected({ 'src/edited.ts': 'before\n', 'src/removed.ts': 'removed\n' }));
 });
 
 test('lists the whole tree with repository-relative paths when given a subdirectory', async (t) => {
@@ -101,16 +140,16 @@ test('lists the whole tree with repository-relative paths when given a subdirect
   await write(repo, 'src/inner.ts', 'inner\n');
   const commit = commitAll(repo);
 
-  assert.deepEqual(await blobsOf(join(repo, 'src'), commit), expected(repo, { 'top.ts': 'top\n', 'src/inner.ts': 'inner\n' }));
+  assert.deepEqual(await blobsOf(join(repo, 'src'), commit), expected({ 'top.ts': 'top\n', 'src/inner.ts': 'inner\n' }));
 });
 
 test('accepts a 64 character object id from a sha256 repository', async (t) => {
-  const repo = await repository(t, '--object-format=sha256');
+  const repo = await repository(t, 'sha256');
   await write(repo, 'a.ts', 'a\n');
   const commit = commitAll(repo);
   assert.equal(commit.length, 64);
 
-  assert.deepEqual(await blobsOf(repo, commit), expected(repo, { 'a.ts': 'a\n' }));
+  assert.deepEqual(await blobsOf(repo, commit), expected({ 'a.ts': 'a\n' }, 'sha256'));
 });
 
 test('rejects anything but a full lowercase commit id before touching the repository', async () => {

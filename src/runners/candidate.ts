@@ -98,23 +98,28 @@ async function isAncestor(cwd: string, env: NodeJS.ProcessEnv, ancestor: string,
 }
 
 export async function localCommit(repoRoot: string, sha: string, parent: '' | '^1' = ''): Promise<string | undefined> {
-  if (!fullOid.test(sha)) return undefined;
-  if (sha.length === 40 && isSystemGitCandidateActive()) {
+  if (!fullOid.test(sha) || !statSync(repoRoot, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  if (isSystemGitCandidateActive()) {
     const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
-    if (fastMeta !== undefined && fastMeta.objectFormat === 'sha1' && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined) {
-      const raw = tryInflateLooseSha1(fastMeta.objectsChain, sha);
-      if (raw !== undefined) {
-        if (raw.subarray(0, 7).toString('latin1') !== 'commit ') return undefined;
-        const info = tryReadLooseSha1CommitInfo(fastMeta.objectsChain, sha);
-        if (info !== undefined) {
-          if (parent === '') return sha;
-          const firstParent = info.parents[0];
-          if (firstParent === undefined) return undefined;
-          if (tryReadLooseSha1CommitInfo(fastMeta.objectsChain, firstParent) !== undefined) return firstParent;
-          if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) return undefined;
+    const expectedLen = fastMeta?.objectFormat === 'sha256' ? 64 : 40;
+    if (fastMeta !== undefined && statSync(fastMeta.shallow, { throwIfNoEntry: false }) === undefined) {
+      if (sha.length !== expectedLen) {
+        if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) return undefined;
+      } else {
+        const raw = tryInflateLooseObject(fastMeta.objectsChain, sha, expectedLen);
+        if (raw !== undefined) {
+          if (raw.subarray(0, 7).toString('latin1') !== 'commit ') return undefined;
+          const info = tryReadLooseCommitInfo(fastMeta.objectsChain, sha, expectedLen);
+          if (info !== undefined) {
+            if (parent === '') return sha;
+            const firstParent = info.parents[0];
+            if (firstParent === undefined) return undefined;
+            if (tryReadLooseCommitInfo(fastMeta.objectsChain, firstParent, expectedLen) !== undefined) return firstParent;
+            if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) return undefined;
+          }
+        } else if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) {
+          return undefined;
         }
-      } else if (!fastMeta.hasPackFiles && !fastMeta.hasPromisor) {
-        return undefined;
       }
     }
   }
@@ -143,13 +148,12 @@ export async function matchesMergeGroup(input: {
     if (groupBaseSha !== trunkSha) return false;
     if (await localCommit(repoRoot, groupSha) !== groupSha) return false;
     if (await localCommit(repoRoot, groupSha, '^1') !== trunkSha) return false;
-    if (groupSha.length === 40) {
-      const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
-      const fastInfo = fastMeta !== undefined && fastMeta.objectFormat === 'sha1'
-        ? tryReadLooseSha1CommitInfo(fastMeta.objectsChain, groupSha)
-        : undefined;
-      if (fastInfo !== undefined) return fastInfo.tree === candidateTreeSha;
-    }
+    const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
+    const expectedLen = fastMeta?.objectFormat === 'sha256' ? 64 : 40;
+    const fastInfo = fastMeta !== undefined && groupSha.length === expectedLen
+      ? tryReadLooseCommitInfo(fastMeta.objectsChain, groupSha, expectedLen)
+      : undefined;
+    if (fastInfo !== undefined) return fastInfo.tree === candidateTreeSha;
     const tree = await git(repoRoot, sourceEnvironment(), [
       'rev-parse', '--verify', '--end-of-options', `${groupSha}^{tree}`,
     ]);
@@ -161,8 +165,8 @@ export async function matchesMergeGroup(input: {
 
 const candidateLooseObjectCache = new Map<string, { readonly size: number; readonly mtimeMs: number; readonly data: Buffer }>();
 
-function tryInflateLooseSha1(objectsDirs: readonly string[], sha: string): Buffer | undefined {
-  if (!/^[0-9a-f]{40}$/.test(sha)) return undefined;
+function tryInflateLooseObject(objectsDirs: readonly string[], sha: string, expectedLen = 40): Buffer | undefined {
+  if (sha.length !== expectedLen || !/^[0-9a-f]+$/.test(sha)) return undefined;
   for (const dir of objectsDirs) {
     const objPath = join(dir, sha.slice(0, 2), sha.slice(2));
     const st = statSync(objPath, { throwIfNoEntry: false });
@@ -187,11 +191,16 @@ function tryInflateLooseSha1(objectsDirs: readonly string[], sha: string): Buffe
   return undefined;
 }
 
-function tryReadLooseSha1CommitInfo(
+function tryInflateLooseSha1(objectsDirs: readonly string[], sha: string): Buffer | undefined {
+  return tryInflateLooseObject(objectsDirs, sha, 40);
+}
+
+function tryReadLooseCommitInfo(
   objectsDirs: readonly string[],
   sha: string,
+  expectedLen = 40,
 ): { readonly tree: string; readonly parents: readonly string[] } | undefined {
-  const raw = tryInflateLooseSha1(objectsDirs, sha);
+  const raw = tryInflateLooseObject(objectsDirs, sha, expectedLen);
   if (raw === undefined) return undefined;
   const nul = raw.indexOf(0);
   if (nul < 7 || raw.subarray(0, 7).toString('latin1') !== 'commit ') return undefined;
@@ -202,15 +211,22 @@ function tryReadLooseSha1CommitInfo(
   for (const line of headerBlock.split('\n')) {
     if (line.startsWith('tree ')) {
       const t = line.slice('tree '.length);
-      if (!/^[0-9a-f]{40}$/.test(t)) return undefined;
+      if (t.length !== expectedLen || !/^[0-9a-f]+$/.test(t)) return undefined;
       tree = t;
     } else if (line.startsWith('parent ')) {
       const p = line.slice('parent '.length);
-      if (!/^[0-9a-f]{40}$/.test(p)) return undefined;
+      if (p.length !== expectedLen || !/^[0-9a-f]+$/.test(p)) return undefined;
       parents.push(p);
     }
   }
   return tree === undefined ? undefined : { tree, parents };
+}
+
+function tryReadLooseSha1CommitInfo(
+  objectsDirs: readonly string[],
+  sha: string,
+): { readonly tree: string; readonly parents: readonly string[] } | undefined {
+  return tryReadLooseCommitInfo(objectsDirs, sha, 40);
 }
 
 function tryIsLooseSha1Ancestor(
