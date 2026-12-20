@@ -6,6 +6,7 @@ export async function resolveArchitectureCommit(repoRoot: string, rev: string): 
   if (rev === '' || rev.startsWith('-')) throw new Error(`Invalid git revision "${rev}"`);
   const fast = await tryResolveLooseCommit(repoRoot, rev);
   if (typeof fast === 'string') return fast;
+  if (fast === null) throw new Error(`git rev-parse --verify failed for "${rev}"`);
   const verify = async (spec: string): Promise<string> => {
     const id = (await execGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', spec])).trim();
     if (!fullObjectId.test(id)) throw new Error(`Git revision "${rev}" did not resolve to a full object ID`);

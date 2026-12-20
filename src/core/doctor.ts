@@ -307,6 +307,13 @@ export async function assertOutsideWorktree(root: string, ...paths: readonly str
 }
 
 export async function inspectUpgradeState(options: InspectUpgradeOptions): Promise<UpgradeInspectionState> {
+  return inspectUpgradeStateInternal(options);
+}
+
+async function inspectUpgradeStateInternal(
+  options: InspectUpgradeOptions,
+  precomputedHarnesses?: readonly HarnessStatus[],
+): Promise<UpgradeInspectionState> {
   const cwd = resolve(options.cwd ?? process.cwd());
   const env = environmentForHome(options.homeDir, options.env ?? ambientEnv());
   const homeDir = options.homeDir ?? env.HOME ?? homedir();
@@ -373,7 +380,7 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
     ...(skills.pstackAdapterPath === undefined ? {} : { adapterPath: skills.pstackAdapterPath }),
   });
 
-  const harnesses = inspectHarnessStatuses({
+  const harnesses = precomputedHarnesses ?? inspectHarnessStatuses({
     homeDir,
     env,
     svegaRoot,
@@ -751,6 +758,19 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       return { id, status: 'error', message: error instanceof Error ? error.message : String(error) };
     }
   };
+  let cachedHarnesses: readonly HarnessStatus[] | undefined;
+  const getHarnesses = (): readonly HarnessStatus[] => {
+    if (cachedHarnesses === undefined) {
+      cachedHarnesses = inspectHarnessStatuses({
+        homeDir,
+        env,
+        svegaRoot,
+        ...(options.svegaBin === undefined ? {} : { svegaBin: options.svegaBin }),
+        ...(currentVersion === undefined ? {} : { currentVersion }),
+      });
+    }
+    return cachedHarnesses;
+  };
   const baseChecks = await Promise.all([
     check('baseline', async () => {
       if (worktree === undefined) return { status: 'warn', message: 'Run inside a Git worktree to check baseline readiness.' };
@@ -768,13 +788,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         : { status: 'ok', message: `${baseline.fingerprints.length} baseline fingerprints`, details: { path } };
     }),
     check('harnesses', async () => {
-      const details = inspectHarnessStatuses({
-        homeDir,
-        env,
-        svegaRoot,
-        ...(options.svegaBin === undefined ? {} : { svegaBin: options.svegaBin }),
-        ...(currentVersion === undefined ? {} : { currentVersion }),
-      });
+      const details = getHarnesses();
       const detected = details.filter((status) => status.detected);
       const ready = detected.filter(({
         hookInstalled, hookDriftReasons, hookConflicts, skillPaths, missingSkills, brokenSkills,
@@ -930,14 +944,14 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }),
     check('upgrade', async () => {
       if (currentVersion === undefined) return { status: 'ok', message: 'version unknown' };
-      const { plan } = await inspectUpgradeState({
+      const { plan } = await inspectUpgradeStateInternal({
         cwd,
         env,
         svegaRoot,
         currentVersion,
         ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
         ...(options.svegaBin === undefined ? {} : { svegaBin: options.svegaBin }),
-      });
+      }, getHarnesses());
       if (plan.upToDate) {
         return { status: 'ok', message: `up to date (${currentVersion})`, details: plan };
       }

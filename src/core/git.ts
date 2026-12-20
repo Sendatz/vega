@@ -583,14 +583,49 @@ export async function tryReadLooseCommitTree(worktreeRoot: string, commitSha: st
   return /^commit \d+\0tree ([0-9a-f]{40})\n/.exec(header)?.[1];
 }
 
+function isLooseOnlySha1Repo(commonDir: string, objectsDirs: readonly string[]): boolean {
+  if (objectsDirs.length !== 1) return false;
+  const objDir = objectsDirs[0];
+  if (objDir === undefined) return false;
+  const packDir = join(objDir, 'pack');
+  try {
+    if (statSync(packDir, { throwIfNoEntry: false })?.isDirectory()) {
+      if (readdirSync(packDir).some((name) => name.endsWith('.pack'))) return false;
+    }
+    const cfg = readFileSync(join(commonDir, 'config'), 'utf8');
+    if (/objectformat\s*=\s*sha256/i.test(cfg)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 export async function tryResolveLooseCommit(worktreeRoot: string, ref: string): Promise<string | null | undefined> {
   const dirs = await resolveLocalGitDirs(worktreeRoot);
   if (dirs === undefined) return undefined;
   if (statSync(join(dirs.commonDir, 'refs', 'replace'), { throwIfNoEntry: false }) !== undefined) return undefined;
   const objectsDirs = resolveObjectsDirs(dirs.commonDir);
   if (objectsDirs === undefined) return undefined;
+  if (ref === 'HEAD^' || ref === 'HEAD~1' || ref === '@^' || ref === '@~1') {
+    const headSha = await tryResolveLooseCommit(worktreeRoot, 'HEAD');
+    if (typeof headSha !== 'string') return headSha;
+    const parents = readLooseCommitParentsInDirs(objectsDirs, headSha);
+    if (parents === undefined) return undefined;
+    if (parents.length === 0) return null;
+    const firstParent = parents[0];
+    return firstParent !== undefined && isLooseCommitInDirs(objectsDirs, firstParent) ? firstParent : undefined;
+  }
   if (/^[0-9a-f]{40}$/.test(ref)) {
-    return isLooseCommitInDirs(objectsDirs, ref) ? ref : undefined;
+    if (isLooseCommitInDirs(objectsDirs, ref)) return ref;
+    const onlyObjDir = objectsDirs[0];
+    if (
+      onlyObjDir !== undefined
+      && isLooseOnlySha1Repo(dirs.commonDir, objectsDirs)
+      && statSync(join(onlyObjDir, ref.slice(0, 2), ref.slice(2)), { throwIfNoEntry: false }) === undefined
+    ) {
+      return null;
+    }
+    return undefined;
   }
   const hasPackedRefs = statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined;
   let current: string | undefined;
@@ -608,6 +643,12 @@ export async function tryResolveLooseCommit(worktreeRoot: string, ref: string): 
       current = `refs/heads/${normalizedRef}`;
     } else if (statSync(join(dirs.commonDir, 'refs', 'remotes', normalizedRef), { throwIfNoEntry: false })?.isFile()) {
       current = `refs/remotes/${normalizedRef}`;
+    } else if (
+      !/^[0-9a-f]{4,64}$/.test(normalizedRef)
+      && statSync(join(dirs.commonDir, 'refs', 'remotes', normalizedRef, 'HEAD'), { throwIfNoEntry: false }) === undefined
+      && isLooseOnlySha1Repo(dirs.commonDir, objectsDirs)
+    ) {
+      return null;
     }
   }
   if (current === undefined) return undefined;
@@ -671,6 +712,17 @@ export function gitWorktreeRootSync(cwd: string): string | undefined {
 
 export async function gitWorktreeRoot(cwd: string): Promise<string> {
   if (!hasGitEnvOverride()) {
+    const cwdStat = statSync(cwd, { throwIfNoEntry: false });
+    if (cwdStat === undefined) {
+      const err = new Error(`ENOENT: no such file or directory, '${cwd}'`) as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    }
+    if (!cwdStat.isDirectory()) {
+      const err = new Error(`ENOTDIR: not a directory, '${cwd}'`) as NodeJS.ErrnoException;
+      err.code = 'ENOTDIR';
+      throw err;
+    }
     const canonical = await realpath(cwd).catch(() => undefined);
     if (canonical !== undefined) {
       let current = canonical;
@@ -946,7 +998,7 @@ function computeDiskTreeOid(dirPath: string, prefix: string, isRoot: boolean, st
   const items: { readonly sortKey: Buffer; readonly record: Buffer }[] = [];
   for (const name of names) {
     if (isRoot && name === '.git') continue;
-    if (name === '.git' || name === '.gitignore' || name === '.gitattributes' || /[\x00-\x1f\x7f]/.test(name) || name !== name.normalize('NFC')) {
+    if (name === '.git' || name === '.gitignore' || name === '.gitattributes' || name.includes('\0') || name !== name.normalize('NFC')) {
       state.aborted = true;
       return null;
     }
@@ -1110,6 +1162,41 @@ export async function tryIsWorktreeCleanAtHead(worktreeRoot: string): Promise<bo
   return tryIsWorktreeCleanAtCommit(worktreeRoot, headSha);
 }
 
+export async function tryListDirtyWorkingTreePaths(worktreeRoot: string): Promise<readonly string[] | undefined> {
+  const headSha = await tryResolveLooseCommit(worktreeRoot, 'HEAD');
+  if (typeof headSha !== 'string') return undefined;
+  const [headList, inspected] = await Promise.all([
+    tryListLooseCommitTreeEntries(worktreeRoot, headSha),
+    inspectSmallWorktreeDiskAndIndex(worktreeRoot),
+  ]);
+  if (headList === undefined || inspected === undefined) return undefined;
+  if (!inspected.indexMatchesDisk && !inspected.safeForUntrackedList) return undefined;
+  const headMap = new Map<string, string>();
+  for (const entry of headList) {
+    if (entry.mode !== '100644' && entry.mode !== '100755') return undefined;
+    headMap.set(entry.path, `${entry.mode}:${entry.oid}`);
+  }
+  const indexMap = new Map<string, string>();
+  for (const [relPath, entry] of inspected.indexEntries) {
+    indexMap.set(relPath, `${entry.mode.toString(8)}:${entry.oid.toString('hex')}`);
+  }
+  const diskMap = new Map<string, string>();
+  for (const [relPath, entry] of inspected.diskFiles) {
+    diskMap.set(relPath, `${entry.mode.toString(8)}:${entry.oid.toString('hex')}`);
+  }
+  const allPaths = new Set<string>([...headMap.keys(), ...indexMap.keys(), ...diskMap.keys()]);
+  const dirty: string[] = [];
+  for (const relPath of allPaths) {
+    const h = headMap.get(relPath);
+    const idx = indexMap.get(relPath);
+    const d = diskMap.get(relPath);
+    if (h !== idx || h !== d || idx !== d) {
+      dirty.push(relPath);
+    }
+  }
+  return dirty.sort();
+}
+
 export async function tryListWorktreeFilesFast(
   worktreeRoot: string,
   mode: 'tracked' | 'untracked' | 'cached-and-others',
@@ -1162,7 +1249,7 @@ function collectDiskSnapshotPayloads(
   const items: { readonly sortKey: Buffer; readonly record: Buffer }[] = [];
   for (const name of names) {
     if (isRoot && name === '.git') continue;
-    if (name === '.git' || name === '.gitignore' || name === '.gitattributes' || /[\x00-\x1f\x7f]/.test(name) || name !== name.normalize('NFC')) {
+    if (name === '.git' || name === '.gitignore' || name === '.gitattributes' || name.includes('\0') || name !== name.normalize('NFC')) {
       state.aborted = true;
       return null;
     }
@@ -1269,6 +1356,7 @@ function readLooseCommitTreeInDirs(objectsDirs: readonly string[], commitSha: st
 function parseLooseTreeMapInDirs(
   objectsDirs: readonly string[],
   treeOid: string,
+  allowControlChars = false,
 ): Map<string, { readonly mode: string; readonly oid: string }> | undefined {
   const raw = tryReadLooseObjectFromDirs(objectsDirs, treeOid, 262_144);
   if (raw === undefined) return undefined;
@@ -1286,8 +1374,10 @@ function parseLooseTreeMapInDirs(
     const mode = rawMode === '40000' || rawMode === '040000' ? '040000' : rawMode;
     if (mode !== '040000' && mode !== '100644' && mode !== '100755' && mode !== '120000') return undefined;
     const nameBytes = raw.subarray(sp + 1, entryNul);
-    for (const byte of nameBytes) {
-      if (byte < 0x20 || byte === 0x7f) return undefined;
+    if (!allowControlChars) {
+      for (const byte of nameBytes) {
+        if (byte < 0x20 || byte === 0x7f) return undefined;
+      }
     }
     const name = nameBytes.toString('utf8');
     if (name.includes('\ufffd') || name !== name.normalize('NFC')) return undefined;
@@ -1358,7 +1448,7 @@ export async function tryDiffLooseRawEntries(
   const collectSide = (treeOid: string, prefix: string, side: 'A' | 'D'): boolean => {
     visited += 1;
     if (visited > 128 || out.length > 64) return false;
-    const map = parseLooseTreeMapInDirs(objectsDirs, treeOid);
+    const map = parseLooseTreeMapInDirs(objectsDirs, treeOid, true);
     if (map === undefined) return false;
     for (const [name, entry] of map) {
       const full = prefix === '' ? name : `${prefix}/${name}`;
@@ -1375,8 +1465,8 @@ export async function tryDiffLooseRawEntries(
   const walkPair = (oidA: string, oidB: string, prefix: string): boolean => {
     visited += 1;
     if (visited > 128 || out.length > 64) return false;
-    const mapA = parseLooseTreeMapInDirs(objectsDirs, oidA);
-    const mapB = parseLooseTreeMapInDirs(objectsDirs, oidB);
+    const mapA = parseLooseTreeMapInDirs(objectsDirs, oidA, true);
+    const mapB = parseLooseTreeMapInDirs(objectsDirs, oidB, true);
     if (mapA === undefined || mapB === undefined) return false;
     for (const name of new Set([...mapA.keys(), ...mapB.keys()])) {
       const a = mapA.get(name);
@@ -1444,7 +1534,7 @@ export async function tryListLooseCommitTreeEntries(
   const walk = (treeOid: string, prefix: string): boolean => {
     visited += 1;
     if (visited > 512 || out.length > 4096) return false;
-    const map = parseLooseTreeMapInDirs(objectsDirs, treeOid);
+    const map = parseLooseTreeMapInDirs(objectsDirs, treeOid, true);
     if (map === undefined) return false;
     for (const [name, entry] of map) {
       const full = prefix === '' ? name : `${prefix}/${name}`;
@@ -1781,6 +1871,9 @@ async function tryComputeSmallDirtyScope(
 
 export async function computeChangedScope(worktreeRoot: string, baseRef = 'HEAD'): Promise<ChangedScope> {
   const fastBase = await tryResolveLooseCommit(worktreeRoot, baseRef);
+  if (fastBase === null) {
+    throw new Error(`git rev-parse --verify failed for "${baseRef}"`);
+  }
   const baseSha = typeof fastBase === 'string'
     ? fastBase
     : (await execGit(worktreeRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])).trim();
@@ -2515,7 +2608,7 @@ function collectDiskCommitTreeSync(
   const items: { readonly sortKey: Buffer; readonly record: Buffer }[] = [];
   for (const name of names) {
     if (isRoot && name === '.git') continue;
-    if (name === '.git' || name === '.gitignore' || name === '.gitattributes' || /[\x00-\x1f\x7f]/.test(name) || name !== name.normalize('NFC')) {
+    if (name === '.git' || name === '.gitignore' || name === '.gitattributes' || name.includes('\0') || name !== name.normalize('NFC')) {
       state.aborted = true;
       return null;
     }
@@ -5466,6 +5559,56 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       const parentCanonical = realpathSync(dirname(absTarget));
       const canonicalTarget = join(parentCanonical, basename(absTarget));
       return tryAddLinkedWorktreeSync(cwd, canonicalTarget, detach ? null : (branch ?? null), baseSha) ? '' : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (sub === 'worktree' && rest.length === 3 && rest[1] === 'list' && rest[2] === '--porcelain') {
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined || basename(dirs.commonDir) !== '.git') return undefined;
+    if (statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined) return undefined;
+    const objectsDirs = resolveObjectsDirs(dirs.commonDir);
+    if (objectsDirs === undefined) return undefined;
+    try {
+      const cfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+      if (!/^\s*bare\s*=\s*false\s*$/im.test(cfg)) return undefined;
+      const formatBlock = (wtPath: string, metaDir: string): string | undefined => {
+        if (statSync(join(metaDir, 'locked'), { throwIfNoEntry: false }) !== undefined) return undefined;
+        if (!statSync(wtPath, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+        const headRaw = readFileSync(join(metaDir, 'HEAD'), 'utf8').replace(/\r?\n$/, '');
+        if (headRaw.startsWith('ref: refs/heads/')) {
+          const branchRef = headRaw.slice('ref: '.length);
+          const refFile = join(dirs.commonDir, branchRef);
+          const sha = readFileSync(refFile, 'utf8').replace(/\r?\n$/, '');
+          if (!/^[0-9a-f]{40}$/.test(sha) || !isLooseCommitInDirs(objectsDirs, sha)) return undefined;
+          return `worktree ${wtPath}\nHEAD ${sha}\nbranch ${branchRef}\n`;
+        }
+        if (/^[0-9a-f]{40}$/.test(headRaw) && isLooseCommitInDirs(objectsDirs, headRaw)) {
+          return `worktree ${wtPath}\nHEAD ${headRaw}\ndetached\n`;
+        }
+        return undefined;
+      };
+      const primaryRoot = realpathSync(dirname(dirs.commonDir));
+      const primaryBlock = formatBlock(primaryRoot, dirs.commonDir);
+      if (primaryBlock === undefined) return undefined;
+      const blocks: string[] = [primaryBlock];
+      const wtBase = join(dirs.commonDir, 'worktrees');
+      if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
+        const names = readdirSync(wtBase).sort();
+        for (const name of names) {
+          const entryDir = join(wtBase, name);
+          if (!statSync(entryDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+          const gitdirRaw = readFileSync(join(entryDir, 'gitdir'), 'utf8').replace(/\r?\n$/, '');
+          const wtDotGit = resolve(entryDir, gitdirRaw);
+          if (basename(wtDotGit) !== '.git') return undefined;
+          const wtRoot = realpathSync(dirname(wtDotGit));
+          const block = formatBlock(wtRoot, entryDir);
+          if (block === undefined) return undefined;
+          blocks.push(block);
+        }
+      }
+      return blocks.join('\n');
     } catch {
       return undefined;
     }

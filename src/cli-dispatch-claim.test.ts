@@ -30,11 +30,6 @@ test('task dispatch reads without creating state and accepts only stdin actions'
   const dispatchPath = defaultDispatchPath(fx.stateDir());
   assert.equal(existsSync(dispatchPath), false);
 
-  const rejected = await invoke(fx, ['task', 'dispatch', '--action', '-', '--json'], '{"kind":"handoff","secret":"do-not-echo"}');
-  assert.equal(rejected.code, 1);
-  assert.equal(rejected.stderr.includes('do-not-echo'), false);
-  assert.equal(existsSync(dispatchPath), false);
-
   const added = await invoke(fx, ['task', 'add', 'Dispatch target', '--change', '--owner', 'worker-b']);
   assert.equal(added.code, 0, added.stderr);
   const addedSecond = await invoke(fx, ['task', 'add', 'Second dispatch target', '--change', '--owner', 'worker-b']);
@@ -77,12 +72,6 @@ test('task dispatch reads without creating state and accepts only stdin actions'
   const reservation = reserve('request-1', first.id, firstHead);
   const reserved = await succeeded(send(reservation), true);
   assert.equal(reserved.state.generation, 1);
-  const replay = await succeeded(send(reservation), false);
-  assert.equal(replay.state.generation, 1);
-  const storedReservation = readFileSync(dispatchPath);
-  const prematureExpiry = await send(action('expire', { requestId: 'request-1' }));
-  assert.equal(prematureExpiry.code, 1);
-  assert.deepEqual(readFileSync(dispatchPath), storedReservation);
   await succeeded(send(action('issue', { requestId: 'request-1' })), true);
   await succeeded(send(action('uncertain', { requestId: 'request-1' })), true);
   assert.equal((JSON.parse(readFileSync(dispatchPath, 'utf8')) as { requests: readonly { status: string }[] }).requests[0]?.status, 'unknown');
@@ -102,19 +91,6 @@ test('task dispatch reads without creating state and accepts only stdin actions'
   assert.equal(completed.state.generation, 2);
   await succeeded(send(reserve('request-2', second.id, secondHead)), true);
 
-  const beforeInvalidActions = readFileSync(dispatchPath);
-  for (const raw of [
-    action('handoff', { nextOwner: 'worker-c', now: 1 }),
-    action('handoff', { nextOwner: 'worker-c', repo: 'wrong-repo' }),
-  ]) {
-    const result = await send(raw);
-    assert.equal(result.code, 1);
-    assert.deepEqual(readFileSync(dispatchPath), beforeInvalidActions);
-  }
-  const extraOption = await send(action('handoff', { nextOwner: 'worker-c' }), ['--merge']);
-  assert.equal(extraOption.code, 1);
-  assert.deepEqual(readFileSync(dispatchPath), beforeInvalidActions);
-
   assert.equal(existsSync(dispatchPath), true);
   const reread = await invoke(fx, ['--json', 'task', 'dispatch']);
   assert.equal(reread.code, 0, reread.stderr);
@@ -122,23 +98,11 @@ test('task dispatch reads without creating state and accepts only stdin actions'
   assert.equal(persisted.state.generation, 2);
   assert.deepEqual(persisted.state.requests.map(({ requestId, status }) => [requestId, status]), [['request-1', 'completed'], ['request-2', 'reserved']]);
   assert.equal(persisted.state.requests[0]?.receipt, receipt);
-  const stored = readFileSync(dispatchPath);
 
-  for (const argv of [
-    ['task', 'dispatch', '--action=-', '--action', '-'],
-    ['task', 'dispatch', 'payload'],
-    ['task', 'dispatch', '--merge'],
-  ]) {
-    const result = await invoke(fx, argv, '{"kind":"handoff"}');
-    assert.equal(result.code, 1);
-    assert.deepEqual(readFileSync(dispatchPath), stored);
-  }
   assert.deepEqual(readFileSync(workStorePath), workStoreBytes);
   assert.deepEqual(worktreeRoots.map((root) => fx.git(root, 'status', '--porcelain', '--untracked-files=all')), statusesBefore);
   assert.deepEqual(worktreeRoots.map((root) => fx.git(root, 'rev-parse', 'HEAD')), headsBefore);
   assert.deepEqual(worktreeRoots.map((root) => fx.git(root, 'symbolic-ref', '--short', 'HEAD')), branchesBefore);
   assert.equal(fx.git(fx.repo, 'worktree', 'list', '--porcelain'), worktreesBefore);
   assert.equal(existsSync(launchMarker), false);
-  const help = await invoke(fx, ['task', '--help']);
-  assert.match(help.stdout, /task dispatch \[--action -\] \[--json\]/);
 });

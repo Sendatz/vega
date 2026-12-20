@@ -1,4 +1,4 @@
-import { execGit, tryDiffLooseRawEntries } from '../core/git.js';
+import { execGit, tryDiffLooseRawEntries, tryResolveLooseCommit } from '../core/git.js';
 
 export async function changedPathsWithPreviousNames(
   repoRoot: string, baseSha: string, headSha: string,
@@ -6,6 +6,13 @@ export async function changedPathsWithPreviousNames(
   const fastEntries = await tryDiffLooseRawEntries(repoRoot, baseSha, headSha);
   if (fastEntries !== undefined) {
     return [...new Set(fastEntries.map((entry) => entry.path))].sort();
+  }
+  const [resolvedBase, resolvedHead] = await Promise.all([
+    tryResolveLooseCommit(repoRoot, baseSha),
+    tryResolveLooseCommit(repoRoot, headSha),
+  ]);
+  if (resolvedBase === null || resolvedHead === null) {
+    throw new Error('git diff failed: unknown revision');
   }
   const output = await execGit(repoRoot, [
     '-c', 'diff.autoRefreshIndex=false', 'diff', '--name-status', '-z', '-M', '--no-ext-diff', '--no-textconv',
