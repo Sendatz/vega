@@ -34,8 +34,12 @@ const execFileAsync = promisify(execFile);
 export { signReceiptDigest, verifyReceiptSignature };
 
 export async function resolveCommit(worktreeRoot: string, ref: string): Promise<string> {
+  if (/\^\{(?:tree|blob)\}$/.test(ref)) {
+    throw new Error(`git rev-parse --verify failed: "${ref}" is not a commit`);
+  }
   const fast = await tryResolveLooseCommit(worktreeRoot, ref);
   if (typeof fast === 'string') return fast;
+  if (fast === null) throw new Error(`git rev-parse --verify failed for "${ref}"`);
   return (await execGit(worktreeRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
 }
 

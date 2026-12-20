@@ -1,18 +1,39 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { formatArchitectureAuditText } from './core/architecture-audit-text.js';
 import { parseArchitecturePolicy } from './core/architecture-policy.js';
 import { tryCommitAllLooseSync } from './core/git.js';
+import { withAmbientEnv } from './core/signing-env.js';
 import { runArchitectureAudit } from './runners/architecture.js';
 
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  PATH: `${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ATTR_NOSYSTEM: '1',
+};
+
 async function invoke(cwd: string, ...args: string[]) {
-  const result = await runCliInProcess(['audit-architecture', '--cwd', cwd, ...args], { cwd, env: process.env });
+  const result = await runCliInProcess(['audit-architecture', '--cwd', cwd, ...args], { cwd, env: isolatedGitEnv });
   return { code: result.code, stdout: result.stdout.trimEnd(), stderr: result.stderr.trimEnd() };
+}
+
+function snapshotRepoState(repo: string): readonly string[] {
+  const out: string[] = [
+    `HEAD:${readFileSync(join(repo, '.git', 'HEAD'), 'utf8')}`,
+    `INDEX:${existsSync(join(repo, '.git', 'index')) ? readFileSync(join(repo, '.git', 'index')).toString('base64') : ''}`,
+  ];
+  for (const rel of readdirSync(repo, { recursive: true }).map(String).sort()) {
+    if (rel === '.git' || rel.startsWith('.git/') || rel.startsWith('.git\\')) continue;
+    const full = join(repo, rel);
+    const st = statSync(full);
+    out.push(st.isFile() ? `${rel}:${readFileSync(full, 'utf8')}` : `${rel}/`);
+  }
+  return out;
 }
 
 test('audit-architecture audits committed revisions and validates its inputs', async (t) => {
@@ -22,13 +43,10 @@ test('audit-architecture audits committed revisions and validates its inputs', a
   const subdir = join(repo, 'nested');
   const policyPath = join(root, 'policy.json');
   initCommittedGitRepo(repo, { 'ui/.keep': '', 'db/.keep': '', 'nested/.keep': '' }, 'Initial commit');
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
-  const commit = (message: string) => {
-    if (tryCommitAllLooseSync(repo, { message }) === undefined) {
-      git('add', 'ui', 'db');
-      git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', message);
-    }
-    return git('rev-parse', 'HEAD');
+  const commit = (message: string): string => {
+    const sha = withAmbientEnv(isolatedGitEnv, () => tryCommitAllLooseSync(repo, { message }));
+    assert.ok(sha !== undefined);
+    return sha;
   };
   writeFileSync(join(repo, 'ui', 'a.ts'), 'export const value = 1;\n');
   writeFileSync(join(repo, 'db', 'b.ts'), 'export const value = 2;\n');
@@ -68,23 +86,23 @@ test('audit-architecture audits committed revisions and validates its inputs', a
   assert.match(removal.stdout, /^Architecture audit: pass/);
 
   writeFileSync(join(repo, 'ui', 'dirty.ts'), 'export const dirty = true;\n');
-  const before = git('status', '--short');
+  const before = snapshotRepoState(repo);
   const json = await invoke(subdir, ...common, '--base', clean, '--json');
   assert.equal(json.code, 0, json.stderr);
-  assert.deepEqual(JSON.parse(json.stdout) as unknown, await runArchitectureAudit({
+  assert.deepEqual(JSON.parse(json.stdout) as unknown, await withAmbientEnv(isolatedGitEnv, () => runArchitectureAudit({
     repoRoot: repo,
     baseSha: clean,
     headSha: 'HEAD',
     policy,
-  }));
+  })));
   const text = await invoke(subdir, ...common, '--base', clean, '--head', removed);
-  assert.equal(text.stdout, formatArchitectureAuditText(await runArchitectureAudit({
+  assert.equal(text.stdout, formatArchitectureAuditText(await withAmbientEnv(isolatedGitEnv, () => runArchitectureAudit({
     repoRoot: repo,
     baseSha: clean,
     headSha: removed,
     policy,
-  })));
-  assert.equal(git('status', '--short'), before);
+  }))));
+  assert.deepEqual(snapshotRepoState(repo), before);
 
   for (const args of [
     [], ['--base', clean], [...common], [...common, '--base', ''], [...common, '--base', clean, '--head', ''],

@@ -4,7 +4,7 @@ import { builtinModules } from 'node:module';
 import { dirname, join, posix, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import type { TestImpactSelection } from '../types.js';
-import { execGit, tryFindUniqueLooseMergeBase, tryListWorktreeFilesFast } from './git.js';
+import { execGit, tryFindUniqueLooseMergeBase, tryListDirtyWorkingTreePaths, tryListWorktreeFilesFast } from './git.js';
 import { collectWorkingTreeTestInventory } from './test-inventory.js';
 import { changedPaths, readRevisionFile, resolveCommit, resolveFirstExistingCommitRef } from './verdict-ledger.js';
 
@@ -270,6 +270,10 @@ function createImpactModuleResolver(
 }
 
 async function listDirtyWorkingTreePaths(worktreeRoot: string): Promise<readonly string[]> {
+  const fast = await tryListDirtyWorkingTreePaths(worktreeRoot);
+  if (fast !== undefined) {
+    return [...new Set(fast.map(normalizeRelPath).filter((p) => p !== ''))].sort();
+  }
   const [unstaged, staged, untracked] = await Promise.all([
     execGit(worktreeRoot, ['diff', '--name-only', '--no-renames', '-z', 'HEAD', '--']).catch(() => ''),
     execGit(worktreeRoot, ['diff', '--name-only', '--no-renames', '--cached', '-z', '--']).catch(() => ''),

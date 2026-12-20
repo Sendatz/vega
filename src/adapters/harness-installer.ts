@@ -654,9 +654,12 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
   const { roots, env, config, source, exactBin } = installation(options);
   const retiredNames = options.retiredSkills ?? RETIRED_SKILLS;
   const desiredHashes = new Map<string, string | undefined>();
-  for (const name of BUNDLED_SKILLS) {
-    desiredHashes.set(name, safeComputeSkillTreeHash(join(source, name)));
-  }
+  const getDesiredHash = (name: string): string | undefined => {
+    if (!desiredHashes.has(name)) {
+      desiredHashes.set(name, safeComputeSkillTreeHash(join(source, name)));
+    }
+    return desiredHashes.get(name);
+  };
 
   return ALL_HARNESSES.map((harness) => {
     const definition = config(harness);
@@ -665,62 +668,70 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
     const brokenSkills: string[] = [];
     const staleSkills: string[] = [];
     const modifiedSkills: string[] = [];
+    const skillsDir = join(roots[harness], 'skills');
+    const skillsDirEntry = lstatSync(skillsDir, { throwIfNoEntry: false });
+    let retiredSkills: readonly string[];
 
-    for (const name of BUNDLED_SKILLS) {
-      const path = join(roots[harness], 'skills', name);
-      const sourceDir = join(source, name);
-      const entryStat = lstatSync(path, { throwIfNoEntry: false });
-      if (entryStat === undefined) {
-        missingSkills.push(name);
-        continue;
-      }
-      if (entryStat.isSymbolicLink()) {
-        const ownership = inspectSkillOwnership(path, sourceDir);
-        const targetExists = statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
-        const sourceHasSkillMd = statSync(join(sourceDir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
-        const targetHasSkillMd = statSync(join(path, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
-        if (ownership?.kind === 'link') {
-          if (targetExists && (!sourceHasSkillMd || targetHasSkillMd)) {
-            skillPaths.push(path);
-          } else {
+    if (skillsDirEntry === undefined) {
+      missingSkills.push(...BUNDLED_SKILLS);
+      retiredSkills = [];
+    } else {
+      for (const name of BUNDLED_SKILLS) {
+        const path = join(skillsDir, name);
+        const sourceDir = join(source, name);
+        const entryStat = lstatSync(path, { throwIfNoEntry: false });
+        if (entryStat === undefined) {
+          missingSkills.push(name);
+          continue;
+        }
+        if (entryStat.isSymbolicLink()) {
+          const ownership = inspectSkillOwnership(path, sourceDir);
+          const targetExists = statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+          const sourceHasSkillMd = statSync(join(sourceDir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
+          const targetHasSkillMd = statSync(join(path, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
+          if (ownership?.kind === 'link') {
+            if (targetExists && (!sourceHasSkillMd || targetHasSkillMd)) {
+              skillPaths.push(path);
+            } else {
+              brokenSkills.push(name);
+            }
+          } else if (!targetExists) {
             brokenSkills.push(name);
           }
-        } else if (!targetExists) {
-          brokenSkills.push(name);
+          continue;
         }
-        continue;
-      }
-      if (entryStat.isDirectory()) {
-        const ownership = inspectSkillOwnership(path, sourceDir);
-        if (ownership?.kind === 'copy') {
-          skillPaths.push(path);
-          const desiredHash = desiredHashes.get(name);
-          const onDiskHash = safeComputeSkillTreeHash(path);
-          if (onDiskHash === undefined) {
-            modifiedSkills.push(name);
-          } else if (desiredHash !== undefined) {
-            if (onDiskHash === desiredHash) {
-              continue;
-            }
-            if (ownership.contentHash !== undefined) {
-              if (onDiskHash === ownership.contentHash) {
-                staleSkills.push(name);
-              } else {
-                modifiedSkills.push(name);
+        if (entryStat.isDirectory()) {
+          const ownership = inspectSkillOwnership(path, sourceDir);
+          if (ownership?.kind === 'copy') {
+            skillPaths.push(path);
+            const desiredHash = getDesiredHash(name);
+            const onDiskHash = safeComputeSkillTreeHash(path);
+            if (onDiskHash === undefined) {
+              modifiedSkills.push(name);
+            } else if (desiredHash !== undefined) {
+              if (onDiskHash === desiredHash) {
+                continue;
               }
-            } else {
+              if (ownership.contentHash !== undefined) {
+                if (onDiskHash === ownership.contentHash) {
+                  staleSkills.push(name);
+                } else {
+                  modifiedSkills.push(name);
+                }
+              } else {
+                staleSkills.push(name);
+              }
+            } else if (options.currentVersion !== undefined && ownership.version !== options.currentVersion) {
               staleSkills.push(name);
             }
-          } else if (options.currentVersion !== undefined && ownership.version !== options.currentVersion) {
-            staleSkills.push(name);
           }
         }
       }
-    }
 
-    const retiredSkills = retiredNames.filter((name) =>
-      inspectSkillOwnership(join(roots[harness], 'skills', name), join(source, name)) !== undefined,
-    );
+      retiredSkills = retiredNames.filter((name) =>
+        inspectSkillOwnership(join(skillsDir, name), join(source, name)) !== undefined,
+      );
+    }
 
     const hookInspection = definition === undefined
       ? undefined

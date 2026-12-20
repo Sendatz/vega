@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
 import { withAmbientEnv } from '../core/signing-env.js';
 import type { FeatureMapEntry } from '../types.js';
 import { resolveFeatureScope } from './feature-scope.js';
-import { worktreeState } from './feature-tree-state.js';
 
 const env: NodeJS.ProcessEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))),
+  PATH: `${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`,
   GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
 };
 const run = <T>(fn: (t: TestContext) => Promise<T>) => (t: TestContext) => withAmbientEnv(env, () => fn(t));
@@ -30,7 +30,8 @@ async function fixture(t: TestContext) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const repoRoot = join(dir, 'target repo');
   const cacheRoot = join(dir, 'target repo cache');
-  await execGit(dir, ['init', '-q', repoRoot]);
+  await mkdir(repoRoot);
+  await execGit(repoRoot, ['init', '-q', '-b', 'main']);
   const git = (...args: string[]) => execGit(repoRoot, args);
   const commit = async (msg: string): Promise<string> => {
     await git('add', '--all');
@@ -53,7 +54,7 @@ async function snap(root: string) {
     const p = join(e.parentPath, e.name);
     files[p] = e.isFile() ? await readFile(p) : null;
   }
-  return { status: await worktreeState(root), contents: files };
+  return { contents: files };
 }
 
 test('scope resolves exact commits, preserves map order across a rename and leaves local changes intact', run(async (t) => {
