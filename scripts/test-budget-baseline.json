@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 124,
-    "maxTotalLegacyCases": 1318,
-    "maxTotalLegacySourceBytes": 1886747
+    "maxLegacyUnits": 112,
+    "maxTotalLegacyCases": 1272,
+    "maxTotalLegacySourceBytes": 1784053
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -136,19 +136,6 @@
         "cases": 1,
         "sourceBytes": 23215,
         "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-economics-task-identity.test.ts": {
-      "limits": {
-        "cases": 4,
-        "sourceBytes": 7910,
-        "fsOps": 27648,
         "fixtureBytes": 4194304
       },
       "unboundedEffects": [
@@ -329,32 +316,6 @@
         "requestedDelayMs"
       ]
     },
-    "src/cli-pr-task-exception.test.ts": {
-      "limits": {
-        "cases": 2,
-        "sourceBytes": 6777,
-        "fsOps": 21504,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-preapprove-rule-change.test.ts": {
-      "limits": {
-        "cases": 4,
-        "sourceBytes": 14704,
-        "fsOps": 32768,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
     "src/cli-repeat-review.test.ts": {
       "limits": {
         "cases": 6,
@@ -368,50 +329,11 @@
         "requestedDelayMs"
       ]
     },
-    "src/cli-resolve-hold.test.ts": {
-      "limits": {
-        "cases": 8,
-        "sourceBytes": 9990,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
     "src/cli-review-observe.test.ts": {
       "limits": {
         "cases": 4,
         "sourceBytes": 7522,
         "fsOps": 36864,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-review-read.test.ts": {
-      "limits": {
-        "cases": 1,
-        "sourceBytes": 6506,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-review-rejection.test.ts": {
-      "limits": {
-        "cases": 1,
-        "sourceBytes": 6218,
-        "fsOps": 16384,
         "fixtureBytes": 4194304
       },
       "unboundedEffects": [
@@ -473,37 +395,11 @@
         "requestedDelayMs"
       ]
     },
-    "src/cli-task-exception-approval.test.ts": {
-      "limits": {
-        "cases": 5,
-        "sourceBytes": 12144,
-        "fsOps": 24576,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
     "src/cli-task-exception-freshness.test.ts": {
       "limits": {
         "cases": 7,
         "sourceBytes": 7752,
         "fsOps": 37888,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-task-exception-lifecycle.test.ts": {
-      "limits": {
-        "cases": 3,
-        "sourceBytes": 8779,
-        "fsOps": 31744,
         "fixtureBytes": 4194304
       },
       "unboundedEffects": [
@@ -578,19 +474,6 @@
         "requestedDelayMs"
       ]
     },
-    "src/cli-test-gate-ref.test.ts": {
-      "limits": {
-        "cases": 10,
-        "sourceBytes": 7252,
-        "fsOps": 32768,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
     "src/cli-verified-changes-guide.test.ts": {
       "limits": {
         "cases": 3,
@@ -611,45 +494,6 @@
         "sourceBytes": 33609,
         "fsOps": 54272,
         "networkAttempts": 36,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-watch-post-merge-config.test.ts": {
-      "limits": {
-        "cases": 2,
-        "sourceBytes": 7952,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-watch-post-merge-holds.test.ts": {
-      "limits": {
-        "cases": 3,
-        "sourceBytes": 9100,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
-    },
-    "src/cli-watch-post-merge-recheck.test.ts": {
-      "limits": {
-        "cases": 3,
-        "sourceBytes": 5362,
-        "fsOps": 16384,
         "fixtureBytes": 4194304
       },
       "unboundedEffects": [

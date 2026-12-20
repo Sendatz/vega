@@ -74,6 +74,28 @@ export type WorkExecutor = (
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
 ) => Promise<WorkExecResult>;
 
+const IMMEDIATE_WORK_EXEC_RESULT = Symbol.for('svega.immediateWorkExecResult');
+const IMMEDIATE_WORK_EXECUTOR = Symbol.for('svega.immediateWorkExecutor');
+
+export function immediateWorkExecResult(result: WorkExecResult): Promise<WorkExecResult> {
+  const promise = Promise.resolve(result);
+  Reflect.set(promise, IMMEDIATE_WORK_EXEC_RESULT, result);
+  return promise;
+}
+
+export function readImmediateWorkExecResult(promise: Promise<WorkExecResult>): WorkExecResult | undefined {
+  return Reflect.get(promise, IMMEDIATE_WORK_EXEC_RESULT) as WorkExecResult | undefined;
+}
+
+export function markImmediateWorkExecutor(executor: WorkExecutor): WorkExecutor {
+  Reflect.set(executor, IMMEDIATE_WORK_EXECUTOR, true);
+  return executor;
+}
+
+export function isImmediateWorkExecutor(executor: WorkExecutor): boolean {
+  return Reflect.get(executor, IMMEDIATE_WORK_EXECUTOR) === true;
+}
+
 export interface ReproCommandOutput {
   readonly run: ReproRun;
   readonly stdout: Buffer;

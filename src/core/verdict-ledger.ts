@@ -1360,14 +1360,32 @@ async function loadLegacyVerdictRoots(path: string): Promise<readonly string[]> 
   return roots;
 }
 
+function anyLegacyLedgerParentExists(legacyPaths: readonly { readonly ledger: string }[]): boolean {
+  if (legacyPaths.length === 0) return false;
+  const checkedParents = new Map<string, boolean>();
+  for (const { ledger } of legacyPaths) {
+    const genericDir = dirname(dirname(dirname(ledger)));
+    let exists = checkedParents.get(genericDir);
+    if (exists === undefined) {
+      exists = statSync(genericDir, { throwIfNoEntry: false })?.isDirectory() === true;
+      checkedParents.set(genericDir, exists);
+    }
+    if (exists) return true;
+  }
+  return false;
+}
+
 export async function loadSharedVerdictLedgerReadOnly(
   ledgerPath: string,
   legacyPaths: readonly { readonly root: string; readonly ledger: string }[],
 ): Promise<{ readonly records: readonly VerdictRecord[]; readonly legacyRoots: readonly string[] }> {
+  const checkLegacy = anyLegacyLedgerParentExists(legacyPaths);
   const [records, legacyRoots, snapshots] = await Promise.all([
     loadVerdictLedger(ledgerPath),
     loadLegacyVerdictRoots(legacyVerdictRootsPath(ledgerPath)),
-    Promise.all(legacyPaths.map(async ({ root, ledger }) => ({ root, records: await loadVerdictLedger(ledger) }))),
+    checkLegacy
+      ? Promise.all(legacyPaths.map(async ({ root, ledger }) => ({ root, records: await loadVerdictLedger(ledger) })))
+      : Promise.resolve([] as { readonly root: string; readonly records: readonly VerdictRecord[] }[]),
   ]);
   const sourceRoots = snapshots.filter(({ records: entries }) => entries.length > 0).map(({ root }) => root);
   const legacy = snapshots.flatMap(({ records: entries }) => entries)
@@ -1382,7 +1400,9 @@ export async function loadSharedVerdictLedgerReadOnly(
 }
 
 export async function loadSharedVerdictLedger(ledgerPath: string, legacyPaths: readonly { root: string; ledger: string }[]) {
-  const snapshots = await Promise.all(legacyPaths.map(async ({ root, ledger }) => ({ root, records: await loadVerdictLedger(ledger) })));
+  const snapshots = anyLegacyLedgerParentExists(legacyPaths)
+    ? await Promise.all(legacyPaths.map(async ({ root, ledger }) => ({ root, records: await loadVerdictLedger(ledger) })))
+    : [];
   const sourceRoots = snapshots.filter(({ records }) => records.length > 0).map(({ root }) => root);
   const legacy = snapshots.flatMap(({ records }) => records)
     .sort((left, right) => left.recordedAt.localeCompare(right.recordedAt));

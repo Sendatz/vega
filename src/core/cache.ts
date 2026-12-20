@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
-import { mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import type { CachePaths, StackId } from '../types.js';
@@ -15,7 +15,7 @@ export function resolveRepoStateDir(repoCommonDir: string, env?: NodeJS.ProcessE
 }
 
 export async function ensureDir(path: string): Promise<void> {
-  await mkdir(path, { recursive: true, mode: 0o700 });
+  mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
 export async function prospectivePath(path: string): Promise<string> {
@@ -65,13 +65,20 @@ let atomicWriteCounter = 0;
 
 export async function writeTextAtomic(path: string, contents: string, dirMode?: number): Promise<void> {
   const parent = dirname(path);
-  mkdirSync(parent, dirMode === undefined ? { recursive: true } : { recursive: true, mode: dirMode });
   const file = join(parent, `.svega-tmp-${process.pid}-${++atomicWriteCounter}-${randomUUID().slice(0, 8)}.tmp`);
   try {
-    await writeFile(file, contents, { mode: 0o600, flag: 'wx' });
-    await rename(file, path);
+    try {
+      writeFileSync(file, contents, { mode: 0o600, flag: 'wx' });
+    } catch (firstError) {
+      if (!(firstError instanceof Error && 'code' in firstError && firstError.code === 'ENOENT')) {
+        throw firstError;
+      }
+      mkdirSync(parent, dirMode === undefined ? { recursive: true } : { recursive: true, mode: dirMode });
+      writeFileSync(file, contents, { mode: 0o600, flag: 'wx' });
+    }
+    renameSync(file, path);
   } catch (error) {
-    await unlink(file).catch(() => undefined);
+    try { unlinkSync(file); } catch {}
     throw error;
   }
 }

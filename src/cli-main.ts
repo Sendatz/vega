@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { constants, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { constants, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,7 +16,7 @@ import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatO
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
 import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
 import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent-router.js';
-import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
+import { createDefaultSvegaConfig, defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, appendTestTiming, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
 import { automationHoldDir } from './cli-feature-decision.js';
@@ -44,7 +44,7 @@ import { applyFleetObservations, auditFleetLiveness, computeFleetMetrics, defaul
   saveFleetStore, transitionFleetStage, upsertFleetItem } from './core/fleet.js';
 import type { FleetStore, SideEffectObservation } from './core/fleet.js';
 import {
-  computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot,
+  computeChangedScope, computeModelTriggerPaths, execGit, gitPrimaryRepoRoot, gitWorktreeRoot, gitWorktreeRootSync,
   readRemoteOriginUrlFast, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess, tryDiffLooseRawEntries, tryDiffLooseTreeNumstat,
   tryFindUniqueLooseMergeBase, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryListWorktreeFilesFast,
   tryReadLooseCommitTree, tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit, tryResolveSymbolicRef,
@@ -96,7 +96,7 @@ import { recommendTargetForTask, summarizeActualModels, summarizeModelEconomics,
 import { actualModelLines, averageCostText, costAdvantageNote } from './cli-economics-display.js';
 import { countLockedManifestRules, expandPackVars, formatPolicyExplainText, hasPackMatch, matchesPack, mergePolicyPacks, scaffoldPolicyPack, validatePolicyPack } from './core/policy-pack.js';
 import type { PackMatchContext, PolicyPackEntry } from './core/policy-pack.js';
-import { loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
+import { createDefaultProjectScopeConfig, loadProjectScopeConfig, matchWorkspaceScope, parseRepoOverlayConfig, readRepoOverlayConfig, repoIdentity, saveProjectScopeConfig } from './core/project-config.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './core/ratchet.js';
 import type { BaselineSnapshot } from './core/ratchet.js';
 import { formatReadinessLevelLabel, inspectReadiness, SETUP_NEXT_STEP } from './core/readiness.js';
@@ -152,7 +152,7 @@ import { formatArchitectureAuditText } from './core/architecture-audit-text.js';
 import { parseArchitecturePolicy } from './core/architecture-policy.js';
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
-import { checkReproCommandGuard, defaultWorkExecutor, observeWork, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
+import { checkReproCommandGuard, defaultWorkExecutor, immediateWorkExecResult, isImmediateWorkExecutor, markImmediateWorkExecutor, observeWork, readImmediateWorkExecResult, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
 import { isNodeTestRepro, matchesNodeRepro } from './runners/repro-node-match.js';
 import type { WorkExecResult, WorkExecutor } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
@@ -609,6 +609,11 @@ function doctorOptions(args: Invocation) {
 }
 
 async function repoRoot(cwd: string): Promise<string> {
+  const syncRoot = gitWorktreeRootSync(cwd);
+  if (syncRoot !== undefined) {
+    if (syncRoot === '') throw new Error('fatal: not a git repository (or any of the parent directories): .git');
+    return syncRoot;
+  }
   return realpath(await gitWorktreeRoot(cwd));
 }
 
@@ -765,8 +770,8 @@ async function repositoryConfigHash(root: string, raw: string | undefined) {
     if (!candidateNames.has(name)) continue;
     const path = join(root, name);
     if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
-    const canonical = await realpath(path);
-    configs.push([name, isInside(root, canonical) ? computeConfigHash(await readFile(canonical, 'utf8')) : canonical]);
+    const canonical = realpathSync(path);
+    configs.push([name, isInside(root, canonical) ? computeConfigHash(readFileSync(canonical, 'utf8')) : canonical]);
   }
   return {
     configHash: computeConfigHash(configs.length === 0 ? raw ?? '' : [raw ?? null, configs]),
@@ -920,16 +925,40 @@ function packResolverOptions(args: Invocation, worktreeRoot: string) {
   return { cachePacksDir: join(resolveCacheRoot(args.env), 'packs'), worktreeRoot, env: args.env };
 }
 
-async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: string, identityRoot?: string) {
-  const root = await repoRoot(cwd);
+async function repository(
+  args: Invocation,
+  cwd = args.cwd,
+  approvalRoot?: string,
+  identityRoot?: string,
+  preResolved?: { readonly root: string; readonly roots: readonly string[] },
+) {
+  const root = preResolved?.root ?? await repoRoot(cwd);
   const identityBase = identityRoot ?? root;
-  await assertOutsideWorktree(root, ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json']
-    .map((file) => join(args.configDir, file)));
+  const configOutsidePaths = [
+    dirname(args.configDir),
+    args.configDir,
+    ...['config.json', 'trust.json', 'packs.json', 'agents.json', 'extensions.json'].map((file) => join(args.configDir, file)),
+  ];
+  if (preResolved !== undefined) {
+    await assertOutsideResolvedWorktrees(preResolved.roots, ...configOutsidePaths);
+  } else {
+    await assertOutsideWorktree(root, ...configOutsidePaths);
+  }
+  const configDirPresent = lstatSync(args.configDir, { throwIfNoEntry: false }) !== undefined;
+  const configPath = join(args.configDir, 'config.json');
+  const trustPath = join(args.configDir, 'trust.json');
+  const projectsPath = join(args.configDir, 'projects.json');
   const [global, raw, store, projects, manifest, remote] = await Promise.all([
-    loadSvegaConfig(join(args.configDir, 'config.json')),
+    configDirPresent
+      ? loadSvegaConfig(configPath)
+      : Promise.resolve({ config: createDefaultSvegaConfig(), source: 'default' as const, path: configPath }),
     readRepoConfigText(root),
-    loadTrustStore(join(args.configDir, 'trust.json')),
-    loadProjectScopeConfig(join(args.configDir, 'projects.json')),
+    configDirPresent
+      ? loadTrustStore(trustPath)
+      : Promise.resolve({ version: 1 as const, repos: {}, trustedSources: [] }),
+    configDirPresent
+      ? loadProjectScopeConfig(projectsPath)
+      : Promise.resolve({ config: createDefaultProjectScopeConfig(), source: 'default' as const, path: projectsPath }),
     readJsonIfExists(join(root, 'package.json')).catch(() => undefined),
     readRemoteOriginUrlFast(identityBase, args.home, args.env),
   ]);
@@ -948,7 +977,7 @@ async function repository(args: Invocation, cwd = args.cwd, approvalRoot?: strin
   const inputs = await repositoryConfigHash(root, raw);
   return { root, ...(identityRoot === undefined ? {} : { identityRoot: identityBase }), global, overlay,
     trust: await repositoryTrust(approvalRoot ?? root, inputs, store, identityBase), store, projects, scope,
-    stack, name: identity.repoName, org: identity.org, dependencies };
+    stack, name: identity.repoName, org: identity.org, dependencies, configDirPresent };
 }
 
 async function missionPackRegistration(registration: PackRegistration, repoRoot: string): Promise<PackRegistration> {
@@ -964,7 +993,9 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
   mission?: { readonly source: Pick<Repository, 'root' | 'name' | 'org'>; readonly forPreparation: boolean },
   readOnly: boolean | 'feature' | { readonly landedSourceRoot: string } = false) {
   const { root, global, overlay, stack, name, org, dependencies } = repo;
-  const registrations = await loadPackRegistry(join(args.configDir, 'packs.json'));
+  const registrations: readonly PackRegistration[] = repo.configDirPresent === false
+    ? []
+    : await loadPackRegistry(join(args.configDir, 'packs.json'));
   if (readOnly === 'feature') await assertFeatureSources({ root, status: repo.trust.status, store: repo.store,
     overlayPacks: overlay?.packs ?? [], registrations });
   const sourceOptions = { ...packResolverOptions(args, root), offline: true };
@@ -2923,14 +2954,15 @@ async function assertCheckoutMatchesPolicyHead(root: string, headSha: string): P
   }
 }
 
-async function verdictPatch(
+async function verdictPatchWithPolicy(
   args: Invocation,
-  { root, repoCommonDir, legacy }: Awaited<ReturnType<typeof autopilotState>>,
-  { trunk, mission, recordedPolicyHash, legacyRoots = [], snapshot }: {
+  { root, roots, repoCommonDir, legacy }: Awaited<ReturnType<typeof autopilotState>>,
+  { trunk, mission, recordedPolicyHash, legacyRoots = [], repo: preRepo, snapshot }: {
     trunk?: string;
     mission?: { headSha: string; baseSha: string; treeSha: string } | undefined;
     recordedPolicyHash?: string | undefined;
     legacyRoots?: readonly string[];
+    repo?: Awaited<ReturnType<typeof repository>>;
     snapshot?: PolicyResolution;
   } = {},
 ) {
@@ -2952,12 +2984,17 @@ async function verdictPatch(
       ?? (await execGit(root, ['rev-parse', `${headSha}^{tree}`])).trim();
     if (treeSha !== mission.treeSha) throw new Error('The finalized mission commit does not match the gated mission tree');
   }
-  const [patchId, gateLoosening, deltaFingerprint, { policy, entries }] = await Promise.all([
+  const [patchId, gateLoosening, deltaFingerprint, resolvedPair] = await Promise.all([
     computeGitPatchId(root, baseSha, headSha, { verifiedCommits: true }),
     detectGateLoosening(root, baseSha, headSha, { verifiedCommits: true }),
     computeDeltaFingerprint(root, baseSha, headSha, { verifiedCommits: true }),
-    snapshot === undefined ? repository(args, root).then((repo) => resolvePolicy(args, repo)) : Promise.resolve(snapshot),
+    (async () => {
+      const repo = preRepo ?? await repository(args, root, undefined, undefined, { root, roots });
+      const resolved = snapshot ?? await resolvePolicy(args, repo);
+      return { repo, resolved };
+    })(),
   ]);
+  const { policy, entries } = resolvedPair.resolved;
   const checkoutPolicy = entries.some(({ packDir }) => packDir === root);
   const hashAt = (packDir: string) => computeConfigHash(packDir === root ? policy
     : mergeResolvedPolicy(entries.map((entry) => entry.packDir === root ? { ...entry, packDir } : entry), policy.policyPreset));
@@ -2965,7 +3002,19 @@ async function verdictPatch(
   const policyHash = checkoutPolicy && recordedPolicyHash !== undefined && recordedPolicyHash !== normalizedHash
     && [...legacy.map(({ root }) => root), ...legacyRoots].some((root) => hashAt(root) === recordedPolicyHash)
     ? recordedPolicyHash : normalizedHash;
-  return { headSha, baseSha, patchId, gateLoosening, deltaFingerprint, policyHash };
+  return {
+    patch: { headSha, baseSha, patchId, gateLoosening, deltaFingerprint, policyHash },
+    repo: resolvedPair.repo,
+    resolved: resolvedPair.resolved,
+  };
+}
+
+async function verdictPatch(
+  args: Invocation,
+  state: Awaited<ReturnType<typeof autopilotState>>,
+  options: Parameters<typeof verdictPatchWithPolicy>[2] = {},
+) {
+  return (await verdictPatchWithPolicy(args, state, options)).patch;
 }
 
 function verdictMeasurements(args: Invocation, missionJobKey?: string) {
@@ -3080,7 +3129,7 @@ async function preapproveCurrentRuleChange(
         throw new Error(`--owner does not match the task owner (${item.ownerId}).`);
       }
       ownerId = item.ownerId;
-      targetRoot = await realpath(item.binding.worktreeRoot);
+      targetRoot = realpathSync(item.binding.worktreeRoot);
       const checked = item.stage === 'checks-passed' || item.stage === 'review-passed' ? item.gate : undefined;
       scopedArgs = scopedInvocation(args, {
         head: args.value('head') ?? checked?.headSha ?? 'HEAD',
@@ -3284,7 +3333,7 @@ function runLanding(
       if (taskId !== undefined) {
         const task = items.find(({ id }) => id === taskId);
         if (task?.stage !== 'review-passed' || task.pr !== prNumber || task.gate.headSha !== headSha
-          || task.gate.exception !== undefined || await realpath(task.binding.worktreeRoot) !== root) {
+          || task.gate.exception !== undefined || realpathSync(task.binding.worktreeRoot) !== root) {
           throw new Error('The reviewed task changed.');
         }
       }
@@ -3326,7 +3375,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
   const rebasedCount = integer(args.value('rebased') ?? '0', '--rebased');
   const state = await autopilotState(args);
   const { root, ledger, legacy } = state;
-  const [trunk, { records, legacyRoots }] = await Promise.all([trunkSha(root, args.value('trunk')), loadSharedVerdictLedger(ledger, legacy)]);
+  const { records, legacyRoots } = await loadSharedVerdictLedger(ledger, legacy);
   const previous = unattended
     ? candidateVerdict(records, (await loadWorkStore(defaultWorkStorePath(state.evidenceDir))).items,
       prNumber, await resolveCommit(root, args.value('head') ?? 'HEAD'))
@@ -3335,7 +3384,10 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     throw new Error('This review carries a policy exception, so svega pr and svega land cannot preview or merge it. '
       + 'Use svega task check-merge <task-id>, then svega task merge <task-id>, for the task that holds the exception.');
   }
-  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots });
+  const trunk = await trunkSha(root, args.value('trunk'));
+  const { patch, repo: patchRepo, resolved: patchResolved } = await verdictPatchWithPolicy(
+    args, state, { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots },
+  );
   if (mode !== 'stack' && args.value('base') !== undefined) {
     const mergeBase = (await execGit(root, ['merge-base', trunk, patch.headSha])).trim();
     if (patch.baseSha !== mergeBase) throw new Error('--base must match the merge base of the PR head and trunk');
@@ -3358,8 +3410,8 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     : evaluated;
   let risk: LandingRiskVerdict | undefined;
   if (unattended || (mode === 'full' && assessed.action === 'merge' && previous !== undefined)) {
-    const repo = await repository(args, root);
-    const resolved = await resolvePolicy(args, repo);
+    const repo = patchRepo;
+    const resolved = patchResolved;
     if (unattended) {
       risk = await assessPatchRisk({ worktreeRoot: root, ...patch, protectedPaths: resolved.policy.protectedPaths });
       if (previous?.exception !== undefined) risk = manualExceptionRisk(risk);
@@ -3624,9 +3676,9 @@ async function loadReviewedFeaturePatch(
   legacyRoots: readonly string[],
   record: VerdictRecord,
 ): Promise<FeaturePatch & { readonly protectedPaths: PolicyResolution['policy']['protectedPaths'] }> {
-  const repo = await repository(args, state.root);
+  const repo = await repository(args, state.root, undefined, undefined, { root: state.root, roots: state.roots });
   const snapshot = await resolvePolicy(args, repo, undefined, undefined, 'feature');
-  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, snapshot });
+  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, repo, snapshot });
   return {
     ...patch, authPolicy: verdictAuthPolicy(args.env), featureMap: snapshot.policy.verify?.featureMap ?? [],
     drivers: snapshot.policy.verify?.drivers ?? [],
@@ -3696,9 +3748,9 @@ async function candidateBudgetAction(args: Invocation, mode: 'issue' | 'check'):
     args.print({ pr: prNumber, valid: false, reasons: [reason] }, reason);
     return 1;
   }
-  const repo = await repository(args, root);
+  const repo = await repository(args, root, undefined, undefined, { root, roots: state.roots });
   const snapshot = await resolvePolicy(args, repo);
-  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, snapshot });
+  const patch = await verdictPatch(args, state, { trunk, recordedPolicyHash: record.policyHash, legacyRoots, repo, snapshot });
   const auth = verdictAuthPolicy(args.env);
   const impact = await evaluateTrunkImpact({
     worktreeRoot: root,
@@ -3980,8 +4032,19 @@ function findWorkItemOrThrow(store: WorkStore, id: string): WorkItem {
   throw new Error(`No task ${id}.${suffix}`);
 }
 
-async function computeWorktreePolicyHash(args: Invocation, worktreeRoot: string, repoCommonDir: string): Promise<string> {
-  const wtRepo = await repository(args, worktreeRoot);
+async function computeWorktreePolicyHash(
+  args: Invocation,
+  worktreeRoot: string,
+  repoCommonDir: string,
+  knownRoots?: readonly string[],
+): Promise<string> {
+  const wtRepo = await repository(
+    args,
+    worktreeRoot,
+    undefined,
+    undefined,
+    knownRoots === undefined ? undefined : { root: worktreeRoot, roots: knownRoots },
+  );
   const { policy, entries } = await resolvePolicy(args, wtRepo);
   const checkoutPolicy = entries.some(({ packDir }) => packDir === worktreeRoot);
   const hashAt = (packDir: string) => computeConfigHash(packDir === worktreeRoot
@@ -4018,7 +4081,7 @@ async function withDetachedWorktree<T>(
     throw new GuardRefusalError(error instanceof Error ? error.message : String(error));
   }
   await ensureDir(worktreesDir);
-  const realWorktreesDir = await realpath(worktreesDir);
+  const realWorktreesDir = realpathSync(worktreesDir);
   if (!isInside(canonicalCache, realWorktreesDir) || !isInside(canonicalGlobalCache, realWorktreesDir)) {
     throw new GuardRefusalError('Isolated worktree path resolved outside the cache root.');
   }
@@ -4046,8 +4109,8 @@ async function resolveExternalWorkBinding(
   baseRef: string,
   baseSha: string,
 ): Promise<WorkBinding> {
-  const worktreePath = await realpath(resolve(cwd, requestedWorktree));
-  const worktreeRoot = await realpath(await gitWorktreeRoot(worktreePath));
+  const worktreePath = realpathSync(resolve(cwd, requestedWorktree));
+  const worktreeRoot = realpathSync(await gitWorktreeRoot(worktreePath));
   if (worktreeRoot !== worktreePath) {
     throw new Error(`Worktree must be a Git worktree root: ${requestedWorktree}`);
   }
@@ -4146,13 +4209,27 @@ function scopedInvocation(args: Invocation, overrides: Readonly<Record<string, s
   };
 }
 
-async function resolveVerifySurface(args: Invocation, worktreeRoot: string): Promise<string | undefined> {
+function verifySurfaceFromPolicy(policy: PolicyResolution['policy']): string | undefined {
+  if (policy.verify === undefined) return undefined;
+  const parts = [policy.verify.command, policy.verify.config].filter((entry): entry is string => Boolean(entry?.trim()));
+  return parts.length > 0 ? parts.join(' / ') : undefined;
+}
+
+async function resolveVerifySurface(
+  args: Invocation,
+  worktreeRoot: string,
+  knownRoots?: readonly string[],
+): Promise<string | undefined> {
   try {
-    const wtRepo = await repository(args, worktreeRoot);
+    const wtRepo = await repository(
+      args,
+      worktreeRoot,
+      undefined,
+      undefined,
+      knownRoots === undefined ? undefined : { root: worktreeRoot, roots: knownRoots },
+    );
     const { policy } = await resolvePolicy(args, wtRepo);
-    if (policy.verify === undefined) return undefined;
-    const parts = [policy.verify.command, policy.verify.config].filter((entry): entry is string => Boolean(entry?.trim()));
-    return parts.length > 0 ? parts.join(' / ') : undefined;
+    return verifySurfaceFromPolicy(policy);
   } catch {
     return undefined;
   }
@@ -4170,13 +4247,23 @@ async function observeGroupedTasks(
 ): Promise<Readonly<Record<string, WorkObservation>>> {
   const locals = new Map<string, WorkObservation>();
   let discoveryFailed = false;
-  const executor: WorkExecutor = async (command, commandArgs, execOptions) => {
-    const result = await workExecutor(command, commandArgs, execOptions);
-    if (commandArgs[0] === 'repo' && result.durationMs < execOptions.timeoutMs && Date.now() < options.deadlineMs) {
-      discoveryFailed = isDiscoveryFailure(result);
+  const rawExecutor: WorkExecutor = (command, commandArgs, execOptions) => {
+    const pending = workExecutor(command, commandArgs, execOptions);
+    const immediate = readImmediateWorkExecResult(pending);
+    if (immediate !== undefined) {
+      if (commandArgs[0] === 'repo' && immediate.durationMs < execOptions.timeoutMs && Date.now() < options.deadlineMs) {
+        discoveryFailed = isDiscoveryFailure(immediate);
+      }
+      return immediateWorkExecResult(immediate);
     }
-    return result;
+    return pending.then((result) => {
+      if (commandArgs[0] === 'repo' && result.durationMs < execOptions.timeoutMs && Date.now() < options.deadlineMs) {
+        discoveryFailed = isDiscoveryFailure(result);
+      }
+      return result;
+    });
   };
+  const executor = isImmediateWorkExecutor(workExecutor) ? markImmediateWorkExecutor(rawExecutor) : rawExecutor;
   const pooled = await observeTaskPool(items, {
     ...options,
     executor,
@@ -4261,7 +4348,7 @@ async function observeSnapshot(
     const ledgerRecord = item.stage === 'review-passed' ? findVerdict(sharedLedger.records, item.verdict.prRef) : undefined;
     const checkedException = options.targetId === undefined && item.stage === 'checks-passed' ? item.gate.exception : undefined;
     const currentPolicyHash = item.stage === 'review-passed' || checkedException !== undefined
-      ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir).catch(() => undefined)
+      ? await computeWorktreePolicyHash(args, item.binding.worktreeRoot, state.repoCommonDir, state.roots).catch(() => undefined)
       : undefined;
     const trunkRef = discoveredTrunk === `refs/heads/${item.binding.branch}` || discoveredTrunk === undefined
       ? await boundBaseBranch(state.root, item.binding)
@@ -4473,7 +4560,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     return refuse(`Cannot record a base command on change task ${displayId} without --accept-passing-base. Run svega task reproduce ${displayId} --accept-passing-base -- <command>.`);
   }
 
-  const repo = await repository(args, state.root);
+  const repo = await repository(args, state.root, undefined, undefined, { root: state.root, roots: state.roots });
   const { policy } = await resolvePolicy(args, repo);
   const guardVerdict = checkReproCommandGuard(argv, policy);
   if (guardVerdict.action === 'block') {
@@ -4482,8 +4569,8 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
 
   let validatedWorktree: string;
   try {
-    validatedWorktree = await realpath(preItem.binding.worktreeRoot);
-    const resolvedGitRoot = await realpath(await gitWorktreeRoot(validatedWorktree));
+    validatedWorktree = realpathSync(preItem.binding.worktreeRoot);
+    const resolvedGitRoot = realpathSync(await gitWorktreeRoot(validatedWorktree));
     if (validatedWorktree !== preItem.binding.worktreeRoot || resolvedGitRoot !== validatedWorktree) {
       return refuse(`Bound worktree for ${displayId} was moved or redirected: ${preItem.binding.worktreeRoot}`);
     }
@@ -4756,7 +4843,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
 
   assertRedeclarable(preItem, identity);
 
-  const worktreeRoot = await realpath(preItem.binding.worktreeRoot);
+  const worktreeRoot = realpathSync(preItem.binding.worktreeRoot);
   const [branchRef, fastClean, headSha] = await Promise.all([
     tryResolveSymbolicRef(worktreeRoot, 'HEAD').then((sym) =>
       sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
@@ -4834,7 +4921,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     const gateBaseSha = !await isAncestor(claimed.binding.baseSha, headSha)
       ? refBase || claimed.binding.baseSha
       : refBase !== '' && refBase !== headSha && await isAncestor(claimed.binding.baseSha, refBase) ? refBase : claimed.binding.baseSha;
-    const wtRepo = await repository(args, worktreeRoot);
+    const wtRepo = await repository(args, worktreeRoot, undefined, undefined, { root: worktreeRoot, roots: state.roots });
     const resolved = await resolvePolicy(args, wtRepo);
     const policyHash = normalizedPolicyHash(wtRepo.root, state.repoCommonDir, resolved);
     const explicitTestMode = args.value('test-mode');
@@ -4961,7 +5048,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     }
 
     if (outcome.passed && outcome.proof.exception !== undefined) {
-      await assertExceptionTargetCurrent(args, state.repoCommonDir, claimed, outcome.proof.exception.target);
+      await assertExceptionTargetCurrent(args, state.repoCommonDir, claimed, outcome.proof.exception.target, state.roots);
     }
     const updated = await updateWorkStore(state.storePath, async (store) => {
       const current = findWorkItemOrThrow(store, storedId);
@@ -4979,7 +5066,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     });
 
     if (outcome.passed && updated.stage === 'checks-passed') {
-      const verifySurface = await resolveVerifySurface(args, worktreeRoot);
+      const verifySurface = verifySurfaceFromPolicy(resolved.policy);
       const baseKickoff = verifierKickoff(updated, {
         svegaRoot,
         ...(verifySurface === undefined ? {} : { verifySurface }),
@@ -5112,7 +5199,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     throw new Error('A current over-budget scope review requires --scope-target, a matching --scope-decision, and a substantive --scope-reason. Approval requires approve; rejection requires split.');
   }
 
-  const worktreeRoot = await realpath(item.binding.worktreeRoot);
+  const worktreeRoot = realpathSync(item.binding.worktreeRoot);
   const [headSha, fastClean] = await Promise.all([
     resolveCommit(worktreeRoot, 'HEAD'),
     tryIsWorktreeCleanAtHead(worktreeRoot),
@@ -5142,7 +5229,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
       || target.policyHash !== gate.policyHash) {
       throw new Error(`The exception does not belong to the checked version of ${displayId}. Run svega task run-checks ${displayId}.`);
     }
-    await assertExceptionTargetCurrent(args, state.repoCommonDir, item, target);
+    await assertExceptionTargetCurrent(args, state.repoCommonDir, item, target, state.roots);
   }
   const input = {
     prRef: previous?.prRef ?? prRef,
@@ -5308,12 +5395,18 @@ function exceptionApprovalArguments(args: Invocation) {
   };
 }
 
-async function assertExceptionTargetCurrent(args: Invocation, repoCommonDir: string, item: WorkItem, target: ExceptionTarget): Promise<void> {
+async function assertExceptionTargetCurrent(
+  args: Invocation,
+  repoCommonDir: string,
+  item: WorkItem,
+  target: ExceptionTarget,
+  knownRoots?: readonly string[],
+): Promise<void> {
   const displayId = formatTaskDisplayId(item.id);
   const { branch, baseRef, worktreeRoot: boundRoot } = item.binding;
-  const worktreeRoot = await realpath(boundRoot);
+  const worktreeRoot = realpathSync(boundRoot);
   const [topLevel, commonDir, branchRef, fastClean] = await Promise.all([
-    gitWorktreeRoot(worktreeRoot).then((root) => realpath(root)),
+    gitWorktreeRoot(worktreeRoot).then((root) => realpathSync(root)),
     gitCommonDir(worktreeRoot),
     tryResolveSymbolicRef(worktreeRoot, 'HEAD').then((sym) =>
       sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
@@ -5337,7 +5430,7 @@ async function assertExceptionTargetCurrent(args: Invocation, repoCommonDir: str
   if (mergeBase.trim() !== target.baseSha) {
     throw new Error(`The effective base of ${displayId} against ${baseRef} is missing, unprovable or no longer the checked base.`);
   }
-  if (await computeWorktreePolicyHash(args, worktreeRoot, repoCommonDir) !== target.policyHash) {
+  if (await computeWorktreePolicyHash(args, worktreeRoot, repoCommonDir, knownRoots) !== target.policyHash) {
     throw new Error(`The policy changed since the failed check on ${displayId}.`);
   }
 }
@@ -5352,7 +5445,7 @@ async function workApproveException(args: Invocation, state: Awaited<ReturnType<
     return receipt;
   };
   const preview = receiptOf(appendTaskException(item, targetId, approval, auth, new Date().toISOString()));
-  await assertExceptionTargetCurrent(args, state.repoCommonDir, item, preview.target);
+  await assertExceptionTargetCurrent(args, state.repoCommonDir, item, preview.target, state.roots);
 
   const approved = await updateWorkStore(state.storePath, (store) => {
     const current = findWorkItemOrThrow(store, item.id);
@@ -5418,7 +5511,7 @@ async function assessWorkLanding(
     : candidateVerdict(sharedLedger.records, candidate.items, candidate.prNumber, await resolveCommit(worktreeRoot, 'HEAD'));
   const trunk = await trunkSha(worktreeRoot, args.value('trunk'));
   const wtState = { ...state, root: worktreeRoot };
-  const patch = await verdictPatch(
+  const { patch, repo: wtRepo, resolved: wtResolved } = await verdictPatchWithPolicy(
     scopedInvocation(args, { head: undefined, base: undefined }),
     wtState,
     { trunk, recordedPolicyHash: previous?.policyHash, legacyRoots: sharedLedger.legacyRoots },
@@ -5439,8 +5532,6 @@ async function assessWorkLanding(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
-  const wtRepo = await repository(args, worktreeRoot);
-  const wtResolved = await resolvePolicy(args, wtRepo);
   if (mode === 'full' && impact.action === 'merge' && previous !== undefined && wtResolved.policy.testBudget !== undefined) {
     const auth = verdictAuthPolicy(args.env);
     const signingKey = auth.verifierSigningKey ?? auth.signingKey;
@@ -5526,7 +5617,7 @@ async function workLand(
   if (doMerge && unattended) {
     const item = findWorkItemOrThrow(await loadWorkStore(state.storePath), rawId);
     if (item.stage === 'review-passed') {
-      const worktreeRoot = await realpath(item.binding.worktreeRoot);
+      const worktreeRoot = realpathSync(item.binding.worktreeRoot);
       const sharedLedger = await loadSharedVerdictLedger(state.ledger, state.legacy);
       const { impact, riskVerdict } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode);
       if (mode === 'stack' || riskVerdict.decision !== 'auto-merge' || riskVerdict.tier !== 'low') {
@@ -5565,7 +5656,7 @@ async function workLand(
     throw new Error(`${error} ${fix}`);
   }
 
-  const worktreeRoot = await realpath(item.binding.worktreeRoot);
+  const worktreeRoot = realpathSync(item.binding.worktreeRoot);
   const ghExecutor = makeGhExecutor(args.env, args.io.workExecutor);
   const prNumber = await resolvePrNumberForWork(item, worktreeRoot, ghExecutor);
   if (prNumber === undefined) {
@@ -5762,7 +5853,7 @@ async function workStatus(args: Invocation, state: Awaited<ReturnType<typeof wor
       if (findings.length > 0) stuck[item.id] = findings;
     }
   }
-  const repo = await repository(args, state.root).catch(() => undefined);
+  const repo = await repository(args, state.root, undefined, undefined, { root: state.root, roots: state.roots }).catch(() => undefined);
   const recurring = repo === undefined
     ? []
     : await mineMistakeClasses({
@@ -5806,7 +5897,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
       });
       continue;
     }
-    const verifySurface = item.stage === 'checks-passed' ? await resolveVerifySurface(args, item.binding.worktreeRoot) : undefined;
+    const verifySurface = item.stage === 'checks-passed' ? await resolveVerifySurface(args, item.binding.worktreeRoot, state.roots) : undefined;
     let outcome: { readonly action: LandingAction } | { readonly error: unknown } | undefined;
     let requiredCi: Awaited<ReturnType<typeof readPrRequiredCi>> | undefined;
     if (
@@ -5817,7 +5908,7 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
       && (item.pr !== undefined || (seen.remote.available && seen.remote.pr !== undefined))
     ) {
       try {
-        const wtRoot = await realpath(item.binding.worktreeRoot);
+        const wtRoot = realpathSync(item.binding.worktreeRoot);
         const previous = findVerdict(sharedLedger.records, item.verdict.prRef);
         const trunk = await trunkSha(wtRoot, undefined);
         const patch = await verdictPatch(
@@ -6349,7 +6440,7 @@ async function recordTestTiming(args: Invocation, repo: Repository, result: Test
   const status = execution.status === 'failure' && result.status === 'pass' ? 'fail' : result.status;
   const timestamp = new Date().toISOString();
   const evidenceDir = await prospectivePath(resolveRepoStateDir(await gitCommonDir(repo.root), args.env));
-  if (!isInside(await realpath(resolveCacheRoot(args.env)), evidenceDir)) return;
+  if (!isInside(realpathSync(resolveCacheRoot(args.env)), evidenceDir)) return;
   await assertOutsideWorktree(repo.root, evidenceDir);
   let ancestor = evidenceDir;
   while (statSync(ancestor, { throwIfNoEntry: false }) === undefined) ancestor = dirname(ancestor);

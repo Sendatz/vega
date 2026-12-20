@@ -540,9 +540,10 @@ function parseNodeCheckError(stderr: string): { readonly line: number; readonly 
   return { line, message };
 }
 
-function resolveNearestModuleType(filePath: string): 'module' | 'commonjs' | 'auto' {
+function resolveNearestModuleType(filePath: string, stopAtRoot?: string): 'module' | 'commonjs' | 'auto' {
   if (filePath.endsWith('.mjs')) return 'module';
   if (filePath.endsWith('.cjs')) return 'commonjs';
+  const boundary = stopAtRoot === undefined ? undefined : resolve(stopAtRoot);
   let current = dirname(resolve(filePath));
   for (;;) {
     const pkgPath = join(current, 'package.json');
@@ -555,6 +556,7 @@ function resolveNearestModuleType(filePath: string): 'module' | 'commonjs' | 'au
         return 'commonjs';
       }
     }
+    if (boundary !== undefined && current === boundary) return 'auto';
     const parent = dirname(current);
     if (parent === current) return 'auto';
     current = parent;
@@ -684,9 +686,10 @@ function checkEsmSyntaxInProcess(
 
 async function checkJsSyntaxFast(
   filePath: string,
+  stopAtRoot?: string,
 ): Promise<{ readonly valid: true } | { readonly valid: false; readonly digest?: string; readonly syntaxError?: { readonly line: number; readonly message: string } }> {
   if (ambientEnv().NODE_OPTIONS) return { valid: false };
-  const moduleType = resolveNearestModuleType(filePath);
+  const moduleType = resolveNearestModuleType(filePath, stopAtRoot);
   let raw: Buffer;
   try {
     raw = readFileSync(filePath);
@@ -732,13 +735,13 @@ export async function runGenericJsSyntaxCheck(options: StaticCheckOptions): Prom
   const errors: string[] = [];
   let checked = 0;
   try {
-    const canonicalRoot = await realpath(root);
+    const canonicalRoot = realpathSync(root);
     const paths = [...new Set(
       candidates.map((entry) => resolve(root, entry)).filter((path) => isInside(root, path) && isJsSyntaxFile(path)),
     )].sort();
     for (const path of paths) {
       try {
-        if (!(await lstat(path)).isFile() || !isInside(canonicalRoot, await realpath(path))) continue;
+        if (!lstatSync(path).isFile() || !isInside(canonicalRoot, realpathSync(path))) continue;
       } catch (cause) {
         if (isMissing(cause)) continue;
         throw cause;
@@ -746,7 +749,7 @@ export async function runGenericJsSyntaxCheck(options: StaticCheckOptions): Prom
       checked++;
       const args = ['--check', path];
       commands.push(displayCommand(process.execPath, args));
-      const fastSyntax = await checkJsSyntaxFast(path);
+      const fastSyntax = await checkJsSyntaxFast(path, root);
       if (fastSyntax.valid) continue;
       if (fastSyntax.syntaxError !== undefined) {
         findings.push({
