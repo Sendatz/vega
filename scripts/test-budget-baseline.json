@@ -404,14 +404,12 @@
       "limits": {
         "cases": 35,
         "sourceBytes": 56857,
-        "fsOps": 80896,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 38912,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 574,
+        "realTimerRequests": 218,
+        "requestedDelayMs": 11064
+      }
     },
     "src/runners/candidate-checkout.test.ts": {
       "limits": {
@@ -483,207 +481,177 @@
         "cases": 6,
         "sourceBytes": 9518,
         "networkAttempts": 58,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 10240,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 49,
+        "realTimerRequests": 173,
+        "requestedDelayMs": 638600
+      }
     },
     "src/runners/feature-driver-authorization.test.ts": {
       "limits": {
         "cases": 6,
         "sourceBytes": 12207,
-        "fsOps": 20480,
+        "fsOps": 10240,
         "networkAttempts": 32,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 118,
+        "realTimerRequests": 403,
+        "requestedDelayMs": 2059039
+      }
     },
     "src/runners/feature-driver-baseline-proof.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 8746,
-        "fsOps": 21504,
+        "fsOps": 11264,
         "networkAttempts": 38,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 41,
+        "realTimerRequests": 141,
+        "requestedDelayMs": 584980
+      }
     },
     "src/runners/feature-driver-clock.test.ts": {
       "limits": {
         "cases": 2,
         "sourceBytes": 2928,
         "networkAttempts": 4,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 3072,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 13,
+        "realTimerRequests": 41,
+        "requestedDelayMs": 140988
+      }
     },
     "src/runners/feature-driver-isolation.test.ts": {
       "limits": {
         "cases": 3,
         "sourceBytes": 8070,
         "networkAttempts": 18,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 6144,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 22,
+        "realTimerRequests": 63,
+        "requestedDelayMs": 277000
+      }
     },
     "src/runners/feature-driver-lifetime.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 6716,
         "networkAttempts": 10,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 4096,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 25,
+        "realTimerRequests": 78,
+        "requestedDelayMs": 215247
+      }
     },
     "src/runners/feature-driver-observations.test.ts": {
       "limits": {
         "cases": 8,
         "sourceBytes": 9873,
         "networkAttempts": 40,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 10240,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 57,
+        "realTimerRequests": 213,
+        "requestedDelayMs": 945724
+      }
     },
     "src/runners/feature-driver-scope.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 6782,
         "networkAttempts": 12,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 4096,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 36,
+        "realTimerRequests": 128,
+        "requestedDelayMs": 619296
+      }
     },
     "src/runners/feature-driver-service.test.ts": {
       "limits": {
         "cases": 10,
         "sourceBytes": 13351,
-        "fsOps": 29696,
+        "fsOps": 15360,
         "networkAttempts": 58,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 172,
+        "realTimerRequests": 666,
+        "requestedDelayMs": 3672493
+      }
     },
     "src/runners/feature-driver.test.ts": {
       "limits": {
         "cases": 8,
         "sourceBytes": 9726,
         "networkAttempts": 12,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 5120,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 40,
+        "realTimerRequests": 73,
+        "requestedDelayMs": 814600
+      }
     },
     "src/runners/feature-exercise.test.ts": {
       "limits": {
         "cases": 8,
         "sourceBytes": 7328,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 18,
+        "realTimerRequests": 58,
+        "requestedDelayMs": 517000
+      }
     },
     "src/runners/feature-run.test.ts": {
       "limits": {
         "cases": 9,
         "sourceBytes": 7436,
         "networkAttempts": 14,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 5120,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 18,
+        "realTimerRequests": 58,
+        "requestedDelayMs": 517000
+      }
     },
     "src/runners/feature-service.test.ts": {
       "limits": {
         "cases": 9,
         "sourceBytes": 6513,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 37,
+        "realTimerRequests": 141,
+        "requestedDelayMs": 737893
+      }
     },
     "src/runners/feature-session.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 6745,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 18,
+        "realTimerRequests": 61,
+        "requestedDelayMs": 662600
+      }
     },
     "src/runners/feature-step.test.ts": {
       "limits": {
         "cases": 19,
         "sourceBytes": 16484,
         "blockingWaits": 4,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 95,
+        "realTimerRequests": 268,
+        "requestedDelayMs": 386879
+      }
     },
     "src/runners/fold-spec-loads.test.ts": {
       "limits": {
@@ -699,14 +667,12 @@
         "cases": 4,
         "sourceBytes": 4412,
         "networkAttempts": 8,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 17,
+        "realTimerRequests": 31,
+        "requestedDelayMs": 437000
+      }
     },
     "src/runners/generic-entry-evidence.test.ts": {
       "limits": {
@@ -749,14 +715,12 @@
         "cases": 8,
         "sourceBytes": 14267,
         "networkAttempts": 18,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 8192,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 73,
+        "realTimerRequests": 53,
+        "requestedDelayMs": 465800
+      }
     },
     "src/runners/report-files.test.ts": {
       "limits": {
@@ -771,40 +735,34 @@
       "limits": {
         "cases": 10,
         "sourceBytes": 4285,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 10,
+        "realTimerRequests": 18,
+        "requestedDelayMs": 197000
+      }
     },
     "src/runners/repro-node-match.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 9654,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 18,
+        "realTimerRequests": 33,
+        "requestedDelayMs": 165000
+      }
     },
     "src/runners/repro-root.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 4899,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 6,
+        "realTimerRequests": 11,
+        "requestedDelayMs": 13000
+      }
     },
     "src/runners/repro-spec-targets.test.ts": {
       "limits": {
@@ -873,27 +831,23 @@
       "limits": {
         "cases": 3,
         "sourceBytes": 16755,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 6144,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 36,
+        "realTimerRequests": 36,
+        "requestedDelayMs": 885000
+      }
     },
     "src/runners/test-budget-node.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 12252,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 4096,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 45,
+        "realTimerRequests": 33,
+        "requestedDelayMs": 773640
+      }
     },
     "src/runners/test-evidence.test.ts": {
       "limits": {
@@ -908,14 +862,12 @@
       "limits": {
         "cases": 2,
         "sourceBytes": 9767,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 13,
+        "realTimerRequests": 13,
+        "requestedDelayMs": 5000
+      }
     },
     "src/runners/ts-js-test-execution.test.ts": {
       "limits": {
@@ -930,70 +882,60 @@
       "limits": {
         "cases": 9,
         "sourceBytes": 11213,
-        "fsOps": 24576,
+        "fsOps": 16384,
         "networkAttempts": 32,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 26,
+        "realTimerRequests": 88,
+        "requestedDelayMs": 824200
+      }
     },
     "src/runners/verified-candidate-reload.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 7656,
         "networkAttempts": 10,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 13312,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 11,
+        "realTimerRequests": 33,
+        "requestedDelayMs": 261000
+      }
     },
     "src/runners/verified-candidate-strict.test.ts": {
       "limits": {
         "cases": 4,
         "sourceBytes": 3500,
         "networkAttempts": 6,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 5120,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 9,
+        "realTimerRequests": 23,
+        "requestedDelayMs": 158600
+      }
     },
     "src/runners/verified-candidate.test.ts": {
       "limits": {
         "cases": 9,
         "sourceBytes": 8647,
         "networkAttempts": 10,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 11264,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 11,
+        "realTimerRequests": 33,
+        "requestedDelayMs": 261000
+      }
     },
     "src/runners/work.test.ts": {
       "limits": {
         "cases": 5,
         "sourceBytes": 14688,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304
-      },
-      "unboundedEffects": [
-        "spawnAttempts",
-        "realTimerRequests",
-        "requestedDelayMs"
-      ]
+        "fsOps": 2048,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 9,
+        "realTimerRequests": 21,
+        "requestedDelayMs": 46792
+      }
     },
     "src/self-gate.test.ts": {
       "limits": {
