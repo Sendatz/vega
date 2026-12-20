@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
-import { realpath, stat, writeFile } from 'node:fs/promises';
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { basename } from 'node:path/win32';
 import { isDeepStrictEqual } from 'node:util';
@@ -226,7 +225,7 @@ export function defaultWorkExecutor(
     if (fastGit !== undefined) {
       const outBuf = fastGit.stdout === '' ? Buffer.alloc(0) : Buffer.from(fastGit.stdout, 'utf8');
       const errBuf = fastGit.stderr === '' ? Buffer.alloc(0) : Buffer.from(fastGit.stderr, 'utf8');
-      return Promise.resolve({
+      return immediateWorkExecResult({
         exitCode: fastGit.exitCode,
         signal: null,
         timedOut: false,
@@ -243,7 +242,7 @@ export function defaultWorkExecutor(
   const pathStatus = classifyBareCommandOnPosixPath(command, options.env.PATH);
   if (pathStatus === 'missing') {
     const errBuf = Buffer.from(`spawn ${command} ENOENT`, 'utf8');
-    return Promise.resolve({
+    return immediateWorkExecResult({
       exitCode: 127,
       signal: null,
       timedOut: false,
@@ -257,7 +256,7 @@ export function defaultWorkExecutor(
     });
   }
   if (pathStatus === 'exit-one') {
-    return Promise.resolve({
+    return immediateWorkExecResult({
       exitCode: 1,
       signal: null,
       timedOut: false,
@@ -325,6 +324,7 @@ export function defaultWorkExecutor(
     });
   });
 }
+markImmediateWorkExecutor(defaultWorkExecutor);
 
 function sanitizeReproEnv(env: NodeJS.ProcessEnv, tmpDir: string, cacheDir: string): NodeJS.ProcessEnv {
   const stripped = withoutReceiptSigningKeys(env);
@@ -364,9 +364,12 @@ export async function runReproCommand(options: RunReproOptions): Promise<ReproCo
 
   const env = sanitizeReproEnv(options.env, tmpDir, cacheDir);
   const executor = options.executor ?? defaultWorkExecutor;
-  const workspaceDigest = await realpath(options.cwd)
-    .then((root) => sha256Hex(Buffer.from(root, 'utf8')))
-    .catch(() => undefined);
+  let workspaceDigest: string | undefined;
+  try {
+    workspaceDigest = sha256Hex(Buffer.from(realpathSync(options.cwd), 'utf8'));
+  } catch {
+    workspaceDigest = undefined;
+  }
   const result = await executor(command, args, {
     cwd: options.cwd,
     env,
@@ -415,10 +418,8 @@ export async function writeReproArtifacts(
   await ensureDir(artifactsDir);
   const stdoutPath = join(artifactsDir, `repro-${attempt}.stdout`);
   const stderrPath = join(artifactsDir, `repro-${attempt}.stderr`);
-  await Promise.all([
-    writeFile(stdoutPath, output.stdout, { mode: 0o600 }),
-    writeFile(stderrPath, output.stderr, { mode: 0o600 }),
-  ]);
+  writeFileSync(stdoutPath, output.stdout, { mode: 0o600 });
+  writeFileSync(stderrPath, output.stderr, { mode: 0o600 });
   return { stdoutPath, stderrPath };
 }
 
@@ -677,12 +678,8 @@ async function execLocal(
   return executor(command, args, { cwd, env, timeoutMs });
 }
 
-async function directoryExists(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
+function directoryExists(path: string): boolean {
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
 function agreesOnException(
@@ -720,7 +717,7 @@ async function provesExceptionBase(
 export async function observeWork(options: ObserveWorkOptions): Promise<WorkObservation> {
   const executor = options.executor ?? defaultWorkExecutor;
   const env = options.env ?? ambientEnv();
-  const worktreeExists = await directoryExists(options.item.binding.worktreeRoot);
+  const worktreeExists = directoryExists(options.item.binding.worktreeRoot);
   const gitCwd = worktreeExists ? options.item.binding.worktreeRoot : options.repoRoot;
 
   let branchHeadSha: string | undefined;

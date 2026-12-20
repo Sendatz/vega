@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { delimiter } from 'node:path';
 import test from 'node:test';
 import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 const mergeSha = 'a'.repeat(40);
 const merged = { state: 'MERGED', mergeCommit: { oid: mergeSha }, baseRefName: 'main', changedFiles: 3 };
 const passed = { name: 'build', status: 'completed', conclusion: 'success' };
@@ -140,7 +141,9 @@ function setup(t: test.TestContext, pr: object, pages: readonly (readonly object
   const assertReadOnly = () => {
     const entries = readdirSync(repo);
     if (entries.length === 1 && entries[0] === '.git' && !existsSync(join(repo, '.git', 'index'))) return;
-    assert.equal(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: repo, encoding: 'utf8' }), '');
+    const status = tryExecGitSyncInProcess(repo, ['status', '--porcelain', '--untracked-files=all'])
+      ?? execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: repo, encoding: 'utf8' });
+    assert.equal(status, '');
   };
   const run = async (...args: string[]) => {
     const result = await runCliInProcess(
