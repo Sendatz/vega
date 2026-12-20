@@ -171,7 +171,7 @@ export async function computeDeltaFingerprint(
     const cached = deltaFingerprintCache.get(cacheKey);
     if (cached !== undefined) return cached;
   }
-  const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, base, head);
+  const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, base, head, { allowGitlinks: true });
   if (fastRaw !== undefined) {
     const fingerprint = fastRaw.length === 0
       ? 'empty'
@@ -213,13 +213,63 @@ interface ChangedPath {
 export async function changedPaths(worktreeRoot: string, range: string): Promise<ChangedPath[]> {
   const twoDots = /^([0-9a-f]{40})\.\.([0-9a-f]{40})$/.exec(range);
   if (twoDots?.[1] !== undefined && twoDots[2] !== undefined) {
-    const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, twoDots[1], twoDots[2]);
-    if (fastRaw !== undefined && (!fastRaw.some((e) => e.status === 'D') || !fastRaw.some((e) => e.status === 'A'))) {
-      return fastRaw.map((entry): ChangedPath => {
-        if (entry.status === 'A') return { after: entry.path, afterIsGitlink: entry.newMode === '160000' };
-        if (entry.status === 'D') return { before: entry.path };
-        return { before: entry.path, after: entry.path, afterIsGitlink: entry.newMode === '160000' };
-      });
+    const baseSha = twoDots[1];
+    const headSha = twoDots[2];
+    const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, baseSha, headSha, { allowGitlinks: true });
+    if (fastRaw !== undefined) {
+      const deleted = fastRaw.filter((e) => e.status === 'D');
+      const added = fastRaw.filter((e) => e.status === 'A');
+      const others = fastRaw.filter((e) => e.status !== 'D' && e.status !== 'A');
+      const delByBlob = new Map<string, typeof deleted>();
+      for (const d of deleted) {
+        if (d.oldMode !== '160000') delByBlob.set(d.oldBlob, [...(delByBlob.get(d.oldBlob) ?? []), d]);
+      }
+      const addByBlob = new Map<string, typeof added>();
+      for (const a of added) {
+        if (a.newMode !== '160000') addByBlob.set(a.newBlob, [...(addByBlob.get(a.newBlob) ?? []), a]);
+      }
+      const usedDel = new Set<string>();
+      const usedAdd = new Set<string>();
+      const paired: ChangedPath[] = [];
+      let ambiguousExact = false;
+      for (const [blob, ds] of delByBlob) {
+        const as = addByBlob.get(blob);
+        if (as === undefined) continue;
+        if (ds.length === 1 && as.length === 1 && ds[0] !== undefined && as[0] !== undefined) {
+          usedDel.add(ds[0].path);
+          usedAdd.add(as[0].path);
+          paired.push({ before: ds[0].path, after: as[0].path, afterIsGitlink: false });
+        } else {
+          ambiguousExact = true;
+          break;
+        }
+      }
+      if (!ambiguousExact) {
+        const remDel = deleted.filter((d) => !usedDel.has(d.path));
+        const remAdd = added.filter((a) => !usedAdd.has(a.path));
+        let disjointSizes = remDel.length === 0 || remAdd.length === 0;
+        if (!disjointSizes && remDel.length <= 8 && remAdd.length <= 8) {
+          const delSizes = await Promise.all(remDel.map(async (d) =>
+            d.oldMode === '160000' ? -1 : Buffer.byteLength((await tryReadLooseCommitFileUtf8(worktreeRoot, baseSha, d.path)) ?? '', 'utf8') || -1));
+          const addSizes = await Promise.all(remAdd.map(async (a) =>
+            a.newMode === '160000' ? -1 : Buffer.byteLength((await tryReadLooseCommitFileUtf8(worktreeRoot, headSha, a.path)) ?? '', 'utf8') || -1));
+          if (delSizes.every((s) => s > 0) && addSizes.every((s) => s > 0)) {
+            disjointSizes = delSizes.every((ds) => addSizes.every((as) => Math.min(ds, as) * 2 < Math.max(ds, as)));
+          }
+        }
+        if (disjointSizes) {
+          return [
+            ...others.map((entry): ChangedPath => ({
+              before: entry.path,
+              after: entry.path,
+              afterIsGitlink: entry.newMode === '160000',
+            })),
+            ...paired,
+            ...remDel.map((d): ChangedPath => ({ before: d.path })),
+            ...remAdd.map((a): ChangedPath => ({ after: a.path, afterIsGitlink: a.newMode === '160000' })),
+          ];
+        }
+      }
     }
   }
   const output = await execGit(worktreeRoot, [
@@ -1100,7 +1150,7 @@ export async function detectGateLoosening(
     const cached = gateLooseningCache.get(cacheKey);
     if (cached !== undefined) return [...cached];
   }
-  const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, base, head);
+  const fastRaw = await tryDiffLooseRawEntries(worktreeRoot, base, head, { allowGitlinks: true });
   let knownCleanOfSuppressions = false;
   if (fastRaw !== undefined) {
     if (fastRaw.length === 0) {

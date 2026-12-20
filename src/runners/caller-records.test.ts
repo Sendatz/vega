@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { tryExecGitSyncInProcess } from '../core/git.js';
+import { tryCheckGitRefFormat, tryExecGitSyncInProcess } from '../core/git.js';
 import { decodeCallerRecords } from './caller-records.js';
 
 async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
@@ -117,12 +117,11 @@ test('accepts branch names exactly as Git checks refs/heads and preserves their 
     'a..b', 'a@{b', '@', 'a@b', '-a', "user's+topic", '開発/機能', 'a]b',
     'a b', 'a\x01b', 'a\tb', 'a\nb', 'a\x1fb', 'a\x7fb', 'a~b', 'a^b', 'a:b', 'a?b', 'a*b', 'a[b', 'a\\b',
   ]) {
-    const { status } = spawnSync('git', ['check-ref-format', 'refs/heads/' + name]);
+    const valid = tryCheckGitRefFormat('refs/heads/' + name);
     const decode = () => decodeCallerRecords(head + '# branch.head ' + name + '\0');
-    if (status === 0) {
+    if (valid) {
       assert.equal(decode().branch, name);
     } else {
-      assert.equal(status, 1, name);
       assert.throws(decode, JSON.stringify(name));
     }
   }

@@ -18,6 +18,9 @@ function expandWorkspace(root: string, pattern: string): string[] {
   if (!pattern || !isInside(root, resolve(root, pattern))) return [];
   const fromRoot = findingPath(root, pattern);
   if (fromRoot === '') return [root];
+  if (!/[*?[\]{}]/.test(fromRoot)) {
+    return isIgnoredPath(fromRoot) ? [] : [resolve(root, fromRoot)];
+  }
   return globSync(fromRoot, { cwd: root, exclude: isIgnoredPath })
     .filter((path) => !isIgnoredPath(path)).map((path) => resolve(root, path));
 }

@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { readCommittedSources } from '../core/committed-sources.js';
-import { computeUniqueAnchorDiffHunks, execGit } from '../core/git.js';
+import { computeSmallExactDiffHunks, computeUniqueAnchorDiffHunks, execGit } from '../core/git.js';
 import { applyRatchet } from '../core/ratchet.js';
 import type { ChangedScope, GateFinding, RatchetedCheckResult, RawCheckOutput } from '../types.js';
 import { isInside } from './generic.js';
@@ -24,7 +24,7 @@ function trySynthesizeSingleHunkDiff(
   if (curText.includes('\ufffd')) return undefined;
   const oldLines = base.length === 0 ? [] : (base.match(/[^\n]*\n|[^\n]+/g) ?? []);
   const newLines = curText.length === 0 ? [] : (curText.match(/[^\n]*\n|[^\n]+/g) ?? []);
-  const hunks = computeUniqueAnchorDiffHunks(oldLines, newLines);
+  const hunks = computeUniqueAnchorDiffHunks(oldLines, newLines) ?? computeSmallExactDiffHunks(oldLines, newLines);
   if (hunks === undefined) return undefined;
   if (hunks.length === 0) return '';
   const oldPath = oldLines.length === 0 ? '/dev/null' : `a/${file}`;

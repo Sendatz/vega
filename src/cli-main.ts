@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { constants, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -750,8 +750,18 @@ async function configure(args: Invocation): Promise<number> {
 }
 
 async function repositoryConfigHash(root: string, raw: string | undefined) {
+  let rootEntries: readonly { readonly name: string; isFile(): boolean; isSymbolicLink(): boolean }[];
+  try {
+    rootEntries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    rootEntries = [];
+  }
+  const candidateNames = new Set<string>(
+    rootEntries.filter((e) => e.isFile() || e.isSymbolicLink()).map((e) => e.name),
+  );
   const configs = [];
   for (const name of [...dependencyCruiserConfigs, ...playwrightConfigs]) {
+    if (!candidateNames.has(name)) continue;
     const path = join(root, name);
     if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
     const canonical = await realpath(path);

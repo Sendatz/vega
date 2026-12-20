@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { lstat, readlink } from 'node:fs/promises';
-import { join, sep } from 'node:path';
+import { lstat, readFile, readlink } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import { execGit, tryIsWorktreeCleanAtHead, tryResolveLooseCommit, tryResolveSymbolicRef } from '../core/git.js';
 import { computeFileSha256 } from '../core/pack-sources.js';
 import { decodeCallerRecords } from './caller-records.js';
@@ -38,6 +38,16 @@ async function snapshotEntry(repoRoot: string, path: string, record: string) {
 
 export async function callerSnapshot(repoRoot: string): Promise<{ readonly clean: boolean; readonly fingerprint: string }> {
   if (!(await lstat(repoRoot)).isDirectory()) throw new Error('Invalid Git worktree root');
+  const dotGitSt = await lstat(join(repoRoot, '.git')).catch(() => undefined);
+  if (dotGitSt?.isFile()) {
+    const raw = await readFile(join(repoRoot, '.git'), 'utf8').catch(() => '');
+    if (raw.startsWith('gitdir: ')) {
+      const target = resolve(repoRoot, raw.slice('gitdir: '.length).replace(/\r?\n$/, ''));
+      if (!(await lstat(target).catch(() => undefined))?.isDirectory()) {
+        throw new Error(`Invalid Git worktree metadata: ${target}`);
+      }
+    }
+  }
   if (await tryIsWorktreeCleanAtHead(repoRoot) === true) {
     const [head, sym] = await Promise.all([
       tryResolveLooseCommit(repoRoot, 'HEAD'),
