@@ -20,6 +20,107 @@ async function collectSourceFiles(dir) {
     .sort();
 }
 
+async function collectTestFiles(dir) {
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.test.ts'))
+    .map((entry) => join(entry.parentPath, entry.name))
+    .sort();
+}
+
+function resolveRelativeTsDep(fromRel, spec, knownTsPaths) {
+  if (!spec.startsWith('./') && !spec.startsWith('../')) return undefined;
+  const fromDir = join(repoRoot, fromRel, '..');
+  const rawAbs = resolve(fromDir, spec);
+  const rawRel = relative(repoRoot, rawAbs).replaceAll('\\', '/');
+  if (knownTsPaths.has(rawRel)) return rawRel;
+  if (rawRel.endsWith('.js')) {
+    const tsCand = `${rawRel.slice(0, -3)}.ts`;
+    if (knownTsPaths.has(tsCand)) return tsCand;
+  }
+  const withTs = `${rawRel}.ts`;
+  if (knownTsPaths.has(withTs)) return withTs;
+  const indexTs = `${rawRel}/index.ts`;
+  if (knownTsPaths.has(indexTs)) return indexTs;
+  return undefined;
+}
+
+async function auditTestLayerRules(sourceEntries) {
+  const testAbsFiles = await collectTestFiles(srcRoot);
+  if (testAbsFiles.length === 0) return [];
+  const testEntries = await Promise.all(
+    testAbsFiles.map(async (abs) => [relative(repoRoot, abs).replaceAll('\\', '/'), await readFile(abs, 'utf8')]),
+  );
+  const allEntries = [
+    ...sourceEntries.map(([rel, text]) => [rel.replaceAll('\\', '/'), text]),
+    ...testEntries,
+  ];
+  const knownTsPaths = new Set(allEntries.map(([rel]) => rel));
+  const graph = new Map();
+  const findings = [];
+  const fixHint = 'Respect layer order: src/types.ts <- src/core/* <- src/runners/* & src/adapters/* <- src/cli.ts.';
+
+  for (const [rel, text] of allEntries) {
+    const pre = ts.preProcessFile(text, true, true);
+    const deps = [];
+    const seen = new Set();
+    for (const ref of pre.importedFiles) {
+      const target = resolveRelativeTsDep(rel, ref.fileName.trim(), knownTsPaths);
+      if (target !== undefined && !seen.has(target)) {
+        seen.add(target);
+        deps.push(target);
+      }
+    }
+    graph.set(rel, deps);
+    if (rel.endsWith('.test.ts') && rel !== 'src/cli.test.ts' && seen.has('src/cli.ts')) {
+      findings.push({
+        file: rel,
+        line: 1,
+        rule: 'depcruise/no-cli-imports',
+        message: `${rel} -> src/cli.ts violates layer rule no-cli-imports.`,
+        fixHint,
+      });
+    }
+  }
+
+  const color = new Map();
+  const stack = [];
+  const reportedCycles = new Set();
+  function dfs(node) {
+    color.set(node, 1);
+    stack.push(node);
+    for (const dep of graph.get(node) ?? []) {
+      const state = color.get(dep) ?? 0;
+      if (state === 0) {
+        dfs(dep);
+      } else if (state === 1) {
+        const idx = stack.lastIndexOf(dep);
+        const cycle = idx >= 0 ? stack.slice(idx) : [node, dep];
+        if (cycle.some((p) => p.endsWith('.test.ts'))) {
+          const key = [...cycle].sort().join('->');
+          if (!reportedCycles.has(key)) {
+            reportedCycles.add(key);
+            findings.push({
+              file: dep,
+              line: 1,
+              rule: 'depcruise/no-circular',
+              message: `${node} -> ${dep} violates layer rule no-circular.`,
+              fixHint,
+            });
+          }
+        }
+      }
+    }
+    stack.pop();
+    color.set(node, 2);
+  }
+
+  for (const [rel] of testEntries) {
+    if ((color.get(rel) ?? 0) === 0) dfs(rel);
+  }
+  return findings;
+}
+
 function scanComments(sourceFile, text, relPath, findings) {
   const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, text);
   let token = scanner.scan();
@@ -106,10 +207,14 @@ async function resolveDepcruiseBin() {
 async function runDepcruise() {
   const depcruiseBin = await resolveDepcruiseBin();
   try {
-    const { stdout } = await execFileAsync(process.execPath, [depcruiseBin, 'src', '--config', '.dependency-cruiser.cjs', '--output-type', 'json'], {
-      cwd: repoRoot,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [depcruiseBin, 'src', '--config', '.dependency-cruiser.cjs', '--exclude', '\\.test\\.ts$', '--output-type', 'json'],
+      {
+        cwd: repoRoot,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
     return parseDepcruiseViolations(stdout);
   } catch (error) {
     if (error && typeof error === 'object' && 'stdout' in error && typeof error.stdout === 'string' && error.stdout.trim()) {
@@ -703,13 +808,17 @@ async function auditTestBudgetBaseline() {
 }
 
 const files = await collectSourceFiles(srcRoot);
-const [astFindings, depFindings, budgetFindings] = await Promise.all([
-  Promise.all(files.map(async (file) => auditFile(relative(repoRoot, file), await readFile(file, 'utf8')))).then((list) => list.flat()),
+const sourceEntriesPromise = Promise.all(
+  files.map(async (file) => [relative(repoRoot, file), await readFile(file, 'utf8')]),
+);
+const [astFindings, testLayerFindings, depFindings, budgetFindings] = await Promise.all([
+  sourceEntriesPromise.then((entries) => entries.flatMap(([rel, text]) => auditFile(rel, text))),
+  sourceEntriesPromise.then((entries) => auditTestLayerRules(entries)),
   runDepcruise(),
   auditTestBudgetBaseline(),
 ]);
 
-const allFindings = [...astFindings, ...depFindings, ...budgetFindings];
+const allFindings = [...astFindings, ...testLayerFindings, ...depFindings, ...budgetFindings];
 if (allFindings.length > 0) {
   for (const f of allFindings) {
     process.stderr.write(`${f.file}:${f.line} [${f.rule}] ${f.message}\n  fix: ${f.fixHint}\n`);
