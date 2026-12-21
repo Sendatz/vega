@@ -3,6 +3,7 @@ import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statS
 import { cp, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isAgentHarness, resolveExecutable, resolveHarnessBinary } from '../core/agent-router.js';
 import { ensureDir, writeJsonAtomic } from '../core/cache.js';
@@ -91,22 +92,42 @@ type HookOwner = 'direct' | 't3';
 
 const validHookTargets = new Set(['claude', 'codex', 'cursor', 'build', 'gemini', 'devin']);
 const openCodePluginPattern = /^import \{ spawnSync \} from 'node:child_process';[\s\S]*?const result = spawnSync\(("(?:[^"\\]|\\.)*"), \['hook', 'claude'\], \{/;
+const selfPackageRoot = (() => {
+  try {
+    return resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  } catch {
+    return undefined;
+  }
+})();
+const selfSkillsRoot = selfPackageRoot === undefined ? undefined : join(selfPackageRoot, 'skills');
+let cachedSelfDefaultBin: { readonly invoked: string | undefined; readonly bin: string } | undefined;
+const selfSkillTreeHashMemo = new Map<string, string | null>();
 
 export function resolveDefaultSvegaBin(svegaRoot: string, invokedScript: string | undefined = process.argv[1]): string {
-  const bundled = resolve(svegaRoot, 'bin', 'svega');
-  if (!statSync(bundled, { throwIfNoEntry: false })?.isFile()) return 'svega';
-  if (invokedScript !== undefined && invokedScript.trim() !== '') {
+  const resolvedRoot = resolve(svegaRoot);
+  const canMemoSelf = selfPackageRoot !== undefined && resolvedRoot === selfPackageRoot && invokedScript === process.argv[1];
+  if (canMemoSelf && cachedSelfDefaultBin !== undefined && cachedSelfDefaultBin.invoked === invokedScript) {
+    return cachedSelfDefaultBin.bin;
+  }
+  const bundled = join(resolvedRoot, 'bin', 'svega');
+  let resolvedBin = bundled;
+  if (!statSync(bundled, { throwIfNoEntry: false })?.isFile()) {
+    resolvedBin = 'svega';
+  } else if (invokedScript !== undefined && invokedScript.trim() !== '') {
     const candidate = resolve(invokedScript);
     try {
       if (statSync(candidate, { throwIfNoEntry: false })?.isFile()
         && realpathSync(candidate) === realpathSync(bundled)) {
-        return candidate;
+        resolvedBin = candidate;
       }
     } catch {
-      return bundled;
+      resolvedBin = bundled;
     }
   }
-  return bundled;
+  if (canMemoSelf) {
+    cachedSelfDefaultBin = { invoked: invokedScript, bin: resolvedBin };
+  }
+  return resolvedBin;
 }
 
 function unquoteFirstShellToken(command: string): { readonly executable: string; readonly rest: string } | undefined {
@@ -423,9 +444,20 @@ export function computeSkillTreeHash(dir: string, options: ComputeSkillTreeHashO
 }
 
 function safeComputeSkillTreeHash(dir: string): string | undefined {
-  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  const resolvedDir = resolve(dir);
+  if (selfSkillsRoot !== undefined && dirname(resolvedDir) === selfSkillsRoot) {
+    if (selfSkillTreeHashMemo.has(resolvedDir)) {
+      return selfSkillTreeHashMemo.get(resolvedDir) ?? undefined;
+    }
+    const computed = statSync(resolvedDir, { throwIfNoEntry: false })?.isDirectory()
+      ? (() => { try { return computeSkillTreeHash(resolvedDir); } catch { return undefined; } })()
+      : undefined;
+    selfSkillTreeHashMemo.set(resolvedDir, computed ?? null);
+    return computed;
+  }
+  if (!statSync(resolvedDir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
   try {
-    return computeSkillTreeHash(dir);
+    return computeSkillTreeHash(resolvedDir);
   } catch {
     return undefined;
   }
@@ -653,9 +685,22 @@ function inspectHookConfig(config: HookConfig | undefined, exactBin: boolean): H
   };
 }
 
+export function listHarnessHookPaths(
+  options: HarnessOptions,
+): readonly { readonly harness: SupportedHarness; readonly hookPath: string }[] {
+  const { config } = installation(options);
+  const out: { readonly harness: SupportedHarness; readonly hookPath: string }[] = [];
+  for (const harness of ALL_HARNESSES) {
+    const def = config(harness);
+    if (def !== undefined) out.push({ harness, hookPath: def.path });
+  }
+  return out;
+}
+
 export function inspectHarnessStatuses(options: HarnessOptions): readonly HarnessStatus[] {
   const { roots, env, config, source, exactBin } = installation(options);
   const retiredNames = options.retiredSkills ?? RETIRED_SKILLS;
+  const hookInspectionByHarness = new Map<SupportedHarness, HookInspection>();
   const desiredHashes = new Map<string, string | undefined>();
   const getDesiredHash = (name: string): string | undefined => {
     if (!desiredHashes.has(name)) {
@@ -688,7 +733,16 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
       missingSkills.push(...BUNDLED_SKILLS);
       retiredSkills = [];
     } else {
+      const presentSkillNames = skillsDirEntry.isDirectory()
+        ? (() => {
+            try { return new Set<string>(readdirSync(skillsDir)); } catch { return undefined; }
+          })()
+        : undefined;
       for (const name of BUNDLED_SKILLS) {
+        if (presentSkillNames !== undefined && !presentSkillNames.has(name)) {
+          missingSkills.push(name);
+          continue;
+        }
         const path = join(skillsDir, name);
         const sourceDir = join(source, name);
         const entryStat = lstatSync(path, { throwIfNoEntry: false });
@@ -741,15 +795,28 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
       }
 
       retiredSkills = retiredNames.filter((name) =>
-        inspectSkillOwnership(join(skillsDir, name), join(source, name)) !== undefined,
+        (presentSkillNames === undefined || presentSkillNames.has(name))
+        && inspectSkillOwnership(join(skillsDir, name), join(source, name)) !== undefined,
       );
     }
 
     const hookInspection = definition === undefined
       ? undefined
-      : inspectHookConfig(definition, exactBin);
+      : (() => {
+          const cached = hookInspectionByHarness.get(harness);
+          if (cached !== undefined) return cached;
+          const computed = inspectHookConfig(definition, exactBin);
+          hookInspectionByHarness.set(harness, computed);
+          return computed;
+        })();
     const hookInstalled = definition === undefined
-      ? providerHarnesses.some((provider) => inspectHookConfig(config(provider), exactBin).installed)
+      ? providerHarnesses.some((provider) => {
+          const cached = hookInspectionByHarness.get(provider);
+          if (cached !== undefined) return cached.installed;
+          const computed = inspectHookConfig(config(provider), exactBin);
+          hookInspectionByHarness.set(provider, computed);
+          return computed.installed;
+        })
       : (hookInspection?.installed ?? false);
     const sessionStartInstalled = hookInspection?.sessionStartInstalled;
 
@@ -1006,11 +1073,14 @@ async function updateSkills(
     return computed;
   };
   if (install) await ensureDir(directory);
+  const presentNames = (() => {
+    try { return new Set<string>(readdirSync(directory)); } catch { return install ? undefined : new Set<string>(); }
+  })();
   for (const name of BUNDLED_SKILLS) {
     const path = join(directory, name);
     const source = join(sourceRoot, name);
     if (!install) {
-      await removeSkill({ path, source });
+      if (presentNames === undefined || presentNames.has(name)) await removeSkill({ path, source });
       continue;
     }
     const buildMeta = (): SkillMarkerMetadata => {
@@ -1021,7 +1091,9 @@ async function updateSkills(
         ...(desiredHash === undefined ? {} : { contentHash: desiredHash }),
       };
     };
-    const existingEntry = lstatSync(path, { throwIfNoEntry: false });
+    const existingEntry = presentNames !== undefined && !presentNames.has(name)
+      ? undefined
+      : lstatSync(path, { throwIfNoEntry: false });
     if (!existingEntry) {
       if (await installSkill(source, path, createLink, buildMeta)) {
         options.created?.push({ path, source });
@@ -1041,7 +1113,9 @@ async function updateSkills(
     }
   }
   for (const name of retired) {
-    await removeSkill({ path: join(directory, name), source: join(sourceRoot, name) });
+    if (presentNames === undefined || presentNames.has(name)) {
+      await removeSkill({ path: join(directory, name), source: join(sourceRoot, name) });
+    }
   }
 }
 
@@ -1089,9 +1163,9 @@ async function updateHarnesses(options: HarnessInstallOptions, install: boolean)
         }
       }
       if (!windowsInstall) {
-        const hasHarnessSkills = ALL_HARNESSES.some((harness) =>
+        const shouldUpdateShared = install || !ALL_HARNESSES.some((harness) =>
           BUNDLED_SKILLS.some((name) => skillOwnership(join(roots[harness], 'skills', name), join(source, name))));
-        if (install || !hasHarnessSkills) await updateSkills(shared, source, install, skillOptions);
+        if (shouldUpdateShared) await updateSkills(shared, source, install, skillOptions);
       }
     } finally {
       await releaseLock(lock);

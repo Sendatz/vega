@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { type Dirent, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -16,6 +16,7 @@ import type {
   PackRegistration,
   PolicyPackManifest,
   PstackMode,
+  StackId,
   SvegaGlobalConfig,
   UpgradeAction,
   UpgradeFinding,
@@ -25,7 +26,7 @@ import type {
 import { prospectivePath, readJsonIfExists, resolveCachePaths } from './cache.js';
 export { prospectivePath };
 import { defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig } from './config.js';
-import { execGit, gitPrimaryRepoRoot, gitWorktreeRoot, readRemoteOriginUrlFast, resolveLocalGitDirs, tryListWorktreeFilesFast, tryResolveLooseCommit } from './git.js';
+import { execGit, getGitWorktreeMutationEpoch, gitPrimaryRepoRoot, gitWorktreeRoot, readRemoteOriginUrlFast, resolveLocalGitDirs, tryListWorktreeFilesFast, tryResolveLooseCommit } from './git.js';
 import { listStaleLocks } from './lock.js';
 import { discoverModelCatalog } from './model-catalog.js';
 import { ambientEnv } from './signing-env.js';
@@ -50,13 +51,20 @@ import {
   resolvePackSourceReadOnly,
 } from './pack-sources.js';
 import { assertMinVegaVersion, matchesPack, validatePolicyPack } from './policy-pack.js';
-import { loadProjectScopeConfig, matchWorkspaceScope, readRepoOverlayConfig, repoIdentity } from './project-config.js';
+import {
+  loadProjectScopeConfig,
+  matchWorkspaceScope,
+  parseRepoOverlayConfig,
+  readRepoOverlayConfig,
+  type RepoOverlayConfig,
+  repoIdentity,
+} from './project-config.js';
 import { loadBaseline } from './ratchet.js';
 import { auditRepoHygiene } from './repo-hygiene-audit.js';
 import { SETUP_NEXT_STEP } from './readiness.js';
 import { inspectRuntimeIdentity } from './runtime-identity.js';
 import type { RuntimeIdentity } from './runtime-identity.js';
-import { discoverSkillEcosystem } from './skill-ecosystem.js';
+import { discoverSkillEcosystem, type SkillEcosystemReport } from './skill-ecosystem.js';
 import { computeWorktreeId, detectStack } from './stack-detector.js';
 import { auditTsconfigStrictness } from './tsconfig-audit.js';
 import { computeConfigHash, evaluateRepoTrust, loadTrustStore } from './trust.js';
@@ -229,11 +237,12 @@ function isPathInsideRoot(root: string, candidate: string): boolean {
 
 export async function listWorktreeRoots(root: string): Promise<readonly string[]> {
   const resolvedRoot = resolve(root);
+  const currentEpoch = getGitWorktreeMutationEpoch();
   const turnHit = syncTurnWorktreeRootsMemo.get(resolvedRoot);
-  if (turnHit !== undefined) return turnHit;
+  if (turnHit !== undefined && turnHit.epoch === currentEpoch) return turnHit.roots;
   const rememberRoots = (items: readonly string[]): readonly string[] => {
     scheduleSyncTurnFastMemoClear();
-    syncTurnWorktreeRootsMemo.set(resolvedRoot, items);
+    syncTurnWorktreeRootsMemo.set(resolvedRoot, { epoch: getGitWorktreeMutationEpoch(), roots: items });
     return items;
   };
   const dirs = await resolveLocalGitDirs(resolvedRoot);
@@ -242,25 +251,32 @@ export async function listWorktreeRoots(root: string): Promise<readonly string[]
     const rootReal = resolvedRoot === primaryRoot ? primaryRoot : await prospectivePath(resolvedRoot);
     const resolvedSet = new Set<string>([primaryRoot, rootReal]);
     const wtBase = join(dirs.commonDir, 'worktrees');
-    if (!statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
-      return rememberRoots([...resolvedSet]);
-    }
+    let entries: Dirent[] | undefined;
     try {
-      const extraCandidates: string[] = [];
-      const entries = readdirSync(wtBase, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const entryDir = join(wtBase, entry.name);
-        const gitdirText = readFileSync(join(entryDir, 'gitdir'), 'utf8');
-        const wtDotGit = resolve(entryDir, gitdirText.replace(/\r?\n$/, ''));
-        const wtRoot = basename(wtDotGit) === '.git' ? dirname(wtDotGit) : wtDotGit;
-        if (!resolvedSet.has(wtRoot)) extraCandidates.push(wtRoot);
+      entries = readdirSync(wtBase, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return rememberRoots([...resolvedSet]);
       }
-      for (const resolvedExtra of await Promise.all(extraCandidates.map((path) => prospectivePath(resolve(path))))) {
-        resolvedSet.add(resolvedExtra);
+    }
+    if (entries !== undefined) {
+      try {
+        const extraCandidates: string[] = [];
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const entryDir = join(wtBase, entry.name);
+          const gitdirText = readFileSync(join(entryDir, 'gitdir'), 'utf8');
+          const wtDotGit = resolve(entryDir, gitdirText.replace(/\r?\n$/, ''));
+          const wtRoot = basename(wtDotGit) === '.git' ? dirname(wtDotGit) : wtDotGit;
+          if (!resolvedSet.has(wtRoot)) extraCandidates.push(wtRoot);
+        }
+        for (const resolvedExtra of await Promise.all(extraCandidates.map((path) => prospectivePath(resolve(path))))) {
+          resolvedSet.add(resolvedExtra);
+        }
+        return rememberRoots([...resolvedSet]);
+      } catch {
       }
-      return rememberRoots([...resolvedSet]);
-    } catch {
     }
   }
   const registered = await execGit(root, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
@@ -279,8 +295,9 @@ export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolea
 const turnPathRealpathMemo = new Map<string, string>();
 const turnPathResolvedTargetMemo = new Map<string, string>();
 const turnNonDirResolvedMemo = new Map<string, string>();
-const syncTurnWorktreeRootsMemo = new Map<string, readonly string[]>();
+const syncTurnWorktreeRootsMemo = new Map<string, { readonly epoch: number; readonly roots: readonly string[] }>();
 const syncTurnMissingPathMemo = new Set<string>();
+const syncTurnDirListingMemo = new Map<string, ReadonlyMap<string, Dirent> | null>();
 let turnPathMemoClearScheduled = false;
 let syncTurnFastMemoScheduled = false;
 let doctorCliScopeDepth = 0;
@@ -290,8 +307,9 @@ function scheduleSyncTurnFastMemoClear(): void {
   syncTurnFastMemoScheduled = true;
   setImmediate(() => {
     syncTurnFastMemoScheduled = false;
-    syncTurnWorktreeRootsMemo.clear();
+    if (doctorCliScopeDepth === 0) syncTurnWorktreeRootsMemo.clear();
     syncTurnMissingPathMemo.clear();
+    syncTurnDirListingMemo.clear();
   }).unref();
 }
 
@@ -301,6 +319,7 @@ export function clearDoctorTurnCache(): void {
   turnNonDirResolvedMemo.clear();
   syncTurnWorktreeRootsMemo.clear();
   syncTurnMissingPathMemo.clear();
+  syncTurnDirListingMemo.clear();
 }
 
 export function enterDoctorCliTurnScope(): void {
@@ -329,12 +348,37 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
   scheduleTurnPathMemoClear();
   scheduleSyncTurnFastMemoClear();
   const seenTargets = new Set<string>();
+  const normalizedTargets: { readonly raw: string; readonly target: string }[] = [];
+  const parentCounts = new Map<string, number>();
+  for (const path of paths) {
+    const target = resolve(path);
+    if (seenTargets.has(target)) continue;
+    seenTargets.add(target);
+    normalizedTargets.push({ raw: path, target });
+    const parent = dirname(target);
+    parentCounts.set(parent, (parentCounts.get(parent) ?? 0) + 1);
+  }
   const missingEntries = syncTurnMissingPathMemo;
+  const dirListingMemo = syncTurnDirListingMemo;
   const nonDirResolvedEntries = turnNonDirResolvedMemo;
   const pathRealpathMemo = turnPathRealpathMemo;
   for (const rootDir of roots) {
     pathRealpathMemo.set(rootDir, rootDir);
   }
+  const readDirListingCached = (dir: string): ReadonlyMap<string, Dirent> | null => {
+    if (dirListingMemo.has(dir)) return dirListingMemo.get(dir) ?? null;
+    try {
+      const map = new Map<string, Dirent>();
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        map.set(entry.name, entry);
+      }
+      dirListingMemo.set(dir, map);
+      return map;
+    } catch {
+      dirListingMemo.set(dir, null);
+      return null;
+    }
+  };
   const findDeepestAncestor = (target: string):
     | { readonly anc: string; readonly resolved: string }
     | undefined => {
@@ -359,12 +403,26 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
         return fastAnc.resolved;
       }
       const parts = relative(fastAnc.anc, target).split(sep).filter(Boolean);
+      if ((parts.length === 2 || parts.length === 3) && parts[0] === 'repos' && !missingEntries.has(join(fastAnc.anc, 'repos'))) {
+        try {
+          const resolved = realpathSync(target);
+          pathRealpathMemo.set(target, resolved);
+          turnPathResolvedTargetMemo.set(target, resolved);
+          return resolved;
+        } catch (err) {
+          const code = typeof err === 'object' && err !== null && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+          if (code === 'ENOENT') missingEntries.add(target);
+        }
+      }
       let cur = fastAnc.anc;
       let curResolved = fastAnc.resolved;
       for (let i = 0; i < parts.length; i += 1) {
         const seg = parts[i];
         if (seg === undefined) break;
-        cur = join(cur, seg);
+        const parentCur = cur;
+        cur = join(parentCur, seg);
         if (missingEntries.has(cur)) {
           const out = resolve(curResolved, ...parts.slice(i));
           turnPathResolvedTargetMemo.set(target, out);
@@ -375,6 +433,41 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
           const out = i === parts.length - 1 ? knownNonDir : resolve(knownNonDir, ...parts.slice(i + 1));
           turnPathResolvedTargetMemo.set(target, out);
           return out;
+        }
+        if ((parentCounts.get(parentCur) ?? 0) >= 2 || dirListingMemo.has(parentCur)) {
+          const listing = readDirListingCached(parentCur);
+          if (listing !== null) {
+            const dirent = listing.get(seg);
+            if (dirent === undefined) {
+              missingEntries.add(cur);
+              const out = resolve(curResolved, ...parts.slice(i));
+              turnPathResolvedTargetMemo.set(target, out);
+              return out;
+            }
+            if (dirent.isSymbolicLink()) {
+              const out = await prospectivePath(target);
+              turnPathResolvedTargetMemo.set(target, out);
+              return out;
+            }
+            if (dirent.isDirectory()) {
+              curResolved = join(curResolved, seg);
+              pathRealpathMemo.set(cur, curResolved);
+              continue;
+            }
+            if (
+              dirent.isFile()
+              || dirent.isFIFO()
+              || dirent.isSocket()
+              || dirent.isBlockDevice()
+              || dirent.isCharacterDevice()
+            ) {
+              curResolved = join(curResolved, seg);
+              nonDirResolvedEntries.set(cur, curResolved);
+              const out = i === parts.length - 1 ? curResolved : resolve(curResolved, ...parts.slice(i + 1));
+              turnPathResolvedTargetMemo.set(target, out);
+              return out;
+            }
+          }
         }
         const st = lstatSync(cur, { throwIfNoEntry: false });
         if (st === undefined) {
@@ -409,17 +502,22 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
         turnPathResolvedTargetMemo.set(target, out);
         return out;
       }
-      const st = statSync(cur, { throwIfNoEntry: false });
-      if (st !== undefined) {
-        if (cur !== target && !st.isDirectory()) break;
+      if (!missingEntries.has(cur)) {
         try {
           const resolved = realpathSync(cur);
-          if (st.isDirectory()) pathRealpathMemo.set(cur, resolved);
+          pathRealpathMemo.set(cur, resolved);
           const out = cur === target ? resolved : resolve(resolved, relative(cur, target));
           turnPathResolvedTargetMemo.set(target, out);
           return out;
-        } catch {
-          break;
+        } catch (err) {
+          const code = typeof err === 'object' && err !== null && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+          if (code === 'ENOENT') {
+            missingEntries.add(cur);
+          } else if (code !== 'ENOTDIR') {
+            break;
+          }
         }
       }
       const parent = dirname(cur);
@@ -430,13 +528,10 @@ export async function assertOutsideResolvedWorktrees(roots: readonly string[], .
     turnPathResolvedTargetMemo.set(target, out);
     return out;
   };
-  for (const path of paths) {
-    const target = resolve(path);
-    if (seenTargets.has(target)) continue;
-    seenTargets.add(target);
+  for (const { raw, target } of normalizedTargets) {
     const resolvedPath = await resolveProspective(target);
     if (roots.some((worktree) => isPathInsideRoot(worktree, resolvedPath))) {
-      throw new Error(`Svega state must be outside the target repository worktrees: ${path}`);
+      throw new Error(`Svega state must be outside the target repository worktrees: ${raw}`);
     }
   }
 }
@@ -451,9 +546,26 @@ export async function inspectUpgradeState(options: InspectUpgradeOptions): Promi
   return inspectUpgradeStateInternal(options);
 }
 
+interface PrecomputedDoctorUpgradeContext {
+  readonly worktree: string | undefined;
+  readonly worktreeRoot: string;
+  readonly globalResult:
+    | { readonly ok: true; readonly value: Awaited<ReturnType<typeof loadSvegaConfig>> }
+    | { readonly ok: false; readonly error: unknown };
+  readonly overlay: RepoOverlayConfig | undefined;
+  readonly remoteUrl: string;
+  readonly pkgRaw: unknown;
+  readonly packRegistryResult:
+    | { readonly ok: true; readonly registrations: readonly PackRegistration[] }
+    | { readonly ok: false; readonly error: unknown };
+  readonly stack: StackId;
+  readonly skills: SkillEcosystemReport;
+  readonly harnesses: readonly HarnessStatus[];
+}
+
 async function inspectUpgradeStateInternal(
   options: InspectUpgradeOptions,
-  precomputedHarnesses?: readonly HarnessStatus[],
+  precomputed?: PrecomputedDoctorUpgradeContext,
 ): Promise<UpgradeInspectionState> {
   const cwd = resolve(options.cwd ?? process.cwd());
   const env = environmentForHome(options.homeDir, options.env ?? ambientEnv());
@@ -461,23 +573,43 @@ async function inspectUpgradeStateInternal(
   const svegaRoot = options.svegaRoot ?? fileURLToPath(new URL('../../', import.meta.url));
   const configDir = defaultSvegaConfigDir(options.homeDir ?? (env.XDG_CONFIG_HOME ? undefined : homeDir), env);
   const configPath = join(configDir, 'config.json');
-  const worktree = await gitWorktreeRoot(cwd).then((root) => realpath(root)).catch(() => undefined);
-  const worktreeRoot = worktree ?? await realpath(cwd);
-  const worktreeRoots = worktree === undefined ? [] : await listWorktreeRoots(worktree);
+  const worktree = precomputed !== undefined
+    ? precomputed.worktree
+    : await gitWorktreeRoot(cwd).then((root) => realpath(root)).catch(() => undefined);
+  const worktreeRoot = precomputed?.worktreeRoot ?? worktree ?? await realpath(cwd);
 
   let registrations: readonly PackRegistration[] = [];
   let registryError: string | undefined;
-  const [global, overlay, remoteUrl, pkgRaw] = await Promise.all([
-    loadSvegaConfig(configPath),
-    worktree === undefined ? undefined : readRepoOverlayConfig(worktree).catch(() => undefined),
-    worktree === undefined ? '' : readRemoteOriginUrlFast(worktree, homeDir, env),
-    worktree === undefined ? undefined : readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined),
-  ]);
-  try {
-    registrations = await loadPackRegistry(join(configDir, 'packs.json'));
-  } catch (error) {
-    registryError = error instanceof Error ? error.message : String(error);
+  let global: Awaited<ReturnType<typeof loadSvegaConfig>>;
+  let overlay: RepoOverlayConfig | undefined;
+  let remoteUrl: string;
+  let pkgRaw: unknown;
+  if (precomputed !== undefined) {
+    if (!precomputed.globalResult.ok) throw precomputed.globalResult.error;
+    global = precomputed.globalResult.value;
+    overlay = precomputed.overlay;
+    remoteUrl = precomputed.remoteUrl;
+    pkgRaw = precomputed.pkgRaw;
+    if (precomputed.packRegistryResult.ok) {
+      registrations = precomputed.packRegistryResult.registrations;
+    } else {
+      const error = precomputed.packRegistryResult.error;
+      registryError = error instanceof Error ? error.message : String(error);
+    }
+  } else {
+    [global, overlay, remoteUrl, pkgRaw] = await Promise.all([
+      loadSvegaConfig(configPath),
+      worktree === undefined ? undefined : readRepoOverlayConfig(worktree).catch(() => undefined),
+      worktree === undefined ? '' : readRemoteOriginUrlFast(worktree, homeDir, env),
+      worktree === undefined ? undefined : readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined),
+    ]);
+    try {
+      registrations = await loadPackRegistry(join(configDir, 'packs.json'));
+    } catch (error) {
+      registryError = error instanceof Error ? error.message : String(error);
+    }
   }
+  const worktreeRoots = worktree === undefined || registrations.length === 0 ? [] : await listWorktreeRoots(worktree);
 
   const packageName = isRecord(pkgRaw) && typeof pkgRaw.name === 'string' ? pkgRaw.name : undefined;
   const identity = worktree === undefined
@@ -502,7 +634,7 @@ async function inspectUpgradeStateInternal(
       ? { kind: 'repository', repoSlug, worktreeRoot: worktree }
       : { kind: 'installation' };
 
-  const stack = overlay?.stack ?? detectStack(worktreeRoot);
+  const stack = overlay?.stack ?? precomputed?.stack ?? detectStack(worktreeRoot);
   const cache = resolveCachePaths(stack, computeWorktreeId(worktreeRoot), env);
   const dependencies = isRecord(pkgRaw)
     ? ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].flatMap((key) => {
@@ -511,7 +643,7 @@ async function inspectUpgradeStateInternal(
     })
     : [];
 
-  const skills = discoverSkillEcosystem({ homeDir, env, svegaRoot });
+  const skills = precomputed?.skills ?? discoverSkillEcosystem({ homeDir, env, svegaRoot });
   const pstack = resolvePstackConfig({
     detected: skills.hasPstack,
     env,
@@ -521,7 +653,7 @@ async function inspectUpgradeStateInternal(
     ...(skills.pstackAdapterPath === undefined ? {} : { adapterPath: skills.pstackAdapterPath }),
   });
 
-  const harnesses = precomputedHarnesses ?? inspectHarnessStatuses({
+  const harnesses = precomputed?.harnesses ?? inspectHarnessStatuses({
     homeDir,
     env,
     svegaRoot,
@@ -881,11 +1013,39 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const runtime: RuntimeIdentity = process.argv[1] === undefined
     ? { entryRealpath: null, status: 'unavailable', build: null }
     : await inspectRuntimeIdentity(svegaRoot, process.argv[1]);
-  const overlay = worktree === undefined ? undefined : await readRepoOverlayConfig(worktree).catch(() => undefined);
-  const [projectConfig, remoteUrl] = await Promise.all([
+  const [rawRepoConfigResult, projectConfig, remoteUrl, globalConfigResult, packRegistryResult, pkgRaw] = await Promise.all([
+    worktree === undefined
+      ? Promise.resolve({ ok: true as const, raw: undefined as string | undefined })
+      : readRepoConfigText(worktree).then(
+        (raw) => ({ ok: true as const, raw }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
     loadProjectScopeConfig(join(configDir, 'projects.json')).catch(() => undefined),
-    worktree === undefined ? '' : readRemoteOriginUrlFast(worktree, homeDir, env),
+    worktree === undefined ? Promise.resolve('') : readRemoteOriginUrlFast(worktree, homeDir, env),
+    loadSvegaConfig(join(configDir, 'config.json')).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
+    loadPackRegistry(join(configDir, 'packs.json')).then(
+      (registrations) => ({ ok: true as const, registrations }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
+    worktree === undefined ? Promise.resolve(undefined) : readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined),
   ]);
+  const overlayResult:
+    | { readonly ok: true; readonly overlay: RepoOverlayConfig | undefined }
+    | { readonly ok: false; readonly error: unknown } = !rawRepoConfigResult.ok
+    ? rawRepoConfigResult
+    : rawRepoConfigResult.raw === undefined
+      ? { ok: true, overlay: undefined }
+      : (() => {
+        try {
+          return { ok: true as const, overlay: parseRepoOverlayConfig(rawRepoConfigResult.raw, join(worktreeRoot, '.svega.json')) };
+        } catch (error) {
+          return { ok: false as const, error };
+        }
+      })();
+  const overlay = overlayResult.ok ? overlayResult.overlay : undefined;
   const scope = matchWorkspaceScope({
     cwd: worktreeRoot, remoteUrl, hasOverlayFile: overlay !== undefined,
     ...(projectConfig === undefined ? {} : { config: projectConfig.config }),
@@ -911,6 +1071,13 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       });
     }
     return cachedHarnesses;
+  };
+  let cachedSkills: SkillEcosystemReport | undefined;
+  const getSkills = (): SkillEcosystemReport => {
+    if (cachedSkills === undefined) {
+      cachedSkills = discoverSkillEcosystem({ homeDir, env, svegaRoot });
+    }
+    return cachedSkills;
   };
   const baseChecks = await Promise.all([
     check('baseline', async () => {
@@ -964,9 +1131,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       return { status: details.length ? 'warn' : 'ok', message: [`${details.length} stale locks`, ...details].join('\n    '), details };
     }),
     check('trust', async () => {
-      const [store, raw, primaryRoot] = await Promise.all([
+      const raw = worktree !== undefined
+        ? (rawRepoConfigResult.ok ? rawRepoConfigResult.raw : await Promise.reject(rawRepoConfigResult.error))
+        : await readRepoConfigText(worktreeRoot);
+      const [store, primaryRoot] = await Promise.all([
         loadTrustStore(join(configDir, 'trust.json')),
-        readRepoConfigText(worktreeRoot),
         gitPrimaryRepoRoot(worktreeRoot),
       ]);
       const details = evaluateRepoTrust({
@@ -979,9 +1148,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       return { status: details.status === 'untrusted' || details.status === 'changed' ? 'warn' : 'ok', message: details.status, details };
     }),
     check('pstack', async () => {
-      const skills = discoverSkillEcosystem({ homeDir, env, svegaRoot });
-      const global = await loadSvegaConfig(join(configDir, 'config.json'));
-      const repoOverlay = worktree === undefined ? undefined : await readRepoOverlayConfig(worktree);
+      const skills = getSkills();
+      if (!globalConfigResult.ok) throw globalConfigResult.error;
+      const global = globalConfigResult.value;
+      if (worktree !== undefined && !overlayResult.ok) throw overlayResult.error;
+      const repoOverlay = worktree === undefined ? undefined : overlay;
       const details = resolvePstackConfig({
         detected: skills.hasPstack, env,
         ...(global.source === 'file' && { globalMode: global.config.pstack.mode }),
@@ -996,7 +1167,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       };
     }),
     check('packs', async () => {
-      const registrations = await loadPackRegistry(join(configDir, 'packs.json'));
+      if (!packRegistryResult.ok) throw packRegistryResult.error;
+      const registrations = packRegistryResult.registrations;
       const hasOverlayCapabilities = Boolean(
         overlay?.checks?.length || Object.keys(overlay?.tests ?? {}).length || overlay?.packs?.length || overlay?.filePatternChecks?.length,
       );
@@ -1035,7 +1207,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
           details,
         };
       }
-      const manifestJson = await readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined);
+      const manifestJson = pkgRaw;
       const manifestRecord = isRecord(manifestJson) ? manifestJson : undefined;
       const packageName = typeof manifestRecord?.name === 'string' ? manifestRecord.name : undefined;
       const dependencies = manifestRecord === undefined ? [] : ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
@@ -1092,7 +1264,18 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         currentVersion,
         ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
         ...(options.svegaBin === undefined ? {} : { svegaBin: options.svegaBin }),
-      }, getHarnesses());
+      }, {
+        worktree,
+        worktreeRoot,
+        globalResult: globalConfigResult,
+        overlay,
+        remoteUrl,
+        pkgRaw,
+        packRegistryResult,
+        stack,
+        skills: getSkills(),
+        harnesses: getHarnesses(),
+      });
       if (plan.upToDate) {
         return { status: 'ok', message: `up to date (${currentVersion})`, details: plan };
       }
@@ -1124,11 +1307,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const modelCheck = await inspectDoctorModels({
     worktreeRoot,
     worktree,
-    configDir,
     cachePacksDir: cache.packsDir,
     stack,
     remoteUrl,
     env,
+    registrations: packRegistryResult.ok ? packRegistryResult.registrations : [],
+    pkgRaw,
   });
   const tsconfigCheck = worktree === undefined ? undefined : inspectTsconfigStrictness(worktreeRoot, stack);
   const hygieneCheck = worktree !== undefined && stack === 'node-ts'
@@ -1143,22 +1327,20 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
 async function inspectDoctorModels(params: {
   readonly worktreeRoot: string;
   readonly worktree: string | undefined;
-  readonly configDir: string;
   readonly cachePacksDir: string;
   readonly stack: ReturnType<typeof detectStack>;
   readonly remoteUrl: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly registrations: readonly PackRegistration[];
+  readonly pkgRaw: unknown;
 }): Promise<DoctorCheck | undefined> {
-  const { worktreeRoot, worktree, configDir, cachePacksDir, stack, remoteUrl, env } = params;
-  const registrations = await loadPackRegistry(join(configDir, 'packs.json')).catch(() => [] as readonly PackRegistration[]);
+  const { worktreeRoot, worktree, cachePacksDir, stack, remoteUrl, env, registrations, pkgRaw } = params;
   const repositoryModelDirs: string[] = [];
   const packFormalDirs: { readonly dir: string; readonly packId?: string; readonly packScope?: PackLayer }[] = [];
   const requiredModelChecks: { readonly selector: ModelRequirementSelector; readonly packId: string }[] = [];
 
   if (registrations.length > 0) {
-    const manifestJson = worktree === undefined
-      ? undefined
-      : await readJsonIfExists(join(worktree, 'package.json')).catch(() => undefined);
+    const manifestJson = worktree === undefined ? undefined : pkgRaw;
     const manifestRecord = isRecord(manifestJson) ? manifestJson : undefined;
     const packageName = typeof manifestRecord?.name === 'string' ? manifestRecord.name : undefined;
     const dependencies = manifestRecord === undefined ? [] : ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']

@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import type { ParseArgsOptionsConfig } from 'node:util';
-import { ALL_HARNESSES, detectInstalledHarnesses, harnessHookEvents, inspectHarnessStatuses, installHarnesses, uninstallHarnesses } from './adapters/harness-installer.js';
+import { ALL_HARNESSES, detectInstalledHarnesses, harnessHookEvents, installHarnesses, listHarnessHookPaths, uninstallHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent, parseHookPayload, parseSessionStartCwd, renderHookVerdict, renderSessionStart, scopePolicyForHook } from './adapters/hook-bridge.js';
 import type { SessionStartHarness } from './adapters/hook-bridge.js';
 import { checkRemoteVersion, formatRemoteVersionText } from './adapters/remote-version.js';
@@ -622,8 +622,8 @@ async function assertStatePaths(args: Invocation, paths: readonly string[]): Pro
   if (root !== undefined) await assertOutsideWorktree(root, ...paths);
 }
 
-function detectedRouting(args: Invocation) {
-  return createAutoAgentRoutingConfig(detectInstalledHarnesses(args.home, args.env).filter(isAgentHarness), {
+function detectedRouting(args: Invocation, harnesses = detectInstalledHarnesses(args.home, args.env)) {
+  return createAutoAgentRoutingConfig(harnesses.filter(isAgentHarness), {
     resolveBinary: () => undefined,
   });
 }
@@ -674,7 +674,7 @@ async function init(args: Invocation): Promise<number> {
   };
   const harnesses = detectInstalledHarnesses(args.home, args.env);
   const agentsPath = join(args.configDir, 'agents.json');
-  const routing = detectedRouting(args);
+  const routing = detectedRouting(args, harnesses);
   if (args.flag('dry-run')) {
     const hookEvents = Object.fromEntries(harnesses.map((harness) => [harness, harnessHookEvents(harness)]));
     const eventLines = harnesses.map((harness) => {
@@ -5878,7 +5878,7 @@ async function workStatus(args: Invocation, state: Awaited<ReturnType<typeof wor
         lookbackCommits: 100,
         minOccurrences: 2,
       }).catch(() => []);
-  const legacyFleet = await readFleetItemsReadOnly(args).catch(() => []);
+  const legacyFleet = await readFleetItemsReadOnly(args, state).catch(() => []);
   const legacyFleetOpenCount = legacyFleet.filter(({ stage }) => stage !== 'merged' && stage !== 'stopped' && stage !== 'failed').length;
   const metrics = computeWorkMetrics(store.items, now);
   const text = formatWorkStatusText({
@@ -6272,13 +6272,15 @@ function missionTestRunner(args: Invocation, source: Repository, nativeEnvironme
       const required = requireConfigured ?? Object.hasOwn((await resolvePolicy(args, source)).policy.tests, mode);
       if (!required) {
         if (args.value('svega-bin') !== undefined) return undefined;
-        if (mode === 'unit' && (jsStacks.has(repo.stack) || detectPackageManager(repo.root) !== undefined)) {
-          return executeTestMode(args, repo, mode, {
+        try {
+          return await executeTestMode(args, repo, mode, {
             resolved, sourceRoot: source.root, nativeLimits: MISSION_PROCESS_LIMITS,
             ...(nativeEnvironment === undefined ? {} : { nativeEnvironment }),
           });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          return { exitCode: 1, stdout: '', stderr: `svega: ${msg}\n` };
         }
-        return undefined;
       }
     }
     return executeTestMode(args, repo, mode, { requireConfigured: true, resolved, sourceRoot: source.root });
@@ -7233,13 +7235,10 @@ async function assertHarnessPaths(args: Invocation): Promise<void> {
     ...[args.env.XDG_CONFIG_HOME, args.env.CLAUDE_CONFIG_DIR, args.env.CODEX_HOME, args.env.GEMINI_CLI_HOME]
       .filter((path): path is string => path !== undefined),
   ];
-  const statuses = inspectHarnessStatuses({ homeDir: args.home, env: args.env, svegaRoot });
-  for (const { harness, hookPath } of statuses) {
-    if (hookPath !== undefined) {
-      const dir = dirname(hookPath);
-      const root = harness === 'opencode' || harness === 'build' ? dirname(dir) : dir;
-      paths.push(hookPath, join(root, 'skills'));
-    }
+  for (const { harness, hookPath } of listHarnessHookPaths({ homeDir: args.home, env: args.env, svegaRoot })) {
+    const dir = dirname(hookPath);
+    const root = harness === 'opencode' || harness === 'build' ? dirname(dir) : dir;
+    paths.push(hookPath, join(root, 'skills'));
   }
   paths.push(join(args.home, '.t3', 'skills'));
   await assertStatePaths(args, paths);
@@ -7322,10 +7321,13 @@ async function hookSessionStart(args: Invocation): Promise<number> {
   const reminderDisabled = args.env.SVEGA_SESSION_REMINDER === 'off' || args.env.SVEGA_SESSION_NUDGE === 'off';
   if (validHarness === undefined || reminderDisabled) return emit(undefined);
 
+  const needsLiveStdinDeadline = args.io.stdin === undefined && !process.stdin.isTTY;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<undefined>((resolvePromise) => {
-    timer = setTimeout(() => resolvePromise(undefined), SESSION_START_DEADLINE_MS);
-  });
+  const timeout = needsLiveStdinDeadline
+    ? new Promise<undefined>((resolvePromise) => {
+        timer = setTimeout(() => resolvePromise(undefined), SESSION_START_DEADLINE_MS);
+      })
+    : undefined;
   try {
     const evaluate = async (): Promise<string | undefined> => {
       const rawJson = args.io.stdin !== undefined
@@ -7363,7 +7365,7 @@ async function hookSessionStart(args: Invocation): Promise<number> {
       }
       return undefined;
     };
-    const line = await Promise.race([evaluate(), timeout]);
+    const line = timeout === undefined ? await evaluate() : await Promise.race([evaluate(), timeout]);
     return emit(line);
   } catch {
     return emit(undefined);
@@ -7626,12 +7628,31 @@ function help(args: Invocation): number {
   return 0;
 }
 
-async function readFleetItemsReadOnly(args: Invocation) {
-  const { repoCommonDir, evidenceDir, legacy } = await autopilotState(args);
+function anyLegacyFleetParentExists(legacyPaths: readonly { readonly fleet: string }[]): boolean {
+  if (legacyPaths.length === 0) return false;
+  const checked = new Map<string, boolean>();
+  for (const { fleet } of legacyPaths) {
+    const genericDir = dirname(dirname(dirname(fleet)));
+    let exists = checked.get(genericDir);
+    if (exists === undefined) {
+      exists = statSync(genericDir, { throwIfNoEntry: false })?.isDirectory() === true;
+      checked.set(genericDir, exists);
+    }
+    if (exists) return true;
+  }
+  return false;
+}
+
+async function readFleetItemsReadOnly(
+  args: Invocation,
+  preResolved?: Pick<Awaited<ReturnType<typeof autopilotState>>, 'repoCommonDir' | 'evidenceDir' | 'legacy'>,
+) {
+  const { repoCommonDir, evidenceDir, legacy } = preResolved ?? await autopilotState(args);
   const path = defaultFleetStorePath({ evidenceDir });
+  const checkLegacy = anyLegacyFleetParentExists(legacy);
   const [store, snapshots] = await Promise.all([
     loadFleetStore(path, repoCommonDir),
-    Promise.all(legacy.map(({ fleet, root }) => loadFleetStore(fleet, root))),
+    checkLegacy ? Promise.all(legacy.map(({ fleet, root }) => loadFleetStore(fleet, root))) : Promise.resolve([]),
   ]);
   const existing = new Set(store.items.map(({ id }) => id));
   const additions = new Map(

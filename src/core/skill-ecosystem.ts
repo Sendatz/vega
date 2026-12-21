@@ -20,6 +20,8 @@ export const BUNDLED_SKILLS = ['svega', 'svega-help', 'svega-pack', 'svega-verif
 export const RETIRED_SKILLS: readonly string[] = [];
 const pstackSkills = ['poteto-mode', 'architect', 'blast-radius', 'tdd', 'interrogate', 'arena', 'no-comments', 'correct'];
 const companionSkills = ['orca-cli', 'orchestration', 'figma-design-to-code', 'notion-spec-to-implementation'];
+const defaultSvegaRoot = resolve(fileURLToPath(new URL('../../', import.meta.url)));
+let cachedDefaultBundledSkills: readonly SkillStatus[] | undefined;
 
 export function discoverSkillEcosystem(options: {
   readonly homeDir?: string;
@@ -50,9 +52,12 @@ export function discoverSkillEcosystem(options: {
     .filter((root) => entriesOf(root)?.has('docs') !== false)
     .map((root) => join(root, 'docs/harness/claude-code.md'))
     .find(isFile);
-  const bundledRoots = [join(svegaRoot, 'skills')];
+  const bundled = svegaRoot === defaultSvegaRoot
+    ? (cachedDefaultBundledSkills
+      ?? (cachedDefaultBundledSkills = BUNDLED_SKILLS.map((name) => findSkill(name, [join(svegaRoot, 'skills')], entriesOf))))
+    : BUNDLED_SKILLS.map((name) => findSkill(name, [join(svegaRoot, 'skills')], entriesOf));
   return {
-    bundled: BUNDLED_SKILLS.map((name) => findSkill(name, bundledRoots, entriesOf)),
+    bundled,
     pstack,
     companions: companionSkills.map((name) => findSkill(name, companionDirs, entriesOf)),
     hasPstack: pstack.some(({ installed }) => installed),
