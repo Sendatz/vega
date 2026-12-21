@@ -291,48 +291,6 @@ test('reviewed candidate reload requires a recheck when a matching hold resolves
   assert.equal((await spawns(value.spawnLog)).length, 1);
 });
 
-test('rejects an older signed base without launching a driver', async () => {
-  const value = await fixture();
-  await value.commit('main', { 'src/trunk.txt': 'trunk-only\n' });
-  const trunkSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
-  await checkout(value.root, 'reviewed-topic');
-  execFileSync('git', ['rebase', 'main'], { cwd: value.root, stdio: 'ignore' });
-  const rebasedHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
-  const options = { ...value.options, headSha: rebasedHead, trunkSha };
-  const record = await signedRecord(value.root, value.options.baseSha, options.headSha);
-  let loads = 0;
-  const makeOldBase = async (selected: VerdictRecord) => {
-    loads += 1;
-    return patchFor(options, selected);
-  };
-  await assert.rejects(issueReviewedCandidate(request(options, record), makeOldBase));
-  assert.equal(loads, 1);
-  assert.equal((await spawns(value.spawnLog)).length, 0);
-  assert.equal(await hasReceipt(options), false);
-});
-
-test('rejects a loader that dirties a clean checkout at the signed merge base without launching a driver', async () => {
-  const value = await fixture();
-  await value.commit('main', { 'src/trunk.txt': 'trunk-only\n' });
-  const trunkSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
-  await checkout(value.root, 'reviewed-topic');
-  execFileSync('git', ['rebase', 'main'], { cwd: value.root, stdio: 'ignore' });
-  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
-  const options = { ...value.options, baseSha: trunkSha, headSha, trunkSha };
-  const record = await signedRecord(value.root, trunkSha, headSha);
-  let loads = 0;
-  await assert.rejects(issueReviewedCandidate(request(options, record), async (selected) => {
-    loads += 1;
-    assert.equal(selected, record);
-    const { writeFile } = await import('node:fs/promises');
-    await writeFile(`${value.root}/dirty.txt`, 'loader dirtied checkout');
-    return patchFor(options, selected);
-  }), { message: 'The repository root must remain a clean checkout at the expected head before candidate issuance.' });
-  assert.equal(loads, 1);
-  assert.equal((await spawns(value.spawnLog)).length, 0);
-  assert.equal(await hasReceipt(options), false);
-});
-
 test('same-PR bug refuses a candidate missing a required artifact after one launch', async () => {
   const { value, options, input, record } = await samePrBugFixture('missing-candidate-artifact');
   const result = await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));

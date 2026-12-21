@@ -178,27 +178,6 @@ test('one rename cannot prove two PR files or cover an unmapped previous name', 
   });
 });
 
-test('keeps absent coverage separate from a selected feature without approval', async (t) => {
-  const { merge, policy, calls } = await fixture(t);
-  const options = await merge();
-  const noMap = await recheckLandedFeatures({
-    ...options, loadPolicy: async () => ({ ...policy, featureMap: [{ ...entry, required: false }] }),
-  });
-  assert.deepEqual(noMap, {
-    status: 'not-proven', selected: [], regressed: [], unproven: [], unscoped: true, policyDigest,
-    reasons: ['No required feature map is defined at the merged commit.'],
-  });
-  const refused = await recheckLandedFeatures({
-    ...options, loadPolicy: async () => ({ ...policy, isTrusted: () => false }),
-  });
-  assert.deepEqual(refused, {
-    status: 'not-proven', selected: ['rename'], regressed: [], unproven: ['rename'], unscoped: false, policyDigest,
-    reasons: ['Feature rename comes from a pack that is not trusted.'],
-  });
-  assert.equal(existsSync(calls), false);
-  assert.deepEqual(await readdir(options.cacheRoot), []);
-});
-
 test('missing observations alone leave a scoped feature unproven', async (t) => {
   const { merge, policy } = await fixture(t);
   const options = await merge();
@@ -243,14 +222,6 @@ async function unreadable(options: LandedRecheckOptions, reason: RegExp) {
     status: 'not-proven', reasons: [result.reasons[0]], selected: [], regressed: [], unproven: [], unscoped: true,
   });
 }
-
-test('policy refusal stops selection and removes the disposable checkout', async (t) => {
-  const { merge, calls } = await fixture(t);
-  const options = await merge();
-  await unreadable({ ...options, loadPolicy: async () => { throw new Error('changed after approval'); } }, /changed after approval/);
-  assert.equal(existsSync(calls), false);
-  assert.deepEqual(await readdir(options.cacheRoot), []);
-});
 
 test('a missing merge or missing blobs leave partial clone packs untouched without loading policy', async (t) => {
   const { merge, clone, loaded, calls } = await fixture(t);

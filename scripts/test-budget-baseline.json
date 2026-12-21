@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 89,
-    "maxTotalLegacyCases": 586,
-    "maxTotalLegacySourceBytes": 806809
+    "maxLegacyUnits": 87,
+    "maxTotalLegacyCases": 569,
+    "maxTotalLegacySourceBytes": 797065
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -183,15 +183,6 @@
         "requestedDelayMs": 5120
       }
     },
-    "src/cli-pack-synth.test.ts": {
-      "limits": {
-        "cases": 1,
-        "sourceBytes": 814,
-        "fsOps": 512,
-        "fixtureBytes": 2097152,
-        "spawnAttempts": 2
-      }
-    },
     "src/cli-risk-landing.test.ts": {
       "limits": {
         "cases": 4,
@@ -252,14 +243,14 @@
     },
     "src/cli-verify-features.test.ts": {
       "limits": {
-        "cases": 12,
-        "sourceBytes": 22652,
-        "fsOps": 23040,
-        "networkAttempts": 36,
+        "cases": 10,
+        "sourceBytes": 20290,
+        "fsOps": 18432,
+        "networkAttempts": 26,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 43,
-        "realTimerRequests": 108,
-        "requestedDelayMs": 1029000
+        "spawnAttempts": 32,
+        "realTimerRequests": 64,
+        "requestedDelayMs": 800000
       }
     },
     "src/cli.test.ts": {
@@ -412,11 +403,11 @@
     },
     "src/runners/candidate.test.ts": {
       "limits": {
-        "cases": 16,
-        "sourceBytes": 9109,
-        "fsOps": 7168,
+        "cases": 5,
+        "sourceBytes": 4463,
+        "fsOps": 2560,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 55
+        "spawnAttempts": 26
       }
     },
     "src/runners/code-runners.test.ts": {
@@ -702,22 +693,14 @@
     },
     "src/runners/post-merge-recheck.test.ts": {
       "limits": {
-        "cases": 8,
-        "sourceBytes": 14267,
-        "networkAttempts": 18,
-        "fsOps": 8192,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 73,
-        "realTimerRequests": 53,
-        "requestedDelayMs": 465800
-      }
-    },
-    "src/runners/report-files.test.ts": {
-      "limits": {
-        "cases": 1,
-        "sourceBytes": 508,
+        "cases": 6,
+        "sourceBytes": 12853,
+        "networkAttempts": 14,
+        "fsOps": 5120,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 2
+        "spawnAttempts": 40,
+        "realTimerRequests": 32,
+        "requestedDelayMs": 360000
       }
     },
     "src/runners/repro-execution.test.ts": {

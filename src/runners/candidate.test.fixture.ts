@@ -163,34 +163,97 @@ export async function diverge(repo: string, trunk: Readonly<Record<string, strin
   return commit(repo, trunk);
 }
 
-export function commitNames(repo: string, parent: string, names: readonly Buffer[]): string {
-
-  const blob = git(repo, 'rev-parse', `${parent}:a.txt`);
-
-  const rawEntries = [Buffer.from('a.txt'), ...names]
-
-    .sort((a, b) => Buffer.compare(a, b))
-
-    .map((name) => Buffer.concat([Buffer.from('100644 ', 'latin1'), name, Buffer.from([0]), Buffer.from(blob, 'hex')]));
-
-  const body = Buffer.concat(rawEntries);
-
-  const payload = Buffer.concat([Buffer.from(`tree ${body.length}\0`, 'latin1'), body]);
-
-  const tree = createHash('sha1').update(payload).digest('hex');
-
-  const dir = join(repo, '.git', 'objects', tree.slice(0, 2));
-
-  const dest = join(dir, tree.slice(2));
-
+function writeLooseGitObjectSync(repo: string, kind: 'blob' | 'tree' | 'commit' | 'tag', body: Buffer): string {
+  const payload = Buffer.concat([Buffer.from(`${kind} ${body.length}\0`, 'latin1'), body]);
+  const sha = createHash('sha1').update(payload).digest('hex');
+  const dir = join(repo, '.git', 'objects', sha.slice(0, 2));
+  const dest = join(dir, sha.slice(2));
   if (!statSync(dest, { throwIfNoEntry: false })?.isFile()) {
-
     mkdirSync(dir, { recursive: true });
-
     writeFileSync(dest, deflateSync(payload));
-
   }
+  return sha;
+}
 
-  return git(repo, 'commit-tree', tree, '-p', parent, '-m', 'names');
+export function writeLooseCommitSync(
+  repo: string,
+  options: { readonly tree: string; readonly parents: readonly string[]; readonly message: string },
+): string {
+  const lines = [
+    `tree ${options.tree}`,
+    ...options.parents.map((p) => `parent ${p}`),
+    'author t <t@example.invalid> 1700000000 +0000',
+    'committer t <t@example.invalid> 1700000000 +0000',
+    '',
+    `${options.message}\n`,
+  ];
+  return writeLooseGitObjectSync(repo, 'commit', Buffer.from(lines.join('\n'), 'utf8'));
+}
 
+export function writeLooseAnnotatedTagSync(repo: string, tagName: string, targetCommitSha: string, message: string): string {
+  const lines = [
+    `object ${targetCommitSha}`,
+    'type commit',
+    `tag ${tagName}`,
+    'tagger t <t@example.invalid> 1700000000 +0000',
+    '',
+    `${message}\n`,
+  ];
+  const tagSha = writeLooseGitObjectSync(repo, 'tag', Buffer.from(lines.join('\n'), 'utf8'));
+  const tagRef = join(repo, '.git', 'refs', 'tags', tagName);
+  mkdirSync(dirname(tagRef), { recursive: true });
+  writeFileSync(tagRef, `${tagSha}\n`);
+  return tagSha;
+}
+
+export function commitOrphanLooseSync(repo: string, branchName: string, files: Readonly<Record<string, string>>): string {
+  for (const name of readdirSync(repo)) {
+    if (name !== '.git') rmSync(join(repo, name), { recursive: true, force: true });
+  }
+  rmSync(join(repo, '.git', 'index'), { force: true });
+  writeFileSync(join(repo, '.git', 'HEAD'), `ref: refs/heads/${branchName}\n`);
+  const treeEntries: Buffer[] = [];
+  for (const [name, content] of Object.entries(files).sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
+    mkdirSync(dirname(join(repo, name)), { recursive: true });
+    writeFileSync(join(repo, name), content);
+    const blobSha = writeLooseGitObjectSync(repo, 'blob', Buffer.from(content, 'utf8'));
+    treeEntries.push(Buffer.concat([Buffer.from(`100644 ${name}\0`, 'utf8'), Buffer.from(blobSha, 'hex')]));
+  }
+  const treeSha = writeLooseGitObjectSync(repo, 'tree', Buffer.concat(treeEntries));
+  const commitSha = writeLooseCommitSync(repo, { tree: treeSha, parents: [], message: 'c' });
+  const branchRef = join(repo, '.git', 'refs', 'heads', branchName);
+  mkdirSync(dirname(branchRef), { recursive: true });
+  writeFileSync(branchRef, `${commitSha}\n`);
+  git(repo, 'reset', '--hard', commitSha);
+  return commitSha;
+}
+
+export function mergeFlatTopicLooseSync(
+  repo: string,
+  firstParentSha: string,
+  secondParentSha: string,
+  extraFiles: Readonly<Record<string, string>>,
+): string {
+  for (const [name, content] of Object.entries(extraFiles)) {
+    writeFileSync(join(repo, name), content);
+  }
+  const names = readdirSync(repo).filter((name) => name !== '.git').sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  const treeEntries = names.map((name) => {
+    const blobSha = writeLooseGitObjectSync(repo, 'blob', readFileSync(join(repo, name)));
+    return Buffer.concat([Buffer.from(`100644 ${name}\0`, 'utf8'), Buffer.from(blobSha, 'hex')]);
+  });
+  const treeSha = writeLooseGitObjectSync(repo, 'tree', Buffer.concat(treeEntries));
+  const mergeSha = writeLooseCommitSync(repo, { tree: treeSha, parents: [firstParentSha, secondParentSha], message: 'merge' });
+  writeFileSync(join(repo, '.git', 'refs', 'heads', 'main'), `${mergeSha}\n`);
+  git(repo, 'reset', '--hard', mergeSha);
+  return mergeSha;
+}
+
+export function commitNames(repo: string, parent: string, names: readonly Buffer[]): string {
+  const blob = git(repo, 'rev-parse', `${parent}:a.txt`);
+  const rawEntries = [Buffer.from('a.txt'), ...names]
+    .sort((a, b) => Buffer.compare(a, b))
+    .map((name) => Buffer.concat([Buffer.from('100644 ', 'latin1'), name, Buffer.from([0]), Buffer.from(blob, 'hex')]));
+  const tree = writeLooseGitObjectSync(repo, 'tree', Buffer.concat(rawEntries));
+  return writeLooseCommitSync(repo, { tree, parents: [parent], message: 'names' });
 }
