@@ -5119,7 +5119,7 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
     return tryFastCheckoutOrSwitchSync(cwd, rest, env, inlineHooksNull);
   }
 
-  if (sub === 'branch' || sub === 'remote' || sub === 'merge' || sub === 'push' || sub === 'fetch' || sub === 'cherry-pick') {
+  if (sub === 'branch' || sub === 'remote' || sub === 'merge' || sub === 'push' || sub === 'fetch' || sub === 'cherry-pick' || sub === 'for-each-ref') {
     return tryExecGitSyncBody(initialCwd, callerArgs);
   }
 
@@ -6376,6 +6376,28 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
         return `${checkedOutElsewhere ? '+ ' : '  '}${branch}\n`;
       }
     }
+    if (branch.endsWith('/*')) {
+      const prefix = branch.slice(0, -2);
+      if (isSimpleValidBranchName(prefix) && !/[*?[\]\\]/.test(prefix)) {
+        const dirs = resolveLocalGitDirsSync(cwd);
+        if (dirs !== undefined && statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) === undefined) {
+          const hasAnyRefFile = (dir: string): boolean => {
+            const st = statSync(dir, { throwIfNoEntry: false });
+            if (st === undefined) return false;
+            if (!st.isDirectory()) return true;
+            for (const entry of readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isDirectory()) {
+                if (hasAnyRefFile(join(dir, entry.name))) return true;
+              } else {
+                return true;
+              }
+            }
+            return false;
+          };
+          if (!hasAnyRefFile(join(dirs.commonDir, 'refs', 'heads', prefix))) return '';
+        }
+      }
+    }
     return undefined;
   }
 
@@ -6744,6 +6766,71 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       mkdirSync(dirname(targetFile), { recursive: true });
       writeFileSync(targetFile, `${sha}\n`);
       return '';
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (
+    sub === 'branch'
+    && rest[1] === '-D'
+    && (
+      (rest.length === 3 && rest[2] !== undefined && !rest[2].startsWith('-'))
+      || (rest.length === 4 && rest[2] === '--' && rest[3] !== undefined)
+    )
+  ) {
+    const delBranch = rest.length === 4 ? rest[3] : rest[2];
+    if (delBranch === undefined || !isSimpleValidBranchName(delBranch)) return undefined;
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined || hasPackedRefsTurnSync(dirs.commonDir)) return undefined;
+    if (!inlineHooksNull && inspectGlobalHooksOrGpgSync(env).hasHooksPath) return undefined;
+    if (!inlineHooksNull && statSync(join(dirs.commonDir, 'hooks', 'reference-transaction'), { throwIfNoEntry: false }) !== undefined) {
+      return undefined;
+    }
+    let cfg = '';
+    try { cfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
+    if (/\[(?:include|includeIf)\b/i.test(cfg) || cfg.includes(`[branch "${delBranch}"]`)) return undefined;
+    const targetFile = join(dirs.commonDir, 'refs', 'heads', delBranch);
+    if (!lstatSync(targetFile, { throwIfNoEntry: false })?.isFile() || statSync(`${targetFile}.lock`, { throwIfNoEntry: false }) !== undefined) {
+      return undefined;
+    }
+    let sha = '';
+    try { sha = readFileSync(targetFile, 'utf8').trim(); } catch { return undefined; }
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) return undefined;
+    const checkedOutRef = `ref: refs/heads/${delBranch}`;
+    try {
+      if (readFileSync(join(dirs.commonDir, 'HEAD'), 'utf8').trim() === checkedOutRef) return undefined;
+      const wtBase = join(dirs.commonDir, 'worktrees');
+      if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
+        for (const wt of readdirSync(wtBase)) {
+          let wtHead = '';
+          try { wtHead = readFileSync(join(wtBase, wt, 'HEAD'), 'utf8').trim(); } catch {}
+          if (wtHead === checkedOutRef) return undefined;
+        }
+      }
+      unlinkSync(targetFile);
+      const logFile = join(dirs.commonDir, 'logs', 'refs', 'heads', delBranch);
+      if (lstatSync(logFile, { throwIfNoEntry: false })?.isFile()) {
+        try { unlinkSync(logFile); } catch {}
+      }
+      return `Deleted branch ${delBranch} (was ${sha.slice(0, 7)}).\n`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (sub === 'for-each-ref' && rest.length === 3 && rest[1] === '--format=%(refname)' && rest[2]?.startsWith('refs/heads/')) {
+    const branchSuffix = rest[2].slice('refs/heads/'.length);
+    if (!isSimpleValidBranchName(branchSuffix)) return undefined;
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined || hasPackedRefsTurnSync(dirs.commonDir)) return undefined;
+    const refPath = join(dirs.commonDir, rest[2]);
+    const st = lstatSync(refPath, { throwIfNoEntry: false });
+    if (st === undefined) return '';
+    if (!st.isFile()) return undefined;
+    try {
+      const sha = readFileSync(refPath, 'utf8').trim();
+      return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `${rest[2]}\n` : undefined;
     } catch {
       return undefined;
     }
@@ -7401,7 +7488,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
 }
 
 const readOnlySyncGitSubcommands: ReadonlySet<string> = new Set([
-  'rev-parse', 'status', 'merge-base', 'diff', 'cat-file', 'show', 'ls-tree', 'rev-list', 'log',
+  'rev-parse', 'status', 'merge-base', 'diff', 'cat-file', 'show', 'ls-tree', 'rev-list', 'log', 'for-each-ref',
 ]);
 
 function isReadOnlyGitCall(callerArgs: readonly string[]): boolean {

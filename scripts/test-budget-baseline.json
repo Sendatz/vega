@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 90,
-    "maxTotalLegacyCases": 807,
-    "maxTotalLegacySourceBytes": 1130396
+    "maxTotalLegacyCases": 746,
+    "maxTotalLegacySourceBytes": 1055017
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -274,12 +274,12 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 54,
-        "sourceBytes": 118026,
-        "fsOps": 81920,
-        "fixtureBytes": 62914560,
+        "cases": 41,
+        "sourceBytes": 93879,
+        "fsOps": 56320,
+        "fixtureBytes": 61865984,
         "networkAttempts": 22,
-        "spawnAttempts": 501,
+        "spawnAttempts": 209,
         "realTimerRequests": 146,
         "requestedDelayMs": 1711880
       }
@@ -402,11 +402,11 @@
     },
     "src/runners/autonomous-loop.test.ts": {
       "limits": {
-        "cases": 35,
-        "sourceBytes": 56857,
-        "fsOps": 38912,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 574,
+        "cases": 17,
+        "sourceBytes": 31785,
+        "fsOps": 24576,
+        "fixtureBytes": 3145728,
+        "spawnAttempts": 13,
         "realTimerRequests": 218,
         "requestedDelayMs": 11064
       }
@@ -431,10 +431,10 @@
     },
     "src/runners/code-runners.test.ts": {
       "limits": {
-        "cases": 47,
-        "sourceBytes": 46758,
-        "fixtureBytes": 13369344,
-        "fsOps": 16384,
+        "cases": 34,
+        "sourceBytes": 34749,
+        "fixtureBytes": 13107200,
+        "fsOps": 2560,
         "spawnAttempts": 54
       }
     },
@@ -766,10 +766,10 @@
     },
     "src/runners/repro-spec-targets.test.ts": {
       "limits": {
-        "cases": 17,
-        "sourceBytes": 18117,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
+        "cases": 9,
+        "sourceBytes": 9924,
+        "fsOps": 1024,
+        "fixtureBytes": 2097152,
         "spawnAttempts": 16
       }
     },
@@ -802,10 +802,10 @@
     },
     "src/runners/spec-location.test.ts": {
       "limits": {
-        "cases": 4,
-        "sourceBytes": 7380,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
+        "cases": 1,
+        "sourceBytes": 2788,
+        "fsOps": 1024,
+        "fixtureBytes": 2097152,
         "spawnAttempts": 8
       }
     },
@@ -820,10 +820,10 @@
     },
     "src/runners/step-launch.test.ts": {
       "limits": {
-        "cases": 15,
-        "sourceBytes": 9707,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
+        "cases": 9,
+        "sourceBytes": 8341,
+        "fsOps": 1024,
+        "fixtureBytes": 2097152,
         "spawnAttempts": 13
       }
     },

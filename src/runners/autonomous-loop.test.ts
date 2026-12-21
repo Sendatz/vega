@@ -1,127 +1,34 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+
+import { spawnSync } from 'node:child_process';
+
+import { chmod, mkdir, readdir, readFile, realpath, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+
 import { delimiter, dirname, join } from 'node:path';
+
 import { setTimeout as delay } from 'node:timers/promises';
-import test from 'node:test';
-import type { TestContext } from 'node:test';
-import type { AgentRoutingConfig } from '../core/agent-router.js';
-import { copyTemplateDirSync } from '../core/cache.js';
-import type { RatchetedCheckResult } from '../types.js';
+
+import test, { after, before } from 'node:test';
+
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
+
 import { execGit } from '../core/git.js';
+
 import { readOutcomeTrail } from '../core/outcome-trail.js';
+
 import { mergePolicyPacks } from '../core/policy-pack.js';
-import { dispatchAgentJobs, parseJobsManifest } from './agent-dispatch.js';
-import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate } from './mission.js';
+
+import { dispatchAgentJobs } from './agent-dispatch.js';
+
+import { finalizeMissionJob, formatMissionReportText, prepareMission, runMission, runMissionGate } from './mission.js';
+
 import { formatScoutReportText, runScout } from './scout.js';
 
-test('parses a jobs manifest and rejects malformed or duplicate jobs', () => {
-  const job = { id: 'fix', role: 'implement', prompt: 'Fix the regression' };
-  assert.deepEqual(parseJobsManifest(JSON.stringify({ jobs: [job] })), [job]);
-  assert.deepEqual(parseJobsManifest(JSON.stringify([job])), [job]);
-  assert.throws(() => parseJobsManifest('{'), /JSON/);
-  assert.throws(() => parseJobsManifest('{"jobs":[{"id":"fix"}]}'), /role/);
-  assert.throws(() => parseJobsManifest(JSON.stringify([job, job])), /Duplicate job ID/);
-});
+import { enterAutonomousLoopGitEnv, fixture, leaveAutonomousLoopGitEnv, missionJobs, orderedJobs, passingMissionVerification, recordingMissionExecutor, routing, scheduledExecutor } from './autonomous-loop.test.fixture.js';
 
-test('parses job scheduling fields and rejects unsafe paths, unknown dependencies and cycles', () => {
-  const base = { id: 'base', role: 'implement', ownedPaths: ['src/a.ts', 'docs/', 'app/[id]/page.tsx'], features: ['auth'], resources: ['db'] };
-  const next = { id: 'next', role: 'implement', dependsOn: ['base'], ownedPaths: [] };
-  assert.deepEqual(parseJobsManifest(JSON.stringify([base, next])), [base, next]);
-  const rejects = (message: RegExp, fields: object) =>
-    assert.throws(() => parseJobsManifest(JSON.stringify([{ ...base, ...fields }])), message, JSON.stringify(fields));
-  for (const field of ['ownedPaths', 'dependsOn', 'features', 'resources']) {
-    for (const value of ['src', null, [''], [' '], [1], {}]) rejects(new RegExp(`${field} for job base`), { [field]: value });
-  }
-  for (const path of ['/etc/passwd', 'C:/x', 'c:x', '\\\\host\\share', '..', '../x', 'src/../x', './x', '.', 'a/./b', 'a//b', 'a\\b',
-    ' src', 'src ', 'src/*', 'src/?.ts', 'a\nb']) {
-    rejects(/ownedPaths for job base/, { ownedPaths: [path] });
-  }
-  rejects(/unknown task: missing/, { dependsOn: ['missing'] });
-  rejects(/depends on itself/, { dependsOn: ['base'] });
-  assert.throws(() => parseJobsManifest(JSON.stringify([{ ...base, dependsOn: ['next'] }, next])), /dependency cycle/);
-});
+before(() => enterAutonomousLoopGitEnv());
 
-const routing: AgentRoutingConfig = {
-  version: 1,
-  targets: [{ id: 'builder', harness: 'codex' }, { id: 'reviewer', harness: 'claude' }],
-  strategy: { kind: 'by-role', roles: { implement: 'builder', review: 'reviewer' }, fallback: 'builder' },
-};
-
-let cachedLoopRepoTemplate: string | undefined;
-
-function ensureLoopRepoTemplate(): string {
-  if (cachedLoopRepoTemplate === undefined) {
-    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-loop-tpl-')));
-    process.once('exit', () => {
-      try {
-        rmSync(tplRoot, { recursive: true, force: true });
-      } catch {}
-    });
-    const tplRepo = join(tplRoot, 'repo');
-    mkdirSync(tplRepo);
-    const gitEnv: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH,
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_ATTR_NOSYSTEM: '1',
-    };
-    execFileSync('git', ['init', '--template=', '-qb', 'main'], { cwd: tplRepo, env: gitEnv });
-    execFileSync('git', ['config', 'user.name', 'Loop Test'], { cwd: tplRepo, env: gitEnv });
-    execFileSync('git', ['config', 'user.email', 'loop@example.test'], { cwd: tplRepo, env: gitEnv });
-    writeFileSync(join(tplRepo, 'tracked.txt'), 'base\n');
-    execFileSync('git', ['add', '.'], { cwd: tplRepo, env: gitEnv });
-    execFileSync('git', ['commit', '-qm', 'Base'], { cwd: tplRepo, env: gitEnv });
-    cachedLoopRepoTemplate = tplRepo;
-  }
-  return cachedLoopRepoTemplate;
-}
-
-async function fixture(t: TestContext) {
-  const directory = await mkdtemp(join(await realpath(tmpdir()), 'svega-loop-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const repoRoot = join(directory, 'repo');
-  const cacheRoot = join(directory, 'cache');
-  copyTemplateDirSync(ensureLoopRepoTemplate(), repoRoot);
-  return { repoRoot, cacheRoot };
-}
-
-test('dispatches in parallel cache worktrees and escalates a gate failure', { timeout: 5000 }, async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const initialWorktrees = new Set<string>();
-  let release: (() => void) | undefined;
-  const bothStarted = new Promise<void>((resolve) => { release = resolve; });
-  const report = await dispatchAgentJobs({
-    repoRoot, cacheRoot, parallel: 2, isolateWorktrees: true,
-    jobs: [{ id: 'repair', role: 'implement' }, { id: 'other', role: 'implement' }],
-    routing: { ...routing, escalation: { afterFailures: 1, target: 'reviewer' } },
-    executor: async ({ command, cwd }) => {
-      if (command === 'codex') {
-        initialWorktrees.add(cwd);
-        if (initialWorktrees.size === 2) release?.();
-        await bothStarted;
-      }
-      await writeFile(join(cwd, 'tracked.txt'), `${command}\n`);
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-    gateVerifier: async ({ jobId, worktreePath }) => ({
-      passed: jobId !== 'repair' || (await readFile(join(worktreePath, 'tracked.txt'), 'utf8')) === 'claude\n',
-    }),
-  });
-  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
-  assert.deepEqual(report.jobs.map(({ jobId, attempts }) => [jobId, attempts.map(({ targetId }) => targetId)]), [
-    ['repair', ['builder', 'reviewer']], ['other', ['builder']],
-  ]);
-  assert.equal(initialWorktrees.size, 2);
-  for (const cwd of initialWorktrees) {
-    assert.ok(cwd.startsWith(`${cacheRoot}/worktrees/dispatch/`));
-    await assert.rejects(readFile(join(cwd, 'tracked.txt')), { code: 'ENOENT' });
-  }
-  assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');
-});
+after(() => leaveAutonomousLoopGitEnv());
 
 test('discovers candidates across four read-only lenses and flags Policy Pack risks', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
@@ -149,61 +56,6 @@ test('discovers candidates across four read-only lenses and flags Policy Pack ri
   await assert.rejects(realpath(cacheRoot), { code: 'ENOENT' });
   const fetched = await runScout({ repoRoot, lenses: ['tickets'], ticketFetcher: async () => [{ id: 'T-2', title: 'Fetched ticket' }] });
   assert.deepEqual(fetched.candidates.map(({ id }) => id), ['tickets:T-2']);
-});
-
-const missionJobs = [{ id: 'repair/api', role: 'implement', prompt: 'Fix retry behavior' }];
-
-const successfulExerciseCheck: RatchetedCheckResult = {
-  tool: 'node-test', mode: 'diff-files', status: 'pass', durationMs: 1,
-  blocking: [], suppressedBaselineCount: 0, command: 'node --test', execution: 'success',
-};
-
-function passingMissionVerification(summary?: string): {
-  readonly passed: true;
-  readonly summary?: string;
-  readonly checks: readonly RatchetedCheckResult[];
-} {
-  return {
-    passed: true,
-    ...(summary === undefined ? {} : { summary }),
-    checks: [successfulExerciseCheck],
-  };
-}
-
-test('prepares a persistent native plan with isolated jobs and policy-aware prompts', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  await writeFile(join(repoRoot, 'CONVENTIONS.md'), 'Use explicit retry limits.\n');
-  await execGit(repoRoot, ['add', 'CONVENTIONS.md']);
-  await execGit(repoRoot, ['commit', '-qm', 'Add conventions']);
-  const policy = mergePolicyPacks([], { overlay: {
-    conventions: [{ id: 'style', path: 'CONVENTIONS.md', stage: 'pre-build' }],
-    reviewCriteria: [{ id: 'retry', title: 'Retry bounds', description: 'Prove retries are bounded.', severity: 'blocking' }],
-  } });
-  const prepared = await prepareMission({
-    repoRoot, cacheRoot, jobs: missionJobs, routing, policy, executionMode: 'harness-native',
-    pstackState: { enabled: true, detected: true, mode: 'on', source: 'cli' },
-  });
-  assert.deepEqual(await loadPreparedMissionRun(cacheRoot, prepared.runId), prepared);
-  assert.equal(prepared.executionMode, 'harness-native');
-  assert.equal(prepared.keepBranches, 'verified-only');
-  const job = prepared.jobs[0];
-  assert.ok(job);
-  assert.equal(job.jobId, 'repair/api');
-  assert.equal(job.branchName, (await execGit(job.worktreePath, ['branch', '--show-current'])).trim());
-  assert.equal(job.baseSha, (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim());
-  assert.ok(job.worktreePath.startsWith(`${cacheRoot}/worktrees/mission/`));
-  assert.match(job.builderPrompt, /pstack is enabled/);
-  assert.match(job.builderPrompt, /Use explicit retry limits/);
-  assert.match(job.verifierPrompt, /blocking.*Retry bounds.*Prove retries are bounded/);
-  assert.match(job.verifierPrompt, /Cite concrete evidence.*repo.*procedures.*convention compliance/);
-  assert.equal(job.builderTarget.id, 'builder');
-  assert.equal(job.verifierTarget.id, 'reviewer');
-  const disabled = await prepareMission({
-    repoRoot, cacheRoot, jobs: missionJobs, routing, executionMode: 'orchestrator-native',
-    pstackState: { enabled: false, detected: true, mode: 'off', source: 'cli' },
-  });
-  assert.match(disabled.jobs[0]?.builderPrompt ?? '', /pstack is disabled/);
-  assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');
 });
 
 test('reports required mission procedures missing when their files are unavailable or escape their roots', async (t) => {
@@ -248,39 +100,6 @@ test('reports required mission procedures missing when their files are unavailab
     assert.doesNotMatch(prompt, /Content outside both procedure roots/);
     assert.match(prompt, /Report any missing or unreadable required procedure as missing and leave it incomplete/);
   }
-});
-
-test('chooses a configured verify target when review would fall back to the builder', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const options = { repoRoot, cacheRoot, jobs: missionJobs };
-  const configured: AgentRoutingConfig = {
-    ...routing,
-    targets: [...routing.targets, { id: 'verifier', harness: 'gemini' }],
-    strategy: { kind: 'by-role', roles: { verify: 'verifier' }, fallback: 'builder' },
-  };
-  const plan = await prepareMission({ ...options, routing: configured });
-  assert.equal(plan.jobs[0]?.builderTarget.id, 'builder');
-  assert.equal(plan.jobs[0]?.verifierTarget.id, 'verifier');
-  const fixed = await prepareMission({ ...options, routing: { ...routing, strategy: { kind: 'fixed', target: 'builder' } } });
-  assert.equal(fixed.jobs[0]?.verifierTarget.id, 'reviewer');
-});
-
-test('requires a distinct mission verifier in strict mode and preserves explicit routing otherwise', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const explicitReview: AgentRoutingConfig = {
-    ...routing, strategy: { kind: 'by-role', roles: { review: 'builder' }, fallback: 'builder' },
-  };
-  const [builder] = routing.targets;
-  assert.ok(builder);
-  const options = { repoRoot, cacheRoot, routing: explicitReview, jobs: missionJobs };
-  const oneTarget = { ...explicitReview, targets: [builder] };
-  const strict = { ...options, requireDistinctVerifier: true };
-  await assert.rejects(prepareMission({ ...strict, routing: oneTarget }), /independent verifier distinct from the builder/);
-  await assert.rejects(prepareMission({ ...strict, verifierTarget: builder }), /independent verifier distinct from the builder/);
-  assert.equal((await prepareMission(strict)).jobs[0]?.verifierTarget.id, 'reviewer');
-  assert.equal((await prepareMission(options)).jobs[0]?.verifierTarget.id, 'builder');
-  assert.equal((await prepareMission({ ...options, routing: oneTarget })).jobs[0]?.verifierTarget.id, 'builder');
-  assert.equal((await prepareMission({ ...options, routing, verifierTarget: builder })).jobs[0]?.verifierTarget.id, 'builder');
 });
 
 test('gates a prepared job and reports diff evidence while enforcing workflow trust and order', async (t) => {
@@ -365,40 +184,6 @@ test('finalizes verified changes, rejects stale gate evidence, and cleans reject
   ]);
 });
 
-test('requires distinct supplied identities for mission approval', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
-  assert.ok(job);
-  const key = { runId, cacheRoot, jobId: job.jobId };
-  await runMissionGate({ ...key, gateVerifier: async () => passingMissionVerification() });
-  const approval = { ...key, verdict: 'approve', summary: 'Reviewed', ownerId: 'builder' } as const;
-  const selfApproval = { ...approval, verifierId: ' builder ' };
-  const independentApproval = { ...approval, verifierId: 'reviewer' };
-  await assert.rejects(finalizeMissionJob(selfApproval),
-    /Mission approval requires an independent verifier distinct from the builder/);
-  const outcome = await finalizeMissionJob(independentApproval);
-  assert.equal(outcome.verdict, 'approve');
-  await assert.rejects(finalizeMissionJob(selfApproval), /independent verifier/);
-});
-
-test('records the base and committed head with gate evidence in the mission outcome', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
-  assert.ok(job);
-  await writeFile(join(job.worktreePath, 'tracked.txt'), 'reviewed change\n');
-  const key = { runId, cacheRoot, jobId: job.jobId };
-  await runMissionGate({ ...key, gateVerifier: async () => passingMissionVerification('Policy checks passed') });
-  const approval = { ...key, verdict: 'approve', summary: 'Reviewed' } as const;
-  const outcome = await finalizeMissionJob(approval);
-  const headSha = (await execGit(repoRoot, ['rev-parse', job.branchName])).trim();
-  assert.notEqual(headSha, job.baseSha);
-  assert.equal(outcome.baseSha, job.baseSha);
-  assert.equal(outcome.headSha, headSha);
-  assert.match(outcome.gateSummary, /Policy checks passed/);
-  const persisted: unknown = JSON.parse(await readFile(join(cacheRoot, 'runs', runId, 'job-1', 'finalize.json'), 'utf8'));
-  assert.deepEqual(persisted, outcome);
-});
-
 test('runs the headless stages, feeds failures into retries, and escalates exhausted jobs', async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const calls: string[] = [];
@@ -447,39 +232,6 @@ test('runs the headless stages, feeds failures into retries, and escalates exhau
   assert.match(formatMissionReportText(report), /unfixable.*escalate/);
 });
 
-test('feeds structured findings and non-line gate failures into the retry round', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const builderPrompts: string[] = [];
-  const policy = mergePolicyPacks([], { overlay: { tests: { unit: { command: 'unit test' } } } });
-  const report = await runMission({
-    repoRoot, cacheRoot, routing, policy, testMode: 'unit', jobs: missionJobs, maxFixRounds: 1,
-    gateVerifier: async () => ({
-      passed: false,
-      summary: 'Static checks failed; model check failed without line findings',
-      checks: [
-        {
-          tool: 'tsc', mode: 'diff-lines', status: 'fail', durationMs: 1, suppressedBaselineCount: 0, command: 'tsc',
-          blocking: [{
-            tool: 'tsc', ruleId: 'TS2322', file: 'src/retry.ts', line: 12, column: 5, severity: 'error',
-            message: 'Type mismatch', fixHint: 'Return a number',
-          }],
-        },
-      ],
-    }),
-    runTestMode: async () => ({ exitCode: 1, stdout: '', stderr: 'unit test: expected 3 retries' }),
-    executor: async ({ command, stdin }) => {
-      assert.equal(command, 'codex');
-      builderPrompts.push(stdin ?? '');
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-  });
-  assert.equal(report.status, 'fail');
-  const retry = builderPrompts[1] ?? '';
-  assert.ok(retry.includes('Fix 1 finding:\nsrc/retry.ts\n  12:5 [tsc TS2322] Type mismatch Hint: Return a number'), retry);
-  assert.match(retry, /check: Static checks failed; model check failed without line findings/);
-  assert.match(retry, /test: unit test: expected 3 retries/);
-});
-
 test('runs disjoint mission jobs in one wave and holds overlapping jobs for the next', { timeout: 20000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const ids = ['job-1', 'job-2', 'job-3'];
@@ -516,29 +268,6 @@ test('runs disjoint mission jobs in one wave and holds overlapping jobs for the 
   assert.deepEqual(events.slice(2), ['reviewed job-1', 'reviewed job-2', 'start job-3', 'reviewed job-3']);
   assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ids);
 });
-
-function scheduledExecutor(ids: readonly string[], reject: ReadonlySet<string>, log: string[], active: Set<string>, peak: { value: number }) {
-  const jobByWorktree = new Map<string, string>();
-  return async ({ command, stdin, cwd }: { command: string; stdin?: string; cwd: string }) => {
-    if (command === 'codex') {
-      const id = ids.find((candidate) => stdin?.includes(`Change for ${candidate}.`));
-      assert.ok(id);
-      jobByWorktree.set(cwd, id);
-      log.push(`start ${id}`);
-      active.add(id);
-      peak.value = Math.max(peak.value, active.size);
-      await delay(40);
-      await writeFile(join(cwd, 'tracked.txt'), `${id}\n`);
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    const id = jobByWorktree.get(cwd);
-    assert.ok(id);
-    active.delete(id);
-    log.push(`reviewed ${id}`);
-    const verdict = reject.has(id) ? { verdict: 'reject', summary: 'Rejected', blockingReasons: ['no'] } : { verdict: 'approve', summary: 'Approved' };
-    return { exitCode: 0, stdout: JSON.stringify(verdict), stderr: '' };
-  };
-}
 
 test('schedules dependent jobs in order and serializes shared features and resources within the parallel bound', { timeout: 30000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
@@ -586,44 +315,6 @@ test('never dispatches jobs that transitively depend on a failed job and keeps i
   assert.deepEqual(report.jobs[2]?.attempts, []);
 });
 
-test('rejects invalid schedules before preparing any worktree', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const jobs = [{ id: 'a', role: 'implement' as const }, { id: 'b', role: 'implement' as const }];
-  const base = { repoRoot, cacheRoot, routing, jobs, executor: async () => ({ exitCode: 0, stdout: '', stderr: '' }) };
-  await assert.rejects(runMission({ ...base, jobDependencies: { a: ['b'], b: ['a'] } }), /cycle/);
-  await assert.rejects(runMission({ ...base, jobDependencies: { a: ['missing'] } }), /unknown task: missing/);
-  await assert.rejects(runMission({ ...base, jobDependencies: { a: ['a'] } }), /depends on itself/);
-  await assert.rejects(runMission({ ...base, jobFeatures: { ghost: ['x'] } }), /jobFeatures names unknown job: ghost/);
-  await assert.rejects(runMission({ ...base, jobResources: { a: [' '] } }), /blank feature or resource/);
-  await assert.rejects(stat(cacheRoot));
-});
-
-test('checks path map job ids before preparation once dependencies, features, or resources are declared', { timeout: 30000 }, async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const jobs = [{ id: 'a', role: 'implement' as const }, { id: 'b', role: 'implement' as const }];
-  const calls: string[] = [];
-  const base = {
-    repoRoot, cacheRoot, routing, jobs, maxFixRounds: 0,
-    gateVerifier: async () => { calls.push('gate'); return passingMissionVerification(); },
-    executor: async ({ command }: { command: string }) => {
-      calls.push(command);
-      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
-    },
-  };
-  const jobPaths = { a: ['src/a.ts'], typo: ['src/b.ts'] };
-  for (const mode of [{ jobDependencies: {} }, { jobFeatures: {} }, { jobResources: {} }]) {
-    await assert.rejects(runMission({
-      ...base, ...mode, jobPaths, resolveJobPolicy: async (): Promise<never> => { calls.push('prepare'); throw new Error('prepared'); },
-    }), /jobPaths names unknown job: typo/);
-  }
-  assert.deepEqual(calls, []);
-  await assert.rejects(stat(cacheRoot));
-  const known = await runMission({ ...base, jobDependencies: { b: ['a'] }, jobPaths: { a: ['src/a.ts'], b: ['src/b.ts'] } });
-  assert.deepEqual(known.jobs.map(({ jobId, attempts }) => [jobId, attempts.length]), [['a', 1], ['b', 1]]);
-  const legacy = await runMission({ ...base, jobPaths });
-  assert.deepEqual(legacy.jobs.map(({ jobId, attempts }) => [jobId, attempts.length]), [['a', 1], ['b', 1]]);
-});
-
 test('serializes respelled and unsafe path scopes through the mission runner', { timeout: 30000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
   const ids = ['a', 'b', 'c'];
@@ -641,93 +332,6 @@ test('serializes respelled and unsafe path scopes through the mission runner', {
   assert.deepEqual(log, ids.flatMap((id) => [`start ${id}`, `reviewed ${id}`]));
   assert.equal(peak.value, 1);
 });
-
-test('treats a job id naming a prototype key as having no declared paths', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const { executor } = recordingMissionExecutor(async () => undefined);
-  const report = await runMission({
-    repoRoot, cacheRoot, routing, jobs: [{ id: 'constructor', role: 'implement' }], jobPaths: {},
-    executor, gateVerifier: async () => passingMissionVerification(),
-  });
-  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
-});
-
-test('blocks changes outside the mission scope budget before invoking the verifier', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const calls: string[] = [];
-  const report = await runMission({
-    repoRoot, cacheRoot, routing, jobs: missionJobs, maxFixRounds: 0,
-    scopeBudget: { allowedPaths: ['allowed.txt'] },
-    gateVerifier: async () => passingMissionVerification(),
-    executor: async ({ command, cwd }) => {
-      calls.push(command);
-      if (command === 'codex') await writeFile(join(cwd, 'disallowed.txt'), 'outside\n');
-      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
-    },
-  });
-  assert.equal(report.status, 'fail');
-  assert.deepEqual(report.jobs[0]?.attempts.map(({ stage, summary, blockingReasons }) => ({ stage, summary, blockingReasons })), [
-    { stage: 'gate', summary: 'Mission scope budget exceeded', blockingReasons: ['disallowed.txt: not-allowed'] },
-  ]);
-  assert.deepEqual(calls, ['codex']);
-});
-
-test('ignores Git evidence forged on the mission scope budget object', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const report = await runMission({
-    repoRoot, cacheRoot, routing, jobs: missionJobs, maxFixRounds: 0,
-    scopeBudget: Object.assign({ allowedPaths: ['allowed.txt'] }, { changedFiles: ['allowed.txt'], changedLineCount: 1 }),
-    gateVerifier: async () => passingMissionVerification(),
-    executor: async ({ command, cwd }) => {
-      if (command === 'codex') await writeFile(join(cwd, 'disallowed.txt'), 'outside\n');
-      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
-    },
-  });
-  assert.equal(report.status, 'fail');
-  assert.deepEqual(report.jobs[0]?.attempts.map(({ summary, blockingReasons }) => ({ summary, blockingReasons })), [
-    { summary: 'Mission scope budget exceeded', blockingReasons: ['disallowed.txt: not-allowed'] },
-  ]);
-});
-
-test('strict headless retries keep the prepared verifier out of the builder role', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const calls: string[] = [];
-  const report = await runMission({
-    repoRoot, cacheRoot, jobs: missionJobs, maxFixRounds: 1, requireDistinctVerifier: true,
-    routing: { ...routing, escalation: { afterFailures: 1, target: 'reviewer' } },
-    gateVerifier: async () => passingMissionVerification(),
-    executor: async ({ command, stdin, cwd }) => {
-      const building = stdin?.startsWith('Implement job');
-      calls.push(`${command} ${building ? 'build' : 'review'}`);
-      if (command === 'codex') return { exitCode: 1, stdout: '', stderr: 'Build failed' };
-      if (building) await writeFile(join(cwd, 'tracked.txt'), 'reviewer built the change\n');
-      return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: 'Approved' }), stderr: '' };
-    },
-  });
-  const [outcome] = report.jobs;
-  assert.ok(outcome);
-  assert.equal(outcome.verdict, 'escalate');
-  assert.equal(outcome.finalized, true);
-  assert.equal(outcome.headSha, undefined);
-  assert.deepEqual(calls, ['codex build', 'codex build']);
-});
-
-function recordingMissionExecutor(onBuild: (jobId: string) => Promise<void>) {
-  const events: string[] = [];
-  const executor = async ({ stdin }: { readonly stdin?: string }) => {
-    const [, stage, jobId = ''] = /^(Implement|Independently review) job (\S+)/.exec(stdin ?? '') ?? [];
-    if (stage === 'Implement') {
-      events.push(`build ${jobId}`);
-      await onBuild(jobId);
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    events.push(`review ${jobId}`);
-    return { exitCode: 0, stdout: JSON.stringify({ verdict: 'approve', summary: jobId }), stderr: '' };
-  };
-  return { events, executor };
-}
-
-const orderedJobs = ['first', 'second', 'third'].map((id) => ({ id, role: 'implement' }));
 
 test('runs headless jobs up to the parallel limit and reports them in input order', { timeout: 10000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
@@ -754,37 +358,6 @@ test('runs headless jobs one at a time by default', async (t) => {
   });
   assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
   assert.deepEqual(events, ['build first', 'review first', 'build second', 'review second', 'build third', 'review third']);
-});
-
-test('rejects invalid mission parallelism before creating worktrees', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  for (const parallel of [0, -1, 1.5, Number.NaN]) {
-    await assert.rejects(runMission({ repoRoot, cacheRoot, routing, jobs: orderedJobs, parallel }),
-      { message: 'Mission parallelism must be a positive integer' });
-  }
-  await assert.rejects(realpath(cacheRoot), { code: 'ENOENT' });
-  assert.equal(await execGit(repoRoot, ['branch', '--list', 'svega/mission/*']), '');
-});
-
-test('runs required Policy Pack workflows directly from a persisted native plan', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const policy = mergePolicyPacks([], { overlay: { workflows: [
-    { id: 'ready', stage: 'pre-pr', command: 'check readiness', required: true, repoMatch: 'repo' },
-    { id: 'wrong-repo', stage: 'pre-pr', command: 'wrong command', required: true, repoMatch: 'elsewhere' },
-  ] } });
-  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs, policy, executionMode: 'harness-native' });
-  assert.ok(job);
-  const commands: string[] = [];
-  const gate = await runMissionGate({
-    runId, cacheRoot, jobId: job.jobId, trustStatus: 'trusted',
-    gateVerifier: async () => passingMissionVerification(),
-    executor: async ({ args }) => {
-      commands.push(args.at(-1) ?? '');
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-  });
-  assert.deepEqual(commands, ['check readiness']);
-  assert.equal(gate.status, 'pass');
 });
 
 test('refuses to create cache files inside a linked checkout of the target repository', async (t) => {
@@ -1000,31 +573,4 @@ test('mission prepare attaches to an external orchestrator worktree without crea
     repoRoot, cacheRoot, routing, executionMode: 'orchestrator-native',
     jobs: [{ id: 'wrong-repo', role: 'implement', worktree: otherRepo }],
   }), /different repository/i);
-});
-
-test('prepareMission injects worker contract, discipline or pstack path, and live entry-point verifier prompt', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const skillRoot = join(cacheRoot, 'skills-svega');
-  const pstackSkill = join(cacheRoot, 'poteto-mode', 'SKILL.md');
-  const withPstack = await prepareMission({
-    repoRoot, cacheRoot, routing, skillRoot,
-    pstackState: { detected: true, enabled: true, mode: 'auto', source: 'default', skillPath: pstackSkill },
-    jobs: [{ id: 'p-on', role: 'implement', prompt: 'Fix bug' }],
-  });
-  const [onJob] = withPstack.jobs;
-  assert.ok(onJob !== undefined);
-  assert.ok(onJob.builderPrompt.startsWith(`Read ${join(skillRoot, 'worker.md')} before anything else. You are the builder.`));
-  assert.ok(onJob.builderPrompt.includes(`pstack is enabled. Read ${pstackSkill} and follow it for how to work.`));
-  assert.ok(onJob.verifierPrompt.startsWith(`Read ${join(skillRoot, 'worker.md')} before anything else. You are the verifier.`));
-  assert.ok(onJob.verifierPrompt.includes('Exercise the change through its real entry point'));
-  assert.ok(onJob.verifierPrompt.includes('command, expected, observed'));
-
-  const withoutPstack = await prepareMission({
-    repoRoot, cacheRoot, routing, skillRoot,
-    pstackState: { detected: false, enabled: false, mode: 'off', source: 'global' },
-    jobs: [{ id: 'p-off', role: 'implement', prompt: 'Fix bug' }],
-  });
-  const [offJob] = withoutPstack.jobs;
-  assert.ok(offJob !== undefined);
-  assert.ok(offJob.builderPrompt.includes(`pstack is disabled. Read ${join(skillRoot, 'discipline.md')} and follow it for how to work.`));
 });

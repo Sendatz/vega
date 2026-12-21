@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+
+import { execFileSync } from 'node:child_process';
+
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+
+import { tmpdir } from 'node:os';
+
+import { join } from 'node:path';
+
+import type { TestContext } from 'node:test';
+
+import { runCli } from './cli-main.js';
+
+import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+
+import { tryExecGitSyncInProcess } from './core/git.js';
+
+import type { PreparedMissionRun } from './runners/mission.js';
+
+const cleanCliGitEnv: NodeJS.ProcessEnv = {
+
+  PATH: process.env.PATH,
+
+  GIT_CONFIG_NOSYSTEM: '1',
+
+  GIT_CONFIG_GLOBAL: '/dev/null',
+
+  GIT_ATTR_NOSYSTEM: '1',
+
+};
+
+export async function invoke(...args: string[]) {
+
+  let stdout = '';
+
+  let stderr = '';
+
+  const code = await runCli(args, {
+
+    env: cleanCliGitEnv,
+
+    stdout: (data) => { stdout += data; },
+
+    stderr: (data) => { stderr += data; },
+
+  });
+
+  return { code, stdout, stderr };
+
+}
+
+export function fixture(t: TestContext) {
+
+  const root = mkdtempSync(join(tmpdir(), 'svega-cli-'));
+
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const cwd = join(root, 'repo');
+
+  const home = join(root, 'home');
+
+  mkdirSync(cwd);
+
+  mkdirSync(home);
+
+  const gitEnv = { ...cleanCliGitEnv, HOME: home };
+
+  const git = (...args: string[]) => {
+
+    const fast = tryExecGitSyncInProcess(cwd, args, gitEnv);
+
+    if (fast !== undefined) return Buffer.from(fast, 'utf8');
+
+    return execFileSync('git', args, { cwd, env: gitEnv, stdio: 'pipe' });
+
+  };
+
+  initCommittedGitRepo(cwd, {}, 'Initial commit');
+
+  return { cwd, home, root, git };
+
+}
+
+export function missionPackFixture(t: TestContext) {
+  const { cwd, home, root, git } = fixture(t);
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.codex'));
+  const commit = () => {
+    git('add', '-A');
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+      '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Update mission pack');
+    return git('rev-parse', 'HEAD').toString().trim();
+  };
+  const prepare = async (...args: string[]) => {
+    const result = await invoke('mission', 'prepare', '--prompt', 'Review the project', '--cwd', cwd, '--home', home, '--json', ...args);
+    assert.equal(result.code, 0, result.stderr);
+    const { jobs: [job] }: PreparedMissionRun = JSON.parse(result.stdout);
+    assert.ok(job);
+    return job;
+  };
+  return { cwd, root, commit, prepare };
+}
+
+export function writeMissionPack(directory: string, convention: string) {
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'svega-pack.json'), JSON.stringify({
+    version: 1, id: 'local-procedures', name: 'Local procedures', scope: 'project',
+    conventions: [{ id: 'local-style', path: convention, stage: 'any' }],
+  }));
+}
+
+export function snapshotTree(dir: string): readonly string[] {
+  if (!existsSync(dir)) return [];
+  const entries: string[] = [];
+  const walk = (current: string, prefix: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(current, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const stat = lstatSync(full);
+      entries.push(`${rel}:${stat.isDirectory() ? 'd' : 'f'}:${stat.size}:${Math.trunc(stat.mtimeMs)}`);
+      if (entry.isDirectory()) walk(full, rel);
+    }
+  };
+  walk(dir, '');
+  return entries;
+}
+
+export async function checkSource(t: TestContext, source: string, ...flags: string[]) {
+  const { cwd, home } = fixture(t);
+  writeFileSync(join(cwd, 'index.ts'), source);
+  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
+  return invoke('check', '--full', '--cwd', cwd, '--home', home, ...flags);
+}
