@@ -1,27 +1,16 @@
 import assert from 'node:assert/strict';
-
 import { execFileSync } from 'node:child_process';
-
 import { readFile, writeFile } from 'node:fs/promises';
-
 import { join } from 'node:path';
-
-import { test } from 'node:test';
-
+import { describe, test } from 'node:test';
 import type { VerdictRecord } from './types.js';
-
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { computeVerdictReceiptDigest, signReceiptDigest } from './core/verdict-ledger.js';
-
 import { unattendedDeployment, unattendedDigest } from './cli-feature-settings.js';
-
 import { recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
-
 import { checkVerifiedCandidate } from './runners/verified-candidate.js';
-
 import { fixture, signingKey, spawns, type Driver } from './runners/verified-candidate.test.fixture.js';
-
 import { issueReviewedCandidate } from './cli-features.js';
-
 import { bugItem, checkout, hasReceipt, patchFor, reloadRequest, request, reviewedCandidateChecker, reviewer, sha256, signedRecord, workItem, type StoredCandidateReceipt } from './cli-verify-features.test.fixture.js';
 
 async function samePrBugFixture(
@@ -45,15 +34,9 @@ async function samePrBugFixture(
     "process.exit(state === 'fixed' ? 0 : 1);",
   ].join('\n'));
   const driver: Driver = {
-    ...value.driver,
-    exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)}`,
-    ...(mode === 'baseline-teardown-failure'
-      ? { teardown: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)} teardown` }
-      : {}),
-    envTemplate: {
-      SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed"}',
-      SVEGA_BEFORE_JSON: '{"extra":true,"state":"broken"}',
-    },
+    ...value.driver, exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)}`,
+    ...(mode === 'baseline-teardown-failure' ? { teardown: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)} teardown` } : {}),
+    envTemplate: { SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed"}', SVEGA_BEFORE_JSON: '{"extra":true,"state":"broken"}' },
   };
   const options = { ...value.options, drivers: [driver] };
   const record = await signedRecord(value.root, options.baseSha, options.headSha);
@@ -61,10 +44,12 @@ async function samePrBugFixture(
   return { value, options, record, input };
 }
 
+describe('verify-features', { concurrency: 2 }, () => {
 test('issues a reviewed work candidate through its actual driver and reloads the receipt', async () => {
   const value = await fixture({ 'src/app.txt': 'fixed\n' });
   await value.commit('main', { 'src/trunk.txt': 'trunk-only\n' });
-  const trunkSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' }).trim();
+  const trunkSha = (tryExecGitSyncInProcess(value.root, ['rev-parse', 'HEAD'])
+    ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' })).trim();
   await checkout(value.root, 'reviewed-topic');
   const script = join(value.parent, 'driver-with-trunk.mjs');
   await writeFile(script, [
@@ -189,22 +174,14 @@ test('reviewed candidate reload denies missing evidence and honors a matching fe
   const record = await signedRecord(value.root, options.baseSha, options.headSha);
   const input = request(options, record);
   const holdDir = join(value.parent, 'holds');
-  const denied = await checkReviewedCandidate(reloadRequest(input, holdDir), async (selected) => ({
-    ...(await patchFor(options, selected)), protectedPaths: [],
-  }));
+  const denied = await checkReviewedCandidate(reloadRequest(input, holdDir), async (s) => ({ ...(await patchFor(options, s)), protectedPaths: [] }));
   assert.equal(denied.valid, false);
   assert.equal(denied.eligible, false);
   assert.equal(await hasReceipt(options), false);
   assert.equal((await spawns(value.spawnLog)).length, 0);
-
-  await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
-  const deployment = unattendedDeployment(input.env, [reviewer]);
-  await recordAutomationHold(holdDir, {
-    revision: options.headSha, policyDigest: unattendedDigest(deployment, 'policy-599'), featureId: 'app', reason: 'ci',
-  });
-  const held = await checkReviewedCandidate(reloadRequest(input, holdDir), async (selected) => ({
-    ...(await patchFor(options, selected)), protectedPaths: [],
-  }));
+  await issueReviewedCandidate(input, async (s) => patchFor(options, s));
+  await recordAutomationHold(holdDir, { revision: options.headSha, policyDigest: unattendedDigest(unattendedDeployment(input.env, [reviewer]), 'policy-599'), featureId: 'app', reason: 'ci' });
+  const held = await checkReviewedCandidate(reloadRequest(input, holdDir), async (s) => ({ ...(await patchFor(options, s)), protectedPaths: [] }));
   assert.equal(held.valid, true);
   assert.equal(held.eligible, false);
   assert.deepEqual(held.reasons, ['feature-held']);
@@ -219,13 +196,9 @@ test('unrelated resolved holds preserve reviewed candidate eligibility', async (
   const record = await signedRecord(value.root, options.baseSha, options.headSha);
   const input = request(options, record);
   await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
-  const unrelated = await recordAutomationHold(input.holdDir, {
-    revision: options.headSha, policyDigest: 'a'.repeat(64), featureId: 'docs', reason: 'ci',
-  });
+  const unrelated = await recordAutomationHold(input.holdDir, { revision: options.headSha, policyDigest: 'a'.repeat(64), featureId: 'docs', reason: 'ci' });
   await resolveAutomationHold(input.holdDir, unrelated.id, 'operator', 'unrelated fixture resolution');
-  const result = await checkReviewedCandidate(reloadRequest(input), async (selected) => ({
-    ...(await patchFor(options, selected)), protectedPaths: [],
-  }));
+  const result = await checkReviewedCandidate(reloadRequest(input), async (s) => ({ ...(await patchFor(options, s)), protectedPaths: [] }));
   assert.equal(result.valid, true, result.reasons.join('\n'));
   assert.equal(result.eligible, true, result.reasons.join('\n'));
   assert.equal((await spawns(value.spawnLog)).length, 1);
@@ -233,20 +206,16 @@ test('unrelated resolved holds preserve reviewed candidate eligibility', async (
 
 test('matching resolved holds invalidate old receipts until issuance binds their recovery', async () => {
   const checkReviewedCandidate = await reviewedCandidateChecker();
-  for (const [featureId, nextReason] of [['app', 'ci'], ['*', 'feature'], ['@release', 'release']] as const) {
+  await Promise.all(([['app', 'ci'], ['*', 'feature'], ['@release', 'release']] as const).map(async ([featureId, nextReason]) => {
     const value = await fixture({ 'src/app.txt': 'fixed\n', 'src/app.test.ts': "import './app.js';\n" });
     await checkout(value.root, 'reviewed-topic');
     const options = value.options;
     const record = await signedRecord(value.root, options.baseSha, options.headSha);
     const input = request(options, record);
-    const load = async (selected: VerdictRecord) => ({
-      ...(await patchFor(options, selected)), protectedPaths: [],
-    });
-    await issueReviewedCandidate(input, async (selected) => patchFor(options, selected));
+    const load = async (s: VerdictRecord) => ({ ...(await patchFor(options, s)), protectedPaths: [] });
+    await issueReviewedCandidate(input, async (s) => patchFor(options, s));
     const initialSpawns = (await spawns(value.spawnLog)).length;
-    const first = await recordAutomationHold(input.holdDir, {
-      revision: options.headSha, policyDigest: 'b'.repeat(64), featureId, reason: 'feature',
-    });
+    const first = await recordAutomationHold(input.holdDir, { revision: options.headSha, policyDigest: 'b'.repeat(64), featureId, reason: 'feature' });
     const active = await checkReviewedCandidate(reloadRequest(input), load);
     assert.equal(active.valid, true, active.reasons.join('\n'));
     assert.equal(active.eligible, false);
@@ -270,7 +239,7 @@ test('matching resolved holds invalidate old receipts until issuance binds their
     assert.ok(heldAgain.reasons.includes(featureId === '@release' ? 'release-held' : 'feature-held'));
     assert.equal(second.featureId, featureId);
     assert.equal((await spawns(value.spawnLog)).length, initialSpawns + 1);
-  }
+  }));
 });
 
 test('reviewed candidate reload requires a recheck when a matching hold resolves mid-check', async () => {
@@ -341,4 +310,5 @@ test('same-PR bug issues a receipt when the signed approved baseline failure mat
   const directory = join(options.cacheRoot, 'verified-candidates', options.headSha);
   assert.equal(await readFile(join(directory, observation.observed), 'utf8'), '{"extra":true,"state":"fixed"}');
   assert.equal(await readFile(join(directory, observation.before.observed), 'utf8'), '{"extra":true,"state":"broken"}');
+});
 });

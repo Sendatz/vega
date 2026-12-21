@@ -17,7 +17,7 @@
   "ratchetCeilings": {
     "maxLegacyUnits": 82,
     "maxTotalLegacyCases": 462,
-    "maxTotalLegacySourceBytes": 741061
+    "maxTotalLegacySourceBytes": 740142
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -43,10 +43,10 @@
     "src/check-tests.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 9949,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 13
+        "sourceBytes": 9911,
+        "fsOps": 1024,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 11
       }
     },
     "src/ci-approval-consumer.test.ts": {
@@ -166,9 +166,9 @@
     "src/cli-mission-native.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 4465,
+        "sourceBytes": 4424,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 5
+        "spawnAttempts": 3
       }
     },
     "src/cli-mission-schedule.test.ts": {
@@ -231,25 +231,25 @@
     "src/cli-verified-changes-guide.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 6203,
-        "networkAttempts": 12,
-        "fsOps": 4608,
+        "sourceBytes": 6183,
+        "networkAttempts": 8,
+        "fsOps": 3584,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 51,
-        "realTimerRequests": 63,
-        "requestedDelayMs": 1508000
+        "spawnAttempts": 42,
+        "realTimerRequests": 48,
+        "requestedDelayMs": 1150000
       }
     },
     "src/cli-verify-features.test.ts": {
       "limits": {
         "cases": 10,
-        "sourceBytes": 20290,
-        "fsOps": 18432,
-        "networkAttempts": 26,
+        "sourceBytes": 20288,
+        "fsOps": 16384,
+        "networkAttempts": 22,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 32,
-        "realTimerRequests": 64,
-        "requestedDelayMs": 800000
+        "spawnAttempts": 26,
+        "realTimerRequests": 50,
+        "requestedDelayMs": 720000
       }
     },
     "src/cli.test.ts": {
@@ -267,10 +267,10 @@
     "src/core/doctor-runtime.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 6356,
-        "fixtureBytes": 24903680,
-        "fsOps": 4096,
-        "spawnAttempts": 10
+        "sourceBytes": 6353,
+        "fixtureBytes": 22000000,
+        "fsOps": 2800,
+        "spawnAttempts": 8
       }
     },
     "src/core/economics-concurrent.test.ts": {
@@ -342,13 +342,13 @@
     "src/inverted-pyramid.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 37713,
+        "sourceBytes": 36898,
         "networkAttempts": 2,
-        "fsOps": 10240,
+        "fsOps": 8704,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 84,
-        "realTimerRequests": 60,
-        "requestedDelayMs": 1500000
+        "spawnAttempts": 72,
+        "realTimerRequests": 48,
+        "requestedDelayMs": 1250000
       }
     },
     "src/phase5-mutants.test.ts": {
