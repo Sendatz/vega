@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 87,
-    "maxTotalLegacyCases": 554,
-    "maxTotalLegacySourceBytes": 793069
+    "maxLegacyUnits": 83,
+    "maxTotalLegacyCases": 527,
+    "maxTotalLegacySourceBytes": 764353
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -165,11 +165,10 @@
     },
     "src/cli-mission-native.test.ts": {
       "limits": {
-        "cases": 5,
-        "sourceBytes": 10070,
-        "fsOps": 3072,
+        "cases": 2,
+        "sourceBytes": 4465,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 16
+        "spawnAttempts": 5
       }
     },
     "src/cli-mission-schedule.test.ts": {
@@ -663,15 +662,6 @@
         "spawnAttempts": 58
       }
     },
-    "src/runners/generic-test-execution.test.ts": {
-      "limits": {
-        "cases": 6,
-        "sourceBytes": 1854,
-        "fsOps": 1024,
-        "fixtureBytes": 2097152,
-        "spawnAttempts": 10
-      }
-    },
     "src/runners/local-commit.test.ts": {
       "limits": {
         "cases": 9,
@@ -780,15 +770,6 @@
         "spawnAttempts": 8
       }
     },
-    "src/runners/specialized-runners.test.ts": {
-      "limits": {
-        "cases": 2,
-        "sourceBytes": 3489,
-        "fsOps": 512,
-        "fixtureBytes": 2097152,
-        "spawnAttempts": 6
-      }
-    },
     "src/runners/step-launch.test.ts": {
       "limits": {
         "cases": 9,
@@ -838,15 +819,6 @@
         "spawnAttempts": 13,
         "realTimerRequests": 13,
         "requestedDelayMs": 5000
-      }
-    },
-    "src/runners/ts-js-test-execution.test.ts": {
-      "limits": {
-        "cases": 7,
-        "sourceBytes": 5065,
-        "fsOps": 1024,
-        "fixtureBytes": 2097152,
-        "spawnAttempts": 13
       }
     },
     "src/runners/verified-candidate-before.test.ts": {
@@ -919,28 +891,18 @@
     },
     "src/test-timings.test.ts": {
       "limits": {
-        "cases": 5,
-        "sourceBytes": 8577,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 20
+        "cases": 1,
+        "sourceBytes": 2786,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 5
       }
     },
     "src/work-cli.test.ts": {
       "limits": {
         "cases": 3,
         "sourceBytes": 14634,
-        "fsOps": 18432,
-        "fixtureBytes": 3407872
-      }
-    },
-    "src/work-proof-custom-mode.test.ts": {
-      "limits": {
-        "cases": 5,
-        "sourceBytes": 6912,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 12
+        "fsOps": 15360,
+        "fixtureBytes": 2097152
       }
     }
   }

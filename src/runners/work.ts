@@ -281,7 +281,7 @@ export function defaultWorkExecutor(
       if (settled) return;
       settled = true;
       clearSyncTurnGitCache();
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       if (killTimer !== undefined) clearTimeout(killTimer);
       const out = stdout.finish();
       const err = stderr.finish();
@@ -306,13 +306,15 @@ export function defaultWorkExecutor(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => {
-        child.kill('SIGKILL');
-      }, 1000);
-    }, options.timeoutMs);
+    const timer = options.timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGTERM');
+          killTimer = setTimeout(() => {
+            child.kill('SIGKILL');
+          }, 1000);
+        }, options.timeoutMs)
+      : undefined;
 
     child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));

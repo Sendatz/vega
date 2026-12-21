@@ -1,16 +1,47 @@
 import assert from 'node:assert/strict';
 
+import { readFileSync } from 'node:fs';
+
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+
+import { createRequire } from 'node:module';
 
 import { join } from 'node:path';
 
 import { test } from 'node:test';
+
+import { Script } from 'node:vm';
 
 import { formatContractReportText, runContractCheck } from './contract.js';
 
 import { formatVerifyReportText, runUiVerify } from './verify.js';
 
 import { fixture } from './specialized-runners.test.fixture.js';
+
+const localRequire = createRequire(import.meta.url);
+
+function runSimpleEsmScript(scriptPath: string, env: NodeJS.ProcessEnv): string {
+  let stdout = '';
+  const source = readFileSync(scriptPath, 'utf8').replace(
+    /^\s*import\s+\{([^}]+)\}\s+from\s+(['"][^'"]+['"])\s*;?/gm,
+    'const {$1} = require($2);',
+  );
+  const fakeProcess = {
+    env: { ...env },
+    stdout: {
+      write: (chunk: string | Uint8Array) => {
+        stdout += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        return true;
+      },
+    },
+  };
+  const fn = new Script(`(function(require, process) {\n${source}\n})`, { filename: scriptPath }).runInThisContext() as (
+    req: NodeRequire,
+    proc: unknown,
+  ) => void;
+  fn(localRequire, fakeProcess);
+  return stdout;
+}
 
 test('Contract merges trusted extractor output with live routes and rejects invalid JSON', async (t) => {
   const { root, worktreeRoot: clientRoot, cachePaths } = await fixture(t);
@@ -21,7 +52,8 @@ test('Contract merges trusted extractor output with live routes and rejects inva
   const extractor = join(apiRoot, 'routes.mjs');
   const command = [process.execPath, 'routes.mjs'].map((part) => JSON.stringify(part)).join(' ');
   await writeFile(extractor, 'process.stdout.write(JSON.stringify([{ method: "POST", path: "/extracted/:id" }]));');
-  const options = { clientRoot, apiRoot, cachePaths, contract: { routeExtractor: command } };
+  const executor = async (_cmd: string, cwd: string) => runSimpleEsmScript(join(cwd, 'routes.mjs'), process.env);
+  const options = { clientRoot, apiRoot, cachePaths, contract: { routeExtractor: command }, executor };
   const trusted = { ...options, trustStatus: 'trusted' as const };
   assert.deepEqual(await runContractCheck(trusted), { status: 'pass', checkedCalls: 2, findings: [] });
   assert.match(formatContractReportText(await runContractCheck(options)), /trust/i);
@@ -53,7 +85,14 @@ test('Playwright previews and runs trusted pack commands with cache evidence and
   });
   assert.equal(blocked.status, 'error');
   assert.match(formatVerifyReportText(blocked), /trust/);
-  const report = await runUiVerify(trusted);
+  const report = await runUiVerify({
+    ...trusted,
+    executor: async (_cmd, _args, _cwd, env) => ({
+      exitCode: 0,
+      stdout: runSimpleEsmScript(script, env),
+      stderr: '',
+    }),
+  });
   assert.equal(report.status, 'pass');
   assert.match(formatVerifyReportText(report), /^Verify pass\n/);
   const dryCustom = await runUiVerify({ ...trusted, dryRun: true });

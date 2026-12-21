@@ -14,7 +14,7 @@ import { ambientEnv } from '../core/signing-env.js';
 import { dependencyCruiserConfigs, detectPackageManager, isInferredWorkspaceRoots } from '../core/stack-detector.js';
 import { isJsSyntaxFile, typecheckConfigPaths, workspaceDirectories } from '../core/typecheck-config.js';
 import type { CheckSkip, GateFinding, LineRange, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult, TrustStatus } from '../types.js';
-import { isInside, scratchDirectory, withoutReceiptSigningKeys } from './generic.js';
+import { isInside, scratchDirectory, withoutReceiptSigningKeys, type GenericCommandExecutor } from './generic.js';
 import { classifyTestExecution } from './test-evidence.js';
 import { runObservedNodeTestPlan } from './test-budget-node.js';
 import { evaluateOpaqueCommandBudgetBoundary } from './test-plan.js';
@@ -77,8 +77,25 @@ interface CommandOutput {
 
 async function executeFile(
   executable: string, args: readonly string[], cwd: string, env?: NodeJS.ProcessEnv, windowsVerbatimArguments = false,
-  limits?: typeof MISSION_PROCESS_LIMITS,
+  limits?: typeof MISSION_PROCESS_LIMITS, executor?: GenericCommandExecutor,
 ): Promise<CommandOutput> {
+  if (executor !== undefined) {
+    try {
+      const res = await executor(executable, args, {
+        cwd,
+        env: withoutReceiptSigningKeys(env ?? ambientEnv()),
+        timeoutMs: limits?.timeout ?? 0,
+      });
+      const stdout = typeof res.stdout === 'string' ? res.stdout : res.stdout.toString('utf8');
+      const stderr = typeof res.stderr === 'string' ? res.stderr : res.stderr.toString('utf8');
+      if (res.exitCode === null || (res.exitCode === 127 && stderr.startsWith(`spawn ${executable} ENOENT`))) {
+        return { stdout, stderr: '', exitCode: 1, error: stderr || `spawn ${executable} ENOENT` };
+      }
+      return { stdout, stderr, exitCode: res.exitCode };
+    } catch (error) {
+      return { stdout: '', stderr: '', exitCode: 1, error: messageOf(error) };
+    }
+  }
   try {
     const output = await runFile(executable, [...args], {
       cwd, env: withoutReceiptSigningKeys(env ?? ambientEnv()), windowsVerbatimArguments,
@@ -101,15 +118,15 @@ async function executeFile(
 
 function executePackageManager(
   executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv,
-  windowsVerbatimArguments = false, limits?: typeof MISSION_PROCESS_LIMITS,
+  windowsVerbatimArguments = false, limits?: typeof MISSION_PROCESS_LIMITS, executor?: GenericCommandExecutor,
 ) {
-  if (process.platform !== 'win32') return executeFile(executable, args, cwd, env, windowsVerbatimArguments, limits);
+  if (process.platform !== 'win32') return executeFile(executable, args, cwd, env, windowsVerbatimArguments, limits, executor);
   const extensions = (windowsEnvironmentValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(delimiter)
     .filter((extension) => ['.com', '.exe', '.bat', '.cmd'].includes(extension));
   const launcher = (windowsEnvironmentValue(env, 'PATH') ?? '').split(delimiter).filter(Boolean)
     .flatMap((directory) => extensions.map((extension) => resolve(cwd, directory.replace(/^"|"$/g, ''), executable + extension)))
     .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile()) ?? executable;
-  if (!/\.(cmd|bat)$/i.test(launcher)) return executeFile(launcher, args, cwd, env, windowsVerbatimArguments, limits);
+  if (!/\.(cmd|bat)$/i.test(launcher)) return executeFile(launcher, args, cwd, env, windowsVerbatimArguments, limits, executor);
 
   const values = [launcher, ...args];
   if (values.some((value) => /["\r\n\0]/.test(value))) throw new Error('Invalid Windows package manager path or argument.');
@@ -117,7 +134,7 @@ function executePackageManager(
   // Expand quoted values once in cmd.exe, with delayed expansion disabled.
   const command = '"' + names.map((name) => `"%${name}%"`).join(' ') + '"';
   const batchEnv = { ...env, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
-  return executeFile(windowsEnvironmentValue(env, 'ComSpec') ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true, limits);
+  return executeFile(windowsEnvironmentValue(env, 'ComSpec') ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true, limits, executor);
 }
 
 function windowsEnvironmentValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -859,7 +876,10 @@ export async function previewTsJsTestCommand(options: TestRunOptions): Promise<s
 }
 
 export async function runTsJsTest(
-  options: TestRunOptions, environment: NodeJS.ProcessEnv = ambientEnv(), limits?: typeof MISSION_PROCESS_LIMITS,
+  options: TestRunOptions,
+  environment: NodeJS.ProcessEnv = ambientEnv(),
+  limits?: typeof MISSION_PROCESS_LIMITS,
+  executor?: GenericCommandExecutor,
 ): Promise<TestRunResult> {
   const { mode } = options;
   const start = performance.now();
@@ -928,7 +948,7 @@ export async function runTsJsTest(
       const execArgs = tool === 'node-test' && (singleSelected || hasAtMostOneDiscoveredNodeTestFile(root))
         ? ['--test', '--experimental-test-isolation=none', ...resolved.args.slice(1)]
         : resolved.args;
-      const output = await execute(resolved.executable, execArgs, root, env, false, limits);
+      const output = await execute(resolved.executable, execArgs, root, env, false, limits, executor);
       const boundary = plan !== undefined ? await evaluateOpaqueCommandBudgetBoundary(root, plan, command) : undefined;
       const rawStderr = output.error === undefined ? output.stderr : output.error;
       const mergedStderr = boundary?.blockingMessage === undefined
