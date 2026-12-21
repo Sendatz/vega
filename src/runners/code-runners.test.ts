@@ -1,32 +1,21 @@
 import assert from 'node:assert/strict';
-
 import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from 'node:fs/promises';
-
 import { delimiter, dirname, join } from 'node:path';
-
-import { test, type TestContext } from 'node:test';
-
+import { describe, test, type TestContext } from 'node:test';
 import { resolveCacheRoot } from '../core/cache.js';
-
 import { mergePolicyPacks } from '../core/policy-pack.js';
-
 import { applyRatchet, buildBaselineSnapshot } from '../core/ratchet.js';
-
 import type { FindingParserId, GateTool } from '../types.js';
-
 import { previewTestCommand, runGenericCustomChecks, runGenericTest } from './generic.js';
-
 import { runTsJsDepcruise, runTsJsTest, runTsJsTypecheck } from './ts-js.js';
-
 import { fixture, put } from './code-runners.test.fixture.js';
 
+describe('iso-1', { concurrency: 2 }, () => {
 test('Vue typechecking selects a local vue-tsc and extends the app config outside the worktree', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
   await put(root, 'tsconfig.json', JSON.stringify({ files: [] }));
-  await put(root, 'tsconfig.app.json', JSON.stringify({
-    include: ['src/**/*.vue'], compilerOptions: { incremental: true, tsBuildInfoFile: 'local.tsbuildinfo' },
-  }));
+  await put(root, 'tsconfig.app.json', JSON.stringify({ include: ['src/**/*.vue'], compilerOptions: { incremental: true, tsBuildInfoFile: 'local.tsbuildinfo' } }));
   await put(root, 'src/App.vue', '<template>{{ greeting }}</template>');
   await put(root, 'node_modules/vue-tsc/bin/vue-tsc.js', `const { readFileSync } = require('node:fs');
 const { isAbsolute, join, relative } = require('node:path');
@@ -50,9 +39,7 @@ process.exitCode = 1;
   const result = await runTsJsTypecheck({ ...vue, trustStatus: 'trusted' });
   assert.equal(result.tool, 'vue-tsc');
   assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ tool, file, ruleId }) => [tool, file, ruleId]), [
-    ['vue-tsc', 'src/App.vue', 'TS2339'],
-  ]);
+  assert.deepEqual(result.findings.map(({ tool, file, ruleId }) => [tool, file, ruleId]), [['vue-tsc', 'src/App.vue', 'TS2339']]);
   assert.deepEqual(await readdir(options.cachePaths.worktreeDir), []);
   assert.deepEqual((await readdir(root)).sort(), ['node_modules', 'src', 'tsconfig.app.json', 'tsconfig.json']);
 });
@@ -61,21 +48,16 @@ test('typechecks workspace configs with their local compiler and no executable s
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
   const workspaces = ['packages/front', 'packages/back'];
-  await put(root, 'tsconfig.json', JSON.stringify({
-    files: [], references: workspaces.map((path) => ({ path })),
-  }));
+  await put(root, 'tsconfig.json', JSON.stringify({ files: [], references: workspaces.map((path) => ({ path })) }));
   const typescript = await realpath(join(options.svegaRoot, 'node_modules', 'typescript'));
   await put(root, 'node_modules/typescript/bin/tsc', `require(${JSON.stringify(join(typescript, 'bin', 'tsc'))});`);
   for (const workspace of workspaces) {
-    await put(root, `${workspace}/tsconfig.json`, JSON.stringify({ include: ['code/**/*.ts'] }));
+    await put(root, `${workspace}/tsconfig.json`, '{"compilerOptions":{"lib":["es5"],"types":[]},"include":["code/**/*.ts"]}');
     await put(root, `${workspace}/code/index.ts`, 'export const title: string = 123;');
   }
-  const result = await runTsJsTypecheck({
-    ...options, trustStatus: 'trusted', profile: { ...options.profile, workspaceRoots: ['packages/*'] },
-  });
+  const result = await runTsJsTypecheck({ ...options, trustStatus: 'trusted', profile: { ...options.profile, workspaceRoots: ['packages/*'] } });
   assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ file }) => file).sort(), workspaces
-    .map((workspace) => `${workspace}/code/index.ts`).sort());
+  assert.deepEqual(result.findings.map(({ file }) => file).sort(), workspaces.map((w) => `${w}/code/index.ts`).sort());
   assert.ok(result.command.includes(join(root, 'node_modules', 'typescript', 'bin', 'tsc')));
   assert.deepEqual(await readdir(options.cachePaths.worktreeDir), []);
   assert.deepEqual((await readdir(join(root, workspaces[0] ?? ''))).sort(), ['code', 'tsconfig.json']);
@@ -84,20 +66,15 @@ test('typechecks workspace configs with their local compiler and no executable s
 test('dependency-cruiser checks workspace roots and skips repositories without a config', async (context) => {
   const fixtureOptions = await fixture(context);
   const root = fixtureOptions.profile.worktreeRoot;
-  const options = { ...fixtureOptions, trustStatus: 'trusted' as const,
-    profile: { ...fixtureOptions.profile, workspaceRoots: ['packages/*', 'missing'] } };
+  const options = { ...fixtureOptions, trustStatus: 'trusted' as const, profile: { ...fixtureOptions.profile, workspaceRoots: ['packages/*', 'missing'] } };
   assert.equal(await runTsJsDepcruise(options), undefined);
-  await put(root, '.dependency-cruiser.cjs', `module.exports = {
-    forbidden: [{ name: 'no-crossing', severity: 'error', from: { path: 'packages/web' }, to: { path: 'packages/common' } }]
-  };`);
+  await put(root, '.dependency-cruiser.cjs', `module.exports = { forbidden: [{ name: 'no-crossing', severity: 'error', from: { path: 'packages/web' }, to: { path: 'packages/common' } }] };`);
   await put(root, 'packages/common/index.js', 'exports.value = 123;');
   await put(root, 'packages/web/index.js', 'require("../common/index.js");');
   const result = await runTsJsDepcruise(options);
   assert.ok(result);
   assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [
-    ['packages/web/index.js', 'no-crossing'],
-  ]);
+  assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['packages/web/index.js', 'no-crossing']]);
   assert.match(result.command, /packages\/common packages\/web/);
   assert.doesNotMatch(result.command, /missing/);
 });
@@ -105,9 +82,7 @@ test('dependency-cruiser checks workspace roots and skips repositories without a
 test('dependency-cruiser keeps its cache out of the worktree when the config requests a local cache', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
-  await put(root, '.dependency-cruiser.js', `module.exports = {
-    forbidden: [], options: { cache: { folder: '.cruise-cache' } }
-  };`);
+  await put(root, '.dependency-cruiser.js', 'module.exports = { forbidden: [], options: { cache: { folder: ".cruise-cache" } } };');
   await put(root, 'src/index.js', 'exports.value = 123;');
   const result = await runTsJsDepcruise({ ...options, trustStatus: 'trusted' });
   assert.ok(result);
@@ -120,10 +95,7 @@ test('dependency-cruiser accepts structured module reports from a local JavaScri
   const root = options.profile.worktreeRoot;
   await put(root, '.dependency-cruiser.cjs', 'module.exports = {};');
   await put(root, 'node_modules/dependency-cruiser/package.json', '{"exports": {}}');
-  await put(root, 'node_modules/dependency-cruiser/bin/dependency-cruise.mjs', `
-process.stdout.write('{"modules":[{"source":"app.js","dependencies":[{"resolved":"shared.js","rules":[{"name":"layers","severity":"error"}]}]}]}');
-process.exitCode = 1;
-`);
+  await put(root, 'node_modules/dependency-cruiser/bin/dependency-cruise.mjs', `process.stdout.write('{"modules":[{"source":"app.js","dependencies":[{"resolved":"shared.js","rules":[{"name":"layers","severity":"error"}]}]}]}'); process.exitCode = 1;`);
   const result = await runTsJsDepcruise({ ...options, trustStatus: 'trusted' });
   assert.ok(result);
   assert.equal(result.error, undefined);
@@ -135,21 +107,14 @@ test('dependency-cruiser runs a target that only installs the renamed v18 execut
   const root = options.profile.worktreeRoot;
   await put(root, '.dependency-cruiser.cjs', 'module.exports = {};');
   await put(root, 'node_modules/dependency-cruiser/package.json', '{"exports": {}}');
-  await put(root, 'node_modules/dependency-cruiser/bin/dependency-cruiser.mjs', `
-process.stdout.write('{"modules":[{"source":"renamed-app.js","dependencies":[{"resolved":"shared.js","rules":[{"name":"renamed-boundary","severity":"error"}]}]}]}');
-process.exitCode = 1;
-`);
+  await put(root, 'node_modules/dependency-cruiser/bin/dependency-cruiser.mjs', `process.stdout.write('{"modules":[{"source":"renamed-app.js","dependencies":[{"resolved":"shared.js","rules":[{"name":"renamed-boundary","severity":"error"}]}]}]}'); process.exitCode = 1;`);
   const result = await runTsJsDepcruise({ ...options, trustStatus: 'trusted' });
   assert.ok(result);
   assert.equal(result.error, undefined);
   assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['renamed-app.js', 'renamed-boundary']]);
 });
 
-async function selectedCruiser(
-  context: TestContext,
-  parentStems: readonly string[],
-  childStems: readonly string[],
-): Promise<string | undefined> {
+async function selectedCruiser(context: TestContext, parentStems: readonly string[], childStems: readonly string[]) {
   await mkdir(resolveCacheRoot(), { recursive: true });
   const parent = await mkdtemp(join(resolveCacheRoot(), 'svega-cruiser-lookup-'));
   context.after(() => rm(parent, { recursive: true, force: true }));
@@ -157,18 +122,13 @@ async function selectedCruiser(
   await put(root, '.dependency-cruiser.cjs', 'module.exports = {};');
   for (const [directory, owner, stems] of [[parent, 'parent', parentStems], [root, 'child', childStems]] as const) {
     for (const stem of stems) {
-      const report = { modules: [{ source: 'app.js', dependencies: [{
-        resolved: 'shared.js', rules: [{ name: `${owner}:${stem}`, severity: 'error' }],
-      }] }] };
+      const report = { modules: [{ source: 'app.js', dependencies: [{ resolved: 'shared.js', rules: [{ name: `${owner}:${stem}`, severity: 'error' }] }] }] };
       await put(directory, 'node_modules/dependency-cruiser/package.json', '{"exports": {}}');
-      await put(directory, `node_modules/dependency-cruiser/bin/${stem}.mjs`,
-        `process.stdout.write(${JSON.stringify(JSON.stringify(report))}); process.exitCode = 1;`);
+      await put(directory, `node_modules/dependency-cruiser/bin/${stem}.mjs`, `process.stdout.write(${JSON.stringify(JSON.stringify(report))}); process.exitCode = 1;`);
     }
   }
   const options = await fixture(context);
-  const result = await runTsJsDepcruise({
-    ...options, profile: { ...options.profile, worktreeRoot: root }, trustStatus: 'trusted',
-  });
+  const result = await runTsJsDepcruise({ ...options, profile: { ...options.profile, worktreeRoot: root }, trustStatus: 'trusted' });
   assert.equal(result?.error, undefined);
   return result?.findings[0]?.ruleId;
 }
@@ -188,7 +148,9 @@ test('dependency-cruiser prefers the v17 executable when one package has both', 
 test('dependency-cruiser uses an ancestor installation when the target has none', async (context) => {
   assert.equal(await selectedCruiser(context, ['dependency-cruiser'], []), 'parent:dependency-cruiser');
 });
+});
 
+describe('env-1', { concurrency: 1 }, () => {
 test('dispatches tests through the selected package manager with isolated environment directories', async (context) => {
   const options = await fixture(context);
   const { rootDir } = options.cachePaths;
@@ -236,7 +198,9 @@ process.stdout.write(JSON.stringify({ args: process.argv.slice(2), tmp: process.
   assert.equal(scratchPaths.size, 8);
   assert.deepEqual((await readdir(root)).sort(), ['package.json', 'pnpm-lock.yaml']);
 });
+});
 
+describe('iso-2', { concurrency: 2 }, () => {
 test('uses local Vitest or Jest when installed and native Node when no test script is declared', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
@@ -255,20 +219,14 @@ test('uses local Vitest or Jest when installed and native Node when no test scri
     assert.equal(result.tool, tool);
     assert.equal(result.status, 'pass', result.stderr);
     const args: unknown = JSON.parse(result.stdout);
-    assert.deepEqual(args, tool === 'vitest'
-      ? ['run', '--no-cache', join(root, file)]
-      : ['--no-cache', '--runTestsByPath', join(root, file)]);
+    assert.deepEqual(args, tool === 'vitest' ? ['run', '--no-cache', join(root, file)] : ['--no-cache', '--runTestsByPath', join(root, file)]);
   }
 });
 
 test('structured pack checks ratchet one new finding after suppressing baseline debt', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
-  const reports: readonly {
-    parser: FindingParserId;
-    tool: GateTool;
-    report: (files: readonly string[]) => unknown;
-  }[] = [
+  const reports: readonly { parser: FindingParserId; tool: GateTool; report: (files: readonly string[]) => unknown }[] = [
     { parser: 'sarif', tool: 'custom', report: (files) => ({ version: '2.1.0', runs: [{
       results: files.map((uri) => ({ message: { text: 'Debt' }, locations: [{ physicalLocation: { artifactLocation: { uri } } }] })),
     }] }) },
@@ -329,9 +287,7 @@ test('trusted custom checks report nonzero exit status through the selected ratc
 test('trusted custom checks resolve cwd inside the worktree and reject escapes', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
-  await put(root, 'app/report.json', JSON.stringify([{
-    ruleId: 'layer', file: 'app/index.js', line: 1, severity: 'error', message: 'Debt',
-  }]));
+  await put(root, 'app/report.json', JSON.stringify([{ ruleId: 'layer', file: 'app/index.js', line: 1, severity: 'error', message: 'Debt' }]));
   await symlink(dirname(root), join(root, 'escape'), 'dir');
   const marker = join(dirname(root), 'escaped');
   const policy = mergePolicyPacks([], { overlay: { checks: [
@@ -352,15 +308,9 @@ test('custom checks normalize absolute report paths for symlinked worktree roots
   const alias = join(dirname(root), 'worktree-link');
   await symlink(root, alias, 'dir');
   const filePath = join(await realpath(root), 'index.js');
-  await put(root, 'report.json', JSON.stringify([{
-    filePath, messages: [{ ruleId: 'scope', severity: 2, message: 'Debt' }],
-  }]));
-  const policy = mergePolicyPacks([], { overlay: { checks: [{
-    id: 'absolute-paths', command: 'cat report.json', tool: 'eslint', parser: 'eslint-json',
-  }] } });
-  const [result] = await runGenericCustomChecks({
-    ...options, profile: { ...options.profile, worktreeRoot: alias }, policy, trustStatus: 'trusted',
-  });
+  await put(root, 'report.json', JSON.stringify([{ filePath, messages: [{ ruleId: 'scope', severity: 2, message: 'Debt' }] }]));
+  const policy = mergePolicyPacks([], { overlay: { checks: [{ id: 'absolute-paths', command: 'cat report.json', tool: 'eslint', parser: 'eslint-json' }] } });
+  const [result] = await runGenericCustomChecks({ ...options, profile: { ...options.profile, worktreeRoot: alias }, policy, trustStatus: 'trusted' });
   assert.deepEqual(result?.findings.map(({ file }) => file), ['index.js']);
 });
 
@@ -371,9 +321,7 @@ test('trusted generic tests run a custom pack mode and report the shell result',
   } } });
   const spec = policy.tests['migration-check'];
   assert.ok(spec);
-  const result = await runGenericTest({
-    worktreeRoot: options.profile.worktreeRoot, mode: 'migration-check', trustStatus: 'trusted', spec,
-  });
+  const result = await runGenericTest({ worktreeRoot: options.profile.worktreeRoot, mode: 'migration-check', trustStatus: 'trusted', spec });
   assert.equal(result.tool, 'generic-test');
   assert.equal(result.mode, 'migration-check');
   assert.equal(result.status, 'fail');
@@ -385,8 +333,7 @@ test('trusted generic tests run a custom pack mode and report the shell result',
 test('generic tests report process startup errors as results', async (context) => {
   const options = await fixture(context);
   const result = await runGenericTest({
-    worktreeRoot: options.profile.worktreeRoot, mode: 'unit', trustStatus: 'trusted',
-    spec: { command: 'printf "invalid"\0' },
+    worktreeRoot: options.profile.worktreeRoot, mode: 'unit', trustStatus: 'trusted', spec: { command: 'printf "invalid"\0' },
   });
   assert.equal(result.status, 'error');
   assert.equal(result.exitCode, 1);
@@ -430,10 +377,7 @@ test('generic tests require matching dotenv values before spawning the command',
   const requireEnvFile = {
     path: '.env.test', equals: { PLAIN: 'value', EXPORTED: 'double # value', SINGLE: 'single', BACKTICK: 'back # tick' },
   };
-  const testOptions = {
-    worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted',
-    spec: { command: `touch "${marker}"`, requireEnvFile },
-  } as const;
+  const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', spec: { command: `touch "${marker}"`, requireEnvFile } } as const;
   const missing = await runGenericTest(testOptions);
   assert.equal(missing.status, 'error');
   assert.match(missing.stderr, /required env file.*\.env\.test.*missing/i);
@@ -454,7 +398,9 @@ test('generic tests require matching dotenv values before spawning the command',
   assert.equal(match.status, 'pass', match.stderr);
   await assert.rejects(readdir(marker), { code: 'ENOTDIR' });
 });
+});
 
+describe('env-2', { concurrency: 1 }, () => {
 test('generic tests scrub inherited values and merge the mode environment', async (context) => {
   const options = await fixture(context);
   const key = 'SVEGA_TEST_ENV_TO_SCRUB';
@@ -491,33 +437,27 @@ test('test subprocesses strip receipt signing keys from parent and mode environm
     });
   }
   await put(root, 'probe.cjs', `process.stdout.write(JSON.stringify(${JSON.stringify(keys)}.map((key) => key in process.env)));`);
-  const result = await runGenericTest({
-    worktreeRoot: root, mode: 'unit', trustStatus: 'trusted', cacheRoot: options.cachePaths.rootDir,
-    spec: { command: 'node probe.cjs', env: { SVEGA_VERIFIER_SIGNING_KEY: 'mode-fixture' } },
-  });
+  const result = await runGenericTest({ worktreeRoot: root, mode: 'unit', trustStatus: 'trusted', cacheRoot: options.cachePaths.rootDir, spec: { command: 'node probe.cjs', env: { SVEGA_VERIFIER_SIGNING_KEY: 'mode-fixture' } } });
   assert.equal(result.status, 'pass', result.stderr);
   assert.equal(result.stdout, '[false,false,false]');
-  const builtIn = await runTsJsTest({
-    worktreeRoot: root, mode: 'unit', file: 'probe.cjs', cacheRoot: options.cachePaths.rootDir,
-  });
+  const builtIn = await runTsJsTest({ worktreeRoot: root, mode: 'unit', file: 'probe.cjs', cacheRoot: options.cachePaths.rootDir });
   assert.equal(builtIn.status, 'pass', builtIn.stderr);
   assert.match(builtIn.stdout, /\[false,false,false\]/);
 });
+});
 
+describe('iso-3', { concurrency: 2 }, () => {
 test('generic tests use and clean up temporary directories outside the worktree', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
   const cacheRoot = options.cachePaths.rootDir;
-  const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted',
-    spec: {
-      command: 'test -d "$TMPDIR" && test -d "$XDG_CACHE_HOME" && printf "%s\\n" "$TMPDIR" "$XDG_CACHE_HOME"',
-      env: { TMPDIR: root, XDG_CACHE_HOME: root },
-    },
+  const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot,
+    spec: { command: 'test -d "$TMPDIR" && test -d "$XDG_CACHE_HOME" && printf "%s\\n" "$TMPDIR" "$XDG_CACHE_HOME"', env: { TMPDIR: root, XDG_CACHE_HOME: root } },
   } as const;
   const blocked = await runGenericTest({ ...testOptions, cacheRoot: join(root, 'forbidden-cache') });
   assert.equal(blocked.status, 'error');
   assert.match(blocked.stderr, /outside the target worktree/);
-  const result = await runGenericTest({ ...testOptions, cacheRoot });
+  const result = await runGenericTest(testOptions);
   assert.equal(result.status, 'pass', result.stderr);
   const directories = result.stdout.trim().split('\n');
   assert.equal(new Set(directories).size, 2);
@@ -551,17 +491,12 @@ test('macOS read-only mode exempts Docker when it is the only command', { skip: 
   const bin = join(dirname(root), 'bin with spaces');
   await put(bin, 'docker', '#!/bin/sh\ntouch from-docker\n', 0o700);
   const docker = `"${join(bin, 'docker')}" run 'fixture && test'`;
-  const testOptions = {
-    worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot: options.cachePaths.rootDir,
-  } as const;
-  const exempt = await runGenericTest({
-    ...testOptions, spec: { command: docker, readOnlyWorktree: true },
-  });
+  const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot: options.cachePaths.rootDir } as const;
+  const exempt = await runGenericTest({ ...testOptions, spec: { command: docker, readOnlyWorktree: true } });
   assert.equal(exempt.status, 'pass', exempt.stderr);
   assert.deepEqual(await readdir(root), ['from-docker']);
-  const chained = await runGenericTest({
-    ...testOptions, spec: { command: `${docker} && touch denied`, readOnlyWorktree: true },
-  });
+  const chained = await runGenericTest({ ...testOptions, spec: { command: `${docker} && touch denied`, readOnlyWorktree: true } });
   assert.equal(chained.status, 'fail');
   assert.deepEqual(await readdir(root), ['from-docker']);
+});
 });

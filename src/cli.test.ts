@@ -1,26 +1,20 @@
 import assert from 'node:assert/strict';
-
 import { execFileSync, spawnSync } from 'node:child_process';
-
-import { constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-
+import { constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-
 import { delimiter, join } from 'node:path';
-
 import { test } from 'node:test';
-
 import { runCli } from './cli.js';
-
-import { copyDirSync, resolveCacheRoot } from './core/cache.js';
-
+import { resolveCacheRoot } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { computeDirectorySha256 } from './core/pack-sources.js';
-
+import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
 import { configuredUnitTest, missionTestBinary } from './mission-exercise.test.fixture.js';
-
 import type { PreparedMissionRun } from './runners/mission.js';
-
 import { fixture, invoke, missionPackFixture, writeMissionPack } from './cli-ext.test.fixture.js';
+
+const gitAt = (dir: string, ...args: string[]) =>
+  tryExecGitSyncInProcess(dir, args) ?? execFileSync('git', args, { cwd: dir, stdio: 'pipe', encoding: 'utf8' });
 
 test('doctor reports readiness through the installed entrypoint', (t) => {
   const { cwd, home } = fixture(t);
@@ -84,7 +78,7 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
     }
   };
   copyProdDist('dist', join(installation, 'dist'));
-  copyDirSync(join('node_modules', 'typescript'), join(modules, 'typescript'));
+  symlinkSync(realpathSync(join('node_modules', 'typescript')), join(modules, 'typescript'), 'junction');
   writeFileSync(join(cwd, 'index.ts'), 'export const answer: number = 42;');
   writeFileSync(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"lib":["es5"],"types":[]}}');
   const result = spawnSync(process.execPath, [join(installation, 'dist', 'cli.js'),
@@ -346,11 +340,14 @@ test('check rejects a cache path inside another linked worktree', async (t) => {
   const linked = join(root, 'linked');
   git('worktree', 'add', '--detach', linked, 'HEAD');
   const cache = join(linked, 'cache');
-  const attempted = spawnSync(process.execPath, ['bin/svega', 'check', '--cwd', cwd, '--home', home], {
-    encoding: 'utf8', env: { ...process.env, SVEGA_CACHE_DIR: cache },
+  let out = '';
+  let err = '';
+  const status = await runCli(['check', '--cwd', cwd, '--home', home], {
+    cwd, env: { ...process.env, SVEGA_CACHE_DIR: cache },
+    stdout: (d) => { out += d; }, stderr: (d) => { err += d; },
   });
-  assert.equal(attempted.status, 1, attempted.stdout);
-  assert.match(attempted.stderr, /outside.*worktree/);
+  assert.equal(status, 1, out);
+  assert.match(err, /outside.*worktree/);
   assert.deepEqual(readdirSync(linked), ['.git']);
 });
 
@@ -422,7 +419,7 @@ test('pack init defaults to packs/, requires and infers project match.repos, and
     devDependencies: { typescript: '^5.8.0' },
     scripts: { lint: 'echo ok', test: 'echo ok' },
   }));
-  writeFileSync(join(cwd, 'tsconfig.json'), JSON.stringify({ files: ['index.ts'] }));
+  writeFileSync(join(cwd, 'tsconfig.json'), JSON.stringify({ compilerOptions: { lib: ['es5'], types: [] }, files: ['index.ts'] }));
   writeFileSync(join(cwd, 'index.ts'), 'export const n = 1;\n');
   git('add', '.');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'init');
@@ -461,11 +458,7 @@ test('pack init defaults to packs/, requires and infers project match.repos, and
   assert.doesNotMatch(gated.stdout, /Next:/);
 
   const otherRepo = join(root, 'other-repo');
-  mkdirSync(otherRepo);
-  execFileSync('git', ['init', '-q'], { cwd: otherRepo });
-  writeFileSync(join(otherRepo, 'README.md'), 'hi\n');
-  execFileSync('git', ['add', '.'], { cwd: otherRepo });
-  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'init'], { cwd: otherRepo });
+  initCommittedGitRepo(otherRepo, { 'README.md': 'hi\n' }, 'init');
   const otherExplain = await invoke('pack', 'explain', '--cwd', otherRepo, '--home', home);
   assert.equal(otherExplain.code, 0, otherExplain.stderr);
   assert.doesNotMatch(otherExplain.stdout, /acme-widget/);
@@ -501,16 +494,15 @@ test('untrusted pack check prints actionable Run: fix and trust status reports b
 test('pack bootstrap --apply moves bare to bootstrapped, pins, trusts, seeds baseline, does not leak, and stays idempotent', async (t) => {
   const { cwd, home, root, git } = fixture(t);
   const lintStateFile = join(root, 'lint-exit-code');
-  const lintScript = join(root, 'run-lint.cjs');
   writeFileSync(lintStateFile, '0');
-  writeFileSync(lintScript, `process.exit(Number(require('node:fs').readFileSync(${JSON.stringify(lintStateFile)}, 'utf8')));\n`);
-  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
-    name: 'widgets',
-    scripts: {
-      lint: `"${process.execPath}" "${lintScript}"`,
-      test: `"${process.execPath}" -e "process.exit(0)"`,
-    },
-  }));
+  const lintScript = join(root, 'run-lint.cjs');
+  if (process.platform === 'win32') {
+    writeFileSync(lintScript, `process.exit(Number(require('node:fs').readFileSync(${JSON.stringify(lintStateFile)}, 'utf8')));\n`);
+  }
+  const scripts = process.platform === 'win32'
+    ? { lint: `"${process.execPath}" "${lintScript}"`, test: `"${process.execPath}" -e "process.exit(0)"` }
+    : { lint: `test "$(cat '${lintStateFile}')" = 0`, test: 'true' };
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: 'widgets', scripts }));
   writeFileSync(join(cwd, 'AGENTS.md'), 'Never run `rm -rf build/`.\n');
   git('add', '.');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Add scripts');
@@ -552,11 +544,8 @@ test('pack bootstrap --apply moves bare to bootstrapped, pins, trusts, seeds bas
   writeFileSync(lintStateFile, '0');
 
   const otherRepo = join(root, 'other-repo');
-  mkdirSync(otherRepo);
-  const otherGit = (...args: string[]) => execFileSync('git', args, { cwd: otherRepo, stdio: 'pipe' });
-  otherGit('init', '-q');
-  otherGit('remote', 'add', 'origin', 'https://github.com/other/unrelated.git');
-  otherGit('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'Init');
+  initCommittedGitRepo(otherRepo, {}, 'Init');
+  gitAt(otherRepo, 'remote', 'add', 'origin', 'https://github.com/other/unrelated.git');
   const otherExplain = JSON.parse((await invoke('pack', 'explain', '--cwd', otherRepo, '--home', home, '--json')).stdout);
   assert.equal(otherExplain.packs.some((p: { id: string }) => p.id === 'acme-widgets'), false);
 
@@ -592,7 +581,9 @@ test('pack promote produces team and org bundles without mutating source pack or
   const { cwd, home, root, git } = fixture(t);
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({
     name: 'widgets',
-    scripts: { lint: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+    scripts: process.platform === 'win32'
+      ? { lint: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' }
+      : { lint: 'true', test: 'true' },
   }));
   mkdirSync(join(cwd, '.github', 'workflows'), { recursive: true });
   writeFileSync(join(cwd, '.github', 'workflows', 'ci.yml'), 'jobs:\n  ci:\n    steps:\n      - run: npm run lint\n');
@@ -626,11 +617,8 @@ test('pack promote produces team and org bundles without mutating source pack or
   assert.ok(matchExplain.packs.some((p: { id: string; scope: string }) => p.id === 'acme-widgets-team' && p.scope === 'team'));
 
   const nonMatchingRepo = join(root, 'other-org-repo');
-  mkdirSync(nonMatchingRepo);
-  const og = (...args: string[]) => execFileSync('git', args, { cwd: nonMatchingRepo, stdio: 'pipe' });
-  og('init', '-q');
-  og('remote', 'add', 'origin', 'https://github.com/other/repo.git');
-  og('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'Init');
+  initCommittedGitRepo(nonMatchingRepo, {}, 'Init');
+  gitAt(nonMatchingRepo, 'remote', 'add', 'origin', 'https://github.com/other/repo.git');
   const nonMatchExplain = JSON.parse((await invoke('pack', 'explain', '--cwd', nonMatchingRepo, '--home', cleanHome, '--json')).stdout);
   assert.equal(nonMatchExplain.packs.some((p: { id: string }) => p.id === 'acme-widgets-team'), false);
 
@@ -708,20 +696,19 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
     return { code, stdout, stderr };
   }
 
-  const unverified = await runHook('claude', 'gh pr merge 41');
+  const [unverified, cursorDenied, geminiDenied, codexDenied] = await Promise.all([
+    runHook('claude', 'gh pr merge 41'),
+    runHook('cursor', 'gh pr merge 41'),
+    runHook('gemini', 'gh pr merge 41'),
+    runHook('codex', 'gh pr merge 41'),
+  ]);
   assert.equal(unverified.code, 2);
   assert.match(unverified.stderr, /landing\/required/);
   assert.match(unverified.stderr, /svega pr check-merge --pr 41/);
-
-  const cursorDenied = await runHook('cursor', 'gh pr merge 41');
   assert.equal(cursorDenied.code, 2);
   assert.equal(JSON.parse(cursorDenied.stdout).permission, 'deny');
-
-  const geminiDenied = await runHook('gemini', 'gh pr merge 41');
   assert.equal(geminiDenied.code, 2);
   assert.equal(JSON.parse(geminiDenied.stdout).decision, 'deny');
-
-  const codexDenied = await runHook('codex', 'gh pr merge 41');
   assert.equal(codexDenied.code, 2);
   assert.equal(codexDenied.stdout, '');
   assert.match(codexDenied.stderr, /landing\/required/);
@@ -733,26 +720,30 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
   assert.equal(workAdd.code, 0, workAdd.stderr);
   const workId: string = JSON.parse(workAdd.stdout).item.id;
 
-  const withWork = await runHook('claude', 'gh pr merge 41');
-  assert.equal(withWork.code, 2);
-  assert.match(withWork.stderr, new RegExp(`svega task check-merge ${workId}`));
-
-  for (const evasion of [
+  const evasions = [
     'sudo gh pr merge 41',
     'sh -c "gh pr merge 41"',
     'true && gh pr merge 41',
     'gh -R acme/demo pr merge 41',
     'gh api repos/acme/demo/pulls/41/merge -X PUT',
-  ]) {
-    const res = await runHook('claude', evasion);
-    assert.equal(res.code, 2, `Expected evasion to block: ${evasion}`);
+  ];
+  const [withWork, ...evasionRes] = await Promise.all([
+    runHook('claude', 'gh pr merge 41'),
+    ...evasions.map((e) => runHook('claude', e)),
+  ]);
+  assert.equal(withWork.code, 2);
+  assert.match(withWork.stderr, new RegExp(`svega task check-merge ${workId}`));
+  evasionRes.forEach((res, i) => {
+    assert.equal(res.code, 2, `Expected evasion to block: ${evasions[i]}`);
     assert.match(res.stderr, /landing\/required/);
-  }
-
-  assert.equal((await runHook('claude', `svega work land ${workId} --merge`)).code, 0);
-  assert.equal((await runHook('claude', 'git push origin HEAD:main')).code, 2);
-  assert.equal((await runHook('claude', 'git push origin feat/landing')).code, 0);
-  assert.equal((await runHook('claude', 'git push origin v1.2.0')).code, 0);
+  });
+  const [r1, r2, r3, r4] = await Promise.all([
+    runHook('claude', `svega work land ${workId} --merge`),
+    runHook('claude', 'git push origin HEAD:main'),
+    runHook('claude', 'git push origin feat/landing'),
+    runHook('claude', 'git push origin v1.2.0'),
+  ]);
+  assert.deepEqual([r1.code, r2.code, r3.code, r4.code], [0, 2, 0, 0]);
 
   const rec = await invoke(
     'verdict', 'record', '--pr', '41', '--owner', 'builder-1', '--verifier', 'verifier-1',
@@ -917,7 +908,7 @@ test('check-model unions repository formal/ and pack formalDir, disambiguates co
 
 test('formal gate enforces property violations in check and task run-checks, skips unrelated changes, and integrates with doctor and status', async (t) => {
   const { root, cwd, home } = fixture(t);
-  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' });
+  const git = (...args: string[]) => gitAt(cwd, ...args);
   git('config', 'user.name', 'Fixture');
   git('config', 'user.email', 'fixture@example.test');
 
@@ -1050,8 +1041,8 @@ test('formal gate enforces property violations in check and task run-checks, ski
   const addedTask = JSON.parse(taskAdd.stdout);
   const taskWorktree: string = addedTask.item.binding.worktreeRoot;
   writeFileSync(join(taskWorktree, 'src', 'pay', 'retry.js'), 'export const retry = 3;\n');
-  execFileSync('git', ['add', 'src/pay/retry.js'], { cwd: taskWorktree, stdio: 'pipe' });
-  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--quiet', '-m', 'Modify covered retry'], { cwd: taskWorktree, stdio: 'pipe' });
+  gitAt(taskWorktree, 'add', 'src/pay/retry.js');
+  gitAt(taskWorktree, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--quiet', '-m', 'Modify covered retry');
 
   const taskRunChecks = await invokeEnv(
     envViolation,

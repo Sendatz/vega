@@ -1,45 +1,32 @@
 import { missionTestBinary } from './mission-exercise.test.fixture.js';
-
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-
 import assert from 'node:assert/strict';
-
 import { execFileSync, spawn } from 'node:child_process';
-
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-
 import { tmpdir } from 'node:os';
-
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
-
-import test from 'node:test';
-
+import test, { describe } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-
 import { fileURLToPath } from 'node:url';
-
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { acquireLock, releaseLock } from './core/lock.js';
-
 import { economicsSamplesPath } from './core/economics-store.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 
 function giveTargetsModels(repo: string, escalation?: { afterFailures: number; target: string }) {
   writeFileSync(join(dirname(repo), 'home', '.config', 'svega', 'agents.json'), JSON.stringify({
-    version: 1,
+    version: 1, strategy: { kind: 'fixed', target: 'strong' }, ...(escalation === undefined ? {} : { escalation }),
     targets: [
       { id: 'cheap', harness: 'claude', costTier: 'low', model: 'vendor-small' },
       { id: 'strong', harness: 'claude', costTier: 'high', model: 'vendor-large' },
     ],
-    strategy: { kind: 'fixed', target: 'strong' },
-    ...(escalation === undefined ? {} : { escalation }),
   }));
 }
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  return (tryExecGitSyncInProcess(cwd, args) ?? execFileSync('git', args, { cwd, encoding: 'utf8' })).trim();
 }
 
 let sharedExitOneShim: string | undefined;
@@ -47,22 +34,16 @@ let sharedExitOneShim: string | undefined;
 function getSharedExitOneShim(): string {
   if (sharedExitOneShim !== undefined) return sharedExitOneShim;
   const dir = mkdtempSync(join(tmpdir(), 'svega-econ-shims-'));
-  process.once('exit', () => {
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
-  });
+  process.once('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
   const shim = join(dir, 'exit-1.sh');
   writeFileSync(shim, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  sharedExitOneShim = shim;
-  return shim;
+  return (sharedExitOneShim = shim);
 }
 
 function linkExitOneShim(targetPath: string): void {
   rmSync(targetPath, { force: true });
-  if (process.platform !== 'win32') {
-    symlinkSync(getSharedExitOneShim(), targetPath);
-  } else {
-    writeFileSync(targetPath, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  }
+  if (process.platform !== 'win32') symlinkSync(getSharedExitOneShim(), targetPath);
+  else writeFileSync(targetPath, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 }
 
 function setupRepo(t: test.TestContext) {
@@ -74,37 +55,26 @@ function setupRepo(t: test.TestContext) {
   const configDir = join(home, '.config', 'svega');
   for (const dir of [repo, bin, configDir]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(configDir, 'agents.json'), JSON.stringify({
-    version: 1,
-    targets: [
-      { id: 'cheap', harness: 'claude', costTier: 'low' },
-      { id: 'strong', harness: 'codex', costTier: 'high' },
-    ],
-    strategy: { kind: 'fixed', target: 'strong' },
+    version: 1, strategy: { kind: 'fixed', target: 'strong' },
+    targets: [{ id: 'cheap', harness: 'claude', costTier: 'low' }, { id: 'strong', harness: 'codex', costTier: 'high' }],
   }));
   initCommittedGitRepo(repo, { 'search.js': 'export const limit = 1;\n' }, 'init');
   linkExitOneShim(join(bin, 'gh'));
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    HOME: home,
-    XDG_CONFIG_HOME: join(home, '.config'),
-    XDG_CACHE_HOME: join(home, '.cache'),
-    SVEGA_CACHE_DIR: join(root, 'cache'),
+    ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'), SVEGA_CACHE_DIR: join(root, 'cache'),
     PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
   };
-  const run = async (...args: string[]) => runCliInProcess(
-    ['--cwd', repo, '--home', home, ...args],
-    { cwd: repo, env, timeoutMs: 60_000 },
-  );
+  const run = async (...args: string[]) => runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 60_000 });
   const succeed = async (...args: string[]) => {
-    const result = await run(...args);
-    assert.equal(result.status, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
-    return result.stdout;
+    const r = await run(...args);
+    assert.equal(r.status, 0, `${args.join(' ')}\n${r.stdout}\n${r.stderr}`);
+    return r.stdout;
   };
   const start = (...args: string[]) => new Promise<{ status: number | null; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [cli, '--cwd', repo, '--home', home, ...args], {
       cwd: repo,
       env: { ...env, NODE_COMPILE_CACHE: join(resolveCacheRoot(), 'v8-compile-cache') },
-      timeout: 60_000,
     });
     let stderr = '';
     child.stdout.resume();
@@ -112,15 +82,12 @@ function setupRepo(t: test.TestContext) {
     child.on('error', reject);
     child.on('close', (status) => resolve({ status, stderr }));
   });
-  const stored = () => {
-    const directory = join(root, 'cache', 'economics');
-    if (!existsSync(directory)) return [];
-    return readdirSync(directory).flatMap((file) => readFileSync(join(directory, file), 'utf8').trim().split('\n'))
-      .map((line) => JSON.parse(line));
-  };
+  const stored = () => !existsSync(join(root, 'cache', 'economics')) ? []
+    : readdirSync(join(root, 'cache', 'economics')).flatMap((f) => readFileSync(join(root, 'cache', 'economics', f), 'utf8').trim().split('\n')).map((l) => JSON.parse(l));
   return { repo, bin, env, run, start, succeed, stored };
 }
 
+describe('cli economics', { concurrency: 2 }, () => {
 test('concurrent job-run finish processes record the builder target once', async (t) => {
   const { repo, env, start, succeed, stored } = setupRepo(t);
   const run = JSON.parse(await succeed('job-run', 'prepare', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--json'));
@@ -136,7 +103,7 @@ test('concurrent job-run finish processes record the builder target once', async
   let pending;
   try {
     pending = Promise.all([finish(), finish()]);
-    await delay(600);
+    await delay(180);
     assert.deepEqual(stored(), []);
   } finally {
     await releaseLock(lock);
@@ -157,7 +124,7 @@ test('job-run finish appends the sample once when the economics lock outlasts th
   const repoId = basename(dirname(resolveRepoStateDir(commonDir, env)));
   const lock = await acquireLock(join(env.SVEGA_CACHE_DIR ?? '', 'locks'), `economics-${repoId}`);
   t.after(() => releaseLock(lock));
-  const speedUp = 100;
+  const speedUp = 300;
   const fastClock = `const now = Date.now, start = now(); Date.now = () => start + (now() - start) * ${speedUp};`;
   env.NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(fastClock)}`;
   const finish = async () => {
@@ -193,7 +160,7 @@ test('agents economics counts one run when concurrent job-run finish calls both 
     import { readdirSync, writeFileSync } from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
     import { setTimeout as delay } from 'node:timers/promises';
-    const now = Date.now, start = now(); Date.now = () => start + (now() - start) * 100;
+    const now = Date.now, start = now(); Date.now = () => start + (now() - start) * 300;
     const read = fs.readFile;
     let waited = false;
     fs.readFile = async (path, ...rest) => {
@@ -276,4 +243,5 @@ test('headless job-run keeps each attempt and its own target model across a retr
   assert.equal(result.status, 1, result.stderr);
   assert.deepEqual(stored().map(({ attempt, passed, targetId, model }) => [attempt, passed, targetId, model]),
     [[1, false, 'cheap', 'vendor-small'], [2, false, 'strong', 'vendor-large']]);
+});
 });
