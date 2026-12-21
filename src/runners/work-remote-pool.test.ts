@@ -71,7 +71,7 @@ function branchesFrom(args: readonly string[]): string[] {
 }
 
 test('queries 151 items in stable groups with at most two requests in flight', async (context) => {
-  context.mock.timers.enable({ apis: ['setTimeout'] });
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const items = Array.from({ length: 151 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   let active = 0;
   let maximum = 0;
@@ -132,7 +132,7 @@ test('holds when the clock becomes nonfinite after a response', async (context) 
 });
 
 test('times out a stalled request and rejects a response arriving exactly at the deadline', async (context) => {
-  context.mock.timers.enable({ apis: ['setTimeout'] });
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   let markCallStarted: () => void = () => {};
   const callStarted = new Promise<void>((resolve) => { markCallStarted = resolve; });
   const stalled: WorkExecutor = async (_command, args) => args[0] === 'repo'
@@ -192,7 +192,7 @@ test('rejects backwards clock readings', async (context) => {
 });
 
 test('stops issuing groups when the shared deadline expires in flight', async (context) => {
-  context.mock.timers.enable({ apis: ['setTimeout'] });
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const items = Array.from({ length: 61 }, (_, index) => item(`id-${index}`, `feature/${index}`));
   let groupCalls = 0;
   let markGroupStarted: () => void = () => {};

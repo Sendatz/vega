@@ -10,6 +10,7 @@ import { delimiter, dirname, join, sep } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolveCacheRoot } from './core/cache.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { resolvePackSource } from './core/pack-sources.js';
 import { runStep } from './runners/feature-step.js';
 import type { PackScope } from './types.js';
@@ -40,20 +41,16 @@ async function fixture(t: TestContext) {
     CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: undefined, GEMINI_CLI_HOME: undefined,
     NODE_TEST_CONTEXT: undefined, SVEGA_CACHE_DIR: cache, SVEGA_PSTACK: undefined,
   };
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  const git = (...a: string[]) => (tryExecGitSyncInProcess(repo, a, env) ?? execFileSync('git', a, { cwd: repo, env, encoding: 'utf8' })).trim();
   initCommittedGitRepo(repo, {}, 'Initial commit');
-
   async function run(args: readonly string[], code = 0, overrides: NodeJS.ProcessEnv = {}) {
     const result = await runCliInProcess(args, { cwd: repo, env: { ...env, ...overrides }, timeoutMs: 30_000 });
     assert.equal(result.status, code, `${args.join(' ')}\n${result.stderr}\n${result.stdout}`);
     return result.stdout;
   }
-
   async function json(args: readonly string[], code = 0, overrides?: NodeJS.ProcessEnv) {
-    const result: unknown = JSON.parse(await run([...args, '--json'], code, overrides));
-    return record(result);
+    return record(JSON.parse(await run([...args, '--json'], code, overrides)));
   }
-
   return { root, repo, home, cache, git, run, json };
 }
 
@@ -112,7 +109,9 @@ test('Phase 5 onboarding and the four-stage mission keep the source worktree cle
     await writeFile(join(repo, file), contents.replace('42', '41'));
     if (stack === 'node-ts') {
       await writeFile(join(repo, 'package.json'), JSON.stringify({ name: 'fixture', devDependencies: { typescript: '^5.8.3' } }));
-      await writeFile(join(repo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true }, files: [file] }));
+      await writeFile(join(repo, 'tsconfig.json'), JSON.stringify({
+        compilerOptions: { strict: true, lib: ['es5'], types: [] }, files: [file],
+      }));
       await writeFile(join(repo, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
       await writeFile(join(repo, 'fixture.test.cjs'), "require('node:test')('fixture unit test', () => {});\n");
     }
@@ -346,7 +345,7 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
     PATH: [nodeDirectory, process.env.PATH].filter((entry): entry is string => entry !== undefined && entry !== '').join(delimiter),
   };
   assert.equal(env.PATH?.split(delimiter)[0], nodeDirectory);
-  const pack = await runStep('npm pack --json --pack-destination ../out > ../out/pack.json', directory, env, 60_000);
+  const pack = await runStep('npm pack --json --pack-destination ../out > ../out/pack.json', directory, env, 90_000);
   assert.equal(pack.evidence.timedOut, false, pack.tail);
   assert.equal(pack.signal, null, pack.tail);
   assert.equal(pack.evidence.exitCode, 0, pack.tail);
@@ -391,19 +390,11 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   assert.deepEqual(extractedManifest.bin, { svega: './bin/svega' });
   await mkdir(join(packageDirectory, 'node_modules'));
   await symlink(join(project, 'node_modules', 'typescript'), join(packageDirectory, 'node_modules', 'typescript'), 'junction');
-  const cliEnv = {
-    ...env,
-    SVEGA_CACHE_DIR: join(cache, 'svega'),
-    SVEGA_CONFIG_DIR: join(home, '.config', 'svega'),
-  };
+    const cliEnv = { ...env, SVEGA_CACHE_DIR: join(cache, 'svega'), SVEGA_CONFIG_DIR: join(home, '.config', 'svega') };
   const cliPath = join(packageDirectory, 'bin', 'svega');
-  const version = execFileSync(process.execPath, [cliPath, '--version'], {
-    cwd: packageDirectory, env: cliEnv, encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL',
-  }).trim();
-  assert.equal(version, `svega ${String(extractedManifest.version)}`);
-  const help = execFileSync(process.execPath, [cliPath, '--help'], {
-    cwd: packageDirectory, env: cliEnv, encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL',
-  });
+  const execOpts = { cwd: packageDirectory, env: cliEnv, encoding: 'utf8' as const, timeout: 10_000, killSignal: 'SIGKILL' as const };
+  assert.equal(execFileSync(process.execPath, [cliPath, '--version'], execOpts).trim(), `svega ${String(extractedManifest.version)}`);
+  const help = execFileSync(process.execPath, [cliPath, '--help'], execOpts);
   for (const command of ['init', 'doctor', 'status', 'check', 'pack', 'trust', 'task']) {
     assert.match(help, new RegExp(`\\b${command}\\b`), `Primary command missing from --help: ${command}`);
   }

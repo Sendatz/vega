@@ -17,7 +17,7 @@
   "ratchetCeilings": {
     "maxLegacyUnits": 82,
     "maxTotalLegacyCases": 462,
-    "maxTotalLegacySourceBytes": 747676
+    "maxTotalLegacySourceBytes": 742795
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -332,11 +332,11 @@
     "src/core/repro-node-mode.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 3672,
+        "sourceBytes": 3412,
         "moduleBytes": 8388608,
         "fsOps": 1024,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 62
+        "spawnAttempts": 50
       }
     },
     "src/inverted-pyramid.test.ts": {
@@ -355,10 +355,10 @@
       "limits": {
         "cases": 9,
         "sourceBytes": 22263,
-        "fsOps": 46080,
-        "fixtureBytes": 63963136,
-        "spawnAttempts": 52,
-        "realTimerRequests": 18,
+        "fsOps": 16384,
+        "fixtureBytes": 36700160,
+        "spawnAttempts": 18,
+        "realTimerRequests": 6,
         "requestedDelayMs": 104840
       }
     },
@@ -626,10 +626,10 @@
     "src/runners/fold-spec-loads.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 15145,
+        "sourceBytes": 13352,
         "fsOps": 2048,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 23
+        "spawnAttempts": 20
       }
     },
     "src/runners/formal-concurrency.test.ts": {
@@ -647,10 +647,10 @@
     "src/runners/generic-entry-evidence.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 3390,
+        "sourceBytes": 3345,
         "fsOps": 16384,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 58
+        "spawnAttempts": 48
       }
     },
     "src/runners/local-commit.test.ts": {
@@ -665,10 +665,10 @@
     "src/runners/node-reports.test.ts": {
       "limits": {
         "cases": 7,
-        "sourceBytes": 11743,
+        "sourceBytes": 10144,
         "fsOps": 1536,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 63
+        "spawnAttempts": 54
       }
     },
     "src/runners/post-merge-recheck.test.ts": {
@@ -795,10 +795,10 @@
     "src/runners/test-evidence.test.ts": {
       "limits": {
         "cases": 20,
-        "sourceBytes": 19009,
+        "sourceBytes": 17825,
         "fsOps": 24576,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 200
+        "spawnAttempts": 180
       }
     },
     "src/runners/ts-js-env.test.ts": {
