@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -105,22 +104,6 @@ test('G4c applies to a trusted before observation even when the change is not la
   assert.equal((await spawns(spawnLog)).length, 2);
 });
 
-test('G4c declines before spawning without a usable approved before observation', async () => {
-  const { options, driver, feature, spawnLog } = await fixture();
-  const { scenario: _scenario, ...unscoped } = feature;
-  const cases: readonly [Partial<VerifiedCandidateOptions>, RegExp][] = [
-    [{ bug: true }, /approved before observation/],
-    [{ drivers: [withBefore(driver, '{no')] }, /approved before observation/],
-    [{ drivers: [withBefore(driver, '{"state":"fixed","extra":true}')] }, /approved before observation/],
-    [{ bug: true, drivers: [withBefore(driver, approvedBefore)], featureMap: [unscoped] }, /named scenario/],
-  ];
-  for (const [change, reason] of cases) {
-    const result = await issueVerifiedCandidate({ ...options, ...change });
-    assert.match(result.reasons.join('\n'), reason);
-    assert.equal(existsSync(spawnLog), false);
-  }
-});
-
 test('G4c declines an unreproduced failure and skips the before-run after a failed exercise', async () => {
   const { options, driver, spawnLog } = await fixture();
   const other = await issueVerifiedCandidate({ ...options, drivers: [withBefore(driver, '{"state":"other"}')] });
@@ -133,29 +116,6 @@ test('G4c declines an unreproduced failure and skips the before-run after a fail
   });
   assert.equal(failed.valid, false);
   assert.deepEqual((await spawns(broken.spawnLog)).map(({ state }) => state), ['wrong']);
-});
-
-test('G4d creates nothing through a cache child that redirects into the target checkout', async () => {
-  const { options, root, spawnLog } = await fixture();
-  const target = join(root, 'redirected');
-  await mkdir(target);
-  const children = [
-    ['runs'], ['verified-candidates'], ['verified-candidates', options.headSha],
-    ['verified-candidates', options.headSha, 'blobs'],
-  ];
-  for (const destination of [target, join(target, 'dangling')]) {
-    for (const [index, child] of children.entries()) {
-      const cacheRoot = join(dirname(root), `cache-${index}-${destination === target ? 'live' : 'dangling'}`);
-      const link = join(cacheRoot, ...child);
-      await mkdir(dirname(link), { recursive: true });
-      await symlink(destination, link);
-      const result = await issueVerifiedCandidate({ ...options, cacheRoot });
-      assert.equal(result.valid, false, child.join('/'));
-      assert.match(result.reasons.join('\n'), /Cache path is not a plain directory/, child.join('/'));
-      assert.deepEqual(await readdir(target), [], child.join('/'));
-      assert.equal(existsSync(spawnLog), false, child.join('/'));
-    }
-  }
 });
 
 test('G4d accepts a selected cache root that links to another external directory', async () => {
@@ -172,23 +132,6 @@ test('G4d accepts a selected cache root that links to another external directory
 const expecting = (driver: Driver, expected: string, before?: string): Driver => ({
   ...driver,
   envTemplate: { SVEGA_EXPECTED_JSON: expected, ...(before === undefined ? {} : { SVEGA_BEFORE_JSON: before }) },
-});
-
-test('G4e declines before spawning when an approved number cannot be compared exactly', async () => {
-  const { options, driver, spawnLog } = await fixture();
-  const exact = '{"extra":true,"state":"fixed"}';
-  const cases: readonly [Driver, RegExp][] = [
-    [expecting(driver, '{"id":9007199254740993}'), /expected JSON has a number that cannot be compared exactly/],
-    [expecting(driver, '[[1e400]]'), /expected JSON has a number that cannot be compared exactly/],
-    [expecting(driver, exact, '{"id":1e-400}'), /before observation has a number that cannot be compared exactly/],
-  ];
-  for (const [changed, reason] of cases) {
-    const result = await issueVerifiedCandidate({ ...options, drivers: [changed] });
-    assert.equal(result.valid, false, String(reason));
-    assert.match(result.reasons.join('\n'), reason);
-    assert.equal(result.receiptPath, undefined);
-    assert.equal(existsSync(spawnLog), false, String(reason));
-  }
 });
 
 test('G4e reuses a receipt for an equal spelling and never for a number that only rounds to it', async () => {

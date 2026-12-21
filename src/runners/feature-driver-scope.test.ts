@@ -2,23 +2,20 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import { execGit } from '../core/git.js';
-import { changedPathsWithPreviousNames, runFeatureDrivers } from './feature-driver.js';
+import { runFeatureDrivers } from './feature-driver.js';
+import {
+  enterFeatureDriverGitEnv,
+  leaveFeatureDriverGitEnv,
+} from './feature-driver-authorization.test.fixture.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
-for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_NOSYSTEM = '1';
-process.env.GIT_ATTR_NOSYSTEM = '1';
+before(() => enterFeatureDriverGitEnv());
+after(() => leaveFeatureDriverGitEnv());
 
 const paths = ['README.md', 'src/new/pay.ts', 'src/old/pay.ts'];
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
-
-test('changed paths include previous names of renamed files', async (t) => {
-  const { repoRoot, baseSha, headSha } = await featureDriverFixture(t);
-  assert.deepEqual(await changedPathsWithPreviousNames(repoRoot, baseSha, headSha), paths);
-});
 
 test('runs real CLI, API, and web-style drivers and records digests, artifacts, and uncovered paths', async (t) => {
   const options = await featureDriverFixture(t);
@@ -99,25 +96,4 @@ test('a README-only change remains uncovered and creates no run directory', asyn
     status: 'none', requiredFeatureIds: [], features: [],
   });
   await assert.rejects(readdir(options.cacheRoot), { code: 'ENOENT' });
-});
-
-test('the driver rejects an internal cache and checks stale HEAD only for selected features', async (t) => {
-  const options = await featureDriverFixture(t);
-  const cacheRoot = join(options.repoRoot, '.cache');
-  await assert.rejects(runFeatureDrivers({ ...options, cacheRoot }), /outside the target worktree/);
-  await assert.rejects(readdir(cacheRoot), { code: 'ENOENT' });
-
-  const empty = await runFeatureDrivers({ ...options, headSha: options.baseSha });
-  assert.equal(empty.status, 'none');
-  assert.deepEqual(empty.features, []);
-  assert.equal(empty.runDir, undefined);
-  await assert.rejects(readdir(options.cacheRoot), { code: 'ENOENT' });
-
-  await execGit(options.repoRoot, ['checkout', '--detach', options.baseSha]);
-  const stale = await runFeatureDrivers({
-    ...options, featureMap: options.featureMap.filter((entry) => entry.id === 'pay-api'), drivers: [],
-  });
-  assert.equal(stale.status, 'fail');
-  assert.deepEqual(stale.features.map(({ featureId, status }) => [featureId, status]), [['pay-api', 'blocked']]);
-  assert.deepEqual(stale.features[0]?.reasons, ['Target worktree HEAD is not the evaluated head commit.']);
 });

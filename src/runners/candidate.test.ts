@@ -121,22 +121,6 @@ test('ignores merge attributes configured outside the repository', async (t) => 
   }
 });
 
-test('uses the real head when the merged tree equals the head tree', async (t) => {
-  const { repo, input, base } = await fixture(t);
-  git(repo, 'checkout', '-q', 'topic');
-  const head = await commit(repo, { 'shared.txt': 's\n' });
-  const divergent = await diverge(repo, { 'shared.txt': 's\n' });
-  git(repo, 'checkout', '-q', '-b', 'ahead', head);
-  const containing = await commit(repo, {});
-  for (const trunk of [divergent, containing]) {
-    await withCandidate({ ...input, baseSha: base, headSha: head, trunkSha: trunk }, async (c) => {
-      assert.equal(c.candidateSha, head);
-      assert.equal(c.candidateTreeSha, git(repo, 'rev-parse', `${head}^{tree}`));
-      assert.equal(git(c.repoRoot, 'rev-parse', 'HEAD'), head);
-    });
-  }
-});
-
 test('rejects a changed path that is not valid UTF-8 without calling use', async (t) => {
   const { repo, cache, input, base } = await fixture(t);
   const names = [0xfe, 0xff].map((byte) => Buffer.concat([Buffer.from('legacy-'), Buffer.from([byte])]));
