@@ -17,7 +17,7 @@
   "ratchetCeilings": {
     "maxLegacyUnits": 82,
     "maxTotalLegacyCases": 462,
-    "maxTotalLegacySourceBytes": 741230
+    "maxTotalLegacySourceBytes": 741061
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -121,12 +121,12 @@
     "src/cli-economics.test.ts": {
       "limits": {
         "cases": 6,
-        "sourceBytes": 12926,
-        "fsOps": 6144,
+        "sourceBytes": 12910,
+        "fsOps": 3072,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 48,
-        "realTimerRequests": 112,
-        "requestedDelayMs": 6000
+        "spawnAttempts": 24,
+        "realTimerRequests": 16,
+        "requestedDelayMs": 1000
       }
     },
     "src/cli-feature-check-command.test.ts": {
@@ -255,13 +255,13 @@
     "src/cli.test.ts": {
       "limits": {
         "cases": 24,
-        "sourceBytes": 57886,
-        "fsOps": 20480,
-        "fixtureBytes": 41943040,
+        "sourceBytes": 57770,
+        "fsOps": 17500,
+        "fixtureBytes": 8388608,
         "networkAttempts": 16,
-        "spawnAttempts": 165,
-        "realTimerRequests": 80,
-        "requestedDelayMs": 900000
+        "spawnAttempts": 76,
+        "realTimerRequests": 52,
+        "requestedDelayMs": 550000
       }
     },
     "src/core/doctor-runtime.test.ts": {
@@ -411,10 +411,10 @@
     "src/runners/code-runners.test.ts": {
       "limits": {
         "cases": 26,
-        "sourceBytes": 28683,
+        "sourceBytes": 28675,
         "fixtureBytes": 2097152,
         "fsOps": 2048,
-        "spawnAttempts": 48
+        "spawnAttempts": 45
       }
     },
     "src/runners/direct-node-launch.test.ts": {
@@ -614,13 +614,13 @@
     "src/runners/feature-step.test.ts": {
       "limits": {
         "cases": 14,
-        "sourceBytes": 13035,
+        "sourceBytes": 13006,
         "blockingWaits": 4,
         "fsOps": 1024,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 95,
-        "realTimerRequests": 268,
-        "requestedDelayMs": 386879
+        "spawnAttempts": 76,
+        "realTimerRequests": 135,
+        "requestedDelayMs": 240000
       }
     },
     "src/runners/fold-spec-loads.test.ts": {

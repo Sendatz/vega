@@ -13,6 +13,7 @@ import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-pr
 const phase5File = 'dist/phase5-mutants.test.js';
 const unsplitFiles = new Set([
   phase5File,
+  'dist/cli-economics.test.js',
   'dist/cli-task-observation-pool.test.js',
   'dist/cli-landing-base.test.js',
   'dist/cli-landing-carry.test.js',
@@ -23,13 +24,11 @@ const unsplitFiles = new Set([
 ]);
 
 const seedWeightsMs = {
-  'dist/phase5-mutants.test.js': 18500,
-  'dist/cli.test.js': 4500,
+  'dist/phase5-mutants.test.js': 12500,
   'dist/runners/test-evidence.test.js': 4200,
-  'dist/runners/feature-step.test.js': 3450,
-  'dist/cli-economics.test.js': 2650,
+  'dist/cli.test.js': 3400,
+  'dist/runners/feature-step.test.js': 2500,
   'dist/runners/feature-driver-lifetime.test.js': 2400,
-  'dist/runners/code-runners.test.js': 1900,
   'dist/run-tests.test.js': 1900,
   'dist/runners/fold-spec-loads.test.js': 1800,
   'dist/self-gate.test.js': 1650,
@@ -39,6 +38,8 @@ const seedWeightsMs = {
   'dist/cli-mission-schedule.test.js': 1410,
   'dist/adapters/adapters.test.js': 1400,
   'dist/ci-approval-gate.test.js': 1300,
+  'dist/runners/code-runners.test.js': 1200,
+  'dist/cli-economics.test.js': 1200,
   'dist/runners/feature-driver-baseline-proof.test.js': 1120,
   'dist/runners/feature-driver-isolation.test.js': 1120,
   'dist/runners/node-reports.test.js': 1100,
@@ -178,8 +179,8 @@ function splitPhase5Items(file, totalWeight) {
     for (let idx = 0; idx < n; idx++) {
       if (idx !== packIdx) otherIndices.push(idx);
     }
-    const packWeight = Math.max(14000, Math.round(totalWeight * 0.88));
-    const restWeight = Math.max(1800, totalWeight - packWeight);
+    const packWeight = Math.max(9800, Math.round(totalWeight * 0.82));
+    const restWeight = Math.max(1500, totalWeight - packWeight);
     return [
       { file, weight: packWeight, spec: [n, [packIdx]] },
       { file, weight: restWeight, spec: [n, otherIndices] },
@@ -202,8 +203,8 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
       }
     }
     let parts = 1;
-    if (workerCap >= 8 && weight >= 4000) {
-      const cap = file === 'dist/cli.test.js' ? 4 : 2;
+    if (workerCap >= 4 && weight >= 3000) {
+      const cap = workerCap >= 8 && file === 'dist/cli.test.js' ? 4 : 2;
       const maxParts = Math.min(countShardeableTopLevelTests(file), cap, workerCap);
       if (maxParts > 1) parts = maxParts;
     }
