@@ -463,7 +463,7 @@ async function inspectSource(input: CandidateInput): Promise<Source> {
     if (canFastVerify && tryReadLooseCommitInfo(fastMeta.objectsChain, sha, expectedLen) !== undefined) continue;
     if (canFastRejectNonCommit) {
       const raw = tryInflateLooseObject(fastMeta.objectsChain, sha, expectedLen);
-      if (raw === undefined || (raw.subarray(0, 7).toString('latin1') !== 'commit ' && raw.subarray(0, 4).toString('latin1') !== 'tag ')) {
+      if (raw === undefined || raw.subarray(0, 7).toString('latin1') !== 'commit ') {
         throw new Error(`Not a commit in the target repository: ${sha}`);
       }
     }
@@ -627,6 +627,34 @@ function parseLooseTreeEntries(
   return entries;
 }
 
+function parseLooseTreeRawEntries(
+  objectsDirs: readonly string[],
+  treeOid: string,
+  expectedLen = 40,
+): Map<string, { readonly nameBytes: Buffer; readonly mode: string; readonly oid: string }> | undefined {
+  const oidByteLen = expectedLen === 64 ? 32 : 20;
+  const raw = tryInflateLooseObject(objectsDirs, treeOid, expectedLen);
+  if (raw === undefined) return undefined;
+  const nul = raw.indexOf(0);
+  if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return undefined;
+  const entries = new Map<string, { readonly nameBytes: Buffer; readonly mode: string; readonly oid: string }>();
+  let offset = nul + 1;
+  while (offset < raw.length) {
+    const sp = raw.indexOf(0x20, offset);
+    if (sp < 0) return undefined;
+    const entryNul = raw.indexOf(0x00, sp + 1);
+    if (entryNul < 0 || entryNul + 1 + oidByteLen > raw.length) return undefined;
+    const mode = raw.subarray(offset, sp).toString('latin1');
+    if (mode === '160000') return undefined;
+    const nameBytes = Buffer.from(raw.subarray(sp + 1, entryNul));
+    const key = nameBytes.toString('latin1');
+    const oid = raw.subarray(entryNul + 1, entryNul + 1 + oidByteLen).toString('hex');
+    entries.set(key, { nameBytes, mode: mode === '040000' ? '40000' : mode, oid });
+    offset = entryNul + 1 + oidByteLen;
+  }
+  return entries;
+}
+
 function tryDiffLooseTrees(
   objectsDirs: readonly string[],
   treeA: string,
@@ -636,61 +664,66 @@ function tryDiffLooseTrees(
   if (treeA === treeB) return [];
   let visited = 0;
   const changed = new Set<string>();
-  const collectAll = (treeOid: string, prefix: string): boolean => {
+  const slashBuf = Buffer.from('/', 'latin1');
+  const joinRawPath = (prefix: Buffer | undefined, nameBytes: Buffer): Buffer =>
+    prefix === undefined ? nameBytes : Buffer.concat([prefix, slashBuf, nameBytes]);
+  const collectAll = (treeOid: string, prefix: Buffer | undefined): boolean => {
     visited += 1;
     if (visited > 128) return false;
-    const entries = parseLooseTreeEntries(objectsDirs, treeOid, expectedLen);
+    const entries = parseLooseTreeRawEntries(objectsDirs, treeOid, expectedLen);
     if (entries === undefined) return false;
-    for (const [name, entry] of entries) {
-      const full = prefix === '' ? name : `${prefix}/${name}`;
+    for (const [, entry] of entries) {
+      const full = joinRawPath(prefix, entry.nameBytes);
       if (entry.mode === '40000') {
         if (!collectAll(entry.oid, full)) return false;
       } else {
-        changed.add(full);
+        changed.add(decodeOutput(full));
       }
     }
     return true;
   };
-  const walkPair = (oidA: string, oidB: string, prefix: string): boolean => {
+  const walkPair = (oidA: string, oidB: string, prefix: Buffer | undefined): boolean => {
     visited += 1;
     if (visited > 128) return false;
-    const mapA = parseLooseTreeEntries(objectsDirs, oidA, expectedLen);
-    const mapB = parseLooseTreeEntries(objectsDirs, oidB, expectedLen);
+    const mapA = parseLooseTreeRawEntries(objectsDirs, oidA, expectedLen);
+    const mapB = parseLooseTreeRawEntries(objectsDirs, oidB, expectedLen);
     if (mapA === undefined || mapB === undefined) return false;
-    const names = new Set([...mapA.keys(), ...mapB.keys()]);
-    for (const name of names) {
-      const a = mapA.get(name);
-      const b = mapB.get(name);
-      const full = prefix === '' ? name : `${prefix}/${name}`;
+    const keys = new Set([...mapA.keys(), ...mapB.keys()]);
+    for (const key of keys) {
+      const a = mapA.get(key);
+      const b = mapB.get(key);
+      const entryBytes = (a ?? b)?.nameBytes;
+      if (entryBytes === undefined) continue;
+      const full = joinRawPath(prefix, entryBytes);
       if (a === undefined && b !== undefined) {
         if (b.mode === '40000') {
           if (!collectAll(b.oid, full)) return false;
         } else {
-          changed.add(full);
+          changed.add(decodeOutput(full));
         }
       } else if (b === undefined && a !== undefined) {
         if (a.mode === '40000') {
           if (!collectAll(a.oid, full)) return false;
         } else {
-          changed.add(full);
+          changed.add(decodeOutput(full));
         }
       } else if (a !== undefined && b !== undefined) {
         if (a.mode === '40000' && b.mode === '40000') {
           if (a.oid !== b.oid && !walkPair(a.oid, b.oid, full)) return false;
         } else if (a.mode === '40000') {
-          changed.add(full);
+          changed.add(decodeOutput(full));
           if (!collectAll(a.oid, full)) return false;
         } else if (b.mode === '40000') {
-          changed.add(full);
+          changed.add(decodeOutput(full));
           if (!collectAll(b.oid, full)) return false;
         } else if (a.oid !== b.oid || a.mode !== b.mode) {
-          changed.add(full);
+          changed.add(decodeOutput(full));
         }
       }
     }
     return true;
   };
-  return walkPair(treeA, treeB, '') ? [...changed].sort() : undefined;
+  return walkPair(treeA, treeB, undefined) ? [...changed].sort() : undefined;
 }
 
 function flattenLooseCandidateTree(
