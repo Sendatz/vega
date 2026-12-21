@@ -39,8 +39,11 @@ export interface WorkflowSuggestion {
   readonly workflows: readonly WorkflowHookDefinition[];
 }
 
-export function discoverRepoConventions(worktreeRoot: string): readonly DiscoveredConventionFile[] {
-  const rootEntries = readDirectory(worktreeRoot);
+export function discoverRepoConventions(
+  worktreeRoot: string,
+  preloadedRootEntries?: readonly Dirent[],
+): readonly DiscoveredConventionFile[] {
+  const rootEntries = preloadedRootEntries ?? readDirectory(worktreeRoot);
   const rootFiles = new Set<string>();
   const rootDirs = new Set<string>();
   for (const entry of rootEntries) {
@@ -81,16 +84,24 @@ export function discoverRepoConventions(worktreeRoot: string): readonly Discover
   ];
 }
 
-export function discoverRepoSkills(worktreeRoot: string): readonly DiscoveredRepoSkill[] {
+export function discoverRepoSkills(
+  worktreeRoot: string,
+  preloadedRootEntries?: readonly Dirent[],
+  rootIsReal = false,
+): readonly DiscoveredRepoSkill[] {
   let root: string;
-  try {
-    root = realpathSync.native(worktreeRoot);
-  } catch (error) {
-    if (isRecord(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return [];
-    throw error;
+  if (rootIsReal) {
+    root = worktreeRoot;
+  } else {
+    try {
+      root = realpathSync.native(worktreeRoot);
+    } catch (error) {
+      if (isRecord(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return [];
+      throw error;
+    }
   }
   const rootDirs = new Set(
-    readDirectory(root)
+    (preloadedRootEntries ?? readDirectory(root))
       .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
       .map((entry) => entry.name),
   );

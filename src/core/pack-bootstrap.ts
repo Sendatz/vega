@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   BootstrapProposal, BootstrapSelection, BootstrapState, CustomCheckDefinition, FormalModelCatalog,
@@ -156,11 +156,17 @@ function resolveSafeRepoPath(
   rootReal: string,
   relPath: string,
   warnings: string[],
+  rootEntryNames?: ReadonlySet<string>,
 ): { readonly path: string; readonly isFile: boolean; readonly isDir: boolean; readonly size: number } | undefined {
   const candidate = resolve(rootReal, relPath);
   if (!isWithin(rootReal, candidate)) {
     warnings.push(`Skipped ${relPath}: path escapes the repository root.`);
     return undefined;
+  }
+  if (rootEntryNames !== undefined) {
+    const rel = relative(rootReal, candidate);
+    const firstSeg = rel.split(sep, 1)[0];
+    if (firstSeg !== undefined && firstSeg !== '' && !rootEntryNames.has(firstSeg)) return undefined;
   }
   const linfo = lstatSync(candidate, { throwIfNoEntry: false });
   if (linfo === undefined) return undefined;
@@ -184,8 +190,13 @@ function resolveSafeRepoPath(
   return { path: targetPath, isFile: info.isFile(), isDir: info.isDirectory(), size: info.size };
 }
 
-function readRepoFile(rootReal: string, relPath: string, warnings: string[]): string | undefined {
-  const resolved = resolveSafeRepoPath(rootReal, relPath, warnings);
+function readRepoFile(
+  rootReal: string,
+  relPath: string,
+  warnings: string[],
+  rootEntryNames?: ReadonlySet<string>,
+): string | undefined {
+  const resolved = resolveSafeRepoPath(rootReal, relPath, warnings, rootEntryNames);
   if (resolved === undefined || !resolved.isFile) return undefined;
   if (resolved.size > MAX_FILE_BYTES) {
     warnings.push(`Skipped ${relPath}: file exceeds 1 MiB limit.`);
@@ -236,11 +247,15 @@ interface WorkflowCommandEntry {
   readonly line: number;
 }
 
-function extractWorkflowCommands(rootReal: string, warnings: string[]): {
+function extractWorkflowCommands(
+  rootReal: string,
+  warnings: string[],
+  rootEntryNames?: ReadonlySet<string>,
+): {
   readonly commands: readonly WorkflowCommandEntry[];
   readonly skippedCount: number;
 } {
-  const dirInfo = resolveSafeRepoPath(rootReal, '.github/workflows', warnings);
+  const dirInfo = resolveSafeRepoPath(rootReal, '.github/workflows', warnings, rootEntryNames);
   if (dirInfo === undefined || !dirInfo.isDir) return { commands: [], skippedCount: 0 };
 
   let entries: readonly string[];
@@ -358,7 +373,11 @@ function cleanPrCheckboxTitle(raw: string): string {
   return noLinks.replace(/\p{Cc}/gu, '').replace(/\s+/g, ' ').trim().slice(0, MAX_PR_TITLE_LENGTH).trim();
 }
 
-function scanPrTemplates(rootReal: string, warnings: string[]): readonly {
+function scanPrTemplates(
+  rootReal: string,
+  warnings: string[],
+  rootEntryNames?: ReadonlySet<string>,
+): readonly {
   readonly sourceFile: string;
   readonly line: number;
   readonly rule: ReviewCriterion;
@@ -369,7 +388,7 @@ function scanPrTemplates(rootReal: string, warnings: string[]): readonly {
 
   for (const relPath of candidates) {
     if (results.length >= MAX_PR_CRITERIA) break;
-    const text = readRepoFile(rootReal, relPath, warnings);
+    const text = readRepoFile(rootReal, relPath, warnings, rootEntryNames);
     if (text === undefined) continue;
     const lines = text.split(/\r?\n/);
     for (let index = 0; index < lines.length && results.length < MAX_PR_CRITERIA; index++) {
@@ -412,15 +431,20 @@ function classifyInstructionLine(line: string): InstructionCandidate['suggestedK
   return 'review-criterion';
 }
 
-function scanInstructionCandidates(rootReal: string, warnings: string[]): readonly InstructionCandidate[] {
-  const conventions = discoverRepoConventions(rootReal)
+function scanInstructionCandidates(
+  rootReal: string,
+  warnings: string[],
+  preloadedRootEntries?: readonly Dirent[],
+  rootEntryNames?: ReadonlySet<string>,
+): readonly InstructionCandidate[] {
+  const conventions = discoverRepoConventions(rootReal, preloadedRootEntries)
     .filter((item) => item.kind !== 'pull-request-template')
     .sort((a, b) => a.path.localeCompare(b.path));
 
   const candidates: InstructionCandidate[] = [];
   for (const item of conventions) {
     if (candidates.length >= MAX_INSTRUCTION_CANDIDATES) break;
-    const text = readRepoFile(rootReal, item.path, warnings);
+    const text = readRepoFile(rootReal, item.path, warnings, rootEntryNames);
     if (text === undefined) continue;
     const lines = text.split(/\r?\n/);
     let fence: string | undefined;
@@ -471,12 +495,17 @@ function isSafeRelativeBinPath(rootReal: string, value: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function hasWorkspaceDeclaration(rootReal: string, pkg: Record<string, unknown> | undefined): boolean {
+function hasWorkspaceDeclaration(
+  rootReal: string,
+  pkg: Record<string, unknown> | undefined,
+  rootEntryNames?: ReadonlySet<string>,
+): boolean {
   if (pkg !== undefined && 'workspaces' in pkg && pkg.workspaces !== undefined) {
     const ws = pkg.workspaces;
     if (Array.isArray(ws) && ws.length > 0) return true;
     if (isRecord(ws) && Array.isArray(ws.packages) && ws.packages.length > 0) return true;
   }
+  if (rootEntryNames !== undefined && !rootEntryNames.has('pnpm-workspace.yaml')) return false;
   return statSync(join(rootReal, 'pnpm-workspace.yaml'), { throwIfNoEntry: false })?.isFile() ?? false;
 }
 
@@ -576,8 +605,16 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     warnings.push(`No origin remote found; pack match is name-only ("${input.repo.name}").`);
   }
 
+  let rootEntries: readonly Dirent[] = [];
+  try {
+    rootEntries = readdirSync(rootReal, { withFileTypes: true });
+  } catch {
+    rootEntries = [];
+  }
+  const rootEntryNames = new Set(rootEntries.map((entry) => entry.name));
+
   let pkg: Record<string, unknown> | undefined;
-  const rawPkg = readRepoFile(rootReal, 'package.json', warnings);
+  const rawPkg = readRepoFile(rootReal, 'package.json', warnings, rootEntryNames);
   if (rawPkg !== undefined) {
     try {
       const parsed: unknown = JSON.parse(rawPkg);
@@ -588,17 +625,17 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     }
   }
 
-  const packageManager = pkg !== undefined ? detectPackageManager(rootReal) : undefined;
+  const packageManager = pkg !== undefined ? detectPackageManager(rootReal, { rootEntries, manifest: pkg }) : undefined;
   const pm: PackageManager = packageManager ?? 'npm';
 
-  if (hasWorkspaceDeclaration(rootReal, pkg)) {
-    const roots = detectWorkspaceRoots(rootReal);
+  if (hasWorkspaceDeclaration(rootReal, pkg, rootEntryNames)) {
+    const roots = detectWorkspaceRoots(rootReal, { rootEntries, manifest: pkg });
     if (roots.length > 0) {
       warnings.push(`Workspaces (${roots.join(', ')}) were not scanned; only root scripts are proposed.`);
     }
   }
 
-  const workflowScan = extractWorkflowCommands(rootReal, warnings);
+  const workflowScan = extractWorkflowCommands(rootReal, warnings, rootEntryNames);
   const confirmedScripts = new Map<string, string>();
   const confirmedMakeTargets = new Map<string, string>();
   const rawWorkflowCandidates: WorkflowCommandEntry[] = [];
@@ -665,7 +702,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     }
   }
 
-  const hasRootTsconfig = resolveSafeRepoPath(rootReal, 'tsconfig.json', warnings)?.isFile ?? false;
+  const hasRootTsconfig = resolveSafeRepoPath(rootReal, 'tsconfig.json', warnings, rootEntryNames)?.isFile ?? false;
   let hasLint = false;
   let hasTypecheck = false;
   let hasUnitTest = false;
@@ -763,7 +800,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     });
   }
 
-  const makefileText = readRepoFile(rootReal, 'Makefile', warnings);
+  const makefileText = readRepoFile(rootReal, 'Makefile', warnings, rootEntryNames);
   if (makefileText !== undefined) {
     const targets = scanMakefileTargets(makefileText);
     const makeCheck = (name: 'lint' | 'typecheck' | 'check' | 'build', requiredInCi: boolean, line: number): void => {
@@ -852,7 +889,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     });
   }
 
-  for (const entry of scanPrTemplates(rootReal, warnings)) {
+  for (const entry of scanPrTemplates(rootReal, warnings, rootEntryNames)) {
     addItem({
       kind: 'review-criterion',
       id: `review-criterion:${entry.rule.id}`,
@@ -865,7 +902,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     });
   }
 
-  const workflowsDir = resolveSafeRepoPath(rootReal, '.github/workflows', warnings);
+  const workflowsDir = resolveSafeRepoPath(rootReal, '.github/workflows', warnings, rootEntryNames);
   if (workflowsDir?.isDir) {
     const rule: ProtectedPathRule = {
       id: 'ci-workflows',
@@ -887,7 +924,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
   }
 
   for (const candidate of ['CODEOWNERS', '.github/CODEOWNERS', 'docs/CODEOWNERS'] as const) {
-    const info = resolveSafeRepoPath(rootReal, candidate, warnings);
+    const info = resolveSafeRepoPath(rootReal, candidate, warnings, rootEntryNames);
     if (info?.isFile) {
       const rule: ProtectedPathRule = {
         id: 'codeowners',
@@ -911,7 +948,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
   }
 
   for (const migrationDir of ['migrations', 'db/migrations', 'prisma/migrations'] as const) {
-    const info = resolveSafeRepoPath(rootReal, migrationDir, warnings);
+    const info = resolveSafeRepoPath(rootReal, migrationDir, warnings, rootEntryNames);
     if (!info?.isDir) continue;
     const key = migrationDir === 'migrations' ? 'migrations' : migrationDir.replaceAll('/', '-');
     const rule: ProtectedPathRule = {
@@ -942,7 +979,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
           return isRecord(section) ? Object.keys(section) : [];
         }),
   );
-  const playwrightConfig = playwrightConfigs.find((name) => resolveSafeRepoPath(rootReal, name, warnings)?.isFile);
+  const playwrightConfig = playwrightConfigs.find((name) => resolveSafeRepoPath(rootReal, name, warnings, rootEntryNames)?.isFile);
   const detectedTargets: VerifyTargetKind[] = [];
 
   const hasWebDep = [...WEB_DEPENDENCIES].some((dep) => dependencies.has(dep));
@@ -1024,8 +1061,11 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     });
   }
 
-  if (detectedTargets.length > 0) {
-    const repoSkills = discoverRepoSkills(rootReal);
+  if (
+    detectedTargets.length > 0
+    && (rootEntryNames.has('.claude') || rootEntryNames.has('.agents') || rootEntryNames.has('.cursor'))
+  ) {
+    const repoSkills = discoverRepoSkills(rootReal, rootEntries, true);
     for (const kind of detectedTargets) {
       const skillName = `verify-${kind}`;
       const found = repoSkills.find((entry) => entry.name === skillName);
@@ -1062,6 +1102,9 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
 
   const modelCatalog = discoverModelCatalog({
     worktreeRoot: rootReal,
+    worktreeRootIsReal: true,
+    rootEntryNames,
+    rootDirents: rootEntries,
     repositoryModelDirs: input.existing?.repositoryModelDirs ?? [],
     packFormalDirs: input.packFormalDirs ?? [],
     includeBroadRepoScan: true,
@@ -1104,7 +1147,7 @@ export function scanRepository(input: BootstrapInput): BootstrapProposal {
     ? scanModelHints(rootReal, modelCatalog)
     : undefined;
 
-  const instructionCandidates = scanInstructionCandidates(rootReal, warnings);
+  const instructionCandidates = scanInstructionCandidates(rootReal, warnings, rootEntries, rootEntryNames);
 
   items.sort((a, b) => {
     const kindDiff = KIND_ORDER[a.kind] - KIND_ORDER[b.kind];

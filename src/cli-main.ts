@@ -7665,9 +7665,12 @@ async function readFleetItemsReadOnly(
   return [...store.items, ...additions.values()];
 }
 
-async function readWorkItemsReadOnly(args: Invocation): Promise<{ readonly items: readonly WorkItem[]; readonly warning?: string }> {
+async function readWorkItemsReadOnly(
+  args: Invocation,
+  preResolved?: Pick<Awaited<ReturnType<typeof autopilotState>>, 'evidenceDir'>,
+): Promise<{ readonly items: readonly WorkItem[]; readonly warning?: string }> {
   try {
-    const { evidenceDir } = await autopilotState(args);
+    const { evidenceDir } = preResolved ?? await autopilotState(args);
     return { items: (await loadWorkStore(defaultWorkStorePath(evidenceDir))).items };
   } catch (error) {
     return { items: [], warning: error instanceof Error ? error.message : String(error) };
@@ -7874,13 +7877,18 @@ async function status(args: Invocation): Promise<number> {
   const headSha = await resolveCommit(repo.root, 'HEAD').catch(() => undefined);
   const hasBase = headSha !== undefined;
   const cachePaths = resolveCachePaths(repo.stack, computeWorktreeId(repo.root), args.env);
+  const apPromise = autopilotState(args, args.cwd, repo.root);
   const [resolved, changed, fleetItems, workRead, upgradeState, lastFormalRun, dirtyText] = await Promise.all([
     resolvePolicy(args, repo),
     hasBase ? computeChangedScope(repo.root) : undefined,
-    readFleetItemsReadOnly(args),
-    readWorkItemsReadOnly(args),
+    apPromise.then((st) => readFleetItemsReadOnly(args, st)),
+    apPromise.then(
+      (st) => readWorkItemsReadOnly(args, st),
+      (error: unknown) => ({ items: [] as readonly WorkItem[], warning: error instanceof Error ? error.message : String(error) }),
+    ),
     inspectUpgradeState({
       cwd: repo.root,
+      preResolvedWorktreeRoot: repo.root,
       env: args.env,
       svegaRoot,
       currentVersion: cliVersion(),
@@ -7894,6 +7902,7 @@ async function status(args: Invocation): Promise<number> {
   const readiness = readinessFor(repo, resolved, undefined, changed?.changedFiles ?? []);
   const modelCatalog = discoverModelCatalog({
     worktreeRoot: repo.root,
+    worktreeRootIsReal: true,
     repositoryModelDirs: resolved.policy.repositoryModelDirs.map((entry) => entry.dir),
     packFormalDirs: resolved.policy.formalDirs.map(({ dir, origin }) => ({
       dir: policyAsset(dir, origin),

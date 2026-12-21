@@ -105,14 +105,6 @@ export async function localCommit(repoRoot: string, sha: string, parent: '' | '^
     const fastMeta = await resolveCandidateSourceMetadata(repoRoot);
     const expectedLen = fastMeta?.objectFormat === 'sha256' ? 64 : 40;
     if (fastMeta !== undefined) {
-      let shallowSet: Set<string> | undefined;
-      if (statSync(fastMeta.shallow, { throwIfNoEntry: false })?.isFile()) {
-        try {
-          shallowSet = new Set(readFileSync(fastMeta.shallow, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
-        } catch {
-          shallowSet = undefined;
-        }
-      }
       if (sha.length !== expectedLen) {
         if (!fastMeta.hasPackFiles) return undefined;
       } else {
@@ -122,7 +114,10 @@ export async function localCommit(repoRoot: string, sha: string, parent: '' | '^
           const info = tryReadLooseCommitInfo(fastMeta.objectsChain, sha, expectedLen);
           if (info !== undefined) {
             if (parent === '') return sha;
-            if (shallowSet?.has(sha)) return undefined;
+            try {
+              const shallowRaw = readFileSync(fastMeta.shallow, 'utf8');
+              if (shallowRaw.split(/\r?\n/).some((line) => line.trim() === sha)) return undefined;
+            } catch {}
             const firstParent = info.parents[0];
             if (firstParent === undefined) return undefined;
             if (tryReadLooseCommitInfo(fastMeta.objectsChain, firstParent, expectedLen) !== undefined) return firstParent;
@@ -390,7 +385,8 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
   if (canonicalObjects === undefined) return undefined;
   const objectsChain = resolveCandidateObjectsChain(canonicalObjects);
   if (objectsChain === undefined) return undefined;
-  const cfg = await readFile(join(commonDir, 'config'), 'utf8').catch(() => undefined);
+  let cfg: string | undefined;
+  try { cfg = readFileSync(join(commonDir, 'config'), 'utf8'); } catch {}
   if (cfg === undefined || /\[(?:include|includeIf)\b/i.test(cfg) || /^\s*worktree(?:config)?\s*=/im.test(cfg)) {
     return undefined;
   }
@@ -403,7 +399,10 @@ async function resolveCandidateSourceMetadata(repoRoot: string): Promise<{
     worktrees.push(await realpath(commonDir));
   } else {
     const primaryCheckout = basename(commonDir) === '.git' ? dirname(commonDir) : undefined;
-    if (primaryCheckout === undefined || !statSync(join(primaryCheckout, '.git'), { throwIfNoEntry: false })?.isDirectory()) {
+    if (
+      primaryCheckout === undefined
+      || (commonDir !== dotGitPath && !statSync(join(primaryCheckout, '.git'), { throwIfNoEntry: false })?.isDirectory())
+    ) {
       return undefined;
     }
     worktrees.push(primaryCheckout);

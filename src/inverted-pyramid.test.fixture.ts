@@ -1,4 +1,4 @@
-import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { evalSimpleGhShimInProcess, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 import assert from 'node:assert/strict';
 
@@ -182,9 +182,15 @@ if (basename(process.execPath).toLowerCase() === 'gh.exe') {
     symlinkSync(getSharedPreviewGhShim(), ghTarget);
   }
   const preview = main.checkout(worktree.cwd, env);
-  const read = (number: string, ...extra: string[]) => execFileSync('gh',
-    ['pr', 'view', number, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid', ...extra],
-    { cwd: preview.cwd, env, encoding: 'utf8', stdio: 'pipe' });
+  const read = (number: string, ...extra: string[]) => {
+    const ghArgs = ['pr', 'view', number, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid', ...extra];
+    if (process.platform !== 'win32') {
+      const fast = evalSimpleGhShimInProcess(bin, ghArgs, preview.cwd, env);
+      if (fast.status !== 0) throw new Error(fast.stderr);
+      return fast.stdout;
+    }
+    return execFileSync('gh', ghArgs, { cwd: preview.cwd, env, encoding: 'utf8', stdio: 'pipe' });
+  };
   assert.partialDeepStrictEqual(JSON.parse(read(pr)), {
     headRefOid: tryResolveLooseHeadSync(preview.cwd) ?? preview.git('rev-parse', 'HEAD'),
     baseRefOid: preview.git('rev-parse', 'refs/heads/main'),

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import type { PackageManager, StackId } from '../types.js';
 
@@ -18,14 +18,21 @@ export function computeWorktreeId(worktreeRoot: string): string {
   return createHash('sha256').update(worktreeRoot).digest('hex').slice(0, 12);
 }
 
-function readRootEntries(worktreeRoot: string): { readonly files: ReadonlySet<string>; readonly dirs: ReadonlySet<string> } {
+function readRootEntries(
+  worktreeRoot: string,
+  preloadedEntries?: readonly Dirent[],
+): { readonly files: ReadonlySet<string>; readonly dirs: ReadonlySet<string> } {
   const files = new Set<string>();
   const dirs = new Set<string>();
-  let entries;
-  try {
-    entries = readdirSync(worktreeRoot, { withFileTypes: true });
-  } catch {
-    return { files, dirs };
+  let entries: readonly Dirent[];
+  if (preloadedEntries !== undefined) {
+    entries = preloadedEntries;
+  } else {
+    try {
+      entries = readdirSync(worktreeRoot, { withFileTypes: true });
+    } catch {
+      return { files, dirs };
+    }
   }
   for (const entry of entries) {
     if (entry.isFile()) files.add(entry.name);
@@ -39,21 +46,34 @@ function readRootEntries(worktreeRoot: string): { readonly files: ReadonlySet<st
   return { files, dirs };
 }
 
-export function detectPackageManager(worktreeRoot: string): PackageManager | undefined {
-  const root = readRootEntries(worktreeRoot);
+export function detectPackageManager(
+  worktreeRoot: string,
+  preloaded?: {
+    readonly rootEntries?: readonly Dirent[] | undefined;
+    readonly manifest?: Record<string, unknown> | undefined;
+  },
+): PackageManager | undefined {
+  const root = readRootEntries(worktreeRoot, preloaded?.rootEntries);
   for (const [file, manager] of lockfiles) {
     if (root.files.has(file)) return manager;
   }
 
   if (!root.files.has('package.json')) return undefined;
-  const field = readManifest(worktreeRoot)?.packageManager;
+  const manifest = preloaded !== undefined && 'manifest' in preloaded ? preloaded.manifest : readManifest(worktreeRoot);
+  const field = manifest?.packageManager;
   const manager = typeof field === 'string' ? field.split('@', 1)[0] : undefined;
   return manager === 'pnpm' || manager === 'yarn' || manager === 'bun' ? manager : 'npm';
 }
 
-export function detectWorkspaceRoots(worktreeRoot: string): readonly string[] {
-  const root = readRootEntries(worktreeRoot);
-  return declaredWorkspaceRoots(worktreeRoot, root) ?? inferredSourceRoots(worktreeRoot, root);
+export function detectWorkspaceRoots(
+  worktreeRoot: string,
+  preloaded?: {
+    readonly rootEntries?: readonly Dirent[] | undefined;
+    readonly manifest?: Record<string, unknown> | undefined;
+  },
+): readonly string[] {
+  const root = readRootEntries(worktreeRoot, preloaded?.rootEntries);
+  return declaredWorkspaceRoots(worktreeRoot, root, preloaded) ?? inferredSourceRoots(worktreeRoot, root);
 }
 
 export function isInferredWorkspaceRoots(worktreeRoot: string, workspaceRoots: readonly string[]): boolean {
@@ -64,14 +84,19 @@ export function isInferredWorkspaceRoots(worktreeRoot: string, workspaceRoots: r
   return inferred.length === workspaceRoots.length && inferred.every((name, index) => name === workspaceRoots[index]);
 }
 
-function declaredWorkspaceRoots(worktreeRoot: string, root = readRootEntries(worktreeRoot)): readonly string[] | undefined {
+function declaredWorkspaceRoots(
+  worktreeRoot: string,
+  root = readRootEntries(worktreeRoot),
+  preloaded?: { readonly manifest?: Record<string, unknown> | undefined },
+): readonly string[] | undefined {
   if (root.files.has('pnpm-workspace.yaml')) {
     const packages = readPnpmPackages(readFileSync(join(worktreeRoot, 'pnpm-workspace.yaml'), 'utf8'));
     if (packages !== undefined) return packages;
   }
 
   if (!root.files.has('package.json')) return undefined;
-  const workspaces = readManifest(worktreeRoot)?.workspaces;
+  const manifest = preloaded !== undefined && 'manifest' in preloaded ? preloaded.manifest : readManifest(worktreeRoot);
+  const workspaces = manifest?.workspaces;
   const packages = isRecord(workspaces) ? workspaces.packages : workspaces;
   if (Array.isArray(packages)) {
     const values: readonly unknown[] = packages;

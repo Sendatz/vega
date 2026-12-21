@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 89,
-    "maxTotalLegacyCases": 606,
-    "maxTotalLegacySourceBytes": 835887
+    "maxTotalLegacyCases": 586,
+    "maxTotalLegacySourceBytes": 806809
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -264,14 +264,14 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 28,
-        "sourceBytes": 75432,
-        "fsOps": 30720,
+        "cases": 24,
+        "sourceBytes": 57886,
+        "fsOps": 20480,
         "fixtureBytes": 41943040,
-        "networkAttempts": 22,
-        "spawnAttempts": 175,
-        "realTimerRequests": 136,
-        "requestedDelayMs": 1711880
+        "networkAttempts": 16,
+        "spawnAttempts": 165,
+        "realTimerRequests": 80,
+        "requestedDelayMs": 900000
       }
     },
     "src/core/doctor-runtime.test.ts": {
@@ -351,14 +351,14 @@
     },
     "src/inverted-pyramid.test.ts": {
       "limits": {
-        "cases": 9,
-        "sourceBytes": 45325,
-        "networkAttempts": 3,
-        "fsOps": 15360,
+        "cases": 6,
+        "sourceBytes": 37713,
+        "networkAttempts": 2,
+        "fsOps": 10240,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 143,
-        "realTimerRequests": 97,
-        "requestedDelayMs": 2753000
+        "spawnAttempts": 84,
+        "realTimerRequests": 60,
+        "requestedDelayMs": 1500000
       }
     },
     "src/phase5-mutants.test.ts": {
@@ -684,11 +684,11 @@
     },
     "src/runners/local-commit.test.ts": {
       "limits": {
-        "cases": 22,
-        "sourceBytes": 15257,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 88
+        "cases": 9,
+        "sourceBytes": 11337,
+        "fsOps": 3072,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 24
       }
     },
     "src/runners/node-reports.test.ts": {

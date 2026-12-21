@@ -120,8 +120,8 @@ async function runDepcruise() {
 }
 
 const PINNED_MAX_LEGACY_UNITS = 89;
-const PINNED_MAX_LEGACY_CASES = 606;
-const PINNED_MAX_LEGACY_BYTES = 835887;
+const PINNED_MAX_LEGACY_CASES = 586;
+const PINNED_MAX_LEGACY_BYTES = 806809;
 const PINNED_MAX_UNBOUNDED_UNITS = 0;
 const ALL_SCARCE_METRICS = [
   'spawnAttempts',

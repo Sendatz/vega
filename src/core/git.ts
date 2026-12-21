@@ -1244,14 +1244,18 @@ export async function tryFindUniqueLooseMergeBase(
   return undefined;
 }
 
-export async function tryReadLooseCommitTree(worktreeRoot: string, commitSha: string): Promise<string | undefined> {
+export function tryReadLooseCommitTreeSync(worktreeRoot: string, commitSha: string): string | undefined {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commitSha)) return undefined;
-  const dirs = await resolveLocalGitDirs(worktreeRoot);
+  const dirs = resolveLocalGitDirsSync(worktreeRoot);
   if (dirs === undefined) return undefined;
   if (hasReplaceRefsSync(dirs.commonDir)) return undefined;
   const objectsDirs = resolveObjectsDirs(dirs.commonDir);
   if (objectsDirs === undefined) return undefined;
   return readLooseCommitTreeInDirs(objectsDirs, commitSha);
+}
+
+export async function tryReadLooseCommitTree(worktreeRoot: string, commitSha: string): Promise<string | undefined> {
+  return tryReadLooseCommitTreeSync(worktreeRoot, commitSha);
 }
 
 const repoObjectFormatCache = new Map<string, {
@@ -1532,7 +1536,10 @@ export function gitWorktreeRootSync(cwd: string): string | undefined {
 export async function gitWorktreeRoot(cwd: string): Promise<string> {
   if (!hasGitEnvOverride()) {
     const turnHit = syncTurnWorktreeRootCache.get(cwd);
-    if (typeof turnHit === 'string' && turnHit !== '') return turnHit;
+    if (turnHit === '') {
+      throw new Error('fatal: not a git repository (or any of the parent directories): .git');
+    }
+    if (typeof turnHit === 'string') return turnHit;
     if (resolveLocalGitDirsSync(cwd) !== undefined) {
       try {
         const resolved = realpathSync(cwd);
@@ -1587,6 +1594,9 @@ export async function gitWorktreeRoot(cwd: string): Promise<string> {
         }
         const parent = dirname(current);
         if (parent === current) {
+          scheduleSyncTurnGitCacheClear();
+          syncTurnWorktreeRootCache.set(cwd, '');
+          if (canonical !== cwd) syncTurnWorktreeRootCache.set(canonical, '');
           throw new Error('fatal: not a git repository (or any of the parent directories): .git');
         }
         current = parent;
@@ -1960,14 +1970,14 @@ function inspectWorktreeConfigSafety(
   return Promise.resolve(inspectWorktreeConfigSafetySync(dirs, env));
 }
 
-async function inspectSmallWorktreeDiskAndIndex(worktreeRoot: string): Promise<{
+function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
   readonly dirs: { readonly gitDir: string; readonly commonDir: string };
   readonly diskTreeHex: string;
   readonly diskFiles: ReadonlyMap<string, DiskFileEntry>;
   readonly indexEntries: ReadonlyMap<string, DiskFileEntry>;
   readonly indexMatchesDisk: boolean;
   readonly safeForUntrackedList: boolean;
-} | undefined> {
+} | undefined {
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   if (dirs === undefined) return undefined;
   const env = ambientEnv();
@@ -2007,31 +2017,43 @@ async function inspectSmallWorktreeDiskAndIndex(worktreeRoot: string): Promise<{
   };
 }
 
+async function inspectSmallWorktreeDiskAndIndex(worktreeRoot: string) {
+  return inspectSmallWorktreeDiskAndIndexSync(worktreeRoot);
+}
+
 export async function tryMatchHeadTreeOnDisk(worktreeRoot: string): Promise<string | undefined> {
-  const headSha = await tryResolveLooseCommit(worktreeRoot, 'HEAD');
+  const headSha = tryResolveLooseCommitSync(worktreeRoot, 'HEAD');
   if (typeof headSha !== 'string') return undefined;
-  const headTreeSha = await tryReadLooseCommitTree(worktreeRoot, headSha);
+  const headTreeSha = tryReadLooseCommitTreeSync(worktreeRoot, headSha);
   if (headTreeSha === undefined) return undefined;
-  const inspected = await inspectSmallWorktreeDiskAndIndex(worktreeRoot);
+  const inspected = inspectSmallWorktreeDiskAndIndexSync(worktreeRoot);
   if (inspected === undefined) return undefined;
   return inspected.diskTreeHex === headTreeSha ? headTreeSha : undefined;
 }
 
-export async function tryIsWorktreeCleanAtCommit(worktreeRoot: string, commitSha: string): Promise<boolean | undefined> {
-  const headSha = await tryResolveLooseCommit(worktreeRoot, 'HEAD');
+export function tryIsWorktreeCleanAtCommitSync(worktreeRoot: string, commitSha: string): boolean | undefined {
+  const headSha = tryResolveLooseCommitSync(worktreeRoot, 'HEAD');
   if (typeof headSha !== 'string') return undefined;
   if (headSha !== commitSha) return false;
-  const commitTreeSha = await tryReadLooseCommitTree(worktreeRoot, commitSha);
+  const commitTreeSha = tryReadLooseCommitTreeSync(worktreeRoot, commitSha);
   if (commitTreeSha === undefined) return undefined;
-  const inspected = await inspectSmallWorktreeDiskAndIndex(worktreeRoot);
+  const inspected = inspectSmallWorktreeDiskAndIndexSync(worktreeRoot);
   if (inspected === undefined) return undefined;
   return inspected.indexMatchesDisk && inspected.diskTreeHex === commitTreeSha;
 }
 
-export async function tryIsWorktreeCleanAtHead(worktreeRoot: string): Promise<boolean | undefined> {
-  const headSha = await tryResolveLooseCommit(worktreeRoot, 'HEAD');
+export function tryIsWorktreeCleanAtHeadSync(worktreeRoot: string): boolean | undefined {
+  const headSha = tryResolveLooseCommitSync(worktreeRoot, 'HEAD');
   if (typeof headSha !== 'string') return undefined;
-  return tryIsWorktreeCleanAtCommit(worktreeRoot, headSha);
+  return tryIsWorktreeCleanAtCommitSync(worktreeRoot, headSha);
+}
+
+export async function tryIsWorktreeCleanAtCommit(worktreeRoot: string, commitSha: string): Promise<boolean | undefined> {
+  return tryIsWorktreeCleanAtCommitSync(worktreeRoot, commitSha);
+}
+
+export async function tryIsWorktreeCleanAtHead(worktreeRoot: string): Promise<boolean | undefined> {
+  return tryIsWorktreeCleanAtHeadSync(worktreeRoot);
 }
 
 export async function tryListDirtyWorkingTreePaths(worktreeRoot: string): Promise<readonly string[] | undefined> {
@@ -3488,13 +3510,17 @@ export async function tryAddLinkedWorktreeInProcess(
   return true;
 }
 
-export async function tryRemoveLinkedWorktreeInProcess(
+export function tryRemoveLinkedWorktreeSync(
   repoRoot: string,
   worktreePath: string,
   options: { readonly force: boolean; readonly forceDeleteBranch?: string },
-): Promise<boolean> {
+): boolean {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv(ambientEnv())) return false;
-  const dirs = resolveLocalGitDirsSync(repoRoot);
+  let repoCanonical = repoRoot;
+  try {
+    repoCanonical = realpathSync(repoRoot);
+  } catch {}
+  const dirs = resolveLocalGitDirsSync(repoCanonical);
   if (dirs === undefined || basename(dirs.commonDir) !== '.git') return false;
   if (hasPackedRefsTurnSync(dirs.commonDir)) return false;
   const dotGitFile = join(worktreePath, '.git');
@@ -3517,7 +3543,7 @@ export async function tryRemoveLinkedWorktreeInProcess(
   }
   if (resolve(wtAdmin, adminGitdir) !== dotGitFile) return false;
   if (!options.force) {
-    if (await tryIsWorktreeCleanAtHead(worktreePath) !== true) return false;
+    if (tryIsWorktreeCleanAtHeadSync(worktreePath) !== true) return false;
   }
   rmSync(worktreePath, { recursive: true, force: true });
   rmSync(wtAdmin, { recursive: true, force: true });
@@ -3552,6 +3578,14 @@ export async function tryRemoveLinkedWorktreeInProcess(
     }
   }
   return true;
+}
+
+export async function tryRemoveLinkedWorktreeInProcess(
+  repoRoot: string,
+  worktreePath: string,
+  options: { readonly force: boolean; readonly forceDeleteBranch?: string },
+): Promise<boolean> {
+  return tryRemoveLinkedWorktreeSync(repoRoot, worktreePath, options);
 }
 
 export async function trySafeDeleteLooseBranchInProcess(
@@ -7812,6 +7846,34 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       const parentCanonical = realpathSync(dirname(absTarget));
       const canonicalTarget = join(parentCanonical, basename(absTarget));
       return tryAddLinkedWorktreeSync(cwd, canonicalTarget, detach ? null : (branch ?? null), baseSha) ? '' : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (sub === 'worktree' && rest[1] === 'remove') {
+    let force = false;
+    let targetArg: string | undefined;
+    for (let i = 2; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === undefined) return undefined;
+      if (arg === '-f' || arg === '--force') force = true;
+      else if (arg === '--') {
+        if (i !== rest.length - 2) return undefined;
+        targetArg = rest[i + 1];
+        break;
+      } else if (!arg.startsWith('-') && targetArg === undefined) {
+        targetArg = arg;
+      } else {
+        return undefined;
+      }
+    }
+    if (targetArg === undefined) return undefined;
+    const absTarget = resolve(cwd, targetArg);
+    try {
+      const parentCanonical = realpathSync(dirname(absTarget));
+      const canonicalTarget = join(parentCanonical, basename(absTarget));
+      return tryRemoveLinkedWorktreeSync(cwd, canonicalTarget, { force }) ? '' : undefined;
     } catch {
       return undefined;
     }

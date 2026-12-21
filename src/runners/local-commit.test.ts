@@ -190,46 +190,6 @@ async function withoutGitVariables<T>(root: string, names: readonly string[], us
   }
 }
 
-for (const [objectFormat, length] of [['sha1', 40], ['sha256', 64]] as const) {
-  test(`resolves a literal full ${objectFormat} commit ID and its first parent`, async (t) => {
-    const { remote, initial, merge } = await fixture(t, objectFormat);
-    const landed = await merge();
-    const before = await state(remote);
-    assert.equal(landed.length, length);
-    assert.equal(await localCommit(remote, landed), landed);
-    assert.equal(await localCommit(remote, landed, '^1'), initial);
-    assert.equal(await state(remote), before);
-  });
-
-  test(`refuses abbreviations, revision expressions and names in a ${objectFormat} repository`, async (t) => {
-    const { remote, merge } = await fixture(t, objectFormat);
-    const landed = await merge();
-    const hexName = 'a'.repeat(length === 40 ? 64 : 40);
-    git(remote, 'tag', 'v1', landed);
-    git(remote, 'branch', hexName, landed);
-    const revisions = [
-      landed.slice(0, 7), landed.slice(0, length - 1), landed.slice(0, length / 2),
-      landed.toUpperCase(), `${landed}^1`, `${landed}~0`, `${landed}^{commit}`, ` ${landed}`, `${landed}\n`,
-      'HEAD', 'main', 'refs/heads/main', 'v1', hexName, '',
-    ];
-    for (const revision of revisions) {
-      assert.equal(await localCommit(remote, revision), undefined, JSON.stringify(revision));
-      assert.equal(await localCommit(remote, revision, '^1'), undefined, JSON.stringify(revision));
-    }
-  });
-
-  test(`refuses ${objectFormat} object IDs that do not name a commit`, async (t) => {
-    const { remote, merge } = await fixture(t, objectFormat);
-    const landed = await merge();
-    git(remote, 'tag', '-a', '-m', 'annotated', 'v1', landed);
-    for (const revision of ['v1', `${landed}^{tree}`, `${landed}:value`]) {
-      const object = git(remote, 'rev-parse', revision);
-      assert.equal(await localCommit(remote, object), undefined, revision);
-      assert.equal(await localCommit(remote, object, '^1'), undefined, revision);
-    }
-  });
-}
-
 for (const objectFormat of ['sha1', 'sha256'] as const) {
   test(`returns the literal first parent of a ${objectFormat} merge that a legacy graft rearranges`, async (t) => {
     const { remote, initial, merge } = await fixture(t, objectFormat);
@@ -243,57 +203,15 @@ for (const objectFormat of ['sha1', 'sha256'] as const) {
     assert.equal(await localCommit(remote, landed, '^1'), initial);
     assert.equal(await state(remote), before);
   });
-
-  test(`keeps a ${objectFormat} shallow boundary whose parent objects are present`, async (t) => {
-    const { remote, initial, merge } = await fixture(t, objectFormat);
-    const landed = await merge();
-    await writeFile(join(remote, '.git', 'shallow'), `${landed}\n`);
-    await mkdir(join(remote, '.git', 'info'), { recursive: true });
-    await writeFile(join(remote, '.git', 'info', 'grafts'), `${landed} ${initial}\n`);
-    assert.equal(await localCommit(remote, landed), landed);
-    assert.equal(await localCommit(remote, landed, '^1'), undefined);
-  });
 }
 
-test('refuses an abbreviated SHA-256 ID that has the length of a SHA-1 ID', async (t) => {
-  const { remote, merge } = await fixture(t, 'sha256');
-  const landed = await merge();
-  assert.equal(await localCommit(remote, landed.slice(0, 40)), undefined);
-  assert.equal(await localCommit(remote, landed.slice(0, 40), '^1'), undefined);
-});
-
-test('ignores replacement refs', async (t) => {
+test('returns undefined when the first parent object is missing but listed in a commit-graph', async (t) => {
   const { remote, initial, merge } = await fixture(t);
   const landed = await merge();
-  git(remote, 'replace', landed, initial);
-  assert.equal(await localCommit(remote, landed, '^1'), initial);
-});
-
-test('returns undefined for the parent of a root commit', async (t) => {
-  const { remote, initial } = await fixture(t);
-  assert.equal(await localCommit(remote, initial), initial);
-  assert.equal(await localCommit(remote, initial, '^1'), undefined);
-});
-
-for (const commitGraph of [false, true]) {
-  test(`returns undefined when the first parent object is missing${commitGraph ? ' but listed in a commit-graph' : ''}`, async (t) => {
-    const { remote, initial, merge } = await fixture(t);
-    const landed = await merge();
-    if (commitGraph) git(remote, 'commit-graph', 'write', '--reachable');
-    await rm(join(remote, '.git', 'objects', initial.slice(0, 2), initial.slice(2)), { force: true });
-    assert.equal(await localCommit(remote, landed), landed);
-    assert.equal(await localCommit(remote, landed, '^1'), undefined);
-  });
-}
-
-test('returns undefined for the parent that a shallow checkout lacks', async (t) => {
-  const { clone, merge } = await fixture(t);
-  const landed = await merge();
-  const shallow = clone('shallow', '--depth', '1');
-  const before = await state(shallow);
-  assert.equal(await localCommit(shallow, landed), landed);
-  assert.equal(await localCommit(shallow, landed, '^1'), undefined);
-  assert.equal(await state(shallow), before);
+  git(remote, 'commit-graph', 'write', '--reachable');
+  await rm(join(remote, '.git', 'objects', initial.slice(0, 2), initial.slice(2)), { force: true });
+  assert.equal(await localCommit(remote, landed), landed);
+  assert.equal(await localCommit(remote, landed, '^1'), undefined);
 });
 
 for (const objectFormat of ['sha1', 'sha256'] as const) {

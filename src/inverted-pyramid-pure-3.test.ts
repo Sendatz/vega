@@ -1,106 +1,69 @@
 import assert from 'node:assert/strict';
-
-import { writeFileSync } from 'node:fs';
-
+import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-
 import { test } from 'node:test';
+import { resolveCachePaths } from './core/cache.js';
+import { defaultFleetStorePath, loadFleetStore, saveFleetStore } from './core/fleet.js';
+import { mergePolicyPacks } from './core/policy-pack.js';
+import { computeWorktreeId } from './core/stack-detector.js';
+import { computeConfigHash } from './core/trust.js';
+import { computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, recordVerdict } from './core/verdict-ledger.js';
+import { fixture, previewLanding, recordArgs } from './inverted-pyramid.test.fixture.js';
 
-import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
+test('the shared stores import legacy records from each linked checkout and preserve signed verdicts', async (t) => {
+  const main = fixture(t);
+  const policy = { policyPreset: 'strict' } as const;
+  const baseSha = main.commit('.svega.json', JSON.stringify(policy), 'Configure repository policy');
+  const a = main.checkout(join(main.root, 'legacy-a'));
+  const b = main.checkout(join(main.root, 'legacy-b'));
+  main.git('worktree', 'add', '-qb', 'legacy-a', a.cwd);
+  main.git('worktree', 'add', '-qb', 'legacy-b', b.cwd);
+  const key = 'legacy-verifier-key';
+  main.env.SVEGA_VERIFIER_SIGNING_KEY = key;
+  await main.json(['fleet', 'add', '--id', 'existing', '--title', 'Existing shared item', '--branch', 'main', '--owner', 'builder']);
+  main.git('switch', '-qc', 'shared-topic');
+  main.commit('shared.txt', 'Shared\n', 'Shared change');
+  const sharedVerdict = await main.json(recordArgs('#43'));
+  const records = new Map<string, unknown>([['#43', sharedVerdict]]);
+  for (const [checkout, id, prRef] of [[a, 'legacy-a', '41'], [b, 'legacy-b', '42']] as const) {
+    const headSha = checkout.commit(`${id}.txt`, `${id}\n`, `Change ${id}`);
+    const root = realpathSync(checkout.cwd);
+    const cache = resolveCachePaths('generic', computeWorktreeId(root), main.env);
+    const path = defaultFleetStorePath(cache);
+    const store = await loadFleetStore(path, root);
+    const item = {
+      id, title: id, branch: id, prNumber: Number(prRef), ownerId: 'builder', stage: 'verify',
+      startedAt: store.updatedAt, stuckAfterMs: 1000, attempts: 1, rebasedCount: 0,
+    } as const;
+    await saveFleetStore(path, { ...store, items: [item, { ...item, id: 'existing', title: 'Legacy duplicate' }] });
+    const policyHash = computeConfigHash(mergePolicyPacks([{
+      manifest: { ...policy, version: 1, id: 'repo', name: 'Repository overlay', scope: 'project' },
+      source: 'repo:overlay', layer: 'repo', packDir: root,
+    }]));
+    const verdict = await recordVerdict(defaultVerdictLedgerPath(cache), {
+      prRef, baseSha, headSha, policyHash, patchId: await computeGitPatchId(root, baseSha, headSha),
+      deltaFingerprint: await computeDeltaFingerprint(root, baseSha, headSha), ownerId: 'builder', verifierId: 'reviewer',
+      decision: 'pass', summary: `Reviewed ${id}`, liveEvidence: ['test run'], gateSummary: 'Passed', gateLoosening: [],
+    }, { verifierSigningKey: key });
+    records.set(prRef, verdict);
+    const { receiptDigest: _digest, signature: _signature, ...input } = verdict;
+    await recordVerdict(defaultVerdictLedgerPath(cache), { ...input, prRef: '43' }, { verifierSigningKey: key });
+  }
 
-test('fleet audits live side effects, suppresses quiet ticks, and reports yield, cost, and reverts', async (t) => {
-  const { root, git, cli, json, commit } = fixture(t);
-  const add = (id: string, ...flags: string[]) => json([
-    'fleet', 'add', '--id', id, '--title', id, '--branch', id, '--owner', 'builder', ...flags,
+  assert.partialDeepStrictEqual(await main.json(['fleet', 'list']), [
+    { id: 'existing', title: 'Existing shared item' }, { id: 'legacy-a' }, { id: 'legacy-b' },
   ]);
-  const update = (id: string, ...flags: string[]) => json(['fleet', 'update', '--id', id, ...flags]);
-  await add('stalled', '--stage', 'build', '--stuck-after-ms', '1');
-  await add('waiting', '--stage', 'verify', '--stuck-after-ms', '1');
-  await add('moving', '--stage', 'repro', '--model', 'builder-model');
-  await add('shipped', '--model', 'builder-model');
-  await add('reverted', '--model', 'builder-model');
-  await update('moving', '--stage', 'build', '--repro', 'Verified the bug', '--rebased', '1');
-  await update('shipped', '--stage', 'verify', '--pr', '7');
-  await update('shipped', '--stage', 'merged', '--attempts', '1', '--cost', '1.5', '--duration-ms', '300');
-  await update('reverted', '--stage', 'land', '--pr', '8');
-  await update('reverted', '--stage', 'merged', '--attempts', '2', '--cost', '2', '--duration-ms', '600', '--reverted');
-  const head = commit('change.txt', 'Test fixture\n', 'Add verified change');
-  await json([...recordArgs('7'), '--base', 'HEAD^', '--model', 'review-model', '--cost', '0.5']);
-
-  const now = '2099-01-01T00:00:00.000Z';
-  const later = '2099-01-01T00:00:01.000Z';
-  const path = join(root, 'observations.json');
-  const observe = (trailAt: string) => writeFileSync(path, JSON.stringify({
-    waiting: { waitingOnHuman: true }, moving: { pushedSha: head, trailAt, ciState: 'pending' },
-  }));
-  observe(now);
-  const options = ['--observations', '../observations.json'];
-  assert.partialDeepStrictEqual(await json(['fleet', 'audit', ...options, '--now', now]), {
-    changedSinceLastTick: true, replaceIds: [], waitingIds: ['waiting'],
-  });
-  const audit = ['fleet', 'audit', ...options, '--now', later];
-  assert.partialDeepStrictEqual(await json(audit), { changedSinceLastTick: true, replaceIds: ['stalled'], waitingIds: ['waiting'] });
-  observe('2098-12-31T23:59:00.000Z');
-  assert.partialDeepStrictEqual(await json(audit), { changedSinceLastTick: false, replaceIds: ['stalled'], waitingIds: ['waiting'] });
-  const quiet = await cli(...audit);
-  assert.equal(quiet.status, 0, quiet.stderr);
-  assert.match(quiet.stdout, /no liveness changes/i);
-  const items = await json(['fleet', 'list']);
-  assert.ok(Array.isArray(items));
-  assert.partialDeepStrictEqual(items.find((item: unknown) => typeof item === 'object' && item !== null
-    && 'id' in item && item.id === 'moving'), {
-    stage: 'build', lastPushedSha: head, lastTrailAt: now, reproEvidence: 'Verified the bug', rebasedCount: 1,
-  });
-  assert.partialDeepStrictEqual(await json(['fleet', 'metrics']), {
-    totalItems: 5, mergedCount: 2, revertedCount: 1, revertRate: 0.5, firstPassYield: 0.2,
-    totalEstimatedCostUsd: 4, avgCostPerMergedUsd: 2, avgDurationMs: 450,
-    byModel: { 'builder-model': { runs: 3, passes: 2, firstPassCount: 1, totalCostUsd: 3.5 },
-      'review-model': { runs: 1, passes: 1, firstPassRate: 1, totalCostUsd: 0.5 } },
-  });
-  const summary = await cli('fleet', 'summary', ...options);
-  assert.equal(summary.status, 0, summary.stderr);
-  assert.match(summary.stdout, /^# Fleet brief/);
-  assert.match(summary.stdout, /Revert rate 50\.0%/);
-  assert.match(summary.stdout, /First-pass yield 20\.0%/);
-  assert.match(summary.stdout, /## Waiting for an operator decision[\s\S]*waiting/);
-  assert.partialDeepStrictEqual(await json(['fleet', 'summary', ...options]), {
-    audit: { waitingIds: ['waiting'] }, metrics: { mergedCount: 2 },
-  });
-  const removedAlias = await cli('fleet', 'ketchup', ...options);
-  assert.equal(removedAlias.status, 1);
-  assert.match(removedAlias.stderr, /Parallel-tasks action/);
-  assert.equal(git('status', '--porcelain'), '');
-});
-
-test('fleet audit gives new items a first observation window and preserves fresh pushes across ticks', async (t) => {
-  const { root, git, json } = fixture(t);
-  await json(['fleet', 'add', '--id', 'fresh', '--title', 'New task', '--branch', 'fresh', '--owner', 'builder',
-    '--stuck-after-ms', '1000']);
-  await json(['fleet', 'add', '--id', 'moving', '--title', 'Active task', '--branch', 'moving', '--owner', 'builder',
-    '--stuck-after-ms', '1000']);
-  const head = git('rev-parse', 'HEAD');
-  const observation = join(root, 'observations.json');
-  writeFileSync(observation, JSON.stringify({ moving: { pushedSha: head } }));
-  const now = Date.now() + 10_000;
-  const audit = (at: number) => json(['fleet', 'audit', '--observations', observation, '--now', new Date(at).toISOString()]);
-  assert.partialDeepStrictEqual(await audit(now), {
-    replaceIds: [], items: [{ id: 'fresh', health: 'healthy' }, { id: 'moving', health: 'healthy' }],
-  });
-  assert.partialDeepStrictEqual(await audit(now + 1), {
-    replaceIds: [], items: [{ id: 'fresh', health: 'healthy' }, { id: 'moving', health: 'healthy' }],
-  });
-  assert.partialDeepStrictEqual(await audit(now + 1001), {
-    replaceIds: ['fresh', 'moving'], items: [{ id: 'fresh', health: 'stuck' }, { id: 'moving', health: 'stuck' }],
-  });
-  const directUpdated = await json(['fleet', 'update', '--id', 'fresh', '--pushed-sha', head]);
-  assert.ok(typeof directUpdated === 'object' && directUpdated !== null && 'lastPushedAt' in directUpdated
-    && typeof directUpdated.lastPushedAt === 'string');
-  const pushedAtMs = Date.parse(directUpdated.lastPushedAt);
-  writeFileSync(observation, JSON.stringify({}));
-  assert.partialDeepStrictEqual(await audit(pushedAtMs + 500), {
-    items: [{ id: 'fresh', health: 'healthy' }, { id: 'moving', health: 'healthy' }],
-  });
-  assert.partialDeepStrictEqual(await audit(now + 2000), {
-    items: [{ id: 'fresh', health: 'stuck' }, { id: 'moving', health: 'stuck' }],
-  });
+  const listing = await main.json(['verdict', 'list']);
+  assert.ok(Array.isArray(listing));
+  assert.deepEqual(new Map(listing.map((record) => [record.prRef, record])), records);
+  assert.partialDeepStrictEqual(await a.json(['verdict', 'check', '--pr', '41']), { valid: true });
+  assert.partialDeepStrictEqual(await previewLanding(main, b, '42'), { action: 'merge' });
+  main.git('switch', '-q', '--detach', 'legacy-a');
+  assert.partialDeepStrictEqual(await main.json(['verdict', 'check', '--pr', '41']), { valid: true });
+  await a.json(['fleet', 'update', '--id', 'legacy-a', '--stage', 'land']);
+  assert.partialDeepStrictEqual(await main.json(['fleet', 'list']), [{ id: 'existing' }, { id: 'legacy-a', stage: 'land' }, { id: 'legacy-b' }]);
+  main.git('worktree', 'remove', a.cwd);
+  assert.deepEqual(await main.json(['verdict', 'list']), listing);
+  assert.partialDeepStrictEqual(await main.json(['verdict', 'check', '--pr', '41']), { valid: true });
+  assert.partialDeepStrictEqual(await previewLanding(main, main, '41'), { action: 'merge' });
 });

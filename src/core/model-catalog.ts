@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   FormalModelCatalog,
@@ -589,6 +589,9 @@ export function parseFormalManifestFile(
 
 export interface DiscoverModelCatalogOptions {
   readonly worktreeRoot: string;
+  readonly worktreeRootIsReal?: boolean | undefined;
+  readonly rootEntryNames?: ReadonlySet<string> | undefined;
+  readonly rootDirents?: readonly Dirent[] | undefined;
   readonly explicitDirs?: readonly string[];
   readonly repositoryModelDirs?: readonly string[];
   readonly packFormalDirs?: readonly {
@@ -610,7 +613,9 @@ function compareEntries(a: FormalModelCatalogEntry, b: FormalModelCatalogEntry):
 }
 
 export function discoverModelCatalog(options: DiscoverModelCatalogOptions): FormalModelCatalog {
-  const worktreeReal = tryRealpath(resolve(options.worktreeRoot)) ?? resolve(options.worktreeRoot);
+  const worktreeReal = options.worktreeRootIsReal
+    ? options.worktreeRoot
+    : (tryRealpath(resolve(options.worktreeRoot)) ?? resolve(options.worktreeRoot));
   const maxEntries = options.maxEntries ?? MAX_MODEL_SCAN_ENTRIES;
   const maxDepth = options.maxDepth ?? MAX_MODEL_SCAN_DEPTH;
   const maxManifestBytes = options.maxManifestBytes ?? MAX_MODEL_MANIFEST_BYTES;
@@ -759,7 +764,9 @@ export function discoverModelCatalog(options: DiscoverModelCatalogOptions): Form
       scanRoot(resolvedDir, source, true);
     }
   } else {
-    scanRoot(join(worktreeReal, 'formal'), 'repository', false, { relativeRoot: 'formal' });
+    if (options.rootEntryNames === undefined || options.rootEntryNames.has('formal')) {
+      scanRoot(join(worktreeReal, 'formal'), 'repository', false, { relativeRoot: 'formal' });
+    }
 
     for (const repoDir of options.repositoryModelDirs ?? []) {
       const normalized = normalizeRepoRelativePath(repoDir);
@@ -797,15 +804,19 @@ export function discoverModelCatalog(options: DiscoverModelCatalogOptions): Form
 
       function broadWalk(current: string, depth: number): void {
         if (acc.truncated || depth > maxDepth) return;
-        const real = tryRealpath(current);
+        const real = depth === 0 ? worktreeReal : tryRealpath(current);
         if (real === undefined || broadVisited.has(real)) return;
         broadVisited.add(real);
 
-        let dirents;
-        try {
-          dirents = readdirSync(current, { withFileTypes: true });
-        } catch {
-          return;
+        let dirents: Dirent[];
+        if (depth === 0 && options.rootDirents !== undefined) {
+          dirents = [...options.rootDirents];
+        } else {
+          try {
+            dirents = readdirSync(current, { withFileTypes: true });
+          } catch {
+            return;
+          }
         }
         dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
