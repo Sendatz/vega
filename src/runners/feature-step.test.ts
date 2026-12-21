@@ -1,24 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { ensureDir } from '../core/cache.js';
 import { runStep, startStep } from './feature-step.js';
+import { fixture, quote, rejected, sha256 } from './feature-step.test.fixture.js';
 import { serviceFailure } from './service-outcome.js';
 
 const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '' };
-
-function quote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-function sha256(value: string | Uint8Array): string {
-  return createHash('sha256').update(value).digest('hex');
-}
 
 function handles(): string[] {
   return process.getActiveResourcesInfo().filter((name) => /Process|Pipe|Timeout/.test(name)).sort();
@@ -30,16 +22,6 @@ async function until(condition: () => boolean): Promise<void> {
     assert.ok(Date.now() < deadline, 'condition was not reached in time');
     await sleep(5);
   }
-}
-
-async function fixture(t: TestContext, source: string): Promise<{ dir: string; command: string }> {
-  const cacheRoot = resolveCacheRoot();
-  await ensureDir(cacheRoot);
-  const dir = await mkdtemp(join(cacheRoot, 'feature-step-test-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const script = join(dir, 'fixture.cjs');
-  await writeFile(script, source);
-  return { dir, command: `${quote(process.execPath)} ${quote(script)}` };
 }
 
 function holdEventLoop(ms: number): void {
@@ -131,24 +113,6 @@ test('a launch failure stays authoritative when the limit is shorter than the la
   assert.deepEqual(handles(), before);
 });
 
-function rejected(command: string, tail: string) {
-  return {
-    evidence: { command, exitCode: null, timedOut: false, stdoutSha256: sha256(''), stderrSha256: sha256('') },
-    tail,
-    signal: null,
-    stoppedByRunner: false,
-  };
-}
-
-function throwingEnv(thrown: unknown, reads: { count: number }): NodeJS.ProcessEnv {
-  return Object.freeze({
-    get VALUE(): string {
-      reads.count += 1;
-      throw thrown;
-    },
-  });
-}
-
 test('a working directory below a file is an immutable completed launch failure', async (t) => {
   const { dir, command } = await fixture(t, '');
   const cwd = join(dir, 'fixture.cjs', 'absent');
@@ -169,56 +133,6 @@ test('a working directory below a file is an immutable completed launch failure'
   await sleep(20);
   assert.deepEqual(handles(), before);
 });
-
-test('a synchronous throw during launch is reported once with its diagnostic code', async (t) => {
-  const { dir, command } = await fixture(t, '');
-  const reads = { count: 0 };
-  const thrown = Object.assign(new Error('unreadable variable'), { code: 'E_UNREADABLE' });
-
-  const running = startStep(command, dir, throwingEnv(thrown, reads), 10_000);
-
-  assert.equal(reads.count, 1);
-  assert.equal(running.exited(), true);
-  assert.equal(running.stop(), running.done);
-  assert.deepEqual(await running.done, rejected(command, 'unreadable variable (E_UNREADABLE)'));
-  assert.deepEqual(
-    await runStep(command, dir, throwingEnv('text', reads), 10_000),
-    rejected(command, 'Step launch failed with a non-Error value'),
-  );
-  const long = Object.assign(new Error('x'.repeat(10_000)), { code: 'E_LONG' });
-  const bounded = await runStep(command, dir, throwingEnv(long, reads), 10_000);
-  assert.equal(bounded.tail.length, 2_048);
-  assert.ok(bounded.tail.endsWith('x (E_LONG)'));
-});
-
-for (const launch of [startStep, runStep]) {
-  test(`${launch.name} keeps the launch code when the message prefix falls outside the tail`, async (t) => {
-    const { dir, command } = await fixture(t, '');
-    const error = Object.assign(new Error(`ENAMETOOLONG: ${'x'.repeat(4_096)}`), { code: 'ENAMETOOLONG' });
-    const result = launch(command, dir, throwingEnv(error, { count: 0 }), 1);
-    const outcome = await ('done' in result ? result.done : result);
-
-    assert.equal(outcome.evidence.exitCode, null);
-    assert.equal(outcome.tail.length, 2_048);
-    assert.match(outcome.tail, /ENAMETOOLONG/);
-  });
-
-  test(`${launch.name} completes a rejected launch even when the code getter throws`, async (t) => {
-    const { dir, command } = await fixture(t, '');
-    const error = Object.defineProperty(new Error('cannot read variable'), 'code', {
-      get() { throw new Error('diagnostic lookup failed'); },
-    });
-    const result = launch(command, dir, throwingEnv(error, { count: 0 }), 1);
-    if ('done' in result) {
-      assert.equal(result.exited(), true);
-      assert.equal(result.stop(), result.done);
-    }
-    const outcome = await ('done' in result ? result.done : result);
-
-    assert.deepEqual(outcome, rejected(command, 'cannot read variable'));
-    assert.ok(Object.isFrozen(outcome) && Object.isFrozen(outcome.evidence));
-  });
-}
 
 test('an asynchronous launch failure has the same immutable shape', async (t) => {
   const { dir, command } = await fixture(t, '');

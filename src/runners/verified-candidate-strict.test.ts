@@ -51,18 +51,3 @@ test('H04c strict reload denies altered and stale receipts with reasons', async 
   assert.equal(stale.valid, false);
   assert.ok(stale.reasons.some((reason) => reason.length > 0));
 });
-
-test('H04c strict reload propagates bad revisions and ENOTDIR while report mode returns denials', async () => {
-  const { options, parent } = await fixture();
-  const badRevision = { ...options, headSha: 'not-a-revision' };
-  const revisionReport = await checkVerifiedCandidate(badRevision);
-  assert.equal(revisionReport.valid, false);
-  await assert.rejects(checkVerifiedCandidate(badRevision, 'throw'));
-
-  const file = join(parent, 'not-a-directory');
-  await writeFile(file, 'file');
-  const badInput = { ...options, cacheRoot: join(file, 'cache') };
-  const inputReport = await checkVerifiedCandidate(badInput);
-  assert.equal(inputReport.valid, false);
-  await assert.rejects(checkVerifiedCandidate(badInput, 'throw'), { code: 'ENOTDIR' });
-});

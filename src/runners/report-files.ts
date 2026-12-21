@@ -10,6 +10,7 @@ export interface TestWorkspace {
 export type NamesFile = (name: string, whenExhausted?: boolean) => boolean;
 
 const MAX_FILE_PROBES = 256;
+const MAX_SMALL_DIR_INDEX = 64;
 const MAX_SYMLINK_HOPS = 8;
 
 const SEPARATOR = sep === '/' ? '/' : /[\\/]/;
@@ -142,12 +143,52 @@ function scanDirectory({ root, cwd }: TestWorkspace, limit: number): DirectorySc
   return { reads, proven: false };
 }
 
+interface SmallDirIndex {
+  readonly exactFiles: ReadonlySet<string>;
+  readonly lowerNfcEntries: ReadonlySet<string>;
+}
+
+function tryIndexSmallDir(roots: Roots, cwd: string): SmallDirIndex | null {
+  if (cwd.split(SEPARATOR).includes('..')) return null;
+  const cwdParts = afterRoot(roots, cwd.split(SEPARATOR));
+  if (cwdParts === undefined || cwdParts.includes('..')) return null;
+  const targetCwd = join(roots.real, ...cwdParts);
+  try {
+    if (!isDirectoryWithoutLinks(roots.real, targetCwd)) return null;
+    const directory = opendirSync(targetCwd);
+    try {
+      const exactFiles = new Set<string>();
+      const lowerNfcEntries = new Set<string>();
+      let count = 0;
+      for (;;) {
+        const entry = directory.readSync();
+        if (entry === null) return { exactFiles, lowerNfcEntries };
+        count += 1;
+        if (count > MAX_SMALL_DIR_INDEX) return null;
+        if (entry.isFile()) exactFiles.add(entry.name);
+        lowerNfcEntries.add(entry.name.toLowerCase());
+        lowerNfcEntries.add(entry.name.normalize('NFC').toLowerCase());
+      }
+    } finally {
+      directory.closeSync();
+    }
+  } catch {
+    return null;
+  }
+}
+
 type WorkspaceFiles = NamesFile & { readonly noMultilineChildren: () => boolean };
 
-export function workspaceFiles(workspace: TestWorkspace | undefined): WorkspaceFiles {
+export function workspaceFiles(
+  workspace: TestWorkspace | undefined,
+  options?: { readonly immutableSnapshot?: boolean },
+): WorkspaceFiles {
   if (workspace === undefined) return Object.assign(() => false, { noMultilineChildren: () => false });
+  const immutableSnapshot = options?.immutableSnapshot === true;
   let scan: DirectoryScan | undefined;
   let resolvedWorkspace: { readonly roots: Roots; readonly cwd: string } | null | undefined;
+  let smallCwdIndex: SmallDirIndex | null | undefined;
+  let singleSegmentProbes = 0;
   const known = new Map<string, boolean>();
   const probe = (name: string): boolean => {
     if (resolvedWorkspace === undefined) {
@@ -162,6 +203,28 @@ export function workspaceFiles(workspace: TestWorkspace | undefined): WorkspaceF
       }
     }
     if (resolvedWorkspace === null) return false;
+    if (
+      immutableSnapshot
+      && name !== ''
+      && name !== '.'
+      && name !== '..'
+      && !name.includes('/')
+      && !name.includes('\\')
+    ) {
+      singleSegmentProbes += 1;
+      if (smallCwdIndex === undefined && singleSegmentProbes >= 2) {
+        smallCwdIndex = tryIndexSmallDir(resolvedWorkspace.roots, resolvedWorkspace.cwd);
+      }
+      if (smallCwdIndex !== null && smallCwdIndex !== undefined) {
+        if (smallCwdIndex.exactFiles.has(name)) return true;
+        if (
+          !smallCwdIndex.lowerNfcEntries.has(name.toLowerCase())
+          && !smallCwdIndex.lowerNfcEntries.has(name.normalize('NFC').toLowerCase())
+        ) {
+          return false;
+        }
+      }
+    }
     try {
       return isFileWithin(resolvedWorkspace.roots, unnormalized(resolvedWorkspace.cwd, name));
     } catch {

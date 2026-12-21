@@ -63,7 +63,7 @@ function hasClearSpecBoundaries(parsed: ParsedReports, raw: string): boolean {
 
 export function classifyTestExecution(input: TestExecutionInput): TestExecutionEvidence {
   if (input.startupFailure !== undefined) return { status: 'not-run' };
-  const namesFile = workspaceFiles(input.workspace);
+  const namesFile = workspaceFiles(input.workspace, { immutableSnapshot: true });
   const selected = selectedSpecFile(input, namesFile);
   const namesStdoutFile: NamesFile = selected === undefined ? namesFile : (name, whenExhausted) =>
     (!name.includes('\n') || name === selected) && namesFile(name, whenExhausted);
