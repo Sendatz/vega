@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -645,7 +645,6 @@ function parseLooseTreeRawEntries(
     const entryNul = raw.indexOf(0x00, sp + 1);
     if (entryNul < 0 || entryNul + 1 + oidByteLen > raw.length) return undefined;
     const mode = raw.subarray(offset, sp).toString('latin1');
-    if (mode === '160000') return undefined;
     const nameBytes = Buffer.from(raw.subarray(sp + 1, entryNul));
     const key = nameBytes.toString('latin1');
     const oid = raw.subarray(entryNul + 1, entryNul + 1 + oidByteLen).toString('hex');
@@ -1113,12 +1112,16 @@ function isSystemGitCandidateActive(): boolean {
   return isSystemGitActive();
 }
 
-interface PendingMaterializeFile {
-  readonly relPath: string;
+interface PendingMaterializeEntry {
   readonly pathBuf: Buffer;
-  readonly exec: boolean;
+  readonly mode: 0o100644 | 0o100755 | 0o120000 | 0o160000;
   readonly oidBuf: Buffer;
   readonly bytes: Buffer;
+}
+
+function throwDiskCollision(ownerBuf: Buffer, otherBuf: Buffer): never {
+  const names = [ownerBuf, otherBuf].map((buf) => JSON.stringify(buf.toString('utf8')));
+  throw new Error(`Cannot materialize the candidate: ${names.join(' and ')} are one file on this disk`);
 }
 
 function tryMaterializeSmallCandidate(
@@ -1128,17 +1131,19 @@ function tryMaterializeSmallCandidate(
   objectsDirs: readonly string[],
   hasPackFiles: boolean,
 ): boolean {
-  if (!isSystemGitCandidateActive()) return false;
+  if (process.platform === 'win32' || !isSystemGitCandidateActive()) return false;
   const expectedLen = objectFormat === 'sha256' ? 64 : 40;
   const oidByteLen = objectFormat === 'sha256' ? 32 : 20;
   const flagsOffset = 40 + oidByteLen;
   const nameOffset = 42 + oidByteLen;
-  const files: PendingMaterializeFile[] = [];
-  const dirsToCreate: string[] = [];
+  const slashBuf = Buffer.from('/', 'latin1');
+  const emptyBuf = Buffer.alloc(0);
+  const entries: PendingMaterializeEntry[] = [];
+  const dirsToCreate: Buffer[] = [];
   let visitedTrees = 0;
-  const walkTree = (treeOid: string, prefix: string): boolean => {
+  const walkTree = (treeOid: string, prefixBuf: Buffer | undefined): boolean => {
     visitedTrees += 1;
-    if (visitedTrees > 128 || files.length > 64) return false;
+    if (visitedTrees > 128 || entries.length > 64) return false;
     const raw = tryInflateLooseObject(objectsDirs, treeOid, expectedLen);
     if (raw === undefined) {
       if (!hasPackFiles) throw new Error(`Cannot materialize the candidate: missing tree object ${treeOid}`);
@@ -1146,7 +1151,7 @@ function tryMaterializeSmallCandidate(
     }
     const nul = raw.indexOf(0);
     if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return false;
-    const seenLower = new Set<string>();
+    const seenExact = new Set<string>();
     let offset = nul + 1;
     while (offset < raw.length) {
       const sp = raw.indexOf(0x20, offset);
@@ -1157,24 +1162,30 @@ function tryMaterializeSmallCandidate(
       const nameBytes = raw.subarray(sp + 1, entryNul);
       if (nameBytes.length === 0) return false;
       for (const b of nameBytes) {
-        if (b < 0x20 || b >= 0x7f || b === 0x2f) return false;
+        if (b === 0x00 || b === 0x2f) return false;
       }
-      const name = nameBytes.toString('latin1');
-      if (name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') {
+      const exactKey = nameBytes.toString('latin1');
+      if (seenExact.has(exactKey)) return false;
+      seenExact.add(exactKey);
+      const lower = exactKey.toLowerCase();
+      if (exactKey === '.' || exactKey === '..' || lower === '.git' || lower === '.gitignore' || lower === '.gitattributes') {
         return false;
       }
-      const lower = name.toLowerCase();
-      if (seenLower.has(lower)) return false;
-      seenLower.add(lower);
       const oidBuf = Buffer.from(raw.subarray(entryNul + 1, entryNul + 1 + oidByteLen));
       const oidHex = oidBuf.toString('hex');
       offset = entryNul + 1 + oidByteLen;
-      const rel = prefix === '' ? name : `${prefix}/${name}`;
+      const relBuf = prefixBuf === undefined
+        ? Buffer.from(nameBytes)
+        : Buffer.concat([prefixBuf, slashBuf, nameBytes]);
       if (mode === '40000' || mode === '040000') {
-        dirsToCreate.push(rel);
-        if (!walkTree(oidHex, rel)) return false;
-      } else if (mode === '100644' || mode === '100755') {
-        if (files.length >= 64) return false;
+        dirsToCreate.push(relBuf);
+        if (!walkTree(oidHex, relBuf)) return false;
+      } else if (mode === '160000') {
+        if (entries.length >= 64) return false;
+        dirsToCreate.push(relBuf);
+        entries.push({ pathBuf: relBuf, mode: 0o160000, oidBuf, bytes: emptyBuf });
+      } else if (mode === '100644' || mode === '100755' || mode === '120000') {
+        if (entries.length >= 64) return false;
         const blobObj = tryInflateLooseObject(objectsDirs, oidHex, expectedLen);
         if (blobObj === undefined) {
           if (!hasPackFiles) throw new Error(`Cannot materialize the candidate: missing blob object ${oidHex}`);
@@ -1184,11 +1195,11 @@ function tryMaterializeSmallCandidate(
         if (blobNul < 5 || blobObj.subarray(0, 5).toString('latin1') !== 'blob ') return false;
         const bytes = blobObj.subarray(blobNul + 1);
         if (bytes.length > 524_288) return false;
+        if (mode === '120000' && (bytes.length === 0 || bytes.includes(0))) return false;
         if (!createHash(objectFormat).update(blobObj).digest().equals(oidBuf)) return false;
-        files.push({
-          relPath: rel,
-          pathBuf: Buffer.from(rel, 'latin1'),
-          exec: mode === '100755',
+        entries.push({
+          pathBuf: relBuf,
+          mode: mode === '120000' ? 0o120000 : mode === '100755' ? 0o100755 : 0o100644,
           oidBuf,
           bytes,
         });
@@ -1198,46 +1209,65 @@ function tryMaterializeSmallCandidate(
     }
     return true;
   };
-  if (!walkTree(candidateTreeSha, '')) return false;
-  files.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
-  const owners = new Map<string, string>();
-  for (const dirRel of dirsToCreate) {
-    const fullDir = join(directory, dirRel);
-    mkdirSync(fullDir, { recursive: true });
-    const st = lstatSync(fullDir, { bigint: true });
+  if (!walkTree(candidateTreeSha, undefined)) return false;
+  entries.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+  const rootPrefixBuf = Buffer.from(`${directory}/`, 'utf8');
+  const owners = new Map<string, Buffer>();
+  for (const dirRelBuf of dirsToCreate) {
+    const fullDirBuf = Buffer.concat([rootPrefixBuf, dirRelBuf]);
+    const pre = lstatSync(fullDirBuf, { bigint: true, throwIfNoEntry: false });
+    if (pre !== undefined && !pre.isDirectory()) {
+      throwDiskCollision(owners.get(`${pre.dev}:${pre.ino}`) ?? dirRelBuf, dirRelBuf);
+    }
+    mkdirSync(fullDirBuf, { recursive: true });
+    const st = lstatSync(fullDirBuf, { bigint: true });
     const key = `${st.dev}:${st.ino}`;
-    if (owners.has(key)) return false;
-    owners.set(key, dirRel);
+    const existingOwner = owners.get(key);
+    if (existingOwner !== undefined) throwDiskCollision(existingOwner, dirRelBuf);
+    owners.set(key, dirRelBuf);
   }
   const entryBuffers: Buffer[] = [];
-  for (const file of files) {
-    const fullPath = join(directory, file.relPath);
-    writeFileSync(fullPath, file.bytes, { mode: file.exec ? 0o755 : 0o644 });
-    const st = lstatSync(fullPath, { bigint: true });
-    const key = `${st.dev}:${st.ino}`;
-    if (owners.has(key)) return false;
-    owners.set(key, file.relPath);
-    const entryLen = (nameOffset + file.pathBuf.length + 8) & ~7;
+  for (const item of entries) {
+    const entryLen = (nameOffset + item.pathBuf.length + 8) & ~7;
     const entry = Buffer.alloc(entryLen);
-    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-    entry.writeUInt32BE(file.exec ? 0o100755 : 0o100644, 24);
-    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-    file.oidBuf.copy(entry, 40);
-    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), flagsOffset);
-    file.pathBuf.copy(entry, nameOffset);
+    if (item.mode === 0o160000) {
+      entry.writeUInt32BE(0o160000, 24);
+    } else {
+      const fullPathBuf = Buffer.concat([rootPrefixBuf, item.pathBuf]);
+      const pre = lstatSync(fullPathBuf, { bigint: true, throwIfNoEntry: false });
+      if (pre !== undefined) {
+        throwDiskCollision(owners.get(`${pre.dev}:${pre.ino}`) ?? item.pathBuf, item.pathBuf);
+      }
+      if (item.mode === 0o120000) {
+        symlinkSync(item.bytes, fullPathBuf);
+      } else {
+        writeFileSync(fullPathBuf, item.bytes, { mode: item.mode === 0o100755 ? 0o755 : 0o644 });
+      }
+      const st = lstatSync(fullPathBuf, { bigint: true });
+      const key = `${st.dev}:${st.ino}`;
+      const existingOwner = owners.get(key);
+      if (existingOwner !== undefined) throwDiskCollision(existingOwner, item.pathBuf);
+      owners.set(key, item.pathBuf);
+      entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
+      entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
+      entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
+      entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
+      entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
+      entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
+      entry.writeUInt32BE(item.mode, 24);
+      entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
+      entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
+      entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
+    }
+    item.oidBuf.copy(entry, 40);
+    entry.writeUInt16BE(Math.min(item.pathBuf.length, 0x0fff), flagsOffset);
+    item.pathBuf.copy(entry, nameOffset);
     entryBuffers.push(entry);
   }
   const header = Buffer.alloc(12);
   header.write('DIRC', 0, 'latin1');
   header.writeUInt32BE(2, 4);
-  header.writeUInt32BE(files.length, 8);
+  header.writeUInt32BE(entries.length, 8);
   const body = Buffer.concat([header, ...entryBuffers]);
   const trailer = createHash(objectFormat).update(body).digest();
   writeFileSync(join(directory, '.git', 'index'), Buffer.concat([body, trailer]));

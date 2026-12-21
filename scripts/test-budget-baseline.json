@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 87,
-    "maxTotalLegacyCases": 569,
-    "maxTotalLegacySourceBytes": 797065
+    "maxTotalLegacyCases": 554,
+    "maxTotalLegacySourceBytes": 793069
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -174,13 +174,13 @@
     },
     "src/cli-mission-schedule.test.ts": {
       "limits": {
-        "cases": 14,
-        "sourceBytes": 11204,
-        "fsOps": 43520,
-        "fixtureBytes": 5767168,
-        "spawnAttempts": 223,
-        "realTimerRequests": 16,
-        "requestedDelayMs": 5120
+        "cases": 10,
+        "sourceBytes": 9494,
+        "fsOps": 26624,
+        "fixtureBytes": 4194304,
+        "spawnAttempts": 16,
+        "realTimerRequests": 12,
+        "requestedDelayMs": 500
       }
     },
     "src/cli-risk-landing.test.ts": {
@@ -394,11 +394,10 @@
     },
     "src/runners/candidate-checkout.test.ts": {
       "limits": {
-        "cases": 13,
-        "sourceBytes": 5121,
-        "fsOps": 4608,
+        "cases": 2,
+        "sourceBytes": 2835,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 69
+        "spawnAttempts": 32
       }
     },
     "src/runners/candidate.test.ts": {

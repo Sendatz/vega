@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { format, promisify } from 'node:util';
 import vm from 'node:vm';
 import { tryRunInstalledFakeGhInProcess } from './cli-landing.test.fixture.js';
-import { runCli } from './cli-main.js';
+import { runCli, type CliIO } from './cli-main.js';
 import { copyTemplateDirSync } from './core/cache.js';
 import { resolvedInitialSystemGitPath, tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
@@ -1228,6 +1228,7 @@ export async function runCliInProcess(
     readonly input?: string;
     readonly timeoutMs?: number;
     readonly workExecutor?: WorkExecutor;
+    readonly commandExecutor?: CliIO['commandExecutor'];
   } = {},
 ): Promise<CliRunResult> {
   if (options.env?.NODE_OPTIONS) {
@@ -1263,6 +1264,7 @@ export async function runCliInProcess(
     stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
     stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
     workExecutor: options.workExecutor ?? inProcessCliWorkExecutor,
+    ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
   });
   const code = options.env !== undefined ? await withAmbientEnv(options.env, execute) : await execute();
   return { code, status: code, stdout, stderr };

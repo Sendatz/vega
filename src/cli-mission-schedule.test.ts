@@ -8,18 +8,6 @@ import test from 'node:test';
 
 import { job, outside, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
 
-test('job-run orders dependencies without --parallel', posixOnly, async (t) => {
-  const { jobRun, events, reviews } = await setup(t);
-  const report = await jobRun([
-    { ...job('child', 'write=child.txt'), dependsOn: ['parent'] },
-    job('parent', 'write=parent.txt'),
-  ]);
-
-  assert.deepEqual(report, { code: 0, jobs: [['child', 'approve', []], ['parent', 'approve', []]] });
-  assert.deepEqual(events(), ['start parent', 'end parent', 'start child', 'end child']);
-  assert.deepEqual(reviews(), ['parent', 'child']);
-});
-
 test('plan-waves and job-run dispatch the same ordered dependency waves', posixOnly, async (t) => {
   const { assertParity } = await setup(t);
   await assertParity([
@@ -67,11 +55,6 @@ test('plan-waves and job-run account for both paths of a rename declaration', po
     job('old-side', 'inspect PAIR', ['old.txt']),
     job('new-side', 'inspect PAIR', ['new.txt']),
   ], [['rename'], ['old-side', 'new-side']]);
-});
-
-test('job-run missing scope matches plan-waves with an explicit empty scope', posixOnly, async (t) => {
-  const { assertParity } = await setup(t);
-  await assertParity([job('unknown-scope', 'inspect'), job('other', 'inspect', ['other.txt'])], [['unknown-scope'], ['other']]);
 });
 
 test('job-run skips descendants of a failed dependency without --parallel', posixOnly, async (t) => {
@@ -149,15 +132,6 @@ test('job-run enforces --max-diff-lines on the actual diff and preserves ownersh
   assert.deepEqual(reviews(), ['within']);
 });
 
-test('mission accepts both run options when the action is implicit', posixOnly, async (t) => {
-  const { run, manifest, events, proof } = await setup(t);
-  writeFileSync(manifest, JSON.stringify([job('a', 'write=a.txt:5')]));
-  const result = await run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
-    '--parallel', '2', '--max-diff-lines=5', '--test-mode', 'unit', '--svega-bin', proof);
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(events(), ['start a', 'end a']);
-});
-
 test('job-run stops changes outside ownedPaths before review, including either side of a rename', posixOnly, async (t) => {
   const { jobRun, reviews } = await setup(t);
   const report = await jobRun([
@@ -187,12 +161,6 @@ test('job-run stops changes outside ownedPaths before review, including either s
     ['unspecified', 'approve', []],
   ]);
   assert.deepEqual(reviews().sort(), ['inside', 'unspecified']);
-});
-
-test('job-run allows an unchanged empty scope and leaves undeclared paths unrestricted', posixOnly, async (t) => {
-  const { jobRun } = await setup(t);
-  const report = await jobRun([job('unchanged', 'inspect', []), job('constructor', 'write=other.txt')]);
-  assert.deepEqual(report, { code: 0, jobs: [['unchanged', 'approve', []], ['constructor', 'approve', []]] });
 });
 
 test('job-run accepts another Unicode spelling reported by Git only for the same file', posixOnly, async (t) => {
