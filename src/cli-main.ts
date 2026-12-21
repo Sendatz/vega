@@ -6522,6 +6522,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
         return runGenericTest({
           ...options, spec, dryRun, trustStatus: 'untrusted', trustFix: originTrust.fix,
           ...(spec.origin.packDir === undefined ? {} : { packDir: spec.origin.packDir }),
+          ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
         });
       }
     } else {
@@ -6578,6 +6579,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
       ...options, spec, dryRun, trustStatus,
       ...(originTrust.trusted ? {} : { trustFix: originTrust.fix }),
       ...(origin.packDir === undefined ? {} : { packDir: origin.packDir }),
+      ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
     }));
   }
   if (isolated) throw new Error(`No isolated command for mode "${mode}". Define tests.${mode}.isolatedCommand in a Policy Pack or .svega.json.`);
@@ -6592,7 +6594,7 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
     };
   }
   await assertOutsideWorktree(repo.root, cacheRoot);
-  return record(await runTsJsTest(options, settings.nativeEnvironment ?? args.env, settings.nativeLimits));
+  return record(await runTsJsTest(options, settings.nativeEnvironment ?? args.env, settings.nativeLimits, args.io.workExecutor));
 }
 
 async function runTests(args: Invocation): Promise<number> {

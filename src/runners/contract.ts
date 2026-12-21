@@ -221,8 +221,14 @@ function isRecord(data: unknown): data is Record<string, unknown> {
   return typeof data === 'object' && data !== null && !Array.isArray(data);
 }
 
-async function extractBackend(command: string, cwd: string): Promise<HttpRoute[]> {
-  const { stdout } = await execShell(command, { cwd, maxBuffer: 16 * 1024 * 1024 });
+async function extractBackend(
+  command: string,
+  cwd: string,
+  executor?: (command: string, cwd: string) => Promise<string>,
+): Promise<HttpRoute[]> {
+  const stdout = executor !== undefined
+    ? await executor(command, cwd)
+    : (await execShell(command, { cwd, maxBuffer: 16 * 1024 * 1024 })).stdout;
   const data: unknown = JSON.parse(stdout);
   if (!Array.isArray(data)) throw new Error('Expected the route extractor to print a JSON array.');
   const entries: unknown[] = data;
@@ -372,6 +378,7 @@ export async function runContractCheck(options: {
   readonly trustFix?: string;
   readonly changedFiles?: readonly string[];
   readonly cachePaths: CachePaths;
+  readonly executor?: (command: string, cwd: string) => Promise<string>;
 }): Promise<ContractReport> {
   const root = resolve(options.clientRoot);
   const findings: ContractFinding[] = [];
@@ -386,7 +393,7 @@ export async function runContractCheck(options: {
     const specPath = options.openApiSpecPath ?? options.contract?.openApiSpec;
     const [scanned, extracted] = await Promise.all([
       apiRoot === undefined ? [] : scanBackend(apiRoot),
-      command === undefined ? [] : extractBackend(command, apiRoot ?? root),
+      command === undefined ? [] : extractBackend(command, apiRoot ?? root, options.executor),
     ]);
     const hasBackend = apiRoot !== undefined || command !== undefined;
     const backend = [...scanned, ...extracted];

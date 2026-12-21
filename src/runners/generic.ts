@@ -20,6 +20,16 @@ function trustRequiredMessage(trustFix = 'svega trust approve'): string {
 }
 export { withoutReceiptSigningKeys };
 
+export type GenericCommandExecutor = (
+  command: string,
+  args: readonly string[],
+  options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
+) => Promise<{
+  readonly exitCode: number | null;
+  readonly stdout: Buffer | string;
+  readonly stderr: Buffer | string;
+}>;
+
 interface ShellResult {
   readonly exitCode: number;
   readonly stdout: string;
@@ -32,8 +42,31 @@ function runShell(command: string, cwd: string, options: {
   readonly env?: NodeJS.ProcessEnv;
   readonly sandboxProfile?: string;
   readonly directNode?: { readonly executable: string; readonly args: readonly string[] };
+  readonly executor?: GenericCommandExecutor;
 } = {}): Promise<ShellResult> {
-  const { timeoutMs, env = ambientEnv(), sandboxProfile, directNode } = options;
+  const { timeoutMs, env = ambientEnv(), sandboxProfile, directNode, executor } = options;
+  if (executor !== undefined && sandboxProfile === undefined) {
+    const cleanEnv = withoutReceiptSigningKeys({ ...env, NODE_TEST_CONTEXT: undefined });
+    const execOpts = { cwd, env: cleanEnv, timeoutMs: timeoutMs ?? 0 };
+    const pending = directNode !== undefined
+      ? executor(directNode.executable, directNode.args, execOpts)
+      : executor('/bin/sh', ['-c', command], execOpts);
+    return pending.then(
+      (res) => {
+        const stdout = typeof res.stdout === 'string' ? res.stdout : res.stdout.toString('utf8');
+        const stderr = typeof res.stderr === 'string' ? res.stderr : res.stderr.toString('utf8');
+        return {
+          exitCode: res.exitCode ?? 1,
+          stdout,
+          stderr,
+          ...(res.exitCode === null ? { failure: stderr || 'command failed to start' } : {}),
+        };
+      },
+      (error: unknown) => ({
+        exitCode: 1, stdout: '', stderr: '', failure: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
   return new Promise<ShellResult>((resolve) => {
     const spawnOptions = {
       cwd,
@@ -197,6 +230,7 @@ export async function runGenericTest(options: TestRunOptions & {
   readonly trustStatus?: TrustStatus;
   readonly trustFix?: string;
   readonly dryRun?: boolean;
+  readonly executor?: GenericCommandExecutor;
 }): Promise<TestRunResult> {
   const start = performance.now();
   const { mode, spec, worktreeRoot } = options;
@@ -267,7 +301,10 @@ export async function runGenericTest(options: TestRunOptions & {
         ? await regularNodeSpec(command, worktreeRoot, withoutReceiptSigningKeys({ ...runEnv, NODE_TEST_CONTEXT: undefined }))
         : undefined;
       const { exitCode, stdout, stderr, failure } = await runShell(command, worktreeRoot, {
-        ...sandbox, env: runEnv, ...(directNode === undefined ? {} : { directNode }),
+        ...sandbox,
+        env: runEnv,
+        ...(directNode === undefined ? {} : { directNode }),
+        ...(options.executor === undefined ? {} : { executor: options.executor }),
       });
       const boundary = plan !== undefined ? await evaluateOpaqueCommandBudgetBoundary(worktreeRoot, plan, command) : undefined;
       const baseStderr = failure === undefined ? stderr : [stderr, failure].filter(Boolean).join('\n');

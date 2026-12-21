@@ -1,9 +1,9 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { format, promisify } from 'node:util';
 import vm from 'node:vm';
@@ -865,15 +865,92 @@ function transpileSimpleEsmToCommonJs(source: string): string {
 }
 
 const builtinRequire = createRequire(import.meta.url);
+const realNodeExecPath = realpathSync(process.execPath);
+
+function isRealNodeOnPath(rawPath: string | undefined): boolean {
+  if (!rawPath) return false;
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, 'node');
+    const st = statSync(candidate, { throwIfNoEntry: false });
+    if (st?.isFile() && (st.mode & 0o111) !== 0) {
+      try {
+        return realpathSync(candidate) === realNodeExecPath;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+function discoverInProcessTestFiles(root: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry.isFile() && /\.[cm]?js$/i.test(entry.name)) {
+        const stem = entry.name.replace(/\.[cm]?js$/i, '');
+        if (/(?:^test$|[._-]test$|^test-)/i.test(stem)) found.push(full);
+      }
+    }
+  };
+  walk(root, 0);
+  return found.sort();
+}
+
+function parseSimpleShellWords(script: string): string[] | undefined {
+  if (/[\0\r\n|&;<>()`$\\]/.test(script)) return undefined;
+  const words: string[] = [];
+  let cur = '';
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i];
+    if (ch === undefined) continue;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      hasToken = true;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+    } else if (ch === ' ' || ch === '\t') {
+      if (hasToken) {
+        words.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+    } else {
+      cur += ch;
+      hasToken = true;
+    }
+  }
+  if (quote !== null) return undefined;
+  if (hasToken) words.push(cur);
+  return words.length > 0 ? words : undefined;
+}
 
 async function tryRunInProcessNodeScript(
   args: readonly string[],
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
   allowDirectFile = false,
 ): Promise<WorkExecResult | undefined> {
+  if (options.env.NODE_OPTIONS && options.env.NODE_OPTIONS.trim() !== '') return undefined;
   let evalCode: string | undefined;
   let testMode = false;
   let targetFile: string | undefined;
+  const extraTestFiles: string[] = [];
   const scriptArgs: string[] = [];
   let afterDashDash = false;
 
@@ -881,7 +958,8 @@ async function tryRunInProcessNodeScript(
     const arg = args[i];
     if (arg === undefined) continue;
     if (afterDashDash) {
-      scriptArgs.push(arg);
+      if (testMode && evalCode === undefined) extraTestFiles.push(arg);
+      else scriptArgs.push(arg);
       continue;
     }
     if (arg === '--') {
@@ -901,7 +979,11 @@ async function tryRunInProcessNodeScript(
       testMode = true;
       continue;
     }
-    if (arg.startsWith('--test-reporter=') || arg.startsWith('--input-type=')) {
+    if (arg === '--experimental-test-isolation=none' || arg.startsWith('--input-type=')) {
+      continue;
+    }
+    if (arg.startsWith('--test-reporter=')) {
+      if (arg !== '--test-reporter=tap') return undefined;
       continue;
     }
     if (arg.startsWith('-')) {
@@ -909,36 +991,62 @@ async function tryRunInProcessNodeScript(
     }
     if (targetFile === undefined) {
       targetFile = arg;
-      for (let j = i + 1; j < args.length; j++) {
-        const tail = args[j];
-        if (tail !== undefined) scriptArgs.push(tail);
+      if (!testMode) {
+        for (let j = i + 1; j < args.length; j++) {
+          const tail = args[j];
+          if (tail !== undefined) scriptArgs.push(tail);
+        }
+        break;
       }
-      break;
+    } else if (testMode) {
+      extraTestFiles.push(arg);
     }
   }
 
-  if (evalCode === undefined && targetFile === undefined) return undefined;
-  if (evalCode === undefined && !testMode && !allowDirectFile) return undefined;
-
-  let sourceToRun: string;
-  let filenameForScript: string;
-  if (evalCode !== undefined) {
-    sourceToRun = evalCode;
-    filenameForScript = join(options.cwd, '[eval]');
+  let resolvedTestFiles: string[] = [];
+  if (testMode && evalCode === undefined) {
+    if (targetFile !== undefined) {
+      resolvedTestFiles = [targetFile, ...extraTestFiles].map((f) => (isAbsolute(f) ? f : resolve(options.cwd, f)));
+      if (!resolvedTestFiles.every((f) => statSync(f, { throwIfNoEntry: false })?.isFile() === true)) {
+        return undefined;
+      }
+    } else {
+      resolvedTestFiles = discoverInProcessTestFiles(options.cwd);
+      if (resolvedTestFiles.length === 0) {
+        return buildWorkExecResult(
+          0,
+          'TAP version 13\n1..0\n# tests 0\n# suites 0\n# pass 0\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 0.1\n',
+        );
+      }
+    }
   } else {
-    if (targetFile === undefined) return undefined;
-    filenameForScript = isAbsolute(targetFile) ? targetFile : resolve(options.cwd, targetFile);
-    if (!statSync(filenameForScript, { throwIfNoEntry: false })?.isFile()) return undefined;
-    sourceToRun = readFileSync(filenameForScript, 'utf8');
+    if (evalCode === undefined && targetFile === undefined) return undefined;
+    if (evalCode === undefined && !testMode && !allowDirectFile) return undefined;
   }
 
-  if (/\b(?:setInterval|setTimeout|worker_threads|spawn|fork|Atomics|SharedArrayBuffer)\b|process\.kill\b/.test(sourceToRun)) {
-    return undefined;
+  const filesToExecute: { readonly source: string; readonly filename: string }[] = [];
+  if (evalCode !== undefined) {
+    filesToExecute.push({ source: evalCode, filename: join(options.cwd, '[eval]') });
+  } else if (testMode) {
+    for (const file of resolvedTestFiles) {
+      filesToExecute.push({ source: readFileSync(file, 'utf8'), filename: file });
+    }
+  } else {
+    if (targetFile === undefined) return undefined;
+    const filename = isAbsolute(targetFile) ? targetFile : resolve(options.cwd, targetFile);
+    if (!statSync(filename, { throwIfNoEntry: false })?.isFile()) return undefined;
+    filesToExecute.push({ source: readFileSync(filename, 'utf8'), filename });
+  }
+
+  for (const item of filesToExecute) {
+    if (/\b(?:setInterval|setTimeout|worker_threads|spawn|spawnSync|fork|Atomics|SharedArrayBuffer)\b|process\.kill\b/.test(item.source)) {
+      return undefined;
+    }
   }
 
   let stdoutText = '';
   let stderrText = '';
-  let registeredTests: { readonly name: string; readonly fn: () => unknown }[] = [];
+  const registeredTests: { readonly name: string; readonly skip?: boolean; readonly fn: () => unknown }[] = [];
   let usedNodeTest = testMode;
 
   const resolveInCwd = (p: string): string => (isAbsolute(p) ? p : resolve(options.cwd, p));
@@ -983,9 +1091,17 @@ async function tryRunInProcessNodeScript(
       usedNodeTest = true;
       registeredTests.push({ name: String(name), fn: fn ?? (() => undefined) });
     },
-    { default: undefined as unknown },
+    {
+      default: undefined as unknown,
+      test: undefined as unknown,
+      skip: (name: string) => {
+        usedNodeTest = true;
+        registeredTests.push({ name: String(name), skip: true, fn: () => undefined });
+      },
+    },
   );
   testFn.default = testFn;
+  testFn.test = testFn;
 
   const moduleCache = new Map<string, { exports: Record<string, unknown> }>();
 
@@ -1045,13 +1161,15 @@ async function tryRunInProcessNodeScript(
     return modRecord.exports;
   };
 
+  const primaryFilename = filesToExecute[0]?.filename ?? join(options.cwd, '[eval]');
   const fakeProcess = {
     ...process,
+    exitCode: 0,
     cwd: () => options.cwd,
     env: { ...options.env },
     argv: evalCode !== undefined
       ? [process.execPath, ...scriptArgs]
-      : [process.execPath, filenameForScript, ...scriptArgs],
+      : [process.execPath, primaryFilename, ...scriptArgs],
     stdout: {
       write: (chunk: string | Uint8Array) => {
         stdoutText += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
@@ -1076,35 +1194,41 @@ async function tryRunInProcessNodeScript(
   };
 
   try {
-    const scriptDir = dirname(filenameForScript);
-    const req = (s: string) => loadLocalModuleSync(s, scriptDir);
-    const impDef = (s: string) => {
-      const m = loadLocalModuleSync(s, scriptDir);
-      return typeof m === 'object' && m !== null && 'default' in m ? (m as { default: unknown }).default : m;
-    };
-    const dynImp = async (s: string) => {
-      const m = loadLocalModuleSync(s, scriptDir);
-      return typeof m === 'object' && m !== null ? m : { default: m };
-    };
-    const transformedTop = transpileSimpleEsmToCommonJs(sourceToRun);
-    const topMod = { exports: {} as Record<string, unknown> };
-    const topScript = new vm.Script(
-      `(async function(exports, require, module, __filename, __dirname, __importSync, __importDefaultSync, __dynamicImport, process, console) {\n${transformedTop}\n})`,
-      { filename: filenameForScript },
-    );
-    const runTop = topScript.runInThisContext() as (
-      e: Record<string, unknown>,
-      r: (s: string) => unknown,
-      m: { exports: Record<string, unknown> },
-      fn: string,
-      dn: string,
-      imp: (s: string) => unknown,
-      impD: (s: string) => unknown,
-      dyn: (s: string) => Promise<unknown>,
-      proc: unknown,
-      con: unknown,
-    ) => Promise<void>;
-    await runTop(topMod.exports, req, topMod, filenameForScript, scriptDir, req, impDef, dynImp, fakeProcess, fakeConsole);
+    for (const item of filesToExecute) {
+      const beforeTests = registeredTests.length;
+      const scriptDir = dirname(item.filename);
+      const req = (s: string) => loadLocalModuleSync(s, scriptDir);
+      const impDef = (s: string) => {
+        const m = loadLocalModuleSync(s, scriptDir);
+        return typeof m === 'object' && m !== null && 'default' in m ? (m as { default: unknown }).default : m;
+      };
+      const dynImp = async (s: string) => {
+        const m = loadLocalModuleSync(s, scriptDir);
+        return typeof m === 'object' && m !== null ? m : { default: m };
+      };
+      const transformedTop = transpileSimpleEsmToCommonJs(item.source);
+      const topMod = { exports: {} as Record<string, unknown> };
+      const topScript = new vm.Script(
+        `(async function(exports, require, module, __filename, __dirname, __importSync, __importDefaultSync, __dynamicImport, process, console) {\n${transformedTop}\n})`,
+        { filename: item.filename },
+      );
+      const runTop = topScript.runInThisContext() as (
+        e: Record<string, unknown>,
+        r: (s: string) => unknown,
+        m: { exports: Record<string, unknown> },
+        fn: string,
+        dn: string,
+        imp: (s: string) => unknown,
+        impD: (s: string) => unknown,
+        dyn: (s: string) => Promise<unknown>,
+        proc: unknown,
+        con: unknown,
+      ) => Promise<void>;
+      await runTop(topMod.exports, req, topMod, item.filename, scriptDir, req, impDef, dynImp, fakeProcess, fakeConsole);
+      if (testMode && evalCode === undefined && registeredTests.length === beforeTests) {
+        registeredTests.push({ name: relative(options.cwd, item.filename), fn: () => undefined });
+      }
+    }
   } catch (err) {
     if (err instanceof InProcessExitSignal) {
       if (!usedNodeTest || registeredTests.length === 0) {
@@ -1121,10 +1245,20 @@ async function tryRunInProcessNodeScript(
     const tapLines: string[] = ['TAP version 13'];
     let passed = 0;
     let failed = 0;
+    let skipped = 0;
     for (let idx = 0; idx < registeredTests.length; idx++) {
       const entry = registeredTests[idx];
       if (entry === undefined) continue;
       tapLines.push(`# Subtest: ${entry.name}`);
+      if (entry.skip === true) {
+        skipped += 1;
+        tapLines.push(`ok ${idx + 1} - ${entry.name} # SKIP`);
+        tapLines.push('  ---');
+        tapLines.push('  duration_ms: 0.1');
+        tapLines.push("  type: 'test'");
+        tapLines.push('  ...');
+        continue;
+      }
       try {
         await entry.fn();
         passed += 1;
@@ -1157,14 +1291,14 @@ async function tryRunInProcessNodeScript(
     tapLines.push(`# pass ${passed}`);
     tapLines.push(`# fail ${failed}`);
     tapLines.push('# cancelled 0');
-    tapLines.push('# skipped 0');
+    tapLines.push(`# skipped ${skipped}`);
     tapLines.push('# todo 0');
     tapLines.push('# duration_ms 0.1');
     stdoutText += `${tapLines.join('\n')}\n`;
     return buildWorkExecResult(failed > 0 ? 1 : 0, stdoutText, stderrText);
   }
 
-  return buildWorkExecResult(0, stdoutText, stderrText);
+  return buildWorkExecResult(fakeProcess.exitCode, stdoutText, stderrText);
 }
 
 export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor((command, args, execOptions) => {
@@ -1212,9 +1346,28 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
   if ((command === '/bin/sh' || command === 'sh') && args.length === 2 && args[0] === '-c' && args[1] !== undefined) {
     const shRes = tryEvalSimpleShellProbe(args[1], execOptions);
     if (shRes !== undefined) return immediateWorkExecResult(shRes);
+    const words = parseSimpleShellWords(args[1]);
+    if (words !== undefined && words[0] !== undefined) {
+      const first = words[0];
+      if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(execOptions.env.PATH))) {
+        return tryRunInProcessNodeScript(words.slice(1), execOptions, true).then((nodeRes) =>
+          nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
+      }
+      if (
+        words.length === 1
+        && /^[A-Za-z0-9_.-]+$/.test(first)
+        && !['true', 'false', 'exit', 'echo', 'printf', 'pwd', 'cd'].includes(first)
+      ) {
+        const existsOnPath = (execOptions.env.PATH ?? '').split(delimiter).some((dir) =>
+          dir !== '' && statSync(join(dir, first), { throwIfNoEntry: false }) !== undefined);
+        if (!existsOnPath) {
+          return immediateWorkExecResult(buildWorkExecResult(127, '', `${first}: command not found\n`));
+        }
+      }
+    }
   }
-  if (command === process.execPath || basename(command) === 'node' || basename(command) === 'node.exe') {
-    return tryRunInProcessNodeScript(args, execOptions).then((nodeRes) =>
+  if (command === process.execPath || ((basename(command) === 'node' || basename(command) === 'node.exe') && isRealNodeOnPath(execOptions.env.PATH))) {
+    return tryRunInProcessNodeScript(args, execOptions, true).then((nodeRes) =>
       nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
   }
   return defaultWorkExecutor(command, args, execOptions);
