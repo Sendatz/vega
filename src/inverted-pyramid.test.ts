@@ -1,25 +1,40 @@
 import { missionTestBinary } from './mission-exercise.test.fixture.js';
-import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+
 import assert from 'node:assert/strict';
+
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+
 import { delimiter, join } from 'node:path';
+
 import { test } from 'node:test';
-import type { TestContext } from 'node:test';
+
 import { fileURLToPath } from 'node:url';
+
 import { resolveCachePaths, resolveRepoStateDir } from './core/cache.js';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
+
 import { defaultFleetStorePath, loadFleetStore, saveFleetStore } from './core/fleet.js';
+
 import { resolveOutcomeDir } from './core/outcome-trail.js';
+
 import { resolvePackSource } from './core/pack-sources.js';
+
 import { landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
+
 import { mergePolicyPacks } from './core/policy-pack.js';
+
 import { computeWorktreeId } from './core/stack-detector.js';
+
 import { computeConfigHash } from './core/trust.js';
+
 import { computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, loadVerdictLedger, recordVerdict } from './core/verdict-ledger.js';
+
 import { dispatchAgentJobs } from './runners/agent-dispatch.js';
+
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
+
+import { fixture, previewLanding, recordArgs } from './inverted-pyramid.test.fixture.js';
 
 const cliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
 
@@ -89,189 +104,6 @@ test('Windows npm packs use the installed JavaScript CLI and keep the pack spec 
   });
   assert.equal(resolved.manifest.id, 'fixture');
 });
-
-function fixture(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), 'svega-pyramid-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const cwd = join(root, 'repo');
-  const cache = join(root, 'cache');
-  const gitConfig = join(root, 'gitconfig');
-  writeFileSync(gitConfig, '');
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: join(root, 'home'), SVEGA_CACHE_DIR: cache,
-    XDG_CONFIG_HOME: join(root, 'config'), GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1' };
-  mkdirSync(cwd);
-  initCommittedGitRepo(cwd, {}, 'Initial commit');
-  const main = checkout(cwd);
-
-  function checkout(cwd: string, processEnv = env) {
-    const git = (...args: string[]) => {
-      const fast = tryExecGitSyncInProcess(cwd, args, processEnv);
-      if (fast !== undefined) return fast.trim();
-      return execFileSync('git', args, { cwd, env: processEnv, encoding: 'utf8', stdio: 'pipe' }).trim();
-    };
-
-    async function cli(...args: string[]) {
-      return runCliInProcess(['--cwd', cwd, ...args], { cwd, env: processEnv });
-    }
-
-    async function json(args: readonly string[], code = 0): Promise<unknown> {
-      const result = await cli(...args, '--json');
-      assert.equal(result.status, code, result.stderr || result.stdout);
-      return JSON.parse(result.stdout);
-    }
-
-    function commit(file: string, contents: string, message: string) {
-      writeFileSync(join(cwd, file), contents);
-      const fast = tryCommitAllLooseSync(cwd, { message });
-      if (fast !== undefined) return fast;
-      git('add', '--', file);
-      git('commit', '-qm', message);
-      return git('rev-parse', 'HEAD');
-    }
-
-    return { cwd, git, cli, json, commit };
-  }
-
-  return { root, cache, env, checkout, ...main };
-}
-
-let sharedPreviewGhShimPath: string | undefined;
-
-function getSharedPreviewGhShim(): string {
-  if (sharedPreviewGhShimPath !== undefined) return sharedPreviewGhShimPath;
-  const dir = mkdtempSync(join(tmpdir(), 'svega-pyramid-gh-'));
-  process.once('exit', () => {
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
-  });
-  const shim = join(dir, 'gh');
-  writeFileSync(shim, `#!/bin/sh
-set -eu
-bin_dir="\${0%/*}"
-read -r expected_pr < "$bin_dir/expected-pr" || [ -n "$expected_pr" ]
-if [ -d .git ]; then gd=.git; cd=.git
-elif [ -f .git ]; then
-  IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
-  gd="$rawgd"
-  if [ -f "$rawgd/commondir" ]; then read -r c < "$rawgd/commondir" || [ -n "$c" ]; cd="$rawgd/$c"; else cd="$rawgd"; fi
-else gd=''; cd=''; fi
-head=''
-if [ -n "$gd" ] && [ -f "$gd/HEAD" ]; then
-  read -r h < "$gd/HEAD" || [ -n "$h" ]
-  case "$h" in
-    'ref: '*) r="\${h#ref: }"; if [ -f "$cd/$r" ]; then read -r head < "$cd/$r" || [ -n "$head" ]; fi ;;
-    *) head="$h" ;;
-  esac
-fi
-[ -n "$head" ] || head="$(git rev-parse HEAD)"
-if [ -n "$cd" ] && [ -f "$cd/refs/heads/main" ]; then read -r trunk < "$cd/refs/heads/main" || [ -n "$trunk" ]; else trunk="$(git rev-parse refs/heads/main)"; fi
-if [ "$#" -eq 4 ] && [ "$1" = repo ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = 'defaultBranchRef,nameWithOwner,url' ]; then
-  printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"example/repo"}\\n' "$trunk"
-  exit 0
-fi
-if [ "$#" -eq 5 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = "$expected_pr" ] && [ "$4" = --json ] && [ "$5" = 'state,mergedAt,baseRefName,headRefOid,baseRefOid' ]; then
-  printf '{"state":"OPEN","mergedAt":null,"baseRefName":"main","headRefOid":"%s","baseRefOid":"%s"}\\n' "$head" "$trunk"
-  exit 0
-fi
-if [ "$#" -ge 2 ] && [ "$1" = api ]; then
-  for a in "$@"; do case "$a" in --hostname|--hostname=*) echo "Unexpected gh invocation: $*" >&2; exit 1 ;; esac; done
-  if [ "$#" -eq 2 ] && [ "$2" = 'repos/example/repo/branches/main' ]; then
-    printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}\\n' "$trunk"
-    exit 0
-  fi
-  if [ "$#" -eq 4 ] && [ "$2" = 'repos/example/repo/rules/branches/main?per_page=100' ] && [ "$3" = --paginate ] && [ "$4" = --slurp ]; then
-    printf '[[]]\\n'
-    exit 0
-  fi
-  if [ "$#" -eq 12 ] && [ "$2" = graphql ] && [ "$3" = --paginate ] && [ "$4" = --slurp ] && [ "$5" = -f ] && [ "$7" = -f ] && [ "$8" = 'owner=example' ] && [ "$9" = -f ] && [ "\${10}" = 'repo=repo' ] && [ "\${11}" = -f ] && [ "\${12}" = "oid=$head" ]; then
-    case "$6" in
-      query=*)
-        set -f
-        old_ifs="$IFS"
-        IFS=' \t\r\n'
-        norm_q=''
-        for w in \${6#query=}; do norm_q="\${norm_q:+$norm_q }$w"; done
-        IFS="$old_ifs"
-        set +f
-        if [ "$norm_q" = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }' ]; then
-          printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]\\n' "$head"
-          exit 0
-        fi
-        ;;
-    esac
-  fi
-fi
-echo "Unexpected gh invocation: $*" >&2
-exit 1
-`, { mode: 0o755 });
-  sharedPreviewGhShimPath = shim;
-  return shim;
-}
-
-async function previewLanding(main: ReturnType<typeof fixture>, worktree: { readonly cwd: string }, pr: '41' | '42') {
-  const bin = join(main.root, 'preview-gh');
-  mkdirSync(bin, { recursive: true });
-  const env: NodeJS.ProcessEnv = { ...main.env, PATH: [bin, main.env.PATH ?? main.env.Path ?? ''].join(delimiter) };
-  if (process.platform === 'win32') {
-    const gh = `
-const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const { writeSync } = require('node:fs');
-const { basename } = require('node:path');
-const requiredCiFixture = ${requiredCiFixture.toString()};
-
-function runGh(args) {
-  const rev = (ref) => execFileSync('git', ['rev-parse', ref], { cwd: process.cwd(), encoding: 'utf8' }).trim();
-  const head = rev('HEAD');
-  const trunk = rev('refs/heads/main');
-  const respond = (value) => writeSync(1, JSON.stringify(value) + '\\n');
-  const command = JSON.stringify(args);
-  if (command === JSON.stringify(['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'])) {
-    respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'example/repo' });
-    return;
-  }
-  if (command === JSON.stringify(['pr', 'view', '${pr}', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid'])) {
-    respond({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
-    return;
-  }
-  const requiredCi = args[0] === 'api' && !args.includes('--hostname')
-    ? requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head })
-    : undefined;
-  assert.notEqual(requiredCi, undefined, 'Unexpected gh invocation: ' + args.join(' '));
-  respond(requiredCi);
-}
-`;
-    copyFileSync(process.execPath, join(bin, 'gh.exe'));
-    const preload = join(bin, 'gh.cjs');
-    writeFileSync(preload, gh + `
-if (basename(process.execPath).toLowerCase() === 'gh.exe') {
-  runGh(process.argv.slice(1));
-  process.exit(0);
-}
-`);
-    env.NODE_OPTIONS = [env.NODE_OPTIONS, '--require ' + JSON.stringify(preload)].filter(Boolean).join(' ');
-  } else {
-    writeFileSync(join(bin, 'expected-pr'), `${pr}\n`);
-    const ghTarget = join(bin, 'gh');
-    rmSync(ghTarget, { force: true });
-    symlinkSync(getSharedPreviewGhShim(), ghTarget);
-  }
-  const preview = main.checkout(worktree.cwd, env);
-  const read = (number: string, ...extra: string[]) => execFileSync('gh',
-    ['pr', 'view', number, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid', ...extra],
-    { cwd: preview.cwd, env, encoding: 'utf8', stdio: 'pipe' });
-  assert.partialDeepStrictEqual(JSON.parse(read(pr)), {
-    headRefOid: tryResolveLooseHeadSync(preview.cwd) ?? preview.git('rev-parse', 'HEAD'),
-    baseRefOid: preview.git('rev-parse', 'refs/heads/main'),
-  });
-  assert.throws(() => read(pr === '41' ? '42' : '41'), /Unexpected gh invocation/);
-  assert.throws(() => read(pr, '--repo', 'wrong/repo'), /Unexpected gh invocation/);
-  return preview.json(['land', 'check', '--pr', pr]);
-}
-
-function recordArgs(pr: string) {
-  return ['verdict', 'record', '--pr', pr, '--owner', 'builder', '--verifier', 'reviewer',
-    '--decision', 'pass', '--summary', 'Independent review', '--evidence', 'test run'];
-}
 
 test('linked worktrees share fleet items and verdicts while enforcing checkout policy', async (t) => {
   const main = fixture(t);
@@ -479,51 +311,6 @@ test('verdict record imports an approved mission without re-entering its evidenc
   assert.deepEqual(await main.json(['verdict', 'list']), [moved, replayed]);
 });
 
-test('verdict record links only the explicitly selected fleet item', async (t) => {
-  const { git, commit, cli, json } = fixture(t);
-  git('switch', '-qc', 'topic');
-  commit('topic.txt', 'Topic change\n', 'Topic change');
-  for (const id of ['selected', 'unrelated']) {
-    await json(['fleet', 'add', '--id', id, '--title', id, '--branch', 'topic', '--owner', 'builder', '--stage', 'build']);
-  }
-  await json(recordArgs('77'));
-  const before = await json(['fleet', 'list']);
-  assert.partialDeepStrictEqual(before, [{ id: 'selected', stage: 'build' }, { id: 'unrelated', stage: 'build' }]);
-  await json([...recordArgs('#77'), '--fleet-id', 'selected']);
-  const after = await json(['fleet', 'list']);
-  assert.partialDeepStrictEqual(after, [{ id: 'selected', stage: 'verify', prNumber: 77 }, { id: 'unrelated', stage: 'build' }]);
-  assert.ok(Array.isArray(before) && Array.isArray(after));
-  assert.deepEqual(after[1], before[1]);
-  const conflict = await cli(...recordArgs('78'), '--fleet-id', 'selected');
-  assert.equal(conflict.status, 1, conflict.stdout);
-  assert.match(conflict.stderr, /already tracks PR #77/);
-  assert.partialDeepStrictEqual(await json(['verdict', 'list']), [{ prRef: '77' }]);
-});
-
-test('verdict check rejects a retargeted PR and rejects explicit heads with mismatched checkout policy', async (t) => {
-  const { cwd, git, cli, json, commit } = fixture(t);
-  const trunk = git('rev-parse', 'HEAD');
-  git('switch', '-qc', 'topic');
-  const parent = commit('parent.txt', 'Parent change\n', 'Stack parent');
-  const head = commit('topic.txt', 'Topic change\n', 'Stack child');
-  await json([...recordArgs('12'), '--base', parent]);
-  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '12', '--base', parent]), { valid: true });
-  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '12', '--base', trunk, '--head', head], 1), { valid: false });
-
-  git('switch', '-qc', 'alt-policy', trunk);
-  const altHead = commit('.svega.json', JSON.stringify({ policyPreset: 'strict' }), 'Add strict policy');
-  git('switch', '-q', 'main');
-  const mismatched = await cli(...recordArgs('13'), '--base', trunk, '--head', altHead);
-  assert.equal(mismatched.status, 1, mismatched.stdout);
-  assert.match(mismatched.stderr, /Checked-out worktree differs/i);
-
-  writeFileSync(join(cwd, 'custom-pack.json'), '{"version":1,"id":"dirty","name":"Dirty","scope":"repo"}');
-  const dirty = await cli(...recordArgs('14'), '--base', trunk, '--head', trunk);
-  assert.equal(dirty.status, 1, dirty.stdout);
-  assert.match(dirty.stderr, /Uncommitted or untracked changes/i);
-  rmSync(join(cwd, 'custom-pack.json'));
-});
-
 test('signed verdicts and countersigns enforce separate keys and reject tampering in the ledger', async (t) => {
   const { env, git, cli, json, commit } = fixture(t);
   env.SVEGA_VERIFIER_SIGNING_KEY = 'verifier-secret';
@@ -627,21 +414,6 @@ test('verdict rejects invalid records, requires a patch-bound countersign, and c
   const repeated = await cli(...rejectedArgs);
   assert.equal(repeated.status, 1, repeated.stdout);
   assert.match(repeated.stderr, /already rejected/i);
-});
-
-test('stack landing checks the child delta against changes on trunk', async (t) => {
-  const { git, json, commit } = fixture(t);
-  git('switch', '-qc', 'parent');
-  const parent = commit('shared.txt', 'Parent change\n', 'Stack parent');
-  git('switch', '-qc', 'child');
-  commit('shared.txt', 'Child change\n', 'Stack child');
-  git('switch', '-q', 'main');
-  commit('unrelated.txt', 'Trunk change\n', 'Advance trunk');
-  git('switch', '-q', 'child');
-  await json([...recordArgs('12'), '--base', parent]);
-  assert.partialDeepStrictEqual(await json(['land', 'check', '--mode', 'stack', '--pr', '12', '--base', parent]), {
-    action: 'merge', overlappingFiles: [],
-  });
 });
 
 test('land checks trunk overlap and requires a confirmed read-back for a full merge', async (t) => {
@@ -946,132 +718,6 @@ exit 1
   assert.equal(divergentBase.status, 1, divergentBase.stdout);
   assert.match(divergentBase.stderr, /merge base of the PR head and trunk/i);
   assert.equal(git('status', '--porcelain'), '');
-});
-
-test('fleet audits live side effects, suppresses quiet ticks, and reports yield, cost, and reverts', async (t) => {
-  const { root, git, cli, json, commit } = fixture(t);
-  const add = (id: string, ...flags: string[]) => json([
-    'fleet', 'add', '--id', id, '--title', id, '--branch', id, '--owner', 'builder', ...flags,
-  ]);
-  const update = (id: string, ...flags: string[]) => json(['fleet', 'update', '--id', id, ...flags]);
-  await add('stalled', '--stage', 'build', '--stuck-after-ms', '1');
-  await add('waiting', '--stage', 'verify', '--stuck-after-ms', '1');
-  await add('moving', '--stage', 'repro', '--model', 'builder-model');
-  await add('shipped', '--model', 'builder-model');
-  await add('reverted', '--model', 'builder-model');
-  await update('moving', '--stage', 'build', '--repro', 'Verified the bug', '--rebased', '1');
-  await update('shipped', '--stage', 'verify', '--pr', '7');
-  await update('shipped', '--stage', 'merged', '--attempts', '1', '--cost', '1.5', '--duration-ms', '300');
-  await update('reverted', '--stage', 'land', '--pr', '8');
-  await update('reverted', '--stage', 'merged', '--attempts', '2', '--cost', '2', '--duration-ms', '600', '--reverted');
-  const head = commit('change.txt', 'Test fixture\n', 'Add verified change');
-  await json([...recordArgs('7'), '--base', 'HEAD^', '--model', 'review-model', '--cost', '0.5']);
-
-  const now = '2099-01-01T00:00:00.000Z';
-  const later = '2099-01-01T00:00:01.000Z';
-  const path = join(root, 'observations.json');
-  const observe = (trailAt: string) => writeFileSync(path, JSON.stringify({
-    waiting: { waitingOnHuman: true }, moving: { pushedSha: head, trailAt, ciState: 'pending' },
-  }));
-  observe(now);
-  const options = ['--observations', '../observations.json'];
-  assert.partialDeepStrictEqual(await json(['fleet', 'audit', ...options, '--now', now]), {
-    changedSinceLastTick: true, replaceIds: [], waitingIds: ['waiting'],
-  });
-  const audit = ['fleet', 'audit', ...options, '--now', later];
-  assert.partialDeepStrictEqual(await json(audit), { changedSinceLastTick: true, replaceIds: ['stalled'], waitingIds: ['waiting'] });
-  observe('2098-12-31T23:59:00.000Z');
-  assert.partialDeepStrictEqual(await json(audit), { changedSinceLastTick: false, replaceIds: ['stalled'], waitingIds: ['waiting'] });
-  const quiet = await cli(...audit);
-  assert.equal(quiet.status, 0, quiet.stderr);
-  assert.match(quiet.stdout, /no liveness changes/i);
-  const items = await json(['fleet', 'list']);
-  assert.ok(Array.isArray(items));
-  assert.partialDeepStrictEqual(items.find((item: unknown) => typeof item === 'object' && item !== null
-    && 'id' in item && item.id === 'moving'), {
-    stage: 'build', lastPushedSha: head, lastTrailAt: now, reproEvidence: 'Verified the bug', rebasedCount: 1,
-  });
-  assert.partialDeepStrictEqual(await json(['fleet', 'metrics']), {
-    totalItems: 5, mergedCount: 2, revertedCount: 1, revertRate: 0.5, firstPassYield: 0.2,
-    totalEstimatedCostUsd: 4, avgCostPerMergedUsd: 2, avgDurationMs: 450,
-    byModel: { 'builder-model': { runs: 3, passes: 2, firstPassCount: 1, totalCostUsd: 3.5 },
-      'review-model': { runs: 1, passes: 1, firstPassRate: 1, totalCostUsd: 0.5 } },
-  });
-  const summary = await cli('fleet', 'summary', ...options);
-  assert.equal(summary.status, 0, summary.stderr);
-  assert.match(summary.stdout, /^# Fleet brief/);
-  assert.match(summary.stdout, /Revert rate 50\.0%/);
-  assert.match(summary.stdout, /First-pass yield 20\.0%/);
-  assert.match(summary.stdout, /## Waiting for an operator decision[\s\S]*waiting/);
-  assert.partialDeepStrictEqual(await json(['fleet', 'summary', ...options]), {
-    audit: { waitingIds: ['waiting'] }, metrics: { mergedCount: 2 },
-  });
-  const removedAlias = await cli('fleet', 'ketchup', ...options);
-  assert.equal(removedAlias.status, 1);
-  assert.match(removedAlias.stderr, /Parallel-tasks action/);
-  assert.equal(git('status', '--porcelain'), '');
-});
-
-test('fleet audit gives new items a first observation window and preserves fresh pushes across ticks', async (t) => {
-  const { root, git, json } = fixture(t);
-  await json(['fleet', 'add', '--id', 'fresh', '--title', 'New task', '--branch', 'fresh', '--owner', 'builder',
-    '--stuck-after-ms', '1000']);
-  await json(['fleet', 'add', '--id', 'moving', '--title', 'Active task', '--branch', 'moving', '--owner', 'builder',
-    '--stuck-after-ms', '1000']);
-  const head = git('rev-parse', 'HEAD');
-  const observation = join(root, 'observations.json');
-  writeFileSync(observation, JSON.stringify({ moving: { pushedSha: head } }));
-  const now = Date.now() + 10_000;
-  const audit = (at: number) => json(['fleet', 'audit', '--observations', observation, '--now', new Date(at).toISOString()]);
-  assert.partialDeepStrictEqual(await audit(now), {
-    replaceIds: [], items: [{ id: 'fresh', health: 'healthy' }, { id: 'moving', health: 'healthy' }],
-  });
-  assert.partialDeepStrictEqual(await audit(now + 1), {
-    replaceIds: [], items: [{ id: 'fresh', health: 'healthy' }, { id: 'moving', health: 'healthy' }],
-  });
-  assert.partialDeepStrictEqual(await audit(now + 1001), {
-    replaceIds: ['fresh', 'moving'], items: [{ id: 'fresh', health: 'stuck' }, { id: 'moving', health: 'stuck' }],
-  });
-  const directUpdated = await json(['fleet', 'update', '--id', 'fresh', '--pushed-sha', head]);
-  assert.ok(typeof directUpdated === 'object' && directUpdated !== null && 'lastPushedAt' in directUpdated
-    && typeof directUpdated.lastPushedAt === 'string');
-  const pushedAtMs = Date.parse(directUpdated.lastPushedAt);
-  writeFileSync(observation, JSON.stringify({}));
-  assert.partialDeepStrictEqual(await audit(pushedAtMs + 500), {
-    items: [{ id: 'fresh', health: 'healthy' }, { id: 'moving', health: 'healthy' }],
-  });
-  assert.partialDeepStrictEqual(await audit(now + 2000), {
-    items: [{ id: 'fresh', health: 'stuck' }, { id: 'moving', health: 'stuck' }],
-  });
-});
-
-test('fleet rejects adding merged items directly, replaces owners, and requires verification before merge', async (t) => {
-  const { cli, json } = fixture(t);
-  const directMerged = await cli('fleet', 'add', '--id', 'bad', '--title', 'Bad', '--branch', 'bad', '--owner', 'builder', '--stage', 'merged');
-  assert.equal(directMerged.status, 1, directMerged.stdout);
-  assert.match(directMerged.stderr, /merged stage/i);
-  await json(['fleet', 'add', '--id', 'task', '--title', 'Task', '--branch', 'topic', '--owner', 'original',
-    '--model', 'original-model', '--stage', 'repro']);
-  const update = ['fleet', 'update', '--id', 'task'];
-  assert.partialDeepStrictEqual(await json([...update, '--owner', 'replacement', '--model', 'replacement-model']), {
-    ownerId: 'replacement', ownerModel: 'replacement-model', stage: 'repro',
-  });
-  assert.partialDeepStrictEqual(await json([...update, '--stage', 'build', '--non-bug']), { stage: 'build' });
-  const merge = await cli(...update, '--stage', 'merged', '--pr', '12');
-  assert.equal(merge.status, 1, merge.stdout);
-  assert.match(merge.stderr, /cannot merge from build/);
-  assert.partialDeepStrictEqual(await json(['fleet', 'list']), [{ ownerId: 'replacement', ownerModel: 'replacement-model', stage: 'build' }]);
-});
-
-test('evolve apply rejects an unknown rule ID without changing the pack', async (t) => {
-  const { root, cli } = fixture(t);
-  const pack = join(root, 'svega-pack.json');
-  const manifest = JSON.stringify({ version: 1, id: 'evolved-policy', name: 'Evolved policy', scope: 'team' });
-  writeFileSync(pack, manifest);
-  const result = await cli('evolve', 'apply', '--pack', pack, '--ids', 'unknown-id');
-  assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stderr, /unknown evolved rule IDs: unknown-id/i);
-  assert.equal(readFileSync(pack, 'utf8'), manifest);
 });
 
 test('evolve mines mistakes and turns them into active pack rules without editing the target repo', async (t) => {

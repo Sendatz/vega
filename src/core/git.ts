@@ -5718,7 +5718,20 @@ function tryFastCheckoutOrSwitchSync(
     }
     const headSha = tryResolveLooseCommitSync(canonicalCwd, 'HEAD');
     const startSha = targetArg === undefined ? headSha : tryResolveLooseCommitSync(canonicalCwd, targetArg);
-    if (targetArg !== undefined && (startSha === undefined || startSha !== headSha)) return undefined;
+    if (targetArg !== undefined && startSha === undefined) return undefined;
+    if (targetArg !== undefined && startSha !== headSha) {
+      if (track || startSha === undefined || headSha === undefined) return undefined;
+      const detached = tryFastCheckoutOrSwitchSync(cwd, ['checkout', '-q', '--detach', startSha], env, inlineHooksNull);
+      if (detached === undefined) return undefined;
+      try {
+        mkdirSync(dirname(newRefFile), { recursive: true });
+        writeFileSync(newRefFile, `${startSha}\n`);
+        writeFileSync(join(dirs.gitDir, 'HEAD'), `ref: refs/heads/${createBranch}\n`);
+        return '';
+      } catch {
+        return undefined;
+      }
+    }
     try {
       if (startSha !== undefined) {
         mkdirSync(dirname(newRefFile), { recursive: true });

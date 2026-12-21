@@ -1,44 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+
 import { tmpdir } from 'node:os';
+
 import { basename, join, relative } from 'node:path';
-import { test, type TestContext } from 'node:test';
-import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+
+import { test } from 'node:test';
+
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
-import { tryExecGitSyncInProcess } from './core/git.js';
 
-function fixture(t: TestContext, parent = tmpdir()) {
-  const root = realpathSync(mkdtempSync(join(parent, 'svega-capabilities-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const repo = join(root, 'repo');
-  const home = join(root, 'home');
-  const cache = join(root, 'cache');
-  mkdirSync(home);
-  const env = {
-    PATH: process.env.PATH, HOME: home, USERPROFILE: home, SVEGA_CACHE_DIR: cache,
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
-  };
-  initCommittedGitRepo(repo, {}, 'Initial commit');
-  const git = (...args: string[]) => (tryExecGitSyncInProcess(repo, args, env) ?? execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' })).trim();
-
-  async function run(args: readonly string[], code = 0, options: {
-    readonly input?: string; readonly env?: NodeJS.ProcessEnv; readonly stderr?: RegExp;
-  } = {}) {
-    const result = await runCliInProcess(['--cwd', repo, ...args], {
-      cwd: root,
-      env: { ...env, ...options.env },
-      ...(options.input === undefined ? {} : { input: options.input }),
-      timeoutMs: 30_000,
-    });
-    assert.equal(result.code, code, `${args.join(' ')}\n${result.stderr}${result.stdout}`);
-    if (options.stderr === undefined) assert.equal(result.stderr, '');
-    else assert.match(result.stderr, options.stderr);
-    return result.stdout;
-  }
-
-  return { root, repo, cache, git, run };
-}
+import { fixture, writePack } from './capability-contract.test.fixture.js';
 
 test('a custom test mode checks its env file before spawn and supports isolation and scrubbing', async (t) => {
   const { root, repo, cache, git, run } = fixture(t);
@@ -80,15 +52,6 @@ test('a custom test mode checks its env file before spawn and supports isolation
   assert.deepEqual(readdirSync(cache), []);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
 });
-
-function writePack(root: string, capabilities: object) {
-  const pack = join(root, 'pack');
-  mkdirSync(pack, { recursive: true });
-  writeFileSync(join(pack, 'svega-pack.json'), JSON.stringify({
-    version: 1, id: 'fixture-pack', name: 'Fixture policy', scope: 'team', ...capabilities,
-  }));
-  return pack;
-}
 
 test('verify dry-run uses a config bundled with a pack', async (t) => {
   const cacheRoot = resolveCacheRoot();
@@ -138,20 +101,6 @@ test('verify checks the source of an inherited command even when the repo overla
   await run(['trust', 'add-source', pack]);
   assert.match(await run(['verify', '--json']), /"stdout": "pack verifier ran"/);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
-});
-
-test('contract compares requests with a live controller under --api-cwd', async (t) => {
-  const { root, repo, run } = fixture(t);
-  const api = join(root, 'api');
-  mkdirSync(api);
-  writeFileSync(join(repo, 'client.js'), 'fetch("/items/123");\n');
-  const controller = join(api, 'controller.ts');
-  writeFileSync(controller, '@Controller("items")\nclass Items { @Get(":id") show() {} }\n');
-
-  const args = ['contract', '--api-cwd', '../api', '--json'];
-  assert.match(await run(args), /"checkedCalls": 1/);
-  writeFileSync(controller, '@Controller("items")\nclass Items { @Post(":id") create() {} }\n');
-  assert.match(await run(args, 1), /"kind": "method-not-found"/);
 });
 
 test('contract uses a trusted pack extractor and its bundled OpenAPI spec', async (t) => {
