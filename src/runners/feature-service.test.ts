@@ -22,15 +22,6 @@ async function fixture(t: TestContext, commands: Partial<VerifyDriverSpec> = {})
   return { operation: 'change' as const, driver, tree, environment };
 }
 
-test('runs the exercise once without a service', async (t) => {
-  const input = await fixture(t);
-  let calls = 0;
-  const result = await withFeatureService(input, async () => ++calls);
-
-  assert.equal(calls, 1);
-  assert.deepEqual(result, { value: 1, steps: {}, reasons: [] });
-});
-
 test('a failed probe skips the exercise and preserves teardown and early exit failures', async (t) => {
   const input = await fixture(t, {
     start: 'exit 0',

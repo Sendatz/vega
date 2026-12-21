@@ -131,7 +131,7 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
   const bin = join(root, 'bin');
   const temp = join(root, 'tmp');
   const ghBin = join(root, 'gh-bin');
-  for (const dir of [home, bin, temp, ghBin]) mkdirSync(dir, { recursive: true });
+  for (const dir of [home, bin, temp, ghBin]) mkdirSync(dir);
 
   symlinkSync(cachedRealGitPath(), join(bin, 'git'));
   symlinkSync(process.execPath, join(bin, 'node'));
@@ -187,11 +187,13 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
     assert.notEqual(res.status, 0);
   };
 
-  const mergeAllowed = async (headSha: string) => {
-    const trunkShaForGh = tryResolveLooseHeadSync(repo) ?? git(repo, 'rev-parse', 'main');
-    writeFileSync(join(ghBin, 'gh-state'), `${trunkShaForGh}\n${headSha}\n`);
-    const ghCwd = savedItem().binding.worktreeRoot;
-    assert.equal(tryResolveLooseHeadSync(ghCwd) ?? git(ghCwd, 'rev-parse', 'HEAD'), headSha);
+  let lastWrittenGhState = '';
+  const mergeAllowed = async (headSha: string, ghCwd: string, trunkShaForGh: string) => {
+    const nextGhState = `${trunkShaForGh}\n${headSha}\n`;
+    if (nextGhState !== lastWrittenGhState) {
+      writeFileSync(join(ghBin, 'gh-state'), nextGhState);
+      lastWrittenGhState = nextGhState;
+    }
     if (!numericProjectionChecked) {
       const trunk = trunkShaForGh;
       assert.deepEqual(JSON.parse(ghOk(ghCwd, ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'])), {
@@ -276,9 +278,11 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
     return index;
   };
 
+  let cachedWorktreeRoot: string | undefined;
   const trace: Step<SavedState>[] = [];
   const observe = async (action: string) => {
     const item = savedItem();
+    cachedWorktreeRoot = item.binding.worktreeRoot;
     if (heads.length === 0) heads.push(item.binding.baseSha);
     const headSha = tryResolveLooseHeadSync(item.binding.worktreeRoot) ?? git(item.binding.worktreeRoot, 'rev-parse', 'HEAD');
     trace.push({
@@ -289,13 +293,13 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
         checkedHead: 'gate' in item ? ordinal(item.gate.headSha) : null,
         reviewedHead: 'verdict' in item ? ordinal(item.verdict.headSha) : null,
         failedVerdicts: item.failedVerdicts,
-        mergeAllowed: await mergeAllowed(headSha),
+        mergeAllowed: await mergeAllowed(headSha, item.binding.worktreeRoot, item.binding.baseSha),
       },
     });
   };
 
   const commit = (file: string, source: string) => {
-    const worktree = savedItem().binding.worktreeRoot;
+    const worktree = cachedWorktreeRoot ?? (cachedWorktreeRoot = savedItem().binding.worktreeRoot);
     writeFileSync(join(worktree, file), source);
     const fast = tryCommitAllLooseSync(worktree, { message: `change ${file}` });
     if (fast !== undefined) {

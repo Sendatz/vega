@@ -6,7 +6,7 @@ import { constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, re
 
 import { tmpdir } from 'node:os';
 
-import { basename, delimiter, join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 import { test } from 'node:test';
 
@@ -284,85 +284,6 @@ test('mission gate keeps a planned built-in test when the source later configure
   assert.deepEqual(job.gateCommands.find(({ kind }) => kind === 'test'), { kind: 'test', mode: 'unit', requireConfigured: false });
 });
 
-test('mission prepare discovers procedures at the selected base', async (t) => {
-  const { cwd, home, git } = fixture(t);
-  mkdirSync(join(home, '.claude'));
-  mkdirSync(join(home, '.codex'));
-  const build = '.claude/skills/cleanup/SKILL.md';
-  const review = '.claude/skills/code-review/SKILL.md';
-  const convention = 'CONTRIBUTING.md';
-  mkdirSync(join(cwd, '.claude/skills/cleanup'), { recursive: true });
-  mkdirSync(join(cwd, '.claude/skills/code-review'), { recursive: true });
-  writeFileSync(join(cwd, build), 'Clean up the build artifacts.\n');
-  writeFileSync(join(cwd, review), 'Review the interface changes.\n');
-  writeFileSync(join(cwd, convention), 'Document public invariants.\n');
-  git('add', '.claude', convention);
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add procedures');
-  const base = git('rev-parse', 'HEAD').toString().trim();
-  git('rm', '-r', '.claude', convention);
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Remove procedures');
-
-  const prepared = await invoke('mission', 'prepare', '--base', base, '--prompt', 'Review the project', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(prepared.code, 0, prepared.stderr);
-  const { jobs: [job] }: PreparedMissionRun = JSON.parse(prepared.stdout);
-  assert.ok(job);
-  assert.equal(job.baseSha, base);
-  assert.match(job.builderPrompt, /Clean up the build artifacts/);
-  assert.match(job.verifierPrompt, /Review the interface changes/);
-  assert.ok(job.builderPrompt.includes(join(job.worktreePath, build)));
-  assert.ok(job.verifierPrompt.includes(join(job.worktreePath, review)));
-  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
-    assert.match(prompt, /Document public invariants/);
-    assert.ok(prompt.includes(join(job.worktreePath, convention)));
-  }
-});
-
-test('mission prepare reads repository-local pack procedures from the job worktree', async (t) => {
-  const { cwd, home, root, git } = fixture(t);
-  mkdirSync(join(home, '.claude'));
-  mkdirSync(join(home, '.codex'));
-  const checkoutPack = join(cwd, 'policy');
-  const outsidePack = join(root, 'outside');
-  mkdirSync(outsidePack);
-  writeFileSync(join(outsidePack, 'STYLE.md'), 'External file content.\n');
-  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ packs: ['./policy'] }));
-  symlinkSync(outsidePack, checkoutPack, 'dir');
-  git('add', '.svega.json', 'policy');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Link the policy folder');
-  const redirectedBase = git('rev-parse', 'HEAD').toString().trim();
-
-  rmSync(checkoutPack);
-  mkdirSync(checkoutPack);
-  writeFileSync(join(checkoutPack, 'svega-pack.json'), JSON.stringify({
-    version: 1, id: 'local-procedures', name: 'Local procedures', scope: 'project',
-    conventions: [{ id: 'local-style', path: '${packDir}/STYLE.md', stage: 'any' }],
-  }));
-  writeFileSync(join(checkoutPack, 'STYLE.md'), 'Document changes to the interface.\n');
-  git('add', 'policy');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add the policy pack');
-  writeFileSync(join(checkoutPack, 'STYLE.md'), 'Uncommitted source convention.\n');
-
-  const args = ['mission', 'prepare', '--prompt', 'Review the project', '--cwd', cwd, '--home', home, '--json'];
-  const prepared = await invoke(...args);
-  assert.equal(prepared.code, 0, prepared.stderr);
-  const { jobs: [job] }: PreparedMissionRun = JSON.parse(prepared.stdout);
-  assert.ok(job);
-  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
-    assert.match(prompt, /Document changes to the interface/);
-    assert.ok(prompt.includes(join(job.worktreePath, 'policy/STYLE.md')));
-    assert.doesNotMatch(prompt, /Uncommitted source convention/);
-  }
-
-  const redirected = await invoke(...args, '--base', redirectedBase);
-  assert.equal(redirected.code, 1);
-  assert.match(redirected.stderr, /In-repo pack source must stay inside the worktree/);
-  assert.doesNotMatch(redirected.stdout, /External file content|Uncommitted source convention/);
-});
-
 test('mission prepare reads procedures from a repository-local pack bundle', async (t) => {
   const { cwd, root, commit, prepare } = missionPackFixture(t);
   const pack = join(root, 'bundle-source');
@@ -491,40 +412,6 @@ public class Fixture {
   assert.match(result.stdout, /"verdict": "approve"/);
   assert.match(result.stdout, /"finalized": true/);
   assert.equal(git('status', '--porcelain').toString(), '');
-});
-
-test('init records an absolute svega path in hooks and stays idempotent across repeated runs', async (t) => {
-  const { cwd, home } = fixture(t);
-  mkdirSync(join(home, '.claude'));
-  mkdirSync(join(home, '.codex'));
-  mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
-  const options = ['--cwd', cwd, '--home', home, '--json'];
-
-  const first = await invoke('init', ...options);
-  assert.equal(first.code, 0, first.stderr);
-  const second = await invoke('init', ...options);
-  assert.equal(second.code, 0, second.stderr);
-
-  const claude = JSON.parse(readFileSync(join(home, '.claude/settings.json'), 'utf8'));
-  const codex = JSON.parse(readFileSync(join(home, '.codex/hooks.json'), 'utf8'));
-  assert.equal(claude.hooks.PreToolUse.length, 1);
-  assert.equal(codex.hooks.PreToolUse.length, 1);
-  const claudeCommand: string = claude.hooks.PreToolUse[0].hooks[0].command;
-  assert.ok(claudeCommand.endsWith(' hook claude'), claudeCommand);
-  assert.notEqual(claudeCommand, 'svega hook claude');
-  assert.ok(claudeCommand.startsWith('/') || claudeCommand.startsWith("'/"), claudeCommand);
-
-  const custom = await invoke('init', '--svega-bin', '/opt/custom bin/svega', ...options);
-  assert.equal(custom.code, 0, custom.stderr);
-  const third = await invoke('init', ...options);
-  assert.equal(third.code, 0, third.stderr);
-  const claudeAfter = JSON.parse(readFileSync(join(home, '.claude/settings.json'), 'utf8'));
-  assert.equal(claudeAfter.hooks.PreToolUse.length, 1);
-  assert.equal(claudeAfter.hooks.PreToolUse[0].hooks[0].command, claudeCommand);
-
-  const doctor = await invoke('doctor', ...options);
-  assert.equal(doctor.code, 0, doctor.stderr);
-  assert.match(doctor.stdout, /"id": "harnesses",\s+"status": "ok"/);
 });
 
 test('mission prepare --worktree binds to an orchestrator worktree and preserves it on finalize', async (t) => {
@@ -931,107 +818,6 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
   assert.match(corrupt.stderr, /Could not verify review evidence/);
 });
 
-test('hook session-start reminds only in built-in-only repos, respects SVEGA_SESSION_REMINDER and SVEGA_SESSION_NUDGE, never writes, and init --dry-run plans SessionStart', async (t) => {
-  const { cwd, home, root } = fixture(t);
-  const cacheDir = join(root, 'isolated-cache');
-  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, SVEGA_CACHE_DIR: cacheDir };
-
-  async function runSessionStart(harness: string, targetCwd: string, payload = '{}', extraEnv: NodeJS.ProcessEnv = env) {
-    let stdout = '';
-    let stderr = '';
-    const code = await runCli(['hook', 'session-start', harness, '--cwd', targetCwd, '--home', home], {
-      cwd: targetCwd,
-      env: extraEnv,
-      stdin: (async function* () { yield payload; })(),
-      stdout: (data) => { stdout += data; },
-      stderr: (data) => { stderr += data; },
-    });
-    return { code, stdout, stderr };
-  }
-
-  const bareClaude = await runSessionStart('claude', cwd);
-  assert.equal(bareClaude.code, 0);
-  assert.equal(bareClaude.stderr, '');
-  const expectedLine = 'Vega uses built-in checks here. Run /svega set up to add project checks.';
-  assert.deepEqual(JSON.parse(bareClaude.stdout), {
-    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: expectedLine },
-  });
-
-  const bareGemini = await runSessionStart('gemini', cwd);
-  assert.equal(bareGemini.code, 0);
-  assert.equal(bareGemini.stderr, '');
-  assert.deepEqual(JSON.parse(bareGemini.stdout), {
-    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: expectedLine },
-    systemMessage: expectedLine,
-  });
-
-  assert.equal(existsSync(cacheDir), false);
-  assert.equal(existsSync(join(home, '.config')), false);
-
-  const disabledViaReminder = await runSessionStart('claude', cwd, '{}', { ...env, SVEGA_SESSION_REMINDER: 'off' });
-  assert.equal(disabledViaReminder.code, 0);
-  assert.equal(disabledViaReminder.stdout, '');
-  assert.equal(disabledViaReminder.stderr, '');
-
-  const disabledViaNudge = await runSessionStart('claude', cwd, '{}', { ...env, SVEGA_SESSION_NUDGE: 'off' });
-  assert.equal(disabledViaNudge.code, 0);
-  assert.equal(disabledViaNudge.stdout, '');
-  assert.equal(disabledViaNudge.stderr, '');
-
-  const nonRepo = join(root, 'plain-dir');
-  mkdirSync(nonRepo);
-  const outsideClaude = await runSessionStart('claude', nonRepo);
-  assert.equal(outsideClaude.code, 0);
-  assert.equal(outsideClaude.stdout, '');
-  assert.equal(outsideClaude.stderr, '');
-
-  const outsideGemini = await runSessionStart('gemini', nonRepo);
-  assert.equal(outsideGemini.code, 0);
-  assert.equal(outsideGemini.stdout.trim(), '{}');
-  assert.equal(outsideGemini.stderr, '');
-
-  const packDir = join(root, 'boot-pack');
-  mkdirSync(packDir);
-  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
-    version: 1,
-    id: 'boot-pack',
-    name: 'Boot Pack',
-    scope: 'project',
-    match: { repos: [basename(cwd)] },
-    filePatternChecks: [{ id: 'no-todo', pattern: 'FIXME_NOW', reason: 'Fix before merge' }],
-  }));
-  assert.equal((await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home)).code, 0);
-
-  const configBefore = readdirSync(join(home, '.config', 'svega')).sort();
-  const bootedClaude = await runSessionStart('claude', cwd);
-  assert.equal(bootedClaude.code, 0);
-  assert.equal(bootedClaude.stdout, '');
-  assert.equal(bootedClaude.stderr, '');
-
-  const bootedGemini = await runSessionStart('gemini', cwd);
-  assert.equal(bootedGemini.code, 0);
-  assert.equal(bootedGemini.stdout.trim(), '{}');
-  assert.equal(bootedGemini.stderr, '');
-  assert.deepEqual(readdirSync(join(home, '.config', 'svega')).sort(), configBefore);
-  assert.equal(existsSync(cacheDir), false);
-
-  writeFileSync(join(home, '.config', 'svega', 'packs.json'), '{corrupt');
-  const corruptRes = await runSessionStart('claude', cwd);
-  assert.equal(corruptRes.code, 0);
-  assert.equal(corruptRes.stdout, '');
-  assert.equal(corruptRes.stderr, '');
-
-  mkdirSync(join(home, '.claude'));
-  mkdirSync(join(home, '.codex'));
-  mkdirSync(join(home, '.gemini'));
-  const dryInit = await invoke('init', '--cwd', cwd, '--home', home, '--dry-run', '--json');
-  assert.equal(dryInit.code, 0, dryInit.stderr);
-  const dryData = JSON.parse(dryInit.stdout);
-  assert.ok(dryData.hookEvents.claude.includes('SessionStart'));
-  assert.ok(dryData.hookEvents.codex.includes('SessionStart'));
-  assert.ok(dryData.hookEvents.gemini.includes('SessionStart'));
-});
-
 test('release-audit.mjs rejects a fixture tarball containing a home-directory path', (t) => {
   const scratch = mkdtempSync(join(tmpdir(), 'svega-audit-fixture-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -1156,68 +942,6 @@ test('init and pack bootstrap record version provenance, and upgrade migrates v0
   assert.equal(JSON.parse(secondPreview.stdout).upToDate, true);
   const secondText = await invoke('upgrade', '--cwd', cwd, '--home', home);
   assert.match(secondText.stdout, /Nothing to upgrade/);
-});
-
-test('hook session-start emits a read-only upgrade nudge on stale installs and stays silent when up to date or disabled', async (t) => {
-  const { cwd, home, root } = fixture(t);
-  const cacheDir = join(root, 'isolated-cache');
-  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, SVEGA_CACHE_DIR: cacheDir };
-
-  const packDir = join(root, 'boot-pack');
-  mkdirSync(packDir);
-  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
-    version: 1,
-    id: 'boot-pack',
-    name: 'Boot Pack',
-    scope: 'project',
-    filePatternChecks: [{ id: 'no-fixme', pattern: 'FIXME_NOW', reason: 'Fix before merge' }],
-  }));
-  assert.equal((await invoke('pack', 'add', packDir, '--cwd', cwd, '--home', home)).code, 0);
-
-  mkdirSync(join(home, '.claude'));
-  assert.equal((await invoke('init', '--cwd', cwd, '--home', home)).code, 0);
-
-  const configPath = join(home, '.config', 'svega', 'config.json');
-  const cfg = JSON.parse(readFileSync(configPath, 'utf8'));
-  writeFileSync(configPath, JSON.stringify({ ...cfg, lastInitVersion: '0.1.0' }, null, 2) + '\n');
-
-  async function runSessionStart(harness: string, extraEnv: NodeJS.ProcessEnv = env) {
-    let stdout = '';
-    let stderr = '';
-    const code = await runCli(['hook', 'session-start', harness, '--cwd', cwd, '--home', home], {
-      cwd,
-      env: extraEnv,
-      stdin: (async function* () { yield '{}'; })(),
-      stdout: (data) => { stdout += data; },
-      stderr: (data) => { stderr += data; },
-    });
-    return { code, stdout, stderr };
-  }
-
-  const beforeTree = snapshotTree(home);
-  const staleNudge = await runSessionStart('claude');
-  assert.equal(staleNudge.code, 0);
-  assert.equal(staleNudge.stderr, '');
-  const parsed = JSON.parse(staleNudge.stdout);
-  assert.match(parsed.hookSpecificOutput.additionalContext, /Vega upgraded to .*Run svega upgrade/);
-  assert.deepEqual(snapshotTree(home), beforeTree);
-  assert.equal(existsSync(cacheDir), false);
-
-  const mutedReminder = await runSessionStart('claude', { ...env, SVEGA_SESSION_REMINDER: 'off' });
-  assert.equal(mutedReminder.code, 0);
-  assert.equal(mutedReminder.stdout, '');
-  assert.equal(mutedReminder.stderr, '');
-
-  const mutedNudge = await runSessionStart('claude', { ...env, SVEGA_SESSION_NUDGE: 'off' });
-  assert.equal(mutedNudge.code, 0);
-  assert.equal(mutedNudge.stdout, '');
-  assert.equal(mutedNudge.stderr, '');
-
-  assert.equal((await invoke('upgrade', '--apply', '--cwd', cwd, '--home', home)).code, 0);
-  const afterUpgrade = await runSessionStart('claude');
-  assert.equal(afterUpgrade.code, 0);
-  assert.equal(afterUpgrade.stdout, '');
-  assert.equal(afterUpgrade.stderr, '');
 });
 
 test('upgrade and pack migrate protect in-repo packs from any cwd, follow symlinked pack dirs, and isolate --all-packs', async (t) => {

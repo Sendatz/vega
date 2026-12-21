@@ -407,8 +407,9 @@ function tryEvalSimpleGhShimOnPath(
       }
       if (text.includes('< "$bin_dir/gh-state"') && text.includes('read -r expected_head') && text.includes('example/repo')) {
         const stateFile = join(dir, 'gh-state');
-        if (!statSync(stateFile, { throwIfNoEntry: false })?.isFile()) return undefined;
-        const [trunk = '', expectedHead = ''] = readFileSync(stateFile, 'utf8').split(/\r?\n/);
+        let rawState: string;
+        try { rawState = readFileSync(stateFile, 'utf8'); } catch { return undefined; }
+        const [trunk = '', expectedHead = ''] = rawState.split(/\r?\n/);
         const head = (tryResolveLooseHeadSync(options.cwd) ?? tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'HEAD'], options.env) ?? '').trim();
         if (!head) return undefined;
         if (head !== expectedHead) {
