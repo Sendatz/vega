@@ -23,21 +23,18 @@ const unsplitFiles = new Set([
 ]);
 
 const seedWeightsMs = {
-  'dist/phase5-mutants.test.js': 20000,
-  'dist/runners/test-evidence.test.js': 10100,
+  'dist/phase5-mutants.test.js': 18500,
   'dist/runners/feature-driver-lifetime.test.js': 4950,
   'dist/cli.test.js': 4500,
+  'dist/runners/test-evidence.test.js': 4200,
   'dist/runners/feature-step.test.js': 3450,
-  'dist/runners/node-reports.test.js': 2850,
   'dist/runners/feature-driver-authorization.test.js': 2800,
   'dist/cli-economics.test.js': 2650,
-  'dist/runners/generic-entry-evidence.test.js': 2600,
-  'dist/runners/fold-spec-loads.test.js': 2000,
   'dist/runners/code-runners.test.js': 1900,
   'dist/run-tests.test.js': 1900,
+  'dist/runners/fold-spec-loads.test.js': 1800,
   'dist/self-gate.test.js': 1650,
   'dist/core/doctor-runtime.test.js': 1620,
-  'dist/core/repro-node-mode.test.js': 1500,
   'dist/replay-location.test.js': 1440,
   'dist/inverted-pyramid.test.js': 1420,
   'dist/cli-mission-schedule.test.js': 1410,
@@ -46,6 +43,7 @@ const seedWeightsMs = {
   'dist/runners/feature-driver-observations.test.js': 1240,
   'dist/runners/feature-driver-service.test.js': 1230,
   'dist/runners/feature-driver-baseline-proof.test.js': 1180,
+  'dist/runners/node-reports.test.js': 1100,
   'dist/cli-verify-features.test.js': 1090,
   'dist/ci-approval-consumer.test.js': 1000,
   'dist/check-tests.test.js': 950,
@@ -75,7 +73,9 @@ const seedWeightsMs = {
   'dist/cli-admission-parity.test.js': 500,
   'dist/cli-admission-freshness.test.js': 490,
   'dist/cli-risk-landing.test.js': 450,
+  'dist/runners/generic-entry-evidence.test.js': 450,
   'dist/cli-test-gate-claim.test.js': 410,
+  'dist/core/repro-node-mode.test.js': 300,
 };
 
 function resolveTimingsCachePath() {

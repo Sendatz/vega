@@ -56,7 +56,9 @@ try {
   execFileSync('git', ['config', 'user.name', 'Smoke Test'], { cwd: sample });
   execFileSync('git', ['config', 'user.email', 'smoke@example.test'], { cwd: sample });
   writeFileSync(join(sample, 'package.json'), JSON.stringify({ name: 'smoke-app', version: '1.0.0' }));
-  writeFileSync(join(sample, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }));
+  writeFileSync(join(sample, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { strict: true, noEmit: true, lib: ['es5'], types: [] },
+  }));
   writeFileSync(join(sample, 'index.ts'), 'export const ok: number = 1;\n');
   execFileSync('git', ['add', '.'], { cwd: sample });
   execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: sample });
