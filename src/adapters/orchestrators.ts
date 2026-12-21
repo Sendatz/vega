@@ -6,8 +6,8 @@ import type { SkillStatus } from '../core/skill-ecosystem.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import {
   execGit, gitWorktreeRoot, gitWorktreeRootSync, isSimpleValidBranchName, resolveLocalGitDirs, tryAddLinkedWorktreeInProcess,
-  tryIsLooseCommitAncestor, tryListWorktreeRecordsFast, tryRemoveLinkedWorktreeInProcess, tryResolveLooseCommit,
-  trySafeDeleteLooseBranchInProcess,
+  tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryListWorktreeRecordsFast, tryRemoveLinkedWorktreeInProcess,
+  tryResolveLooseCommit, trySafeDeleteLooseBranchInProcess,
 } from '../core/git.js';
 import { releaseLock } from '../core/lock.js';
 import { ambientEnv } from '../core/signing-env.js';
@@ -318,6 +318,12 @@ export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOpti
         ]);
       }
     } else {
+      if (requestedBranch === undefined) {
+        const existingCheck = await tryResolveLooseCommit(repoRoot, ref);
+        if (typeof existingCheck === 'string' || lstatSync(worktreeRoot, { throwIfNoEntry: false }) !== undefined) {
+          throw new Error(`Worktree or branch already exists for job ${jobId}`);
+        }
+      }
       if (!await tryAddLinkedWorktreeInProcess(repoRoot, worktreeRoot, branch, baseSha)) {
         await execGit(repoRoot, [
           '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
@@ -344,6 +350,9 @@ export async function removeIsolatedWorktree(
     if (registered !== undefined) {
       if (!registered.includes(`branch ${ref}`)) throw new Error(`Git worktree ${worktreeRoot} no longer uses ${branch}`);
       if (!await tryRemoveLinkedWorktreeInProcess(repoRoot, worktreeRoot, { force: false })) {
+        if (await tryIsWorktreeCleanAtHead(worktreeRoot) === false) {
+          throw new Error(`fatal: '${worktreeRoot}' contains modified or untracked files, use --force to delete it`);
+        }
         await execGit(repoRoot, ['worktree', 'remove', '--', worktreeRoot]);
       }
     }

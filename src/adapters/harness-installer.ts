@@ -499,8 +499,11 @@ function parseSkillMarker(
   return { owned: false };
 }
 
-function inspectSkillOwnership(path: string, source: string): SkillOwnershipInfo | undefined {
-  const status = lstatSync(path, { throwIfNoEntry: false });
+function inspectSkillOwnership(
+  path: string,
+  source: string,
+  status = lstatSync(path, { throwIfNoEntry: false }),
+): SkillOwnershipInfo | undefined {
   if (status?.isSymbolicLink()) {
     const target = readlinkSync(path);
     const normalized = process.platform === 'win32'
@@ -660,6 +663,15 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
     }
     return desiredHashes.get(name);
   };
+  const sourceDirExistsMemo = new Map<string, boolean>();
+  const isSourceSkillDir = (name: string, sourceDir: string): boolean => {
+    let hit = sourceDirExistsMemo.get(name);
+    if (hit === undefined) {
+      hit = statSync(sourceDir, { throwIfNoEntry: false })?.isDirectory() === true;
+      sourceDirExistsMemo.set(name, hit);
+    }
+    return hit;
+  };
 
   return ALL_HARNESSES.map((harness) => {
     const definition = config(harness);
@@ -685,23 +697,23 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
           continue;
         }
         if (entryStat.isSymbolicLink()) {
-          const ownership = inspectSkillOwnership(path, sourceDir);
-          const targetExists = statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
-          const sourceHasSkillMd = statSync(join(sourceDir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
-          const targetHasSkillMd = statSync(join(path, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() === true;
+          const ownership = inspectSkillOwnership(path, sourceDir, entryStat);
           if (ownership?.kind === 'link') {
-            if (targetExists && (!sourceHasSkillMd || targetHasSkillMd)) {
+            if (isSourceSkillDir(name, sourceDir)) {
               skillPaths.push(path);
             } else {
               brokenSkills.push(name);
             }
-          } else if (!targetExists) {
-            brokenSkills.push(name);
+          } else {
+            const targetExists = statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+            if (!targetExists) {
+              brokenSkills.push(name);
+            }
           }
           continue;
         }
         if (entryStat.isDirectory()) {
-          const ownership = inspectSkillOwnership(path, sourceDir);
+          const ownership = inspectSkillOwnership(path, sourceDir, entryStat);
           if (ownership?.kind === 'copy') {
             skillPaths.push(path);
             const desiredHash = getDesiredHash(name);
@@ -766,18 +778,24 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
   });
 }
 
+let hookWriteSeq = 0;
+
 async function writeAtomic(path: string, content: string): Promise<void> {
-  const destination = lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ? await realpath(path) : path;
+  const existingLstat = lstatSync(path, { throwIfNoEntry: false });
+  const destination = existingLstat?.isSymbolicLink() ? await realpath(path) : path;
   const parent = dirname(destination);
   await ensureDir(parent);
-  const temporary = await mkdtemp(join(parent, '.svega-hook-'));
+  const destStat = existingLstat !== undefined && !existingLstat.isSymbolicLink()
+    ? existingLstat
+    : statSync(destination, { throwIfNoEntry: false });
+  const mode = destStat?.mode ?? 0o600;
+  const staged = join(parent, `.svega-hook-${process.pid}-${++hookWriteSeq}.tmp`);
   try {
-    const staged = join(temporary, 'hook');
-    const mode = statSync(destination, { throwIfNoEntry: false })?.mode ?? 0o600;
-    await writeFile(staged, content, { mode: mode & 0o777 });
+    await writeFile(staged, content, { mode: mode & 0o777, flag: 'wx' });
     await rename(staged, destination);
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
+  } catch (error) {
+    await rm(staged, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -908,7 +926,7 @@ async function installSkill(
   source: string,
   path: string,
   createLink: typeof symlink,
-  meta: SkillMarkerMetadata = {},
+  getMeta: () => SkillMarkerMetadata,
 ): Promise<boolean> {
   if (process.platform !== 'win32') {
     await createLink(source, path, 'dir');
@@ -924,7 +942,7 @@ async function installSkill(
   try {
     const copy = join(stage, 'skill');
     await cp(source, copy, { recursive: true });
-    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, meta), { flag: 'wx' });
+    await writeFile(join(copy, skillMarker), skillMarkerContent(path, source, getMeta()), { flag: 'wx' });
     if (lstatSync(path, { throwIfNoEntry: false })) return false;
     await rename(copy, path);
     return true;
@@ -969,6 +987,7 @@ interface UpdateSkillsOptions {
   readonly created?: InstalledSkill[];
   readonly currentVersion?: string;
   readonly retiredSkills?: readonly string[];
+  readonly desiredHashMemo?: Map<string, string | null>;
 }
 
 async function updateSkills(
@@ -979,6 +998,13 @@ async function updateSkills(
 ): Promise<void> {
   const createLink = options.createLink ?? symlink;
   const retired = options.retiredSkills ?? RETIRED_SKILLS;
+  const hashMemo = options.desiredHashMemo ?? new Map<string, string | null>();
+  const getDesiredHash = (name: string, source: string): string | undefined => {
+    if (hashMemo.has(name)) return hashMemo.get(name) ?? undefined;
+    const computed = safeComputeSkillTreeHash(source);
+    hashMemo.set(name, computed ?? null);
+    return computed;
+  };
   if (install) await ensureDir(directory);
   for (const name of BUNDLED_SKILLS) {
     const path = join(directory, name);
@@ -987,25 +1013,29 @@ async function updateSkills(
       await removeSkill({ path, source });
       continue;
     }
-    const desiredHash = safeComputeSkillTreeHash(source);
-    const meta: SkillMarkerMetadata = {
-      skill: name,
-      ...(options.currentVersion === undefined ? {} : { version: options.currentVersion }),
-      ...(desiredHash === undefined ? {} : { contentHash: desiredHash }),
+    const buildMeta = (): SkillMarkerMetadata => {
+      const desiredHash = getDesiredHash(name, source);
+      return {
+        skill: name,
+        ...(options.currentVersion === undefined ? {} : { version: options.currentVersion }),
+        ...(desiredHash === undefined ? {} : { contentHash: desiredHash }),
+      };
     };
-    if (!lstatSync(path, { throwIfNoEntry: false })) {
-      if (await installSkill(source, path, createLink, meta)) {
+    const existingEntry = lstatSync(path, { throwIfNoEntry: false });
+    if (!existingEntry) {
+      if (await installSkill(source, path, createLink, buildMeta)) {
         options.created?.push({ path, source });
       }
     } else {
-      const ownership = inspectSkillOwnership(path, source);
+      const ownership = inspectSkillOwnership(path, source, existingEntry);
       if (ownership?.kind === 'copy') {
+        const desiredHash = getDesiredHash(name, source);
         const onDiskHash = safeComputeSkillTreeHash(path);
         const shouldRefresh = desiredHash !== undefined && onDiskHash !== undefined
           ? onDiskHash !== desiredHash && (ownership.contentHash === undefined || onDiskHash === ownership.contentHash)
           : (options.currentVersion !== undefined && ownership.version !== options.currentVersion);
         if (shouldRefresh) {
-          await refreshCopySkill(source, path, meta);
+          await refreshCopySkill(source, path, buildMeta());
         }
       }
     }
@@ -1035,6 +1065,7 @@ async function updateHarnesses(options: HarnessInstallOptions, install: boolean)
   const { roots, configRoot, shared, source, config } = installation(options);
   const selected = new Set(options.harnesses);
   const skillOptions: Omit<UpdateSkillsOptions, 'created'> = {
+    desiredHashMemo: new Map<string, string | null>(),
     ...(options.createSkillLink === undefined ? {} : { createLink: options.createSkillLink }),
     ...(options.currentVersion === undefined ? {} : { currentVersion: options.currentVersion }),
     ...(options.retiredSkills === undefined ? {} : { retiredSkills: options.retiredSkills }),

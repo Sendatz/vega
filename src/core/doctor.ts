@@ -229,6 +229,13 @@ function isPathInsideRoot(root: string, candidate: string): boolean {
 
 export async function listWorktreeRoots(root: string): Promise<readonly string[]> {
   const resolvedRoot = resolve(root);
+  const turnHit = syncTurnWorktreeRootsMemo.get(resolvedRoot);
+  if (turnHit !== undefined) return turnHit;
+  const rememberRoots = (items: readonly string[]): readonly string[] => {
+    scheduleSyncTurnFastMemoClear();
+    syncTurnWorktreeRootsMemo.set(resolvedRoot, items);
+    return items;
+  };
   const dirs = await resolveLocalGitDirs(resolvedRoot);
   if (dirs !== undefined && basename(dirs.commonDir) === '.git') {
     const primaryRoot = dirname(dirs.commonDir);
@@ -236,7 +243,7 @@ export async function listWorktreeRoots(root: string): Promise<readonly string[]
     const resolvedSet = new Set<string>([primaryRoot, rootReal]);
     const wtBase = join(dirs.commonDir, 'worktrees');
     if (!statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
-      return [...resolvedSet];
+      return rememberRoots([...resolvedSet]);
     }
     try {
       const extraCandidates: string[] = [];
@@ -252,14 +259,14 @@ export async function listWorktreeRoots(root: string): Promise<readonly string[]
       for (const resolvedExtra of await Promise.all(extraCandidates.map((path) => prospectivePath(resolve(path))))) {
         resolvedSet.add(resolvedExtra);
       }
-      return [...resolvedSet];
+      return rememberRoots([...resolvedSet]);
     } catch {
     }
   }
   const registered = await execGit(root, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
   const worktrees = new Set([root, ...registered.split('\0').filter((row) => row.startsWith('worktree '))
     .map((row) => row.slice('worktree '.length))]);
-  return Promise.all([...worktrees].map((path) => prospectivePath(resolve(path))));
+  return rememberRoots(await Promise.all([...worktrees].map((path) => prospectivePath(resolve(path)))));
 }
 
 export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolean> {
@@ -271,12 +278,29 @@ export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolea
 
 const turnPathRealpathMemo = new Map<string, string>();
 const turnPathResolvedTargetMemo = new Map<string, string>();
+const turnNonDirResolvedMemo = new Map<string, string>();
+const syncTurnWorktreeRootsMemo = new Map<string, readonly string[]>();
+const syncTurnMissingPathMemo = new Set<string>();
 let turnPathMemoClearScheduled = false;
+let syncTurnFastMemoScheduled = false;
 let doctorCliScopeDepth = 0;
+
+function scheduleSyncTurnFastMemoClear(): void {
+  if (syncTurnFastMemoScheduled) return;
+  syncTurnFastMemoScheduled = true;
+  setImmediate(() => {
+    syncTurnFastMemoScheduled = false;
+    syncTurnWorktreeRootsMemo.clear();
+    syncTurnMissingPathMemo.clear();
+  }).unref();
+}
 
 export function clearDoctorTurnCache(): void {
   turnPathRealpathMemo.clear();
   turnPathResolvedTargetMemo.clear();
+  turnNonDirResolvedMemo.clear();
+  syncTurnWorktreeRootsMemo.clear();
+  syncTurnMissingPathMemo.clear();
 }
 
 export function enterDoctorCliTurnScope(): void {
@@ -295,8 +319,7 @@ function scheduleTurnPathMemoClear(): void {
   setImmediate(() => {
     turnPathMemoClearScheduled = false;
     if (doctorCliScopeDepth === 0) {
-      turnPathRealpathMemo.clear();
-      turnPathResolvedTargetMemo.clear();
+      clearDoctorTurnCache();
     }
   }).unref();
 }
@@ -304,10 +327,14 @@ function scheduleTurnPathMemoClear(): void {
 export async function assertOutsideResolvedWorktrees(roots: readonly string[], ...paths: readonly string[]): Promise<void> {
   if (paths.length === 0 || roots.length === 0) return;
   scheduleTurnPathMemoClear();
+  scheduleSyncTurnFastMemoClear();
   const seenTargets = new Set<string>();
-  const missingEntries = new Set<string>();
-  const nonDirResolvedEntries = new Map<string, string>();
+  const missingEntries = syncTurnMissingPathMemo;
+  const nonDirResolvedEntries = turnNonDirResolvedMemo;
   const pathRealpathMemo = turnPathRealpathMemo;
+  for (const rootDir of roots) {
+    pathRealpathMemo.set(rootDir, rootDir);
+  }
   const findDeepestAncestor = (target: string):
     | { readonly anc: string; readonly resolved: string }
     | undefined => {
