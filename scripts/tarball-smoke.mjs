@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, execSync } from 'node:child_process';
+import { execFile, execFileSync, execSync } from 'node:child_process';
 import {
   lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
@@ -53,73 +53,77 @@ try {
   mkdirSync(join(home, '.claude'), { recursive: true });
 
   execFileSync('git', ['init', '-q'], { cwd: sample });
-  execFileSync('git', ['config', 'user.name', 'Smoke Test'], { cwd: sample });
-  execFileSync('git', ['config', 'user.email', 'smoke@example.test'], { cwd: sample });
   writeFileSync(join(sample, 'package.json'), JSON.stringify({ name: 'smoke-app', version: '1.0.0' }));
   writeFileSync(join(sample, 'tsconfig.json'), JSON.stringify({
     compilerOptions: { strict: true, noEmit: true, lib: ['es5'], types: [] },
   }));
   writeFileSync(join(sample, 'index.ts'), 'export const ok: number = 1;\n');
   execFileSync('git', ['add', '.'], { cwd: sample });
-  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: sample });
+  execFileSync('git', ['-c', 'user.name=Smoke Test', '-c', 'user.email=smoke@example.test', 'commit', '-q', '-m', 'init'], { cwd: sample });
 
   const compileCache = join(temp, 'compile-cache');
   mkdirSync(compileCache, { recursive: true });
   const env = { ...process.env, SVEGA_CACHE_DIR: cache, NODE_COMPILE_CACHE: compileCache };
-  const runCli = (args, options = {}) => execFileSync(process.execPath, [cli, ...args], {
-    cwd: installed,
-    env,
-    encoding: 'utf8',
-    ...options,
+  const runCliAsync = (args, input) => new Promise((res, rej) => {
+    const child = execFile(process.execPath, [cli, ...args], { cwd: installed, env, encoding: 'utf8' }, (err, stdout) => {
+      if (err) rej(err);
+      else res(stdout);
+    });
+    if (input !== undefined && child.stdin) child.stdin.end(input);
   });
 
-  const version = runCli(['--version']).trim();
+  const version = (await runCliAsync(['--version'])).trim();
   assert.equal(version, `svega ${expectedVersion}`, `Expected --version svega ${expectedVersion}, got ${version}`);
 
-  const helpText = runCli(['--help']);
+  const [helpText, allHelpText, doctorRaw] = await Promise.all([
+    runCliAsync(['--help']),
+    runCliAsync(['help', '--all']),
+    runCliAsync(['doctor', '--cwd', sample, '--home', home, '--json']),
+  ]);
   for (const primary of ['init', 'doctor', 'status', 'check', 'pack', 'trust', 'task']) {
     assert.match(helpText, new RegExp(`\\b${primary}\\b`), `Primary command missing from --help: ${primary}`);
   }
-
-  const allHelpText = runCli(['help', '--all']);
   for (const advanced of ['hook', 'pr', 'parallel-tasks', 'job-run']) {
     assert.match(allHelpText, new RegExp(`\\b${advanced}\\b`), `Advanced command missing from help --all: ${advanced}`);
   }
-
-  const doctorJson = JSON.parse(runCli(['doctor', '--cwd', sample, '--home', home, '--json']));
+  const doctorJson = JSON.parse(doctorRaw);
   assert.ok(Array.isArray(doctorJson.checks), 'doctor --json must return checks');
 
-  runCli(['init', '--cwd', sample, '--home', home]);
+  await runCliAsync(['init', '--cwd', sample, '--home', home]);
   assertNoDanglingSymlinks(home);
 
-  const statusText = runCli(['status', '--cwd', sample, '--home', home]);
+  const [statusText, statusRaw, checkRaw, bootstrapRaw, sessionOut] = await Promise.all([
+    runCliAsync(['status', '--cwd', sample, '--home', home]),
+    runCliAsync(['status', '--cwd', sample, '--home', home, '--json']),
+    runCliAsync(['check', '--full', '--cwd', sample, '--home', home, '--json']),
+    runCliAsync(['pack', 'generate', '--cwd', sample, '--home', home, '--json']),
+    runCliAsync(['hook', 'session-start', 'claude', '--cwd', sample, '--home', home], '{}'),
+  ]);
   assert.match(statusText, /Check setup\s+Built-in checks only/, 'status must report Built-in checks only');
-  const statusJson = JSON.parse(runCli(['status', '--cwd', sample, '--home', home, '--json']));
+  const statusJson = JSON.parse(statusRaw);
   assert.equal(statusJson.readiness?.level, 'built-in-only', 'status --json must report built-in-only');
-
-  const checkJson = JSON.parse(runCli(['check', '--full', '--cwd', sample, '--home', home, '--json']));
+  const checkJson = JSON.parse(checkRaw);
   assert.equal(checkJson.status, 'pass', `Expected check pass, got ${checkJson.status}`);
-
-  const bootstrapJson = JSON.parse(runCli(['pack', 'generate', '--cwd', sample, '--home', home, '--json']));
+  const bootstrapJson = JSON.parse(bootstrapRaw);
   assert.ok(bootstrapJson.proposal, 'pack generate --json must return proposal');
   const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: sample, encoding: 'utf8' });
   assert.equal(dirty, '', 'Sample repository must remain untouched after pack generate');
 
-  const workAdd = JSON.parse(runCli(['task', 'add', 'Fix empty search results', '--change', '--cwd', sample, '--home', home, '--json']));
+  const workAdd = JSON.parse(await runCliAsync(['task', 'add', 'Fix empty search results', '--change', '--cwd', sample, '--home', home, '--json']));
   assert.equal(workAdd.item?.id, 'task-1', 'task add --json must return task-1');
   assert.equal(workAdd.item?.title, 'Fix empty search results', 'task add --json must preserve title');
-  const workStatusText = runCli(['task', 'status', '--cwd', sample, '--home', home]);
+  const [workStatusText, workStatusRaw] = await Promise.all([
+    runCliAsync(['task', 'status', '--cwd', sample, '--home', home]),
+    runCliAsync(['task', 'status', '--cwd', sample, '--home', home, '--json']),
+  ]);
   assert.match(workStatusText, /task-1/, 'task status text must show task-1');
   assert.match(workStatusText, /Fix empty search results/, 'task status text must show task title');
-  const workStatus = JSON.parse(runCli(['task', 'status', '--cwd', sample, '--home', home, '--json']));
+  const workStatus = JSON.parse(workStatusRaw);
   assert.ok(
     workStatus.items.some((item) => item.id === 'task-1' && item.title === 'Fix empty search results'),
     'task status --json must include task-1 and its title',
   );
 
-  const sessionOut = runCli(['hook', 'session-start', 'claude', '--cwd', sample, '--home', home], {
-    input: '{}',
-  });
   const sessionParsed = JSON.parse(sessionOut);
   assert.equal(sessionParsed.hookSpecificOutput?.hookEventName, 'SessionStart');
   assert.match(sessionParsed.hookSpecificOutput?.additionalContext ?? '', /Vega uses built-in checks here/);

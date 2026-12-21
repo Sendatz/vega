@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { constants, copyFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import { measureBuild } from './build-identity.js';
 import { resolveCacheRoot } from './cache.js';
 import { assertOutsideWorktree } from './doctor.js';
+
+const execFileAsync = promisify(execFile);
 
 const source = { sourceSha: 'a'.repeat(40), dirty: false } as const;
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -53,12 +56,8 @@ test('built doctor JSON reports identity of the executing package and entry', as
   const second = join(fixtureRoot, 'second');
   const nodeBin = dirname(process.execPath);
   const env = {
-    ...process.env,
-    HOME: home,
-    XDG_CONFIG_HOME: join(xdg, 'config'),
-    XDG_CACHE_HOME: join(xdg, 'cache'),
-    SVEGA_CACHE_DIR: join(fixtureRoot, 'cache'),
-    NODE_COMPILE_CACHE: join(cacheRoot, 'v8-compile-cache'),
+    ...process.env, HOME: home, XDG_CONFIG_HOME: join(xdg, 'config'), XDG_CACHE_HOME: join(xdg, 'cache'),
+    SVEGA_CACHE_DIR: join(fixtureRoot, 'cache'), NODE_COMPILE_CACHE: join(cacheRoot, 'v8-compile-cache'),
     PATH: `${nodeBin}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
   };
   await Promise.all([mkdir(home, { recursive: true }), mkdir(xdg, { recursive: true }), mkdir(work, { recursive: true })]);
@@ -67,18 +66,15 @@ test('built doctor JSON reports identity of the executing package and entry', as
     await createPackage(second, join(first, 'dist'));
     const secondBuild = await measureBuild(second, { sourceSha: 'b'.repeat(40), dirty: true });
     await writeFile(join(second, 'dist', 'build-identity.json'), JSON.stringify(secondBuild));
-
-    const run = (entry: string, extra: readonly string[] = []): Record<string, unknown> => {
-      const output = execFileSync(process.execPath, [entry, 'doctor', '--json', '--cwd', work, '--home', home, ...extra], {
-        cwd: work,
-        env,
-        encoding: 'utf8',
-        timeout: 15000,
-      });
-      return JSON.parse(output) as Record<string, unknown>;
-    };
-    const firstReport = run(join(first, 'bin', 'svega'));
-    const secondReport = run(join(second, 'bin', 'svega'));
+    const symlinkEntry = join(fixtureRoot, 'svega-link');
+    await symlink(join(first, 'bin', 'svega'), symlinkEntry);
+    const run = async (entry: string, extra: readonly string[] = []) => JSON.parse((await execFileAsync(
+      process.execPath, [entry, 'doctor', '--json', '--cwd', work, '--home', home, ...extra], { cwd: work, env, encoding: 'utf8' },
+    )).stdout) as Record<string, unknown>;
+    const [firstReport, secondReport, symlinkReport, otherBinReport] = await Promise.all([
+      run(join(first, 'bin', 'svega')), run(join(second, 'bin', 'svega')), run(symlinkEntry),
+      run(join(first, 'bin', 'svega'), ['--svega-bin', join(second, 'bin', 'svega')]),
+    ]);
     const firstRuntime = firstReport.runtime as { readonly status: string; readonly entryRealpath: string | null; readonly build: { readonly buildId: string } | null };
     const secondRuntime = secondReport.runtime as { readonly status: string; readonly entryRealpath: string | null; readonly build: { readonly buildId: string } | null };
     assert.equal(firstRuntime.status, 'matches');
@@ -86,25 +82,19 @@ test('built doctor JSON reports identity of the executing package and entry', as
     assert.equal(secondRuntime.status, 'matches');
     assert.equal(secondRuntime.entryRealpath, join(second, 'bin', 'svega'));
     assert.notEqual(firstRuntime.build?.buildId, secondRuntime.build?.buildId);
-
-    const symlinkEntry = join(fixtureRoot, 'svega-link');
-    await symlink(join(first, 'bin', 'svega'), symlinkEntry);
-    const symlinkReport = run(symlinkEntry);
     assert.equal((symlinkReport.runtime as typeof firstRuntime).status, 'matches');
     assert.equal((symlinkReport.runtime as typeof firstRuntime).entryRealpath, join(first, 'bin', 'svega'));
-
-    const otherBinReport = run(join(first, 'bin', 'svega'), ['--svega-bin', join(second, 'bin', 'svega')]);
     assert.deepEqual(otherBinReport.runtime, firstReport.runtime);
     assert.deepEqual(otherBinReport.checks, firstReport.checks);
     assert.equal(otherBinReport.status, firstReport.status);
 
     const manifest = join(first, 'dist', 'build-identity.json');
     await rm(manifest);
-    assert.equal((run(join(first, 'bin', 'svega')).runtime as typeof firstRuntime).status, 'missing');
+    assert.equal(((await run(join(first, 'bin', 'svega'))).runtime as typeof firstRuntime).status, 'missing');
     await writeFile(manifest, '{');
-    assert.equal((run(join(first, 'bin', 'svega')).runtime as typeof firstRuntime).status, 'invalid');
+    assert.equal(((await run(join(first, 'bin', 'svega'))).runtime as typeof firstRuntime).status, 'invalid');
     await writeFile(manifest, JSON.stringify({ ...await measureBuild(first, source), buildId: 'c'.repeat(64) }));
-    assert.equal((run(join(first, 'bin', 'svega')).runtime as typeof firstRuntime).status, 'mismatch');
+    assert.equal(((await run(join(first, 'bin', 'svega'))).runtime as typeof firstRuntime).status, 'mismatch');
 
     const { formatDoctorReportText } = await import('./doctor.js');
     const textReport = firstReport as unknown as Parameters<typeof formatDoctorReportText>[0];
