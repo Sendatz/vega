@@ -21,6 +21,14 @@ test('runReproCommand keeps failed child evidence bytes and adds only a workspac
     scratchRoot: join(dir, 'scratch'),
     baseSha: BASE_SHA,
     isolated: false,
+    executor: async () => ({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.from(stdout),
+      stderr: Buffer.from('AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n1 !== 2\n'),
+      durationMs: 1,
+    }),
   });
 
   assert.equal(output.run.exitCode, 1);

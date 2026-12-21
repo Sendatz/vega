@@ -5,6 +5,7 @@ import type test from 'node:test';
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryExecGitSyncInProcess } from './core/git.js';
 import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import type { WorkExecutor } from './runners/work.js';
 
 export interface RepoFixture {
   readonly root: string;
@@ -13,7 +14,11 @@ export interface RepoFixture {
   readonly cacheDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly git: (cwd: string, ...args: string[]) => string;
-  readonly run: (args: readonly string[], opts?: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv }) => Promise<{
+  readonly run: (args: readonly string[], opts?: {
+    readonly cwd?: string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly workExecutor?: WorkExecutor;
+  }) => Promise<{
     readonly code: number;
     readonly stdout: string;
     readonly stderr: string;
@@ -56,10 +61,15 @@ export function makeFixture(t: test.TestContext, files: Record<string, string> =
 
   const run = async (
     args: readonly string[],
-    opts: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv } = {},
+    opts: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv; readonly workExecutor?: WorkExecutor } = {},
   ) => runCliInProcess(
     ['--cwd', opts.cwd ?? repo, '--home', home, ...args],
-    { cwd: opts.cwd ?? repo, env: opts.env ?? baseEnv, timeoutMs: 60_000 },
+    {
+      cwd: opts.cwd ?? repo,
+      env: opts.env ?? baseEnv,
+      timeoutMs: 60_000,
+      ...(opts.workExecutor === undefined ? {} : { workExecutor: opts.workExecutor }),
+    },
   );
 
   const commonDir = join(repo, '.git');

@@ -215,29 +215,16 @@ test('runObservedNodeTestPlan produces bit-for-bit identical budget verdicts and
   const parallelScratch = join(cache, 'parallel');
   await Promise.all([mkdir(serialScratch), mkdir(parallelScratch)]);
 
-  const serial = await runObservedNodeTestPlan({
-    worktreeRoot: repo,
-    scratchDir: serialScratch,
-    executable: process.execPath,
-    nodeArgs: ['--test'],
-    explicitFiles: [],
-    stdoutReporter: 'tap',
-    env: { ...process.env, NODE_OPTIONS: undefined },
-    plan,
-    concurrency: 1,
-  });
-
-  const parallel = await runObservedNodeTestPlan({
-    worktreeRoot: repo,
-    scratchDir: parallelScratch,
-    executable: process.execPath,
-    nodeArgs: ['--test'],
-    explicitFiles: [],
-    stdoutReporter: 'tap',
-    env: { ...process.env, NODE_OPTIONS: undefined },
-    plan,
-    concurrency: 4,
-  });
+  const [serial, parallel] = await Promise.all([
+    runObservedNodeTestPlan({
+      worktreeRoot: repo, scratchDir: serialScratch, executable: process.execPath, nodeArgs: ['--test'],
+      explicitFiles: [], stdoutReporter: 'tap', env: { ...process.env, NODE_OPTIONS: undefined }, plan, concurrency: 1,
+    }),
+    runObservedNodeTestPlan({
+      worktreeRoot: repo, scratchDir: parallelScratch, executable: process.execPath, nodeArgs: ['--test'],
+      explicitFiles: [], stdoutReporter: 'tap', env: { ...process.env, NODE_OPTIONS: undefined }, plan, concurrency: 4,
+    }),
+  ]);
 
   assert.equal(serial.exitCode, 0, serial.stderr);
   assert.equal(parallel.exitCode, 0, parallel.stderr);

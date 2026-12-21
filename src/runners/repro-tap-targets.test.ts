@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { nodeReproTapTargets } from './repro-tap-targets.js';
 import { workspaceFiles, type NamesFile } from './report-files.js';
@@ -10,57 +10,49 @@ import { classifyTestExecution } from './test-evidence.js';
 
 const imports = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n";
 
-async function fixture(context: test.TestContext, files: Readonly<Record<string, string>>): Promise<string> {
+async function fixture(ctx: test.TestContext, files: Readonly<Record<string, string>>): Promise<string> {
   const root = resolveCacheRoot();
   await ensureDir(root);
-  const directory = mkdtempSync(join(root, 'svega-repro-tap-targets-'));
-  context.after(() => rmSync(directory, { recursive: true, force: true }));
-  for (const [name, source] of Object.entries(files)) writeFileSync(join(directory, name), source, { flag: 'wx' });
-  return directory;
+  const dir = mkdtempSync(join(root, 'svega-repro-tap-targets-'));
+  ctx.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [name, src] of Object.entries(files)) writeFileSync(join(dir, name), src, { flag: 'wx' });
+  return dir;
 }
 
-function run(directory: string, file: string, code = 0): string {
+function run(dir: string, file: string, code = 0): Promise<string> {
   const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: '0' };
-  for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[key];
-  const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', file], {
-    cwd: directory,
-    env,
-    encoding: 'utf8',
+  for (const k of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'NO_COLOR', 'NODE_DISABLE_COLORS']) delete env[k];
+  return new Promise((res) => {
+    execFile(process.execPath, ['--test', '--test-reporter=tap', file], { cwd: dir, env, encoding: 'utf8' }, (err, out, stderr) => {
+      assert.equal(err && 'code' in err && typeof err.code === 'number' ? err.code : (err ? 1 : 0), code, out + stderr);
+      res(out);
+    });
   });
-  assert.equal(result.status, code, result.stdout + result.stderr);
-  return result.stdout;
 }
 
 function evidence(directory: string, output: string, exitCode: number) {
-  return classifyTestExecution({
-    exitCode,
-    stdout: output,
-    stderr: '',
-    workspace: { cwd: directory, root: directory },
-  });
+  return classifyTestExecution({ exitCode, stdout: output, stderr: '', workspace: { cwd: directory, root: directory } });
 }
 
 function targets(output: string, execution: ReturnType<typeof evidence>, namesFile: NamesFile = () => false) {
   return nodeReproTapTargets(output, execution, namesFile);
 }
 
+describe('tap-targets', { concurrency: 2 }, () => {
 test('reads actual Node TAP assertion failures and passing leaf names', async (context) => {
   const directory = await fixture(context, {
     'red.test.mjs': imports + "test('first assertion', () => assert.equal(1, 2));\ntest('second assertion', () => assert.deepEqual({ a: 1 }, { a: 2 }));\n",
     'green.test.mjs': imports + "test('first pass', () => assert.equal(1, 1));\ntest('second pass', () => {});\n",
   });
-  const red = run(directory, 'red.test.mjs', 1);
-  const green = run(directory, 'green.test.mjs');
+  const [red, green] = await Promise.all([run(directory, 'red.test.mjs', 1), run(directory, 'green.test.mjs')]);
   assert.deepEqual(targets(red, evidence(directory, red, 1)), ['first assertion', 'second assertion'], JSON.stringify(evidence(directory, red, 1)) + '\n' + red);
   assert.deepEqual(targets(green, evidence(directory, green, 0)), ['first pass', 'second pass']);
 });
 
-test('skipped and extra passing targets do not enter the result', async (context) => {
-  const directory = await fixture(context, {
-    'tests.test.mjs': imports + "test('passing', () => {});\ntest.skip('skipped', () => {});\n",
-  });
-  const output = run(directory, 'tests.test.mjs');
-  assert.deepEqual(targets(output, evidence(directory, output, 0)), ['passing']);
+test('skipped and extra passing targets do not enter the result', async (ctx) => {
+  const dir = await fixture(ctx, { 'tests.test.mjs': imports + "test('passing', () => {});\ntest.skip('skipped', () => {});\n" });
+  const out = await run(dir, 'tests.test.mjs');
+  assert.deepEqual(targets(out, evidence(dir, out, 0)), ['passing']);
 });
 
 test('rejects unsupported nested fixtures and ambiguous or incomplete reports', async (context) => {
@@ -71,26 +63,20 @@ test('rejects unsupported nested fixtures and ambiguous or incomplete reports', 
     'duplicate.test.mjs': imports + "test('same', () => {});\ntest('same', () => {});\n",
     'plain.test.mjs': imports + "test('plain', () => {});\n",
   });
-  const nested = run(directory, 'nested.test.mjs', 1);
-  const missing = run(directory, 'missing.test.mjs', 1);
-  const exit = run(directory, 'exit.test.mjs', 1);
-  const duplicate = run(directory, 'duplicate.test.mjs');
-  const pass = run(directory, 'plain.test.mjs');
+  const [nested, missing, exit, duplicate, pass] = await Promise.all([
+    run(directory, 'nested.test.mjs', 1), run(directory, 'missing.test.mjs', 1),
+    run(directory, 'exit.test.mjs', 1), run(directory, 'duplicate.test.mjs'), run(directory, 'plain.test.mjs'),
+  ]);
   assert.equal(targets(nested, evidence(directory, nested, 1)), undefined);
   assert.equal(targets(missing, evidence(directory, missing, 1)), undefined);
   assert.equal(targets(exit, evidence(directory, exit, 1)), undefined);
   assert.equal(targets(duplicate, evidence(directory, duplicate, 0)), undefined);
   assert.equal(targets(pass, evidence(directory, pass, 0), (name) => name === 'plain'), undefined);
   for (const altered of [
-    pass.slice(0, pass.indexOf('# duration_ms')),
-    pass.replace('1..1', '1..2'),
-    pass.replace('# Subtest: plain', '# Subtest: renamed'),
-    pass.replace('ok 1 - plain', 'ok 2 - plain'),
-    pass.replace('# pass 1', '# pass 2'),
-    pass + pass,
-  ]) {
-    assert.equal(targets(altered, evidence(directory, altered, 0)), undefined);
-  }
+    pass.slice(0, pass.indexOf('# duration_ms')), pass.replace('1..1', '1..2'),
+    pass.replace('# Subtest: plain', '# Subtest: renamed'), pass.replace('ok 1 - plain', 'ok 2 - plain'),
+    pass.replace('# pass 1', '# pass 2'), pass + pass,
+  ]) assert.equal(targets(altered, evidence(directory, altered, 0)), undefined);
 });
 
 test('rejects assertion targets whose escaped TAP names collide with extensionless files', async (context) => {
@@ -99,7 +85,7 @@ test('rejects assertion targets whose escaped TAP names collide with extensionle
     'file#one': '',
     'file\\one': '',
   });
-  const output = run(directory, 'escaped.test.mjs', 1);
+  const output = await run(directory, 'escaped.test.mjs', 1);
   assert.equal(targets(output, evidence(directory, output, 1), workspaceFiles({ cwd: directory, root: directory })), undefined);
 });
 
@@ -108,21 +94,15 @@ test('accepts escaped punctuation targets without file collisions on red and gre
     'red.test.mjs': imports + "test('punctuation#red', () => assert.fail());\ntest('backslash\\\\red', () => assert.fail());\n",
     'green.test.mjs': imports + "test('punctuation#green', () => {});\ntest('backslash\\\\green', () => {});\n",
   });
-  const red = run(directory, 'red.test.mjs', 1);
-  const green = run(directory, 'green.test.mjs');
+  const [red, green] = await Promise.all([run(directory, 'red.test.mjs', 1), run(directory, 'green.test.mjs')]);
   assert.deepEqual(targets(red, evidence(directory, red, 1)), ['punctuation\\#red', 'backslash\\\\red']);
   assert.deepEqual(targets(green, evidence(directory, green, 0)), ['punctuation\\#green', 'backslash\\\\green']);
 });
 
-test('rejects file-like assertions after report lookup exhaustion', async (context) => {
-  const entries: Record<string, string> = {
-    'many.test.mjs': imports + Array.from({ length: 256 }, (_, index) => `test('pass-${index}', () => {});`).join('\n')
-      + "\ntest('fileone', () => assert.fail());\n",
-    fileone: '',
-  };
-  const directory = await fixture(context, entries);
-  const output = run(directory, 'many.test.mjs', 1);
-  assert.equal(targets(output, evidence(directory, output, 1), workspaceFiles({ cwd: directory, root: directory })), undefined);
+test('rejects file-like assertions after report lookup exhaustion', async (ctx) => {
+  const dir = await fixture(ctx, { 'many.test.mjs': imports + Array.from({ length: 256 }, (_, i) => `test('pass-${i}', () => {});`).join('\n') + "\ntest('fileone', () => assert.fail());\n", fileone: '' });
+  const out = await run(dir, 'many.test.mjs', 1);
+  assert.equal(targets(out, evidence(dir, out, 1), workspaceFiles({ cwd: dir, root: dir })), undefined);
 });
 
 test('rejects 255 passing points followed by an assertion matching an extensionless file', async (context) => {
@@ -132,7 +112,7 @@ test('rejects 255 passing points followed by an assertion matching an extensionl
     file255: '',
   };
   const directory = await fixture(context, entries);
-  const output = run(directory, 'many.test.mjs', 1);
+  const output = await run(directory, 'many.test.mjs', 1);
   const files = workspaceFiles({ cwd: directory, root: directory });
   const seen = new Map<string, boolean>();
   const exhaustedAtBoundary: NamesFile = (name, whenExhausted = true) => {
@@ -150,10 +130,11 @@ test('rejects red target labels that masquerade as TAP directives', async (conte
   const directory = await fixture(context, {
     'failure.test.mjs': imports + "test('target', () => assert.fail());\n",
   });
-  const output = run(directory, 'failure.test.mjs', 1);
+  const output = await run(directory, 'failure.test.mjs', 1);
   for (const directive of ['# skip', '#TODO']) {
     const altered = output.replaceAll('# Subtest: target', `# Subtest: target ${directive}`)
       .replaceAll('not ok 1 - target', `not ok 1 - target ${directive}`);
     assert.equal(targets(altered, evidence(directory, altered, 1)), undefined);
   }
+});
 });

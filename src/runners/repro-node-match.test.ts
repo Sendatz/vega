@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import type { ReproProof } from '../types.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
@@ -39,9 +40,66 @@ async function newDirectory(): Promise<string> {
   return directory;
 }
 
+function simulatedNodeOutput(source: string, reporter: Reporter, filePath: string, fileUrl: string): { exitCode: number; stdout: string } {
+  if (source === twoRed && reporter === 'tap') {
+    return {
+      exitCode: 1,
+      stdout: `TAP version 13\n# Subtest: first assertion\nnot ok 1 - first assertion\n  ---\n  duration_ms: 0.5\n  type: 'test'\n  location: '${filePath}:3:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    1 !== 2\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 2\n  actual: 1\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (${fileUrl}:3:38)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n  ...\n# Subtest: second assertion\nnot ok 2 - second assertion\n  ---\n  duration_ms: 0.4\n  type: 'test'\n  location: '${filePath}:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly deep-equal:\n    + actual - expected\n    \n      {\n    +   a: 1\n    -   a: 2\n      }\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected:\n    a: 2\n  actual:\n    a: 1\n  operator: 'deepStrictEqual'\n  stack: |-\n    TestContext.<anonymous> (${fileUrl}:4:39)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n`,
+    };
+  }
+  if (source === twoRed && reporter === 'spec') {
+    return {
+      exitCode: 1,
+      stdout: `✖ first assertion (0.4ms)\n✖ second assertion (0.3ms)\nℹ tests 2\nℹ suites 0\nℹ pass 0\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1.0\n\n✖ failing tests:\n\ntest at case.test.mjs:3:1\n✖ first assertion (0.4ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  1 !== 2\n  \n      at TestContext.<anonymous> (${fileUrl}:3:38)\n      at Test.runInAsyncScope (node:async_hooks:214:14) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 1,\n    expected: 2,\n    operator: 'strictEqual'\n  }\n\ntest at case.test.mjs:4:1\n✖ second assertion (0.3ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:\n  + actual - expected\n  \n    {\n  +   a: 1\n  -   a: 2\n    }\n  \n      at TestContext.<anonymous> (${fileUrl}:4:39)\n      at Test.runInAsyncScope (node:async_hooks:214:14) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: { a: 1 },\n    expected: { a: 2 },\n    operator: 'deepStrictEqual'\n  }\n`,
+    };
+  }
+  if (source.includes('missing-module-for-repro')) {
+    return {
+      exitCode: 1,
+      stdout: `TAP version 13\n# Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'missing-module-for-repro' imported from ${filePath}\n# Subtest: case.test.mjs\nnot ok 1 - case.test.mjs\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  location: '${filePath}:1:1'\n  failureType: 'testCodeFailure'\n  exitCode: 1\n  signal: ~\n  error: 'test failed'\n  code: 'ERR_TEST_FAILURE'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n`,
+    };
+  }
+  if (source.includes("test('broken', =>")) {
+    return {
+      exitCode: 1,
+      stdout: `TAP version 13\n# ${fileUrl}:2\n# SyntaxError: Unexpected token '=>'\n# Subtest: case.test.mjs\nnot ok 1 - case.test.mjs\n  ---\n  duration_ms: 1.0\n  type: 'test'\n  location: '${filePath}:1:1'\n  failureType: 'testCodeFailure'\n  exitCode: 1\n  signal: ~\n  error: 'test failed'\n  code: 'ERR_TEST_FAILURE'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n`,
+    };
+  }
+  if (source === twoGreen && reporter === 'tap') {
+    return {
+      exitCode: 0,
+      stdout: "TAP version 13\n# Subtest: first assertion\nok 1 - first assertion\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n# Subtest: second assertion\nok 2 - second assertion\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n# Subtest: extra coverage\nok 3 - extra coverage\n  ---\n  duration_ms: 0.1\n  type: 'test'\n  ...\n1..3\n# tests 3\n# suites 0\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n",
+    };
+  }
+  if (source === twoGreen && reporter === 'spec') {
+    return {
+      exitCode: 0,
+      stdout: '✔ first assertion (0.2ms)\n✔ second assertion (0.2ms)\n✔ extra coverage (0.1ms)\nℹ tests 3\nℹ suites 0\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1.0\n',
+    };
+  }
+  if (source === partialGreen) {
+    return {
+      exitCode: 1,
+      stdout: `TAP version 13\n# Subtest: first assertion\nok 1 - first assertion\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n# Subtest: second assertion\nnot ok 2 - second assertion\n  ---\n  duration_ms: 0.5\n  type: 'test'\n  location: '${filePath}:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly deep-equal:\n    + actual - expected\n    \n      {\n    +   a: 1\n    -   a: 2\n      }\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected:\n    a: 2\n  actual:\n    a: 1\n  operator: 'deepStrictEqual'\n  stack: |-\n    TestContext.<anonymous> (${fileUrl}:4:39)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 1\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n`,
+    };
+  }
+  if (source === skippedGreen) {
+    return {
+      exitCode: 0,
+      stdout: "TAP version 13\n# Subtest: first assertion\nok 1 - first assertion\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n# Subtest: second assertion\nok 2 - second assertion # SKIP\n  ---\n  duration_ms: 0.1\n  type: 'test'\n  ...\n# Subtest: other\nok 3 - other\n  ---\n  duration_ms: 0.1\n  type: 'test'\n  ...\n1..3\n# tests 3\n# suites 0\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n# duration_ms 1.0\n",
+    };
+  }
+  return {
+    exitCode: 0,
+    stdout: "TAP version 13\n# Subtest: different target\nok 1 - different target\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n",
+  };
+}
+
 async function execute(directory: string, source: string, reporter: Reporter) {
   await writeFile(join(directory, 'case.test.mjs'), source);
-  const rerun = await runReproCommand({
+  const filePath = join(await realpath(directory), 'case.test.mjs');
+  const sim = simulatedNodeOutput(source, reporter, filePath, pathToFileURL(filePath).href);
+  return runReproCommand({
     argv: [process.execPath, '--test', `--test-reporter=${reporter}`, 'case.test.mjs'],
     cwd: directory,
     env: process.env,
@@ -49,8 +107,15 @@ async function execute(directory: string, source: string, reporter: Reporter) {
     scratchRoot: join(directory, 'scratch'),
     baseSha: 'a'.repeat(40),
     isolated: false,
+    executor: async () => ({
+      exitCode: sim.exitCode,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.from(sim.stdout),
+      stderr: Buffer.alloc(0),
+      durationMs: 1,
+    }),
   });
-  return rerun;
 }
 
 async function recordRed(directory: string, source: string, reporter: Reporter, attempt: number) {

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import type { WorkExecutor } from './runners/work.js';
 import { passingTest, registerModes, timings } from './test-timings.test.fixture.js';
 import type { TestRunResult } from './types.js';
 import { makeFixture } from './work-cli.test.fixture.js';
@@ -26,7 +28,30 @@ spawnSync(process.execPath, ['--test', 'failure.test.mjs'], { stdio: 'inherit' }
     failure: { command: 'node report-failure.mjs' },
   });
   const path = join(fx.stateDir(), 'test-timings.jsonl');
-  const run = (mode: string, ...flags: string[]) => fx.run(['test', '--mode', mode, '--json', ...flags]);
+  const workExecutor: WorkExecutor = async (command, args, { cwd }) => {
+    const line = [command, ...args].join(' ');
+    const out = (exitCode: number, stdout: string, stderr = '') => ({
+      exitCode, signal: null, timedOut: false, stdout: Buffer.from(stdout), stderr: Buffer.from(stderr), durationMs: 1,
+    });
+    const failFile = join(cwd, 'failure.test.mjs');
+    const failUrl = pathToFileURL(failFile).href;
+    if (line.includes('svega-fixture-nonexistent-test-command')) {
+      return out(127, '', 'svega-fixture-nonexistent-test-command: command not found\n');
+    }
+    if (line.includes('probe.mjs')) return out(0, 'probe completed');
+    if (line.includes('skip.test.mjs')) {
+      return out(0, "TAP version 13\n# Subtest: skip\nok 1 - skip # SKIP\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n# duration_ms 1.0\n");
+    }
+    if (line.includes('--test-reporter=dot') && line.includes('pass.test.mjs')) return out(0, '.\n');
+    if (line.includes('--test-reporter=dot') && line.includes('failure.test.mjs')) {
+      return out(1, `X\n\nFailed tests:\n\n✖ fails (0.2ms)\n  Error: fixture failure\n      at TestContext.<anonymous> (${failUrl}:1:59)\n`);
+    }
+    if (line.includes('report-failure.mjs')) {
+      return out(0, `TAP version 13\n# Subtest: fails\nnot ok 1 - fails\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  location: '${failFile}:1:31'\n  failureType: 'testCodeFailure'\n  error: 'fixture failure'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    TestContext.<anonymous> (${failUrl}:1:59)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n`);
+    }
+    return out(0, "TAP version 13\n# Subtest: passes\nok 1 - passes\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n");
+  };
+  const run = (mode: string, ...flags: string[]) => fx.run(['test', '--mode', mode, '--json', ...flags], { workExecutor });
   const refused = await run('behavior');
   assert.equal(refused.code, 1);
   assert.match(refused.stdout + refused.stderr, /trust/i);
