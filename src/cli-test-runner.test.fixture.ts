@@ -269,9 +269,10 @@ export function evalSimpleGhShimInProcess(
   binDir: string,
   args: readonly string[],
   cwd = binDir,
-  env: NodeJS.ProcessEnv = { PATH: binDir },
+  env: NodeJS.ProcessEnv = { PATH: [binDir, process.env.PATH ?? ''].filter(Boolean).join(delimiter) },
 ): { readonly status: number; readonly stdout: string; readonly stderr: string } {
-  const res = tryEvalSimpleGhShimOnPath(args, { cwd, env: { ...env, PATH: binDir } });
+  const mergedPath = [binDir, env.PATH ?? process.env.PATH ?? ''].filter(Boolean).join(delimiter);
+  const res = tryEvalSimpleGhShimOnPath(args, { cwd, env: { ...env, PATH: mergedPath } }, binDir);
   if (res === undefined) {
     throw new Error(`evalSimpleGhShimInProcess: unrecognized gh shim in ${binDir}`);
   }
@@ -287,10 +288,11 @@ const immutableSharedGhShimMemo = new Map<string, string>();
 function tryEvalSimpleGhShimOnPath(
   args: readonly string[],
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
+  explicitBinDir?: string,
 ): WorkExecResult | undefined {
-  const rawPath = options.env.PATH;
+  const rawPath = explicitBinDir ?? options.env.PATH;
   if (!rawPath || process.platform === 'win32') return undefined;
-  for (const dir of rawPath.split(delimiter)) {
+  for (const dir of explicitBinDir !== undefined ? [explicitBinDir] : rawPath.split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, 'gh');
     let text = immutableSharedGhShimMemo.get(candidate);
@@ -303,6 +305,7 @@ function tryEvalSimpleGhShimOnPath(
         text.includes('read -r branch < "$root_dir/branch"')
         || text.includes('"$root_dir/gh-api.cjs"')
         || text.includes('read -r expected_head')
+        || text.includes('read -r expected_pr < "$bin_dir/expected-pr"')
       )) {
         immutableSharedGhShimMemo.set(candidate, text);
       }
@@ -404,6 +407,49 @@ function tryEvalSimpleGhShimOnPath(
           return buildWorkExecResult(0, JSON.stringify({ data: { repository } }));
         }
         return buildWorkExecResult(1, '');
+      }
+      if (text.includes('read -r expected_pr < "$bin_dir/expected-pr"') && text.includes('example/repo')) {
+        let expectedPr = '';
+        try {
+          expectedPr = readFileSync(join(dir, 'expected-pr'), 'utf8').replace(/\r?\n$/, '');
+        } catch {
+          return undefined;
+        }
+        const head = (tryResolveLooseHeadSync(options.cwd) ?? tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'HEAD'], options.env) ?? '').trim();
+        const trunk = (tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'refs/heads/main'], options.env) ?? '').trim();
+        if (!head || !trunk) return undefined;
+        if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
+          return buildWorkExecResult(0, `{"defaultBranchRef":{"name":"main","target":{"oid":"${trunk}"}},"nameWithOwner":"example/repo"}\n`);
+        }
+        if (
+          args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === expectedPr
+          && args[3] === '--json' && args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid'
+        ) {
+          return buildWorkExecResult(0, `{"state":"OPEN","mergedAt":null,"baseRefName":"main","headRefOid":"${head}","baseRefOid":"${trunk}"}\n`);
+        }
+        if (args.length >= 2 && args[0] === 'api') {
+          if (args.some((a) => a === '--hostname' || a.startsWith('--hostname='))) {
+            return buildWorkExecResult(1, '', `Unexpected gh invocation: ${args.join(' ')}\n`);
+          }
+          if (args.length === 2 && args[1] === 'repos/example/repo/branches/main') {
+            return buildWorkExecResult(0, `{"name":"main","commit":{"sha":"${trunk}"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}\n`);
+          }
+          if (args.length === 4 && args[1] === 'repos/example/repo/rules/branches/main?per_page=100' && args[2] === '--paginate' && args[3] === '--slurp') {
+            return buildWorkExecResult(0, '[[]]\n');
+          }
+          if (
+            args.length === 12 && args[1] === 'graphql' && args[2] === '--paginate' && args[3] === '--slurp'
+            && args[4] === '-f' && (args[5] ?? '').startsWith('query=')
+            && args[6] === '-f' && args[7] === 'owner=example' && args[8] === '-f' && args[9] === 'repo=repo'
+            && args[10] === '-f' && args[11] === `oid=${head}`
+          ) {
+            const normQ = (args[5] ?? '').slice('query='.length).trim().replace(/\s+/g, ' ');
+            if (normQ === EXPECTED_ROLLUP_QUERY_NORM) {
+              return buildWorkExecResult(0, `[{"data":{"repository":{"object":{"oid":"${head}","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]\n`);
+            }
+          }
+        }
+        return buildWorkExecResult(1, '', `Unexpected gh invocation: ${args.join(' ')}\n`);
       }
       if (text.includes('< "$bin_dir/gh-state"') && text.includes('read -r expected_head') && text.includes('example/repo')) {
         const stateFile = join(dir, 'gh-state');

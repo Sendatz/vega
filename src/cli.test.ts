@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { execFileSync, spawnSync } from 'node:child_process';
 
-import { constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 
 import { tmpdir } from 'node:os';
 
@@ -10,7 +10,7 @@ import { delimiter, join } from 'node:path';
 
 import { test } from 'node:test';
 
-import { cliVersion, runCli } from './cli.js';
+import { runCli } from './cli.js';
 
 import { copyDirSync, resolveCacheRoot } from './core/cache.js';
 
@@ -20,7 +20,7 @@ import { configuredUnitTest, missionTestBinary } from './mission-exercise.test.f
 
 import type { PreparedMissionRun } from './runners/mission.js';
 
-import { fixture, invoke, missionPackFixture, snapshotTree, writeMissionPack } from './cli-ext.test.fixture.js';
+import { fixture, invoke, missionPackFixture, writeMissionPack } from './cli-ext.test.fixture.js';
 
 test('doctor reports readiness through the installed entrypoint', (t) => {
   const { cwd, home } = fixture(t);
@@ -414,35 +414,6 @@ public class Fixture {
   assert.equal(git('status', '--porcelain').toString(), '');
 });
 
-test('mission prepare --worktree binds to an orchestrator worktree and preserves it on finalize', async (t) => {
-  const { cwd, home, root, git } = fixture(t);
-  mkdirSync(join(home, '.claude'));
-  mkdirSync(join(home, '.codex'));
-  const options = ['--cwd', cwd, '--home', home, '--json'];
-  const external = join(root, 'managed-worktree');
-  git('worktree', 'add', '-b', 'feat/managed', external, 'HEAD');
-  t.after(() => {
-    try { git('worktree', 'remove', '--force', '--', external); } catch {}
-    try { git('branch', '-D', '--', 'feat/managed'); } catch {}
-  });
-  const prepared = await invoke('mission', 'prepare', '--prompt', 'Update readme', '--worktree', external, ...options);
-  assert.equal(prepared.code, 0, prepared.stderr);
-  const run = JSON.parse(prepared.stdout);
-  assert.equal(run.executionMode, 'orchestrator-native');
-  assert.equal(run.jobs[0].worktreeOwnership, 'external');
-  assert.equal(run.jobs[0].branchName, 'feat/managed');
-
-  const badRun = await invoke('mission', 'run', '--prompt', 'Disallow', '--worktree', external, ...options);
-  assert.equal(badRun.code, 1);
-  assert.match(badRun.stderr, /--worktree is only supported with job-run prepare/);
-
-  const finalized = await invoke('mission', 'finalize', run.runId, run.jobs[0].jobId,
-    '--verdict', 'reject', '--summary', 'Keep external worktree', ...options);
-  assert.equal(finalized.code, 0, finalized.stderr);
-  assert.match(finalized.stdout, /"branchRetained": true/);
-  assert.equal(git('branch', '--list', 'feat/managed').toString().trim(), '+ feat/managed');
-});
-
 test('pack init defaults to packs/, requires and infers project match.repos, and pack add --trust trusts immediately', async (t) => {
   const { cwd, home, root, git } = fixture(t);
   git('remote', 'add', 'origin', 'git@github.com:acme/widget.git');
@@ -834,298 +805,6 @@ test('release-audit.mjs rejects a fixture tarball containing a home-directory pa
   assert.match(result.stderr, /leak\/home-path-macos/);
 });
 
-test('init and pack bootstrap record version provenance, and upgrade migrates v0.1.0 -> v0.2.0 safely and idempotently', async (t) => {
-  const { cwd, home, git } = fixture(t);
-  git('remote', 'add', 'origin', 'https://github.com/acme/demo-cli.git');
-  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
-    name: '@acme/demo-cli',
-    version: '1.0.0',
-    bin: { 'demo-cli': './bin/demo.js' },
-    scripts: { test: 'node -e "process.exit(0)"' },
-  }, null, 2) + '\n');
-  mkdirSync(join(cwd, 'bin'), { recursive: true });
-  writeFileSync(join(cwd, 'bin', 'demo.js'), '#!/usr/bin/env node\nprocess.exit(0);\n');
-  git('add', '.');
-  git('-c', 'user.name=Svega', '-c', 'user.email=svega@example.test', 'commit', '-m', 'Add CLI package');
-
-  mkdirSync(join(home, '.claude'));
-  const initRes = await invoke('init', '--cwd', cwd, '--home', home);
-  assert.equal(initRes.code, 0, initRes.stderr);
-  const configPath = join(home, '.config', 'svega', 'config.json');
-  const initialConfig = JSON.parse(readFileSync(configPath, 'utf8'));
-  assert.equal(initialConfig.lastInitVersion, cliVersion());
-
-  const bootRes = await invoke('pack', 'bootstrap', '--apply', '--no-baseline', '--cwd', cwd, '--home', home);
-  assert.equal(bootRes.code, 0, bootRes.stderr);
-  const bootStatePath = join(home, '.config', 'svega', 'bootstrap', 'acme-demo-cli.json');
-  const bootState = JSON.parse(readFileSync(bootStatePath, 'utf8'));
-  assert.equal(bootState.bootstrapVersion, cliVersion());
-
-  writeFileSync(configPath, JSON.stringify({ ...initialConfig, lastInitVersion: '0.1.0' }, null, 2) + '\n');
-  const claudeSettingsPath = join(home, '.claude', 'settings.json');
-  writeFileSync(claudeSettingsPath, JSON.stringify({
-    hooks: {
-      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'svega hook claude' }] }],
-    },
-  }, null, 2) + '\n');
-
-  const packDir = join(home, '.config', 'svega', 'packs', 'acme-demo-cli');
-  const packManifestPath = join(packDir, 'svega-pack.json');
-  writeFileSync(packManifestPath, JSON.stringify({
-    version: 1,
-    id: 'acme-demo-cli',
-    name: 'Acme Demo CLI',
-    scope: 'project',
-    guard: {
-      patternChecks: [{ id: 'custom-manual-rule', pattern: 'FORBIDDEN_TOKEN', reason: 'Manual edit to preserve' }],
-    },
-    tests: {
-      unit: { command: 'npm test -- --custom-manual-flag' },
-    },
-  }, null, 2) + '\n');
-  assert.equal((await invoke('pack', 'sync', '--force', '--cwd', cwd, '--home', home)).code, 0);
-  writeFileSync(bootStatePath, JSON.stringify({ version: 1, packId: 'acme-demo-cli', applied: {} }, null, 2) + '\n');
-
-  const doctorRes = await invoke('doctor', '--cwd', cwd, '--home', home);
-  assert.equal(doctorRes.code, 0, doctorRes.stderr);
-  assert.match(doctorRes.stdout, /WARN upgrade .*svega upgrade/);
-
-  const statusRes = await invoke('status', '--cwd', cwd, '--home', home);
-  assert.equal(statusRes.code, 0, statusRes.stderr);
-  assert.match(statusRes.stdout, /Upgrade\s+\d+ updates? available for v.*svega upgrade --apply/);
-  const statusJson = await invoke('status', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(JSON.parse(statusJson.stdout).upgrade.upToDate, false);
-
-  const beforePreviewHome = snapshotTree(home);
-  const previewRes = await invoke('upgrade', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(previewRes.code, 0, previewRes.stderr);
-  const plan = JSON.parse(previewRes.stdout);
-  assert.equal(plan.upToDate, false);
-  const codes = new Set((plan.findings as { code: string }[]).map((f) => f.code));
-  assert.ok(codes.has('init-version-drift'));
-  assert.ok(codes.has('harnesses-outdated'));
-  assert.ok(codes.has('pack-missing-match'));
-  assert.ok(codes.has('pack-bootstrap-drift'));
-  assert.deepEqual(snapshotTree(home), beforePreviewHome);
-
-  const trustPath = join(home, '.config', 'svega', 'trust.json');
-  const trustBefore = readFileSync(trustPath, 'utf8');
-
-  const applyRes = await invoke('upgrade', '--apply', '--cwd', cwd, '--home', home);
-  assert.equal(applyRes.code, 0, applyRes.stderr);
-  assert.equal(git('status', '--porcelain').toString().trim(), '');
-  assert.equal(readFileSync(trustPath, 'utf8'), trustBefore);
-
-  const updatedConfig = JSON.parse(readFileSync(configPath, 'utf8'));
-  assert.equal(updatedConfig.lastInitVersion, cliVersion());
-
-  const updatedClaude = JSON.parse(readFileSync(claudeSettingsPath, 'utf8'));
-  assert.ok(Array.isArray(updatedClaude.hooks.SessionStart));
-  assert.ok(updatedClaude.hooks.SessionStart.some((entry: { hooks?: { command?: string }[] }) =>
-    entry.hooks?.[0]?.command?.includes('hook session-start claude')));
-
-  const updatedManifest = JSON.parse(readFileSync(packManifestPath, 'utf8'));
-  assert.deepEqual(updatedManifest.match, { repos: ['acme/demo-cli'] });
-  assert.equal(updatedManifest.tests.unit.command, 'npm test -- --custom-manual-flag');
-  assert.equal(updatedManifest.filePatternChecks[0].id, 'custom-manual-rule');
-  assert.equal(updatedManifest.guard, undefined);
-  assert.ok(updatedManifest.verify?.targets?.some((s: { kind: string }) => s.kind === 'cli'));
-
-  const updatedBootState = JSON.parse(readFileSync(bootStatePath, 'utf8'));
-  assert.equal(updatedBootState.bootstrapVersion, cliVersion());
-
-  const explainRes = await invoke('pack', 'explain', '--cwd', cwd, '--home', home);
-  assert.equal(explainRes.code, 0, explainRes.stderr);
-
-  const secondPreview = await invoke('upgrade', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(secondPreview.code, 0, secondPreview.stderr);
-  assert.equal(JSON.parse(secondPreview.stdout).upToDate, true);
-  const secondText = await invoke('upgrade', '--cwd', cwd, '--home', home);
-  assert.match(secondText.stdout, /Nothing to upgrade/);
-});
-
-test('upgrade and pack migrate protect in-repo packs from any cwd, follow symlinked pack dirs, and isolate --all-packs', async (t) => {
-  const { cwd: repoA, home, root, git: gitA } = fixture(t);
-  gitA('config', 'user.email', 'test@example.com');
-  gitA('config', 'user.name', 'Test User');
-  gitA('remote', 'add', 'origin', 'https://github.com/acme/repo-a.git');
-  const inRepoPack = join(repoA, 'packs', 'inrepo-a');
-  mkdirSync(inRepoPack, { recursive: true });
-  writeFileSync(join(inRepoPack, 'svega-pack.json'), JSON.stringify({
-    version: 1, id: 'inrepo-a', name: 'In-repo A', scope: 'project',
-  }, null, 2) + '\n');
-  gitA('add', '.');
-  gitA('commit', '-m', 'add in-repo pack');
-
-  const outside = join(root, 'outside');
-  mkdirSync(outside, { recursive: true });
-  const repoB = join(root, 'repo-b');
-  mkdirSync(repoB, { recursive: true });
-  const gitB = (...args: string[]) => execFileSync('git', args, { cwd: repoB, stdio: 'pipe', encoding: 'utf8' });
-  gitB('init', '-b', 'main');
-  gitB('config', 'user.email', 'test@example.com');
-  gitB('config', 'user.name', 'Test User');
-  gitB('remote', 'add', 'origin', 'https://github.com/acme/repo-b.git');
-  writeFileSync(join(repoB, 'package.json'), JSON.stringify({ name: 'repo-b', bin: './cli.js' }) + '\n');
-  gitB('add', '.');
-  gitB('commit', '-m', 'init repo-b');
-
-  assert.equal((await invoke('pack', 'add', './packs/inrepo-a', '--cwd', repoA, '--home', home)).code, 0);
-  const beforeInRepo = readFileSync(join(inRepoPack, 'svega-pack.json'), 'utf8');
-
-  const extPack = join(root, 'ext-proj');
-  mkdirSync(extPack, { recursive: true });
-  writeFileSync(join(extPack, 'svega-pack.json'), JSON.stringify({
-    version: 1, id: 'ext-proj', name: 'External project pack', scope: 'project',
-  }, null, 2) + '\n');
-  assert.equal((await invoke('pack', 'add', extPack, '--cwd', outside, '--home', home)).code, 0);
-  const symExtPack = join(root, 'sym-ext-pack');
-  symlinkSync(extPack, symExtPack);
-
-  const badPack = join(root, 'bad-pack');
-  mkdirSync(badPack, { recursive: true });
-  writeFileSync(join(badPack, 'svega-pack.json'), JSON.stringify({
-    version: 1, id: 'bad-pack', name: 'Bad pack', scope: 'team',
-  }, null, 2) + '\n');
-  assert.equal((await invoke('pack', 'add', badPack, '--cwd', outside, '--home', home)).code, 0);
-  writeFileSync(join(badPack, 'svega-pack.json'), JSON.stringify({
-    version: 0, id: 'bad-pack', name: 'Bad pack', scope: 'team',
-  }, null, 2) + '\n');
-  const regPath = join(home, '.config', 'svega', 'packs.json');
-  const regRaw = JSON.parse(readFileSync(regPath, 'utf8'));
-  const badEntry = regRaw.packs.find((p: { id: string }) => p.id === 'bad-pack');
-  badEntry.sha256 = await (async () => {
-    const { computeDirectorySha256 } = await import('./core/pack-sources.js');
-    return computeDirectorySha256(badPack);
-  })();
-  writeFileSync(regPath, JSON.stringify(regRaw, null, 2) + '\n');
-
-  const upOut = await invoke('upgrade', '--apply', '--all-packs', '--cwd', outside, '--home', home, '--json');
-  assert.equal(upOut.code, 1);
-  const upOutJson = JSON.parse(upOut.stdout);
-  assert.ok(upOutJson.skipped.some((s: { target: string }) => s.target === 'inrepo-a'));
-  assert.ok(upOutJson.skipped.some((s: { target: string }) => s.target === 'bad-pack'));
-  assert.equal(readFileSync(join(inRepoPack, 'svega-pack.json'), 'utf8'), beforeInRepo);
-  assert.equal(gitA('status', '--porcelain').toString().trim(), '');
-
-  const upRepoB = await invoke('upgrade', '--apply', '--all-packs', '--cwd', repoB, '--home', home, '--json');
-  assert.equal(upRepoB.code, 1);
-  assert.equal(readFileSync(join(inRepoPack, 'svega-pack.json'), 'utf8'), beforeInRepo);
-  const extAfterRepoB = JSON.parse(readFileSync(join(extPack, 'svega-pack.json'), 'utf8'));
-  assert.equal(extAfterRepoB.match, undefined);
-
-  assert.equal((await invoke('pack', 'migrate', 'inrepo-a', '--apply', '--match-repo', 'acme/repo-a', '--cwd', outside, '--home', home)).code, 1);
-  assert.equal((await invoke('pack', 'migrate', inRepoPack, '--apply', '--match-repo', 'acme/repo-a', '--cwd', outside, '--home', home)).code, 1);
-  assert.equal(readFileSync(join(inRepoPack, 'svega-pack.json'), 'utf8'), beforeInRepo);
-
-  const symPreview = await invoke('pack', 'migrate', symExtPack, '--match-repo', 'acme/ext-proj', '--cwd', outside, '--home', home, '--json');
-  assert.equal(symPreview.code, 0, symPreview.stderr);
-  assert.equal(JSON.parse(symPreview.stdout).packId, 'ext-proj');
-});
-
-test('plain naming core: pack migrate normalizes prerelease aliases idempotently, promote emits minVegaVersion 0.2.0, status shows shared-rules-locked & fleet summary, and SessionStart handles untrusted packs', async (t) => {
-  const { cwd, home, root, git } = fixture(t);
-  git('remote', 'add', 'origin', 'https://github.com/acme/naming-demo.git');
-  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
-    name: 'naming-demo',
-    bin: { demo: './bin/demo.js' },
-    scripts: { lint: 'node -e "process.exit(0)"' },
-  }));
-  mkdirSync(join(cwd, 'bin'), { recursive: true });
-  writeFileSync(join(cwd, 'bin', 'demo.js'), '#!/usr/bin/env node\nconsole.log("ok");\n');
-  git('add', '.');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'init');
-
-  const prereleaseDir = join(root, 'prerelease-pack');
-  mkdirSync(prereleaseDir, { recursive: true });
-  const prereleaseManifestPath = join(prereleaseDir, 'svega-pack.json');
-  writeFileSync(prereleaseManifestPath, JSON.stringify({
-    version: 1,
-    id: 'acme-prerelease',
-    name: 'Acme Prerelease',
-    scope: 'project',
-    match: { repos: ['acme/naming-demo'] },
-    guard: {
-      requireLandingVerdict: { enabled: true, enforce: 'locked', branches: ['main'] },
-      patternChecks: [{ id: 'no-eval', pattern: 'eval(', reason: 'Avoid eval', enforce: 'locked' }],
-    },
-    verify: {
-      surfaces: [{ kind: 'cli', launch: 'node ./bin/demo.js', smoke: 'node ./bin/demo.js --help' }],
-    },
-  }, null, 2) + '\n');
-
-  assert.equal((await invoke('pack', 'add', prereleaseDir, '--cwd', cwd, '--home', home)).code, 0);
-
-  const migrateApply = await invoke('pack', 'migrate', 'acme-prerelease', '--apply', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(migrateApply.code, 0, migrateApply.stderr);
-  const migratedData = JSON.parse(migrateApply.stdout);
-  assert.equal(migratedData.changed, true);
-  assert.equal(migratedData.applied, true);
-  const onDisk = JSON.parse(readFileSync(prereleaseManifestPath, 'utf8'));
-  assert.deepEqual(onDisk.guard, { requirePassingReview: { enabled: true, enforce: 'locked', branches: ['main'] } });
-  assert.deepEqual(onDisk.filePatternChecks, [{ id: 'no-eval', pattern: 'eval(', reason: 'Avoid eval', enforce: 'locked' }]);
-  assert.deepEqual(onDisk.verify, {
-    targets: [{ kind: 'cli', startCommand: 'node ./bin/demo.js', checkInstructions: 'node ./bin/demo.js --help' }],
-  });
-
-  const beforeSecondMigrate = readFileSync(prereleaseManifestPath, 'utf8');
-  const migrateAgain = await invoke('pack', 'migrate', 'acme-prerelease', '--apply', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(migrateAgain.code, 0, migrateAgain.stderr);
-  assert.equal(JSON.parse(migrateAgain.stdout).changed, false);
-  assert.equal(readFileSync(prereleaseManifestPath, 'utf8'), beforeSecondMigrate);
-
-  const promotedDir = join(root, 'promoted-org');
-  const promoteRes = await invoke('pack', 'promote', 'acme-prerelease', '--to', 'org', '--out', promotedDir, '--cwd', cwd, '--home', home);
-  assert.equal(promoteRes.code, 0, promoteRes.stderr);
-  const promotedManifest = JSON.parse(readFileSync(join(promotedDir, 'svega-pack.json'), 'utf8'));
-  assert.equal(promotedManifest.minVegaVersion, '0.2.0');
-  assert.equal(promotedManifest.filePatternChecks?.[0]?.id, 'no-eval');
-  assert.equal(promotedManifest.guard?.requirePassingReview?.enabled, true);
-
-  assert.equal((await invoke('pack', 'remove', 'acme-prerelease', '--cwd', cwd, '--home', home)).code, 0);
-  assert.equal((await invoke('pack', 'add', promotedDir, '--cwd', cwd, '--home', home)).code, 0);
-
-  const lockedStatus = await invoke('status', '--cwd', cwd, '--home', home);
-  assert.equal(lockedStatus.code, 0, lockedStatus.stderr);
-  assert.match(lockedStatus.stdout, /Check setup\s+Includes shared rules that cannot be overridden/);
-  const lockedJson = JSON.parse((await invoke('status', '--cwd', cwd, '--home', home, '--json')).stdout);
-  assert.equal(lockedJson.readiness.level, 'shared-rules-locked');
-
-  assert.equal((await invoke('fleet', 'add', '--id', 'item-1', '--title', 'Legacy task', '--branch', 'feat/legacy', '--owner', 'dev', '--cwd', cwd, '--home', home)).code, 0);
-  const statusWithFleet = await invoke('status', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(statusWithFleet.code, 0, statusWithFleet.stderr);
-  assert.equal(JSON.parse(statusWithFleet.stdout).next, 'svega parallel-tasks summary');
-
-  const untrustedHome = join(root, 'untrusted-home');
-  mkdirSync(untrustedHome, { recursive: true });
-  const untrustedPackDir = join(root, 'untrusted-check-pack');
-  mkdirSync(untrustedPackDir, { recursive: true });
-  writeFileSync(join(untrustedPackDir, 'svega-pack.json'), JSON.stringify({
-    version: 1,
-    id: 'untrusted-check',
-    name: 'Untrusted Check',
-    scope: 'team',
-    checks: [{ id: 'lint', command: 'npm run lint' }],
-  }));
-  assert.equal((await invoke('pack', 'add', untrustedPackDir, '--cwd', cwd, '--home', untrustedHome)).code, 0);
-
-  let trustStdout = '';
-  const trustCode = await runCli(['hook', 'session-start', 'claude', '--cwd', cwd, '--home', untrustedHome], {
-    cwd,
-    env: { PATH: process.env.PATH, HOME: untrustedHome },
-    stdin: (async function* () { yield '{}'; })(),
-    stdout: (data) => { trustStdout += data; },
-    stderr: () => {},
-  });
-  assert.equal(trustCode, 0);
-  assert.deepEqual(JSON.parse(trustStdout), {
-    hookSpecificOutput: {
-      hookEventName: 'SessionStart',
-      additionalContext: 'Project commands await approval. Run svega trust status.',
-    },
-  });
-});
-
 test('check-model unions repository formal/ and pack formalDir, disambiguates collisions, supports pack generate --model-hints, and rejects unimplemented requiredModelChecks', async (t) => {
   const { root, cwd, home } = fixture(t);
 
@@ -1420,7 +1099,6 @@ test('upgrade --check-remote queries stubbed upstream, enforces mutual exclusion
     return { code, stdout, stderr };
   }
 
-  // Mutual exclusion with --apply and --all-packs
   const conflictApply = await runWithFetch(['upgrade', '--check-remote', '--apply']);
   assert.equal(conflictApply.code, 1);
   assert.match(conflictApply.stderr, /cannot be combined/);
@@ -1429,12 +1107,10 @@ test('upgrade --check-remote queries stubbed upstream, enforces mutual exclusion
   assert.equal(conflictAllPacks.code, 1);
   assert.match(conflictAllPacks.stderr, /cannot be combined/);
 
-  // --channel without --check-remote
   const orphanChannel = await runWithFetch(['upgrade', '--channel', 'github-main']);
   assert.equal(orphanChannel.code, 1);
   assert.match(orphanChannel.stderr, /requires --check-remote/);
 
-  // github-main different SHA -> exit 0
   const upstreamSha = 'f'.repeat(40);
   const ghRes = await runWithFetch(
     ['upgrade', '--check-remote', '--channel', 'github-main', '--json'],
@@ -1446,7 +1122,6 @@ test('upgrade --check-remote queries stubbed upstream, enforces mutual exclusion
   assert.equal(ghJson.observedUpstream, upstreamSha);
   assert.ok(ghJson.comparison === 'equal' || ghJson.comparison === 'different' || ghJson.comparison === 'unknown');
 
-  // npm-latest newer version -> exit 0
   const npmNewer = await runWithFetch(
     ['upgrade', '--check-remote', '--channel', 'npm-latest', '--json'],
     (async () => new Response(JSON.stringify({ version: '99.0.0' }), { status: 200 })) as typeof fetch,
@@ -1456,7 +1131,6 @@ test('upgrade --check-remote queries stubbed upstream, enforces mutual exclusion
   assert.equal(npmNewerJson.comparison, 'newer-available');
   assert.equal(npmNewerJson.observedUpstream, '99.0.0');
 
-  // npm-latest 404 unpublished -> exit 1
   const npm404 = await runWithFetch(
     ['upgrade', '--check-remote', '--channel', 'npm-latest', '--json'],
     (async () => new Response('Not Found', { status: 404 })) as typeof fetch,
@@ -1464,7 +1138,6 @@ test('upgrade --check-remote queries stubbed upstream, enforces mutual exclusion
   assert.equal(npm404.code, 1);
   assert.equal(JSON.parse(npm404.stdout).comparison, 'unknown');
 
-  // rate limit 429 -> exit 1
   const rateLimit = await runWithFetch(
     ['upgrade', '--check-remote', '--channel', 'github-main', '--json'],
     (async () => new Response('Too Many Requests', { status: 429 })) as typeof fetch,

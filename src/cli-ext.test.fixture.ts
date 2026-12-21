@@ -72,6 +72,12 @@ export function fixture(t: TestContext) {
 
     if (fast !== undefined) return Buffer.from(fast, 'utf8');
 
+    if (!existsSync(cwd)) {
+      const err = new Error(`ENOENT: no such file or directory, uv_chdir '${cwd}'`) as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    }
+
     return execFileSync('git', args, { cwd, env: gitEnv, stdio: 'pipe' });
 
   };

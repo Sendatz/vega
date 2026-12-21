@@ -99,6 +99,7 @@ export interface DoctorOptions {
 
 export interface InspectUpgradeOptions {
   readonly cwd?: string;
+  readonly preResolvedWorktreeRoot?: string | undefined;
   readonly homeDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly svegaRoot?: string;
@@ -285,9 +286,17 @@ export async function listWorktreeRoots(root: string): Promise<readonly string[]
   return rememberRoots(await Promise.all([...worktrees].map((path) => prospectivePath(resolve(path)))));
 }
 
-export async function isInsideAnyGitWorktree(targetPath: string): Promise<boolean> {
-  const candidate = await prospectivePath(resolve(targetPath)).catch(() => resolve(targetPath));
-  const probeDir = statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ? candidate : dirname(candidate);
+export async function isInsideAnyGitWorktree(
+  targetPath: string,
+  preResolved?: { readonly isDirectory: boolean },
+): Promise<boolean> {
+  const candidate = preResolved !== undefined
+    ? targetPath
+    : await prospectivePath(resolve(targetPath)).catch(() => resolve(targetPath));
+  const isDir = preResolved !== undefined
+    ? preResolved.isDirectory
+    : (statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ?? false);
+  const probeDir = isDir ? candidate : dirname(candidate);
   const wt = await gitWorktreeRoot(probeDir).catch(() => undefined);
   return wt !== undefined;
 }
@@ -575,7 +584,9 @@ async function inspectUpgradeStateInternal(
   const configPath = join(configDir, 'config.json');
   const worktree = precomputed !== undefined
     ? precomputed.worktree
-    : await gitWorktreeRoot(cwd).then((root) => realpath(root)).catch(() => undefined);
+    : options.preResolvedWorktreeRoot !== undefined
+      ? options.preResolvedWorktreeRoot
+      : await gitWorktreeRoot(cwd).then((root) => realpath(root)).catch(() => undefined);
   const worktreeRoot = precomputed?.worktreeRoot ?? worktree ?? await realpath(cwd);
 
   let registrations: readonly PackRegistration[] = [];
@@ -694,8 +705,12 @@ async function inspectUpgradeStateInternal(
         const resolvedLocal = await prospectivePath(resolve(parsed.path)).catch(() => resolve(parsed.path));
         isDirectory = statSync(resolvedLocal, { throwIfNoEntry: false })?.isDirectory() ?? false;
         const insideRepo = worktreeRoots.some((wt) => isPathInsideRoot(wt, resolvedLocal))
-          || await isInsideAnyGitWorktree(resolvedLocal)
-          || (isDirectory && await isInsideAnyGitWorktree(join(resolvedLocal, 'svega-pack.json')));
+          || await isInsideAnyGitWorktree(resolvedLocal, { isDirectory })
+          || (
+            isDirectory
+            && (lstatSync(join(resolvedLocal, 'svega-pack.json'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false)
+            && await isInsideAnyGitWorktree(join(resolvedLocal, 'svega-pack.json'))
+          );
         if (insideRepo) {
           kind = 'in-repo';
         } else if (isDirectory) {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { cp, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -42,13 +42,56 @@ export function detectInstalledHarnesses(
   homeDir?: string, env: NodeJS.ProcessEnv = process.env,
 ): readonly SupportedHarness[] {
   const roots = harnessRoots(homeDir, env);
-  return ALL_HARNESSES.filter((harness) => isInstalledHarness(harness, roots[harness], env));
+  const rootDirs = checkHarnessRootsExist(roots);
+  return ALL_HARNESSES.filter((harness) =>
+    rootDirs.get(roots[harness]) === true
+    || (
+      process.platform === 'win32'
+      && (isAgentHarness(harness) ? resolveHarnessBinary(harness, env) : resolveExecutable(harness, env)) !== undefined
+    ));
 }
 
-function isInstalledHarness(harness: SupportedHarness, root: string, env: NodeJS.ProcessEnv): boolean {
-  if (statSync(root, { throwIfNoEntry: false })?.isDirectory()) return true;
-  return process.platform === 'win32'
-    && (isAgentHarness(harness) ? resolveHarnessBinary(harness, env) : resolveExecutable(harness, env)) !== undefined;
+function checkHarnessRootsExist(roots: Record<SupportedHarness, string>): ReadonlyMap<string, boolean> {
+  const parentListings = new Map<string, ReadonlyMap<string, Dirent> | null>();
+  const readParent = (parent: string): ReadonlyMap<string, Dirent> | null => {
+    const hit = parentListings.get(parent);
+    if (hit !== undefined) return hit;
+    try {
+      const map = new Map<string, Dirent>();
+      for (const entry of readdirSync(parent, { withFileTypes: true })) {
+        map.set(entry.name, entry);
+      }
+      parentListings.set(parent, map);
+      return map;
+    } catch {
+      parentListings.set(parent, null);
+      return null;
+    }
+  };
+  const result = new Map<string, boolean>();
+  for (const harness of ALL_HARNESSES) {
+    const root = roots[harness];
+    if (result.has(root)) continue;
+    const parent = dirname(root);
+    const listing = parent !== root ? readParent(parent) : null;
+    if (listing !== null) {
+      const dirent = listing.get(relative(parent, root));
+      if (dirent === undefined) {
+        result.set(root, false);
+        continue;
+      }
+      if (dirent.isDirectory()) {
+        result.set(root, true);
+        continue;
+      }
+      if (!dirent.isSymbolicLink()) {
+        result.set(root, false);
+        continue;
+      }
+    }
+    result.set(root, statSync(root, { throwIfNoEntry: false })?.isDirectory() === true);
+  }
+  return result;
 }
 
 export interface HarnessOptions {
@@ -102,6 +145,7 @@ const selfPackageRoot = (() => {
 const selfSkillsRoot = selfPackageRoot === undefined ? undefined : join(selfPackageRoot, 'skills');
 let cachedSelfDefaultBin: { readonly invoked: string | undefined; readonly bin: string } | undefined;
 const selfSkillTreeHashMemo = new Map<string, string | null>();
+const selfSourceSkillDirMemo = new Map<string, boolean>();
 
 export function resolveDefaultSvegaBin(svegaRoot: string, invokedScript: string | undefined = process.argv[1]): string {
   const resolvedRoot = resolve(svegaRoot);
@@ -534,7 +578,7 @@ function parseSkillMarker(
 function inspectSkillOwnership(
   path: string,
   source: string,
-  status = lstatSync(path, { throwIfNoEntry: false }),
+  status: { isSymbolicLink(): boolean; isDirectory(): boolean } | undefined = lstatSync(path, { throwIfNoEntry: false }),
 ): SkillOwnershipInfo | undefined {
   if (status?.isSymbolicLink()) {
     const target = readlinkSync(path);
@@ -699,6 +743,7 @@ export function listHarnessHookPaths(
 
 export function inspectHarnessStatuses(options: HarnessOptions): readonly HarnessStatus[] {
   const { roots, env, config, source, exactBin } = installation(options);
+  const rootDirExists = checkHarnessRootsExist(roots);
   const retiredNames = options.retiredSkills ?? RETIRED_SKILLS;
   const hookInspectionByHarness = new Map<SupportedHarness, HookInspection>();
   const desiredHashes = new Map<string, string | undefined>();
@@ -708,7 +753,8 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
     }
     return desiredHashes.get(name);
   };
-  const sourceDirExistsMemo = new Map<string, boolean>();
+  const isSelfSource = selfSkillsRoot !== undefined && source === selfSkillsRoot;
+  const sourceDirExistsMemo = isSelfSource ? selfSourceSkillDirMemo : new Map<string, boolean>();
   const isSourceSkillDir = (name: string, sourceDir: string): boolean => {
     let hit = sourceDirExistsMemo.get(name);
     if (hit === undefined) {
@@ -717,8 +763,26 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
     }
     return hit;
   };
+  const getHookInspection = (targetHarness: SupportedHarness, def: HookConfig | undefined): HookInspection | undefined => {
+    if (def === undefined) return undefined;
+    const cached = hookInspectionByHarness.get(targetHarness);
+    if (cached !== undefined) return cached;
+    const computed: HookInspection = rootDirExists.get(roots[targetHarness]) === true
+      ? inspectHookConfig(def, exactBin)
+      : def.kind === 'plugin'
+        ? { installed: false, driftReasons: ['OpenCode plugin svega-safety.js is missing'], conflicts: [] }
+        : {
+            installed: false,
+            ...(isSessionStartHarness(def.harness) ? { sessionStartInstalled: false } : {}),
+            driftReasons: [`Hook configuration file is missing (${def.path})`],
+            conflicts: [],
+          };
+    hookInspectionByHarness.set(targetHarness, computed);
+    return computed;
+  };
 
   return ALL_HARNESSES.map((harness) => {
+    const rootIsDir = rootDirExists.get(roots[harness]) === true;
     const definition = config(harness);
     const skillPaths: string[] = [];
     const missingSkills: string[] = [];
@@ -726,26 +790,34 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
     const staleSkills: string[] = [];
     const modifiedSkills: string[] = [];
     const skillsDir = join(roots[harness], 'skills');
-    const skillsDirEntry = lstatSync(skillsDir, { throwIfNoEntry: false });
+    const skillsDirEntry = rootIsDir ? lstatSync(skillsDir, { throwIfNoEntry: false }) : undefined;
     let retiredSkills: readonly string[];
 
     if (skillsDirEntry === undefined) {
       missingSkills.push(...BUNDLED_SKILLS);
       retiredSkills = [];
     } else {
-      const presentSkillNames = skillsDirEntry.isDirectory()
+      const presentDirents = skillsDirEntry.isDirectory()
         ? (() => {
-            try { return new Set<string>(readdirSync(skillsDir)); } catch { return undefined; }
+            try {
+              const map = new Map<string, Dirent>();
+              for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+                map.set(entry.name, entry);
+              }
+              return map;
+            } catch {
+              return undefined;
+            }
           })()
         : undefined;
       for (const name of BUNDLED_SKILLS) {
-        if (presentSkillNames !== undefined && !presentSkillNames.has(name)) {
+        if (presentDirents !== undefined && !presentDirents.has(name)) {
           missingSkills.push(name);
           continue;
         }
         const path = join(skillsDir, name);
         const sourceDir = join(source, name);
-        const entryStat = lstatSync(path, { throwIfNoEntry: false });
+        const entryStat = presentDirents !== undefined ? presentDirents.get(name) : lstatSync(path, { throwIfNoEntry: false });
         if (entryStat === undefined) {
           missingSkills.push(name);
           continue;
@@ -794,35 +866,27 @@ export function inspectHarnessStatuses(options: HarnessOptions): readonly Harnes
         }
       }
 
-      retiredSkills = retiredNames.filter((name) =>
-        (presentSkillNames === undefined || presentSkillNames.has(name))
-        && inspectSkillOwnership(join(skillsDir, name), join(source, name)) !== undefined,
-      );
+      retiredSkills = retiredNames.filter((name) => {
+        if (presentDirents !== undefined && !presentDirents.has(name)) return false;
+        const entryStat = presentDirents !== undefined ? presentDirents.get(name) : undefined;
+        return inspectSkillOwnership(join(skillsDir, name), join(source, name), entryStat) !== undefined;
+      });
     }
 
-    const hookInspection = definition === undefined
-      ? undefined
-      : (() => {
-          const cached = hookInspectionByHarness.get(harness);
-          if (cached !== undefined) return cached;
-          const computed = inspectHookConfig(definition, exactBin);
-          hookInspectionByHarness.set(harness, computed);
-          return computed;
-        })();
+    const hookInspection = getHookInspection(harness, definition);
     const hookInstalled = definition === undefined
-      ? providerHarnesses.some((provider) => {
-          const cached = hookInspectionByHarness.get(provider);
-          if (cached !== undefined) return cached.installed;
-          const computed = inspectHookConfig(config(provider), exactBin);
-          hookInspectionByHarness.set(provider, computed);
-          return computed.installed;
-        })
+      ? providerHarnesses.some((provider) => getHookInspection(provider, config(provider))?.installed === true)
       : (hookInspection?.installed ?? false);
     const sessionStartInstalled = hookInspection?.sessionStartInstalled;
+    const detected = rootIsDir
+      || (
+        process.platform === 'win32'
+        && (isAgentHarness(harness) ? resolveHarnessBinary(harness, env) : resolveExecutable(harness, env)) !== undefined
+      );
 
     return {
       harness,
-      detected: isInstalledHarness(harness, roots[harness], env),
+      detected,
       hookMode: definition === undefined ? 'provider' : 'native',
       hookInstalled,
       ...(sessionStartInstalled === undefined ? {} : { sessionStartInstalled }),
