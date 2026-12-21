@@ -5,13 +5,11 @@ import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
 import { runFeatureBaseline, runFeatureDrivers, type FeatureDriverOptions } from './feature-driver.js';
-import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
+import { enterFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
+import { fastTeardownCommand, featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 import { baselineOf, failRetry, oracle, retryOptions } from './feature-retry.test.fixture.js';
 
-for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_NOSYSTEM = '1';
-process.env.GIT_ATTR_NOSYSTEM = '1';
+enterFeatureDriverGitEnv();
 process.env.PATH = [dirname(process.execPath), process.env.PATH].join(delimiter);
 
 const node = JSON.stringify(process.execPath);
@@ -174,7 +172,7 @@ test('no subprocess receives a signing key from a trusted template in either ope
   };
   const run = await retryOptions(t, {
     envTemplate, start: `${unobserved} && ${fixtureCommand('serve')}`, diagnose: `${unobserved} && ${fixtureCommand('probe')}`,
-    teardown: `${unobserved} && ${fixtureCommand('teardown')}`,
+    teardown: `${unobserved} && ${fastTeardownCommand}`,
     exercise: `${hidden} && test "$SVEGA_OBSERVED_JSON" = "$SVEGA_EVIDENCE_DIR/observed.json" || exit 9; ${failRetry}`,
   }, { expected: {} });
   await assertIsolatedSteps(run);

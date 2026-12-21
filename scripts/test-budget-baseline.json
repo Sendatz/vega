@@ -17,7 +17,7 @@
   "ratchetCeilings": {
     "maxLegacyUnits": 82,
     "maxTotalLegacyCases": 462,
-    "maxTotalLegacySourceBytes": 742795
+    "maxTotalLegacySourceBytes": 741230
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -453,32 +453,32 @@
         "networkAttempts": 58,
         "fsOps": 10240,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 49,
-        "realTimerRequests": 173,
+        "spawnAttempts": 42,
+        "realTimerRequests": 120,
         "requestedDelayMs": 638600
       }
     },
     "src/runners/feature-driver-authorization.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 7307,
+        "sourceBytes": 7272,
         "fsOps": 7168,
         "networkAttempts": 32,
         "fixtureBytes": 2097152,
         "spawnAttempts": 100,
-        "realTimerRequests": 403,
+        "realTimerRequests": 340,
         "requestedDelayMs": 2059039
       }
     },
     "src/runners/feature-driver-baseline-proof.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 8746,
+        "sourceBytes": 8658,
         "fsOps": 11264,
         "networkAttempts": 38,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 41,
-        "realTimerRequests": 141,
+        "spawnAttempts": 34,
+        "realTimerRequests": 105,
         "requestedDelayMs": 584980
       }
     },
@@ -509,31 +509,31 @@
     "src/runners/feature-driver-lifetime.test.ts": {
       "limits": {
         "cases": 5,
-        "sourceBytes": 6716,
+        "sourceBytes": 6525,
         "networkAttempts": 10,
         "fsOps": 4096,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 25,
-        "realTimerRequests": 78,
+        "spawnAttempts": 20,
+        "realTimerRequests": 55,
         "requestedDelayMs": 215247
       }
     },
     "src/runners/feature-driver-observations.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 9873,
+        "sourceBytes": 9785,
         "networkAttempts": 40,
         "fsOps": 10240,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 57,
-        "realTimerRequests": 213,
+        "spawnAttempts": 48,
+        "realTimerRequests": 150,
         "requestedDelayMs": 945724
       }
     },
     "src/runners/feature-driver-scope.test.ts": {
       "limits": {
         "cases": 3,
-        "sourceBytes": 5361,
+        "sourceBytes": 5251,
         "networkAttempts": 12,
         "fsOps": 3072,
         "fixtureBytes": 2097152,
@@ -545,12 +545,12 @@
     "src/runners/feature-driver-service.test.ts": {
       "limits": {
         "cases": 10,
-        "sourceBytes": 13351,
+        "sourceBytes": 12298,
         "fsOps": 15360,
         "networkAttempts": 58,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 172,
-        "realTimerRequests": 666,
+        "spawnAttempts": 150,
+        "realTimerRequests": 450,
         "requestedDelayMs": 3672493
       }
     },
@@ -561,8 +561,8 @@
         "networkAttempts": 12,
         "fsOps": 3072,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 28,
-        "realTimerRequests": 60,
+        "spawnAttempts": 20,
+        "realTimerRequests": 45,
         "requestedDelayMs": 814600
       }
     },

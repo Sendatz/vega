@@ -1,20 +1,33 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { tryExecGitSyncInProcess } from '../core/git.js';
 import type { VerifyDriverSpec } from '../types.js';
 import type { FeatureDriverOptions } from './feature-driver.js';
+import type { ReadinessClock } from './feature-ready.js';
 
 const script = fileURLToPath(new URL('../../scripts/verification/feature-driver-fixture.mjs', import.meta.url));
 
 function quote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
+
+export const fastTeardownCommand: string = process.platform === 'win32'
+  ? `${quote(process.execPath)} ${quote(script)} teardown`
+  : 'test -n "$SVEGA_PORT" && curl -fsS "http://127.0.0.1:$SVEGA_PORT/shutdown" >/dev/null';
+
+const READINESS_POLL_CAP_MS = availableParallelism() >= 8 ? 50 : 100;
+
+export const fastReadinessClock: ReadinessClock = {
+  now: () => performance.now(),
+  sleep: (ms) => delay(Math.min(ms, READINESS_POLL_CAP_MS)),
+};
 
 export function fixtureCommand(mode: 'serve' | 'probe' | 'web' | 'api' | 'cli' | 'teardown'): string {
   if (process.platform !== 'win32' && mode !== 'serve' && mode !== 'teardown') {
@@ -41,58 +54,73 @@ interface CachedDriverRepoTemplate {
 }
 
 let cachedDriverTemplate: CachedDriverRepoTemplate | undefined;
+let cachedRetryTemplate: CachedDriverRepoTemplate | undefined;
+
+function buildTemplateRepo(mutateHead: (repoDir: string, originalPath: string) => void): CachedDriverRepoTemplate {
+  const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-fdriver-tpl-')));
+  process.once('exit', () => {
+    try {
+      rmSync(tplRoot, { recursive: true, force: true });
+    } catch {}
+  });
+  const repoDir = join(tplRoot, 'repo');
+  const gitEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+  };
+  const git = (...a: string[]) => (tryExecGitSyncInProcess(repoDir, a, gitEnv) ?? execFileSync('git', a, { cwd: repoDir, env: gitEnv, encoding: 'utf8' })).trim();
+  if (tryExecGitSyncInProcess(tplRoot, ['init', '--template=', '-qb', 'main', repoDir], gitEnv) === undefined) {
+    execFileSync('git', ['init', '--template=', '-qb', 'main', repoDir], { env: gitEnv });
+  }
+  const commit = (message: string): string => {
+    git('add', '--all');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const original = join(repoDir, 'src', 'old', 'pay.ts');
+  mkdirSync(join(repoDir, 'src', 'old'), { recursive: true });
+  writeFileSync(original, 'export const pay = "capture the payment line";\nexport const retry = 3;\n');
+  writeFileSync(join(repoDir, 'README.md'), 'readme\n');
+  const baseSha = commit('base');
+  mutateHead(repoDir, original);
+  const headSha = commit('head');
+  return { repoDir, baseSha, headSha };
+}
 
 function ensureDriverTemplate(): CachedDriverRepoTemplate {
-  if (cachedDriverTemplate === undefined) {
-    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-fdriver-tpl-')));
-    process.once('exit', () => {
-      try {
-        rmSync(tplRoot, { recursive: true, force: true });
-      } catch {}
-    });
-    const repoDir = join(tplRoot, 'repo');
-    const gitEnv: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH,
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_ATTR_NOSYSTEM: '1',
-    };
-    const git = (...a: string[]) => (tryExecGitSyncInProcess(repoDir, a, gitEnv) ?? execFileSync('git', a, { cwd: repoDir, env: gitEnv, encoding: 'utf8' })).trim();
-    if (tryExecGitSyncInProcess(tplRoot, ['init', '--template=', '-qb', 'main', repoDir], gitEnv) === undefined) {
-      execFileSync('git', ['init', '--template=', '-qb', 'main', repoDir], { env: gitEnv });
-    }
-    const commit = (message: string): string => {
-      git('add', '--all');
-      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message);
-      return git('rev-parse', 'HEAD');
-    };
-    const original = join(repoDir, 'src', 'old', 'pay.ts');
-    mkdirSync(join(repoDir, 'src', 'old'), { recursive: true });
-    writeFileSync(original, 'export const pay = "capture the payment line";\nexport const retry = 3;\n');
-    writeFileSync(join(repoDir, 'README.md'), 'readme\n');
-    const baseSha = commit('base');
+  cachedDriverTemplate ??= buildTemplateRepo((repoDir, original) => {
     mkdirSync(join(repoDir, 'src', 'new'));
     renameSync(original, join(repoDir, 'src', 'new', 'pay.ts'));
     writeFileSync(join(repoDir, 'README.md'), 'readme changed\n');
-    const headSha = commit('head');
-    cachedDriverTemplate = { repoDir, baseSha, headSha };
-  }
+  });
   return cachedDriverTemplate;
 }
 
-export async function featureDriverFixture(t: TestContext): Promise<FeatureDriverOptions> {
+export function ensureRetryDriverTemplate(): CachedDriverRepoTemplate {
+  cachedRetryTemplate ??= buildTemplateRepo((_repoDir, original) => {
+    writeFileSync(original, 'export const retry = 5;\n');
+  });
+  return cachedRetryTemplate;
+}
+
+export async function featureDriverFixture(
+  t: TestContext,
+  options?: { readonly retryTemplate?: boolean },
+): Promise<FeatureDriverOptions> {
   const cache = resolveCacheRoot();
   await ensureDir(cache);
   const root = await mkdtemp(join(await realpath(cache), 'feature driver-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repoRoot = join(root, 'target repo');
-  const tpl = ensureDriverTemplate();
+  const tpl = options?.retryTemplate === true ? ensureRetryDriverTemplate() : ensureDriverTemplate();
   copyTemplateDirSync(tpl.repoDir, repoRoot);
   const { baseSha, headSha } = tpl;
 
   const web: VerifyDriverSpec = {
     id: 'web', kind: 'web', start: fixtureCommand('serve'), diagnose: fixtureCommand('probe'),
-    exercise: fixtureCommand('web'), teardown: fixtureCommand('teardown'), evidenceGlob: ['page.html'], timeoutMs: 10_000,
+    exercise: fixtureCommand('web'), teardown: fastTeardownCommand, evidenceGlob: ['page.html'], timeoutMs: 10_000,
   };
   return {
     repoRoot, cacheRoot: join(root, 'run cache'), baseSha, headSha,

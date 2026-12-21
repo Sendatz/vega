@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { VerifyDriverSpec } from '../types.js';
 import type { FeatureDriverOptions, FeatureDriverReport } from './feature-driver.js';
-import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
+import { fastReadinessClock, featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
 const savedGitEnv = new Map<string, string | undefined>();
 
@@ -50,7 +50,7 @@ export async function setup(t: TestContext) {
   };
   const options: FeatureDriverOptions = {
     ...fixture, featureMap: [entry], drivers: [driver], expected: { f: '{"answer":"42"}' },
-    authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
+    authorization: { trust: 'trusted', approvedDriverIds: ['d'] }, readinessClock: fastReadinessClock,
   };
   return { options, marker, driver };
 }

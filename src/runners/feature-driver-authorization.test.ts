@@ -7,7 +7,8 @@ import type { VerifyDriverSpec } from '../types.js';
 import {
   runFeatureBaseline, runFeatureDrivers, type FeatureDriverOptions,
 } from './feature-driver.js';
-import { fixtureCommand } from './feature-driver.test.fixture.js';
+import { fastTeardownCommand, fixtureCommand } from './feature-driver.test.fixture.js';
+import { mapBounded } from './test-evidence.test.fixture.js';
 import {
   assertBlocked,
   baseline,
@@ -48,7 +49,7 @@ test('a baseline refuses a dirty caller before any driver step can overwrite its
     { kind: 'untracked', file: 'draft.txt', staged: false, code: '??' },
     { kind: 'staged deletion', file: 'README.md', staged: true, deleted: true, code: 'D ' },
   ];
-  for (const { kind, file, staged, deleted, code } of cases) {
+  await Promise.all(cases.map(async ({ kind, file, staged, deleted, code }) => {
     const { options, marker, driver } = await baseline(t);
     const { repoRoot } = options;
     const draft = join(repoRoot, file);
@@ -70,7 +71,7 @@ test('a baseline refuses a dirty caller before any driver step can overwrite its
     assert.equal(await execGit(repoRoot, ['ls-files', '--stage']), index, kind);
     assert.equal((await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim(), options.headSha, kind);
     assert.equal((await execGit(repoRoot, ['worktree', 'list'])).trim().split('\n').length, 1, kind);
-  }
+  }));
 });
 
 test('a baseline needs the evaluated checkout, trust, a named scenario and a distinct before observation', async (t) => {
@@ -105,35 +106,29 @@ test('a baseline needs the evaluated checkout, trust, a named scenario and a dis
 
 test('foreground start commands that only mention or disable daemonization still run', async (t) => {
   const { options, driver } = await setup(t);
-  const serve = fixtureCommand('serve');
+  const s = fixtureCommand('serve');
   const starts = [
-    `${serve} --daemonize no`,
-    `${serve} --detach=false`,
-    `echo "pass --detach to setsid or nohup"; ${serve}`,
-    `echo nohup setsid; ${serve} # never --daemonize`,
-    `${serve} --daemonize \\\n  no`,
-    `${serve} --daemon\\\nize=\\\nno`,
-    `${serve} "--daemonize" "n\\\no"`,
-    `${serve} --daemonize 2>"$SVEGA_TMP_DIR/start.log" no`,
-    `${serve} --daemonize 2\\\n>"$SVEGA_TMP_DIR/start.log" no`,
-    `${serve} --daemonize 2\\\n\\\n>"$SVEGA_TMP_DIR/start.log" no`,
-    `${serve} --daemonize >&2 \\\n  no`,
-    `${serve} --daemonize=0>"$SVEGA_TMP_DIR/start.log"`,
-    `>"$SVEGA_TMP_DIR/nohup" ${serve} >&2`,
-    `echo a2>"$SVEGA_TMP_DIR/nohup" '>' nohup \\> setsid; ${serve}`,
+    `${s} --daemonize no`, `${s} --detach=false`,
+    `echo "pass --detach to setsid or nohup"; ${s}`, `echo nohup setsid; ${s} # never --daemonize`,
+    `${s} --daemonize \\\n  no`, `${s} --daemon\\\nize=\\\nno`, `${s} "--daemonize" "n\\\no"`,
+    `${s} --daemonize 2>"$SVEGA_TMP_DIR/start.log" no`,
+    `${s} --daemonize 2\\\n>"$SVEGA_TMP_DIR/start.log" no`,
+    `${s} --daemonize 2\\\n\\\n>"$SVEGA_TMP_DIR/start.log" no`,
+    `${s} --daemonize >&2 \\\n  no`, `${s} --daemonize=0>"$SVEGA_TMP_DIR/start.log"`,
+    `>"$SVEGA_TMP_DIR/nohup" ${s} >&2`, `echo a2>"$SVEGA_TMP_DIR/nohup" '>' nohup \\> setsid; ${s}`,
   ];
-  for (const start of starts) {
-    const foreground: VerifyDriverSpec = {
-      ...driver, kind: 'web', start, diagnose: fixtureCommand('probe'), teardown: fixtureCommand('teardown'),
+  await mapBounded(starts, async (start) => {
+    const fg: VerifyDriverSpec = {
+      ...driver, kind: 'web', start, diagnose: fixtureCommand('probe'), teardown: fastTeardownCommand,
     };
-    const report = await runFeatureDrivers({ ...options, drivers: [foreground] });
-    const [feature] = report.features;
-    assert.equal(feature?.status, 'pass', `${start} ${JSON.stringify(feature?.reasons)}`);
+    const report = await runFeatureDrivers({ ...options, drivers: [fg] });
+    const [f] = report.features;
+    assert.equal(f?.status, 'pass', `${start} ${JSON.stringify(f?.reasons)}`);
     assert.equal(report.status, 'pass', start);
-    assert.equal(feature.steps.start?.command, start);
-    assert.equal(feature.steps.diagnose?.exitCode, 0, start);
-    assert.equal(feature.steps.exercise?.exitCode, 0, start);
-    assert.deepEqual(feature.observed, { answer: '42' }, start);
-    assert.equal(feature.steps.teardown?.exitCode, 0, start);
-  }
+    assert.equal(f.steps.start?.command, start);
+    assert.equal(f.steps.diagnose?.exitCode, 0, start);
+    assert.equal(f.steps.exercise?.exitCode, 0, start);
+    assert.deepEqual(f.observed, { answer: '42' }, start);
+    assert.equal(f.steps.teardown?.exitCode, 0, start);
+  });
 });

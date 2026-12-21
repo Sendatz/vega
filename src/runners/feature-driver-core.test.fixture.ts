@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit } from '../core/git.js';
+import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import type { VerifyDriverSpec } from '../types.js';
 import type { FeatureDriverOptions, FeatureDriverReport } from './feature-driver.js';
 
@@ -21,6 +24,41 @@ export function setupFeatureDriverCoreEnv(): void {
 export const entry = { id: 'setting', driverId: 'reader', required: true, scenario: 'read setting', coveredFiles: ['value'] };
 export const changedPaths = ['guide.md', 'value'];
 
+let cachedCoreTpl: { readonly repoDir: string; readonly baseSha: string; readonly headSha: string } | undefined;
+
+function ensureCoreTpl() {
+  if (cachedCoreTpl === undefined) {
+    const tplRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svega-fdcore-tpl-')));
+    process.once('exit', () => {
+      try {
+        rmSync(tplRoot, { recursive: true, force: true });
+      } catch {}
+    });
+    const repoDir = join(tplRoot, 'caller');
+    const gitEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ATTR_NOSYSTEM: '1',
+    };
+    const git = (...a: string[]) => (tryExecGitSyncInProcess(repoDir, a, gitEnv) ?? execFileSync('git', a, { cwd: repoDir, env: gitEnv, encoding: 'utf8' })).trim();
+    if (tryExecGitSyncInProcess(tplRoot, ['init', '--template=', '-qb', 'main', repoDir], gitEnv) === undefined) {
+      execFileSync('git', ['init', '--template=', '-qb', 'main', repoDir], { env: gitEnv });
+    }
+    const commit = (val: string): string => {
+      writeFileSync(join(repoDir, 'value'), val);
+      git('add', '--all');
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', val);
+      return git('rev-parse', 'HEAD');
+    };
+    const baseSha = commit('false');
+    writeFileSync(join(repoDir, 'guide.md'), 'unmapped');
+    const headSha = commit('true');
+    cachedCoreTpl = { repoDir, baseSha, headSha };
+  }
+  return cachedCoreTpl;
+}
+
 export async function fixture(t: TestContext) {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
@@ -28,16 +66,8 @@ export async function fixture(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const repoRoot = join(root, 'caller');
   const calls = join(root, 'calls');
-  await execGit(root, ['init', '--template=', '-b', 'main', repoRoot]);
-  async function commit(value: string) {
-    await writeFile(join(repoRoot, 'value'), value);
-    await execGit(repoRoot, ['add', '--all']);
-    await execGit(repoRoot, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', value]);
-    return (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim();
-  }
-  const baseSha = await commit('false');
-  await writeFile(join(repoRoot, 'guide.md'), 'unmapped');
-  const headSha = await commit('true');
+  const { repoDir, baseSha, headSha } = ensureCoreTpl();
+  copyTemplateDirSync(repoDir, repoRoot);
   const driver: VerifyDriverSpec = {
     id: 'reader', kind: 'cli', envTemplate: { CALLS: calls, SVEGA_BEFORE_JSON: 'false' },
     exercise: `
