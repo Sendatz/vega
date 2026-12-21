@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 82,
-    "maxTotalLegacyCases": 462,
-    "maxTotalLegacySourceBytes": 740142
+    "maxLegacyUnits": 78,
+    "maxTotalLegacyCases": 454,
+    "maxTotalLegacySourceBytes": 724575
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -209,12 +209,12 @@
     "src/cli-test-affected.test.ts": {
       "limits": {
         "cases": 2,
-        "sourceBytes": 9093,
-        "fsOps": 3072,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 34,
-        "realTimerRequests": 26,
-        "requestedDelayMs": 677000
+        "sourceBytes": 9063,
+        "fsOps": 1536,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 10,
+        "realTimerRequests": 10,
+        "requestedDelayMs": 480000
       }
     },
     "src/cli-test-gate-claim.test.ts": {
@@ -683,55 +683,22 @@
         "requestedDelayMs": 360000
       }
     },
-    "src/runners/repro-execution.test.ts": {
-      "limits": {
-        "cases": 1,
-        "sourceBytes": 1308,
-        "fsOps": 512,
-        "fixtureBytes": 2097152,
-        "spawnAttempts": 7,
-        "realTimerRequests": 12,
-        "requestedDelayMs": 197000
-      }
-    },
-    "src/runners/repro-node-match.test.ts": {
-      "limits": {
-        "cases": 5,
-        "sourceBytes": 9654,
-        "fsOps": 2048,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 18,
-        "realTimerRequests": 33,
-        "requestedDelayMs": 165000
-      }
-    },
-    "src/runners/repro-root.test.ts": {
-      "limits": {
-        "cases": 1,
-        "sourceBytes": 1680,
-        "fsOps": 512,
-        "fixtureBytes": 2097152,
-        "spawnAttempts": 4,
-        "realTimerRequests": 6,
-        "requestedDelayMs": 13000
-      }
-    },
     "src/runners/repro-spec-targets.test.ts": {
       "limits": {
         "cases": 9,
-        "sourceBytes": 9924,
-        "fsOps": 1024,
+        "sourceBytes": 9854,
+        "fsOps": 512,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 16
+        "spawnAttempts": 14
       }
     },
     "src/runners/repro-tap-targets.test.ts": {
       "limits": {
         "cases": 8,
-        "sourceBytes": 8068,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 18
+        "sourceBytes": 8029,
+        "fsOps": 1024,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 16
       }
     },
     "src/runners/spec-assertion-failures.test.ts": {
@@ -878,14 +845,6 @@
         "fsOps": 16384,
         "fixtureBytes": 4194304,
         "spawnAttempts": 8
-      }
-    },
-    "src/test-timings.test.ts": {
-      "limits": {
-        "cases": 1,
-        "sourceBytes": 2786,
-        "fixtureBytes": 2097152,
-        "spawnAttempts": 5
       }
     },
     "src/work-cli.test.ts": {
