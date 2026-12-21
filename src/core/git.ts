@@ -46,7 +46,16 @@ function isDirectory(path: string): Promise<boolean> {
   return lstat(path).then((stats) => stats.isDirectory(), () => false);
 }
 
-async function readsUnfinishedCommondir(cwd: string, stderr: string): Promise<boolean> {
+export interface ExecGitOptions {
+  readonly runner?: (cwd: string, args: readonly string[]) => Promise<string>;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+async function readsUnfinishedCommondir(
+  cwd: string,
+  stderr: string,
+  runner: (cwd: string, args: readonly string[]) => Promise<string> = runGit,
+): Promise<boolean> {
   const message = stderr.replace(/\n$/, '');
   const end = message.lastIndexOf('/commondir') + '/commondir'.length;
   if (!/^(?:: [^\n]*)?$/.test(message.slice(end))) return false;
@@ -57,17 +66,21 @@ async function readsUnfinishedCommondir(cwd: string, stderr: string): Promise<bo
     if (!unfinishedCommondirPath.test(path)) continue;
     if (!diagnosticInPath.test(path)) return true;
     const inCommonDirectory = path.startsWith('.git/worktrees/');
-    const root = inCommonDirectory ? await (commonDirectory ??= resolveGitCommonDirectory(cwd, runGit)) : cwd;
+    const root = inCommonDirectory ? await (commonDirectory ??= resolveGitCommonDirectory(cwd, runner)) : cwd;
     const relativePath = inCommonDirectory ? path.slice('.git/'.length) : path;
     if (root !== undefined && await isDirectory(resolve(root, dirname(relativePath)))) return true;
   }
   return false;
 }
 
-async function isUnfinishedWorktreeRead(cwd: string, error: unknown): Promise<boolean> {
+async function isUnfinishedWorktreeRead(
+  cwd: string,
+  error: unknown,
+  runner: (cwd: string, args: readonly string[]) => Promise<string> = runGit,
+): Promise<boolean> {
   return error instanceof Error && 'code' in error && error.code === 128
     && 'stderr' in error && typeof error.stderr === 'string'
-    && (readsMissingWorktreeLock(error.stderr) || await readsUnfinishedCommondir(cwd, error.stderr));
+    && (readsMissingWorktreeLock(error.stderr) || await readsUnfinishedCommondir(cwd, error.stderr, runner));
 }
 
 function isBenignInlineConfigPair(pair: string): boolean {
@@ -744,48 +757,54 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
   return undefined;
 }
 
-export async function execGit(cwd: string, callerArgs: readonly string[]): Promise<string> {
-  if (isSystemGitActive() && statSync(cwd, { throwIfNoEntry: false }) === undefined) {
-    const err = new Error(`spawn git ENOENT`) as NodeJS.ErrnoException;
-    err.code = 'ENOENT';
-    throw err;
-  }
-  if (isSystemGitActive() && !hasGitEnvOverride()) {
-    const dotGitFile = join(cwd, '.git');
-    if (lstatSync(dotGitFile, { throwIfNoEntry: false })?.isFile()) {
-      let raw = '';
-      let unreadable = false;
-      try { raw = readFileSync(dotGitFile, 'utf8'); } catch { unreadable = true; }
-      if (!unreadable && !raw.startsWith('gitdir: ')) {
-        throw Object.assign(new Error(`Command failed: git ${callerArgs.join(' ')}`), {
-          code: 128,
-          stdout: '',
-          stderr: `fatal: invalid gitfile format: ${dotGitFile}\n`,
-        });
+export async function execGit(cwd: string, callerArgs: readonly string[], options?: ExecGitOptions): Promise<string> {
+  if (options?.runner === undefined) {
+    if (isSystemGitActive() && statSync(cwd, { throwIfNoEntry: false }) === undefined) {
+      const err = new Error(`spawn git ENOENT`) as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    }
+    if (isSystemGitActive() && !hasGitEnvOverride()) {
+      const dotGitFile = join(cwd, '.git');
+      if (lstatSync(dotGitFile, { throwIfNoEntry: false })?.isFile()) {
+        let raw = '';
+        let unreadable = false;
+        try { raw = readFileSync(dotGitFile, 'utf8'); } catch { unreadable = true; }
+        if (!unreadable && !raw.startsWith('gitdir: ')) {
+          throw Object.assign(new Error(`Command failed: git ${callerArgs.join(' ')}`), {
+            code: 128,
+            stdout: '',
+            stderr: `fatal: invalid gitfile format: ${dotGitFile}\n`,
+          });
+        }
       }
     }
   }
   const args = [...callerArgs];
-  const fast = await tryExecGitReadOnlyInProcess(cwd, args);
-  if (fast !== undefined) return fast;
-  const fastWrite = await tryExecGitWriteInProcess(cwd, args);
-  if (fastWrite !== undefined) {
-    invalidateMutableSyncTurnGitState(args);
-    return fastWrite;
+  if (options?.runner === undefined) {
+    const fast = await tryExecGitReadOnlyInProcess(cwd, args);
+    if (fast !== undefined) return fast;
+    const fastWrite = await tryExecGitWriteInProcess(cwd, args);
+    if (fastWrite !== undefined) {
+      invalidateMutableSyncTurnGitState(args);
+      return fastWrite;
+    }
+    const fastSync = tryExecGitSyncInProcess(cwd, args);
+    if (fastSync !== undefined) return fastSync;
   }
-  const fastSync = tryExecGitSyncInProcess(cwd, args);
-  if (fastSync !== undefined) return fastSync;
+  const runner = options?.runner ?? runGit;
+  const sleep = options?.sleep ?? delay;
   const retryable = args.length === retryableReadArgs.length
     && retryableReadArgs.every((arg, index) => args[index] === arg);
   for (const delayMs of retryable ? [10, 30] : []) {
     try {
-      return await runGit(cwd, args);
+      return await runner(cwd, args);
     } catch (error) {
-      if (!await isUnfinishedWorktreeRead(cwd, error)) throw error;
-      await delay(delayMs);
+      if (!await isUnfinishedWorktreeRead(cwd, error, runner)) throw error;
+      await sleep(delayMs);
     }
   }
-  return runGit(cwd, args);
+  return runner(cwd, args);
 }
 
 function hasGitEnvOverride(): boolean {

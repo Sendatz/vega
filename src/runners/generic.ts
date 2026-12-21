@@ -115,7 +115,10 @@ async function resolveWorktreePath(worktreeRoot: string, path: string) {
 }
 
 async function runCustomCheck(
-  check: CustomCheckDefinition, worktreeRoot: string, env?: NodeJS.ProcessEnv,
+  check: CustomCheckDefinition,
+  worktreeRoot: string,
+  env?: NodeJS.ProcessEnv,
+  executor?: GenericCommandExecutor,
 ): Promise<RawCheckOutput> {
   const { command, timeoutMs, tool = 'custom', ratchetMode = 'baseline-fingerprint' } = check;
   const start = performance.now();
@@ -131,6 +134,7 @@ async function runCustomCheck(
     const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, {
       timeoutMs,
       ...(env === undefined ? {} : { env }),
+      ...(executor === undefined ? {} : { executor }),
     });
     const provenPass = TOOL_EVIDENCE[tool] !== 'exercise'
       || classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd, root } }).status === 'success';
@@ -151,7 +155,11 @@ function messageOf(error: unknown): string {
 }
 
 export async function runGenericCustomChecks(
-  options: StaticCheckOptions & { readonly trustStatus: TrustStatus; readonly trustFix?: string },
+  options: StaticCheckOptions & {
+    readonly trustStatus: TrustStatus;
+    readonly trustFix?: string;
+    readonly executor?: GenericCommandExecutor;
+  },
 ): Promise<readonly RawCheckOutput[]> {
   const checks = options.policy?.checks ?? [];
   if (checks.length === 0) return [];
@@ -162,7 +170,9 @@ export async function runGenericCustomChecks(
     }];
   }
   const results: RawCheckOutput[] = [];
-  for (const check of checks) results.push(await runCustomCheck(check, options.profile.worktreeRoot, options.env));
+  for (const check of checks) {
+    results.push(await runCustomCheck(check, options.profile.worktreeRoot, options.env, options.executor));
+  }
   return results;
 }
 

@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { watch } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { defaultWorkStorePath } from './core/work.js';
@@ -36,16 +35,13 @@ function readStore(path: string): WorkStore {
   return JSON.parse(readFileSync(path, 'utf8')) as WorkStore;
 }
 
-async function waitForFile(path: string): Promise<void> {
-  if (existsSync(path)) return;
-  const watcher = watch(dirname(path), { signal: AbortSignal.timeout(25_000) });
-  if (!existsSync(path)) {
-    for await (const event of watcher) {
-      if (event.filename !== null && existsSync(path)) break;
-    }
-  }
-  await watcher.return?.(undefined);
-}
+const waitForFile = (p: string) => new Promise<void>((ok, no) => {
+  if (existsSync(p)) return ok();
+  const s = Date.now(), i = setInterval(() => {
+    if (existsSync(p)) { clearInterval(i); ok(); }
+    else if (Date.now() - s > 45_000) { clearInterval(i); no(new Error('timeout')); }
+  }, 50);
+});
 
 function startGate(fx: Fixture, id: string, t: test.TestContext) {
   const child = spawn(process.execPath, [cli, '--cwd', fx.repo, '--home', fx.home, 'task', 'run-checks', id], {
