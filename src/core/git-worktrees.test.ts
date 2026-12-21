@@ -2,29 +2,19 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 import { copyDirSync } from './cache.js';
 import { execGit } from './git.js';
-
-const listArgs = ['worktree', 'list', '--porcelain', '-z'];
-const probeArgs = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
-
-interface Failure {
-  readonly stderr: string;
-  readonly exitCode?: number;
-}
-
-function commondirFailure(directory: string): Failure {
-  return { stderr: `fatal: failed to read ${directory}/commondir: Success\n` };
-}
-
-function lockedFailure(directory: string, reason = 'No such file or directory'): Failure {
-  return { stderr: `fatal: failed to read '${directory}/locked': ${reason}\n` };
-}
-
-const unrelated: Failure = { stderr: 'fatal: not a git repository\n' };
+import {
+  commondirFailure,
+  listArgs,
+  lockedFailure,
+  probeArgs,
+  skip,
+  type Failure,
+} from './git-worktrees.test.fixture.js';
 
 let cachedRealGit: string | undefined;
 let cachedFixtureTemplate: { readonly root: string; readonly listing: string; readonly gitShim: string } | undefined;
@@ -109,68 +99,6 @@ function makeFixture(t: TestContext, failures: readonly Failure[], expectedProbe
   };
 }
 
-async function assertFails(cwd: string, args: readonly string[], failure: Failure): Promise<void> {
-  await assert.rejects(execGit(cwd, args), { code: failure.exitCode ?? 128, stderr: failure.stderr });
-}
-
-const skip = process.platform === 'win32';
-
-for (const [attempt, failures] of [
-  [1, []],
-  [2, [commondirFailure('.git/worktrees/peer')]],
-  [3, [commondirFailure('.git/worktrees/peer'), commondirFailure('/srv/bare.git/worktrees/peer')]],
-] as const) {
-  test(`worktree list returns the untouched listing on attempt ${attempt}`, { skip }, async (t) => {
-    const fx = makeFixture(t, failures);
-    assert.ok(fx.listing.includes('\0'));
-    assert.equal(await execGit(fx.repo, listArgs), fx.listing);
-    assert.equal(fx.calls().length, attempt);
-  });
-}
-
-for (const [name, failure] of [
-  ['a line feed in the directory', commondirFailure('/srv/line\nbreak/repo.git/worktrees/peer')],
-  ['a line feed in the worktree identifier', commondirFailure('.git/worktrees/pe\ner')],
-  ['no reason after the path', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir\n' }],
-  ['an earlier warning', { stderr: `warning: unrelated\n${commondirFailure('.git/worktrees/peer').stderr}` }],
-  ['a complete commondir message on the last line', commondirFailure('meta\nfatal: failed to read x/worktrees/peer')],
-] as const) {
-  test(`worktree list retries a commondir failure with ${name}`, { skip }, async (t) => {
-    const fx = makeFixture(t, [failure]);
-    assert.equal(await execGit(fx.repo, listArgs), fx.listing);
-    assert.equal(fx.calls().length, 2);
-  });
-}
-
-const ambiguousDirectories = [
-  ['a warning token in the repository path', 'meta\nwarning: retained/worktrees/peer', true],
-  ['a hint token in the worktree identifier', '.git/worktrees/pe\nhint: er', false],
-  ['an error token in the worktree identifier', '.git/worktrees/pe\nerror: er', false],
-  ['a fatal token in the worktree identifier', '.git/worktrees/pe\nfatal: er', false],
-  ['a failed read token in the worktree identifier', '.git/worktrees/pe\nfatal: failed to read er', false],
-] as const;
-
-for (const [name, directory, absolute] of ambiguousDirectories) {
-  for (const [preamble, leading] of [['', ''], [' after an earlier warning', 'warning: unrelated\n']] as const) {
-    test(`worktree list retries an existing directory with ${name}${preamble}`, { skip }, async (t) => {
-      const fx = makeFixture(t, [], absolute ? 0 : 1);
-      const path = absolute ? join(fx.root, directory) : directory;
-      mkdirSync(resolve(fx.repo, path), { recursive: true });
-      fx.fail([{ stderr: `${leading}${commondirFailure(path).stderr}` }]);
-      assert.equal(await execGit(fx.repo, listArgs), fx.listing);
-      assert.equal(fx.calls().length, 2);
-    });
-  }
-
-  test(`worktree list does not retry a missing directory with ${name}`, { skip }, async (t) => {
-    const fx = makeFixture(t, [], absolute ? 0 : 1);
-    const failure = commondirFailure(absolute ? join(fx.root, directory) : directory);
-    fx.fail([failure]);
-    await assertFails(fx.repo, listArgs, failure);
-    assert.equal(fx.calls().length, 1);
-  });
-}
-
 test('worktree list retries an ambiguous relative diagnostic read from a nested directory', { skip }, async (t) => {
   const fx = makeFixture(t, [], 1);
   const nested = join(fx.repo, 'nested');
@@ -182,117 +110,12 @@ test('worktree list retries an ambiguous relative diagnostic read from a nested 
   assert.deepEqual(fx.calls(), [listArgs.join(' '), listArgs.join(' ')]);
 });
 
-test('worktree list does not retry when the ambiguous metadata directory is a file', { skip }, async (t) => {
-  const fx = makeFixture(t, [], 1);
-  const directory = '.git/worktrees/pe\nwarning: er';
-  mkdirSync(join(fx.repo, '.git/worktrees'), { recursive: true });
-  writeFileSync(join(fx.repo, directory), '');
-  const failure = commondirFailure(directory);
-  fx.fail([failure]);
-  await assertFails(fx.repo, listArgs, failure);
-  assert.equal(fx.calls().length, 1);
-});
-
 test('the git shim does not count a combined argument as a common directory probe', { skip }, async (t) => {
   const fx = makeFixture(t, []);
   const combined = probeArgs.join(' ');
   await assert.rejects(execGit(fx.repo, [combined]), { code: 1 });
   assert.deepEqual(fx.calls(), [combined]);
 });
-
-test('worktree list keeps its arguments when the caller reuses the array', { skip }, async (t) => {
-  const failure = commondirFailure('.git/worktrees/peer');
-  const fx = makeFixture(t, [failure, failure]);
-  const args = [...listArgs];
-  const read = execGit(fx.repo, args);
-  args.splice(0, args.length, 'worktree', 'add', '-q', '--detach', '../second');
-  assert.equal(await read, fx.listing);
-  assert.deepEqual(fx.calls(), Array.from({ length: 3 }, () => listArgs.join(' ')));
-});
-
-test('worktree list stops after three commondir failures with the last error', { skip }, async (t) => {
-  const last = commondirFailure('.git/worktrees/third');
-  const fx = makeFixture(t, [commondirFailure('.git/worktrees/first'), commondirFailure('worktrees/second'), last]);
-  await assertFails(fx.repo, listArgs, last);
-  assert.equal(fx.calls().length, 3);
-});
-
-test('worktree list stops at an unrelated failure after a commondir failure', { skip }, async (t) => {
-  const fx = makeFixture(t, [commondirFailure('.git/worktrees/peer'), unrelated]);
-  await assertFails(fx.repo, listArgs, unrelated);
-  assert.equal(fx.calls().length, 2);
-});
-
-for (const [name, failure] of [
-  ['an unrelated failure', unrelated],
-  ['another metadata file', { stderr: 'fatal: failed to read .git/worktrees/peer/gitdir: Success\n' }],
-  ['a nested path', commondirFailure('.git/worktrees/peer/nested')],
-  ['a suffixed file name', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir.lock: Success\n' }],
-  ['a path below commondir', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir/extra: Success\n' }],
-  ['a distinct file named after commondir', {
-    stderr: 'fatal: failed to read .git/worktrees/peer/commondir:backup: No such file or directory\n',
-  }],
-  ['a distinct file name without a reason', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir:backup\n' }],
-  ['a distinct file name ending in a colon', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir:backup: message\n' }],
-  ['a line after the reason', { stderr: 'fatal: failed to read .git/worktrees/peer/commondir: Success\nmore\n' }],
-  ['an empty worktree identifier', commondirFailure('.git/worktrees/')],
-  ['a commondir path in a later warning', {
-    stderr: 'fatal: failed to read .git/HEAD: Success\nwarning: /srv/worktrees/peer/commondir: Success\n',
-  }],
-  ['a commondir path in a later error', {
-    stderr: 'fatal: failed to read .git/config\nerror: /srv/worktrees/peer/commondir: Success\n',
-  }],
-  ['a commondir failure before an unrelated fatal', {
-    stderr: `${commondirFailure('.git/worktrees/peer').stderr}${unrelated.stderr}`,
-  }],
-  ['another exit status', { ...commondirFailure('.git/worktrees/peer'), exitCode: 1 }],
-] as const) {
-  test(`worktree list does not retry ${name}`, { skip }, async (t) => {
-    const fx = makeFixture(t, [failure]);
-    await assertFails(fx.repo, listArgs, failure);
-    assert.equal(fx.calls().length, 1);
-  });
-}
-
-for (const [location, dir] of [
-  ['worktree identifier', (s: string) => `.git/worktrees/task-3${s}warning`],
-  ['common directory', (s: string) => `/srv/repo${s}/common.git/worktrees/task-3`],
-] as const) {
-  const name = 'a line break';
-  test(`worktree list does not retry a locked path with ${name} in the ${location}`, { skip }, async (t) => {
-    const failures = ['\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029', '\0'].map((s) => lockedFailure(dir(s)));
-    const fx = makeFixture(t, failures);
-    for (const [i, failure] of failures.entries()) {
-      await assertFails(fx.repo, listArgs, failure);
-      assert.equal(fx.calls().length, i + 1);
-    }
-  });
-}
-
-for (const args of [
-  ['worktree', 'add', '-q', '--detach', '../second'],
-  ['worktree', 'remove', '../peer'],
-  ['worktree', 'list', '--porcelain'],
-  [...listArgs, '--verbose'],
-]) {
-  test(`git ${args.join(' ')} is never retried on a commondir failure`, { skip }, async (t) => {
-    const failure = commondirFailure('.git/worktrees/peer');
-    const fx = makeFixture(t, [failure]);
-    await assertFails(fx.repo, args, failure);
-    assert.deepEqual(fx.calls(), [args.join(' ')]);
-  });
-}
-
-for (const [attempt, failures] of [
-  [2, [lockedFailure('.git/worktrees/task-3')]],
-  [3, [lockedFailure('.git/worktrees/task-3'), lockedFailure('.git/worktrees/task-3')]],
-] as const) {
-  test(`worktree list retries a transient locked read through attempt ${attempt}`, { skip }, async (t) => {
-    const fx = makeFixture(t, failures);
-    assert.equal(await execGit(fx.repo, listArgs), fx.listing);
-    assert.equal(fx.calls().length, attempt);
-  });
-}
 
 test('worktree list retries a locked read under an absolute common directory with spaces and quotes', { skip }, async (t) => {
   const fx = makeFixture(t, []);
@@ -301,44 +124,3 @@ test('worktree list retries a locked read under an absolute common directory wit
   assert.equal(await execGit(fx.repo, listArgs), fx.listing);
   assert.equal(fx.calls().length, 2);
 });
-
-test('worktree list preserves the third locked read error', { skip }, async (t) => {
-  const last = lockedFailure('.git/worktrees/task-3');
-  const fx = makeFixture(t, [
-    lockedFailure('.git/worktrees/task-1'),
-    lockedFailure('.git/worktrees/task-2'),
-    last,
-  ]);
-  await assertFails(fx.repo, listArgs, last);
-  assert.equal(fx.calls().length, 3);
-});
-
-for (const [name, failure] of [
-  ['a permission error', lockedFailure('.git/worktrees/task-3', 'Permission denied')],
-  ['an empty worktree identifier', lockedFailure('.git/worktrees/')],
-  ['a dot worktree identifier', lockedFailure('.git/worktrees/.')],
-  ['a dot-dot worktree identifier', lockedFailure('.git/worktrees/..')],
-  ['a suffix after locked', { stderr: "fatal: failed to read '.git/worktrees/task-3/locked.backup': No such file or directory\n" }],
-  ['a trailing diagnostic', { stderr: `${lockedFailure('.git/worktrees/task-3').stderr}more\n` }],
-  ['a path outside worktrees', lockedFailure('.git/locked')],
-  ['a nested worktree identifier', lockedFailure('.git/worktrees/task-3/nested')],
-  ['a non-128 exit status', { ...lockedFailure('.git/worktrees/task-3'), exitCode: 1 }],
-] as const) {
-  test(`worktree list does not retry ${name} for a locked read`, { skip }, async (t) => {
-    const fx = makeFixture(t, [failure]);
-    await assertFails(fx.repo, listArgs, failure);
-    assert.equal(fx.calls().length, 1);
-  });
-}
-
-for (const args of [
-  ['worktree', 'add', '-q', '--detach', '../second'],
-  ['worktree', 'list', '--porcelain'],
-]) {
-  test(`git ${args.join(' ')} is never retried on a locked read`, { skip }, async (t) => {
-    const failure = lockedFailure('.git/worktrees/task-3');
-    const fx = makeFixture(t, [failure]);
-    await assertFails(fx.repo, args, failure);
-    assert.deepEqual(fx.calls(), [args.join(' ')]);
-  });
-}

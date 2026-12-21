@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 83,
-    "maxTotalLegacyCases": 527,
-    "maxTotalLegacySourceBytes": 764353
+    "maxLegacyUnits": 82,
+    "maxTotalLegacyCases": 462,
+    "maxTotalLegacySourceBytes": 747676
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -155,7 +155,7 @@
     "src/cli-gate-admission.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 8223,
+        "sourceBytes": 8122,
         "fsOps": 6144,
         "fixtureBytes": 4194304,
         "spawnAttempts": 18,
@@ -297,14 +297,14 @@
     },
     "src/core/git-worktrees.test.ts": {
       "limits": {
-        "cases": 64,
-        "sourceBytes": 15817,
+        "cases": 3,
+        "sourceBytes": 5346,
         "moduleBytes": 8388608,
-        "fsOps": 8192,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 176,
-        "realTimerRequests": 83,
-        "requestedDelayMs": 5640
+        "fsOps": 512,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 16,
+        "realTimerRequests": 4,
+        "requestedDelayMs": 100
       }
     },
     "src/core/pack-sources.test.ts": {
@@ -415,15 +415,6 @@
         "fixtureBytes": 2097152,
         "fsOps": 2048,
         "spawnAttempts": 48
-      }
-    },
-    "src/runners/custom-check-execution.test.ts": {
-      "limits": {
-        "cases": 4,
-        "sourceBytes": 6105,
-        "fsOps": 16384,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 17
       }
     },
     "src/runners/direct-node-launch.test.ts": {
