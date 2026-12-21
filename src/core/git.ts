@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
-import { lstat, readFile, realpath, rm } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -3424,35 +3424,61 @@ export async function tryRemoveLinkedWorktreeInProcess(
   options: { readonly force: boolean; readonly forceDeleteBranch?: string },
 ): Promise<boolean> {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv(ambientEnv())) return false;
-  const dirs = await resolveLocalGitDirs(repoRoot);
+  const dirs = resolveLocalGitDirsSync(repoRoot);
   if (dirs === undefined || basename(dirs.commonDir) !== '.git') return false;
-  if (statSync(join(dirs.commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined) return false;
+  if (hasPackedRefsTurnSync(dirs.commonDir)) return false;
   const dotGitFile = join(worktreePath, '.git');
   if (!lstatSync(dotGitFile, { throwIfNoEntry: false })?.isFile()) return false;
-  const dotGitRaw = await readFile(dotGitFile, 'utf8').catch(() => '');
+  let dotGitRaw = '';
+  try {
+    dotGitRaw = readFileSync(dotGitFile, 'utf8');
+  } catch {
+    return false;
+  }
   if (!dotGitRaw.startsWith('gitdir: ')) return false;
   const wtAdmin = resolve(worktreePath, dotGitRaw.slice('gitdir: '.length).replace(/\r?\n$/, ''));
   const wtBase = join(dirs.commonDir, 'worktrees');
   if (dirname(wtAdmin) !== wtBase || statSync(join(wtAdmin, 'locked'), { throwIfNoEntry: false }) !== undefined) return false;
-  const adminGitdir = await readFile(join(wtAdmin, 'gitdir'), 'utf8').then((v) => v.replace(/\r?\n$/, ''), () => '');
+  let adminGitdir = '';
+  try {
+    adminGitdir = readFileSync(join(wtAdmin, 'gitdir'), 'utf8').replace(/\r?\n$/, '');
+  } catch {
+    return false;
+  }
   if (resolve(wtAdmin, adminGitdir) !== dotGitFile) return false;
   if (!options.force) {
     if (await tryIsWorktreeCleanAtHead(worktreePath) !== true) return false;
   }
-  await Promise.all([
-    rm(worktreePath, { recursive: true, force: true }),
-    rm(wtAdmin, { recursive: true, force: true }),
-  ]);
+  rmSync(worktreePath, { recursive: true, force: true });
+  rmSync(wtAdmin, { recursive: true, force: true });
   localGitDirsCache.delete(dotGitFile);
   clearSyncTurnGitCache();
   if (options.forceDeleteBranch !== undefined && isSimpleValidBranchName(options.forceDeleteBranch)) {
-    const remaining = await tryListWorktreeRecordsFast(repoRoot);
     const targetRef = `refs/heads/${options.forceDeleteBranch}`;
-    if (remaining !== undefined && !remaining.some((r) => r.branchRef === targetRef)) {
-      await Promise.all([
-        rm(join(dirs.commonDir, targetRef), { force: true }),
-        rm(join(dirs.commonDir, 'logs', targetRef), { force: true }),
-      ]);
+    const expectedHead = `ref: ${targetRef}`;
+    const readHead = (p: string): string | undefined => {
+      try {
+        return readFileSync(p, 'utf8').replace(/\r?\n$/, '');
+      } catch {
+        return undefined;
+      }
+    };
+    let stillCheckedOut = readHead(join(dirs.commonDir, 'HEAD')) === expectedHead;
+    if (!stillCheckedOut) {
+      let wtNames: string[] = [];
+      try {
+        wtNames = readdirSync(wtBase);
+      } catch {}
+      for (const wtName of wtNames) {
+        if (readHead(join(wtBase, wtName, 'HEAD')) === expectedHead) {
+          stillCheckedOut = true;
+          break;
+        }
+      }
+    }
+    if (!stillCheckedOut) {
+      rmSync(join(dirs.commonDir, targetRef), { force: true });
+      rmSync(join(dirs.commonDir, 'logs', targetRef), { force: true });
     }
   }
   return true;

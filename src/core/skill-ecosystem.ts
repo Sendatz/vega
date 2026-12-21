@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,18 +29,32 @@ export function discoverSkillEcosystem(options: {
   const env = options.env ?? process.env;
   const home = resolve(options.homeDir ?? (env.HOME || homedir()));
   const svegaRoot = resolve(options.svegaRoot ?? fileURLToPath(new URL('../../', import.meta.url)));
+  const dirEntries = new Map<string, ReadonlySet<string> | undefined>();
+  const entriesOf = (dir: string): ReadonlySet<string> | undefined => {
+    if (dirEntries.has(dir)) return dirEntries.get(dir);
+    const entries = readDirEntries(dir);
+    dirEntries.set(dir, entries);
+    return entries;
+  };
   const pluginRoots = [join(home, '.gemini/config/plugins/pstack'), join(home, '.cursor/plugins/pstack')];
   const looseSkills = [join(home, '.agents/skills'), join(home, '.claude/skills')];
-  const pstackDirs = [...pluginRoots.map((root) => join(root, 'skills')), ...looseSkills];
+  const pstackPluginSkillDirs = pluginRoots
+    .filter((root) => entriesOf(root)?.has('skills') !== false)
+    .map((root) => join(root, 'skills'));
+  const pstackDirs = [...pstackPluginSkillDirs, ...looseSkills];
   const companionDirs = [...looseSkills, join(home, '.cursor/skills'), join(home, '.gemini/skills')];
 
-  const pstack = pstackSkills.map((name) => findSkill(name, pstackDirs));
+  const pstack = pstackSkills.map((name) => findSkill(name, pstackDirs, entriesOf));
   const pstackSkillPath = pstack.find(({ name }) => name === 'poteto-mode')?.path;
-  const pstackAdapterPath = pluginRoots.map((root) => join(root, 'docs/harness/claude-code.md')).find(isFile);
+  const pstackAdapterPath = pluginRoots
+    .filter((root) => entriesOf(root)?.has('docs') !== false)
+    .map((root) => join(root, 'docs/harness/claude-code.md'))
+    .find(isFile);
+  const bundledRoots = [join(svegaRoot, 'skills')];
   return {
-    bundled: BUNDLED_SKILLS.map((name) => findSkill(name, [join(svegaRoot, 'skills')])),
+    bundled: BUNDLED_SKILLS.map((name) => findSkill(name, bundledRoots, entriesOf)),
     pstack,
-    companions: companionSkills.map((name) => findSkill(name, companionDirs)),
+    companions: companionSkills.map((name) => findSkill(name, companionDirs, entriesOf)),
     hasPstack: pstack.some(({ installed }) => installed),
     ...(pstackSkillPath === undefined ? {} : { pstackSkillPath }),
     ...(pstackAdapterPath === undefined ? {} : { pstackAdapterPath }),
@@ -61,9 +75,28 @@ function formatSkill(skill: SkillStatus): string {
   return `  ${skill.name} — ${skill.installed ? skill.path : 'missing'}`;
 }
 
-function findSkill(name: string, roots: readonly string[]): SkillStatus {
-  const path = roots.map((root) => join(root, name, 'SKILL.md')).find(isFile);
-  return path === undefined ? { name, installed: false } : { name, installed: true, path };
+function readDirEntries(dir: string): ReadonlySet<string> | undefined {
+  try {
+    return new Set(readdirSync(dir));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return new Set();
+    return undefined;
+  }
+}
+
+function findSkill(
+  name: string,
+  roots: readonly string[],
+  entriesOf: (dir: string) => ReadonlySet<string> | undefined,
+): SkillStatus {
+  for (const root of roots) {
+    const entries = entriesOf(root);
+    if (entries !== undefined && !entries.has(name)) continue;
+    const candidate = join(root, name, 'SKILL.md');
+    if (isFile(candidate)) return { name, installed: true, path: candidate };
+  }
+  return { name, installed: false };
 }
 
 function isFile(path: string): boolean {

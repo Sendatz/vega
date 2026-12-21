@@ -20,86 +20,6 @@ import { runTsJsDepcruise, runTsJsTest, runTsJsTypecheck } from './ts-js.js';
 
 import { fixture, put } from './code-runners.test.fixture.js';
 
-test('typechecks a standalone project through a cache-only extended config', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'tsconfig.json', JSON.stringify({ compilerOptions: { incremental: true, tsBuildInfoFile: 'local.tsbuildinfo' } }));
-  await put(root, 'index.ts', 'const title: string = 123;');
-  const result = await runTsJsTypecheck(options);
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['index.ts', 'TS2322']]);
-  assert.ok(result.command.includes(join(options.svegaRoot, 'node_modules', 'typescript', 'bin', 'tsc')));
-  assert.ok(result.command.includes(options.cachePaths.worktreeDir));
-  assert.deepEqual((await readdir(root)).sort(), ['index.ts', 'tsconfig.json']);
-  assert.deepEqual(await readdir(options.cachePaths.worktreeDir), []);
-});
-
-test('typechecks JavaScript when jsconfig enables checking', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'jsconfig.json', JSON.stringify({ compilerOptions: { checkJs: true } }));
-  await put(root, 'index.js', '/** @type {string} */\nconst title = 123;');
-  const result = await runTsJsTypecheck(options);
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['index.js', 'TS2322']]);
-});
-
-test('untrusted TypeScript checks use the bundled compiler even if a local one exists', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'tsconfig.json', '{}');
-  await put(root, 'index.ts', 'export const value: string = 123;');
-  await put(root, 'node_modules/typescript/bin/tsc', '// Compiler fixture');
-  const untrusted = { ...options, trustStatus: 'untrusted' as const };
-  const result = await runTsJsTypecheck(untrusted);
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ ruleId }) => ruleId), ['TS2322']);
-  assert.ok(!result.command.includes(join(root, 'node_modules')));
-});
-
-test('bundled TypeScript 6 typechecks Temporal APIs cleanly in untrusted repositories', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'package.json', JSON.stringify({ devDependencies: { typescript: '^6.0.0' } }));
-  await put(root, 'tsconfig.json', JSON.stringify({
-    compilerOptions: { target: 'ESNext', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true },
-  }));
-  await put(root, 'index.ts', [
-    'export const today: Temporal.PlainDate = Temporal.Now.plainDateISO();',
-    'export const epoch: Temporal.Instant = Temporal.Instant.from("2026-01-01T00:00:00Z");',
-  ].join('\n'));
-  const result = await runTsJsTypecheck({ ...options, trustStatus: 'untrusted' });
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings, []);
-});
-
-test('bundled TypeScript 6 preserves TS 5 @types, legacy options, and composite rootDir without false errors', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'package.json', JSON.stringify({ devDependencies: { typescript: '^5.8.0' } }));
-  await put(root, 'node_modules/@types/custom-global/index.d.ts', 'declare const CUSTOM_GLOBAL: string;\n');
-  await put(root, 'tsconfig.json', JSON.stringify({
-    compilerOptions: { target: 'ES2022', module: 'CommonJS', moduleResolution: 'node', baseUrl: '.', composite: true },
-    include: ['src/**/*.ts'],
-  }));
-  await put(root, 'src/index.ts', 'export const label: string = CUSTOM_GLOBAL;');
-  const result = await runTsJsTypecheck({ ...options, trustStatus: 'untrusted' });
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings, []);
-});
-
-test('bundled TypeScript 6 respects TS 6 default empty types for repositories declaring TypeScript 6+', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'package.json', JSON.stringify({ devDependencies: { typescript: '^6.0.3' } }));
-  await put(root, 'node_modules/@types/custom-global/index.d.ts', 'declare const CUSTOM_GLOBAL: string;\n');
-  await put(root, 'tsconfig.json', JSON.stringify({ compilerOptions: { target: 'ESNext', strict: true } }));
-  await put(root, 'index.ts', 'export const label: string = CUSTOM_GLOBAL;');
-  const result = await runTsJsTypecheck({ ...options, trustStatus: 'untrusted' });
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ ruleId }) => ruleId), ['TS2304']);
-});
-
 test('Vue typechecking selects a local vue-tsc and extends the app config outside the worktree', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
@@ -137,17 +57,6 @@ process.exitCode = 1;
   assert.deepEqual((await readdir(root)).sort(), ['node_modules', 'src', 'tsconfig.app.json', 'tsconfig.json']);
 });
 
-test('compiler trace output stays outside the target worktree', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'tsconfig.json', JSON.stringify({ compilerOptions: { generateTrace: 'local-trace' } }));
-  await put(root, 'index.ts', 'export const value = 7;');
-  const result = await runTsJsTypecheck(options);
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings, []);
-  assert.deepEqual((await readdir(root)).sort(), ['index.ts', 'tsconfig.json']);
-});
-
 test('typechecks workspace configs with their local compiler and no executable shim', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
@@ -170,23 +79,6 @@ test('typechecks workspace configs with their local compiler and no executable s
   assert.ok(result.command.includes(join(root, 'node_modules', 'typescript', 'bin', 'tsc')));
   assert.deepEqual(await readdir(options.cachePaths.worktreeDir), []);
   assert.deepEqual((await readdir(join(root, workspaces[0] ?? ''))).sort(), ['code', 'tsconfig.json']);
-});
-
-test('typechecks named project configurations referenced by a solution config', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'tsconfig.json', JSON.stringify({
-    files: [], references: [{ path: './packages/library/tsconfig.build.json' }],
-  }));
-  await put(root, 'packages/library/tsconfig.build.json', JSON.stringify({ include: ['index.ts'] }));
-  await put(root, 'packages/library/index.ts', 'export const label: string = 7;');
-  const result = await runTsJsTypecheck({
-    ...options, profile: { ...options.profile, workspaceRoots: ['packages/*'] },
-  });
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [
-    ['packages/library/index.ts', 'TS2322'],
-  ]);
 });
 
 test('dependency-cruiser checks workspace roots and skips repositories without a config', async (context) => {

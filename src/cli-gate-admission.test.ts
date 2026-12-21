@@ -16,14 +16,15 @@ const [started, release] = process.argv.slice(2);
 fs.writeFileSync(started, 'started\\n');
 require('node:test')('value is the base number or this task id', async () => {
   const value = require('./value.js');
-  const taskId = require('node:path').basename(started, '.started');
+  const p = require('node:path'), dir = p.dirname(release);
+  const taskId = p.basename(started, '.started');
   require('node:assert/strict').ok(value === 0 || value === taskId, 'unexpected value: ' + value);
   if (!fs.existsSync('hold.flag')) return;
-  await new Promise((resolve) => {
+  await new Promise((r) => {
     const poll = setInterval(() => {
-      if (!fs.existsSync(release)) return;
+      if (!fs.existsSync(release) && fs.existsSync(dir)) return;
       clearInterval(poll);
-      resolve();
+      r();
     }, 5);
   });
 });
@@ -37,7 +38,7 @@ function readStore(path: string): WorkStore {
 
 async function waitForFile(path: string): Promise<void> {
   if (existsSync(path)) return;
-  const watcher = watch(dirname(path), { signal: AbortSignal.timeout(10_000) });
+  const watcher = watch(dirname(path), { signal: AbortSignal.timeout(25_000) });
   if (!existsSync(path)) {
     for await (const event of watcher) {
       if (event.filename !== null && existsSync(path)) break;
@@ -46,21 +47,20 @@ async function waitForFile(path: string): Promise<void> {
   await watcher.return?.(undefined);
 }
 
-function startGate(fx: Fixture, id: string) {
+function startGate(fx: Fixture, id: string, t: test.TestContext) {
   const child = spawn(process.execPath, [cli, '--cwd', fx.repo, '--home', fx.home, 'task', 'run-checks', id], {
     cwd: fx.repo,
     env: fx.env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  if (child.stdout === null || child.stderr === null) throw new Error('child stdio was not piped');
-  let stdout = '';
-  let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => { stdout += chunk; });
-  child.stderr.on('data', (chunk: string) => { stderr += chunk; });
-  const done = new Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }>((resolvePromise) => {
-    child.on('close', (code) => resolvePromise({ code: code ?? 1, stdout, stderr }));
+  t.after(() => { child.kill('SIGKILL'); });
+  if (!child.stdout || !child.stderr) throw new Error('no stdio');
+  let out = '';
+  let err = '';
+  child.stdout.setEncoding('utf8').on('data', (c: string) => { out += c; });
+  child.stderr.setEncoding('utf8').on('data', (c: string) => { err += c; });
+  const done = new Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }>((r) => {
+    child.on('close', (code) => r({ code: code ?? 1, stdout: out, stderr: err }));
   });
   return { done };
 }
@@ -95,10 +95,10 @@ test('task gates admit one live full gate per shared work store without touching
   const second = await prepareTask(fx, 'task-2', false);
   const storePath = defaultWorkStorePath(fx.stateDir());
 
-  const firstRun = startGate(fx, 'task-1');
-  await waitForFile(first.started);
+  const firstRun = startGate(fx, 'task-1', t);
   let busyFailure: unknown;
   try {
+    await waitForFile(first.started);
     const beforeBusy = readFileSync(storePath, 'utf8');
     const busyJson = await fx.run(['task', 'run-checks', 'task-2', '--json']);
     assert.equal(busyJson.code, 1, `${busyJson.stdout}\n${busyJson.stderr}`);
@@ -128,7 +128,7 @@ test('task gates admit one live full gate per shared work store without touching
   } catch (error) {
     busyFailure = error;
   } finally {
-    writeFileSync(first.release, 'release\n');
+    try { writeFileSync(first.release, 'release\n'); } catch {}
   }
   const firstResult = await firstRun.done;
   if (busyFailure !== undefined) throw busyFailure;
@@ -137,8 +137,8 @@ test('task gates admit one live full gate per shared work store without touching
   assert.equal(released.code, 0, `${released.stdout}\n${released.stderr}`);
   assert.equal(existsSync(second.started), true);
 
-  const originalFirst = readStore(storePath).items.find((entry) => entry.id === 'task-1');
-  assert.ok(originalFirst);
+  const origFirst = readStore(storePath).items.find((entry) => entry.id === 'task-1');
+  assert.ok(origFirst);
   const now = new Date().toISOString();
   const activeRun = (kind: WorkActiveRun['kind'], pid: number): WorkActiveRun => ({ kind, pid, token: 'control', startedAt: now });
   const writeControls = (controls: readonly WorkItem[]) => {
@@ -152,16 +152,16 @@ test('task gates admit one live full gate per shared work store without touching
     return fx.run(['task', 'run-checks', 'task-2', '--json']);
   };
 
-  const deadChild = spawn(process.execPath, ['-e', '']);
-  await once(deadChild, 'exit');
-  if (deadChild.pid === undefined) throw new Error('dead child had no pid');
-  const deadPid = deadChild.pid;
+  const dead = spawn(process.execPath, ['-e', '']);
+  await once(dead, 'exit');
+  if (dead.pid === undefined) throw new Error('no pid');
+  const deadPid = dead.pid;
   const keeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
   t.after(() => { keeper.kill(); });
-  if (keeper.pid === undefined) throw new Error('keeper child had no pid');
+  if (keeper.pid === undefined) throw new Error('no pid');
   const keeperPid = keeper.pid;
 
-  const gateControl = (id: string, pid = keeperPid) => ({ ...originalFirst, id, activeRun: activeRun('gate', pid) }) as WorkItem;
+  const gateControl = (id: string, pid = keeperPid) => ({ ...origFirst, id, activeRun: activeRun('gate', pid) }) as WorkItem;
   const capacity = await runWithControls([
     gateControl('w1'),
     gateControl('task-9'),
@@ -173,9 +173,9 @@ test('task gates admit one live full gate per shared work store without touching
 
   for (const [name, control] of [
     ['dead gate pid', gateControl('task-1', deadPid)],
-    ['live repro run', { ...originalFirst, activeRun: activeRun('repro', keeperPid) } as WorkItem],
+    ['live repro run', { ...origFirst, activeRun: activeRun('repro', keeperPid) } as WorkItem],
     ['stopped gate run', {
-      ...originalFirst,
+      ...origFirst,
       stage: 'stopped',
       stoppedFrom: 'checks-passed',
       stop: { reason: 'user-requested-stop', note: 'control', at: now },

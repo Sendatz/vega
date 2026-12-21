@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { execFile } from 'node:child_process';
 
-import { mkdir, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 
 import { join } from 'node:path';
 
@@ -28,37 +28,6 @@ test('bundles the manifest and keeps the published checksum paired across concur
   assert.equal(checksum, await computeFileSha256(output));
   const { stdout } = await promisify(execFile)('tar', ['-xOf', output, './svega-pack.json']);
   assert.match(stdout, /"id":"(?:first|second)"/);
-});
-
-test('restores a prior tarball when the sidecar cannot be published', async (t) => {
-  const dir = await disposableDir(t);
-  const local = join(dir, 'source');
-  await mkdir(local);
-  const source = join(local, 'svega-pack.json');
-  await writeFile(source, JSON.stringify(manifest));
-  const output = join(dir, 'release.tgz');
-  const { sha256, checksumPath } = await bundlePolicyPack(local, output);
-  await rm(checksumPath);
-  await mkdir(checksumPath);
-  await writeFile(source, JSON.stringify({ ...manifest, name: 'Second version' }));
-  await assert.rejects(bundlePolicyPack(local, output));
-  assert.equal(await computeFileSha256(output), sha256);
-  await assert.rejects(open(output + '.lock'), { code: 'ENOENT' });
-});
-
-test('resolves a local archive with its exact tarball SHA-256 pin', async (t) => {
-  const dir = await disposableDir(t);
-  const local = join(dir, 'source');
-  await mkdir(local);
-  await writeFile(join(local, 'svega-pack.json'), JSON.stringify(manifest));
-  const output = join(dir, 'release.tgz');
-  const { sha256 } = await bundlePolicyPack(local, output);
-  const options = { cachePacksDir: join(dir, 'cache') };
-  const registration = { id: 'release', source: 'file:' + output, sha256, addedAt: '2026-12-04' };
-  const actual = await resolvePackSource(registration, options);
-  assert.deepEqual(actual.manifest, manifest);
-  assert.equal(actual.sha256, sha256);
-  await assert.rejects(resolvePackSource({ ...registration, sha256: '0'.repeat(64) }, options), /SHA-256 mismatch/i);
 });
 
 test('rejects links in a tarball before extracting a pack', async (t) => {

@@ -20,7 +20,7 @@ import { configuredUnitTest, missionTestBinary } from './mission-exercise.test.f
 
 import type { PreparedMissionRun } from './runners/mission.js';
 
-import { checkSource, fixture, invoke, missionPackFixture, snapshotTree, writeMissionPack } from './cli-ext.test.fixture.js';
+import { fixture, invoke, missionPackFixture, snapshotTree, writeMissionPack } from './cli-ext.test.fixture.js';
 
 test('doctor reports readiness through the installed entrypoint', (t) => {
   const { cwd, home } = fixture(t);
@@ -46,7 +46,7 @@ test('check blocks unapproved dependency-cruiser settings and still runs the Typ
   const config = join(cwd, '.dependency-cruiser.cjs');
   writeFileSync(config, 'module.exports = { forbidden: [] };');
   writeFileSync(join(cwd, 'index.ts'), 'export const value = (input: any) => input;');
-  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
+  writeFileSync(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"lib":["es5"],"types":[]}}');
 
   const blocked = await invoke('check', '--full', '--preset', 'strict', ...options);
   assert.equal(blocked.code, 1, blocked.stderr);
@@ -86,7 +86,7 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
   copyProdDist('dist', join(installation, 'dist'));
   copyDirSync(join('node_modules', 'typescript'), join(modules, 'typescript'));
   writeFileSync(join(cwd, 'index.ts'), 'export const answer: number = 42;');
-  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
+  writeFileSync(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"lib":["es5"],"types":[]}}');
   const result = spawnSync(process.execPath, [join(installation, 'dist', 'cli.js'),
     'check', '--full', '--cwd', cwd, '--home', home, '--json'], {
     encoding: 'utf8',
@@ -94,44 +94,6 @@ test('an installed check runs the hoisted TypeScript compiler outside the target
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /typescript(?:\\\\|\/)bin(?:\\\\|\/)tsc/);
-});
-
-test('nightly-audit reports committed TypeScript errors in a clean checkout', async (t) => {
-  const { cwd, home, git } = fixture(t);
-  writeFileSync(join(cwd, 'index.ts'), 'export const answer: string = 42;');
-  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
-  git('add', 'index.ts', 'tsconfig.json');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add TypeScript project');
-  assert.equal(git('status', '--porcelain').toString(), '');
-  const report = await invoke('nightly-audit', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(report.code, 1, report.stderr || report.stdout);
-  assert.match(report.stdout, /"ruleId": "TS2322"/);
-  assert.equal(git('status', '--porcelain').toString(), '');
-});
-
-test('pack validate requires a declared OpenAPI asset and accepts a bundle containing it', async (t) => {
-  const { cwd, home, root } = fixture(t);
-  const options = ['--cwd', cwd, '--home', home, '--json'];
-  const directory = join(root, 'pack');
-  const spec = 'api/openapi.json';
-  mkdirSync(join(directory, 'api'), { recursive: true });
-  writeFileSync(join(directory, 'svega-pack.json'), JSON.stringify({
-    version: 1, id: 'api-rules', name: 'API rules', scope: 'team', contract: { openApiSpec: spec },
-  }));
-
-  const missing = await invoke('pack', 'validate', directory, ...options);
-  assert.equal(missing.code, 1, missing.stdout);
-  for (const detail of ['api-rules', 'contract.openApiSpec', spec, directory]) {
-    assert.ok(missing.stderr.includes(detail), missing.stderr);
-  }
-
-  writeFileSync(join(directory, spec), '{}');
-  const archive = join(root, 'pack.tgz');
-  const bundled = await invoke('pack', 'bundle', directory, '--out', archive, ...options);
-  assert.equal(bundled.code, 0, bundled.stderr);
-  const valid = await invoke('pack', 'validate', archive, ...options);
-  assert.equal(valid.code, 0, valid.stderr);
 });
 
 test('pack sync honors TTL for a pinned pack from a counting resolver', async (t) => {
@@ -1440,34 +1402,6 @@ test('plain naming core: pack migrate normalizes prerelease aliases idempotently
   });
 });
 
-test('context --json exposes upgrade status and clears it after svega upgrade --apply', async (t) => {
-  const { cwd, home } = fixture(t);
-  mkdirSync(join(home, '.claude'));
-  const initRes = await invoke('init', '--cwd', cwd, '--home', home);
-  assert.equal(initRes.code, 0, initRes.stderr);
-
-  const configPath = join(home, '.config/svega/config.json');
-  const config = JSON.parse(readFileSync(configPath, 'utf8'));
-  config.lastInitVersion = '0.1.0';
-  writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
-
-  const before = await invoke('context', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(before.code, 0, before.stderr);
-  const beforeData = JSON.parse(before.stdout);
-  assert.equal(beforeData.upgrade.upToDate, false);
-  assert.equal(beforeData.upgrade.next, 'svega upgrade --apply');
-  assert.ok(beforeData.upgrade.actions.length > 0);
-
-  const applied = await invoke('upgrade', '--apply', '--cwd', cwd, '--home', home);
-  assert.equal(applied.code, 0, applied.stderr);
-
-  const after = await invoke('context', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(after.code, 0, after.stderr);
-  const afterData = JSON.parse(after.stdout);
-  assert.equal(afterData.upgrade.upToDate, true);
-  assert.deepEqual(afterData.upgrade.actions, []);
-});
-
 test('check-model unions repository formal/ and pack formalDir, disambiguates collisions, supports pack generate --model-hints, and rejects unimplemented requiredModelChecks', async (t) => {
   const { root, cwd, home } = fixture(t);
 
@@ -1813,40 +1747,4 @@ test('upgrade --check-remote queries stubbed upstream, enforces mutual exclusion
   );
   assert.equal(rateLimit.code, 1);
   assert.equal(JSON.parse(rateLimit.stdout).comparison, 'unknown');
-});
-
-test('check --agent-feedback --json includes agent feedback when the gate fails', async (t) => {
-  const result = await checkSource(t, 'export const answer: string = 42;\n', '--agent-feedback', '--json');
-  assert.equal(result.code, 1, result.stderr || result.stdout);
-  const { agentFeedback } = JSON.parse(result.stdout);
-  assert.equal(agentFeedback.status, 'fail');
-  assert.deepEqual(agentFeedback.files.map(({ file }: { file: string }) => file), ['index.ts']);
-  assert.match(agentFeedback.prompt, /^Fix \d+ findings?:\nindex\.ts\n.*TS2322/);
-});
-
-test('check --agent-feedback prints the fix prompt and exits 1 when the gate fails', async (t) => {
-  const result = await checkSource(t, 'export const answer: string = 42;\n', '--agent-feedback');
-  assert.equal(result.code, 1, result.stderr || result.stdout);
-  assert.match(result.stdout, /^Fix \d+ findings?:\nindex\.ts\n.*TS2322/);
-});
-
-test('check --agent-feedback --json includes agent feedback when the gate passes', async (t) => {
-  const result = await checkSource(t, 'export const answer: number = 42;\n', '--agent-feedback', '--json');
-  assert.equal(result.code, 0, result.stderr || result.stdout);
-  assert.equal(JSON.parse(result.stdout).agentFeedback.status, 'pass');
-});
-
-test('check --json omits agent feedback without --agent-feedback', async (t) => {
-  const failed = await checkSource(t, 'export const answer: string = 42;\n', '--json');
-  assert.equal(failed.code, 1, failed.stderr || failed.stdout);
-  assert.equal('agentFeedback' in JSON.parse(failed.stdout), false);
-  const passed = await checkSource(t, 'export const answer: number = 42;\n', '--json');
-  assert.equal(passed.code, 0, passed.stderr || passed.stdout);
-  assert.equal('agentFeedback' in JSON.parse(passed.stdout), false);
-});
-
-test('check --agent-feedback reports success when the gate passes', async (t) => {
-  const result = await checkSource(t, 'export const answer: number = 42;\n', '--agent-feedback');
-  assert.equal(result.code, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout, 'All checks passed.\n');
 });

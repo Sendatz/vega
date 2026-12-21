@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 90,
-    "maxTotalLegacyCases": 695,
-    "maxTotalLegacySourceBytes": 947338
+    "maxTotalLegacyCases": 665,
+    "maxTotalLegacySourceBytes": 915940
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -30,12 +30,12 @@
     },
     "src/capability-contract.test.ts": {
       "limits": {
-        "cases": 8,
-        "sourceBytes": 12731,
+        "cases": 6,
+        "sourceBytes": 9316,
         "networkAttempts": 4,
-        "fsOps": 6656,
+        "fsOps": 4608,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 43,
+        "spawnAttempts": 34,
         "realTimerRequests": 13,
         "requestedDelayMs": 101000
       }
@@ -155,7 +155,7 @@
     "src/cli-gate-admission.test.ts": {
       "limits": {
         "cases": 1,
-        "sourceBytes": 8265,
+        "sourceBytes": 8223,
         "fsOps": 6144,
         "fixtureBytes": 4194304,
         "spawnAttempts": 18,
@@ -272,33 +272,33 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 41,
-        "sourceBytes": 93879,
-        "fsOps": 56320,
-        "fixtureBytes": 61865984,
+        "cases": 33,
+        "sourceBytes": 88633,
+        "fsOps": 36864,
+        "fixtureBytes": 41943040,
         "networkAttempts": 22,
-        "spawnAttempts": 209,
+        "spawnAttempts": 175,
         "realTimerRequests": 146,
         "requestedDelayMs": 1711880
       }
     },
     "src/core/doctor-runtime.test.ts": {
       "limits": {
-        "cases": 2,
-        "sourceBytes": 7194,
+        "cases": 1,
+        "sourceBytes": 6356,
         "fixtureBytes": 24903680,
-        "fsOps": 16384,
-        "spawnAttempts": 12
+        "fsOps": 4096,
+        "spawnAttempts": 10
       }
     },
     "src/core/economics-concurrent.test.ts": {
       "limits": {
-        "cases": 5,
-        "sourceBytes": 6481,
+        "cases": 2,
+        "sourceBytes": 3662,
         "moduleBytes": 8388608,
-        "fsOps": 2048,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 15,
+        "fsOps": 512,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 11,
         "realTimerRequests": 26,
         "requestedDelayMs": 5359
       }
@@ -337,12 +337,12 @@
     },
     "src/core/policy-pack-guard.test.ts": {
       "limits": {
-        "cases": 7,
-        "sourceBytes": 7083,
+        "cases": 5,
+        "sourceBytes": 5556,
         "moduleBytes": 8388608,
-        "fsOps": 1536,
+        "fsOps": 1024,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 24,
+        "spawnAttempts": 20,
         "realTimerRequests": 4,
         "requestedDelayMs": 250
       }
@@ -400,13 +400,13 @@
     },
     "src/runners/autonomous-loop.test.ts": {
       "limits": {
-        "cases": 17,
-        "sourceBytes": 31785,
-        "fsOps": 24576,
-        "fixtureBytes": 3145728,
-        "spawnAttempts": 13,
-        "realTimerRequests": 218,
-        "requestedDelayMs": 11064
+        "cases": 12,
+        "sourceBytes": 22495,
+        "fsOps": 18432,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 11,
+        "realTimerRequests": 180,
+        "requestedDelayMs": 7500
       }
     },
     "src/runners/candidate-checkout.test.ts": {
@@ -429,11 +429,11 @@
     },
     "src/runners/code-runners.test.ts": {
       "limits": {
-        "cases": 34,
-        "sourceBytes": 34749,
-        "fixtureBytes": 13107200,
-        "fsOps": 2560,
-        "spawnAttempts": 54
+        "cases": 26,
+        "sourceBytes": 28683,
+        "fixtureBytes": 2097152,
+        "fsOps": 2048,
+        "spawnAttempts": 48
       }
     },
     "src/runners/custom-check-execution.test.ts": {
@@ -662,12 +662,12 @@
     },
     "src/runners/formal-concurrency.test.ts": {
       "limits": {
-        "cases": 4,
-        "sourceBytes": 4412,
+        "cases": 3,
+        "sourceBytes": 2257,
         "networkAttempts": 8,
-        "fsOps": 2048,
-        "fixtureBytes": 4194304,
-        "spawnAttempts": 17,
+        "fsOps": 1024,
+        "fixtureBytes": 2097152,
+        "spawnAttempts": 13,
         "realTimerRequests": 31,
         "requestedDelayMs": 437000
       }

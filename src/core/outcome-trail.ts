@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CachePaths } from '../types.js';
@@ -135,13 +136,17 @@ function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === 'ENOENT';
 }
 
-async function readOptionalFile(path: string): Promise<string | undefined> {
+function readOptionalFileSync(path: string): string | undefined {
   try {
-    return await readFile(path, 'utf8');
+    return readFileSync(path, 'utf8');
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
   }
+}
+
+async function readOptionalFile(path: string): Promise<string | undefined> {
+  return readOptionalFileSync(path);
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -155,9 +160,9 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function readLockTickets(dir: string, ownName: string): Promise<{ name: string; ticket: number }[]> {
-  const tickets = [];
-  for (const name of await readdir(dir)) {
+function readLockTicketsSync(dir: string, ownName: string): { name: string; ticket: number }[] {
+  const tickets: { name: string; ticket: number }[] = [];
+  for (const name of readdirSync(dir)) {
     if (name === ownName) continue;
     const match = /^([1-9]\d*)-[\w-]+\.lock(\.tmp)?$/.exec(name);
     if (!match) continue;
@@ -165,11 +170,11 @@ async function readLockTickets(dir: string, ownName: string): Promise<{ name: st
     if (!Number.isSafeInteger(pid) || pid > 2_147_483_647) continue;
     const path = join(dir, name);
     if (!isProcessAlive(pid)) {
-      await rm(path, { force: true });
+      rmSync(path, { force: true });
       continue;
     }
     if (match[2]) continue;
-    const text = await readOptionalFile(path);
+    const text = readOptionalFileSync(path);
     if (text === undefined) continue;
     const ticket = Number(text);
     if (!Number.isSafeInteger(ticket) || ticket < 0) throw new Error(`Invalid outcome lock: ${name}`);
@@ -178,50 +183,74 @@ async function readLockTickets(dir: string, ownName: string): Promise<{ name: st
   return tickets;
 }
 
-async function withTrailLock<T>(path: string, action: () => Promise<T>): Promise<T> {
-  const dir = `${path}.locks`;
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const name = `${process.pid}-${randomUUID()}.lock`;
-  const lock = join(dir, name);
-  const pending = `${lock}.tmp`;
-  await writeFile(lock, '0', { flag: 'wx', mode: 0o600 });
+const inProcessTrailQueues = new Map<string, Promise<void>>();
+
+async function withInProcessTrailQueue<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  const prev = inProcessTrailQueues.get(path) ?? Promise.resolve();
+  let releaseQueue: (() => void) | undefined;
+  const current = new Promise<void>((resolve) => { releaseQueue = resolve; });
+  const tail = prev.then(() => current);
+  inProcessTrailQueues.set(path, tail);
+  await prev;
   try {
-    // A zero ticket reserves a place while the writer chooses its number. Each file has a unique owner.
-    const tickets = await readLockTickets(dir, name);
-    const ticket = tickets.reduce((max, entry) => Math.max(max, entry.ticket), 0) + 1;
-    await writeFile(pending, String(ticket), { flag: 'wx', mode: 0o600 });
-    await rename(pending, lock);
-    const deadline = performance.now() + 10_000;
-    for (;;) {
-      const others = await readLockTickets(dir, name);
-      const blocked = others.some((other) => other.ticket === 0 || other.ticket < ticket
-        || (other.ticket === ticket && other.name < name));
-      if (!blocked) return await action();
-      if (performance.now() >= deadline) throw new Error(`Timed out waiting for outcome trail lock: ${path}`);
-      await delay(10);
-    }
+    return await fn();
   } finally {
-    await Promise.all([rm(lock, { force: true }), rm(pending, { force: true })]);
+    releaseQueue?.();
+    if (inProcessTrailQueues.get(path) === tail) {
+      inProcessTrailQueues.delete(path);
+    }
   }
 }
 
-async function appendTrailLine(path: string, entry: TrailEntry): Promise<void> {
-  const file = await open(path, 'a+', 0o600);
+async function withTrailLock<T>(path: string, action: () => T | Promise<T>): Promise<T> {
+  return withInProcessTrailQueue(path, async () => {
+    const dir = `${path}.locks`;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const name = `${process.pid}-${randomUUID()}.lock`;
+    const lock = join(dir, name);
+    const pending = `${lock}.tmp`;
+    writeFileSync(lock, '0', { flag: 'wx', mode: 0o600 });
+    try {
+      const tickets = readLockTicketsSync(dir, name);
+      const ticket = tickets.reduce((max, entry) => Math.max(max, entry.ticket), 0) + 1;
+      writeFileSync(pending, String(ticket), { flag: 'wx', mode: 0o600 });
+      renameSync(pending, lock);
+      const deadline = performance.now() + 10_000;
+      for (;;) {
+        const others = readLockTicketsSync(dir, name);
+        const blocked = others.some((other) => other.ticket === 0 || other.ticket < ticket
+          || (other.ticket === ticket && other.name < name));
+        if (!blocked) return await action();
+        if (performance.now() >= deadline) throw new Error(`Timed out waiting for outcome trail lock: ${path}`);
+        await delay(10);
+      }
+    } finally {
+      rmSync(lock, { force: true });
+      rmSync(pending, { force: true });
+    }
+  });
+}
+
+function appendTrailLineSync(path: string, entry: TrailEntry): void {
+  const fd = openSync(path, 'a+', 0o600);
   try {
-    const { size } = await file.stat();
-    const lastByte = Buffer.alloc(1);
-    if (size > 0) await file.read(lastByte, 0, 1, size - 1);
-    const separator = size > 0 && lastByte[0] !== 10 ? '\n' : '';
-    await file.appendFile(`${separator}${JSON.stringify(entry)}\n`, 'utf8');
+    const { size } = fstatSync(fd);
+    let separator = '';
+    if (size > 0) {
+      const lastByte = Buffer.alloc(1);
+      readSync(fd, lastByte, 0, 1, size - 1);
+      if (lastByte[0] !== 10) separator = '\n';
+    }
+    writeSync(fd, `${separator}${JSON.stringify(entry)}\n`, undefined, 'utf8');
   } finally {
-    await file.close();
+    closeSync(fd);
   }
 }
 
 export async function appendOutcomeTrail(outcomeDir: string, entry: TrailEntry): Promise<void> {
   if (!isTrailEntry(entry)) throw new Error('Invalid outcome trail entry');
   const path = join(outcomeDir, trailName);
-  await withTrailLock(path, () => appendTrailLine(path, entry));
+  await withTrailLock(path, () => appendTrailLineSync(path, entry));
 }
 
 export async function readOutcomeTrail(outcomeDir: string): Promise<TrailEntry[]> {
