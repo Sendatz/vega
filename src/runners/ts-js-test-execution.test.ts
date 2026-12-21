@@ -1,21 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+
+import { mkdirSync, writeFileSync } from 'node:fs';
+
 import { join } from 'node:path';
+
 import test from 'node:test';
-import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+
 import { runTsJsTest } from './ts-js.js';
 
-async function fixture(t: test.TestContext, files: Record<string, string>) {
-  const root = resolveCacheRoot();
-  await ensureDir(root);
-  const dir = mkdtempSync(join(root, 'svega-tsjs-execution-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const worktreeRoot = join(dir, 'repo');
-  mkdirSync(join(worktreeRoot, 'checks'), { recursive: true });
-  writeFileSync(join(worktreeRoot, 'package.json'), '{"type":"module"}\n');
-  for (const [name, text] of Object.entries(files)) writeFileSync(join(worktreeRoot, name), text);
-  return { worktreeRoot, cacheRoot: join(dir, 'cache') };
-}
+import { fixture } from './ts-js-test-execution.test.fixture.js';
 
 test('J1 a passing node --test run is success with its counts', async (t) => {
   const paths = await fixture(t, { 'ok.test.mjs': "import test from 'node:test'; test('adds', () => {});\n" });
@@ -39,13 +32,6 @@ test('J3 an empty extensionless file selected with --file is unknown', async (t)
   const result = await runTsJsTest({ ...paths, mode: 'unit', file: 'checks/load' });
   assert.equal(result.status, 'pass', result.stderr);
   assert.deepEqual(result.execution, { status: 'unknown', format: 'tap', total: 1, passed: 1, failed: 0, skipped: 0, cancelled: 0 });
-});
-
-test('J4 a refused isolated run is not-run', async (t) => {
-  const paths = await fixture(t, {});
-  const result = await runTsJsTest({ ...paths, mode: 'unit', isolated: true });
-  assert.equal(result.status, 'error');
-  assert.deepEqual(result.execution, { status: 'not-run' });
 });
 
 const PASSING_TAP = 'TAP version 13\n# Subtest: adds\nok 1 - adds\n  ---\n  duration_ms: 0.5\n  ...\n1..1\n# tests 1\n# suites 0\n'

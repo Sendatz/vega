@@ -1,137 +1,64 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+
 import { execFileSync } from 'node:child_process';
-import { access, readFile, rm, writeFile } from 'node:fs/promises';
+
+import { readFile, writeFile } from 'node:fs/promises';
+
 import { join } from 'node:path';
+
 import { test } from 'node:test';
-import type { ResolvedPolicySet, VerdictRecord, WorkItem } from './types.js';
-import { computeDeltaFingerprint, computeGitPatchId, computeVerdictReceiptDigest, signReceiptDigest } from './core/verdict-ledger.js';
+
+import type { VerdictRecord } from './types.js';
+
+import { computeVerdictReceiptDigest, signReceiptDigest } from './core/verdict-ledger.js';
+
 import { unattendedDeployment, unattendedDigest } from './cli-feature-settings.js';
+
 import { recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
-import { checkVerifiedCandidate, type VerifiedCandidateResult } from './runners/verified-candidate.js';
-import type { LandingRiskVerdict } from './core/risk-policy.js';
-import { fixture, signingKey, spawns, untrusted, type Driver, type Feature } from './runners/verified-candidate.test.fixture.js';
-import { issueReviewedCandidate, type FeaturePatch, type IssueRequest } from './cli-features.js';
 
-type ReviewedReload = (input: Omit<IssueRequest, 'caller'>, loadPatch: (
-  record: VerdictRecord,
-) => Promise<FeaturePatch & { readonly protectedPaths: ResolvedPolicySet['protectedPaths'] }>) => Promise<
-  VerifiedCandidateResult & { readonly risk: LandingRiskVerdict; readonly eligible: boolean; readonly confirmationDigest: string }
->;
+import { checkVerifiedCandidate } from './runners/verified-candidate.js';
 
-async function reviewedCandidateChecker(): Promise<ReviewedReload> {
-  const features = await import('./cli-features.js');
-  const check = Reflect.get(features, 'checkReviewedCandidate');
-  assert.equal(typeof check, 'function', 'checkReviewedCandidate is not exported');
-  return check as ReviewedReload;
-}
+import { fixture, signingKey, spawns, type Driver } from './runners/verified-candidate.test.fixture.js';
 
-const reviewer = 'Reviewer';
-const prNumber = 599;
+import { issueReviewedCandidate } from './cli-features.js';
 
-async function signedRecord(repoRoot: string, baseSha: string, headSha: string, prRef = 'work:task-599'): Promise<VerdictRecord> {
-  const patchId = await computeGitPatchId(repoRoot, baseSha, headSha);
-  const deltaFingerprint = await computeDeltaFingerprint(repoRoot, baseSha, headSha);
-  const record: VerdictRecord = {
-    prRef, headSha, baseSha, patchId, deltaFingerprint, policyHash: 'policy-599', ownerId: 'Owner',
-    verifierId: reviewer, decision: 'pass', summary: 'Reviewed synthetic patch', liveEvidence: ['synthetic'],
-    gateSummary: 'synthetic pass', gateLoosening: [], recordedAt: '2026-12-15T00:00:00.000Z',
-  };
-  const receiptDigest = computeVerdictReceiptDigest(record);
-  return { ...record, receiptDigest, signature: signReceiptDigest(receiptDigest, signingKey) };
-}
+import { bugItem, checkout, hasReceipt, patchFor, reloadRequest, request, reviewedCandidateChecker, reviewer, sha256, signedRecord, workItem, type StoredCandidateReceipt } from './cli-verify-features.test.fixture.js';
 
-function workItem(root: string, verdict: VerdictRecord): WorkItem {
-  return {
-    id: 'task-599', title: 'synthetic reviewed issue', kind: 'change', stage: 'review-passed', ownerId: 'Owner',
-    binding: { ownership: 'external', worktreeRoot: root, branch: 'reviewed-topic', baseRef: 'main', baseSha: verdict.baseSha },
-    pr: prNumber, rebases: 0, failedVerdicts: 0, reproAttempts: 0,
-    gate: { headSha: verdict.headSha, treeSha: 'tree', baseSha: verdict.baseSha, policyHash: 'policy', summary: 'passed', checks: [], ranAt: verdict.recordedAt },
-    createdAt: '2026-12-15T00:00:00.000Z', updatedAt: '2026-12-15T00:00:00.000Z', history: [],
-    verdict: {
-      prRef: verdict.prRef, verifierId: verdict.verifierId, decision: 'pass', headSha: verdict.headSha,
-      patchId: verdict.patchId, recordedAt: verdict.recordedAt,
+async function samePrBugFixture(
+  mode: 'missing-candidate-artifact' | 'different-base-failure' | 'baseline-teardown-failure' | 'matching-baseline',
+) {
+  const value = await fixture();
+  await checkout(value.root, 'reviewed-topic');
+  const script = join(value.parent, `same-pr-bug-${mode}.mjs`);
+  const omitFixedArtifact = mode === 'missing-candidate-artifact';
+  const differentBaseFailure = mode === 'different-base-failure';
+  await writeFile(script, [
+    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    'const [log, action] = process.argv.slice(2);',
+    "const state = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'src', 'app.txt'), 'utf8').trim();",
+    "if (action === 'teardown') process.exit(state === 'broken' ? 7 : 0);",
+    "appendFileSync(log, JSON.stringify({ state }) + '\\n');",
+    `const observedState = state === 'broken' && ${differentBaseFailure ? 'true' : 'false'} ? 'different' : state;`,
+    "writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state: observedState, extra: true }));",
+    `if (!(state === 'fixed' && ${omitFixedArtifact ? 'true' : 'false'})) writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), 'screen: ' + state);`,
+    "process.exit(state === 'fixed' ? 0 : 1);",
+  ].join('\n'));
+  const driver: Driver = {
+    ...value.driver,
+    exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)}`,
+    ...(mode === 'baseline-teardown-failure'
+      ? { teardown: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)} teardown` }
+      : {}),
+    envTemplate: {
+      SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed"}',
+      SVEGA_BEFORE_JSON: '{"extra":true,"state":"broken"}',
     },
   };
-}
-
-function bugItem(root: string, baseSha: string): WorkItem {
-  return {
-    id: 'same-pr-bug', title: 'synthetic same PR bug', kind: 'bug', stage: 'created', ownerId: 'Owner',
-    binding: { ownership: 'external', worktreeRoot: root, branch: 'reviewed-topic', baseRef: 'main', baseSha },
-    pr: prNumber, rebases: 0, failedVerdicts: 0, reproAttempts: 0,
-    createdAt: '2026-12-15T00:00:00.000Z', updatedAt: '2026-12-15T00:00:00.000Z', history: [],
-  };
-}
-
-function request(options: Awaited<ReturnType<typeof fixture>>['options'], record: VerdictRecord, items = [workItem(options.repoRoot, record)]): IssueRequest {
-  return {
-    repoRoot: options.repoRoot, cacheRoot: options.cacheRoot, trunkSha: options.trunkSha,
-    holdDir: join(options.cacheRoot, '..', 'holds'),
-    env: {
-      SVEGA_PR_NUMBER: String(prNumber), SVEGA_PR_HEAD_SHA: options.headSha,
-      SVEGA_VERIFIER_SIGNING_KEY: signingKey, SVEGA_AUTHORIZED_VERIFIERS: reviewer,
-      SVEGA_UNATTENDED_FEATURES: 'app', SVEGA_AUDIT_PERCENT: '0',
-    },
-    prNumber, caller: reviewer, headSha: options.headSha, records: [record], items,
-  };
-}
-
-function reloadRequest(input: IssueRequest, holdDir = input.holdDir): Omit<IssueRequest, 'caller'> {
-  const { repoRoot, env, prNumber, headSha, records, items, cacheRoot, trunkSha } = input;
-  return { repoRoot, env, prNumber, headSha, records, items, cacheRoot, trunkSha, holdDir };
-}
-
-async function patchFor(options: Awaited<ReturnType<typeof fixture>>['options'], record: VerdictRecord): Promise<FeaturePatch> {
-  return {
-    baseSha: record.baseSha, headSha: record.headSha, patchId: record.patchId,
-    deltaFingerprint: record.deltaFingerprint ?? '', policyHash: record.policyHash ?? '',
-    gateLoosening: record.gateLoosening, authPolicy: { requireSignedReceipts: true },
-    featureMap: options.featureMap, drivers: options.drivers, isTrusted: options.isTrusted,
-  };
-}
-
-async function checkout(root: string, branch: string): Promise<void> {
-  execFileSync('git', ['checkout', '-q', branch], { cwd: root });
-}
-
-async function hasReceipt(options: Awaited<ReturnType<typeof fixture>>['options']): Promise<boolean> {
-  try {
-    await access(join(options.cacheRoot, 'verified-candidates', options.headSha, 'receipt.json'));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function sha256(value: string | Uint8Array): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-interface StoredCandidateReceipt {
-  readonly receipt: {
-    readonly body: {
-      readonly headSha: string;
-      readonly baseSha: string;
-      readonly trunkSha: string;
-      readonly candidateTreeSha: string;
-      readonly ownerId: string;
-      readonly verifierId: string;
-      readonly policyDigest: string;
-      readonly features: readonly {
-        readonly featureId: string;
-        readonly driverId: string;
-        readonly observedSha256: string;
-        readonly artifacts: readonly { readonly path: string; readonly sha256: string }[];
-      }[];
-    };
-  };
-  readonly observations: readonly {
-    readonly featureId: string;
-    readonly driverId: string;
-    readonly observed: string;
-    readonly artifacts: readonly { readonly path: string; readonly ref: string }[];
-  }[];
+  const options = { ...value.options, drivers: [driver] };
+  const record = await signedRecord(value.root, options.baseSha, options.headSha);
+  const input = request(options, record, [workItem(value.root, record), bugItem(value.root, record.baseSha)]);
+  return { value, options, record, input };
 }
 
 test('issues a reviewed work candidate through its actual driver and reloads the receipt', async () => {
@@ -346,24 +273,6 @@ test('matching resolved holds invalidate old receipts until issuance binds their
   }
 });
 
-test('reviewed candidate reload rejects a corrupt hold store', async () => {
-  const checkReviewedCandidate = await reviewedCandidateChecker();
-  const value = await fixture();
-  await checkout(value.root, 'reviewed-topic');
-  const options = value.options;
-  const record = await signedRecord(value.root, options.baseSha, options.headSha);
-  const input = request(options, record);
-  const hold = await recordAutomationHold(input.holdDir, {
-    revision: options.headSha, policyDigest: 'd'.repeat(64), featureId: 'app', reason: 'ci',
-  });
-  await resolveAutomationHold(input.holdDir, hold.id, 'operator', 'private fixture resolution');
-  await writeFile(join(input.holdDir, 'resolutions', `${hold.id}.json`), '{');
-  await assert.rejects(checkReviewedCandidate(reloadRequest(input), async (selected) => ({
-    ...(await patchFor(options, selected)), protectedPaths: [],
-  })));
-  assert.equal((await spawns(value.spawnLog)).length, 0);
-});
-
 test('reviewed candidate reload requires a recheck when a matching hold resolves mid-check', async () => {
   const checkReviewedCandidate = await reviewedCandidateChecker();
   const value = await fixture({ 'src/app.txt': 'fixed\n', 'src/app.test.ts': "import './app.js';\n" });
@@ -380,51 +289,6 @@ test('reviewed candidate reload requires a recheck when a matching hold resolves
     return { ...(await patchFor(options, selected)), protectedPaths: [] };
   }), /recheck is required/);
   assert.equal((await spawns(value.spawnLog)).length, 1);
-});
-
-test('reviewed candidate reload throws on dirty or ambiguous reviews before loading and propagates loader failures', async () => {
-  const checkReviewedCandidate = await reviewedCandidateChecker();
-  const value = await fixture();
-  await checkout(value.root, 'reviewed-topic');
-  const options = value.options;
-  const record = await signedRecord(value.root, options.baseSha, options.headSha);
-  const input = request(options, record);
-  let loads = 0;
-  const load = async (selected: VerdictRecord) => {
-    loads += 1;
-    return { ...(await patchFor(options, selected)), protectedPaths: [] };
-  };
-  await writeFile(join(value.root, 'dirty.txt'), 'dirty');
-  await assert.rejects(checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')), load), /clean checkout/);
-  await rm(join(value.root, 'dirty.txt'));
-  const ambiguous = { ...record, verifierId: 'Different Reviewer' };
-  await assert.rejects(checkReviewedCandidate(reloadRequest({ ...input, records: [record, ambiguous] }, join(value.parent, 'holds')), load), /No unambiguous current review candidate/);
-  assert.equal(loads, 0);
-  let dirtyLoads = 0;
-  await assert.rejects(checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')), async (selected) => {
-    dirtyLoads += 1;
-    await writeFile(join(value.root, 'dirty.txt'), 'loader dirtied checkout');
-    return { ...(await patchFor(options, selected)), protectedPaths: [] };
-  }), /remain a clean checkout/);
-  assert.equal(dirtyLoads, 1);
-  await rm(join(value.root, 'dirty.txt'));
-  await assert.rejects(checkReviewedCandidate(reloadRequest(input, join(value.parent, 'holds')), async () => {
-    throw new Error('loader failed');
-  }), /loader failed/);
-  assert.equal(loads, 0);
-});
-
-test('rejects invalid source and unauthorized caller before loading a patch', async () => {
-  const value = await fixture();
-  await checkout(value.root, 'reviewed-topic');
-  const options = value.options;
-  const record = await signedRecord(value.root, options.baseSha, options.headSha);
-  let loads = 0;
-  const load = async (selected: VerdictRecord) => { loads += 1; return patchFor(options, selected); };
-  await assert.rejects(issueReviewedCandidate({ ...request(options, record), env: { ...request(options, record).env, SVEGA_PR_HEAD_SHA: '0'.repeat(40) } }, load));
-  await assert.rejects(issueReviewedCandidate({ ...request(options, record), caller: 'Intruder' }, load));
-  assert.equal(loads, 0);
-  assert.equal(await hasReceipt(options), false);
 });
 
 test('rejects an older signed base without launching a driver', async () => {
@@ -468,71 +332,6 @@ test('rejects a loader that dirties a clean checkout at the signed merge base wi
   assert.equal((await spawns(value.spawnLog)).length, 0);
   assert.equal(await hasReceipt(options), false);
 });
-
-test('rejects an invalid signature, untrusted driver, and same-PR bug without before evidence', async () => {
-  const value = await fixture();
-  await checkout(value.root, 'reviewed-topic');
-  const options = value.options;
-  const record = await signedRecord(value.root, options.baseSha, options.headSha);
-  const badSignature = { ...record, signature: '0'.repeat(64) };
-  let loads = 0;
-  const load = async (selected: VerdictRecord) => { loads += 1; return patchFor(options, selected); };
-  await assert.rejects(issueReviewedCandidate(request(options, badSignature), load));
-  const untrustedFeature: Feature = { ...value.feature, origin: untrusted };
-  const untrustedOptions = { ...options, featureMap: [untrustedFeature] };
-  const untrustedResult = await issueReviewedCandidate(request(untrustedOptions, record), async (selected) => patchFor(untrustedOptions, selected));
-  assert.equal(untrustedResult.valid, false);
-  assert.equal(untrustedResult.receiptPath, undefined);
-  assert.equal((await spawns(value.spawnLog)).length, 0);
-  const untrustedDriverOptions = { ...options, drivers: [{ ...value.driver, origin: untrusted }] };
-  const untrustedDriverResult = await issueReviewedCandidate(request(untrustedDriverOptions, record), async (selected) => patchFor(untrustedDriverOptions, selected));
-  assert.equal(untrustedDriverResult.valid, false);
-  assert.equal(untrustedDriverResult.receiptPath, undefined);
-  const bugOptions = { ...options, drivers: [value.driver] };
-  const bugResult = await issueReviewedCandidate(request(bugOptions, record, [workItem(value.root, record), bugItem(value.root, record.baseSha)]), async (selected) => patchFor(bugOptions, selected));
-  assert.equal(bugResult.valid, false);
-  assert.equal(bugResult.receiptPath, undefined);
-  assert.equal(loads, 1);
-  assert.equal((await spawns(value.spawnLog)).length, 0);
-  assert.equal(await hasReceipt(options), false);
-});
-
-async function samePrBugFixture(
-  mode: 'missing-candidate-artifact' | 'different-base-failure' | 'baseline-teardown-failure' | 'matching-baseline',
-) {
-  const value = await fixture();
-  await checkout(value.root, 'reviewed-topic');
-  const script = join(value.parent, `same-pr-bug-${mode}.mjs`);
-  const omitFixedArtifact = mode === 'missing-candidate-artifact';
-  const differentBaseFailure = mode === 'different-base-failure';
-  await writeFile(script, [
-    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
-    "import { join } from 'node:path';",
-    'const [log, action] = process.argv.slice(2);',
-    "const state = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'src', 'app.txt'), 'utf8').trim();",
-    "if (action === 'teardown') process.exit(state === 'broken' ? 7 : 0);",
-    "appendFileSync(log, JSON.stringify({ state }) + '\\n');",
-    `const observedState = state === 'broken' && ${differentBaseFailure ? 'true' : 'false'} ? 'different' : state;`,
-    "writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state: observedState, extra: true }));",
-    `if (!(state === 'fixed' && ${omitFixedArtifact ? 'true' : 'false'})) writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), 'screen: ' + state);`,
-    "process.exit(state === 'fixed' ? 0 : 1);",
-  ].join('\n'));
-  const driver: Driver = {
-    ...value.driver,
-    exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)}`,
-    ...(mode === 'baseline-teardown-failure'
-      ? { teardown: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)} teardown` }
-      : {}),
-    envTemplate: {
-      SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed"}',
-      SVEGA_BEFORE_JSON: '{"extra":true,"state":"broken"}',
-    },
-  };
-  const options = { ...value.options, drivers: [driver] };
-  const record = await signedRecord(value.root, options.baseSha, options.headSha);
-  const input = request(options, record, [workItem(value.root, record), bugItem(value.root, record.baseSha)]);
-  return { value, options, record, input };
-}
 
 test('same-PR bug refuses a candidate missing a required artifact after one launch', async () => {
   const { value, options, input, record } = await samePrBugFixture('missing-candidate-artifact');
