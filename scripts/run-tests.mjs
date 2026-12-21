@@ -17,49 +17,65 @@ const unsplitFiles = new Set([
   'dist/cli-landing-base.test.js',
   'dist/cli-landing-carry.test.js',
   'dist/runners/code-runners.test.js',
+  'dist/runners/test-evidence.test.js',
+  'dist/runners/node-reports.test.js',
+  'dist/runners/fold-spec-loads.test.js',
 ]);
 
 const seedWeightsMs = {
-  'dist/phase5-mutants.test.js': 21000,
-  'dist/cli.test.js': 15000,
-  'dist/cli-mission-schedule.test.js': 10500,
-  'dist/work-cli.test.js': 6500,
-  'dist/runners/autonomous-loop.test.js': 6300,
-  'dist/runners/feature-driver-lifetime.test.js': 5100,
-  'dist/cli-economics.test.js': 5000,
-  'dist/inverted-pyramid.test.js': 5000,
-  'dist/core/doctor-runtime.test.js': 4900,
-  'dist/adapters/adapters.test.js': 4800,
-  'dist/runners/code-runners.test.js': 4800,
-  'dist/runners/mission-scope.test.js': 4800,
-  'dist/cli-policy-legacy.test.js': 4600,
-  'dist/runners/feature-driver-authorization.test.js': 4400,
-  'dist/core/git-worktrees.test.js': 4200,
-  'dist/cli-landing-base.test.js': 3800,
-  'dist/cli-risk-landing.test.js': 3800,
-  'dist/cli-task-missing-trunk.test.js': 3800,
-  'dist/runners/candidate-checkout.test.js': 3700,
-  'dist/runners/candidate.test.js': 3700,
-  'dist/runners/feature-step.test.js': 3600,
-  'dist/runners/generic-entry-evidence.test.js': 3500,
-  'dist/cli-verify-features.test.js': 3500,
-  'dist/cli-next-required-ci.test.js': 3400,
-  'dist/runners/local-commit.test.js': 3100,
-  'dist/cli-scope-trigger.test.js': 2900,
-  'dist/self-gate.test.js': 2900,
-  'dist/cli-landing-carry.test.js': 2500,
-  'dist/cli-mission-native.test.js': 2500,
-  'dist/cli-test-gate-ref.test.js': 2500,
-  'dist/cli-plan-next.test.js': 2500,
-  'dist/cli-gate-admission.test.js': 2400,
-  'dist/runners/post-merge-recheck.test.js': 2400,
-  'dist/cli-admission-parity.test.js': 2200,
-  'dist/cli-repeat-review.test.js': 2200,
-  'dist/cli-review-observe.test.js': 2100,
-  'dist/cli-policy-uncomment.test.js': 2000,
-  'dist/cli-task-observation-pool.test.js': 2000,
-  'dist/cli-admission-freshness.test.js': 2000,
-  'dist/ci-approval-consumer.test.js': 1500,
+  'dist/phase5-mutants.test.js': 20000,
+  'dist/runners/test-evidence.test.js': 10100,
+  'dist/runners/feature-driver-lifetime.test.js': 4950,
+  'dist/cli.test.js': 4500,
+  'dist/runners/feature-step.test.js': 3450,
+  'dist/runners/node-reports.test.js': 2850,
+  'dist/runners/feature-driver-authorization.test.js': 2800,
+  'dist/cli-economics.test.js': 2650,
+  'dist/runners/generic-entry-evidence.test.js': 2600,
+  'dist/runners/fold-spec-loads.test.js': 2000,
+  'dist/runners/code-runners.test.js': 1900,
+  'dist/run-tests.test.js': 1900,
+  'dist/self-gate.test.js': 1650,
+  'dist/core/doctor-runtime.test.js': 1620,
+  'dist/core/repro-node-mode.test.js': 1500,
+  'dist/replay-location.test.js': 1440,
+  'dist/inverted-pyramid.test.js': 1420,
+  'dist/cli-mission-schedule.test.js': 1410,
+  'dist/adapters/adapters.test.js': 1400,
+  'dist/ci-approval-gate.test.js': 1300,
+  'dist/runners/feature-driver-observations.test.js': 1240,
+  'dist/runners/feature-driver-service.test.js': 1230,
+  'dist/runners/feature-driver-baseline-proof.test.js': 1180,
+  'dist/cli-verify-features.test.js': 1090,
+  'dist/ci-approval-consumer.test.js': 1000,
+  'dist/check-tests.test.js': 950,
+  'dist/runners/local-commit.test.js': 940,
+  'dist/capability-contract.test.js': 930,
+  'dist/runners/test-budget-node.test.js': 920,
+  'dist/runners/autonomous-loop.test.js': 910,
+  'dist/runners/formal-concurrency.test.js': 900,
+  'dist/runners/feature-driver-scope.test.js': 880,
+  'dist/runners/repro-tap-targets.test.js': 830,
+  'dist/runners/feature-service.test.js': 790,
+  'dist/runners/post-merge-recheck.test.js': 770,
+  'dist/ci-approval-required-workflow.test.js': 750,
+  'dist/runners/possible-split-loads.test.js': 720,
+  'dist/cli-mission-native.test.js': 690,
+  'dist/runners/verified-candidate-before.test.js': 690,
+  'dist/runners/feature-driver-isolation.test.js': 660,
+  'dist/cli-gate-admission.test.js': 650,
+  'dist/runners/repro-spec-targets.test.js': 630,
+  'dist/runners/test-budget-candidate.test.js': 580,
+  'dist/runners/candidate-checkout.test.js': 550,
+  'dist/runners/candidate.test.js': 540,
+  'dist/runners/feature-driver-artifacts.test.js': 530,
+  'dist/work-cli.test.js': 530,
+  'dist/runners/direct-node-launch.test.js': 520,
+  'dist/runners/repro-execution-pure.test.js': 510,
+  'dist/cli-admission-parity.test.js': 500,
+  'dist/cli-admission-freshness.test.js': 490,
+  'dist/cli-risk-landing.test.js': 450,
+  'dist/cli-test-gate-claim.test.js': 410,
 };
 
 function resolveTimingsCachePath() {
@@ -117,9 +133,9 @@ function estimateWeightMs(file, cached) {
   if (typeof seedWeightsMs[file] === 'number') return seedWeightsMs[file];
   try {
     const bytes = statSync(file).size;
-    return Math.max(80, Math.min(2500, Math.round(bytes / 12)));
+    return Math.max(15, Math.min(600, Math.round(bytes / 80)));
   } catch {
-    return 250;
+    return 40;
   }
 }
 
@@ -149,36 +165,46 @@ function countShardeableTopLevelTests(file) {
   return 1;
 }
 
-function buildBalancedWorkerShards(files, workerCount, cached, isolatePhase5Wave = false) {
-  const totalBins = Math.max(1, Math.min(workerCount, files.length));
-  const dedicatedCpuShards = [];
-  const poolFiles = [];
-  for (const file of files) {
-    if (file === phase5File && totalBins >= 4 && countTopLevelTestsRaw(file) === 7) {
-      dedicatedCpuShards.push({
-        files: [phase5File],
-        shardSpec: { [phase5File]: [7, [6]] },
-        isPhase5PackShard: true,
-      });
-      poolFiles.push({ file: phase5File, fixedSpec: [7, [0, 1, 2, 3, 4, 5]], weight: 3200 });
-    } else {
-      poolFiles.push({ file, fixedSpec: undefined, weight: estimateWeightMs(file, cached) });
+function splitPhase5Items(file, totalWeight) {
+  try {
+    const source = readFileSync(file, 'utf8');
+    if (hasLifecycleOrSuiteImports(source)) return undefined;
+    const matches = [...source.matchAll(/^\s*test\s*\(\s*(?:(['"`])((?:\\.|(?!\1).)*)\1)?/gm)];
+    const n = matches.length;
+    if (n < 2) return undefined;
+    let packIdx = matches.findIndex((m) => (m[2] ?? '').includes('npm pack'));
+    if (packIdx < 0) packIdx = n - 1;
+    const otherIndices = [];
+    for (let idx = 0; idx < n; idx++) {
+      if (idx !== packIdx) otherIndices.push(idx);
     }
+    const packWeight = Math.max(14000, Math.round(totalWeight * 0.88));
+    const restWeight = Math.max(1800, totalWeight - packWeight);
+    return [
+      { file, weight: packWeight, spec: [n, [packIdx]] },
+      { file, weight: restWeight, spec: [n, otherIndices] },
+    ];
+  } catch {
+    return undefined;
   }
-  const binCount = isolatePhase5Wave
-    ? totalBins
-    : Math.max(1, totalBins - dedicatedCpuShards.length);
+}
+
+function buildBalancedWorkerShards(files, workerCount, cached) {
+  const workerCap = Math.max(1, workerCount);
   const items = [];
-  for (const entry of poolFiles) {
-    const { file, fixedSpec, weight } = entry;
-    if (fixedSpec !== undefined) {
-      items.push({ file, weight, spec: fixedSpec });
-      continue;
+  for (const file of files) {
+    const weight = estimateWeightMs(file, cached);
+    if (file === phase5File && workerCap >= 2) {
+      const split = splitPhase5Items(file, weight);
+      if (split !== undefined) {
+        items.push(...split);
+        continue;
+      }
     }
     let parts = 1;
-    if (binCount >= 8 && weight >= 10000) {
-      const cap = file === 'dist/cli.test.js' || file === 'dist/cli-mission-schedule.test.js' ? 4 : 2;
-      const maxParts = Math.min(countShardeableTopLevelTests(file), cap);
+    if (workerCap >= 8 && weight >= 4000) {
+      const cap = file === 'dist/cli.test.js' ? 4 : 2;
+      const maxParts = Math.min(countShardeableTopLevelTests(file), cap, workerCap);
       if (maxParts > 1) parts = maxParts;
     }
     if (parts > 1) {
@@ -190,6 +216,7 @@ function buildBalancedWorkerShards(files, workerCount, cached, isolatePhase5Wave
       items.push({ file, weight, spec: undefined });
     }
   }
+  const binCount = Math.max(1, Math.min(workerCap, items.length));
   items.sort((a, b) => b.weight - a.weight || a.file.localeCompare(b.file));
   const bins = Array.from({ length: binCount }, () => ({ load: 0, files: [], fileSet: new Set(), shardSpec: {} }));
   for (const item of items) {
@@ -207,10 +234,7 @@ function buildBalancedWorkerShards(files, workerCount, cached, isolatePhase5Wave
     }
   }
   bins.sort((a, b) => b.load - a.load);
-  return [
-    ...dedicatedCpuShards,
-    ...bins.filter((b) => b.files.length > 0).map((b) => ({ files: b.files, shardSpec: b.shardSpec })),
-  ];
+  return bins.filter((b) => b.files.length > 0).map((b) => ({ files: b.files, shardSpec: b.shardSpec }));
 }
 
 function gitChangedFiles(explicitBase) {
@@ -867,20 +891,13 @@ const explicitWorkers = Number.isInteger(opts.workers) && opts.workers > 0
 const workerCount = explicitWorkers ?? defaultWorkers;
 
 const cachedTimings = loadCachedTimings();
-const wantIsolatePhase5 = explicitWorkers === undefined
-  && (hostCores < 8 || hostLoad > hostCores * 1.6)
-  && targetFiles.includes(phase5File)
-  && Math.min(workerCount, targetFiles.length) >= 4
-  && countTopLevelTestsRaw(phase5File) === 7;
-const shards = buildBalancedWorkerShards(targetFiles, workerCount, cachedTimings, wantIsolatePhase5);
-const sleepShardCount = shards.filter((s) => s.isSleepShard === true).length;
-const isolatePhase5First = wantIsolatePhase5 && shards.some((s) => s.isPhase5PackShard === true);
+const shards = buildBalancedWorkerShards(targetFiles, workerCount, cachedTimings);
 const cpuBudget = explicitWorkers !== undefined
   ? workerCount
   : hostCores >= 8 && hostLoad > hostCores * 1.8
     ? Math.max(4, Math.floor(hostCores / 2))
     : Math.max(4, hostCores);
-const maxConcurrent = Math.min(cpuBudget + sleepShardCount, shards.length);
+const maxConcurrent = Math.min(cpuBudget, shards.length);
 const concurrency = maxConcurrent;
 const reporterPath = ensureWorkerReporterFile();
 const shardFilterPath = ensureShardFilterFile();
@@ -903,16 +920,7 @@ async function executeShardsWithPool(allShards, limit) {
   return out;
 }
 
-let results;
-if (isolatePhase5First) {
-  const firstWave = shards.filter((s) => s.isPhase5PackShard === true || s.isSleepShard === true);
-  const secondWave = shards.filter((s) => s.isPhase5PackShard !== true && s.isSleepShard !== true);
-  const firstResults = await executeShardsWithPool(firstWave, firstWave.length);
-  const secondResults = await executeShardsWithPool(secondWave, maxConcurrent);
-  results = [...firstResults, ...secondResults];
-} else {
-  results = await executeShardsWithPool(shards, maxConcurrent);
-}
+const results = await executeShardsWithPool(shards, maxConcurrent);
 
 if (isFullRun) {
   const afterInventory = await discoverInventory();
