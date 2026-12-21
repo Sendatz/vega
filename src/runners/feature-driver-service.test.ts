@@ -1,38 +1,14 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test, { after, before, describe, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { execGit } from '../core/git.js';
 import type { VerifyDriverSpec } from '../types.js';
 import { runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
+import { enterFeatureDriverGitEnv, leaveFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
+import { fastReadinessClock, featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 import type { ReadinessClock } from './feature-ready.js';
-import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
-
-const savedGitEnv = new Map<string, string | undefined>();
-function enterGitEnv(): void {
-  savedGitEnv.clear();
-  for (const name of Object.keys(process.env)) {
-    if (name.startsWith('GIT_')) {
-      savedGitEnv.set(name, process.env[name]);
-      delete process.env[name];
-    }
-  }
-  for (const [k, v] of [['GIT_CONFIG_GLOBAL', '/dev/null'], ['GIT_CONFIG_NOSYSTEM', '1'], ['GIT_ATTR_NOSYSTEM', '1']] as const) {
-    if (!savedGitEnv.has(k)) savedGitEnv.set(k, process.env[k]);
-    process.env[k] = v;
-  }
-}
-function leaveGitEnv(): void {
-  for (const name of Object.keys(process.env)) {
-    if (name.startsWith('GIT_') && !savedGitEnv.has(name)) delete process.env[name];
-  }
-  for (const [k, v] of savedGitEnv) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
-  }
-}
 
 type Service = Pick<VerifyDriverSpec, 'diagnose' | 'teardown' | 'timeoutMs'> & { readonly start: string };
 type Scenario = 'cli' | 'change' | 'baseline' | 'web' | 'unready';
@@ -60,10 +36,10 @@ const teardownPreload = [
   "let ready = false;",
   "while (!ready) {",
   "  try { const response = await fetch(`http://127.0.0.1:${process.env.SVEGA_PORT}/health`); await response.arrayBuffer(); ready = response.ok; } catch {}",
-  "  if (!ready) { if (!existsSync(process.env.SERVICE_PID)) process.exit(1); await delay(20); }",
+  "  if (!ready) { if (!existsSync(process.env.SERVICE_PID)) process.exit(1); await delay(5); }",
   "}",
   "await writeFile(`${process.env.SVEGA_TMP_DIR}/client.ready`, 'ready');",
-  "while (!existsSync(`${process.env.SVEGA_TMP_DIR}/client.request`)) await delay(20);",
+  "while (!existsSync(`${process.env.SVEGA_TMP_DIR}/client.request`)) await delay(5);",
 ].join(' ');
 const preloadOption = `--import=data:text/javascript,${encodeURIComponent(teardownPreload)}`;
 const failsOnceServed = `if [ -s "$SVEGA_TMP_DIR/service.pid" ] && [ -e ${clientReady} ]; then if [ -e ${served} ]; then sleep 5; fi; touch ${served}; fi; exit 1`;
@@ -83,17 +59,17 @@ function endsOnClose(command: string) {
   return {
     start: `ulimit -c 0; ${recordPid}; while [ ! -e "$SVEGA_TMP_DIR/closing" ]; do
       test -f "$SERVICE_PID" || exit 1
-      sleep 0.05
+      sleep 0.01
     done; ${command}`,
     diagnose: 'test -s "$SERVICE_PID"',
-    teardown: `touch "$SVEGA_TMP_DIR/closing"; until ${gone}; do sleep 0.05; done`,
+    teardown: `touch "$SVEGA_TMP_DIR/closing"; until ${gone}; do sleep 0.01; done`,
   };
 }
 
 function endsEarly(command: string) {
   return {
     start: `${recordPid}; ${command}`,
-    diagnose: `until [ -s "$SERVICE_PID" ] && ${gone}; do sleep 0.05; done`,
+    diagnose: `until [ -s "$SERVICE_PID" ] && ${gone}; do sleep 0.01; done`,
     teardown: 'true',
   };
 }
@@ -129,24 +105,18 @@ async function runOne(
   t: TestContext, scenario: Scenario, service: Service, clockFor?: (serviceDir: string) => ReadinessClock,
   waitForEarlyExit = false,
 ) {
-  const fixture = await featureDriverFixture(t);
-  const { repoRoot, baseSha } = fixture;
-  const pidFile = join(dirname(repoRoot), 'service.pid');
   const before = scenario === 'baseline';
   const web = scenario === 'web' || scenario === 'unready';
   const retry = scenario === 'change' || before;
-  let headSha = fixture.headSha;
-  let command = fixtureCommand(scenario === 'unready' ? 'web' : 'cli');
-  if (retry) {
-    await execGit(repoRoot, ['checkout', '--detach', baseSha]);
-    await writeFile(join(repoRoot, 'src', 'old', 'pay.ts'), 'export const retry = 5;\n');
-    await execGit(repoRoot, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qam', 'retry five times']);
-    headSha = (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim();
-    command = before ? `${exercise}; grep -q 'retry = 5' src/old/pay.ts || exit 1` : exercise;
-  }
+  const fixture = await featureDriverFixture(t, retry ? { retryTemplate: true } : undefined);
+  const { repoRoot, headSha } = fixture;
+  const pidFile = join(dirname(repoRoot), 'service.pid');
+  const command = retry
+    ? (before ? `${exercise}; grep -q 'retry = 5' src/old/pay.ts || exit 1` : exercise)
+    : fixtureCommand(scenario === 'unready' ? 'web' : 'cli');
   const driver: VerifyDriverSpec = {
     id: 'd', kind: web ? 'web' : retry ? 'custom' : 'api', timeoutMs: 10_000,
-    exercise: waitForEarlyExit ? `until [ -s "$SERVICE_PID" ] && ${gone}; do sleep 0.05; done; ${command}` : command,
+    exercise: waitForEarlyExit ? `until [ -s "$SERVICE_PID" ] && ${gone}; do sleep 0.01; done; ${command}` : command,
     envTemplate: { SERVICE_PID: pidFile, ...(before ? { SVEGA_BEFORE_JSON: '{"retry":3}' } : {}) },
     ...service,
   };
@@ -157,7 +127,7 @@ async function runOne(
     featureMap: [{ id: 'f', driverId: 'd', coveredFiles: ['src/old'], required: true, scenario: retry ? 'retries five times' : 'answer' }],
     drivers: [driver], authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
     expected: { f: retry ? '{"retry":5}' : '{"answer":"42"}' },
-    ...(clockFor === undefined ? {} : { readinessClock: clockFor(dirname(pidFile)) }),
+    readinessClock: clockFor === undefined ? fastReadinessClock : clockFor(dirname(pidFile)),
   }).finally(async () => { pid = await verifyShutdown(pidFile); });
   const [feature] = report.features;
   assert.equal(report.features.length, 1);
@@ -192,8 +162,8 @@ async function checkExit(
 }
 
 describe('feature driver service', { concurrency: 6 }, () => {
-before(enterGitEnv);
-after(leaveGitEnv);
+before(enterFeatureDriverGitEnv);
+after(leaveFeatureDriverGitEnv);
 
 test('failed teardown fails the feature and still reaps the service', async (t) => {
   const feature = await runOne(t, 'web', {
@@ -229,7 +199,7 @@ exit "$client_status"`;
   const teardown = `touch ${clientRequest}
 while [ ! -s ${clientExit} ]; do
   test -s "$SERVICE_PID" || exit 1
-  sleep 0.05
+  sleep 0.01
 done
 client_result=$(cat ${clientExit}) || exit 1
 case "$client_result" in

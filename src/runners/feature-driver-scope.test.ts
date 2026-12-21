@@ -5,26 +5,21 @@ import { basename, dirname, join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { execGit } from '../core/git.js';
 import { runFeatureDrivers } from './feature-driver.js';
-import {
-  enterFeatureDriverGitEnv,
-  leaveFeatureDriverGitEnv,
-} from './feature-driver-authorization.test.fixture.js';
+import { enterFeatureDriverGitEnv, leaveFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
-before(() => enterFeatureDriverGitEnv());
-after(() => leaveFeatureDriverGitEnv());
-
+before(enterFeatureDriverGitEnv);
+after(leaveFeatureDriverGitEnv);
 const paths = ['README.md', 'src/new/pay.ts', 'src/old/pay.ts'];
-const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
-
+const digest = (v: string): string => createHash('sha256').update(v).digest('hex');
 test('runs real CLI, API, and web-style drivers and records digests, artifacts, and uncovered paths', async (t) => {
-  const options = await featureDriverFixture(t);
-  const report = await runFeatureDrivers(options);
-  assert.equal(report.status, 'pass', JSON.stringify(report.features.map((feature) => feature.reasons)));
+  const o = await featureDriverFixture(t);
+  const report = await runFeatureDrivers(o);
+  assert.equal(report.status, 'pass', JSON.stringify(report.features.map((f) => f.reasons)));
   assert.deepEqual(report.changedPaths, paths);
   assert.deepEqual(report.uncoveredPaths, ['README.md']);
   assert.deepEqual(report.requiredFeatureIds, ['pay-web']);
-  assert.deepEqual(report.features.map((feature) => feature.featureId), ['pay-web', 'pay-api', 'pay-cli']);
+  assert.deepEqual(report.features.map((f) => f.featureId), ['pay-web', 'pay-api', 'pay-cli']);
 
   const [web, api, cli] = report.features;
   assert.ok(web?.workdir && api?.workdir && cli?.workdir);
@@ -58,18 +53,17 @@ test('runs real CLI, API, and web-style drivers and records digests, artifacts, 
   assert.deepEqual(cli.artifacts, [{ path: 'env.json', sha256: digest(env) }]);
 
   assert.ok(report.runDir);
-  assert.equal(dirname(report.runDir), options.cacheRoot);
+  assert.equal(dirname(report.runDir), o.cacheRoot);
   const dirs = [web.workdir, api.workdir, cli.workdir];
-  for (const dir of dirs) assert.equal(dirname(dir), report.runDir);
-  assert.deepEqual((await readdir(report.runDir)).sort(), dirs.map((dir) => basename(dir)).sort());
-  assert.equal(await execGit(options.repoRoot, ['status', '--porcelain']), '');
-  assert.equal((await execGit(options.repoRoot, ['rev-parse', 'HEAD'])).trim(), options.headSha);
+  for (const d of dirs) assert.equal(dirname(d), report.runDir);
+  assert.deepEqual((await readdir(report.runDir)).sort(), dirs.map((d) => basename(d)).sort());
+  assert.equal(await execGit(o.repoRoot, ['status', '--porcelain']), '');
+  assert.equal((await execGit(o.repoRoot, ['rev-parse', 'HEAD'])).trim(), o.headSha);
 });
-
 test('a web mismatch fails the report while the other mapped features still run', async (t) => {
-  const options = await featureDriverFixture(t);
+  const opts = await featureDriverFixture(t);
   const report = await runFeatureDrivers({
-    ...options, expected: { ...options.expected, 'pay-web': '{"status":"refunded","title":"Fixture Checkout"}' },
+    ...opts, expected: { ...opts.expected, 'pay-web': '{"status":"refunded","title":"Fixture Checkout"}' },
   });
   assert.equal(report.status, 'fail');
   assert.deepEqual(report.features.map(({ featureId, status }) => [featureId, status]), [
@@ -83,7 +77,6 @@ test('a web mismatch fails the report while the other mapped features still run'
   assert.deepEqual(web.reasons, ['Observed JSON does not match the expected value.']);
   assert.equal(web.steps.teardown?.exitCode, 0);
 });
-
 test('a README-only change remains uncovered and creates no run directory', async (t) => {
   const options = await featureDriverFixture(t);
   const { repoRoot, baseSha } = options;

@@ -2,16 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, describe, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { VerifyDriverSpec } from '../types.js';
 import { runFeatureDrivers } from './feature-driver.js';
+import { enterFeatureDriverGitEnv, leaveFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
-
-for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_NOSYSTEM = '1';
-process.env.GIT_ATTR_NOSYSTEM = '1';
 
 type Role = 'leader' | 'service' | 'child' | 'holder';
 
@@ -63,8 +59,6 @@ async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, role
       assert.equal(alive, role === 'holder', `unexpected liveness of ${role} ${pid}`);
     }
     assert.equal(seen.size, roles.length);
-    const state = pending.size === 0 ? 'gone' : 'alive';
-    t.diagnostic(`${Math.round(elapsed)}ms, ${roles.join('/')} ${[...seen].join('/')} ${state} at return, ${JSON.stringify(feature.reasons)}`);
     return feature;
   } finally {
     await Promise.all([...pending].map(async (role) => {
@@ -75,10 +69,13 @@ async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, role
         assert.ok(performance.now() < deadline, `${role} ${pid} survived cleanup`);
         await delay(10);
       }
-      t.diagnostic(`removed ${role} ${pid}`);
     }));
   }
 }
+
+describe('feature driver lifetime', { concurrency: 3 }, () => {
+before(enterFeatureDriverGitEnv);
+after(leaveFeatureDriverGitEnv);
 
 test('a hung exercise is bounded and its process group is killed', async (t) => {
   const feature = await runOne(t, {
@@ -152,4 +149,5 @@ test('a timely exit stays successful while another process holds the output', as
   assert.equal(feature.steps.exercise.timedOut, false);
   assert.equal(feature.status, 'pass', JSON.stringify(feature.reasons));
   assert.deepEqual(feature.observed, { answer: '42' });
+});
 });

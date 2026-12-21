@@ -8,13 +8,11 @@ import type { VerifyDriverSpec } from '../types.js';
 import {
   runFeatureBaseline, runFeatureDrivers, type FeatureDriverEvidence, type FeatureDriverReport,
 } from './feature-driver.js';
-import { fixtureCommand } from './feature-driver.test.fixture.js';
+import { enterFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
+import { fastTeardownCommand, fixtureCommand } from './feature-driver.test.fixture.js';
 import { baselineOf, failRetry, oracle, readRetry, retryOptions } from './feature-retry.test.fixture.js';
 
-for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_NOSYSTEM = '1';
-process.env.GIT_ATTR_NOSYSTEM = '1';
+enterFeatureDriverGitEnv();
 
 function assertSingle(report: FeatureDriverReport) {
   const [feature] = report.features;
@@ -64,7 +62,7 @@ test('the approved failure on base is a reproduction and the same scenario passe
 
 test('a healthy service with diagnostics, artifacts, and teardown still reproduces', async (t) => {
   const { report, evidence } = await baselineOf(t, {
-    start: fixtureCommand('serve'), diagnose: fixtureCommand('probe'), teardown: fixtureCommand('teardown'), evidenceGlob: ['observed.json'],
+    start: fixtureCommand('serve'), diagnose: fixtureCommand('probe'), teardown: fastTeardownCommand, evidenceGlob: ['observed.json'],
   });
   assertSingle(report);
   assert.equal(evidence?.reproduced, true, JSON.stringify(evidence?.reasons));
