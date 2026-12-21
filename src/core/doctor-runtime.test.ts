@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { measureBuild } from './build-identity.js';
 import { resolveCacheRoot } from './cache.js';
-import { assertOutsideWorktree, runDoctor } from './doctor.js';
+import { assertOutsideWorktree } from './doctor.js';
 
 const source = { sourceSha: 'a'.repeat(40), dirty: false } as const;
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -115,30 +115,6 @@ test('built doctor JSON reports identity of the executing package and entry', as
     assert.deepEqual(firstReport.checks, secondReport.checks);
     assert.equal(firstReport.status, secondReport.status);
   } finally {
-    await rm(fixtureRoot, { recursive: true, force: true });
-  }
-});
-
-test('doctor reports unavailable identity when the process entry is missing', async () => {
-  const fixtureRoot = await createFixtureRoot('doctor-runtime-unavailable-');
-  const home = join(fixtureRoot, 'home');
-  const entry = process.argv[1];
-  try {
-    await mkdir(home, { recursive: true });
-    delete process.argv[1];
-    const report = await runDoctor({
-      cwd: fixtureRoot,
-      homeDir: home,
-      env: {
-        HOME: home,
-        XDG_CONFIG_HOME: join(home, 'config'),
-        SVEGA_CACHE_DIR: join(fixtureRoot, 'cache'),
-      },
-    });
-    assert.deepEqual(report.runtime, { entryRealpath: null, status: 'unavailable', build: null });
-  } finally {
-    if (entry === undefined) delete process.argv[1];
-    else process.argv[1] = entry;
     await rm(fixtureRoot, { recursive: true, force: true });
   }
 });

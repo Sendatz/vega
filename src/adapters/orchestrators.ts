@@ -1,5 +1,5 @@
 import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OrchestratorKind } from '../types.js';
 import type { SkillStatus } from '../core/skill-ecosystem.js';
@@ -44,18 +44,71 @@ function isExecutable(path: string): boolean {
   }
 }
 
+const systemTempPrefixes: readonly string[] = (() => {
+  const out = new Set<string>();
+  for (const raw of [tmpdir(), '/tmp', '/private/tmp', '/var/folders']) {
+    const resolved = resolve(raw);
+    out.add(resolved);
+    try {
+      out.add(realpathSync(resolved));
+    } catch {}
+  }
+  return [...out];
+})();
+
+const immutableSystemPathDirs: ReadonlySet<string> = (() => {
+  const sepChar = process.platform === 'win32' ? ';' : delimiter;
+  const dirs = new Set<string>();
+  for (const entry of (process.env.PATH ?? '').split(sepChar)) {
+    if (!entry) continue;
+    const resolved = resolve(entry);
+    if (!systemTempPrefixes.some((prefix) => resolved === prefix || resolved.startsWith(prefix + sep))) {
+      dirs.add(resolved);
+    }
+  }
+  return dirs;
+})();
+
+const systemExecutableMemo = new Map<string, boolean>();
+
+function isSystemOrLiveExecutable(candidate: string, directory: string, nativePlatform: boolean): boolean {
+  if (!nativePlatform || !immutableSystemPathDirs.has(directory)) return isExecutable(candidate);
+  const cached = systemExecutableMemo.get(candidate);
+  if (cached !== undefined) return cached;
+  const ok = isExecutable(candidate);
+  systemExecutableMemo.set(candidate, ok);
+  return ok;
+}
+
 export function detectOrchestrators(options: OrchestratorDetectionOptions = {}): readonly OrchestratorStatus[] {
   const { env = process.env, platform = process.platform } = options;
+  const nativePlatform = platform === process.platform;
   const home = resolve(options.homeDir ?? (env.HOME || homedir()));
   const separator = platform === 'win32' ? ';' : delimiter;
-  const paths = (env.PATH ?? '').split(separator).filter(Boolean);
+  const seenDirs = new Set<string>();
+  const paths: { readonly raw: string; readonly resolved: string }[] = [];
+  for (const raw of (env.PATH ?? '').split(separator)) {
+    if (!raw) continue;
+    const resolved = resolve(raw);
+    if (seenDirs.has(resolved)) continue;
+    seenDirs.add(resolved);
+    paths.push({ raw, resolved });
+  }
   const extensions = platform === 'win32' ? (env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
   return ALL_ORCHESTRATORS.map((kind): OrchestratorStatus => {
     const program = programs[kind];
-    const candidates = kind === 'orca' && env.ORCA_CLI_COMMAND ? [resolve(env.ORCA_CLI_COMMAND)] : [];
-    candidates.push(...paths.flatMap((directory) => extensions.map((extension) => resolve(directory, program + extension))));
-    const cli = candidates.find(isExecutable);
-    if (cli !== undefined) return { kind, available: true, path: cli };
+    if (kind === 'orca' && env.ORCA_CLI_COMMAND) {
+      const explicit = resolve(env.ORCA_CLI_COMMAND);
+      if (isExecutable(explicit)) return { kind, available: true, path: explicit };
+    }
+    for (const dir of paths) {
+      for (const extension of extensions) {
+        const candidate = resolve(dir.raw, program + extension);
+        if (isSystemOrLiveExecutable(candidate, dir.resolved, nativePlatform)) {
+          return { kind, available: true, path: candidate };
+        }
+      }
+    }
     const appName = applications[kind];
     const app = platform === 'darwin' && appName !== undefined
       ? [join(home, 'Applications'), '/Applications'].map((directory) => join(directory, appName + '.app'))

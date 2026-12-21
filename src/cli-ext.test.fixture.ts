@@ -129,6 +129,6 @@ export function snapshotTree(dir: string): readonly string[] {
 export async function checkSource(t: TestContext, source: string, ...flags: string[]) {
   const { cwd, home } = fixture(t);
   writeFileSync(join(cwd, 'index.ts'), source);
-  writeFileSync(join(cwd, 'tsconfig.json'), '{}');
+  writeFileSync(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"lib":["es5"],"types":[]}}');
   return invoke('check', '--full', '--cwd', cwd, '--home', home, ...flags);
 }

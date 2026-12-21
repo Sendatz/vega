@@ -10,8 +10,6 @@ import { tmpdir } from 'node:os';
 
 import { join } from 'node:path';
 
-import { setTimeout as delay } from 'node:timers/promises';
-
 import type { TestContext } from 'node:test';
 
 import type { AgentRoutingConfig } from '../core/agent-router.js';
@@ -184,7 +182,7 @@ export function scheduledExecutor(ids: readonly string[], reject: ReadonlySet<st
       log.push(`start ${id}`);
       active.add(id);
       peak.value = Math.max(peak.value, active.size);
-      await delay(40);
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
       await writeFile(join(cwd, 'tracked.txt'), `${id}\n`);
       return { exitCode: 0, stdout: '', stderr: '' };
     }
