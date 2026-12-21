@@ -9157,7 +9157,15 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
       visited += 1;
       if (visited > 128) { aborted = true; return; }
       if (st.isDirectory()) {
-        if (stageZero.get(rel)?.mode === 0o160000) return;
+        if (stageZero.get(rel)?.mode === 0o160000) {
+          try {
+            if (readdirSync(full).length > 0) { aborted = true; return; }
+          } catch {
+            aborted = true;
+            return;
+          }
+          continue;
+        }
         walkDisk(full, rel, false);
         if (aborted) return;
       } else if (st.isFile() || st.isSymbolicLink()) {
@@ -9224,9 +9232,11 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
       const x = h === undefined ? 'A' : idx === undefined ? 'D' : sameItem(h, idx) ? '.' : 'M';
       const subPresent = lstatSync(join(canonicalRoot, relPath, '.git'), { throwIfNoEntry: false }) !== undefined;
       if (subPresent) return undefined;
-      const oidH = h !== undefined ? h.oid.toString('hex') : zeroOid;
-      const oidI = idx !== undefined ? idx.oid.toString('hex') : zeroOid;
-      trackedRecords.push(`1 ${x}. S... ${fmtMode(h?.mode)} ${fmtMode(idx?.mode)} 000000 ${oidH} ${oidI} ${relPath}\0`);
+      if (x !== '.') {
+        const oidH = h !== undefined ? h.oid.toString('hex') : zeroOid;
+        const oidI = idx !== undefined ? idx.oid.toString('hex') : zeroOid;
+        trackedRecords.push(`1 ${x}. S... ${fmtMode(h?.mode)} ${fmtMode(idx?.mode)} 000000 ${oidH} ${oidI} ${relPath}\0`);
+      }
       continue;
     }
     if (sameItem(h, idx) && sameItem(idx, d)) continue;

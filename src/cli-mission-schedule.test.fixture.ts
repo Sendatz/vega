@@ -6,17 +6,17 @@ import assert from 'node:assert/strict';
 
 import { execFileSync } from 'node:child_process';
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+
+import { stat } from 'node:fs/promises';
 
 import { tmpdir } from 'node:os';
 
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 
 import type { TestContext } from 'node:test';
 
-import type { AgentJobSpec } from './core/agent-router.js';
-
-import { ensureDir, resolveCacheRoot } from './core/cache.js';
+import type { AgentJobSpec, HarnessCommandSpec } from './core/agent-router.js';
 
 import { tryExecGitSyncInProcess } from './core/git.js';
 
@@ -143,30 +143,22 @@ function ensureSharedScheduleShims(): string {
 }
 
 export async function setup(t: TestContext) {
-  const cacheRoot = resolveCacheRoot();
-  await ensureDir(cacheRoot);
-  const root = realpathSync(mkdtempSync(join(cacheRoot, 'mission-schedule-')));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-mission-schedule-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
-  const bin = join(root, 'bin');
   const configDir = join(home, '.config', 'svega');
-  const log = join(root, 'reviews.log');
-  const builds = join(root, 'events.log');
-  for (const dir of [repo, bin, configDir]) mkdirSync(dir, { recursive: true });
+  for (const dir of [repo, configDir]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(configDir, 'agents.json'), JSON.stringify({
     version: 1,
     targets: [{ id: 'cheap', harness: 'claude' }, { id: 'strong', harness: 'codex' }],
     strategy: { kind: 'fixed', target: 'cheap' },
   }));
   const sharedBin = ensureSharedScheduleShims();
-  symlinkSync(join(sharedBin, 'claude'), join(bin, 'claude'));
-  symlinkSync(join(sharedBin, 'codex'), join(bin, 'codex'));
-  symlinkSync(join(sharedBin, 'gh'), join(bin, 'gh'));
   const env = {
-    PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter),
+    PATH: [sharedBin, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
     HOME: home, XDG_CONFIG_HOME: dirname(configDir), XDG_CACHE_HOME: join(home, '.cache'),
-    SVEGA_CACHE_DIR: join(root, 'cache'), TMPDIR: root, FIXTURE_LOG: log, FIXTURE_EVENTS: builds,
+    SVEGA_CACHE_DIR: join(root, 'cache'), TMPDIR: root,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   };
   const git = (...args: string[]) => {
@@ -176,11 +168,126 @@ export async function setup(t: TestContext) {
   };
   initCommittedGitRepo(repo, { 'keep.txt': 'keep\n' }, 'init');
 
+  const proof = missionTestBinary(root);
+  const eventLog: string[] = [];
+  const reviewLog: string[] = [];
+  const pairIds = new Set<string>();
+  const pairWaiters: (() => void)[] = [];
+
+  const scheduleCommandExecutor = async (spec: HarnessCommandSpec) => {
+    const cmdBase = basename(spec.command);
+    if (cmdBase === 'claude') {
+      const promptText = spec.stdin ?? '';
+      let task = '';
+      let id = '';
+      for (const rawLine of promptText.split(/\r?\n/)) {
+        if (task === '' && rawLine.startsWith('Task: ')) {
+          task = rawLine.slice('Task: '.length);
+        } else if (id === '' && rawLine.startsWith('Implement job ')) {
+          const rest = rawLine.slice('Implement job '.length);
+          const sp = rest.indexOf(' ');
+          id = sp === -1 ? rest : rest.slice(0, sp);
+        }
+      }
+      eventLog.push(`start ${id}`);
+      if (task.includes('PAIR')) {
+        pairIds.add(id);
+        if (pairIds.size >= 2) {
+          while (pairWaiters.length > 0) pairWaiters.shift()?.();
+        } else {
+          await new Promise<void>((resolve) => {
+            pairWaiters.push(resolve);
+          });
+        }
+      }
+      if (task.includes('WAIT')) {
+        for (let i = 0; i < 4; i++) {
+          await stat(spec.cwd);
+        }
+      }
+      for (const step of task.split(/[ \t\n]+/)) {
+        const eq = step.indexOf('=');
+        if (eq === -1) continue;
+        const action = step.slice(0, eq);
+        const value = step.slice(eq + 1);
+        if (action === 'write') {
+          const colon = value.indexOf(':');
+          const file = colon === -1 ? value : value.slice(0, colon);
+          const lines = colon === -1 ? 1 : Number(value.slice(colon + 1));
+          const target = join(spec.cwd, file);
+          if (file.includes('/')) mkdirSync(dirname(target), { recursive: true });
+          writeFileSync(target, 'changed\n'.repeat(lines));
+        } else if (action === 'binary') {
+          writeFileSync(join(spec.cwd, value), Buffer.from([0x00, 0x0a, 0x00, 0x0a]));
+        } else if (action === 'move') {
+          const colon = value.indexOf(':');
+          const src = value.slice(0, colon);
+          const dst = value.slice(colon + 1);
+          const dstFull = join(spec.cwd, dst);
+          if (dst.includes('/')) mkdirSync(dirname(dstFull), { recursive: true });
+          renameSync(join(spec.cwd, src), dstFull);
+        } else if (action === 'remove') {
+          rmSync(join(spec.cwd, value), { force: true });
+        }
+      }
+      eventLog.push(`end ${id}`);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    if (cmdBase === 'codex') {
+      const promptText = spec.stdin ?? '';
+      let id = '';
+      let reject = false;
+      for (const rawLine of promptText.split(/\r?\n/)) {
+        if (id === '' && rawLine.startsWith('Independently review job ')) {
+          const rest = rawLine.slice('Independently review job '.length);
+          const sp = rest.indexOf(' ');
+          id = sp === -1 ? rest : rest.slice(0, sp);
+        } else if (rawLine.startsWith('Task: ') && rawLine.includes('REJECT')) {
+          reject = true;
+        }
+      }
+      reviewLog.push(id);
+      return {
+        exitCode: 0,
+        stdout: reject
+          ? '{"verdict":"reject","summary":"Rejected","blockingReasons":["fixture rejection"]}'
+          : '{"verdict":"approve","summary":"Approved"}',
+        stderr: '',
+      };
+    }
+    if (spec.command === proof) {
+      const ok = statSync(join(spec.cwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
+      return {
+        exitCode: ok ? 0 : 1,
+        stdout: `${[
+          'TAP version 13',
+          '# Subtest: Built-in test ran',
+          `${ok ? 'ok' : 'not ok'} 1 - Built-in test ran`,
+          '  ---',
+          '  duration_ms: 0.1',
+          "  type: 'test'",
+          ...(ok ? [] : ["  code: 'ERR_ASSERTION'", "  error: 'ERR_ASSERTION'"]),
+          '  ...',
+          '1..1',
+          '# tests 1',
+          '# suites 0',
+          `# pass ${ok ? 1 : 0}`,
+          `# fail ${ok ? 0 : 1}`,
+          '# cancelled 0',
+          '# skipped 0',
+          '# todo 0',
+          '# duration_ms 1.0',
+        ].join('\n')}\n`,
+        stderr: '',
+      };
+    }
+    return { exitCode: 1, stdout: '', stderr: `unexpected command: ${spec.command}` };
+  };
+
   const run = async (...args: string[]) => runCliInProcess(
     [...args, '--cwd', repo, '--home', home],
-    { cwd: repo, env, timeoutMs: 110_000 },
+    { cwd: repo, env, timeoutMs: 110_000, commandExecutor: scheduleCommandExecutor },
   );
-  const proof = missionTestBinary(root);
   const manifest = join(root, 'jobs.json');
   const runJobs = async (jobs: readonly AgentJobSpec[], ...args: string[]) => {
     writeFileSync(manifest, JSON.stringify(jobs));
@@ -220,8 +327,8 @@ export async function setup(t: TestContext) {
     const { code, jobs: outcomes } = await runJobs(jobs, ...args);
     return { code, jobs: outcomes.map(({ jobId, verdict, blockingReasons }) => [jobId, verdict, blockingReasons]) };
   };
-  const reviews = () => readFileSync(log, 'utf8').trim().split('\n');
-  const events = () => existsSync(builds) ? readFileSync(builds, 'utf8').trim().split('\n') : [];
+  const reviews = () => reviewLog.slice();
+  const events = () => eventLog.slice();
   const dispatchWaves = () => {
     const waves: string[][] = [];
     let active = new Set<string>();

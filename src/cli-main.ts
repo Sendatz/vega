@@ -183,6 +183,9 @@ export interface CliIO {
   readonly env?: NodeJS.ProcessEnv;
   readonly remoteFetch?: typeof fetch;
   readonly workExecutor?: WorkExecutor;
+  readonly commandExecutor?: (
+    spec: HarnessCommandSpec & { readonly env?: NodeJS.ProcessEnv },
+  ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
 }
 
 const svegaRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -6335,7 +6338,7 @@ async function mission(args: Invocation, useCandidates = false): Promise<number>
     ? { svegaBin: process.execPath, svegaArgs: [fileURLToPath(new URL('./cli.js', import.meta.url))] }
     : { svegaBin: executable };
   const nativeEnvironment = { ...args.env, HOME: args.home, SVEGA_CACHE_DIR: cacheRoot };
-  const executor = commandExecutor(nativeEnvironment);
+  const executor = args.io.commandExecutor ?? commandExecutor(nativeEnvironment);
   if (action === 'gate' || action === 'finalize') {
     const runId = required(args.value('run-id') ?? first, 'Run ID');
     const jobId = required(args.value('job-id') ?? second, 'Job ID');
@@ -7103,7 +7106,7 @@ async function dispatch(args: Invocation, mode: 'route' | 'run' | 'batch'): Prom
   const report = await dispatchAgentJobs({
     repoRoot: repo.root, jobs, routing, routingOverrides, cacheRoot, keepBranches,
     baseRef: args.value('base') ?? 'HEAD', parallel: count === undefined ? args.flag('parallel') : integer(count, 'Concurrency', 1),
-    executor: commandExecutor(args.env), gateVerifier: gateVerifier(args, repo.root),
+    executor: args.io.commandExecutor ?? commandExecutor(args.env), gateVerifier: gateVerifier(args, repo.root),
   });
   args.print(report, [`Dispatch ${report.status}`, ...report.jobs.map(({ jobId, status, error }) =>
     `  ${jobId} ${status}${error === undefined ? '' : ` — ${error}`}`)].join('\n'));
