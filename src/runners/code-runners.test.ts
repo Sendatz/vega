@@ -1,77 +1,24 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from 'node:fs/promises';
+
 import { delimiter, dirname, join } from 'node:path';
+
 import { test, type TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { resolveCachePaths, resolveCacheRoot } from '../core/cache.js';
-import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
+
+import { resolveCacheRoot } from '../core/cache.js';
+
 import { mergePolicyPacks } from '../core/policy-pack.js';
+
 import { applyRatchet, buildBaselineSnapshot } from '../core/ratchet.js';
-import { defaultTrustStorePath, saveTrustStore } from '../core/trust.js';
-import type { FindingParserId, GateTool, StaticCheckOptions } from '../types.js';
+
+import type { FindingParserId, GateTool } from '../types.js';
+
 import { previewTestCommand, runGenericCustomChecks, runGenericTest } from './generic.js';
-import {
-  runGenericJsSyntaxCheck, runTsJsDepcruise, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest,
-  runTsJsTypecheck,
-} from './ts-js.js';
 
-async function fixture(context: TestContext): Promise<StaticCheckOptions> {
-  const directory = await mkdtemp(join(tmpdir(), 'svega-code-runners-'));
-  context.after(() => rm(directory, { recursive: true, force: true }));
-  const worktreeRoot = join(directory, 'target');
-  await mkdir(worktreeRoot);
-  return {
-    profile: {
-      stack: 'node-ts', worktreeRoot, worktreeId: 'fixture', projectName: 'fixture',
-      baseRef: 'HEAD', baseSha: 'base',
-      scope: { baseRef: 'HEAD', baseSha: 'base', changedFiles: [], changedLines: new Map() },
-      workspaceRoots: [], policyPreset: 'standard',
-    },
-    cachePaths: resolveCachePaths('node-ts', 'fixture', { SVEGA_CACHE_DIR: join(directory, 'cache') }),
-    svegaRoot: fileURLToPath(new URL('../..', import.meta.url)),
-  };
-}
+import { runTsJsDepcruise, runTsJsTest, runTsJsTypecheck } from './ts-js.js';
 
-async function put(root: string, file: string, contents: string, mode?: number): Promise<void> {
-  const path = join(root, file);
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, contents, mode === undefined ? {} : { mode });
-}
-
-test('parses TypeScript diagnostics with and without source locations', () => {
-  const root = process.cwd();
-  assert.deepEqual(parseTscOutput([
-    `${join(root, 'packages', 'web', 'source (legacy).ts')}(8,4): error TS2322: Type mismatch.`,
-    '  More detail.',
-    'error TS18003: No inputs were found.',
-  ].join('\r\n'), root), [
-    {
-      tool: 'tsc', ruleId: 'TS2322', file: 'packages/web/source (legacy).ts',
-      line: 8, column: 4, severity: 'error', message: 'Type mismatch.\n  More detail.',
-    },
-    {
-      tool: 'tsc', ruleId: 'TS18003', file: 'tsconfig.json',
-      line: 1, severity: 'error', message: 'No inputs were found.',
-    },
-  ]);
-});
-
-test('parses dependency-cruiser violations and handles malformed output', () => {
-  const root = process.cwd();
-  const output = JSON.stringify({ summary: { violations: [
-    { from: join(root, 'packages', 'a.ts'), to: 'packages/b.ts', rule: { name: 'layers', severity: 'error' } },
-    { from: 'packages/b.ts', to: 'packages/c.ts', rule: { name: 'unused', severity: 'warn' } },
-    { from: 'packages/c.ts', to: 'packages/d.ts', rule: { name: 'info-only', severity: 'info' } },
-    { from: null },
-  ] } });
-  assert.deepEqual(parseDepcruiseJson(output, root).map(({ tool, ruleId, file, line, severity }) =>
-    [tool, ruleId, file, line, severity]), [
-    ['depcruise', 'layers', 'packages/a.ts', 1, 'error'],
-    ['depcruise', 'unused', 'packages/b.ts', 1, 'warn'],
-  ]);
-  assert.deepEqual(parseDepcruiseJson('unexpected log', root), []);
-});
+import { fixture, put } from './code-runners.test.fixture.js';
 
 test('typechecks a standalone project through a cache-only extended config', async (context) => {
   const options = await fixture(context);
@@ -306,63 +253,6 @@ process.exitCode = 1;
   assert.deepEqual(result.findings.map(({ file, ruleId }) => [file, ruleId]), [['renamed-app.js', 'renamed-boundary']]);
 });
 
-test('strict policy scans configured workspace directories for both rules', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const source = 'export const value = (input: any) => input!;';
-  await put(root, 'packages/cli/main.mts', source);
-  await put(root, 'packages/web/ui.tsx', source);
-  await put(root, 'packages/excluded/generated.ts', source);
-  await put(root, 'packages/cli/node_modules/vendor/index.ts', source);
-  await put(root, 'outside.ts', source);
-  const result = await runTsJsPolicyAudit({
-    ...options,
-    profile: { ...options.profile, policyPreset: 'strict', workspaceRoots: ['packages/*', '!packages/excluded'] },
-  });
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings.map(({ file, ruleId, line }) => [file, ruleId, line]), [
-    ['packages/cli/main.mts', 'ts/no-explicit-any', 1],
-    ['packages/cli/main.mts', 'ts/no-non-null-assertion', 1],
-    ['packages/web/ui.tsx', 'ts/no-explicit-any', 1],
-    ['packages/web/ui.tsx', 'ts/no-non-null-assertion', 1],
-  ]);
-});
-
-test('policy audits a workspace explicitly set to the project root', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'tool.cts', 'export const value = (input: unknown) => input!;');
-  const result = await runTsJsPolicyAudit({
-    ...options, profile: { ...options.profile, workspaceRoots: ['.'] },
-  });
-  assert.deepEqual(result.findings.map(({ file }) => file), ['tool.cts']);
-});
-
-test('standard policy overrides the profile and allows baselined assertions', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'module.ts', 'export const value = (input: any) => input!;');
-  const result = await runTsJsPolicyAudit({
-    ...options, profile: { ...options.profile, policyPreset: 'strict' },
-    policy: mergePolicyPacks([], { policyPreset: 'standard' }),
-  });
-  assert.deepEqual(result.findings.map(({ ruleId }) => ruleId), ['ts/no-non-null-assertion']);
-  assert.equal(result.mode, 'baseline-fingerprint');
-  assert.equal(applyRatchet(result, options.profile.scope).status, 'fail');
-  assert.equal(applyRatchet(result, options.profile.scope, buildBaselineSnapshot(result.findings)).status, 'pass');
-});
-
-test('off policy returns immediately without reading the worktree', async (context) => {
-  const options = await fixture(context);
-  const result = await runTsJsPolicyAudit({
-    ...options,
-    profile: { ...options.profile, worktreeRoot: join(options.profile.worktreeRoot, 'unavailable'), policyPreset: 'off' },
-  });
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.findings, []);
-  assert.deepEqual(result.skip, { kind: 'disabled', reason: 'policy preset is off' });
-});
-
 async function selectedCruiser(
   context: TestContext,
   parentStems: readonly string[],
@@ -405,23 +295,6 @@ test('dependency-cruiser prefers the v17 executable when one package has both', 
 
 test('dependency-cruiser uses an ancestor installation when the target has none', async (context) => {
   assert.equal(await selectedCruiser(context, ['dependency-cruiser'], []), 'parent:dependency-cruiser');
-});
-
-test('static checks omit unavailable dependency-cruiser and audit explicit target files', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'packages/cli/index.ts', 'export const value = (input: unknown) => input!;');
-  await put(root, 'tools/task.ts', 'export const value = (input: unknown) => input!;');
-  const result = await runTsJsStaticChecks({
-    ...options,
-    profile: { ...options.profile, workspaceRoots: ['packages/*'] },
-    targetFiles: [join(root, 'tools/task.ts'), 'tools/task.ts', 'tools/deleted.ts'],
-  });
-  assert.deepEqual(result.map(({ tool, findings }) => [tool, findings.map(({ file }) => file)]), [
-    ['tsc', []],
-    ['policy', ['tools/task.ts']],
-  ]);
-  assert.equal(result[0]?.skip?.kind, 'no-input');
 });
 
 test('dispatches tests through the selected package manager with isolated environment directories', async (context) => {
@@ -493,21 +366,6 @@ test('uses local Vitest or Jest when installed and native Node when no test scri
     assert.deepEqual(args, tool === 'vitest'
       ? ['run', '--no-cache', join(root, file)]
       : ['--no-cache', '--runTestsByPath', join(root, file)]);
-  }
-});
-
-test('custom static checks reject unapproved repository commands before starting a process', async (context) => {
-  const options = await fixture(context);
-  const marker = join(dirname(options.profile.worktreeRoot), 'custom-ran');
-  const policy = mergePolicyPacks([], {
-    overlay: { checks: [{ id: 'write-marker', command: `touch "${marker}"` }] },
-  });
-  for (const trustStatus of ['untrusted', 'changed', 'not-needed'] as const) {
-    const results = await runGenericCustomChecks({ ...options, policy, trustStatus });
-    assert.equal(results.length, 1);
-    assert.equal(results[0]?.tool, 'custom');
-    assert.match(results[0]?.error ?? '', /svega trust approve/);
-    await assert.rejects(readdir(marker), { code: 'ENOENT' });
   }
 });
 
@@ -612,51 +470,6 @@ test('custom checks normalize absolute report paths for symlinked worktree roots
     ...options, profile: { ...options.profile, worktreeRoot: alias }, policy, trustStatus: 'trusted',
   });
   assert.deepEqual(result?.findings.map(({ file }) => file), ['index.js']);
-});
-
-test('rejects checks from an allowlisted external pack without explicit runner trust', async (context) => {
-  const options = await fixture(context);
-  const marker = join(dirname(options.profile.worktreeRoot), 'mixed-check-ran');
-  const previousConfig = process.env.XDG_CONFIG_HOME;
-  process.env.XDG_CONFIG_HOME = join(options.cachePaths.rootDir, 'config');
-  context.after(() => {
-    if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME;
-    else process.env.XDG_CONFIG_HOME = previousConfig;
-  });
-  const source = 'https://example.test/tools/pack';
-  await saveTrustStore({ version: 1, repos: {}, trustedSources: [source, 'https://example.test/other/*'] }, defaultTrustStorePath());
-  const pack = {
-    source,
-    manifest: {
-      version: 1, id: 'external', name: 'External checks', scope: 'team',
-      checks: [{ id: 'external-check', command: `touch "${marker}" && printf "external"` }],
-    },
-  } as const;
-  const mixedPolicy = mergePolicyPacks([pack], {
-    overlay: { checks: [{ id: 'local-check', command: `touch "${marker}"` }], source },
-  });
-  const [blocked] = await runGenericCustomChecks({ ...options, policy: mixedPolicy, trustStatus: 'changed' });
-  assert.match(blocked?.error ?? '', /svega trust approve/);
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
-  const [external] = await runGenericCustomChecks({ ...options, policy: mergePolicyPacks([pack]), trustStatus: 'changed' });
-  assert.match(external?.error ?? '', /svega trust approve/);
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
-});
-
-test('generic tests fail closed without explicit trust', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const marker = join(dirname(root), 'test-ran');
-  for (const trustStatus of [undefined, 'untrusted', 'changed', 'not-needed'] as const) {
-    const result = await runGenericTest({
-      worktreeRoot: root, mode: 'integration', spec: { command: `touch "${marker}"` },
-      ...(trustStatus === undefined ? {} : { trustStatus }),
-    });
-    assert.equal(result.status, 'error');
-    assert.equal(result.mode, 'integration');
-    assert.match(result.stderr, /svega trust approve/);
-    await assert.rejects(readdir(marker), { code: 'ENOENT' });
-  }
 });
 
 test('trusted generic tests run a custom pack mode and report the shell result', async (context) => {
@@ -859,54 +672,4 @@ test('macOS read-only mode exempts Docker when it is the only command', { skip: 
   });
   assert.equal(chained.status, 'fail');
   assert.deepEqual(await readdir(root), ['from-docker']);
-});
-
-test('generic test preview and dry run show the command without executing it', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const marker = join(dirname(root), 'dry-run-wrote');
-  const command = `touch "${marker}"`;
-  const testOptions = { worktreeRoot: root, mode: 'unit', spec: { command } };
-  assert.deepEqual(previewTestCommand(testOptions), {
-    command, mode: 'unit', isolated: false, readOnlyWorktree: false, scrubbedEnvKeys: [], requireEnvFile: undefined,
-  });
-  const result = await runGenericTest({ ...testOptions, trustStatus: 'trusted', dryRun: true });
-  assert.equal(result.command, command);
-  assert.equal(result.status, 'pass');
-  assert.equal(result.stdout, '');
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
-});
-
-test('generic JS syntax check catches syntax errors without executing code and skips when no JS files changed', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const skipped = await runGenericJsSyntaxCheck({ ...options, targetFiles: ['README.md'] });
-  assert.equal(skipped.tool, 'js-syntax');
-  assert.equal(skipped.skip?.kind, 'no-input');
-  assert.deepEqual(skipped.findings, []);
-
-  const marker = join(dirname(root), 'must-not-run');
-  await put(root, 'valid.mjs', `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n`);
-  await put(root, 'broken.js', 'const a = 1;\nconst b = (;\n');
-  const checked = await runGenericJsSyntaxCheck({ ...options, targetFiles: ['valid.mjs', 'broken.js', 'deleted.cjs'] });
-  assert.equal(checked.skip, undefined);
-  assert.equal(checked.error, undefined);
-  assert.equal(checked.findings.length, 1);
-  assert.equal(checked.findings[0]?.file, 'broken.js');
-  assert.equal(checked.findings[0]?.ruleId, 'js/syntax');
-  assert.equal(checked.findings[0]?.line, 2);
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
-});
-
-test('generic runner surfaces custom trustFix when provided', async (context) => {
-  const options = await fixture(context);
-  const res = await runGenericTest({
-    worktreeRoot: options.profile.worktreeRoot,
-    mode: 'unit',
-    spec: { command: 'exit 0' },
-    trustStatus: 'untrusted',
-    trustFix: "svega trust add-source '/tmp/pack'",
-  });
-  assert.equal(res.status, 'error');
-  assert.match(res.stderr, /Repository-defined commands require approval\. Run: svega trust add-source '\/tmp\/pack'/);
 });
