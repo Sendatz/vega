@@ -147,14 +147,23 @@ type WorkspaceFiles = NamesFile & { readonly noMultilineChildren: () => boolean 
 export function workspaceFiles(workspace: TestWorkspace | undefined): WorkspaceFiles {
   if (workspace === undefined) return Object.assign(() => false, { noMultilineChildren: () => false });
   let scan: DirectoryScan | undefined;
+  let resolvedWorkspace: { readonly roots: Roots; readonly cwd: string } | null | undefined;
   const known = new Map<string, boolean>();
   const probe = (name: string): boolean => {
+    if (resolvedWorkspace === undefined) {
+      try {
+        const real = realpathSync.native(workspace.root);
+        const spellings = [unnormalized(process.cwd(), workspace.root), real]
+          .map((spelling) => spelling.split(SEPARATOR).filter(isStep));
+        const cwd = unnormalized(process.cwd(), workspace.cwd);
+        resolvedWorkspace = { roots: { real, spellings }, cwd };
+      } catch {
+        resolvedWorkspace = null;
+      }
+    }
+    if (resolvedWorkspace === null) return false;
     try {
-      const real = realpathSync.native(workspace.root);
-      const spellings = [unnormalized(process.cwd(), workspace.root), real]
-        .map((spelling) => spelling.split(SEPARATOR).filter(isStep));
-      const cwd = unnormalized(process.cwd(), workspace.cwd);
-      return isFileWithin({ real, spellings }, unnormalized(cwd, name));
+      return isFileWithin(resolvedWorkspace.roots, unnormalized(resolvedWorkspace.cwd, name));
     } catch {
       return false;
     }

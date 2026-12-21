@@ -16,17 +16,16 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 90,
-    "maxTotalLegacyCases": 718,
-    "maxTotalLegacySourceBytes": 995841
+    "maxTotalLegacyCases": 695,
+    "maxTotalLegacySourceBytes": 947338
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
       "limits": {
-        "cases": 5,
-        "sourceBytes": 13268,
-        "fsOps": 10240,
+        "cases": 2,
+        "sourceBytes": 4111,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 23
+        "spawnAttempts": 12
       }
     },
     "src/capability-contract.test.ts": {
@@ -132,26 +131,25 @@
     },
     "src/cli-feature-check-command.test.ts": {
       "limits": {
-        "cases": 6,
-        "sourceBytes": 10233,
-        "networkAttempts": 4,
-        "fsOps": 5120,
+        "cases": 1,
+        "sourceBytes": 3650,
+        "networkAttempts": 3,
+        "fsOps": 2560,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 7,
-        "realTimerRequests": 13,
-        "requestedDelayMs": 56200
+        "spawnAttempts": 5,
+        "realTimerRequests": 7,
+        "requestedDelayMs": 53000
       }
     },
     "src/cli-feature-verify-command.test.ts": {
       "limits": {
-        "cases": 5,
-        "sourceBytes": 7854,
-        "networkAttempts": 4,
-        "fsOps": 4096,
+        "cases": 1,
+        "sourceBytes": 2541,
+        "networkAttempts": 3,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 7,
-        "realTimerRequests": 13,
-        "requestedDelayMs": 56200
+        "spawnAttempts": 5,
+        "realTimerRequests": 7,
+        "requestedDelayMs": 53000
       }
     },
     "src/cli-gate-admission.test.ts": {
@@ -204,26 +202,26 @@
     },
     "src/cli-risk-landing.test.ts": {
       "limits": {
-        "cases": 10,
-        "sourceBytes": 18786,
-        "fsOps": 22528,
+        "cases": 4,
+        "sourceBytes": 4946,
         "networkAttempts": 4,
+        "fsOps": 8192,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 54,
-        "realTimerRequests": 53,
-        "requestedDelayMs": 13547400
+        "spawnAttempts": 30,
+        "realTimerRequests": 10,
+        "requestedDelayMs": 101000
       }
     },
     "src/cli-task-exception-risk.test.ts": {
       "limits": {
-        "cases": 3,
-        "sourceBytes": 8887,
-        "fsOps": 13312,
+        "cases": 2,
+        "sourceBytes": 2228,
         "networkAttempts": 4,
+        "fsOps": 8192,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 7,
-        "realTimerRequests": 18,
-        "requestedDelayMs": 107400
+        "spawnAttempts": 6,
+        "realTimerRequests": 10,
+        "requestedDelayMs": 101000
       }
     },
     "src/cli-test-affected.test.ts": {
@@ -250,14 +248,14 @@
     },
     "src/cli-verified-changes-guide.test.ts": {
       "limits": {
-        "cases": 3,
-        "sourceBytes": 8414,
+        "cases": 2,
+        "sourceBytes": 6203,
         "networkAttempts": 12,
-        "fsOps": 7168,
+        "fsOps": 4608,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 52,
-        "realTimerRequests": 106,
-        "requestedDelayMs": 1608200
+        "spawnAttempts": 51,
+        "realTimerRequests": 63,
+        "requestedDelayMs": 1508000
       }
     },
     "src/cli-verify-features.test.ts": {
@@ -361,14 +359,14 @@
     },
     "src/inverted-pyramid.test.ts": {
       "limits": {
-        "cases": 10,
-        "sourceBytes": 48460,
-        "fsOps": 18432,
-        "networkAttempts": 4,
+        "cases": 9,
+        "sourceBytes": 45325,
+        "networkAttempts": 3,
+        "fsOps": 15360,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 145,
-        "realTimerRequests": 163,
-        "requestedDelayMs": 2936200
+        "spawnAttempts": 143,
+        "realTimerRequests": 97,
+        "requestedDelayMs": 2753000
       }
     },
     "src/phase5-mutants.test.ts": {
@@ -724,9 +722,8 @@
     },
     "src/runners/report-files.test.ts": {
       "limits": {
-        "cases": 3,
-        "sourceBytes": 2113,
-        "fsOps": 6144,
+        "cases": 1,
+        "sourceBytes": 508,
         "fixtureBytes": 2097152,
         "spawnAttempts": 2
       }
