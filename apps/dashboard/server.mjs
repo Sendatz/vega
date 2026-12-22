@@ -90,6 +90,17 @@ function reviewNote(item, event) {
   if (typeof source === "string" && source.trim() && source.trim() !== "retry-limit-reached") return source;
 }
 
+async function readEvidenceList(path, bare, warnings) {
+  if (!existsSync(path)) return null;
+  try {
+    const value = JSON.parse(await readFile(path, "utf8"));
+    const items = bare && Array.isArray(value) ? value : bare || value.version === 1 ? value.items : null;
+    if (Array.isArray(items) && items.every((item) => item && typeof item === "object")) return items;
+  } catch {}
+  warnings.push(basename(path) + " を読み込めません。");
+  return null;
+}
+
 export async function collector(cwd, env = process.env) {
   async function command(bin, args, timeout = 25000) {
     const result = await run(bin, args, {
@@ -269,11 +280,16 @@ export async function collector(cwd, env = process.env) {
   const workPath = join(root, "repos", key, "evidence", "work.json");
   const logPath = join(root, "economics", key + ".jsonl");
   const verdictsPath = join(root, "repos", key, "evidence", "verdicts.json");
+  const executionsPath = join(root, "economics", key + ".executions.json");
+  const interventionsPath = join(repoRoot, "evidence", "interventions.json");
+  const regressionsPath = join(repoRoot, "evidence", "regressions.json");
   const readJobTimings = createJobTimingReader(async (id, attempt) => JSON.parse(await command("gh", [
     "api", `repos/${repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
   ], 5000)));
   const readTimings = createTimingReader(root, checkout, workPath, join(repoRoot, "evidence", "test-timings.jsonl"));
-  const evidenceStamps = () => Promise.all([workPath, logPath, verdictsPath].map(evidenceStamp));
+  const evidenceStamps = () => Promise.all(
+    [workPath, logPath, verdictsPath, executionsPath, interventionsPath, regressionsPath].map(evidenceStamp),
+  );
 
   async function prepare({ days, range, refreshSeconds, force, taskAsk, settings, v2 }) {
     const now = Date.now();
@@ -291,10 +307,13 @@ export async function collector(cwd, env = process.env) {
     const { prs, runs, closed, warnings: notes, syncedAt, truncatedFeeds } = fetched;
     const warnings = [...notes];
     if (!prs) warnings.push("マージ数はローカルの記録のみです。");
-    const [work, log, verdicts] = await Promise.all([
+    const [work, log, verdicts, executions, interventions, regressions] = await Promise.all([
       readFile(workPath, "utf8").catch(() => null),
       readFile(logPath, "utf8").catch(() => null),
       readJsonFile(verdictsPath),
+      readEvidenceList(executionsPath, true, warnings),
+      readEvidenceList(interventionsPath, false, warnings),
+      readEvidenceList(regressionsPath, false, warnings),
     ]);
     let items;
     try {
@@ -394,6 +413,21 @@ export async function collector(cwd, env = process.env) {
       sources: seriesSources(records, samples, prs, runs, index),
       lifecycles: flowItems(records),
       verdicts: async () => Array.isArray(verdicts) ? verdicts : null,
+      economics: {
+        executions: (executions ?? []).map((row) => {
+          const observed = row?.model?.observed;
+          const model = normalizeModelTag(observed, observed);
+          return model === observed ? row : { ...row, model: { ...row.model, observed: model } };
+        }),
+        interventions: interventions ?? [],
+        regressions: regressions ?? [],
+        availability: {
+          samples: typeof log === "string",
+          executions: executions !== null,
+          interventions: interventions !== null,
+          regressions: regressions !== null,
+        },
+      },
       availability: {
         tasks: tasksAvailable,
         reviews: typeof log === "string",
@@ -494,12 +528,12 @@ export async function collector(cwd, env = process.env) {
       warnings: [...prepared.fetched.warnings],
       async load() {
         const data = await loadDataset(prepared);
-        const { views, records, samples, prs, runs, sources, lifecycles, verdicts, index } = data;
+        const { views, records, samples, prs, runs, sources, lifecycles, verdicts, index, economics } = data;
         if (!views.has(id)) {
           let selection;
           const evidence = () => selection ??= selectEvidence(data.enriched, range.from, range.to, prepared.now);
           views.set(id, {
-            records, samples, prs, runs, sources, lifecycles, verdicts,
+            records, samples, prs, runs, sources, lifecycles, verdicts, economics,
             recordById: index.recordById,
             now: prepared.now,
             get rows() { return evidence().rows; },
