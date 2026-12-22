@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { buildTimings } from "./timings.mjs";
 import { buildEconomics } from "./economics-v2.mjs";
+import { buildFactory } from "./factory.mjs";
 import { statusSeries } from "./status.mjs";
 import { parseRange } from "./time-range.mjs";
 import { DEFAULT_TZ_OFFSET_MS, MAX_BUCKETS } from "./buckets.mjs";
@@ -132,7 +133,7 @@ export async function serveV2({ req, res, url, collect, now }) {
   }
   if (
     !collect.v2 ||
-    !["meta", "series", "flow", "distribution", "events", "tasks", "live", "slo", "timings", "economics"].includes(route) &&
+    !["meta", "series", "flow", "distribution", "events", "tasks", "live", "slo", "timings", "economics", "factory"].includes(route) &&
       !detail
   )
     return send(404);
@@ -143,13 +144,14 @@ export async function serveV2({ req, res, url, collect, now }) {
     const range = route === "meta" ? { from: now - DAY, to: now } : resolveRange(url, route, now, settings);
     const seconds = numeric(params, "refresh", 60, { min: 0, max: 86_400 });
     const relative =
-      ["live", "slo", "meta"].includes(route) || !(params.has("from") && params.has("to"));
+      ["live", "slo", "meta", "factory"].includes(route) || !(params.has("from") && params.has("to"));
     const jobs = route === "timings" && params.get("jobs") === "os";
     const batch = params.get("batch") ?? "";
     const handle = await collect.v2(range, seconds, params.get("force") === "1", {
       relative, settings,
       ...(route === "timings" ? { timings: true, jobs, ...(/^[\w-]{1,64}$/.test(batch) ? { batch } : {}) } : {}),
     });
+    const factory = route === "factory" ? await collect.factory?.({ force: params.get("force") === "1" }) : undefined;
     const tag =
       '"' +
       createHash("sha1")
@@ -159,6 +161,7 @@ export async function serveV2({ req, res, url, collect, now }) {
             url.pathname + url.search,
             jobs ? [range.from, range.to].join("/") : relative || route === "economics" ? Math.floor(now / 60_000) : "",
             JSON.stringify(settings),
+            JSON.stringify(factory) ?? "",
           ].join("\n"),
         )
         .digest("hex")
@@ -272,6 +275,16 @@ export async function serveV2({ req, res, url, collect, now }) {
     if (route === "live")
       return respond(
         buildLive({
+          rows: rows(),
+          staleMinutes: numeric(params, "staleMinutes", settings.staleMinutes, { min: 1, max: 525_600 }),
+          now: ctx.now,
+        }),
+      );
+    if (route === "factory")
+      return respond(
+        buildFactory({
+          ...factory,
+          records: ctx.records,
           rows: rows(),
           staleMinutes: numeric(params, "staleMinutes", settings.staleMinutes, { min: 1, max: 525_600 }),
           now: ctx.now,
