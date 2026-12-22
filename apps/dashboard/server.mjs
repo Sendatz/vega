@@ -15,7 +15,7 @@ import { existsSync } from "node:fs";
 import { classify } from "./intent.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
@@ -26,6 +26,7 @@ import { selectEvidence } from "./explore.mjs";
 import { enrichRows, flowItems, seriesSources } from "./series-v2.mjs";
 import { indexEvidence, overview, ask } from "./metrics.mjs";
 import { serveV2, serveV2Write, isV2Write } from "./api-v2.mjs";
+import { createOrcaReader } from "./factory.mjs";
 import { evidenceStamp, liveEvents } from "./live-events.mjs";
 import { fileStamp, readJsonFile } from "./json-store.mjs";
 import { createRepoSettings } from "./repo-settings.mjs";
@@ -287,9 +288,28 @@ export async function collector(cwd, env = process.env) {
     "api", `repos/${repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
   ], 5000)));
   const readTimings = createTimingReader(root, checkout, workPath, join(repoRoot, "evidence", "test-timings.jsonl"));
-  const evidenceStamps = () => Promise.all(
-    [workPath, logPath, verdictsPath, executionsPath, interventionsPath, regressionsPath].map(evidenceStamp),
-  );
+  const dispatchPath = join(repoRoot, "evidence", "dispatch.json");
+  const holdsPath = join(repoRoot, "evidence", "holds.json");
+  const holdDir = join(repoRoot, "evidence", "automation", "holds");
+  const resolutionDir = join(repoRoot, "evidence", "automation", "resolutions");
+  const evidenceStamps = () => Promise.all([
+    workPath, logPath, verdictsPath, executionsPath, interventionsPath, regressionsPath,
+    dispatchPath, holdsPath, holdDir, resolutionDir,
+  ].map(evidenceStamp));
+  const jsonNames = async (dir) => (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".json"));
+  const readOrca = createOrcaReader({ checkout, repo, env });
+  async function readHolds() {
+    const [legacy, names, resolved] = await Promise.all([
+      readJsonFile(holdsPath), jsonNames(holdDir), jsonNames(resolutionDir),
+    ]);
+    const stored = await Promise.all(names.filter((name) => !resolved.includes(name)).map(async (name) => {
+      const path = join(holdDir, name);
+      const [hold, info] = await Promise.all([readJsonFile(path), stat(path).catch(() => null)]);
+      return { ...hold, id: name.slice(0, -5), recordedAt: info?.mtimeMs };
+    }));
+    const listed = Array.isArray(legacy) ? legacy : legacy?.items ?? legacy?.holds;
+    return { items: [...(Array.isArray(listed) ? listed : []), ...stored] };
+  }
 
   async function prepare({ days, range, refreshSeconds, force, taskAsk, settings, v2 }) {
     const now = Date.now();
@@ -601,6 +621,12 @@ export async function collector(cwd, env = process.env) {
       },
       githubSyncedAt: cached.syncedAt ?? null,
     };
+  };
+  collect.factory = async ({ force }) => {
+    const [dispatch, holds, interventions, orca] = await Promise.all([
+      readJsonFile(dispatchPath), readHolds(), readJsonFile(interventionsPath), readOrca({ force }),
+    ]);
+    return { dispatch, holds, interventions, orca };
   };
   collect.repoSettings = repoSettings;
   collect.conversations = createConversations({ root: repoRoot });
