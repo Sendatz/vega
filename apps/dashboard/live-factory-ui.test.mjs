@@ -47,7 +47,7 @@ test("the built bundle ships the Live Factory panel and its styles", async (t) =
     "自動マージ保留", "人間介入中", "CI 失敗", "ゲート失敗", "依存待ち", "滞留", "子タスク残",
   ]) assert.ok(script.includes(text), "bundle is missing " + text);
   const style = await (await fetch(base + "/style.css")).text();
-  assert.match(style, /\.factory-panel\{grid-column:1\s*\/\s*-1/);
+  assert.match(style, /\.factory-panel\{[^}]*grid-column:1\s*\/\s*-1/);
 });
 
 test("factory payload carries the fields the panel reads for workers, leases, chains and blockers", async (t) => {
