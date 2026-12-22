@@ -1419,3 +1419,20 @@ main {
     min-width: 104px;
   }
 }
+
+.factory-panel { position: relative; grid-column: 1 / -1; padding: 12px 16px; }
+.live-board:not(:has(> .aging-panel)) > .pipeline-panel { grid-column: 1 / -1; }
+.factory-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-inline-end: 38px; }
+.factory-head .badge { white-space: normal; }
+.factory-head .card-move-grip { position: absolute; inset: 3px 7px auto auto; }
+.factory-columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; gap: 0 20px; }
+.factory-list li { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 0; }
+.factory-list li + li { border-top: 1px solid var(--border-divider); }
+.factory-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.factory-text a { color: var(--ink-primary); text-decoration: underline; }
+.factory-text small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-secondary); }
+.factory-age { color: var(--ink-secondary); font-size: var(--type-caption); white-space: nowrap; }
+.factory-leases { display: flex; flex-wrap: wrap; gap: 4px; }
+.factory-leases .badge { white-space: normal; overflow-wrap: anywhere; }
+.factory-calm { display: flex; align-items: center; gap: 6px; min-height: 32px; color: var(--ink-secondary); }
+@media (max-width: 1023px) { .factory-columns { grid-template-columns: minmax(0, 1fr); } }

@@ -1,5 +1,6 @@
 import { CardGrip, CardLayoutEditor, CardTitle, useCardLayout } from "../components/CardLayout.jsx";
 import { ExecutionTiming } from "./ExecutionTiming.jsx";
+import LiveFactory from "./LiveFactory.jsx";
 import { automaticStep } from "./timing-period.js";
 import { AlertTriangle, ArrowDownRight, ArrowUpRight, ChevronRight, CircleCheck, Hourglass, Play, RotateCcw } from "lucide-react";
 import { useId } from "react";
@@ -238,6 +239,7 @@ export default function Overview({ overview }) {
     live: { title: "現在", cards: {
       pipeline: "工程別の件数",
       ...(live.data?.attention.items.length ? { aging: "滞留が長い順" } : {}),
+      factory: "ライブファクトリー",
     } },
     period: { title: "選択期間", cards: {
       throughput: "スループット", ci: "マージ後 CI 失敗率", cycle: "サイクルタイム P50",
@@ -280,6 +282,7 @@ export default function Overview({ overview }) {
               <CardGrip />
               <Longest live={live.data} />
             </aside>,
+            factory: <LiveFactory staleMinutes={staleMinutes} />,
           })}
         </div>
       </section>
