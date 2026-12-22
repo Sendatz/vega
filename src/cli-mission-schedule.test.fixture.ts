@@ -1,5 +1,3 @@
-import { missionTestBinary } from './mission-exercise.test.fixture.js';
-
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 import assert from 'node:assert/strict';
@@ -24,109 +22,6 @@ import type { MissionReport } from './runners/mission.js';
 
 export const posixOnly = { skip: process.platform === 'win32', timeout: 120_000 };
 
-const builder = `#!/bin/sh
-set -eu
-task=''
-id=''
-while IFS= read -r line || [ -n "$line" ]; do
-  case "$line" in
-    'Task: '*)
-      if [ -z "$task" ]; then task="\${line#Task: }"; fi
-      ;;
-    'Implement job '*)
-      if [ -z "$id" ]; then
-        rest="\${line#Implement job }"
-        id="\${rest%% *}"
-      fi
-      ;;
-  esac
-done
-log="$FIXTURE_EVENTS"
-pair_log="$log.pair"
-printf 'start %s\\n' "$id" >> "$log"
-case "$task" in
-  *PAIR*)
-    printf '%s\\n' "$id" >> "$pair_log"
-    tries=0
-    while :; do
-      uniq_count=0
-      seen_ids=' '
-      while IFS= read -r pid || [ -n "$pid" ]; do
-        [ -n "$pid" ] || continue
-        case "$seen_ids" in
-          *" $pid "*) ;;
-          *) seen_ids="$seen_ids$pid "; uniq_count=$((uniq_count + 1)) ;;
-        esac
-      done < "$pair_log"
-      [ "$uniq_count" -ge 2 ] && break
-      tries=$((tries + 1))
-      if [ "$tries" -gt 1500 ]; then exit 3; fi
-      sleep 0.02
-    done
-    ;;
-esac
-case "$task" in
-  *WAIT*) sleep 0.08 ;;
-esac
-for step in $task; do
-  action="\${step%%=*}"
-  value="\${step#*=}"
-  if [ "$action" = "$step" ]; then continue; fi
-  case "$action" in
-    write)
-      case "$value" in
-        *:*) file="\${value%%:*}"; lines="\${value#*:}" ;;
-        *) file="$value"; lines=1 ;;
-      esac
-      case "$file" in
-        */*) mkdir -p "\${file%/*}" ;;
-      esac
-      if [ "$lines" -eq 1 ]; then
-        printf 'changed\\n' > "$file"
-      else
-        awk -v n="$lines" 'BEGIN { for (i = 0; i < n; i++) print "changed" }' > "$file"
-      fi
-      ;;
-    binary)
-      printf '\\000\\012\\000\\012' > "$value"
-      ;;
-    move)
-      src="\${value%%:*}"
-      dst="\${value#*:}"
-      git mv "$src" "$dst"
-      ;;
-    remove)
-      git rm -q "$value"
-      ;;
-  esac
-done
-printf 'end %s\\n' "$id" >> "$log"
-`;
-
-const verifier = `#!/bin/sh
-id=''
-reject=0
-while IFS= read -r line || [ -n "$line" ]; do
-  case "$line" in
-    'Independently review job '*)
-      if [ -z "$id" ]; then
-        rest="\${line#Independently review job }"
-        id="\${rest%% *}"
-      fi
-      ;;
-    'Task: '*REJECT*)
-      reject=1
-      ;;
-  esac
-done
-printf '%s\\n' "$id" >> "$FIXTURE_LOG"
-if [ "$reject" -eq 1 ]; then
-  printf '%s' '{"verdict":"reject","summary":"Rejected","blockingReasons":["fixture rejection"]}'
-else
-  printf '%s' '{"verdict":"approve","summary":"Approved"}'
-fi
-`;
-
 let sharedScheduleBinDir: string | undefined;
 
 function ensureSharedScheduleShims(): string {
@@ -135,9 +30,10 @@ function ensureSharedScheduleShims(): string {
   process.once('exit', () => {
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   });
-  writeFileSync(join(dir, 'claude'), builder, { mode: 0o755 });
-  writeFileSync(join(dir, 'codex'), verifier, { mode: 0o755 });
-  writeFileSync(join(dir, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const stub = '#!/bin/sh\nexit 1\n';
+  for (const name of ['claude', 'codex', 'gh', 'fixture-runner']) {
+    writeFileSync(join(dir, name), stub, { mode: 0o755 });
+  }
   sharedScheduleBinDir = dir;
   return dir;
 }
@@ -148,7 +44,7 @@ export async function setup(t: TestContext) {
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   const configDir = join(home, '.config', 'svega');
-  for (const dir of [repo, configDir]) mkdirSync(dir, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
   writeFileSync(join(configDir, 'agents.json'), JSON.stringify({
     version: 1,
     targets: [{ id: 'cheap', harness: 'claude' }, { id: 'strong', harness: 'codex' }],
@@ -168,7 +64,7 @@ export async function setup(t: TestContext) {
   };
   initCommittedGitRepo(repo, { 'keep.txt': 'keep\n' }, 'init');
 
-  const proof = missionTestBinary(root);
+  const proof = join(sharedBin, 'fixture-runner');
   const eventLog: string[] = [];
   const reviewLog: string[] = [];
   const pairIds = new Set<string>();

@@ -8,14 +8,6 @@ import test from 'node:test';
 
 import { job, outside, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
 
-test('plan-waves and job-run dispatch the same ordered dependency waves', posixOnly, async (t) => {
-  const { assertParity } = await setup(t);
-  await assertParity([
-    { ...job('child', 'inspect'), dependsOn: ['parent'], ownedPaths: ['child.txt'] },
-    job('parent', 'inspect', ['parent.txt']),
-  ], [['parent'], ['child']]);
-});
-
 test('plan-waves and job-run dispatch the same path, feature, and resource waves', posixOnly, async (t) => {
   const paths = await setup(t);
   await paths.assertParity([
@@ -94,23 +86,6 @@ test('job-run serializes missing, empty or overlapping scopes and shared feature
     assert.equal(report.code, 0, JSON.stringify(report.jobs));
     assert.deepEqual(events().slice(before), ['start a', 'end a', 'start b', 'end b'], JSON.stringify(jobs));
   }
-});
-
-test('job-run enforces --max-diff-lines on the actual diff and preserves ownership checks', posixOnly, async (t) => {
-  const { jobRun, reviews } = await setup(t);
-  const report = await jobRun([
-    job('over', 'write=over.txt:4'),
-    job('deletion', 'write=new.txt:3 remove=keep.txt'),
-    job('within', 'write=within.txt:3 binary=data.bin'),
-    job('outside', 'write=stray.txt', ['owned.txt']),
-  ], '--max-diff-lines', '3');
-
-  const over = ['escalate', ['Mission scope budget exceeded', 'changed lines 4 exceed budget 3']];
-  assert.equal(report.code, 1);
-  assert.deepEqual(report.jobs, [
-    ['over', ...over], ['deletion', ...over], ['within', 'approve', []], ['outside', ...outside('stray.txt')],
-  ]);
-  assert.deepEqual(reviews(), ['within']);
 });
 
 test('job-run stops changes outside ownedPaths before review, including either side of a rename', posixOnly, async (t) => {

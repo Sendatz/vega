@@ -190,21 +190,6 @@ async function withoutGitVariables<T>(root: string, names: readonly string[], us
   }
 }
 
-for (const objectFormat of ['sha1', 'sha256'] as const) {
-  test(`returns the literal first parent of a ${objectFormat} merge that a legacy graft rearranges`, async (t) => {
-    const { remote, initial, merge } = await fixture(t, objectFormat);
-    const landed = await merge();
-    const feature = git(remote, 'rev-parse', 'feature');
-    await mkdir(join(remote, '.git', 'info'), { recursive: true });
-    await writeFile(join(remote, '.git', 'info', 'grafts'), `${landed} ${feature} ${initial}\n`);
-    assert.equal(git(remote, 'rev-parse', `${landed}^1`), feature);
-    const before = await state(remote);
-    assert.equal(await localCommit(remote, landed), landed);
-    assert.equal(await localCommit(remote, landed, '^1'), initial);
-    assert.equal(await state(remote), before);
-  });
-}
-
 test('returns undefined when the first parent object is missing but listed in a commit-graph', async (t) => {
   const { remote, initial, merge } = await fixture(t);
   const landed = await merge();

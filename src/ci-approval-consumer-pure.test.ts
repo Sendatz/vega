@@ -8,7 +8,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
 
-type ApiFetch = (url: string, init?: { readonly headers?: Readonly<Record<string, string>> }) => Promise<Response>;
+type ApiFetch = (
+  url: string,
+  init?: { readonly headers?: Readonly<Record<string, string>>; readonly signal?: AbortSignal },
+) => Promise<Response>;
 
 interface ScriptRunResult {
   readonly status: number;
@@ -16,29 +19,38 @@ interface ScriptRunResult {
   readonly stderr: string;
 }
 
-type ScriptRunner = (input: {
+type ConsumerRunner = (input: {
+  readonly argv: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
+  readonly fetchImpl?: ApiFetch;
+  readonly nowImpl?: () => number;
+  readonly sleepImpl?: (ms: number) => Promise<void>;
+  readonly timeoutSignalImpl?: (ms: number) => AbortSignal;
+}) => Promise<ScriptRunResult>;
+
+type ProducerRunner = (input: {
   readonly argv: readonly string[];
   readonly env: NodeJS.ProcessEnv;
   readonly fetchImpl?: ApiFetch;
 }) => Promise<ScriptRunResult>;
 
-let cachedConsumerRunner: Promise<ScriptRunner> | undefined;
-let cachedProducerRunner: Promise<ScriptRunner> | undefined;
+let cachedConsumerRunner: Promise<ConsumerRunner> | undefined;
+let cachedProducerRunner: Promise<ProducerRunner> | undefined;
 
-function loadConsumerRunner(): Promise<ScriptRunner> {
+function loadConsumerRunner(): Promise<ConsumerRunner> {
   cachedConsumerRunner ??= import(pathToFileURL(consumerScript).href).then((m: unknown) => {
     const fn = isRecord(m) ? m.runCiApprovalConsumer : undefined;
     if (typeof fn !== 'function') throw new Error('runCiApprovalConsumer export missing');
-    return fn as ScriptRunner;
+    return fn as ConsumerRunner;
   });
   return cachedConsumerRunner;
 }
 
-function loadProducerRunner(): Promise<ScriptRunner> {
+function loadProducerRunner(): Promise<ProducerRunner> {
   cachedProducerRunner ??= import(pathToFileURL(producerScript).href).then((m: unknown) => {
     const fn = isRecord(m) ? m.runCiApprovalProducer : undefined;
     if (typeof fn !== 'function') throw new Error('runCiApprovalProducer export missing');
-    return fn as ScriptRunner;
+    return fn as ProducerRunner;
   });
   return cachedProducerRunner;
 }
@@ -232,6 +244,82 @@ interface InMemoryApi {
   readonly fetchImpl: ApiFetch;
 }
 
+interface VirtualTimeout {
+  readonly at: number;
+  readonly controller: AbortController;
+}
+
+interface VirtualClock {
+  readonly now: () => number;
+  readonly advance: (ms: number) => void;
+  readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly timeoutSignal: (ms: number) => AbortSignal;
+}
+
+function timeoutError(): DOMException {
+  return new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+}
+
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && signal.aborted;
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal !== undefined && signal.aborted) {
+    throw signal.reason ?? timeoutError();
+  }
+}
+
+function createVirtualClock(initialMs = 0): VirtualClock {
+  let currentMs = initialMs;
+  const timeouts = new Set<VirtualTimeout>();
+  const fireDue = (): void => {
+    for (const entry of [...timeouts].sort((left, right) => left.at - right.at)) {
+      if (entry.at > currentMs) continue;
+      timeouts.delete(entry);
+      entry.controller.abort(timeoutError());
+    }
+  };
+  const advanceTo = (targetMs: number, stopOnAbort?: AbortSignal): void => {
+    while (currentMs < targetMs) {
+      if (isSignalAborted(stopOnAbort)) return;
+      let nextDue: VirtualTimeout | undefined;
+      for (const entry of timeouts) {
+        if (entry.at <= targetMs && (nextDue === undefined || entry.at < nextDue.at)) {
+          nextDue = entry;
+        }
+      }
+      if (nextDue === undefined) {
+        currentMs = targetMs;
+        return;
+      }
+      if (nextDue.at > currentMs) currentMs = nextDue.at;
+      timeouts.delete(nextDue);
+      nextDue.controller.abort(timeoutError());
+    }
+    fireDue();
+  };
+  return {
+    now: () => currentMs,
+    advance: (ms: number) => {
+      if (ms > currentMs) advanceTo(ms);
+      else fireDue();
+    },
+    sleep: async (ms: number, signal?: AbortSignal) => {
+      throwIfAborted(signal);
+      await Promise.resolve();
+      advanceTo(currentMs + Math.max(0, ms), signal);
+      throwIfAborted(signal);
+    },
+    timeoutSignal: (ms: number) => {
+      const controller = new AbortController();
+      if (ms <= 0) controller.abort(timeoutError());
+      else timeouts.add({ at: currentMs + ms, controller });
+      return controller.signal;
+    },
+  };
+}
+
 function jsonReply(statusCode: number, value: unknown): Response {
   return new Response(JSON.stringify(value), {
     status: statusCode,
@@ -246,17 +334,49 @@ function zipReply(bytes: Buffer): Response {
   });
 }
 
-function buildInMemoryApi(handler: (url: URL) => Response): InMemoryApi {
+function delayedZipBodyReply(
+  bytes: Buffer,
+  delayMs: number,
+  clock: VirtualClock,
+  signal?: AbortSignal,
+  onFlush?: () => void,
+): Response {
+  let sent = false;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (sent) {
+        controller.close();
+        return;
+      }
+      sent = true;
+      onFlush?.();
+      try {
+        await clock.sleep(delayMs, signal);
+        controller.enqueue(new Uint8Array(bytes));
+        controller.close();
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'content-type': 'application/zip' },
+  });
+}
+
+function buildInMemoryApi(handler: (url: URL, signal?: AbortSignal) => Response | Promise<Response>): InMemoryApi {
   const requests: RecordedApiRequest[] = [];
-  const fetchImpl: ApiFetch = async (rawUrl) => {
+  const fetchImpl: ApiFetch = async (rawUrl, init) => {
     const url = new URL(rawUrl);
     requests.push({ method: 'GET', url: `${url.pathname}${url.search}` });
-    return handler(url);
+    return handler(url, init?.signal);
   };
   return { apiUrl: 'https://api.github.test', requests, fetchImpl };
 }
 
 interface ConsumerApiOptions {
+  readonly clock?: VirtualClock;
   readonly record?: Record<string, unknown>;
   readonly zipBytes?: Buffer;
   readonly run?: Record<string, unknown>;
@@ -264,6 +384,23 @@ interface ConsumerApiOptions {
   readonly hiddenArtifactLists?: number;
   readonly paginateMatch?: boolean;
   readonly listedArtifactName?: string;
+  readonly artifactListDelayMs?: number;
+  readonly paginateArtifactMatch?: boolean;
+  readonly exactArtifactOnFirstPage?: boolean;
+  readonly delayedArtifactListPage?: number;
+  readonly artifactListPageDelayMs?: number;
+  readonly zipDelayMs?: number;
+  readonly zipBodyDelayMs?: number;
+  readonly onZipBodyFlush?: () => void;
+  readonly delayedWorkflowRunPage?: number;
+  readonly workflowRunPageDelayMs?: number;
+  readonly onDelayedPageRequest?: () => void;
+}
+
+async function waitVirtualDelay(clock: VirtualClock | undefined, delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (delayMs > 0 && clock !== undefined) {
+    await clock.sleep(delayMs, signal);
+  }
 }
 
 function consumerApiFixture(options: ConsumerApiOptions = {}): InMemoryApi {
@@ -280,7 +417,7 @@ function consumerApiFixture(options: ConsumerApiOptions = {}): InMemoryApi {
   };
   let artifactLists = 0;
   const hiddenArtifactLists = options.hiddenArtifactLists ?? 0;
-  return buildInMemoryApi((url) => {
+  return buildInMemoryApi(async (url, signal) => {
     if (url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
       assert.equal(url.searchParams.get('event'), 'pull_request_target');
       assert.equal(url.searchParams.get('status'), 'completed');
@@ -295,6 +432,9 @@ function consumerApiFixture(options: ConsumerApiOptions = {}): InMemoryApi {
       }));
       const listedRuns = options.runs ?? [run];
       const runs = options.paginateMatch === true && page === 1 ? fillers : listedRuns;
+      const delayMs = page === options.delayedWorkflowRunPage ? options.workflowRunPageDelayMs ?? 0 : 0;
+      if (page === options.delayedWorkflowRunPage) options.onDelayedPageRequest?.();
+      await waitVirtualDelay(options.clock, delayMs, signal);
       return jsonReply(200, { workflow_runs: runs });
     }
     const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
@@ -302,10 +442,24 @@ function consumerApiFixture(options: ConsumerApiOptions = {}): InMemoryApi {
       artifactLists += 1;
       const requestedRunId = Number(artifactListMatch[1]);
       const visible = requestedRunId === runId && artifactLists > hiddenArtifactLists;
+      const artifactPage = Number(url.searchParams.get('page') ?? '1');
+      const fillerArtifacts = Array.from({ length: 100 }, (_, index) => ({ id: artifactId + 1000 + index, name: `unrelated-${index}`, expired: false }));
       const exactArtifact = { id: artifactId, name: options.listedArtifactName ?? artifactName, expired: false };
-      return jsonReply(200, { artifacts: visible ? [exactArtifact] : [] });
+      const artifacts = options.paginateArtifactMatch === true && artifactPage === 1
+        ? options.exactArtifactOnFirstPage === true && visible ? [exactArtifact, ...fillerArtifacts.slice(0, 99)] : fillerArtifacts
+        : visible ? [exactArtifact] : [];
+      const delayMs = artifactPage === options.delayedArtifactListPage
+        ? options.artifactListPageDelayMs ?? 0
+        : options.artifactListDelayMs ?? 0;
+      if (artifactPage === options.delayedArtifactListPage) options.onDelayedPageRequest?.();
+      await waitVirtualDelay(options.clock, delayMs, signal);
+      return jsonReply(200, { artifacts });
     }
     if (url.pathname === `/repos/upstream/vega/actions/artifacts/${artifactId}/zip`) {
+      await waitVirtualDelay(options.clock, options.zipDelayMs ?? 0, signal);
+      if (options.zipBodyDelayMs !== undefined && options.clock !== undefined) {
+        return delayedZipBodyReply(zipBytes, options.zipBodyDelayMs, options.clock, signal, options.onZipBodyFlush);
+      }
       return zipReply(zipBytes);
     }
     return jsonReply(404, { message: 'not found' });
@@ -433,29 +587,48 @@ async function produceEvidence(t: TestContext, options: ProduceEvidenceOptions):
   };
 }
 
-function producedEvidenceApiFixture(evidence: readonly ProducedEvidence[]): InMemoryApi {
+interface ProducedEvidenceFixtureOptions {
+  readonly clock?: VirtualClock;
+  readonly visibilityDelays?: ReadonlyMap<number, number>;
+  readonly onArchiveResponse?: (responseCount: number) => void;
+}
+
+function producedEvidenceApiFixture(
+  evidence: readonly ProducedEvidence[],
+  options: ProducedEvidenceFixtureOptions = {},
+): InMemoryApi {
+  const now = options.clock?.now ?? (() => 0);
+  const started = now();
+  let firstRunListAt: number | undefined;
+  let archiveResponses = 0;
+  const visibilityDelays = options.visibilityDelays ?? new Map<number, number>();
+  const visible = (item: ProducedEvidence): boolean =>
+    now() - (firstRunListAt ?? started) >= (visibilityDelays.get(item.runId) ?? 0);
   return buildInMemoryApi((url) => {
     if (url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
-      return jsonReply(200, { workflow_runs: evidence.map((item) => approvalRun(item.runId)) });
+      firstRunListAt ??= now();
+      return jsonReply(200, { workflow_runs: evidence.filter(visible).map((item) => approvalRun(item.runId)) });
     }
     const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
     if (artifactListMatch !== null) {
       const item = evidence.find((entry) => entry.runId === Number(artifactListMatch[1]));
       return jsonReply(200, {
-        artifacts: item === undefined ? [] : [{ id: item.artifactId, name: item.artifactName, expired: false }],
+        artifacts: item === undefined || !visible(item) ? [] : [{ id: item.artifactId, name: item.artifactName, expired: false }],
       });
     }
     const zipMatch = /^\/repos\/upstream\/vega\/actions\/artifacts\/(\d+)\/zip$/.exec(url.pathname);
     if (zipMatch !== null) {
       const item = evidence.find((entry) => entry.artifactId === Number(zipMatch[1]));
-      if (item === undefined) return jsonReply(404, { message: 'not found' });
+      if (item === undefined || !visible(item)) return jsonReply(404, { message: 'not found' });
+      archiveResponses += 1;
+      options.onArchiveResponse?.(archiveResponses);
       return zipReply(item.zip);
     }
     return jsonReply(404, { message: 'not found' });
   });
 }
 
-function staleThenCurrentApiFixture() {
+function staleThenCurrentApiFixture(hiddenRunLists = 0) {
   const staleRecord = approvalRecord({
     mergeSha: '7'.repeat(40),
     producerRunId: String(runId + 100),
@@ -477,15 +650,20 @@ function staleThenCurrentApiFixture() {
     zip: zipSingleFile('approval-record.json', `${JSON.stringify(currentRecord, null, 2)}\n`),
   };
   const evidence = [stale, current];
+  let runLists = 0;
   const api = buildInMemoryApi((url) => {
     if (url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
-      return jsonReply(200, { workflow_runs: [approvalRun(stale.runId), approvalRun(current.runId)] });
+      runLists += 1;
+      const runs = runLists > hiddenRunLists ? [approvalRun(stale.runId), approvalRun(current.runId)] : [approvalRun(stale.runId)];
+      return jsonReply(200, { workflow_runs: runs });
     }
     const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
     if (artifactListMatch !== null) {
       const requestedRunId = Number(artifactListMatch[1]);
       const item = evidence.find((entry) => entry.runId === requestedRunId);
-      if (item === undefined) return jsonReply(200, { artifacts: [] });
+      if (item === undefined || (item.runId === current.runId && runLists <= hiddenRunLists)) {
+        return jsonReply(200, { artifacts: [] });
+      }
       return jsonReply(200, {
         artifacts: [{ id: item.artifactId, name: approvalNameForRun(item.runId), expired: false }],
       });
@@ -513,6 +691,7 @@ async function runConsumer(
   api: InMemoryApi,
   args: readonly string[] = [],
   candidateFiles: ReadonlyMap<string, string> = defaultCandidateFiles,
+  clock?: VirtualClock,
 ): Promise<ConsumerResult> {
   const outer = mkdtempSync(join(cacheRoot, 'svega-approval-consumer-'));
   t.after(() => rmSync(outer, { recursive: true, force: true }));
@@ -535,7 +714,18 @@ async function runConsumer(
     GITHUB_TOKEN: 'fixture-token',
   };
   const runConsumerInProcess = await loadConsumerRunner();
-  const res = await runConsumerInProcess({ argv: cliArgs, env, fetchImpl: api.fetchImpl });
+  const res = await runConsumerInProcess({
+    argv: cliArgs,
+    env,
+    fetchImpl: api.fetchImpl,
+    ...(clock === undefined
+      ? {}
+      : {
+          nowImpl: clock.now,
+          sleepImpl: (ms: number) => clock.sleep(ms),
+          timeoutSignalImpl: clock.timeoutSignal,
+        }),
+  });
   let output = '';
   try {
     output = readFileSync(outputPath, 'utf8');
@@ -846,4 +1036,196 @@ test('not-required releases only a revision recorded with no executable-config i
   const inconsistentResult = await runConsumer(t, inconsistent, ['--once']);
   assert.equal(inconsistentResult.status, 1);
   assert.match(inconsistentResult.stderr, /not-required|executable-config/i);
+});
+
+test('consumer waits for asynchronously visible artifacts within the configured bound', async (t) => {
+  const clock = createVirtualClock();
+  const api = consumerApiFixture({ clock, hiddenArtifactLists: 2 });
+  const result = await runConsumer(t, api, ['--timeout-ms', '1000', '--interval-ms', '5'], defaultCandidateFiles, clock);
+  const artifactListRequests = api.requests.filter((request) => request.url.includes(`/actions/runs/${runId}/artifacts`)).length;
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(artifactListRequests >= 3, `expected polling, saw ${artifactListRequests} artifact list requests`);
+});
+
+test('consumer bounds delayed workflow-run paging at the overall deadline', async (t) => {
+  const clock = createVirtualClock();
+  const api = consumerApiFixture({
+    clock,
+    paginateMatch: true,
+    delayedWorkflowRunPage: 2,
+    workflowRunPageDelayMs: 300,
+    onDelayedPageRequest: () => clock.advance(120),
+  });
+  const started = clock.now();
+  const result = await runConsumer(t, api, ['--timeout-ms', '120', '--interval-ms', '10'], defaultCandidateFiles, clock);
+  const elapsed = clock.now() - started;
+  const runListRequests = api.requests.filter((request) => request.url.includes('/actions/workflows/ci-approval.yml/runs'));
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bounded waiting|did not complete/i);
+  assert.equal(runListRequests.length, 2);
+  assert.equal(api.requests.some((request) => request.url.includes(`/actions/runs/${runId}/artifacts`)), false);
+  assert.ok(elapsed < 1500, `expected bounded polling, took ${elapsed}ms`);
+});
+
+test('consumer makes no later per-run artifact requests after the overall deadline', async (t) => {
+  const clock = createVirtualClock();
+  const delayedRuns = [0, 1, 2, 3].map((offset) => ({
+    id: runId + offset,
+    run_attempt: runAttempt,
+    event: 'pull_request_target',
+    path: approvalWorkflowPath,
+    status: 'completed',
+    conclusion: 'success',
+  }));
+  const api = consumerApiFixture({
+    clock,
+    runs: delayedRuns,
+    hiddenArtifactLists: 100,
+    artifactListDelayMs: 300,
+  });
+  const started = clock.now();
+  const result = await runConsumer(t, api, ['--timeout-ms', '120', '--interval-ms', '10'], defaultCandidateFiles, clock);
+  const elapsed = clock.now() - started;
+  const artifactListRequests = api.requests.filter((request) => request.url.includes('/artifacts?per_page=100'));
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bounded waiting|did not complete/i);
+  assert.equal(artifactListRequests.length, 1);
+  assert.ok(elapsed < 1500, `expected bounded polling, took ${elapsed}ms`);
+});
+
+test('consumer bounds delayed artifact pagination at the overall deadline', async (t) => {
+  const clock = createVirtualClock();
+  const api = consumerApiFixture({
+    clock,
+    paginateArtifactMatch: true,
+    delayedArtifactListPage: 2,
+    artifactListPageDelayMs: 300,
+    onDelayedPageRequest: () => clock.advance(120),
+  });
+  const result = await runConsumer(t, api, ['--timeout-ms', '120', '--interval-ms', '10'], defaultCandidateFiles, clock);
+  const artifactListRequests = api.requests.filter((request) => request.url.includes(`/actions/runs/${runId}/artifacts`));
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bounded waiting|did not complete/i);
+  assert.equal(artifactListRequests.length, 2);
+  assert.equal(api.requests.some((request) => request.url.includes(`/actions/artifacts/${artifactId}/zip`)), false);
+});
+
+test('consumer evaluates an exact artifact on its page before unrelated later pages', async (t) => {
+  const clock = createVirtualClock();
+  const api = consumerApiFixture({
+    clock,
+    paginateArtifactMatch: true,
+    exactArtifactOnFirstPage: true,
+    delayedArtifactListPage: 2,
+    artifactListPageDelayMs: 600,
+  });
+  const result = await runConsumer(t, api, ['--timeout-ms', '400', '--interval-ms', '10'], defaultCandidateFiles, clock);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /decision=approved/);
+  assert.equal(api.requests.some((request) => request.url.includes(`/actions/runs/${runId}/artifacts?per_page=100&page=2`)), false);
+  assert.equal(api.requests.some((request) => request.url.includes(`/actions/artifacts/${artifactId}/zip`)), true);
+});
+
+test('consumer bounds artifact data retrieval at the overall deadline', async (t) => {
+  const clock = createVirtualClock();
+  const api = consumerApiFixture({ clock, zipBodyDelayMs: 300 });
+  const started = clock.now();
+  const result = await runConsumer(t, api, ['--timeout-ms', '120', '--interval-ms', '10'], defaultCandidateFiles, clock);
+  const elapsed = clock.now() - started;
+  const zipRequests = api.requests.filter((request) => request.url.includes(`/actions/artifacts/${artifactId}/zip`));
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bounded waiting|did not complete/i);
+  assert.equal(zipRequests.length, 1);
+  assert.equal(result.output, '');
+  assert.ok(elapsed < 1500, `expected bounded retrieval, took ${elapsed}ms`);
+});
+
+test('consumer still accepts an exact record when retrieval completes within budget', async (t) => {
+  const clock = createVirtualClock();
+  const api = consumerApiFixture({ clock, artifactListDelayMs: 20, zipDelayMs: 20 });
+  const result = await runConsumer(t, api, ['--timeout-ms', '1000', '--interval-ms', '10'], defaultCandidateFiles, clock);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /decision=approved/);
+  assert.match(result.output, new RegExp(`digest=${digest}\n`));
+});
+
+test('consumer lets an artifact transfer use the remaining overall budget', async (t) => {
+  const clock = createVirtualClock();
+  const api = consumerApiFixture({
+    clock,
+    zipBodyDelayMs: 30,
+    onZipBodyFlush: () => clock.advance(10_100),
+  });
+  const result = await runConsumer(
+    t,
+    api,
+    ['--timeout-ms', '11500', '--interval-ms', '50'],
+    defaultCandidateFiles,
+    clock,
+  );
+  const zipRequests = api.requests.filter((request) => request.url.includes(`/actions/artifacts/${artifactId}/zip`));
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /decision=approved/);
+  assert.equal(zipRequests.length, 1);
+});
+
+test('consumer keeps polling past stale evidence until the exact revision appears', async (t) => {
+  const clock = createVirtualClock();
+  const api = staleThenCurrentApiFixture(1);
+  const result = await runConsumer(t, api, ['--timeout-ms', '1000', '--interval-ms', '10'], defaultCandidateFiles, clock);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${api.currentRunId}`));
+  assert.match(result.output, /decision=approved\n/);
+});
+
+test('consumer keeps polling past genuine unbound evidence until exact approval arrives', async (t) => {
+  const clock = createVirtualClock();
+  const unbound = await produceEvidence(t, { runId: runId + 310, mergeSha: null });
+  const approved = await produceEvidence(t, { runId: runId + 410, authorization: digest });
+  const api = producedEvidenceApiFixture([unbound, approved], {
+    clock,
+    visibilityDelays: new Map([[approved.runId, 120]]),
+  });
+  const result = await runConsumer(t, api, ['--timeout-ms', '1000', '--interval-ms', '15'], defaultCandidateFiles, clock);
+  const runListRequests = api.requests.filter((request) => request.url.includes('/actions/workflows/ci-approval.yml/runs'));
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${approved.runId}`));
+  assert.ok(runListRequests.length >= 2, `expected polling, saw ${runListRequests.length} run list requests`);
+});
+
+test('genuine unbound evidence alone times out without approval or denial', async (t) => {
+  const unbound = await produceEvidence(t, { runId: runId + 320, mergeSha: null });
+  const clock = createVirtualClock();
+  let archiveResponses = 0;
+  const api = producedEvidenceApiFixture([unbound], {
+    clock,
+    onArchiveResponse: (responseCount) => {
+      archiveResponses = responseCount;
+      if (archiveResponses === 2) clock.advance(180);
+    },
+  });
+  const result = await runConsumer(
+    t,
+    api,
+    ['--timeout-ms', '180', '--interval-ms', '30'],
+    defaultCandidateFiles,
+    clock,
+  );
+  const runListRequests = api.requests.filter((request) => request.url.includes('/actions/workflows/ci-approval.yml/runs'));
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /absent|still unavailable|no approval/i);
+  assert.equal(result.output, '');
+  assert.ok(runListRequests.length >= 2, `expected polling, saw ${runListRequests.length} run list requests`);
+  assert.ok(archiveResponses >= 2, `expected two archive responses, saw ${archiveResponses}`);
 });

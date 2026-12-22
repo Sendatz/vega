@@ -1,13 +1,14 @@
 import { execFileSync, execSync } from 'node:child_process';
 import {
-  existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync,
+  existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, posix, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-const explicitTarball = process.argv[2] ? resolve(process.argv[2]) : undefined;
+const tarUtf8 = new TextDecoder('utf-8', { fatal: true });
 
 const ALLOWED_EXACT = new Set([
   'package.json',
@@ -180,7 +181,172 @@ function auditRepoMetadata(findings) {
   return version;
 }
 
+function splitUstarPath(tarPath) {
+  const full = Buffer.from(tarPath, 'utf8');
+  if (full.length <= 100) return { name: full, prefix: Buffer.alloc(0) };
+  for (let i = 0; i < tarPath.length; i++) {
+    if (tarPath[i] !== '/') continue;
+    const prefix = Buffer.from(tarPath.slice(0, i), 'utf8');
+    const name = Buffer.from(tarPath.slice(i + 1), 'utf8');
+    if (prefix.length > 0 && prefix.length <= 155 && name.length > 0 && name.length <= 100) {
+      return { name, prefix };
+    }
+  }
+  return undefined;
+}
+
+function buildUstarHeader(split, isDir, execBit, size, mtimeSec) {
+  const header = Buffer.alloc(512, 0);
+  split.name.copy(header, 0);
+  header.write(isDir || execBit ? '0000755\0' : '0000644\0', 100, 'latin1');
+  header.write('0000000\0', 108, 'latin1');
+  header.write('0000000\0', 116, 'latin1');
+  header.write(`${(isDir ? 0 : size).toString(8).padStart(11, '0')}\0`, 124, 'latin1');
+  header.write(`${mtimeSec.toString(8).padStart(11, '0')}\0`, 136, 'latin1');
+  header.fill(0x20, 148, 156);
+  header[156] = isDir ? 0x35 : 0x30;
+  header.write('ustar\0', 257, 'latin1');
+  header.write('00', 263, 'latin1');
+  header.write('root\0', 265, 'latin1');
+  header.write('root\0', 297, 'latin1');
+  header.write('0000000\0', 329, 'latin1');
+  header.write('0000000\0', 337, 'latin1');
+  split.prefix.copy(header, 345);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i] ?? 0;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+  return header;
+}
+
+export function packSimpleTarGzSync(baseDir, entryName, tarballPath) {
+  const blocks = [];
+  const walk = (currentPath, relPath) => {
+    const st = lstatSync(currentPath);
+    const mtimeSec = Math.min(0o77777777777, Math.max(0, Math.floor(st.mtimeMs / 1000)));
+    if (st.isDirectory()) {
+      const split = splitUstarPath(`${relPath}/`);
+      if (!split) throw new Error(`Tar entry path too long: ${relPath}`);
+      blocks.push(buildUstarHeader(split, true, true, 0, mtimeSec));
+      const entries = readdirSync(currentPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        walk(join(currentPath, entry.name), `${relPath}/${entry.name}`);
+      }
+    } else if (st.isFile()) {
+      const split = splitUstarPath(relPath);
+      if (!split) throw new Error(`Tar entry path too long: ${relPath}`);
+      const data = readFileSync(currentPath);
+      blocks.push(buildUstarHeader(split, false, (st.mode & 0o111) !== 0, data.length, mtimeSec));
+      if (data.length > 0) {
+        blocks.push(data);
+        const rem = data.length % 512;
+        if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+      }
+    } else {
+      throw new Error(`Unsupported tar entry: ${currentPath}`);
+    }
+  };
+  walk(join(baseDir, entryName), entryName);
+  blocks.push(Buffer.alloc(1024, 0));
+  writeFileSync(tarballPath, gzipSync(Buffer.concat(blocks)));
+}
+
+function readTarFieldUtf8(block, start, len) {
+  const slice = block.subarray(start, start + len);
+  const nul = slice.indexOf(0);
+  const end = nul === -1 ? len : nul;
+  try {
+    return tarUtf8.decode(slice.subarray(0, end));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseTarOctalField(block, start, len) {
+  if (((block[start] ?? 0) & 0x80) !== 0) return undefined;
+  let raw = block.subarray(start, start + len).toString('latin1');
+  raw = raw.replace(/[\0 ]+$/, '').replace(/^ +/, '');
+  if (raw === '') return 0;
+  if (!/^[0-7]+$/.test(raw)) return undefined;
+  return Number.parseInt(raw, 8);
+}
+
+function tryReadSimpleTarGzEntriesSync(tarballPath) {
+  const st = statSync(tarballPath, { throwIfNoEntry: false });
+  if (!st?.isFile() || st.size > 16 * 1024 * 1024) return undefined;
+  let archive;
+  try {
+    archive = gunzipSync(readFileSync(tarballPath), { maxOutputLength: 64 * 1024 * 1024 });
+  } catch {
+    return undefined;
+  }
+  if (archive.length === 0 || archive.length % 512 !== 0) return undefined;
+  const entries = [];
+  let offset = 0;
+  while (offset + 512 <= archive.length) {
+    const block = archive.subarray(offset, offset + 512);
+    if (block.every((b) => b === 0)) break;
+    const expectedSum = parseTarOctalField(block, 148, 8);
+    if (expectedSum === undefined) return undefined;
+    let unsignedSum = 8 * 0x20;
+    let signedSum = 8 * 0x20;
+    for (let i = 0; i < 512; i++) {
+      if (i >= 148 && i < 156) continue;
+      const b = block[i] ?? 0;
+      unsignedSum += b;
+      signedSum += (b << 24) >> 24;
+    }
+    if (unsignedSum !== expectedSum && signedSum !== expectedSum) return undefined;
+    const size = parseTarOctalField(block, 124, 12);
+    if (size === undefined || size < 0) return undefined;
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > archive.length) return undefined;
+    const nextOffset = dataStart + ((size + 511) & ~511);
+    const typeflag = block[156] ?? 0;
+    if (typeflag === 0x35) {
+      if (size !== 0) return undefined;
+      offset = nextOffset;
+      continue;
+    }
+    if (typeflag !== 0 && typeflag !== 0x30) return undefined;
+    const rawName = readTarFieldUtf8(block, 0, 100);
+    if (!rawName) return undefined;
+    let fullName = rawName;
+    if (block.subarray(257, 262).toString('latin1') === 'ustar') {
+      const prefix = readTarFieldUtf8(block, 345, 155);
+      if (prefix === undefined) return undefined;
+      if (prefix !== '') fullName = `${prefix}/${rawName}`;
+    }
+    if (fullName.includes('\\') || /[\x00-\x1f\x7f]/.test(fullName) || posix.isAbsolute(fullName) || fullName.split('/').includes('..')) {
+      return undefined;
+    }
+    if (!fullName.endsWith('/')) {
+      entries.push({ name: fullName, data: archive.subarray(dataStart, dataEnd) });
+    }
+    offset = nextOffset;
+  }
+  return entries;
+}
+
 function auditTarball(tarballPath, findings) {
+  const inMemoryEntries = tryReadSimpleTarGzEntriesSync(tarballPath);
+  if (inMemoryEntries !== undefined) {
+    const files = [];
+    for (const entry of inMemoryEntries) {
+      const normalized = entry.name.replace(/^\.\//, '');
+      const rel = normalized.startsWith('package/') ? normalized.slice('package/'.length) : normalized;
+      if (!rel || rel.endsWith('/')) continue;
+      files.push(rel);
+      if (!isAllowedTarballPath(rel)) {
+        findings.push(`tarball:${rel}:1 [release/disallowed-file] Disallowed file in tarball: ${rel}`);
+      }
+      const content = entry.data.toString('utf8');
+      scanText(`tarball:${rel}`, content, findings);
+      scanText(`tarball:${rel}`, content, findings, [RETIRED_PUN_RULE]);
+    }
+    return files.length;
+  }
+
   const extractDir = mkdtempSync(join(tmpdir(), 'svega-audit-extract-'));
   try {
     const listed = execFileSync('tar', ['-tzf', tarballPath], { encoding: 'utf8' })
@@ -211,40 +377,62 @@ function auditTarball(tarballPath, findings) {
   }
 }
 
-const findings = [];
-const version = auditRepoMetadata(findings);
+export function runReleaseAudit(argv = []) {
+  const explicitTarball = argv[0] ? resolve(argv[0]) : undefined;
+  const findings = [];
+  const version = auditRepoMetadata(findings);
 
-let tempPackDir;
-try {
-  let tarballPath = explicitTarball;
-  if (tarballPath === undefined) {
-    execFileSync('npm', ['run', 'check'], { cwd: repoRoot, stdio: 'inherit' });
-    tempPackDir = mkdtempSync(join(tmpdir(), 'svega-audit-pack-'));
-    const [pack] = JSON.parse(execSync('npm pack --json', {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      env: { ...process.env, npm_config_pack_destination: tempPackDir },
-    }));
-    tarballPath = join(tempPackDir, 'package.tgz');
-    renameSync(join(tempPackDir, pack.filename), tarballPath);
+  let tempPackDir;
+  try {
+    let tarballPath = explicitTarball;
+    if (tarballPath === undefined) {
+      execFileSync('npm', ['run', 'check'], { cwd: repoRoot, stdio: 'inherit' });
+      tempPackDir = mkdtempSync(join(tmpdir(), 'svega-audit-pack-'));
+      const [pack] = JSON.parse(execSync('npm pack --json', {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        env: { ...process.env, npm_config_pack_destination: tempPackDir },
+      }));
+      tarballPath = join(tempPackDir, 'package.tgz');
+      renameSync(join(tempPackDir, pack.filename), tarballPath);
+    }
+
+    const fileCount = auditTarball(tarballPath, findings);
+
+    if (findings.length > 0) {
+      const stderr = `${findings.map((hit) => `${hit}\n`).join('')}release-audit fail (${findings.length} findings)\n`;
+      return { status: 1, stdout: '', stderr };
+    }
+
+    if (explicitTarball === undefined) {
+      execFileSync(process.execPath, [join(repoRoot, 'scripts', 'tarball-smoke.mjs'), tarballPath], {
+        cwd: repoRoot,
+        stdio: 'inherit',
+      });
+    }
+
+    return {
+      status: 0,
+      stdout: `release-audit pass (${version}, ${fileCount} tarball files clean)\n`,
+      stderr: '',
+    };
+  } finally {
+    if (tempPackDir !== undefined) rmSync(tempPackDir, { recursive: true, force: true });
   }
+}
 
-  const fileCount = auditTarball(tarballPath, findings);
-
-  if (findings.length > 0) {
-    for (const hit of findings) process.stderr.write(`${hit}\n`);
-    process.stderr.write(`release-audit fail (${findings.length} findings)\n`);
-    process.exit(1);
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
   }
+}
 
-  if (explicitTarball === undefined) {
-    execFileSync(process.execPath, [join(repoRoot, 'scripts', 'tarball-smoke.mjs'), tarballPath], {
-      cwd: repoRoot,
-      stdio: 'inherit',
-    });
-  }
-
-  process.stdout.write(`release-audit pass (${version}, ${fileCount} tarball files clean)\n`);
-} finally {
-  if (tempPackDir !== undefined) rmSync(tempPackDir, { recursive: true, force: true });
+if (isDirectExecution()) {
+  const result = runReleaseAudit(process.argv.slice(2));
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  if (result.status !== 0) process.exit(result.status);
 }
