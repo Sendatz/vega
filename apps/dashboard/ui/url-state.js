@@ -51,6 +51,7 @@ export function taskViewPatch(key, params = snapshot().params) {
       target: null, passed: null, first: null, task: null,
       view: key === "stale" ? "open" : view === "all" ? null : view,
       attention: key,
+      ids: null,
       ...(key === "stale" && { "f.stage": null }),
     };
   }
@@ -59,6 +60,7 @@ export function taskViewPatch(key, params = snapshot().params) {
     view: key === "all" ? null : key,
     "f.stage": null,
     attention: attention === "stale" ? null : attention,
+    ids: null,
   };
 }
 export const chapters = {
@@ -73,6 +75,7 @@ export const sections = {
   quality: "品質",
   ci: "CI と SLO",
   compare: "比較",
+  economics: "経済性・介入",
 };
 
 const redirectViews = {
@@ -301,6 +304,7 @@ export function readFilters(params = snapshot().params) {
     target: params.get("target") === "attempts" ? "attempts" : "tasks",
     view,
     q: params.get("q") ?? "",
+    ids: (params.get("ids") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     facets,
     failed: params.get("failed") === "true",
     passed: params.get("passed") ?? "",

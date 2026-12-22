@@ -1,6 +1,7 @@
 import { useLoadingHeight } from "../use-loading-height.js";
 import { CardLayoutEditor, CardTitle, useCardLayout } from "../components/CardLayout.jsx";
 import { ExecutionTiming } from "./ExecutionTiming.jsx";
+import { EconomicsSection } from "./EconomicsSection.jsx";
 import { automaticStep } from "./timing-period.js";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
@@ -303,6 +304,9 @@ const cardGroups = {
   compare: { title: sections.compare, cards: {
     throughput: "グループ別スループット", cycle: "グループ別サイクルタイム P50", table: "グループ別の比較",
   } },
+  economics: { title: sections.economics, cards: {
+    models: "モデル別の原価と成功単価", interventions: "人間の介入", regressions: "7日・30日コホート回帰", causes: "再発原因 ID",
+  } },
 };
 
 export default function Analytics({ overview }) {
@@ -379,6 +383,7 @@ export default function Analytics({ overview }) {
   const dist = useApi("/api/v2/distribution", { ...rangeParams(app.range), measure: "cycle" });
   const events = useApi("/api/v2/events", { ...rangeParams(app.range), kinds: "ci,stop,policy" });
   const slo = useApi("/api/v2/slo", { windowDays: app.metrics.sloWindowDays, target: app.metrics.sloTarget });
+  const economics = useApi("/api/v2/economics", rangeParams(app.range), { enabled: open.economics });
   const tasks = useAllTasks("tasks");
   const size = useLoadingHeight([main, flow, dist, events, overview].some((result) => !result.fresh && result.loading));
   const data = main.current;
@@ -499,6 +504,9 @@ export default function Analytics({ overview }) {
         </Section>
         <Section id="compare" title={sections.compare} open={open.compare} onToggle={() => toggle("compare")}>
           <GroupCompare base={base} layout={layout} />
+        </Section>
+        <Section id="economics" title={sections.economics} open={open.economics} onToggle={() => toggle("economics")}>
+          <EconomicsSection economics={economics} layout={layout} />
         </Section>
       </div>
     </ChartSyncProvider>
