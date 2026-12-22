@@ -138,7 +138,7 @@ import { verifyDispatchTarget } from './core/dispatch-target.js';
 import { observeTaskPool } from './runners/work-observation-pool.js';
 import { ratchetAssertionSites, ratchetStrictAssertionSites } from './runners/ts-assertion-ratchet.js';
 import { runFlutterStaticChecks } from './runners/flutter.js';
-import { formatFormalReportText, runFormalChecks, runFormalGateChecks } from './runners/formal.js';
+import { formatFormalReportText, runFormalChecks, runFormalGateChecks, type FormalTypedExecutor } from './runners/formal.js';
 import { runGenericCustomChecks, runGenericTest, withoutReceiptSigningKeys } from './runners/generic.js';
 import { finalizeMissionJob, formatMissionReportText, loadPreparedMissionRun, prepareMission, runMission, runMissionGate, snapshotTreeSha } from './runners/mission.js';
 import type { MissionReport } from './runners/mission.js';
@@ -184,6 +184,7 @@ export interface CliIO {
   readonly remoteFetch?: typeof fetch;
   readonly remoteInstallInfo?: DetectedInstallInfo;
   readonly workExecutor?: WorkExecutor;
+  readonly formalTypedExecutor?: FormalTypedExecutor;
   readonly commandExecutor?: (
     spec: HarnessCommandSpec & { readonly env?: NodeJS.ProcessEnv },
   ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
@@ -609,6 +610,7 @@ function doctorOptions(args: Invocation) {
     ...(args.homeOverride === undefined ? {} : { homeDir: args.homeOverride }),
     ...(mode === undefined ? {} : { pstackMode: mode }),
     ...(svegaBin === undefined ? {} : { svegaBin }),
+    ...(args.io.formalTypedExecutor === undefined ? {} : { formalTypedExecutor: args.io.formalTypedExecutor }),
   };
 }
 
@@ -2756,6 +2758,7 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
       packFormalDirs,
       requiredModelChecks: resolved.policy.requiredModelChecks,
       env: args.env,
+      ...(args.io.formalTypedExecutor === undefined ? {} : { typedExecutor: args.io.formalTypedExecutor }),
     }),
     runStructuralTestBudgetGate({
       worktreeRoot: repo.root,
@@ -6757,6 +6760,7 @@ async function formal(args: Invocation): Promise<number> {
     verifyMutants: args.flag('verify-mutants'),
     ...(specId === undefined ? {} : { specId }),
     env: args.env,
+    ...(args.io.formalTypedExecutor === undefined ? {} : { typedExecutor: args.io.formalTypedExecutor }),
   });
   args.print(report, formatFormalReportText(report));
   return report.status === 'pass' ? 0 : 1;

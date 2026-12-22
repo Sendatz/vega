@@ -32,7 +32,7 @@ const unsplitFiles = new Set([
 const seedWeightsMs = {
   'dist/phase5-mutants.test.js': 12500,
   'dist/runners/test-evidence.test.js': 4200,
-  'dist/cli.test.js': 2200,
+  'dist/cli.test.js': 1500,
   'dist/runners/feature-step.test.js': 2500,
   'dist/runners/feature-driver-lifetime.test.js': 2400,
   'dist/run-tests.test.js': 1900,
@@ -51,7 +51,7 @@ const seedWeightsMs = {
   'dist/ci-approval-consumer.test.js': 550,
   'dist/runners/feature-driver-artifacts.test.js': 980,
   'dist/runners/local-commit.test.js': 940,
-  'dist/capability-contract.test.js': 350,
+  'dist/capability-contract.test.js': 200,
   'dist/runners/test-budget-node.test.js': 920,
   'dist/runners/autonomous-loop.test.js': 800,
   'dist/runners/formal-concurrency.test.js': 900,

@@ -30,12 +30,15 @@ const cleanCliGitEnv: NodeJS.ProcessEnv = {
 
 export async function invokeWith(
   options: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly formalTypedExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['formalTypedExecutor'];
     readonly commandExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['commandExecutor'];
   },
   ...args: string[]
 ) {
   const res = await runCliInProcess(args, {
-    env: cleanCliGitEnv,
+    env: options.env ?? cleanCliGitEnv,
+    ...(options.formalTypedExecutor === undefined ? {} : { formalTypedExecutor: options.formalTypedExecutor }),
     ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
   });
   return { code: res.code, stdout: res.stdout, stderr: res.stderr };
