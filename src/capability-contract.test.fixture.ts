@@ -29,12 +29,16 @@ export function fixture(t: TestContext, parent = tmpdir()) {
   const git = (...args: string[]) => (tryExecGitSyncInProcess(repo, args, env) ?? execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' })).trim();
 
   async function run(args: readonly string[], code = 0, options: {
-    readonly input?: string; readonly env?: NodeJS.ProcessEnv; readonly stderr?: RegExp;
+    readonly input?: string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly stderr?: RegExp;
+    readonly formalTypedExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['formalTypedExecutor'];
   } = {}) {
     const result = await runCliInProcess(['--cwd', repo, ...args], {
       cwd: root,
       env: { ...env, ...options.env },
       ...(options.input === undefined ? {} : { input: options.input }),
+      ...(options.formalTypedExecutor === undefined ? {} : { formalTypedExecutor: options.formalTypedExecutor }),
       timeoutMs: 30_000,
     });
     assert.equal(result.code, code, `${args.join(' ')}\n${result.stderr}${result.stdout}`);

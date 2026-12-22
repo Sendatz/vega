@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { inspectHarnessStatuses } from '../adapters/harness-installer.js';
 import { detectOrchestrators } from '../adapters/orchestrators.js';
-import { probeQuintTool } from '../runners/formal.js';
+import { probeQuintTool, type FormalTypedExecutor } from '../runners/formal.js';
 import type {
   BootstrapProposal,
   BootstrapState,
@@ -95,6 +95,7 @@ export interface DoctorOptions {
   readonly svegaBin?: string;
   readonly pstackMode?: PstackMode;
   readonly currentVersion?: string;
+  readonly formalTypedExecutor?: FormalTypedExecutor;
 }
 
 export interface InspectUpgradeOptions {
@@ -1328,6 +1329,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     env,
     registrations: packRegistryResult.ok ? packRegistryResult.registrations : [],
     pkgRaw,
+    ...(options.formalTypedExecutor === undefined ? {} : { formalTypedExecutor: options.formalTypedExecutor }),
   });
   const tsconfigCheck = worktree === undefined ? undefined : inspectTsconfigStrictness(worktreeRoot, stack);
   const hygieneCheck = worktree !== undefined && stack === 'node-ts'
@@ -1348,8 +1350,9 @@ async function inspectDoctorModels(params: {
   readonly env: NodeJS.ProcessEnv;
   readonly registrations: readonly PackRegistration[];
   readonly pkgRaw: unknown;
+  readonly formalTypedExecutor?: FormalTypedExecutor;
 }): Promise<DoctorCheck | undefined> {
-  const { worktreeRoot, worktree, cachePacksDir, stack, remoteUrl, env, registrations, pkgRaw } = params;
+  const { worktreeRoot, worktree, cachePacksDir, stack, remoteUrl, env, registrations, pkgRaw, formalTypedExecutor } = params;
   const repositoryModelDirs: string[] = [];
   const packFormalDirs: { readonly dir: string; readonly packId?: string; readonly packScope?: PackLayer }[] = [];
   const requiredModelChecks: { readonly selector: ModelRequirementSelector; readonly packId: string }[] = [];
@@ -1433,6 +1436,7 @@ async function inspectDoctorModels(params: {
     worktreeRoot,
     packDirs: packFormalDirs.map((pack) => pack.dir),
     env,
+    ...(formalTypedExecutor === undefined ? {} : { typedExecutor: formalTypedExecutor }),
   });
 
   const hasRequired = requiredModelChecks.length > 0;

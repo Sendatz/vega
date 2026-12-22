@@ -1415,6 +1415,7 @@ export async function runCliInProcess(
     readonly input?: string;
     readonly timeoutMs?: number;
     readonly workExecutor?: WorkExecutor;
+    readonly formalTypedExecutor?: CliIO['formalTypedExecutor'];
     readonly commandExecutor?: CliIO['commandExecutor'];
   } = {},
 ): Promise<CliRunResult> {
@@ -1451,6 +1452,7 @@ export async function runCliInProcess(
     stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
     stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
     workExecutor: options.workExecutor ?? inProcessCliWorkExecutor,
+    ...(options.formalTypedExecutor === undefined ? {} : { formalTypedExecutor: options.formalTypedExecutor }),
     ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
   });
   const code = options.env !== undefined ? await withAmbientEnv(options.env, execute) : await execute();

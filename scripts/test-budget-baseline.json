@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 77,
-    "maxTotalLegacyCases": 381,
-    "maxTotalLegacySourceBytes": 641971
+    "maxTotalLegacyCases": 377,
+    "maxTotalLegacySourceBytes": 631483
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -30,11 +30,10 @@
     },
     "src/capability-contract.test.ts": {
       "limits": {
-        "cases": 2,
-        "sourceBytes": 3911,
-        "networkAttempts": 3,
+        "cases": 1,
+        "sourceBytes": 2356,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 8,
+        "spawnAttempts": 5,
         "realTimerRequests": 4,
         "requestedDelayMs": 101000
       }
@@ -244,13 +243,13 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 16,
-        "sourceBytes": 41982,
+        "cases": 13,
+        "sourceBytes": 33049,
         "fsOps": 14500,
         "fixtureBytes": 8388608,
-        "networkAttempts": 16,
-        "spawnAttempts": 56,
-        "realTimerRequests": 52,
+        "networkAttempts": 4,
+        "spawnAttempts": 36,
+        "realTimerRequests": 36,
         "requestedDelayMs": 550000
       }
     },

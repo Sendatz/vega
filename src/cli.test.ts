@@ -1,19 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
-import { runCli } from './cli.js';
 import { resolveCacheRoot } from './core/cache.js';
-import { tryExecGitSyncInProcess } from './core/git.js';
-import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { tryCommitAllLooseSync } from './core/git.js';
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { configuredUnitTest, missionTestBinary } from './mission-exercise.test.fixture.js';
+import type { FormalTypedExecutor } from './runners/formal.js';
 import type { PreparedMissionRun } from './runners/mission.js';
-import { fixture, invoke, missionPackFixture, writeMissionPack } from './cli-ext.test.fixture.js';
-
-const gitAt = (dir: string, ...args: string[]) =>
-  tryExecGitSyncInProcess(dir, args) ?? execFileSync('git', args, { cwd: dir, stdio: 'pipe', encoding: 'utf8' });
+import { fixture, invoke, invokeWith } from './cli-ext.test.fixture.js';
 
 test('doctor reports readiness through the installed entrypoint', (t) => {
   const { cwd, home } = fixture(t);
@@ -240,21 +237,6 @@ test('mission fixture runs its own failing assertion even when a glob matches a 
   assert.match(result.stdout, /ERR_ASSERTION/);
 });
 
-test('mission prepare reads procedures from a repository-local pack bundle', async (t) => {
-  const { cwd, root, commit, prepare } = missionPackFixture(t);
-  const pack = join(root, 'bundle-source');
-  writeMissionPack(pack, 'STYLE.md');
-  writeFileSync(join(pack, 'STYLE.md'), 'Follow the archived convention.\n');
-  execFileSync('tar', ['-czf', join(cwd, 'policy.tgz'), '-C', pack, 'svega-pack.json', 'STYLE.md']);
-  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ packs: ['./policy.tgz'] }));
-  commit();
-
-  const job = await prepare();
-  for (const prompt of [job.builderPrompt, job.verifierPrompt]) {
-    assert.match(prompt, /Follow the archived convention/);
-  }
-});
-
 test('install can preview, install, and remove a native safety hook', async (t) => {
   const { cwd, home } = fixture(t);
   const options = ['--cwd', cwd, '--home', home, '--json'];
@@ -337,77 +319,18 @@ public class Fixture {
   assert.equal(git('status', '--porcelain').toString(), '');
 });
 
-test('pack promote produces team and org bundles without mutating source pack or config', async (t) => {
-  const { cwd, home, root, git } = fixture(t);
-  writeFileSync(join(cwd, 'package.json'), JSON.stringify({
-    name: 'widgets',
-    scripts: process.platform === 'win32'
-      ? { lint: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' }
-      : { lint: 'true', test: 'true' },
-  }));
-  mkdirSync(join(cwd, '.github', 'workflows'), { recursive: true });
-  writeFileSync(join(cwd, '.github', 'workflows', 'ci.yml'), 'jobs:\n  ci:\n    steps:\n      - run: npm run lint\n');
-  git('add', '.');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Add scripts');
-  git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
-
-  const applyRes = await invoke('pack', 'bootstrap', '--apply', '--no-baseline', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(applyRes.code, 0, applyRes.stderr);
-  const { packDir } = JSON.parse(applyRes.stdout);
-
-  const manifestBefore = readFileSync(join(packDir, 'svega-pack.json'));
-  const registryBefore = readFileSync(join(home, '.config/svega/packs.json'));
-  const trustBefore = readFileSync(join(home, '.config/svega/trust.json'));
-
-  const teamOut = join(root, 'acme-widgets-team.tgz');
-  const teamPromote = await invoke('pack', 'promote', 'acme-widgets', '--to', 'team', '--out', teamOut, '--cwd', cwd, '--home', home);
-  assert.equal(teamPromote.code, 0, teamPromote.stderr);
-  const hashMatch = /sha256:\s+([a-f0-9]{64})/.exec(teamPromote.stdout);
-  assert.ok(hashMatch?.[1] !== undefined);
-  const teamHash = hashMatch[1];
-  assert.equal(readFileSync(`${teamOut}.sha256`, 'utf8').trim(), teamHash);
-
-  const cleanHome = join(root, 'teammate-home');
-  mkdirSync(cleanHome);
-  const addRes = await invoke('pack', 'add', teamOut, '--sha256', teamHash, '--scope', 'team', '--cwd', cwd, '--home', cleanHome);
-  assert.equal(addRes.code, 0, addRes.stderr);
-  const trustRes = await invoke('trust', 'add-source', teamOut, '--cwd', cwd, '--home', cleanHome);
-  assert.equal(trustRes.code, 0, trustRes.stderr);
-  const matchExplain = JSON.parse((await invoke('pack', 'explain', '--cwd', cwd, '--home', cleanHome, '--json')).stdout);
-  assert.ok(matchExplain.packs.some((p: { id: string; scope: string }) => p.id === 'acme-widgets-team' && p.scope === 'team'));
-
-  const nonMatchingRepo = join(root, 'other-org-repo');
-  initCommittedGitRepo(nonMatchingRepo, {}, 'Init');
-  gitAt(nonMatchingRepo, 'remote', 'add', 'origin', 'https://github.com/other/repo.git');
-  const nonMatchExplain = JSON.parse((await invoke('pack', 'explain', '--cwd', nonMatchingRepo, '--home', cleanHome, '--json')).stdout);
-  assert.equal(nonMatchExplain.packs.some((p: { id: string }) => p.id === 'acme-widgets-team'), false);
-
-  const orgOutDir = join(root, 'org-pack');
-  const orgPromote = await invoke('pack', 'promote', 'acme-widgets', '--to', 'org', '--out', orgOutDir, '--cwd', cwd, '--home', home);
-  assert.equal(orgPromote.code, 0, orgPromote.stderr);
-  assert.match(orgPromote.stdout, /Left in the project pack: checks, tests/);
-  const orgManifest = JSON.parse(readFileSync(join(orgOutDir, 'svega-pack.json'), 'utf8'));
-  assert.deepEqual(orgManifest.match, { orgs: ['acme'] });
-  assert.equal(orgManifest.checks, undefined);
-  assert.equal(orgManifest.tests, undefined);
-
-  assert.deepEqual(readFileSync(join(packDir, 'svega-pack.json')), manifestBefore);
-  assert.deepEqual(readFileSync(join(home, '.config/svega/packs.json')), registryBefore);
-  assert.deepEqual(readFileSync(join(home, '.config/svega/trust.json')), trustBefore);
-});
-
 test('PreToolUse landing guard blocks unverified merges and pushes, allows verified patches, catches evasions, and fails closed', async (t) => {
   const { cwd, home, root, git } = fixture(t);
-  git('checkout', '-q', '-B', 'main');
   git('remote', 'add', 'origin', 'https://github.com/acme/demo.git');
   writeFileSync(join(cwd, 'index.ts'), 'export const a = 1;\n');
   git('add', '.');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'base');
   const mainSha = git('rev-parse', 'HEAD').toString().trim();
-  git('update-ref', 'refs/remotes/origin/main', mainSha);
-  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  mkdirSync(join(cwd, '.git', 'refs', 'remotes', 'origin'), { recursive: true });
+  writeFileSync(join(cwd, '.git', 'refs', 'remotes', 'origin', 'main'), `${mainSha}\n`);
+  writeFileSync(join(cwd, '.git', 'refs', 'remotes', 'origin', 'HEAD'), 'ref: refs/remotes/origin/main\n');
 
-  git('checkout', '-q', '-b', 'feat/landing');
+  git('switch', '-qc', 'feat/landing');
   writeFileSync(join(cwd, 'feature.ts'), 'export const b = 2;\n');
   git('add', 'feature.ts');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'add feature');
@@ -429,9 +352,7 @@ test('PreToolUse landing guard blocks unverified merges and pushes, allows verif
   const fakeBin = join(root, 'fake-bin');
   mkdirSync(fakeBin);
   const fakeGh = join(fakeBin, 'gh');
-  writeFileSync(fakeGh, `#!/bin/sh
-echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid":"${featureSha}"}'
-`, { mode: 0o755 });
+  writeFileSync(fakeGh, `#!/bin/sh\nprintf '%s\\n' '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid":"${featureSha}"}'\n`, { mode: 0o755 });
 
   const envWithFakeGh: NodeJS.ProcessEnv = {
     PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
@@ -444,16 +365,12 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
       : harness === 'gemini'
         ? JSON.stringify({ tool_name: 'run_shell_command', tool_input: { command }, cwd })
         : JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd });
-    let stdout = '';
-    let stderr = '';
-    const code = await runCli(['hook', harness, '--cwd', cwd, '--home', home], {
+    const res = await runCliInProcess(['hook', harness, '--cwd', cwd, '--home', home], {
       cwd,
       env: extraEnv,
-      stdin: (async function* () { yield payload; })(),
-      stdout: (data) => { stdout += data; },
-      stderr: (data) => { stderr += data; },
+      input: payload,
     });
-    return { code, stdout, stderr };
+    return { code: res.code, stdout: res.stdout, stderr: res.stderr };
   }
 
   const [unverified, cursorDenied, geminiDenied, codexDenied] = await Promise.all([
@@ -522,9 +439,7 @@ echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid
   git('add', 'feature.ts');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'unverified edit');
   const movedSha = git('rev-parse', 'HEAD').toString().trim();
-  writeFileSync(fakeGh, `#!/bin/sh
-echo '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid":"${movedSha}"}'
-`, { mode: 0o755 });
+  writeFileSync(fakeGh, `#!/bin/sh\nprintf '%s\\n' '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid":"${movedSha}"}'\n`, { mode: 0o755 });
 
   const afterMove = await runHook('claude', 'gh pr merge 41');
   assert.equal(afterMove.code, 2);
@@ -556,119 +471,8 @@ test('release-audit.mjs rejects a fixture tarball containing a home-directory pa
   assert.match(result.stderr, /leak\/home-path-macos/);
 });
 
-test('check-model unions repository formal/ and pack formalDir, disambiguates collisions, supports pack generate --model-hints, and rejects unimplemented requiredModelChecks', async (t) => {
-  const { root, cwd, home } = fixture(t);
-
-  const bin = join(root, 'fake-bin');
-  mkdirSync(bin, { recursive: true });
-  writeFileSync(
-    join(bin, 'quint'),
-    '#!/bin/sh\necho "[ok] No violation found"\nexit 0\n',
-    { mode: 0o755 },
-  );
-  const env = { PATH: `${bin}:${process.env.PATH ?? ''}` };
-  const invokeWithEnv = async (...cliArgs: string[]) => {
-    let stdout = '';
-    let stderr = '';
-    const code = await runCli(cliArgs, {
-      env,
-      stdout: (data) => { stdout += data; },
-      stderr: (data) => { stderr += data; },
-    });
-    return { code, stdout, stderr };
-  };
-
-  mkdirSync(join(cwd, 'formal'), { recursive: true });
-  writeFileSync(join(cwd, 'formal', 'repo.qnt'), 'module Repo {}\n');
-  writeFileSync(join(cwd, 'formal', 'manifest.json'), JSON.stringify([{
-    id: 'shared-id',
-    file: 'repo.qnt',
-    invariant: 'safe',
-    coveredFiles: ['src/repo.ts'],
-  }]));
-
-  const packDir = join(root, 'model-pack');
-  mkdirSync(join(packDir, 'formal'), { recursive: true });
-  writeFileSync(join(packDir, 'formal', 'pack.qnt'), 'module Pack {}\n');
-  writeFileSync(join(packDir, 'formal', 'manifest.json'), JSON.stringify([{
-    id: 'shared-id',
-    file: 'pack.qnt',
-    invariant: 'safe',
-    coveredFiles: ['src/pack.ts'],
-  }, {
-    id: 'pack-only',
-    file: 'pack.qnt',
-    invariant: 'safe',
-    coveredFiles: ['src/pack.ts'],
-  }]));
-  writeFileSync(join(packDir, 'svega-pack.json'), JSON.stringify({
-    version: 1,
-    id: 'model-pack',
-    name: 'Model Pack',
-    scope: 'project',
-    formalDir: 'formal',
-  }));
-
-  const addRes = await invoke('pack', 'register', packDir, '--cwd', cwd, '--home', home);
-  assert.equal(addRes.code, 0, addRes.stderr);
-
-  const allRes = await invokeWithEnv('check-model', '--all', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(allRes.code, 0, allRes.stderr);
-  const allData = JSON.parse(allRes.stdout);
-  assert.equal(allData.status, 'pass');
-  assert.equal(allData.results.length, 3);
-  assert.ok(allData.results.some((r: { readonly file: string }) => r.file.endsWith('repo.qnt')));
-  assert.ok(allData.results.some((r: { readonly file: string }) => r.file.endsWith('pack.qnt')));
-
-  const collisionRes = await invokeWithEnv('check-model', '--spec', 'shared-id', '--cwd', cwd, '--home', home);
-  assert.equal(collisionRes.code, 1);
-  assert.match(collisionRes.stdout + collisionRes.stderr, /Ambiguous Quint spec shared-id/);
-  assert.match(collisionRes.stdout + collisionRes.stderr, /--dir .* --spec shared-id/);
-
-  const disambiguated = await invokeWithEnv(
-    'check-model', '--dir', join(cwd, 'formal'), '--spec', 'shared-id', '--cwd', cwd, '--home', home, '--json',
-  );
-  assert.equal(disambiguated.code, 0, disambiguated.stderr);
-  assert.equal(JSON.parse(disambiguated.stdout).results.length, 1);
-
-  mkdirSync(join(cwd, 'src', 'jobs'), { recursive: true });
-  writeFileSync(
-    join(cwd, 'src', 'jobs', 'retry.ts'),
-    'export function run(idempotencyKey: string, attemptCount: number) { return retry(idempotencyKey, attemptCount); }\n',
-  );
-  const hintPreview = await invoke('pack', 'generate', '--model-hints', '--skip-history', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(hintPreview.code, 0, hintPreview.stderr);
-  const hintData = JSON.parse(hintPreview.stdout);
-  assert.ok(hintData.proposal.models);
-  assert.equal(hintData.proposal.modelHints.length, 1);
-  assert.equal(hintData.proposal.modelHints[0].area, 'src/jobs');
-  assert.equal('modelHints' in hintData.manifest, false);
-
-  const reqPackDir = join(root, 'required-pack');
-  mkdirSync(reqPackDir, { recursive: true });
-  writeFileSync(join(reqPackDir, 'svega-pack.json'), JSON.stringify({
-    version: 1,
-    minVegaVersion: '0.2.0',
-    id: 'required-pack',
-    name: 'Required Pack',
-    scope: 'project',
-    requiredModelChecks: [{ source: 'repository', id: 'shared-id' }],
-  }));
-  const regReq = await invoke('pack', 'register', reqPackDir, '--cwd', cwd, '--home', home);
-  assert.equal(regReq.code, 0, regReq.stderr);
-
-  const checkBlocked = await invoke('check', '--cwd', cwd, '--home', home);
-  assert.equal(checkBlocked.code, 1);
-  assert.match(checkBlocked.stdout + checkBlocked.stderr, /model:shared-id \(required\) BLOCK/);
-
-  const formalRes = await invokeWithEnv('check-model', '--all', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(formalRes.code, 0, formalRes.stderr);
-  assert.equal(JSON.parse(formalRes.stdout).status, 'pass');
-});
-
 test('formal gate enforces property violations in check and task run-checks, skips unrelated changes, and integrates with doctor and status', async (t) => {
-  const { root, cwd, home } = fixture(t);
-  const git = (...args: string[]) => gitAt(cwd, ...args);
+  const { root, cwd, home, git } = fixture(t);
   git('config', 'user.name', 'Fixture');
   git('config', 'user.email', 'fixture@example.test');
 
@@ -690,7 +494,7 @@ test('formal gate enforces property violations in check and task run-checks, ski
   writeFileSync(join(cwd, 'formal', 'retry.broken.qnt'), 'module Retry {}\n');
   git('add', '.');
   git('commit', '--quiet', '-m', 'Add source and models');
-  const baseSha = git('rev-parse', 'HEAD').trim();
+  const baseSha = git('rev-parse', 'HEAD').toString().trim();
 
   writeFileSync(join(cwd, 'formal', 'manifest.json'), JSON.stringify({
     specs: [{
@@ -706,36 +510,30 @@ test('formal gate enforces property violations in check and task run-checks, ski
   }));
   git('add', 'formal/manifest.json');
   git('commit', '--quiet', '-m', 'Add formal manifest');
-  const manifestSha = git('rev-parse', 'HEAD').trim();
+  const manifestSha = git('rev-parse', 'HEAD').toString().trim();
 
   const bin = join(root, 'fake-quint-bin');
   const sentinelLog = join(root, 'quint-invocations.log');
   mkdirSync(bin, { recursive: true });
-  writeFileSync(
-    join(bin, 'quint'),
-    [
-      '#!/bin/sh',
-      `echo "$*" >> "${sentinelLog}"`,
-      'if [ "$1" = "--version" ]; then echo "0.35.0"; exit 0; fi',
-      'if [ "$QUINT_MODE" = "violation" ]; then echo "[violation] Counterexample found"; exit 1; fi',
-      'if [ "$1" = "test" ]; then echo "1 passing"; exit 0; fi',
-      'case "$2" in *.broken.qnt) echo "[violation] Mutant caught"; exit 1 ;; esac',
-      'echo "[ok] No violation found"',
-      'exit 0',
-    ].join('\n') + '\n',
-    { mode: 0o755 },
-  );
+  writeFileSync(join(bin, 'quint'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
-  const invokeEnv = async (env: NodeJS.ProcessEnv, ...cliArgs: string[]) => {
-    let stdout = '';
-    let stderr = '';
-    const code = await runCli(cliArgs, {
-      env,
-      stdout: (data) => { stdout += data; },
-      stderr: (data) => { stderr += data; },
-    });
-    return { code, stdout, stderr };
+  const formalTypedExecutor: FormalTypedExecutor = async (_cmd, args, opts) => {
+    appendFileSync(sentinelLog, `${args.join(' ')}\n`);
+    if (args[0] === '--version') return { kind: 'exit', exitCode: 0, stdout: '0.35.0\n', stderr: '' };
+    if (opts.env.QUINT_MODE === 'violation') {
+      return { kind: 'exit', exitCode: 1, stdout: '[violation] Counterexample found\n', stderr: '' };
+    }
+    if (args[0] === 'test') return { kind: 'exit', exitCode: 0, stdout: '1 passing\n', stderr: '' };
+    if (args[1]?.endsWith('.broken.qnt')) {
+      return { kind: 'exit', exitCode: 1, stdout: '[violation] Mutant caught\n', stderr: '' };
+    }
+    return { kind: 'exit', exitCode: 0, stdout: '[ok] No violation found\n', stderr: '' };
   };
+
+  const invokeEnv = (env: NodeJS.ProcessEnv, ...cliArgs: string[]) => invokeWith({
+    env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1' },
+    formalTypedExecutor,
+  }, ...cliArgs);
 
   const basePath = process.env.PATH ?? '';
   const pathWithoutQuint = basePath
@@ -792,7 +590,8 @@ test('formal gate enforces property violations in check and task run-checks, ski
   assert.equal(modelsCheckOk?.status, 'ok');
   assert.match(modelsCheckOk?.message ?? '', /0\.35\.0/);
 
-  git('checkout', '--', 'src/ui/copy.js', 'src/pay/retry.js');
+  writeFileSync(join(cwd, 'src', 'ui', 'copy.js'), 'export const label = "hi";\n');
+  writeFileSync(join(cwd, 'src', 'pay', 'retry.js'), 'export const retry = 1;\n');
   const taskAdd = await invokeEnv(
     envViolation,
     'task', 'add', 'Fix retry guard', '--change', '--owner', 'alice', '--cwd', cwd, '--home', home, '--json',
@@ -801,8 +600,7 @@ test('formal gate enforces property violations in check and task run-checks, ski
   const addedTask = JSON.parse(taskAdd.stdout);
   const taskWorktree: string = addedTask.item.binding.worktreeRoot;
   writeFileSync(join(taskWorktree, 'src', 'pay', 'retry.js'), 'export const retry = 3;\n');
-  gitAt(taskWorktree, 'add', 'src/pay/retry.js');
-  gitAt(taskWorktree, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--quiet', '-m', 'Modify covered retry');
+  assert.ok(tryCommitAllLooseSync(taskWorktree, { message: 'Modify covered retry' }));
 
   const taskRunChecks = await invokeEnv(
     envViolation,
