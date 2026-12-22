@@ -62,3 +62,16 @@ test('Claude hooks block writes under locked directory patterns despite an appro
   assert.doesNotMatch(await hook('db/migrations-notes.txt', false), /"action": "block"/);
   assert.equal(git('status', '--porcelain', '--ignored'), '');
 });
+
+test('verify checks trust for the pack environment before running an approved command', async (t) => {
+  const { root, repo, run } = fixture(t);
+  const pack = writePack(root, { verify: { env: { FIXTURE_MARKER: 'pack environment' } } });
+  writeFileSync(join(repo, '.svega.json'), JSON.stringify({ verify: { command: 'printf "%s" "$FIXTURE_MARKER"' } }));
+  await run(['pack', 'add', pack]);
+  await run(['trust', 'approve']);
+
+  assert.match(await run(['verify', '--dry-run', '--json']), /"status": "dry-run"/);
+  assert.match(await run(['verify', '--json'], 1), /trust approval/);
+  await run(['trust', 'add-source', pack]);
+  assert.match(await run(['verify', '--json']), /"stdout": "pack environment"/);
+});

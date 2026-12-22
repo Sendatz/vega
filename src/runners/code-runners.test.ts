@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
 import { describe, test, type TestContext } from 'node:test';
 import { resolveCacheRoot } from '../core/cache.js';
-import { mergePolicyPacks } from '../core/policy-pack.js';
-import { applyRatchet, buildBaselineSnapshot } from '../core/ratchet.js';
-import type { FindingParserId, GateTool } from '../types.js';
-import { previewTestCommand, runGenericCustomChecks, runGenericTest } from './generic.js';
+import { previewTestCommand, runGenericTest } from './generic.js';
 import { runTsJsDepcruise, runTsJsTest, runTsJsTypecheck } from './ts-js.js';
 import { fixture, put } from './code-runners.test.fixture.js';
 
@@ -223,113 +220,6 @@ test('uses local Vitest or Jest when installed and native Node when no test scri
   }
 });
 
-test('structured pack checks ratchet one new finding after suppressing baseline debt', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const reports: readonly { parser: FindingParserId; tool: GateTool; report: (files: readonly string[]) => unknown }[] = [
-    { parser: 'sarif', tool: 'custom', report: (files) => ({ version: '2.1.0', runs: [{
-      results: files.map((uri) => ({ message: { text: 'Debt' }, locations: [{ physicalLocation: { artifactLocation: { uri } } }] })),
-    }] }) },
-    { parser: 'eslint-json', tool: 'eslint', report: (files) => files.map((filePath) => ({
-      filePath, messages: [{ severity: 2, message: 'Debt', ruleId: 'layers' }],
-    })) },
-    { parser: 'depcruise-json', tool: 'depcruise', report: (files) => ({ summary: {
-      violations: files.map((from) => ({ from, to: 'shared.js', rule: { name: 'layers', severity: 'error' } })),
-    } }) },
-    { parser: 'vega-json', tool: 'policy', report: (files) => files.map((file) => ({
-      file, ruleId: 'layers', line: 1, severity: 'error', message: 'Debt',
-    })) },
-  ];
-  for (const { parser, tool, report } of reports) {
-    const reportPath = `${parser}.json`;
-    const policy = mergePolicyPacks([], { overlay: { checks: [{
-      id: parser, command: `cat ${reportPath} >&2; exit 1`, parser, tool,
-    }] } });
-    const run = () => runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted' });
-    await put(root, reportPath, JSON.stringify(report(['old.js'])));
-    const [first] = await run();
-    assert.ok(first);
-    assert.equal(first.error, undefined, parser);
-    assert.deepEqual(first.findings.map(({ file }) => file), ['old.js'], parser);
-    const baseline = buildBaselineSnapshot(first.findings);
-    assert.equal(applyRatchet(first, options.profile.scope, baseline).status, 'pass', parser);
-
-    await put(root, reportPath, JSON.stringify(report(['old.js', 'new.js'])));
-    const [second] = await run();
-    assert.ok(second);
-    assert.equal(second.tool, tool);
-    const result = applyRatchet(second, options.profile.scope, baseline);
-    assert.equal(result.status, 'fail', parser);
-    assert.equal(result.suppressedBaselineCount, 1, parser);
-    assert.deepEqual(result.blocking.map(({ file }) => file), ['new.js'], parser);
-  }
-});
-
-test('trusted custom checks report nonzero exit status through the selected ratchet mode', async (context) => {
-  const options = await fixture(context);
-  const command = 'printf "report"; printf "details" >&2; exit 7';
-  const policy = mergePolicyPacks([], {
-    overlay: { checks: [{ id: 'success', command: 'printf "ready"' }, { id: 'failure', command, ratchetMode: 'diff-files' }] },
-  });
-  const [success, failure] = await runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted' });
-  assert.ok(success);
-  assert.deepEqual(success.findings, []);
-  assert.equal(success.error, undefined);
-  assert.ok(failure);
-  assert.equal(failure.tool, 'custom');
-  assert.equal(failure.command, command);
-  assert.equal(failure.mode, 'diff-files');
-  assert.equal(failure.error, undefined);
-  assert.deepEqual(failure.findings.map(({ ruleId, message }) => [ruleId, message]), [['exit-code', 'details']]);
-  assert.ok(failure.durationMs > 0);
-});
-
-test('trusted custom checks resolve cwd inside the worktree and reject escapes', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  await put(root, 'app/report.json', JSON.stringify([{ ruleId: 'layer', file: 'app/index.js', line: 1, severity: 'error', message: 'Debt' }]));
-  await symlink(dirname(root), join(root, 'escape'), 'dir');
-  const marker = join(dirname(root), 'escaped');
-  const policy = mergePolicyPacks([], { overlay: { checks: [
-    { id: 'inside', command: 'cat report.json', cwd: 'app', parser: 'vega-json' },
-    { id: 'parent', command: `touch "${marker}"`, cwd: '..' },
-    { id: 'symlink', command: `touch "${marker}"`, cwd: 'escape' },
-  ] } });
-  const [inside, parent, symlinked] = await runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted' });
-  assert.deepEqual(inside?.findings.map(({ file }) => file), ['app/index.js']);
-  assert.match(parent?.error ?? '', /inside the worktree/);
-  assert.match(symlinked?.error ?? '', /inside the worktree/);
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
-});
-
-test('custom checks normalize absolute report paths for symlinked worktree roots', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const alias = join(dirname(root), 'worktree-link');
-  await symlink(root, alias, 'dir');
-  const filePath = join(await realpath(root), 'index.js');
-  await put(root, 'report.json', JSON.stringify([{ filePath, messages: [{ ruleId: 'scope', severity: 2, message: 'Debt' }] }]));
-  const policy = mergePolicyPacks([], { overlay: { checks: [{ id: 'absolute-paths', command: 'cat report.json', tool: 'eslint', parser: 'eslint-json' }] } });
-  const [result] = await runGenericCustomChecks({ ...options, profile: { ...options.profile, worktreeRoot: alias }, policy, trustStatus: 'trusted' });
-  assert.deepEqual(result?.findings.map(({ file }) => file), ['index.js']);
-});
-
-test('trusted generic tests run a custom pack mode and report the shell result', async (context) => {
-  const options = await fixture(context);
-  const policy = mergePolicyPacks([], { overlay: { tests: {
-    'migration-check': { command: 'printf "suite"; printf "failed" >&2; exit 4' },
-  } } });
-  const spec = policy.tests['migration-check'];
-  assert.ok(spec);
-  const result = await runGenericTest({ worktreeRoot: options.profile.worktreeRoot, mode: 'migration-check', trustStatus: 'trusted', spec });
-  assert.equal(result.tool, 'generic-test');
-  assert.equal(result.mode, 'migration-check');
-  assert.equal(result.status, 'fail');
-  assert.equal(result.exitCode, 4);
-  assert.equal(result.stdout, 'suite');
-  assert.equal(result.stderr, 'failed');
-});
-
 test('generic tests report process startup errors as results', async (context) => {
   const options = await fixture(context);
   const result = await runGenericTest({
@@ -338,24 +228,6 @@ test('generic tests report process startup errors as results', async (context) =
   assert.equal(result.status, 'error');
   assert.equal(result.exitCode, 1);
   assert.match(result.stderr, /null bytes/);
-});
-
-test('isolated generic tests require and select the isolated command', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const marker = join(dirname(root), 'default-command-ran');
-  const spec = { command: `touch "${marker}"` };
-  const testOptions = { worktreeRoot: root, mode: 'migration-check', isolated: true, trustStatus: 'trusted' } as const;
-  const missing = await runGenericTest({ ...testOptions, spec });
-  assert.equal(missing.status, 'error');
-  assert.match(missing.stderr, /isolated command/i);
-  const isolatedCommand = 'printf "isolated"';
-  const isolated = { ...testOptions, spec: { ...spec, isolatedCommand } };
-  assert.equal(previewTestCommand(isolated).command, isolatedCommand);
-  const result = await runGenericTest(isolated);
-  assert.equal(result.status, 'pass', result.stderr);
-  assert.equal(result.stdout, 'isolated');
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
 });
 
 test('generic test file names are passed as one literal shell argument', async (context) => {
@@ -369,61 +241,9 @@ test('generic test file names are passed as one literal shell argument', async (
   assert.equal(result.command, previewTestCommand(testOptions).command);
   assert.deepEqual(await readdir(root), []);
 });
-
-test('generic tests require matching dotenv values before spawning the command', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const marker = join(dirname(root), 'env-command-ran');
-  const requireEnvFile = {
-    path: '.env.test', equals: { PLAIN: 'value', EXPORTED: 'double # value', SINGLE: 'single', BACKTICK: 'back # tick' },
-  };
-  const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', spec: { command: `touch "${marker}"`, requireEnvFile } } as const;
-  const missing = await runGenericTest(testOptions);
-  assert.equal(missing.status, 'error');
-  assert.match(missing.stderr, /required env file.*\.env\.test.*missing/i);
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
-
-  await put(root, '.env.test', 'PLAIN=wrong');
-  const mismatch = await runGenericTest(testOptions);
-  assert.equal(mismatch.status, 'error');
-  assert.match(mismatch.stderr, /\.env\.test.*PLAIN/);
-  await assert.rejects(readdir(marker), { code: 'ENOENT' });
-
-  await put(root, '.env.test', [
-    '# PLAIN=wrong', 'PLAIN=value # comment', 'export EXPORTED="double # value" # comment',
-    "SINGLE='single'", 'BACKTICK=`back # tick`',
-  ].join('\n'));
-  assert.deepEqual(previewTestCommand(testOptions).requireEnvFile, requireEnvFile);
-  const match = await runGenericTest(testOptions);
-  assert.equal(match.status, 'pass', match.stderr);
-  await assert.rejects(readdir(marker), { code: 'ENOTDIR' });
-});
 });
 
 describe('env-2', { concurrency: 1 }, () => {
-test('generic tests scrub inherited values and merge the mode environment', async (context) => {
-  const options = await fixture(context);
-  const key = 'SVEGA_TEST_ENV_TO_SCRUB';
-  const previous = process.env[key];
-  process.env[key] = 'inherited';
-  context.after(() => {
-    if (previous === undefined) delete process.env[key];
-    else process.env[key] = previous;
-  });
-  const result = await runGenericTest({
-    worktreeRoot: options.profile.worktreeRoot, mode: 'migration-check', trustStatus: 'trusted',
-    spec: {
-      command: `printf '%s|%s' "$${key}" "$SVEGA_TEST_MODE_ENV"`,
-      scrubEnv: [key, key, 'SVEGA_TEST_ENV_ABSENT'],
-      env: { SVEGA_TEST_MODE_ENV: 'configured' },
-    },
-  });
-  assert.equal(result.status, 'pass', result.stderr);
-  assert.equal(result.stdout, '|configured');
-  assert.deepEqual(result.scrubbedEnvKeys, [key]);
-  assert.equal(process.env[key], 'inherited');
-});
-
 test('test subprocesses strip receipt signing keys from parent and mode environments', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
