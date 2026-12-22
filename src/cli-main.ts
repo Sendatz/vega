@@ -25,6 +25,7 @@ import { reconcileObservedSnapshot } from './cli-work-snapshot.js';
 import { parseFeatureArguments } from './cli-feature-arguments.js';
 import { assertHoldRecordingOptions } from './cli-hold-options.js';
 import { landedIncidents } from './cli-landed-incidents.js';
+import { runTaskRecords, type TaskRecordAction } from './cli-interventions.js';
 import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch } from './cli-features.js';
 import { assertFeatureSources } from './cli-feature-sources.js';
 import { prepareLandedSources } from './cli-feature-sources.js';
@@ -394,6 +395,11 @@ const commands = {
       + '       svega task next\n'
       + '       svega task dispatch [--action -] [--json]\n'
       + '       svega task check-worker <task-id> <worker-id> <observation-file>\n'
+      + '       svega task intervention start <task-id> --by <operator> [--reason <text>] [--cause <cause-id>] [--at <UTC>]\n'
+      + '       svega task intervention end <task-id> [--id <int-id>] [--by <operator>] [--outcome <resolved|handed-back|stopped>] [--cause <cause-id>] [--reason <text>] [--at <UTC>]\n'
+      + '       svega task intervention list [<task-id>]\n'
+      + '       svega task record-regression <task-id> --by <operator> [--detected-at <UTC>] [--merged-at <UTC>] [--pr <n>] [--cause <cause-id>] [--fix-pr <n>] [--revert-sha <sha>] [--summary <text>]\n'
+      + '       svega task regressions [<task-id>]\n'
       + '       svega task plan-next --json\n'
       + '       svega task plan-waves --tasks <file|->',
     options: {
@@ -403,6 +409,8 @@ const commands = {
       finding: option, proof: option, 'expires-at': option,
       'scope-target': option, 'scope-decision': option, 'scope-reason': option,
       stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag, reason: option, note: option,
+      at: option, id: option, outcome: option, cause: option, 'detected-at': option, 'merged-at': option, pr: option,
+      'fix-pr': option, 'revert-sha': option,
     },
     summary: 'Track a bug fix or change from creation through review and merge.',
     group: 'tasks',
@@ -6114,7 +6122,7 @@ async function workDispatch(args: Invocation, state: Awaited<ReturnType<typeof w
 
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next' | 'check-worker' | 'dispatch'>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next' | 'check-worker' | 'dispatch' | TaskRecordAction>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -6133,10 +6141,13 @@ async function work(args: Invocation): Promise<number> {
     'plan-next': 'plan-next',
     'check-worker': 'check-worker',
     dispatch: 'dispatch',
+    intervention: 'intervention',
+    'record-regression': 'record-regression',
+    regressions: 'regressions',
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker, dispatch');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker, dispatch, intervention, record-regression, regressions');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
   if (action === 'plan-next') return workPlanNext(args);
@@ -6156,6 +6167,7 @@ async function work(args: Invocation): Promise<number> {
   }
   const state = await workState(args);
   if (action === 'dispatch') return workDispatch(args, state);
+  if (action === 'intervention' || action === 'record-regression' || action === 'regressions') return runTaskRecords(action, args, state);
   switch (action) {
     case 'add': return workAdd(args, state);
     case 'reproduce': return workRepro(args, state);
