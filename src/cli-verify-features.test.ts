@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import type { VerdictRecord } from './types.js';
@@ -9,40 +9,9 @@ import { computeVerdictReceiptDigest, signReceiptDigest } from './core/verdict-l
 import { unattendedDeployment, unattendedDigest } from './cli-feature-settings.js';
 import { recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
 import { checkVerifiedCandidate } from './runners/verified-candidate.js';
-import { fixture, signingKey, spawns, type Driver } from './runners/verified-candidate.test.fixture.js';
+import { fixture, signingKey, spawns } from './runners/verified-candidate.test.fixture.js';
 import { issueReviewedCandidate } from './cli-features.js';
-import { bugItem, checkout, hasReceipt, patchFor, reloadRequest, request, reviewedCandidateChecker, reviewer, sha256, signedRecord, workItem, type StoredCandidateReceipt } from './cli-verify-features.test.fixture.js';
-
-async function samePrBugFixture(
-  mode: 'missing-candidate-artifact' | 'different-base-failure' | 'baseline-teardown-failure' | 'matching-baseline',
-) {
-  const value = await fixture();
-  await checkout(value.root, 'reviewed-topic');
-  const script = join(value.parent, `same-pr-bug-${mode}.mjs`);
-  const omitFixedArtifact = mode === 'missing-candidate-artifact';
-  const differentBaseFailure = mode === 'different-base-failure';
-  await writeFile(script, [
-    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
-    "import { join } from 'node:path';",
-    'const [log, action] = process.argv.slice(2);',
-    "const state = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'src', 'app.txt'), 'utf8').trim();",
-    "if (action === 'teardown') process.exit(state === 'broken' ? 7 : 0);",
-    "appendFileSync(log, JSON.stringify({ state }) + '\\n');",
-    `const observedState = state === 'broken' && ${differentBaseFailure ? 'true' : 'false'} ? 'different' : state;`,
-    "writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state: observedState, extra: true }));",
-    `if (!(state === 'fixed' && ${omitFixedArtifact ? 'true' : 'false'})) writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), 'screen: ' + state);`,
-    "process.exit(state === 'fixed' ? 0 : 1);",
-  ].join('\n'));
-  const driver: Driver = {
-    ...value.driver, exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)}`,
-    ...(mode === 'baseline-teardown-failure' ? { teardown: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)} teardown` } : {}),
-    envTemplate: { SVEGA_EXPECTED_JSON: '{"extra":true,"state":"fixed"}', SVEGA_BEFORE_JSON: '{"extra":true,"state":"broken"}' },
-  };
-  const options = { ...value.options, drivers: [driver] };
-  const record = await signedRecord(value.root, options.baseSha, options.headSha);
-  const input = request(options, record, [workItem(value.root, record), bugItem(value.root, record.baseSha)]);
-  return { value, options, record, input };
-}
+import { buildTrunkDriver, checkout, hasReceipt, patchFor, reloadRequest, request, reviewedCandidateChecker, reviewer, samePrBugFixture, sha256, signedRecord, workItem, type StoredCandidateReceipt } from './cli-verify-features.test.fixture.js';
 
 describe('verify-features', { concurrency: 2 }, () => {
 test('issues a reviewed work candidate through its actual driver and reloads the receipt', async () => {
@@ -51,19 +20,7 @@ test('issues a reviewed work candidate through its actual driver and reloads the
   const trunkSha = (tryExecGitSyncInProcess(value.root, ['rev-parse', 'HEAD'])
     ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: value.root, encoding: 'utf8' })).trim();
   await checkout(value.root, 'reviewed-topic');
-  const script = join(value.parent, 'driver-with-trunk.mjs');
-  await writeFile(script, [
-    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
-    "import { join } from 'node:path';",
-    'const [log] = process.argv.slice(2);',
-    "const state = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'src', 'app.txt'), 'utf8').trim();",
-    "const trunk = readFileSync(join(process.env.SVEGA_REPO_ROOT, 'src', 'trunk.txt'), 'utf8').trim();",
-    "appendFileSync(log, JSON.stringify({ state, trunk }) + '\\n');",
-    "writeFileSync(join(process.env.SVEGA_EVIDENCE_DIR, 'screen.txt'), 'screen: ' + state + ' ' + trunk);",
-    "writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state, extra: true }));",
-    "process.exit(state === 'fixed' && trunk === 'trunk-only' ? 0 : 1);",
-  ].join('\n'));
-  const driver: Driver = { ...value.driver, exercise: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(value.spawnLog)}` };
+  const driver = await buildTrunkDriver(value);
   const options = { ...value.options, trunkSha, drivers: [driver] };
   const record = await signedRecord(value.root, options.baseSha, options.headSha);
   const input = request(options, record);

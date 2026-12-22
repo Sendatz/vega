@@ -40,7 +40,7 @@ const waitForFile = (p: string) => new Promise<void>((ok, no) => {
   const s = Date.now(), i = setInterval(() => {
     if (existsSync(p)) { clearInterval(i); ok(); }
     else if (Date.now() - s > 45_000) { clearInterval(i); no(new Error('timeout')); }
-  }, 50);
+  }, 10);
 });
 
 function startGate(fx: Fixture, id: string, t: test.TestContext) {
