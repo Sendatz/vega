@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { buildTimings } from "./timings.mjs";
+import { buildEconomics } from "./economics-v2.mjs";
 import { statusSeries } from "./status.mjs";
 import { parseRange } from "./time-range.mjs";
 import { DEFAULT_TZ_OFFSET_MS, MAX_BUCKETS } from "./buckets.mjs";
@@ -131,7 +132,7 @@ export async function serveV2({ req, res, url, collect, now }) {
   }
   if (
     !collect.v2 ||
-    !["meta", "series", "flow", "distribution", "events", "tasks", "live", "slo", "timings"].includes(route) &&
+    !["meta", "series", "flow", "distribution", "events", "tasks", "live", "slo", "timings", "economics"].includes(route) &&
       !detail
   )
     return send(404);
@@ -156,7 +157,7 @@ export async function serveV2({ req, res, url, collect, now }) {
           [
             handle.stamp,
             url.pathname + url.search,
-            jobs ? [range.from, range.to].join("/") : relative ? Math.floor(now / 60_000) : "",
+            jobs ? [range.from, range.to].join("/") : relative || route === "economics" ? Math.floor(now / 60_000) : "",
             JSON.stringify(settings),
           ].join("\n"),
         )
@@ -187,6 +188,10 @@ export async function serveV2({ req, res, url, collect, now }) {
       return respond(buildTimings({
         samples: ctx.timingSamples ?? [], warnings: ctx.timingWarnings ?? [], from, to, step, tzOffsetMs,
         includeDistribution: params.get("distribution") === "1", coverage: ctx.jobCoverage, canLoad: ctx.canLoadJobs,
+      }));
+    if (route === "economics")
+      return respond(buildEconomics({
+        records: ctx.records, rows: rows(), samples: ctx.samples, ...ctx.economics, from, to, observedNow: now,
       }));
     if (route === "series")
       return respond(

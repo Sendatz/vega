@@ -1,0 +1,218 @@
+import { percentiles, round1 } from "./stats.mjs";
+
+const DAY = 86_400_000;
+const MAX_RECENT = 20;
+const UNRECORDED = "モデル未記録";
+const stableCause = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const invariantLine = /^Invariant:[ \t]*(.*?)[ \t]*$/gim;
+
+const round4 = (value) => Number(value.toFixed(4));
+const sum = (values) => values.reduce((total, value) => total + value, 0);
+const text = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+const usd = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
+const prOf = (item) => item.landing?.prNumber ?? item.prNumber ?? item.pr ?? null;
+const attemptKey = (row) => JSON.stringify([row.runId ?? null, row.jobId ?? null, row.attempt ?? null]);
+const outcomeKey = (row) => JSON.stringify([row.runId ?? null, row.jobId ?? null]);
+
+function taskLinks(records) {
+  const byId = new Map(records.map((item) => [item.id, item]));
+  const byPr = new Map(records.filter((item) => prOf(item) !== null).map((item) => [prOf(item), item]));
+  return (row) => {
+    for (const value of [row.taskId, row.runId, row.jobId]) {
+      const item = byId.get(value) ?? byId.get(/\btask-\d+\b/.exec(value ?? "")?.[0]);
+      if (item) return item;
+    }
+    return byPr.get(row.prNumber);
+  };
+}
+
+function attemptCost(sample, executions) {
+  if (!executions) return usd(sample.costUsd);
+  const amounts = executions.map(({ charge }) =>
+    charge?.kind === "measured" || charge?.kind === "estimated" ? usd(charge.usd) : null);
+  return amounts.includes(null) ? null : sum(amounts);
+}
+
+function totals(attempts) {
+  const known = attempts.filter(({ cost }) => cost !== null);
+  const passed = attempts.filter((attempt) => attempt.passed);
+  const successfulOutcomes = new Set(passed.map(({ outcome }) => outcome)).size;
+  const completeCostCoverage = attempts.length > 0 && known.length === attempts.length;
+  const total = sum(known.map(({ cost }) => cost));
+  return {
+    attempts: attempts.length,
+    passedAttempts: passed.length,
+    failedRetries: attempts.length - passed.length,
+    successfulOutcomes,
+    costedAttempts: known.length,
+    completeCostCoverage,
+    totalUsd: completeCostCoverage ? round4(total) : null,
+    costPerSuccessUsd: completeCostCoverage && successfulOutcomes > 0 ? round4(total / successfulOutcomes) : null,
+  };
+}
+
+function modelRows({ samples, executions, linkTask, from, to }) {
+  const executed = Map.groupBy(executions, attemptKey);
+  const latest = new Map();
+  for (const sample of samples) {
+    const at = Date.parse(sample.timestamp);
+    if (at >= from && at <= to) latest.set(attemptKey(sample), sample);
+  }
+  const attempts = [...latest].map(([key, sample]) => {
+    const rows = executed.get(key);
+    const task = linkTask(sample);
+    return {
+      model: text(sample.model) ?? text(rows?.find((row) => text(row.model?.observed))?.model.observed)
+        ?? text(task?.model) ?? UNRECORDED,
+      harness: text(sample.harness) ?? text(rows?.find((row) => text(row.model?.harness))?.model.harness),
+      passed: sample.passed === true,
+      outcome: outcomeKey(sample),
+      cohort: task?.kind === "bug" || task?.kind === "change" ? task.kind : "other",
+      cost: attemptCost(sample, rows),
+    };
+  });
+  return [...Map.groupBy(attempts, ({ model }) => model)].map(([model, own]) => {
+    const harnesses = [...new Set(own.map(({ harness }) => harness).filter(Boolean))];
+    const failed = own.filter((attempt) => !attempt.passed);
+    return {
+      model,
+      harness: harnesses.length === 1 ? harnesses[0] : null,
+      ...totals(own),
+      failedUsd: failed.every(({ cost }) => cost !== null) ? round4(sum(failed.map(({ cost }) => cost))) : null,
+      cohorts: Object.fromEntries(["bug", "change"].map((kind) =>
+        [kind, totals(own.filter(({ cohort }) => cohort === kind))])),
+    };
+  }).sort((a, b) => b.attempts - a.attempts || a.model.localeCompare(b.model));
+}
+
+function interventionSpan(row, observedNow) {
+  const start = Date.parse(row.startedAt);
+  const recorded = usd(row.durationMs);
+  const end = row.endedAt ? Date.parse(row.endedAt) : recorded === null ? NaN : start + recorded;
+  const closed = Number.isFinite(end) && end >= start;
+  return {
+    row, start, closed,
+    end: closed ? end : observedNow,
+    minutes: closed ? (recorded ?? end - start) / 60_000 : null,
+  };
+}
+
+function interventionSummary(spans, activeTasks, available) {
+  if (!available)
+    return {
+      status: "unavailable", totalTasks: activeTasks.size, intervenedTasks: null, interventionRate: null,
+      closedCount: 0, openCount: 0, totalMinutes: null, p50Minutes: null, recent: [],
+    };
+  const intervened = new Set(spans.map(({ row }) => row.taskId));
+  const totalTasks = new Set([...activeTasks, ...intervened]).size;
+  const minutes = spans.filter(({ closed }) => closed).map((span) => span.minutes);
+  return {
+    status: "measured",
+    totalTasks,
+    intervenedTasks: intervened.size,
+    interventionRate: totalTasks > 0 ? round1((intervened.size * 100) / totalTasks) : null,
+    closedCount: minutes.length,
+    openCount: spans.length - minutes.length,
+    totalMinutes: round1(sum(minutes)),
+    p50Minutes: round1(percentiles(minutes).p50),
+    recent: [...spans].sort((a, b) => b.start - a.start).slice(0, MAX_RECENT).map(({ row, minutes: duration }) => ({
+      id: row.id,
+      taskId: row.taskId,
+      operator: row.operator,
+      startedAt: row.startedAt,
+      endedAt: row.endedAt ?? null,
+      durationMinutes: round1(duration),
+      causeId: row.causeId ?? null,
+      reason: row.reason ?? null,
+      outcome: row.outcome ?? null,
+    })),
+  };
+}
+
+function cohortWindow({ merged, regressions, windowMs, observedNow, available }) {
+  const mature = merged.filter(({ mergedMs }) => observedNow - mergedMs >= windowMs);
+  const base = { matureTasks: mature.length, immatureTasks: merged.length - mature.length };
+  if (!available || mature.length === 0)
+    return { status: available ? "insufficient-maturity" : "unavailable", ...base, regressedTasks: null, rate: null, items: [] };
+  const mergedAt = new Map(mature.map(({ id, mergedMs }) => [id, mergedMs]));
+  const items = regressions.filter((row) => {
+    const delay = Date.parse(row.detectedAt) - mergedAt.get(row.taskId);
+    return delay >= 0 && delay <= windowMs;
+  });
+  const regressedTasks = new Set(items.map(({ taskId }) => taskId)).size;
+  return {
+    status: "measured", ...base, regressedTasks,
+    rate: round1((regressedTasks * 100) / mature.length), items,
+  };
+}
+
+function trailers(records) {
+  return records.flatMap((item) => {
+    const sources = [
+      { at: item.createdAt, notes: [item.contract] },
+      ...(item.history ?? []).map((event) => ({ at: event.at, notes: [event.note, event.noteOriginal] })),
+    ];
+    return sources.flatMap(({ at, notes }) => {
+      const ids = notes.flatMap((note) => [...String(note ?? "").matchAll(invariantLine)].map((match) => match[1]));
+      return [...new Set(ids)].filter((id) => stableCause.test(id))
+        .map((causeId) => ({ causeId, at: Date.parse(at), source: "trailCount", taskId: item.id, prNumber: prOf(item) }));
+    });
+  });
+}
+
+function causeRows(occurrences) {
+  return [...Map.groupBy(occurrences, ({ causeId }) => causeId)].map(([causeId, own]) => {
+    const count = (name) => own.filter(({ source }) => source === name).length;
+    const unique = (field) => [...new Set(own.map((entry) => entry[field]).filter((value) => value != null))];
+    return {
+      causeId,
+      count: own.length,
+      interventions: count("interventions"),
+      regressions: count("regressions"),
+      trailCount: count("trailCount"),
+      taskIds: unique("taskId"),
+      prNumbers: unique("prNumber"),
+      latestAt: new Date(Math.max(...own.map(({ at }) => at))).toISOString(),
+    };
+  }).sort((a, b) => b.count - a.count || Date.parse(b.latestAt) - Date.parse(a.latestAt));
+}
+
+export function buildEconomics({
+  records = [], rows = [], samples = [], executions = [], interventions = [], regressions = [],
+  availability, from, to, observedNow,
+}) {
+  const within = (time) => time >= from && time <= to;
+  const linkTask = taskLinks(records);
+  const known = new Set(records.map((item) => item.id));
+  const activeTasks = new Set(rows.filter((row) => known.has(row.id) && !(Date.parse(row.createdAt) > to)).map((row) => row.id));
+  const spans = interventions.map((row) => interventionSpan(row, observedNow))
+    .filter(({ start, end }) => start <= to && end >= from);
+  const merged = records.map((item) => ({ id: item.id, mergedMs: Date.parse(item.landing?.mergedAt) }))
+    .filter(({ mergedMs }) => within(mergedMs));
+  const window = (days) => cohortWindow({
+    merged, regressions, observedNow, windowMs: days * DAY, available: availability.regressions,
+  });
+  const occurrence = (row, source, at) => {
+    const task = linkTask(row);
+    return {
+      causeId: text(row.causeId), source, at, taskId: row.taskId,
+      prNumber: row.prNumber ?? (task ? prOf(task) : null),
+    };
+  };
+  const occurrences = [
+    ...spans.filter(({ start }) => within(start)).map(({ row, start }) => occurrence(row, "interventions", start)),
+    ...regressions.flatMap((row) => {
+      const at = [row.detectedAt, row.mergedAt].map((value) => Date.parse(value)).find(within);
+      return at === undefined ? [] : [occurrence(row, "regressions", at)];
+    }),
+    ...trailers(records).filter(({ at }) => within(at)),
+  ].filter(({ causeId }) => causeId !== null);
+  return {
+    range: { from, to },
+    availability,
+    models: modelRows({ samples, executions, linkTask, from, to }),
+    interventions: interventionSummary(spans, activeTasks, availability.interventions),
+    regressions: { window7d: window(7), window30d: window(30) },
+    causes: causeRows(occurrences),
+  };
+}
