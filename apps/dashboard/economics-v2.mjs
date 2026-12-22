@@ -58,26 +58,23 @@ const only = (values) => {
 };
 const cohortOf = (task) => (task?.kind === "bug" || task?.kind === "change" ? task.kind : "other");
 const modelName = (value) => (text(value) === UNRECORDED ? null : text(value));
-const observedModels = (rows) => distinct(rows.map((row) => modelName(row.model?.observed)));
 const implementationRows = (rows) => rows.filter((row) => row.phase === "implementation");
+const implementerModels = (rows) => distinct(implementationRows(rows).map((row) => modelName(row.model?.observed)));
 
 function implementerModel(sample, rows, peers, task) {
-  const implementers = observedModels(implementationRows(rows));
   const recorded = modelName(sample?.model);
   if (recorded) return { model: recorded, unplaced: [] };
-  if (implementers.length > 1) return { model: UNRECORDED, unplaced: implementers };
-  const model = implementers[0] ?? only(peers.map((peer) => modelName(peer.sample.model))) ?? modelName(task?.model);
-  if (model) return { model, unplaced: [] };
-  const candidates = observedModels(rows);
-  return candidates.length === 1
-    ? { model: candidates[0], unplaced: [] }
-    : { model: UNRECORDED, unplaced: candidates };
+  const observed = implementerModels(rows);
+  if (observed.length > 1) return { model: UNRECORDED, unplaced: observed };
+  const model = observed[0] ?? only(peers.map((peer) => modelName(peer.sample.model))) ?? modelName(task?.model);
+  return { model: model ?? UNRECORDED, unplaced: [] };
 }
 
-function implementerHarness(sample, rows, peers) {
-  const observed = (own) => only(own.map((row) => text(row.model?.harness)));
-  return text(sample?.harness) ?? observed(implementationRows(rows))
-    ?? only(peers.map((peer) => text(peer.sample.harness))) ?? observed(rows);
+function implementerHarness(sample, rows, peers, task) {
+  return text(sample?.harness)
+    ?? only(implementationRows(rows).map((row) => text(row.model?.harness)))
+    ?? only(peers.map((peer) => text(peer.sample.harness)))
+    ?? text(task?.harness);
 }
 
 function modelAttempt({ sample, executions, peers, task, undatable = false }) {
@@ -85,13 +82,13 @@ function modelAttempt({ sample, executions, peers, task, undatable = false }) {
   const { model, unplaced } = implementerModel(sample, rows, peers, task);
   return {
     model,
-    harness: implementerHarness(sample, rows, peers),
+    harness: implementerHarness(sample, rows, peers, task),
     passed: sample?.passed === true,
     outcome: outcomeKey(sample ?? rows[0]),
     cohort: cohortOf(task),
     cost: attemptCost(sample, executions),
     undatable,
-    unplaced: undatable ? [model, ...observedModels(rows)] : unplaced,
+    unplaced: undatable ? [model, ...implementerModels(rows)] : unplaced,
   };
 }
 

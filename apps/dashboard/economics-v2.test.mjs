@@ -164,10 +164,44 @@ test("spend split between candidate models leaves each candidate's totals unknow
     "モデル未記録": [1, true, 20, null],
   };
   assert.deepEqual(candidates(["implementation", "implementation"], "m-3"), unknown);
-  assert.deepEqual(candidates(["review", "verification"], undefined), unknown);
+  assert.deepEqual(candidates(["review", "verification"], undefined), {
+    "m-1": [1, true, 1, 1], "m-2": [1, true, 1, 1], "m-3": [1, true, 1, 1],
+    "モデル未記録": [1, true, 20, null],
+  });
 });
 
-test("undatable spend leaves every model observed in it with unknown totals", () => {
+test("a verifier's model is never charged for an implementation without a recorded model", () => {
+  for (const phase of ["verification", "review", "ci"]) {
+    const { models } = build({
+      records: [stoppedTask(undefined)],
+      samples: [sample("task-1", 1, true, { model: "m-B", costUsd: 4 })],
+      executions: [
+        phased("task-2", "implementation", 50, unreported),
+        phased("task-2", phase, 3, observed("m-B", "claude")),
+      ],
+    });
+    assert.deepEqual(coverage(models), { "m-B": [1, true, 4, 4], "モデル未記録": [1, true, 53, null] });
+    assert.deepEqual(models.map(({ harness }) => harness), [null, null]);
+  }
+});
+
+test("a verifier's harness is never reported as the implementer's harness", () => {
+  for (const phase of ["verification", "review", "ci"]) {
+    for (const harness of ["codex", undefined]) {
+      const { models } = build({
+        records: [{ ...stoppedTask("m-C"), harness }],
+        executions: [
+          phased("task-2", "implementation", 50, unreported),
+          phased("task-2", phase, 3, observed("m-B", "claude")),
+        ],
+      });
+      assert.deepEqual(coverage(models), { "m-C": [1, true, 53, null] });
+      assert.equal(models[0].harness, harness ?? null);
+    }
+  }
+});
+
+test("undatable spend leaves only its implementer models with unknown totals", () => {
   const { models } = build({
     samples: [success("task-1", "m-c"), success("task-3", "m-reviewer"), success("task-4", "m-other")],
     executions: [
@@ -176,7 +210,7 @@ test("undatable spend leaves every model observed in it with unknown totals", ()
     ],
   });
   assert.deepEqual(coverage(models), {
-    "m-c": [1, false, null, null], "m-reviewer": [1, false, null, null], "m-other": [1, true, 1, 1],
+    "m-c": [1, false, null, null], "m-reviewer": [1, true, 1, 1], "m-other": [1, true, 1, 1],
   });
 });
 
