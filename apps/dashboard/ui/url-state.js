@@ -251,7 +251,8 @@ export function navigate(patch, { replace = false, reset = false, zoom } = {}) {
   const state = zoom === undefined ? null : { zoom };
   history[replace ? "replaceState" : "pushState"](state, "", location.pathname + next);
   window.dispatchEvent(new Event("vega:navigate"));
-  if (!replace && !("task" in patch && Object.keys(patch).length <= 2)) window.scrollTo?.(0, 0);
+  const displayOnly = !reset && Object.keys(patch).every((key) => carriedKeys.includes(key));
+  if (!replace && !displayOnly && !("task" in patch && Object.keys(patch).length <= 2)) window.scrollTo?.(0, 0);
 }
 
 export function zoomStack() {

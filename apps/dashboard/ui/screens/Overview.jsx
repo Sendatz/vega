@@ -1,3 +1,4 @@
+import { CardGrip, CardLayoutEditor, CardTitle, useCardLayout } from "../components/CardLayout.jsx";
 import { ExecutionTiming } from "./ExecutionTiming.jsx";
 import { automaticStep } from "./timing-period.js";
 import { AlertTriangle, ArrowDownRight, ArrowUpRight, ChevronRight, CircleCheck, Hourglass, Play, RotateCcw } from "lucide-react";
@@ -74,7 +75,7 @@ function Longest({ live }) {
   if (!items.length) return null;
   return (
     <div className="longest-block">
-      <h3 className="subhead" id="longest-heading">滞留が長い順 <small>上位 3 件</small></h3>
+      <CardTitle as="h3" grip={false} className="subhead" id="longest-heading">滞留が長い順 <small>上位 3 件</small></CardTitle>
       <ol className="top-stale" aria-labelledby="longest-heading">
         {items.map((item) => (
           <li key={item.id}>
@@ -182,15 +183,18 @@ function Delta({ current, previous, unit, lowerIsBetter = false, format, cmp }) 
   );
 }
 
-function Kpi({ id, name, href, value, unit, sub, delta, spark, color }) {
+function Kpi({ ready, id, name, href, value, unit, sub, delta, spark, color }) {
   return (
-    <a className="kpi card" href={href} data-kpi={id}>
-      <span className="kpi-name">{name}<ChevronRight size={16} className="chev" aria-hidden="true" /></span>
-      <span className="kpi-value"><strong>{value}</strong>{unit && <> <span className="kpi-unit">{unit}</span></>}</span>
-      <span className="kpi-sub">{sub}</span>
-      {delta}
-      <Spark values={spark} color={color} />
-    </a>
+    <div className="kpi-placement" data-kpi={id}>
+      <a className="kpi card" href={ready ? href : undefined} aria-busy={!ready}>
+        <CardTitle className="kpi-name" grip={false}>{name}<ChevronRight size={16} className="chev" aria-hidden="true" /></CardTitle>
+        <span className="kpi-value"><strong>{ready ? value : "—"}</strong>{ready && unit && <> <span className="kpi-unit">{unit}</span></>}</span>
+        <span className="kpi-sub">{ready && sub}</span>
+        {ready && delta}
+        <Spark values={spark} color={color} />
+      </a>
+      <CardGrip />
+    </div>
   );
 }
 
@@ -200,7 +204,7 @@ function useComparison(data, cmp) {
     : null;
   const weekAgo = useApi("/api/overview", shifted ?? {}, { enabled: Boolean(shifted) });
   if (!data || cmp === "none") return null;
-  if (cmp === "P7D") return weekAgo.data?.current ?? null;
+  if (cmp === "P7D") return weekAgo.current?.current ?? null;
   return data.previous;
 }
 
@@ -224,25 +228,36 @@ export default function Overview({ overview }) {
   });
   const dist = useApi("/api/v2/distribution", { ...rangeParams(app.range), measure: "cycle" });
   const slo = useApi("/api/v2/slo", { windowDays: app.metrics.sloWindowDays, target: app.metrics.sloTarget });
-  const previous = useComparison(data, app.cmp);
+  const previous = useComparison(overview.current, app.cmp);
   const head = (
     <header className="screen-head overview-head sr-only">
       <h1>概要</h1>
     </header>
   );
+  const layout = useCardLayout("overview", {
+    live: { title: "現在", cards: {
+      pipeline: "工程別の件数",
+      ...(live.data?.attention.items.length ? { aging: "滞留が長い順" } : {}),
+    } },
+    period: { title: "選択期間", cards: {
+      throughput: "スループット", ci: "マージ後 CI 失敗率", cycle: "サイクルタイム P50",
+      firstpass: "初回レビュー合格率", timing: "実行時間",
+    } },
+  });
   if (!data) return <div className="screen overview">{head}<div className="panel" aria-busy="true"><div className="loading"><div /><div /><div /></div></div></div>;
-  const find = (measure) => series.data?.series.find((s) => s.measure === measure)?.values ?? [];
+  const find = (measure) => series.current?.series.find((s) => s.measure === measure)?.values ?? [];
   const spanDays = (Date.parse(data.range.to) - Date.parse(data.range.from)) / 86_400_000;
   const perDay = spanDays > 0 ? data.current.merged / spanDays : null;
   const ci = data.ci;
   const ciDone = ci ? ci.success + ci.failed : 0;
   const ciFailRate = ciDone ? (ci.failed * 100) / ciDone : null;
-  const q = dist.data?.quantiles;
+  const q = dist.current?.quantiles;
   const rate = (list) => list.map((v) => (v == null ? null : 100 - v));
   const firstFail = data.current.firstTotal - data.current.firstPassed;
   const [cycleValue, cycleUnit] = splitDuration(q?.p50 ?? data.current.cycle);
   const total = live.data ? live.data.active : null;
   const comparing = app.cmp !== "none";
+  const periodReady = overview.fresh;
   return (
     <div className="screen overview">
       {head}
@@ -255,71 +270,80 @@ export default function Overview({ overview }) {
           )}
         </div>
         <div className="live-board">
-          <div className="pipeline-panel panel">
-            <Funnel live={live.data} active={active.data?.items} params={app.params} />
-            {active.data?.items.length ? <div className="aging-inline"><Aging active={active.data.items} /></div> : null}
-          </div>
-          {live.data?.attention.items.length ? (
-            <aside className="aging-panel panel" aria-label="滞留が長い順">
+          {layout.cards("live", {
+            pipeline: <div className="pipeline-panel panel">
+              <div className="pipeline-move"><CardTitle>工程別の件数</CardTitle></div>
+              <Funnel live={live.data} active={active.data?.items} params={app.params} />
+              {active.data?.items.length ? <div className="aging-inline"><Aging active={active.data.items} /></div> : null}
+            </div>,
+            aging: <aside className="aging-panel panel" aria-label="滞留が長い順">
+              <CardGrip />
               <Longest live={live.data} />
-            </aside>
-          ) : null}
+            </aside>,
+          })}
         </div>
       </section>
       <section className="band period-band" aria-labelledby="period-heading">
         <div className="band-head">
           <h2 id="period-heading">{rangeLabel(app.range)}</h2>
+          <CardLayoutEditor layout={layout} />
         </div>
         <div className="kpi-grid">
-          <Kpi
-            id="throughput"
-            name="スループット"
-            href={screenHref("tasks", { view: "merged" }, app.params)}
-            value={number(data.current.merged)}
-            unit="件"
-            sub={perDay == null ? "—" : "1日換算 " + number(perDay, " 件") + " · 目標 " + app.metrics.targetPerDay + " 件/日"}
-            delta={comparing ? <Delta cmp={app.cmp} current={data.current.merged} previous={previous?.merged} unit=" 件" /> : null}
-            spark={find("throughput")}
-            color="var(--chart-primary)"
-          />
-          <Kpi
-            id="ci"
-            name="マージ後 CI 失敗率"
-            href={screenHref("tasks", { view: "ciFail" }, app.params)}
-            value={ciFailRate == null ? "—" : number(ciFailRate, "", 1)}
-            unit={ciFailRate == null ? "" : "%"}
-            sub={ciDone ? ci.failed + " / " + ciDone + " 件が失敗" + (ci.pending ? " · 保留 " + ci.pending : "") : "判定済みの CI がありません"}
-            spark={rate(find("ci.successRate"))}
-            color="var(--chart-primary)"
-          />
-          <Kpi
-            id="cycle"
-            name="サイクルタイム P50"
-            href={screenHref("analytics", { section: "flow" }, app.params)}
-            value={cycleValue}
-            unit={cycleUnit}
-            sub={"P95 " + duration(q?.p95) + " · " + (dist.data?.n ?? "—") + " 件"}
-            delta={comparing ? <Delta cmp={app.cmp} current={data.current.cycle} previous={previous?.cycle} lowerIsBetter format={duration} /> : null}
-            spark={find("cycle.p50")}
-            color="var(--chart-primary)"
-          />
-          <Kpi
-            id="firstpass"
-            name="初回レビュー合格率"
-            href={screenHref("tasks", { target: "attempts", first: "true", passed: "false" }, app.params)}
-            value={data.current.firstPass == null ? "—" : number(data.current.firstPass, "", 1)}
-            unit={data.current.firstPass == null ? "" : "%"}
-            sub={data.current.firstPassed + " / " + data.current.firstTotal + " 件が初回合格 · 不合格 " + firstFail + " 件"}
-            delta={comparing ? <Delta cmp={app.cmp} current={data.current.firstPass} previous={previous?.firstPass} unit=" pt" /> : null}
-            spark={find("firstPass")}
-            color="var(--chart-primary)"
-          />
+          {layout.cards("period", {
+            throughput: <Kpi
+              ready={periodReady}
+              id="throughput"
+              name="スループット"
+              href={screenHref("tasks", { view: "merged" }, app.params)}
+              value={number(data.current.merged)}
+              unit="件"
+              sub={perDay == null ? "—" : "1日換算 " + number(perDay, " 件") + " · 目標 " + app.metrics.targetPerDay + " 件/日"}
+              delta={comparing ? <Delta cmp={app.cmp} current={data.current.merged} previous={previous?.merged} unit=" 件" /> : null}
+              spark={find("throughput")}
+              color="var(--chart-primary)"
+            />,
+            ci: <Kpi
+              ready={periodReady}
+              id="ci"
+              name="マージ後 CI 失敗率"
+              href={screenHref("tasks", { view: "ciFail" }, app.params)}
+              value={ciFailRate == null ? "—" : number(ciFailRate, "", 1)}
+              unit={ciFailRate == null ? "" : "%"}
+              sub={ciDone ? ci.failed + " / " + ciDone + " 件が失敗" + (ci.pending ? " · 保留 " + ci.pending : "") : "判定済みの CI がありません"}
+              spark={rate(find("ci.successRate"))}
+              color="var(--chart-primary)"
+            />,
+            cycle: <Kpi
+              ready={periodReady}
+              id="cycle"
+              name="サイクルタイム P50"
+              href={screenHref("analytics", { section: "flow" }, app.params)}
+              value={cycleValue}
+              unit={cycleUnit}
+              sub={"P95 " + duration(q?.p95) + " · " + (dist.current?.n ?? "—") + " 件"}
+              delta={comparing ? <Delta cmp={app.cmp} current={data.current.cycle} previous={previous?.cycle} lowerIsBetter format={duration} /> : null}
+              spark={find("cycle.p50")}
+              color="var(--chart-primary)"
+            />,
+            firstpass: <Kpi
+              ready={periodReady}
+              id="firstpass"
+              name="初回レビュー合格率"
+              href={screenHref("tasks", { target: "attempts", first: "true", passed: "false" }, app.params)}
+              value={data.current.firstPass == null ? "—" : number(data.current.firstPass, "", 1)}
+              unit={data.current.firstPass == null ? "" : "%"}
+              sub={data.current.firstPassed + " / " + data.current.firstTotal + " 件が初回合格 · 不合格 " + firstFail + " 件"}
+              delta={comparing ? <Delta cmp={app.cmp} current={data.current.firstPass} previous={previous?.firstPass} unit=" pt" /> : null}
+              spark={find("firstPass")}
+              color="var(--chart-primary)"
+            />,
+            timing: <ExecutionTiming
+              query={{ ...rangeParams(app.range), step: automaticStep(app.range, app.step), tzOffsetMin: app.tz }}
+              repo={data.repo ?? app.meta?.repo}
+              overviewHref={screenHref("analytics", { section: "timing" }, app.params)}
+            />,
+          })}
         </div>
-        <ExecutionTiming
-          query={{ ...rangeParams(app.range), step: automaticStep(app.range, app.step), tzOffsetMin: app.tz }}
-          repo={data.repo ?? app.meta?.repo}
-          overviewHref={screenHref("analytics", { section: "timing" }, app.params)}
-        />
       </section>
     </div>
   );

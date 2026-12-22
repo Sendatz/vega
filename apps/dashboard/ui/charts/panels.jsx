@@ -1,6 +1,6 @@
 import { useId, useMemo } from "react";
 import { useApp } from "../app-context.jsx";
-import { isBoolean, useChartPref } from "../use-chart-pref.js";
+import { isBoolean, isStringList, useChartPref } from "../use-chart-pref.js";
 import "./preferences.css";
 import { axisTime, count, duration, stageName, stageNames, time, timePlotLabel, usesDateAndClock } from "../format.js";
 import { Segmented } from "../primitives.jsx";
@@ -12,6 +12,7 @@ import { axisStyle, baseOption, escapeHtml, useChartTheme } from "./theme.js";
 import { durationTicks, logTicks, niceTicks } from "./ticks.js";
 
 const defaultEdges = [0, 5, 15, 30, 60, 120, 240, 480, 1440];
+const noHiddenGuides = [];
 const quantileKeys = [["p50", "P50"], ["p75", "P75"], ["p95", "P95"]];
 const quantileDash = { p50: [8, 4], p75: [4, 4], p95: [1.5, 3] };
 const tooltip = (theme, extra) => ({ ...baseOption(theme).tooltip, ...extra });
@@ -22,8 +23,8 @@ function mix(a, b, weight) {
   return `rgb(${[0, 1, 2].map((i) => Math.round(pa[i] + (pb[i] - pa[i]) * weight)).join(", ")})`;
 }
 
-function scatterOption({ points, quantiles, range, log, theme }) {
-  const lines = quantileKeys.filter(([k]) => quantiles?.[k] != null);
+function scatterOption({ points, quantiles, hiddenGuides, range, log, theme }) {
+  const lines = quantileKeys.filter(([k]) => quantiles?.[k] != null && !hiddenGuides.includes(k));
   const peak = Math.max(1, ...points.map((p) => p.minutes), ...lines.map(([k]) => quantiles[k]));
   const ticks = log ? logTicks(peak) : durationTicks(peak);
   const style = axisStyle(theme);
@@ -159,6 +160,7 @@ export function CycleTimePanel({ tasks, dist, range, buckets }) {
   const theme = useChartTheme();
   const [mode, setMode] = useChartPref("cycleMode", "scatter", (value) => ["scatter", "heatmap"].includes(value));
   const [log, setLog] = useChartPref("cycleLog", false, isBoolean);
+  const [hiddenGuides, setHiddenGuides] = useChartPref("cycleScatterHiddenGuides", noHiddenGuides, isStringList);
   const logHelp = useId();
   const points = useMemo(
     () => tasks.filter((t) => t.mergedAt != null && t.minutes != null && t.mergedAt >= range.from && t.mergedAt < range.to),
@@ -167,9 +169,10 @@ export function CycleTimePanel({ tasks, dist, range, buckets }) {
   const q = dist?.quantiles;
   const heat = useMemo(() => heatmapGrid(points, buckets, dist?.edges ?? defaultEdges), [points, buckets, dist?.edges]);
   const option = useMemo(
-    () => (mode === "scatter" ? scatterOption({ points, quantiles: q, range, log, theme }) : heatmapOption({ heat, theme })),
-    [mode, points, q, range, log, theme, heat],
+    () => (mode === "scatter" ? scatterOption({ points, quantiles: q, hiddenGuides, range, log, theme }) : heatmapOption({ heat, theme })),
+    [mode, points, q, hiddenGuides, range, log, theme, heat],
   );
+  const yValues = useMemo(() => points.map((p) => Math.max(p.minutes, log ? 1 : 0)), [points, log]);
   const starts = useMemo(() => heat.columns.map((c) => c.start), [heat]);
   const label =
     "サイクルタイム分布（" + (mode === "scatter" ? "散布図" : "ヒートマップ") + "）: " + count(points.length) + " 件、" +
@@ -177,6 +180,9 @@ export function CycleTimePanel({ tasks, dist, range, buckets }) {
   return (
     <ChartFrame
       id="cycle-distribution"
+      numeric={mode === "scatter"}
+      resizable
+      log={log}
       title="サイクルタイム分布"
       definition={{ metric: "cycle.p50", text: "マージされたタスクごとの、作成からマージまでの時間。点をクリックするとタスクを開きます。", formula: "ヒートマップは時間 × 所要時間の件数です。" }}
       columns={[{ key: "id", label: "タスク" }, { key: "mergedAtText", label: "マージ" }, { key: "minutes", label: "分", num: true }]}
@@ -196,10 +202,11 @@ export function CycleTimePanel({ tasks, dist, range, buckets }) {
         <div className="chart-legend">
           <span>{count(points.length)} 件</span>
           {mode === "scatter" && quantileKeys.map(([key, name]) => (
-            <span key={key}>
+            <button type="button" className="legend-toggle" key={key} aria-pressed={!hiddenGuides.includes(key)}
+              onClick={() => setHiddenGuides(hiddenGuides.includes(key) ? hiddenGuides.filter((entry) => entry !== key) : [...hiddenGuides, key])}>
               <svg width="22" height="8" aria-hidden="true"><line x1="0" x2="22" y1="4" y2="4" stroke="var(--chart-reference)" strokeWidth="2" strokeDasharray={quantileDash[key].join(" ")} /></svg>
               {name} {duration(q?.[key])}
-            </span>
+            </button>
           ))}
           {mode !== "scatter" && (
             <>
@@ -213,6 +220,8 @@ export function CycleTimePanel({ tasks, dist, range, buckets }) {
       {({ height }) => (
         <EChart
           option={option}
+          yValues={mode === "scatter" ? yValues : undefined}
+          yUnit=" 分"
           height={height}
           label={label}
           axis={mode === "scatter" ? { time: true } : { starts }}
@@ -309,6 +318,7 @@ export function DwellPanel({ flow }) {
   return (
     <ChartFrame
       id="stage-dwell"
+      resizable
       title="工程別の滞在時間"
       definition={{ metric: "dwell.p90", text: "各工程に滞在した時間の P50 と P90。最も長い工程が流れの詰まりです。", formula: "「レビュー通過 → マージ」はレビュー通過後にマージされるまでの待ち時間です。" }}
       columns={[{ key: "name", label: "工程" }, { key: "p50", label: "P50（分）", num: true }, { key: "p90", label: "P90（分）", num: true }, { key: "count", label: "n", num: true }]}
@@ -397,10 +407,13 @@ export function CfdPanel({ flow, flowSeries, error }) {
   const [hidden, setHidden] = useChartPref("hiddenStages", ["merged", "stopped"], (value) =>
     Array.isArray(value) && value.every((stage) => cfdStages.includes(stage)));
   const points = useMemo(() => (statusSeries ?? []).map((p) => ({ ...p, t: Date.parse(p.at) })), [statusSeries]);
-  const visible = cfdStages.filter((s) => !hidden.includes(s));
+  const hiddenKey = hidden.join();
+  const visible = useMemo(() => cfdStages.filter((s) => !hidden.includes(s)), [hiddenKey]);
+  const yValues = useMemo(() => visible.length
+    ? points.map((p) => visible.reduce((sum, stage) => sum + (p[stage] ?? 0), 0)) : [], [points, visible]);
   const { zone } = useApp();
   const stepMs = flow?.stepMs;
-  const option = useMemo(() => cfdOption({ points, stepMs, visible, theme }), [points, stepMs, visible.join(), theme, zone]);
+  const option = useMemo(() => cfdOption({ points, stepMs, visible, theme }), [points, stepMs, visible, theme, zone]);
   const controls = (
     <Segmented label="表示" value={mode} options={[["cfd", "累積フロー"], ["wip", "仕掛かり"], ["flow", "到着と完了"]]} onChange={setMode} />
   );
@@ -414,6 +427,7 @@ export function CfdPanel({ flow, flowSeries, error }) {
         empty={errorMessage}
         series={flowSeries[mode]}
         kind={mode === "wip" ? "line" : "bar"}
+        bucketCount={mode === "flow"}
         controls={controls}
       />
     );
@@ -423,6 +437,7 @@ export function CfdPanel({ flow, flowSeries, error }) {
   return (
     <ChartFrame
       id="cfd"
+      numeric
       title="累積フロー図"
       definition={{ metric: "wip", text: "各時点で各工程にあるタスク数の積み上げ。帯が太くなる工程が滞留しています。", formula: "色は工程の色と一致します。" }}
       columns={[{ key: "label", label: "時点" }, ...cfdStages.map((s) => ({ key: s, label: stageNames[s], num: true }))]}
@@ -440,7 +455,7 @@ export function CfdPanel({ flow, flowSeries, error }) {
         </div>
       }
     >
-      {({ height }) => <TimePlot title="累積フロー図" count={points.length} option={option} height={height} label={label} axis={{ time: true }} />}
+      {({ height }) => <TimePlot title="累積フロー図" count={points.length} option={option} height={height} yValues={yValues} yUnit=" 件" label={label} axis={{ time: true }} />}
     </ChartFrame>
   );
 }

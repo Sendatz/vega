@@ -153,28 +153,33 @@ export function AppProvider({ children }) {
 
 const cache = new Map();
 
-export function useApi(path, params, { enabled = true, post = false } = {}) {
+export function useApi(path, params, { enabled = true, post = false, requestParams } = {}) {
   const { clock, interval } = useApp();
   const query = new URLSearchParams(params).toString();
   const key = (post ? "POST " : "") + path + "?" + query;
   const [state, setState] = useState(() => cache.get(key) ?? { key: null, data: null });
-  const [status, setStatus] = useState("loading");
-  const latest = useRef(key);
-  latest.current = key;
+  const extra = requestParams ? "&" + new URLSearchParams(requestParams) : "";
+  const requestKey = key + extra;
+  const lastForcedTick = useRef(null);
+  const [request, setRequest] = useState({ key: requestKey, status: "loading" });
+  const setStatus = (status) => setRequest({ key: requestKey, status });
+  const status = request.key === requestKey ? request.status : "loading";
   useEffect(() => {
     if (!enabled) {
       setStatus("idle");
       return undefined;
     }
     const controller = new AbortController();
-    const force = clock.manual === clock.tick && clock.tick > 0;
+    const force = clock.manual === clock.tick && clock.tick > 0 &&
+      (!requestParams || lastForcedTick.current !== clock.tick);
+    if (force) lastForcedTick.current = clock.tick;
     const url =
       path +
       "?" +
-      query +
+      query + extra +
       (path.startsWith("/api/") && !query.includes("refresh=") ? "&refresh=" + refreshSeconds(interval) : "") +
       (force ? "&force=1" : "");
-    setStatus((s) => (s === "ready" && state.key === key ? "refreshing" : "loading"));
+    setStatus(state.key === key ? "refreshing" : "loading");
     fetch(url, {
       signal: controller.signal,
       ...(post
@@ -197,10 +202,11 @@ export function useApi(path, params, { enabled = true, post = false } = {}) {
         if (!controller.signal.aborted) setStatus(error.message === "404" ? "missing" : "error");
       });
     return () => controller.abort();
-  }, [key, clock.tick, enabled]);
+  }, [requestKey, clock.tick, enabled]);
   return {
     data: enabled ? state.data : null,
     fresh: state.key === key,
+    current: enabled && state.key === key ? state.data : null,
     status,
     loading: status === "loading" || status === "refreshing",
   };

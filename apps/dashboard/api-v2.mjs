@@ -143,7 +143,12 @@ export async function serveV2({ req, res, url, collect, now }) {
     const seconds = numeric(params, "refresh", 60, { min: 0, max: 86_400 });
     const relative =
       ["live", "slo", "meta"].includes(route) || !(params.has("from") && params.has("to"));
-    const handle = await collect.v2(range, seconds, params.get("force") === "1", { relative, settings, ...(route === "timings" ? { timings: true } : {}) });
+    const jobs = route === "timings" && params.get("jobs") === "os";
+    const batch = params.get("batch") ?? "";
+    const handle = await collect.v2(range, seconds, params.get("force") === "1", {
+      relative, settings,
+      ...(route === "timings" ? { timings: true, jobs, ...(/^[\w-]{1,64}$/.test(batch) ? { batch } : {}) } : {}),
+    });
     const tag =
       '"' +
       createHash("sha1")
@@ -151,7 +156,7 @@ export async function serveV2({ req, res, url, collect, now }) {
           [
             handle.stamp,
             url.pathname + url.search,
-            relative ? Math.floor(now / 60_000) : "",
+            jobs ? [range.from, range.to].join("/") : relative ? Math.floor(now / 60_000) : "",
             JSON.stringify(settings),
           ].join("\n"),
         )
@@ -181,6 +186,7 @@ export async function serveV2({ req, res, url, collect, now }) {
     if (route === "timings")
       return respond(buildTimings({
         samples: ctx.timingSamples ?? [], warnings: ctx.timingWarnings ?? [], from, to, step, tzOffsetMs,
+        includeDistribution: params.get("distribution") === "1", coverage: ctx.jobCoverage, canLoad: ctx.canLoadJobs,
       }));
     if (route === "series")
       return respond(

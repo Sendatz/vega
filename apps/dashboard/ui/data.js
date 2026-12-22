@@ -34,7 +34,9 @@ export function useAllTasks(target = "tasks", { enabled = true } = {}) {
         if (!controller.signal.aborted)
           setState({ items, total, status: "ready", target, scope, truncated: Boolean(cursor) });
       } catch {
-        if (!controller.signal.aborted) setState((s) => ({ ...s, status: "error" }));
+        if (!controller.signal.aborted) setState((s) => s.target === target && s.scope === scope
+          ? { ...s, status: "error" }
+          : { items: [], total: 0, status: "error", target, scope });
       }
     })();
     return () => controller.abort();

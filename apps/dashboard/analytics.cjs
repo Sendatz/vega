@@ -246,6 +246,17 @@ test("cycle time scatter opens the task, log axis and heatmap toggles, rolling w
   const panel = frame(page, "cycle-distribution");
   const chart = plot(page, "cycle-distribution");
   await chart.locator("canvas").waitFor();
+  const beforeGuides = (await seriesData(page, "cycle-distribution"))[0].markLine;
+  const medianGuide = panel.getByRole("button", { name: /^P50 / });
+  await medianGuide.click();
+  assert.equal(await medianGuide.getAttribute("aria-pressed"), "false");
+  assert.equal(await panel.getByRole("button", { name: /^P75 / }).getAttribute("aria-pressed"), "true");
+  assert.deepEqual((await seriesData(page, "cycle-distribution"))[0].markLine, beforeGuides.slice(1));
+  await page.reload();
+  await ready(page);
+  assert.equal(await medianGuide.getAttribute("aria-pressed"), "false");
+  await medianGuide.press("Space");
+  assert.equal(await medianGuide.getAttribute("aria-pressed"), "true");
   const axisType = () => chart.evaluate((el) => el.echart.getOption().yAxis[0].type);
   assert.equal(await axisType(), "value");
   const log = panel.getByRole("checkbox", { name: "対数軸" });
@@ -986,17 +997,17 @@ test("eight comparison groups share canvas, legend and tooltip cues", async (t) 
 
 test("timings share the selected range and distinguish zero, gaps and failed runs on desktop and mobile", async (t) => {
   const f = await startDashboard(t);
-  const from = f.now - 3 * 3600000;
+  const from = f.now - 4 * 3600000;
   const to = f.now;
   const query = 'from=' + from + '&to=' + to + '&step=1h';
-  const buckets = Array.from({ length: 3 }, (_, i) => ({
-    start: from + i * 3600000, end: from + (i + 1) * 3600000, partial: false,
+  const buckets = Array.from({ length: 4 }, (_, i) => ({
+    start: from + i * 3600000, end: from + (i + 1) * 3600000, partial: i === 3,
   }));
-  const empty = { n: 0, p50: null, p95: null, failed: 0, values: [null, null, null], p95Values: [null, null, null], counts: [0, 0, 0] };
+  const empty = { n: 0, p50: null, p95: null, failed: 0, values: [null, null, null, null], p95Values: [null, null, null, null], counts: [0, 0, 0, 0] };
   const metrics = {
-    test: { n: 3, p50: 1000, p95: 45000, failed: 1, values: [0, null, 1000], p95Values: [0, null, 45000], counts: [1, 0, 2] },
+    test: { n: 3, p50: 1000, p95: 45000, failed: 1, values: [0, null, 1000, null], p95Values: [0, null, 45000, null], counts: [1, 0, 2, 0] },
     gate: empty,
-    ci: { n: 1, p50: 125000, p95: 125000, failed: 1, values: [null, null, 125000], p95Values: [null, null, 125000], counts: [0, 0, 1] },
+    ci: { n: 2, p50: 125000, p95: 125000, failed: 1, values: [125000, null, null, 125000], p95Values: [125000, null, null, 125000], counts: [1, 0, 0, 1] },
     wait: empty,
   };
   const recent = [
@@ -1004,10 +1015,17 @@ test("timings share the selected range and distinguish zero, gaps and failed run
     { kind: "test", at: to - 2000, status: "fail", durationMs: 45000, mode: "unit" },
   ];
   for (const width of [1440, 390]) {
-    const page = await f.browser.newPage({ viewport: { width, height: 900 } });
+    const page = await f.browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390, isMobile: width === 390 });
     page.setDefaultTimeout(5000);
     const requestedSteps = new Set();
     let timingLoading;
+    const at = buckets[1].start + 1000;
+    await page.route("**/api/v2/events?*", (route) => route.fulfill({ json: { events: [
+      { kind: "ci", at, id: "task-<ci>", pr: 42 },
+      { kind: "stop", at, id: "task-stop", reason: "retry-limit-reached" },
+      { kind: "policy", at, id: "task-policy", from: "old-hash", to: "new-hash" },
+      { kind: "stop", at, id: "task-extra", reason: "other" },
+    ] } }));
     await page.route("**/api/v2/timings?*", (route) => {
       const params = new URL(route.request().url()).searchParams;
       const step = params.get("step");
@@ -1046,14 +1064,55 @@ test("timings share the selected range and distinguish zero, gaps and failed run
     await timing.getByText("計測なし", { exact: true }).first().waitFor();
     await plot(page, "execution-timing").locator("canvas").waitFor();
     const readTest = async () => (await seriesData(page, "execution-timing")).find((series) => series.name === "テスト実行").data.map((point) => point ?? null);
-    assert.deepEqual(await readTest(), [0, null, 1000]);
+    assert.deepEqual(await readTest(), [0, null, 1000, null]);
     await timing.getByRole("combobox", { name: "推移のパーセンタイル" }).selectOption("p95");
     await page.waitForFunction(() => {
       const series = document.querySelector('[data-chart="execution-timing"] [data-echart]')?.echart?.getOption().series;
       return series?.find(({ name }) => name === "テスト実行")?.data[2] === 45000;
     });
-    assert.deepEqual(await readTest(), [0, null, 45000]);
+    assert.deepEqual(await readTest(), [0, null, 45000, null]);
     await page.waitForFunction(timingUnderNav);
+    const chart = plot(page, "execution-timing");
+    const annotations = page.getByLabel("イベント注釈");
+    await annotations.check();
+    await page.waitForFunction(() => Number(document.querySelector('[data-chart="execution-timing"] [data-marks]')?.dataset.marks) > 0);
+    await chart.scrollIntoViewIfNeeded();
+    const point = await chart.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const grid = el.echart.getModel().getComponent("grid").coordinateSystem.getRect();
+      return { x: rect.left + el.echart.convertToPixel({ xAxisIndex: 0 }, 1), y: rect.top + grid.y + grid.height / 2 };
+    });
+    if (width === 390) await page.touchscreen.tap(point.x, point.y);
+    else await page.mouse.move(point.x, point.y);
+    const tip = frame(page, "execution-timing").locator(".chart-tip");
+    await tip.getByText(/CI 失敗.*task-<ci>/).waitFor();
+    assert.match(await tip.innerText(), /テスト実行\s*—\s*n=0/);
+    assert.match(await tip.innerText(), /停止.*task-stop/);
+    assert.match(await tip.innerText(), /ポリシー変更.*task-policy/);
+    assert.equal((await seriesData(page, "execution-timing")).flatMap(({ markLine }) => markLine).filter((m) => m.xAxis === 1).length, 1);
+    const details = frame(page, "execution-timing").getByText("イベント注釈（4 件）");
+    await details.click();
+    const list = frame(page, "execution-timing").locator("details[open] ul");
+    assert.match(await list.innerText(), /task-<ci>.*PR #42/);
+    assert.match(await list.innerText(), /task-stop.*retry-limit-reached/);
+    assert.match(await list.innerText(), /task-policy.*old-hash → new-hash/);
+    assert.match(await list.innerText(), /task-extra.*other/);
+    assert.equal(await list.locator("time").first().getAttribute("datetime"), new Date(at).toISOString());
+    await annotations.uncheck();
+    assert.equal(await details.count(), 0);
+    assert.ok((await seriesData(page, "execution-timing")).find(({ name }) => name === "テスト実行").markLine.some(
+      (pair) => Array.isArray(pair) && pair[0].coord.join() === "0,0" && pair[1].coord.join() === "2,45000",
+    ));
+    const plotted = await seriesData(page, "execution-timing");
+    assert.deepEqual(plotted.find(({ name }) => name === "CI 実行（未完了）").data, [null, null, null, 125000]);
+    assert.ok(plotted.find(({ name }) => name === "CI 実行").markLine.some(
+      (pair) => Array.isArray(pair) && pair[0].coord.join() === "0,125000" && pair[1].coord.join() === "3,125000",
+    ));
+    const toggle = frame(page, "execution-timing").getByRole("button", { name: "テスト実行", exact: true });
+    await toggle.click();
+    assert.ok(!(await seriesData(page, "execution-timing")).some(({ name }) => name === "テスト実行"));
+    await toggle.click();
+    assert.deepEqual(await readTest(), [0, null, 45000, null]);
     await timing.getByText("集計の定義").click();
     await timing.getByText(/ワークフロー作成から開始まで/).waitFor();
     await timing.getByText("集計の定義").click();
@@ -1093,3 +1152,929 @@ test("timings share the selected range and distinguish zero, gaps and failed run
     await page.close();
   }
 });
+
+for (const screen of ["analytics", "tasks", "overview"]) {
+  test(screen + " preserves scroll while a period request is pending", async (t) => {
+    const fixture = await startDashboard(t);
+    const page = await open(fixture, "#/" + screen + "?last=1440", { viewport: { width: 1000, height: 500 } });
+    const loaded = page.locator({ tasks: ".task-name", analytics: "[data-chart=ci-success] canvas", overview: "[data-kpi=ci]" }[screen]);
+    await loaded.first().waitFor();
+    await page.waitForFunction(() => document.documentElement.scrollHeight - innerHeight > 200);
+    const before = await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight - innerHeight - 80);
+      return scrollY;
+    });
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    const endpoint = screen === "tasks" ? "tasks" : "timings";
+    await page.route("**/api/**", async (route) => {
+      await pending;
+      await route.continue();
+    });
+    try {
+      const triggered = page.waitForRequest((request) =>
+        request.url().includes("/api/v2/" + endpoint + "?") && request.url().includes("minutes=10080"));
+      const click = async (locator) => {
+        const button = await locator.boundingBox();
+        await page.mouse.click(button.x + button.width / 2, button.y + button.height / 2);
+      };
+      const picker = page.locator(".time-trigger");
+      await click(picker);
+      assert.equal(await page.evaluate(() => scrollY), before, "opening the picker preserves scroll");
+      await click(page.getByRole("button", { name: "直近7日", exact: true }));
+      await page.waitForFunction(() => document.activeElement?.matches(".time-trigger"));
+      await triggered;
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.match(new URL(page.url()).hash, /last=10080/);
+      const after = await page.evaluate(() => scrollY);
+      assert.ok(after >= before - 32, `Scroll changed from ${before} to ${after}`);
+      if (screen === "tasks") assert.equal(await loaded.count(), 0, "old period tasks are unavailable");
+      if (screen === "overview") assert.equal(await loaded.getAttribute("href"), null, "old period KPI is unavailable");
+      await page.evaluate(() => window.scrollBy(0, -100));
+    } finally {
+      release();
+    }
+    await loaded.first().waitFor();
+    await page.waitForFunction(() => document.querySelector("main").getAttribute("aria-busy") === "false");
+    const settled = await page.evaluate(() => scrollY);
+    assert.ok(Math.abs(settled - (before - 100)) <= 32, `Manual scroll was lost: ${before - 100} to ${settled}`);
+  });
+}
+
+test("WebKit keeps the analytics viewport when delayed period charts settle", async (t) => {
+  const fixture = await startDashboard(t, { engine: "webkit" });
+  const page = await open(fixture, "#/analytics?last=1440", {
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+  });
+  const ci = frame(page, "ci-success");
+  await ci.locator("canvas").first().waitFor();
+  await page.waitForLoadState("networkidle");
+  const position = () => ci.evaluate((chart) => ({
+    scroll: scrollY,
+    top: chart.getBoundingClientRect().top,
+  }));
+  await ci.evaluate((chart) => window.scrollBy(0, chart.getBoundingClientRect().top - 300));
+  const before = await position();
+  assert.ok(before.scroll > 1000 && Math.abs(before.top - 300) < 2);
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/**", async (route) => {
+    await pending;
+    await route.continue();
+  });
+  const tap = async (locator) => {
+    const box = await locator.boundingBox();
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  };
+  try {
+    await tap(page.locator(".time-trigger"));
+    await tap(page.getByRole("button", { name: "直近7日", exact: true }));
+    await page.waitForURL("**/analytics?last=10080");
+    assert.ok(Math.abs((await position()).scroll - before.scroll) <= 10);
+  } finally {
+    release();
+  }
+  await ci.locator("canvas").first().waitFor();
+  await page.waitForLoadState("networkidle");
+  const after = await position();
+  assert.ok(Math.abs(after.scroll - before.scroll) <= 10, `Scroll moved from ${before.scroll} to ${after.scroll}`);
+  assert.ok(Math.abs(after.top - before.top) <= 10, `CI chart moved from ${before.top} to ${after.top}`);
+});
+
+const yBounds = (locator) => locator.evaluate((el) => {
+  const axis = el.echart.getModel().getComponent("yAxis", 0).axis;
+  return axis.scale.getExtent();
+});
+
+async function waitForBounds(page, id, expected) {
+  await page.waitForFunction(({ id, expected }) => {
+    const axis = document.querySelector(`[data-chart="${id}"] [data-echart]`)?.echart?.getModel()?.getComponent("yAxis", 0)?.axis;
+    return axis && JSON.stringify(axis.scale.getExtent()) === JSON.stringify(expected);
+  }, { id, expected });
+}
+
+test("chart viewport keeps geometry and zoom through refresh and expansion, with scoped preferences", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/analytics");
+  await ready(page);
+  const panel = frame(page, "throughput");
+  const chart = plot(page, "throughput");
+  const neighbor = plot(page, "cfd");
+  const original = await yBounds(chart);
+  const neighborOriginal = await yBounds(neighbor);
+  const grip = panel.getByRole("separator", { name: "グラフの高さ" });
+  const initialHeight = Number(await grip.getAttribute("aria-valuenow"));
+  await grip.scrollIntoViewIfNeeded();
+  const gripBox = await grip.boundingBox();
+  await page.mouse.move(gripBox.x + gripBox.width / 2, gripBox.y + gripBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(gripBox.x + gripBox.width / 2, gripBox.y + gripBox.height / 2 + 30, { steps: 5 });
+  await page.mouse.up();
+  assert.equal(await grip.getAttribute("aria-valuenow"), String(initialHeight + 30));
+  await grip.press("ArrowDown");
+  assert.equal(await grip.getAttribute("aria-valuenow"), String(initialHeight + 50));
+
+  const axis = panel.locator(".chart-y-gesture");
+  await axis.scrollIntoViewIfNeeded();
+  const box = await axis.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, -120);
+  await panel.getByRole("button", { name: "ズーム解除", exact: true }).waitFor();
+  const wheeled = await yBounds(chart);
+  assert.ok(wheeled[0] > original[0] && wheeled[1] < original[1]);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 - 25, { steps: 5 });
+  await page.mouse.up();
+  const dragged = await yBounds(chart);
+  assert.ok(dragged[1] - dragged[0] < wheeled[1] - wheeled[0]);
+  assert.deepEqual(await yBounds(neighbor), neighborOriginal);
+
+  await Promise.all([
+    page.waitForResponse((response) => response.url().includes("/api/v2/series?")),
+    page.getByRole("button", { name: "今すぐ更新" }).click(),
+  ]);
+  await waitForBounds(page, "throughput", dragged);
+
+  await panel.getByRole("button", { name: /のメニュー/ }).click();
+  await page.getByRole("menuitem", { name: "拡大して表示" }).click();
+  const dialog = page.getByRole("dialog", { name: "スループット", exact: true });
+  await dialog.locator("canvas").waitFor();
+  const expanded = await dialog.boundingBox();
+  assert.equal(expanded.height, 900);
+  assert.equal(expanded.width, 1440);
+  assert.deepEqual(await yBounds(dialog.locator("[data-echart]")), dragged);
+  await dialog.locator(".chart-legend").waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  assert.deepEqual(await yBounds(chart), dragged);
+
+  await panel.getByRole("button", { name: "ズーム", exact: true }).click();
+  await panel.getByRole("checkbox", { name: "Y軸を自動調整" }).check();
+  assert.equal(await panel.getByRole("button", { name: "ズーム解除", exact: true }).count(), 0);
+  const fitted = await yBounds(chart);
+  await panel.getByRole("button", { name: "Y軸を拡大" }).click();
+  assert.notDeepEqual(await yBounds(chart), fitted);
+  await page.reload();
+  await ready(page);
+  assert.equal(await grip.getAttribute("aria-valuenow"), String(initialHeight + 50));
+  await panel.getByRole("button", { name: "ズーム", exact: true }).click();
+  assert.equal(await panel.getByRole("checkbox", { name: "Y軸を自動調整" }).isChecked(), true);
+  assert.equal(await panel.getByRole("button", { name: "ズーム解除", exact: true }).count(), 0);
+  assert.deepEqual(await yBounds(chart), fitted);
+});
+
+test("chart viewport rectangle changes both axes and resets the period in one click", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/analytics");
+  await ready(page);
+  const panel = frame(page, "throughput");
+  const chart = plot(page, "throughput");
+  const initial = await yBounds(chart);
+  await panel.getByRole("button", { name: "ズーム", exact: true }).click();
+  await panel.getByRole("button", { name: "範囲指定 XY" }).click();
+  await chart.scrollIntoViewIfNeeded();
+  const box = await chart.boundingBox();
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height * 0.25);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.55, box.y + box.height * 0.65, { steps: 12 });
+  await page.mouse.up();
+  await page.waitForFunction(() => /from=\d+/.test(location.hash));
+  const zoomed = await yBounds(chart);
+  assert.ok(zoomed[0] > initial[0] && zoomed[1] < initial[1]);
+  await panel.getByRole("button", { name: "ズーム解除", exact: true }).click();
+  await page.waitForFunction(() => !/from=\d+/.test(location.hash));
+  await waitForBounds(page, "throughput", initial);
+});
+
+for (const mode of ["XY", "horizontal", "cross-chart horizontal"]) {
+  test(`chart viewport keeps positive counts visible after an automatic step change via ${mode} brush`, async (t) => {
+    const f = await startDashboard(t);
+    const page = await open(f, "#/analytics");
+    await ready(page);
+    const panel = frame(page, "throughput");
+    const chart = plot(page, "throughput");
+    const initial = await yBounds(chart);
+    const step = () => chart.evaluate((el) => {
+      const [a, b] = el.echart.getOption().xAxis[0].data;
+      return b - a;
+    });
+    const originalStep = await step();
+    const crossChart = mode === "cross-chart horizontal";
+    const brushChart = crossChart ? "outcomes" : "throughput";
+    await panel.getByRole("button", { name: "ズーム", exact: true }).click();
+    if (crossChart) {
+      const zoomIn = panel.getByRole("button", { name: "Y軸を拡大" });
+      for (let i = 0; i < 3; i++) await zoomIn.click();
+      assert.ok((await yBounds(chart))[0] > 1);
+    } else {
+      await panel.getByRole("button", { name: "範囲指定 XY" }).click();
+    }
+    await page.keyboard.press("Escape");
+    const brushPlot = plot(page, brushChart);
+    if (crossChart) await brushPlot.evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+    await brushPlot.scrollIntoViewIfNeeded();
+    const box = await brushPlot.boundingBox();
+    const brush = async (endX) => {
+      await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * (crossChart ? 0.5 : 0.3));
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width * endX, box.y + box.height * (crossChart ? 0.5 : 0.6), { steps: 10 });
+      await page.mouse.up();
+    };
+    if (mode === "horizontal") {
+      await brush(0.3);
+      assert.ok((await yBounds(chart))[0] > 1);
+      await panel.getByRole("button", { name: "ズーム", exact: true }).click();
+      await panel.getByRole("button", { name: "範囲指定 XY" }).click();
+      await page.keyboard.press("Escape");
+    }
+    await brush(crossChart ? 0.43 : 0.6);
+    await page.waitForFunction(() => /from=\d+/.test(location.hash));
+    await page.waitForFunction((originalStep) => {
+      const chart = document.querySelector('[data-chart="throughput"] [data-echart]')?.echart;
+      const [a, b] = chart?.getOption().xAxis[0].data ?? [];
+      return b - a < originalStep;
+    }, originalStep);
+    assert.ok(await chart.evaluate((el) => {
+      const [min, max] = el.echart.getModel().getComponent("yAxis", 0).axis.scale.getExtent();
+      return el.echart.getOption().series[0].data.some((point) => {
+        const count = point?.value ?? point;
+        return count > 0 && count >= min && count <= max;
+      });
+    }), "rebucketed positive counts should be visible");
+    await panel.getByRole("button", { name: "ズーム解除", exact: true }).click();
+    if (crossChart) {
+      assert.match(new URL(page.url()).hash, /from=\d+/);
+      await frame(page, brushChart).getByRole("button", { name: "ズーム解除", exact: true }).click();
+    }
+    await page.waitForFunction(() => !/from=\d+/.test(location.hash));
+    await waitForBounds(page, "throughput", initial);
+  });
+}
+
+test("chart viewport supports mobile WebKit pinch mode and log zoom across orientations", async (t) => {
+  const f = await startDashboard(t, { engine: "webkit" });
+  const page = await open(f, "#/analytics", { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await ready(page);
+  const panel = frame(page, "cycle-distribution");
+  const chart = plot(page, "cycle-distribution");
+  await panel.getByLabel("対数軸", { exact: true }).check();
+  await panel.getByRole("button", { name: "ズーム", exact: true }).tap();
+  const initial = await yBounds(chart);
+  const pinch = () => chart.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const send = (type, gap) => {
+      const touches = gap ? [1, -1].map((direction, identifier) => ({ identifier, target: el, clientX: rect.left + rect.width / 2 + direction * gap, clientY: rect.top + rect.height / 2 })) : [];
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, { touches: { value: touches }, targetTouches: { value: touches } });
+      el.dispatchEvent(event);
+    };
+    send("touchstart", 20);
+    send("touchmove", 46);
+    send("touchend", 0);
+  });
+  await pinch();
+  assert.deepEqual(await yBounds(chart), initial);
+  await panel.getByRole("button", { name: "ピンチ拡大" }).tap();
+  await pinch();
+  const zoomed = await yBounds(chart);
+  assert.ok(zoomed[1] - zoomed[0] < initial[1] - initial[0]);
+  await page.setViewportSize({ width: 844, height: 390 });
+  assert.deepEqual(await yBounds(chart), zoomed);
+  await panel.getByRole("button", { name: /のメニュー/ }).tap();
+  const expand = page.getByRole("menuitem", { name: "拡大して表示" });
+  await expand.scrollIntoViewIfNeeded();
+  const scroll = await page.evaluate(() => scrollY);
+  await expand.tap();
+  const dialog = page.getByRole("dialog", { name: "サイクルタイム分布", exact: true });
+  await dialog.locator("canvas").waitFor();
+  assert.ok((await dialog.locator("canvas").boundingBox()).height > 180);
+  assert.deepEqual(await yBounds(dialog.locator("[data-echart]")), zoomed);
+  await dialog.locator(".chart-legend").waitFor();
+  await dialog.getByRole("button", { name: "閉じる", exact: true }).tap();
+  assert.equal(await page.evaluate(() => scrollY), scroll);
+  await panel.getByRole("button", { name: "ズーム解除", exact: true }).tap();
+  assert.deepEqual(await yBounds(chart), initial);
+  await page.reload();
+  await ready(page);
+  assert.equal(await panel.getByLabel("対数軸", { exact: true }).isChecked(), true);
+});
+
+test("chart viewport fits high rates with readable percent ticks and survives empty responses", async (t) => {
+  const f = await startDashboard(t);
+  const page = await f.browser.newPage();
+  let empty = false;
+  await page.route("**/api/v2/series?*", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    if (new URL(route.request().url()).searchParams.get("measures")?.includes("firstPass")) {
+      const rate = json.series.find((series) => series.measure === "firstPass");
+      rate.values = json.buckets.map((_, i) => 125.25 + i % 2 * 0.5);
+      if (empty) json.buckets = [];
+    }
+    await route.fulfill({ response, json });
+  });
+  await page.goto(f.base + "?refresh=0#/analytics");
+  await ready(page);
+  const panel = frame(page, "first-pass");
+  const chart = plot(page, "first-pass");
+  assert.deepEqual(await yBounds(chart), [0, 100]);
+  await panel.getByRole("button", { name: "ズーム", exact: true }).click();
+  await panel.getByRole("checkbox", { name: "Y軸を自動調整" }).check();
+  const fitted = await yBounds(chart);
+  assert.ok(fitted[0] < 125.25 && fitted[1] > 125.75);
+  const labels = await chart.evaluate((el) => el.echart.getModel().getComponent("yAxis", 0).axis.getViewLabels().map((tick) => tick.formattedLabel));
+  assert.ok(labels.every((label) => label.endsWith("%")));
+  assert.equal(new Set(labels).size, labels.length);
+  await panel.getByRole("button", { name: "Y軸を拡大" }).click();
+  const zoomed = await yBounds(chart);
+  empty = true;
+  await page.getByRole("button", { name: "今すぐ更新" }).click();
+  await chart.waitFor({ state: "detached" });
+  assert.equal(await panel.getByRole("button", { name: "ズーム", exact: true }).count(), 0);
+  empty = false;
+  await page.getByRole("button", { name: "今すぐ更新" }).click();
+  await waitForBounds(page, "first-pass", zoomed);
+});
+
+test("chart viewport handles native Chrome touch pinch only in explicit mode", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/analytics", { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await ready(page);
+  const panel = frame(page, "throughput");
+  const chart = plot(page, "throughput");
+  await panel.getByRole("button", { name: "ズーム", exact: true }).tap();
+  await panel.getByRole("button", { name: "ピンチ拡大" }).tap();
+  const scroll = panel.getByRole("region", { name: /横にスクロール/ });
+  await scroll.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  const box = await scroll.boundingBox();
+  const session = await page.context().newCDPSession(page);
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  const pinch = (type, distance) => session.send("Input.dispatchTouchEvent", {
+    type,
+    touchPoints: distance ? [{ x: x - distance, y, id: 1 }, { x: x + distance, y, id: 2 }] : [],
+  });
+  const before = await yBounds(chart);
+  await pinch("touchStart", 20);
+  for (let distance = 25; distance <= 65; distance += 5) await pinch("touchMove", distance);
+  await pinch("touchEnd");
+  const after = await yBounds(chart);
+  assert.ok(after[1] - after[0] < before[1] - before[0]);
+  assert.equal(await page.evaluate(() => visualViewport.scale), 1);
+});
+
+test("chart viewport retains the timing rectangle across a pending period request", async (t) => {
+  const f = await startDashboard(t);
+  const page = await f.browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const stepMs = 300_000;
+  const to = Math.floor(f.now / stepMs) * stepMs;
+  const from = to - 12 * stepMs;
+  const buckets = Array.from({ length: 12 }, (_, i) => ({ start: from + i * stepMs, end: from + (i + 1) * stepMs }));
+  const ci = { n: 12, counts: buckets.map(() => 1), values: buckets.map((_, i) => 10_000 + i * 8000), p95Values: [], failed: 0 };
+  const empty = { n: 0, counts: [], values: [], p95Values: [], failed: 0 };
+  const payload = { buckets, stepMs, metrics: { test: empty, gate: empty, ci, wait: empty }, warnings: [], recent: [] };
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  let held = false;
+  await page.route("**/api/v2/timings?*", async (route) => {
+    const next = new URL(route.request().url()).searchParams.get("from");
+    if (next !== String(from) && !held) {
+      held = true;
+      await pending;
+    }
+    await route.fulfill({ json: payload });
+  });
+  await page.goto(f.base + `?refresh=0#/analytics?section=ci&from=${from}&to=${to}&step=5m`);
+  const panel = frame(page, "execution-timing");
+  const chart = plot(page, "execution-timing");
+  await chart.locator("canvas").waitFor();
+  const initial = await yBounds(chart);
+  await panel.getByRole("button", { name: "ズーム", exact: true }).click();
+  await panel.getByRole("button", { name: "範囲指定 XY" }).click();
+  await chart.scrollIntoViewIfNeeded();
+  const box = await chart.boundingBox();
+  await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.25);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.7, { steps: 10 });
+  await page.mouse.up();
+  try {
+    await chart.waitFor({ state: "detached" });
+  } finally {
+    release();
+  }
+  await chart.locator("canvas").waitFor();
+  const zoomed = await yBounds(chart);
+  assert.ok(zoomed[0] > initial[0] && zoomed[1] < initial[1]);
+  await panel.getByRole("button", { name: "ズーム解除", exact: true }).click();
+  await page.waitForFunction((from) => new URLSearchParams(location.hash.split("?")[1]).get("from") === String(from), from);
+  await waitForBounds(page, "execution-timing", initial);
+});
+
+for (const engine of ["chromium", "webkit"]) {
+  test(`timing distributions keep all observations and the chosen metric in ${engine}`, async (t) => {
+    const f = await startDashboard(t, { engine });
+    const { buildTimings } = await import("./timings.mjs");
+    const now = Math.floor(f.now / 3600000) * 3600000;
+    const from = now - 3 * 3600000 + 1000;
+    const to = now - 1000;
+    const samples = Array.from({ length: 14 }, (_, i) => ({
+      kind: "test", at: i === 13 ? from + 3600000 - 1000 : from + i * 1000,
+      durationMs: i === 0 ? 0 : i === 13 ? 60000 : 7000,
+      status: i === 13 ? "fail" : "pass", mode: i === 13 ? "<img src=x>" : "unit",
+    }));
+    samples.push({ ...samples[0], at: to });
+    const mobile = engine === "webkit";
+    const page = await f.browser.newPage({ viewport: { width: mobile ? 320 : 1440, height: 900 }, isMobile: mobile, hasTouch: mobile });
+    page.setDefaultTimeout(7000);
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const optIns = [];
+    await page.route("**/api/v2/timings?*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const includeDistribution = params.get("distribution") === "1";
+      optIns.push(includeDistribution);
+      return route.fulfill({ json: buildTimings({ samples, warnings: [], from: Number(params.get("from")) || from, to, step: params.get("step") ?? "1h", includeDistribution }) });
+    });
+    const hash = `#/analytics?section=timing&from=${from}&to=${to}&step=1h`;
+    await page.goto(f.base + "?refresh=0" + hash);
+    await plot(page, "execution-timing").locator("canvas").waitFor();
+    assert.deepEqual(optIns, [false]);
+    const modes = page.getByRole("radiogroup", { name: "所要時間の表示形式" });
+    const metric = page.getByRole("combobox", { name: "所要時間の指標" });
+    await modes.getByRole("radio", { name: "散布図" }).click();
+    const scatterId = "execution-timing-scatter";
+    await plot(page, scatterId).locator("canvas").waitFor();
+    assert.equal(await metric.inputValue(), "test");
+    const scatter = await seriesData(page, scatterId);
+    assert.deepEqual(scatter.map(({ name, data }) => [name, data.length]), [["成功", 13], ["失敗", 1]]);
+    assert.deepEqual(scatter[0].data[0].slice(0, 2), [from, 0]);
+    assert.equal(optIns.at(-1), true);
+    if (!mobile) {
+      const chart = plot(page, scatterId);
+      await chart.scrollIntoViewIfNeeded();
+      const box = await chart.boundingBox();
+      const [x, y] = await chart.evaluate((el) => el.echart.convertToPixel({ seriesIndex: 1 }, el.echart.getOption().series[1].data[0].slice(0, 2)));
+      await page.mouse.move(box.x + x, box.y + y);
+      const tooltip = frame(page, scatterId).locator(".chart-tip");
+      await tooltip.getByText("<img src=x>", { exact: true }).waitFor();
+      await tooltip.getByText("1 分 (60,000 ms)", { exact: true }).waitFor();
+      assert.equal(await tooltip.locator("img").count(), 0);
+    }
+    const scatterFrame = frame(page, scatterId);
+    const scale = () => plot(page, scatterId).evaluate((el) => el.echart.getModel().getComponent("yAxis").axis.scale.getExtent());
+    const before = await scale();
+    await scatterFrame.getByRole("button", { name: "ズーム", exact: true }).click();
+    await page.getByRole("button", { name: "Y軸を拡大" }).click();
+    assert.ok((await scale())[1] < before[1]);
+    await scatterFrame.getByRole("button", { name: "ズーム解除" }).click();
+    await scatterFrame.getByRole("button", { name: "テスト実行の散布図 のメニュー" }).click();
+    await page.getByRole("menuitem", { name: "拡大して表示" }).click();
+    await page.getByRole("dialog", { name: "テスト実行の散布図" }).locator("canvas").waitFor();
+    await page.getByRole("button", { name: "閉じる", exact: true }).click();
+    await modes.getByRole("radio", { name: "ヒートマップ" }).click();
+    const heatId = "execution-timing-heatmap";
+    await plot(page, heatId).locator("canvas").first().waitFor();
+    const heat = await seriesData(page, heatId);
+    assert.deepEqual(heat[0].data, [[0, 0, 1], [0, 4, 12], [1, 6, 1]]);
+    assert.ok(heat[1].data.some(([x, , n]) => x === 2 && n === 0));
+    await frame(page, heatId).getByRole("button", { name: "テスト実行のヒートマップ のメニュー" }).click();
+    if (!mobile) {
+      const download = page.waitForEvent("download");
+      await page.getByRole("menuitem", { name: "CSV を保存" }).click();
+      const path = await (await download).path();
+      const csv = fs.readFileSync(path, "utf8");
+      assert.match(csv, /"計測件数"/);
+      assert.match(csv, /,"12"\r\n/);
+      assert.match(csv, /,"0"\r\n/);
+      await frame(page, heatId).getByRole("button", { name: "テスト実行のヒートマップ のメニュー" }).click();
+    }
+    await page.getByRole("menuitem", { name: "表で表示" }).click();
+    await frame(page, heatId).getByRole("table").getByRole("cell", { name: "12", exact: true }).waitFor();
+    await metric.selectOption("wait");
+    await frame(page, heatId).getByText("CI 開始待ちの計測はこの期間にありません。").waitFor();
+    await page.reload();
+    await frame(page, heatId).getByText("CI 開始待ちの計測はこの期間にありません。").waitFor();
+    assert.equal(await metric.inputValue(), "wait");
+    await metric.selectOption("test");
+    await frame(page, heatId).getByRole("table").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    if (mobile) {
+      await modes.getByRole("radio", { name: "散布図" }).click();
+      await page.goto(f.base + "?refresh=0" + hash.replace(String(from), String(now - 3 * 86400000)).replace("step=1h", "step=1m"));
+      const scroll = frame(page, scatterId).getByRole("region", { name: "テスト実行の散布図を横にスクロール" });
+      await scroll.waitFor();
+      await scroll.press("Home");
+      assert.equal(await scroll.evaluate((el) => el.scrollLeft), 0);
+      await scroll.press("End");
+      assert.ok(await scroll.evaluate((el) => el.scrollLeft > 1000));
+      await modes.getByRole("radio", { name: "ヒートマップ" }).click();
+      await frame(page, heatId).getByRole("button", { name: "テスト実行のヒートマップ のメニュー" }).click();
+      await page.getByRole("menuitem", { name: "グラフで表示" }).click();
+      await plot(page, heatId).locator("canvas").first().waitFor();
+      const cells = await seriesData(page, heatId);
+      assert.equal(cells.reduce((sum, { data }) => sum + data.length, 0), 4320 * 10);
+      assert.equal(cells[0].data.reduce((sum, [, , n]) => sum + n, 0), 14);
+    }
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const engine of ["chromium", "webkit"]) {
+  test(`one tap on coincident CI jobs opens only the chooser in ${engine}`, async (t) => {
+    const f = await startDashboard(t, { engine });
+    const { buildTimings } = await import("./timings.mjs");
+    const HOUR = 3600000;
+    const to = Math.floor(f.now / HOUR) * HOUR;
+    const from = to - 18 * HOUR;
+    const page = await f.browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    page.setDefaultTimeout(8000);
+    await page.context().route((url) => url.hostname !== "127.0.0.1", (route) => route.request().url().startsWith("https://github.com/")
+      ? route.fulfill({ body: "Actions fixture", contentType: "text/plain" }) : route.abort());
+    const popups = [];
+    page.context().on("page", (popup) => popups.push(popup));
+    const samples = [
+      { kind: "ubuntu", at: from + 2 * HOUR, durationMs: 600000, waitMs: 1000, status: "pass", runId: 100, jobId: 9000 },
+      { kind: "macos", at: from + 9 * HOUR, durationMs: 60000, waitMs: 2000, status: "pass", runId: 115, jobId: 9005 },
+      { kind: "ubuntu", at: from + 9 * HOUR, durationMs: 60000, waitMs: 3000, status: "fail", runId: 115, jobId: 9006 },
+      { kind: "ubuntu", at: from + 9 * HOUR, durationMs: 60000, waitMs: 4000, status: "error", runId: 116, jobId: 9007 },
+    ];
+    await page.route("**/api/v2/timings?*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const os = params.get("jobs") === "os";
+      const coverage = os ? { total: 3, fetched: 3, pending: 0, failed: 0, partial: 0,
+        missing: { macos: 0, ubuntu: 0 }, preStartCancelled: { macos: 0, ubuntu: 0 }, source: "available", batchSize: 4 } : undefined;
+      return route.fulfill({ json: buildTimings({ samples: os ? samples : [], warnings: [], from, to, step: params.get("step"), coverage, canLoad: false,
+        includeDistribution: params.get("distribution") === "1" }) });
+    });
+    await page.goto(f.base + `?refresh=0#/analytics?section=timing&from=${from}&to=${to}&step=1h`);
+    await page.getByRole("combobox", { name: "実行時間の集計対象" }).selectOption("os");
+    await page.getByRole("radiogroup", { name: "所要時間の表示形式" }).getByRole("radio", { name: "散布図" }).click();
+    const id = "execution-timing-jobs-scatter";
+    const scatter = plot(page, id);
+    await scatter.locator("canvas").waitFor();
+    await scatter.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    const pointOf = () => scatter.evaluate((el) => {
+      const chart = el.echart;
+      const [x, y] = chart.convertToPixel({ gridIndex: 0 }, chart.getOption().series.find((series) => series.name === "Ubuntu 失敗").data[0]);
+      const scroll = el.closest(".time-plot-scroll");
+      if (scroll) scroll.scrollLeft = Math.max(0, x - scroll.clientWidth / 2);
+      const box = el.getBoundingClientRect();
+      return [box.left + x, box.top + y];
+    });
+    await pointOf();
+    await page.waitForTimeout(300);
+    const point = await pointOf();
+    await page.touchscreen.tap(...point);
+    const chooser = frame(page, id).getByRole("dialog", { name: "計測のリンク" });
+    await chooser.waitFor();
+    assert.equal(await chooser.getByRole("link").count(), 3);
+    await page.waitForTimeout(500);
+    assert.deepEqual(popups.map((popup) => popup.url()), []);
+
+    const expected = "https://github.com/fixture/repo/actions/runs/116/job/9007";
+    const choice = chooser.getByRole("link", { name: /Job 9007/ });
+    const chosen = page.context().waitForEvent("page", { timeout: 7000 });
+    await choice.tap();
+    const job = await chosen;
+    await job.waitForURL(expected);
+    assert.equal(await job.evaluate(() => window.opener), null);
+
+    const keyboardChoice = chooser.getByRole("link", { name: /Job 9005/ });
+    const keyboardOpened = page.context().waitForEvent("page", { timeout: 7000 });
+    await keyboardChoice.press("Enter");
+    await (await keyboardOpened).waitForURL("https://github.com/fixture/repo/actions/runs/115/job/9005");
+  });
+}
+
+for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 390]]) {
+  test(`CI check jobs compare OS distributions and report partial coverage in ${engine} at ${width}px`, async (t) => {
+    const f = await startDashboard(t, { engine });
+    const { buildTimings } = await import("./timings.mjs");
+    const to = Math.floor(f.now / 3600000) * 3600000;
+    const from = to - 18 * 3600000;
+    const mobile = engine === "webkit";
+    const page = await f.browser.newPage({ viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile });
+    page.setDefaultTimeout(7000);
+    await page.addInitScript(() => {
+      window.timingOpens = [];
+      const open = window.open;
+      window.open = (...args) => {
+        window.timingOpens.push(args);
+        return open(...args);
+      };
+    });
+    await page.context().route("https://github.com/**", (route) => route.fulfill({ body: "Actions fixture", contentType: "text/plain" }));
+    const batches = new Set();
+    let osRequests = 0;
+    let releaseSecond;
+    const secondBatch = new Promise((resolve) => { releaseSecond = resolve; });
+    t.after(releaseSecond);
+    let availability = "both";
+    const samples = [
+      { kind: "macos", at: from + 1000, durationMs: 0, waitMs: 3000, checkMs: 2000, status: "pass", runId: 50924816383 },
+      { kind: "ubuntu", at: from + 2000, durationMs: 7000, waitMs: 7000, checkMs: 4000, checkStatus: "pass", status: "fail", runId: 50924816383, jobId: 157202556348 },
+      { kind: "ubuntu", at: from + 3600000, durationMs: 60000, waitMs: 0, status: "pass", runId: 50924816383, jobId: -1 },
+      { kind: "macos", at: from + 4000, waitMs: 901000, status: "preStartCancelled", jobId: 123456789051, runId: 12345678942 },
+      { kind: "ubuntu", at: from + 4000, waitMs: 901000, status: "error", jobId: 123456789052, runId: 12345678942 },
+      { kind: "ubuntu", at: from + 4000, waitMs: 901000, status: "fail", jobId: 123456789053, runId: 12345678942 },
+    ];
+    await page.route("**/api/v2/timings?*", async (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const os = params.get("jobs") === "os";
+      if (os) {
+        osRequests++;
+        batches.add(params.get("batch"));
+      }
+      const batchNumber = batches.size;
+      if (os && batchNumber === 2) await secondBatch;
+      const pending = Math.max(0, 9 - batchNumber * 4);
+      const failed = mobile && batchNumber === 2 ? 1 : 0;
+      const coverage = os ? { total: 9, fetched: 9 - pending - failed, pending, failed, partial: 0,
+        missing: { macos: 0, ubuntu: 0 }, preStartCancelled: { macos: 1, ubuntu: 0 }, source: "available", batchSize: 4 } : undefined;
+      return route.fulfill({ json: buildTimings({
+        samples: os ? samples.filter(({ kind }) => availability === "both" || availability === kind) : [{ ...samples[0], kind: "ci", waitMs: 10, runId: 50924816383 }], warnings: [],
+        from, to, step: params.get("step"), coverage, canLoad: pending > 0,
+        includeDistribution: params.get("distribution") === "1",
+      }) });
+    });
+    await page.addInitScript(() => {
+      if (!localStorage.getItem("vega.prefs.v1")) {
+        localStorage.setItem("vega.prefs.v1", JSON.stringify({ chartDisplay: { executionTimingOs: "ubuntu" } }));
+      }
+    });
+    await page.goto(f.base + `?refresh=0#/analytics?section=timing&from=${from}&to=${to}&step=1h`);
+    await plot(page, "execution-timing").locator("canvas").waitFor();
+    assert.equal(batches.size, 0);
+    const scope = page.getByRole("combobox", { name: "実行時間の集計対象" });
+    await scope.selectOption("os");
+    const trendId = "execution-timing-jobs";
+    await plot(page, trendId).locator("canvas").waitFor();
+    assert.deepEqual((await seriesData(page, trendId)).map(({ name }) => name), ["macOS 実行時間", "Ubuntu 実行時間"]);
+    const measure = page.getByRole("combobox", { name: "CI ジョブの時間指標" });
+    assert.equal(await measure.inputValue(), "");
+    const initialRequests = osRequests;
+    await measure.selectOption("Wait");
+    await frame(page, trendId).getByRole("heading", { name: "CI ジョブの開始待ちの推移" }).waitFor();
+    await page.getByText(/開始前キャンセル macOS 1 件/).waitFor();
+    assert.deepEqual((await seriesData(page, trendId)).map(({ name }) => name), ["macOS 開始待ち", "Ubuntu 開始待ち"]);
+    assert.equal(osRequests, initialRequests);
+    await measure.selectOption("");
+    await page.getByText(/4 \/ 9 件取得/).waitFor();
+    const load = page.getByRole("button", { name: "残りを取得" });
+    const pause = page.getByRole("button", { name: "取得を一時停止" });
+    await load.click();
+    await pause.waitFor();
+    if (!mobile) await pause.click();
+    releaseSecond();
+    await page.getByText(mobile ? /7 \/ 9 件取得.*取得不可 1 件/ : /8 \/ 9 件取得/).waitFor();
+    await load.waitFor();
+    assert.equal(batches.size, 2);
+    await load.click();
+    await page.getByText(/9 \/ 9 件取得/).waitFor();
+    assert.equal(batches.size, 3);
+    const modes = page.getByRole("radiogroup", { name: "所要時間の表示形式" });
+    const os = page.getByRole("combobox", { name: "CI ジョブの OS" });
+    await modes.getByRole("radio", { name: "散布図" }).click();
+    const scatter = "execution-timing-jobs-scatter";
+    await plot(page, scatter).locator("canvas").waitFor();
+    assert.equal(await os.count(), 0);
+    const scatterData = await seriesData(page, scatter);
+    assert.deepEqual(scatterData.flatMap(({ data }) => data.map((point) => point[1])).sort((a, b) => a - b), [0, 7000, 60000]);
+    assert.deepEqual(scatterData.map(({ name }) => name), ["macOS 成功", "Ubuntu 成功", "Ubuntu 失敗"]);
+    const activatePoint = async (locator, name) => {
+      const point = await locator.evaluate((el, name) => {
+        const chart = el.echart;
+        const [x, y] = chart.convertToPixel({ gridIndex: 0 }, chart.getOption().series.find((series) => series.name === name).data[0]);
+        const box = el.getBoundingClientRect();
+        return [box.left + x, box.top + y];
+      }, name);
+      await (mobile ? page.touchscreen.tap(...point) : page.mouse.click(...point));
+    };
+    const scroll = mobile ? frame(page, scatter).locator(".time-plot-scroll") : plot(page, scatter);
+    await scroll.scrollIntoViewIfNeeded();
+    if (mobile) await scroll.press("Home");
+    const jobUrl = "https://github.com/fixture/repo/actions/runs/50924816383/job/157202556348";
+    const opened = page.context().waitForEvent("page", { timeout: 7000 });
+    await activatePoint(plot(page, scatter), "Ubuntu 失敗");
+    const jobPage = await opened;
+    await jobPage.waitForURL(jobUrl);
+    assert.equal(await jobPage.evaluate(() => window.opener === null), true);
+    await jobPage.close();
+    await activatePoint(plot(page, scatter), "macOS 成功");
+    await activatePoint(plot(page, scatter), "Ubuntu 成功");
+    assert.deepEqual(await page.evaluate(() => window.timingOpens), [[jobUrl, "_blank", "noopener,noreferrer"]]);
+    const scatterRequests = osRequests;
+    await measure.selectOption("Check");
+    await frame(page, scatter).getByRole("heading", { name: "CI ジョブのnpm run checkの散布図" }).waitFor();
+    assert.deepEqual((await seriesData(page, scatter)).flatMap(({ data }) => data.map((point) => point[1])), [2000, 4000]);
+    assert.equal(osRequests, scatterRequests);
+    await measure.selectOption("Wait");
+    const scatterPlot = plot(page, scatter);
+    await scatterPlot.locator("canvas").waitFor();
+    const legends = frame(page, scatter).locator(".timing-legend");
+    const cancelled = legends.getByText("macOS 開始前キャンセル", { exact: true });
+    const error = legends.getByText("Ubuntu エラー", { exact: true });
+    assert.notEqual(await cancelled.locator("i").getAttribute("data-symbol"), await error.locator("i").getAttribute("data-symbol"));
+    const macLegend = legends.getByRole("button", { name: "macOS 開始前キャンセル" });
+    const ubuntuLegend = legends.getByRole("button", { name: "Ubuntu エラー" });
+    if (mobile) await macLegend.tap();
+    else await macLegend.press("Space");
+    assert.equal(await macLegend.getAttribute("aria-pressed"), "false");
+    assert.equal(await ubuntuLegend.getAttribute("aria-pressed"), "true");
+    const remainingLegends = legends.getByRole("button", { pressed: true });
+    while (await remainingLegends.count()) await remainingLegends.first().click();
+    await frame(page, scatter).getByText("すべての系列が非表示です。凡例を選択すると再表示できます。").waitFor();
+    assert.equal((await page.evaluate(() => window.timingOpens)).length, 1);
+    await page.reload();
+    await macLegend.waitFor();
+    assert.equal(await macLegend.getAttribute("aria-pressed"), "false");
+    assert.equal(await ubuntuLegend.getAttribute("aria-pressed"), "false");
+    await plot(page, scatter).waitFor({ state: "hidden" });
+    const hiddenLegends = legends.getByRole("button", { pressed: false });
+    while (await hiddenLegends.count()) await hiddenLegends.first().click();
+    const scatterViewport = mobile ? frame(page, scatter).locator(".time-plot-scroll") : scatterPlot;
+    await scatterViewport.scrollIntoViewIfNeeded();
+    if (mobile) await scatterViewport.press("Home");
+    const [x, y] = await scatterPlot.evaluate((el) => el.echart.convertToPixel({ gridIndex: 0 }, el.echart.getOption()
+      .series.find(({ name }) => name === "Ubuntu エラー").data[0]));
+    const plotBox = await scatterPlot.boundingBox();
+    if (mobile) await page.touchscreen.tap(plotBox.x + x, plotBox.y + y);
+    else await page.mouse.move(plotBox.x + x, plotBox.y + y);
+    const tooltip = frame(page, scatter).locator(".chart-tip");
+    for (const value of ["開始前キャンセル", "エラー", "123456789051", "123456789052", "12345678942"]) {
+      await tooltip.getByText(value, { exact: true }).first().waitFor();
+    }
+    const box = await scatterViewport.boundingBox();
+    for (const bounds of await tooltip.evaluateAll((tips) => tips.map((tip) => tip.getBoundingClientRect().toJSON()))) {
+      assert.ok(bounds.left >= box.x - 1 && bounds.right <= box.x + box.width + 1 &&
+        bounds.top >= Math.max(0, box.y) - 1 && bounds.bottom <= Math.min(900, box.y + box.height) + 1,
+      `scatter tooltip at ${width}: ${JSON.stringify(bounds)} within ${JSON.stringify(box)}`);
+    }
+    assert.equal(await tooltip.count(), 1);
+    assert.equal(await tooltip.getByText("12345678942", { exact: true }).count(), 1);
+    assert.match(await tooltip.innerText(), /macOS\s*開始前キャンセル[\s\S]*Ubuntu\s*エラー/);
+    if (!mobile) await page.mouse.click(plotBox.x + x, plotBox.y + y);
+    const choices = frame(page, scatter).getByRole("dialog", { name: "計測のリンク" });
+    const overlapIds = [123456789051, 123456789052, 123456789053];
+    for (const id of overlapIds) {
+      const link = choices.getByRole("link", { name: new RegExp(String(id)) });
+      assert.equal(await link.getAttribute("href"), "https://github.com/fixture/repo/actions/runs/12345678942/job/" + id);
+      await link.click({ trial: true });
+    }
+    assert.equal((await page.evaluate(() => window.timingOpens)).length, 0);
+    await choices.getByRole("button", { name: "計測のリンクを閉じる" }).click();
+    const waitScatterTitle = "CI ジョブの開始待ちの散布図";
+    const scatterMenu = frame(page, scatter).getByRole("button", { name: waitScatterTitle + " のメニュー" });
+    await scatterMenu.click();
+    await page.getByRole("menuitem", { name: "拡大して表示" }).click();
+    const expanded = page.getByRole("dialog", { name: waitScatterTitle });
+    const expandedPlot = expanded.locator("[data-echart]");
+    await expandedPlot.locator("canvas").waitFor();
+    if (mobile) await expandedPlot.evaluate((el) => { const scroll = el.closest(".time-plot-scroll"); if (scroll) scroll.scrollLeft = 0; });
+    const expandedMac = expanded.getByRole("button", { name: "macOS 開始前キャンセル" });
+    await expandedMac.press("Enter");
+    if (mobile) await expandedPlot.evaluate((el) => { const scroll = el.closest(".time-plot-scroll"); if (scroll) scroll.scrollLeft = 0; });
+    await activatePoint(expandedPlot, "Ubuntu エラー");
+    const expandedChoices = expanded.getByRole("dialog", { name: "計測のリンク" });
+    await expandedChoices.getByRole("link", { name: /123456789053/ }).click({ trial: true });
+    assert.equal(await expandedChoices.getByRole("link", { name: /123456789051/ }).count(), 0);
+    await page.keyboard.press("Escape");
+    await expandedChoices.waitFor({ state: "hidden" });
+    await expanded.getByRole("button", { name: "閉じる", exact: true }).click();
+    assert.equal(await macLegend.getAttribute("aria-pressed"), "false");
+    await scatterMenu.click();
+    await page.getByRole("menuitem", { name: "表で表示" }).click();
+    const scatterTable = frame(page, scatter).getByRole("table");
+    const jobTableLink = scatterTable.getByRole("link", { name: "Job 157202556348" });
+    assert.equal(await jobTableLink.getAttribute("href"), jobUrl);
+    const jobRow = scatterTable.getByRole("row").filter({ has: page.getByRole("link", { name: "Job 157202556348" }) });
+    assert.equal(await jobRow.getByRole("link", { name: "Run 50924816383" }).getAttribute("href"), jobUrl.split("/job/")[0]);
+    assert.equal(await scatterTable.getByRole("link", { name: "Job -1" }).count(), 0);
+    if (!mobile) {
+      await jobTableLink.focus();
+      const keyboardOpened = page.context().waitForEvent("page", { timeout: 7000 });
+      await page.keyboard.press("Enter");
+      const keyboardPage = await keyboardOpened;
+      await keyboardPage.waitForURL(jobUrl);
+      await keyboardPage.close();
+      await scatterMenu.click();
+      const download = page.waitForEvent("download");
+      await page.getByRole("menuitem", { name: "CSV を保存" }).click();
+      const csv = fs.readFileSync(await (await download).path(), "utf8");
+      assert.match(csv, /"50924816383","157202556348"/);
+      assert.doesNotMatch(csv, /https:\/\//);
+    }
+    await scatterMenu.click();
+    await page.getByRole("menuitem", { name: "グラフで表示" }).click();
+    await measure.selectOption("");
+    await modes.getByRole("radio", { name: "ヒートマップ" }).click();
+    const heat = "execution-timing-jobs-heatmap";
+    await plot(page, heat).locator("canvas").first().waitFor();
+    const heatData = await seriesData(page, heat);
+    assert.deepEqual(heatData[0].data, [[0, 0, 1]]);
+    assert.deepEqual(heatData[2].data, [[0, 4, 1], [1, 6, 1]]);
+    const heatPlot = plot(page, heat);
+    const heatScroll = frame(page, heat).locator(".time-plot-scroll");
+    if (mobile) {
+      await heatScroll.press("Home");
+      await page.waitForFunction(() => document.querySelector('[data-chart="execution-timing-jobs-heatmap"] .time-plot-scale')?.textContent.includes("Ubuntu"));
+    }
+    assert.deepEqual(await heatPlot.evaluate((el) => {
+      const chart = el.echart;
+      const { xAxis, yAxis, visualMap } = chart.getOption();
+      return {
+        sameBuckets: JSON.stringify(xAxis[0].data) === JSON.stringify(xAxis[1].data),
+        sameBands: JSON.stringify(yAxis[0].data) === JSON.stringify(yAxis[1].data),
+        aligned: [0, xAxis[0].data.length - 1].every((bucket) =>
+          chart.convertToPixel({ xAxisIndex: 0 }, bucket) === chart.convertToPixel({ xAxisIndex: 1 }, bucket)),
+        sameHeight: Math.abs(chart.getModel().getComponent("grid", 0).coordinateSystem.getRect().height -
+          chart.getModel().getComponent("grid", 1).coordinateSystem.getRect().height) < 1,
+        sharedScale: visualMap[0].seriesIndex,
+      };
+    }), { sameBuckets: true, sameBands: true, aligned: true, sameHeight: true, sharedScale: [0, 2] });
+    await (mobile ? heatScroll : heatPlot).scrollIntoViewIfNeeded();
+    const activateCell = async (band) => {
+      const [x, y] = await heatPlot.evaluate((el, band) => el.echart.convertToPixel({ seriesIndex: 2 }, [0, band]), band);
+      const box = await heatPlot.boundingBox();
+      await (mobile ? page.touchscreen.tap(box.x + x, box.y + y) : page.mouse.click(box.x + x, box.y + y));
+    };
+    await activateCell(2);
+    assert.equal((await page.evaluate(() => window.timingOpens)).length, 0);
+    const heatOpened = page.context().waitForEvent("page", { timeout: 7000 });
+    await activateCell(4);
+    const heatPage = await heatOpened;
+    await heatPage.waitForURL(jobUrl);
+    await heatPage.close();
+    const heatTip = frame(page, heat).locator(".chart-tip");
+    await heatTip.getByText("Ubuntu", { exact: true }).waitFor();
+    await heatTip.getByText("1 件", { exact: true }).waitFor();
+    if (mobile) {
+      const scrollBox = await heatScroll.boundingBox();
+      const tipBox = await heatTip.boundingBox();
+      assert.ok(tipBox.x >= scrollBox.x && tipBox.x + tipBox.width <= scrollBox.x + scrollBox.width);
+    }
+    const heatRequests = osRequests;
+    await measure.selectOption("Wait");
+    const waitTitle = "CI ジョブの開始待ちのヒートマップ";
+    await frame(page, heat).getByRole("heading", { name: waitTitle }).waitFor();
+    assert.deepEqual((await seriesData(page, heat))[0].data, [[0, 3, 1], [0, 8, 1]]);
+    assert.equal(osRequests, heatRequests);
+    await page.reload();
+    await frame(page, heat).getByRole("heading", { name: waitTitle }).waitFor();
+    assert.equal(await measure.inputValue(), "Wait");
+    const heatFrame = frame(page, heat);
+    const menu = heatFrame.getByRole("button", { name: waitTitle + " のメニュー" });
+    await menu.click();
+    if (!mobile) {
+      const download = page.waitForEvent("download");
+      await page.getByRole("menuitem", { name: "CSV を保存" }).click();
+      const csv = fs.readFileSync(await (await download).path(), "utf8");
+      assert.match(csv, /"OS","開始","終了","開始待ち帯","計測件数"/);
+      assert.match(csv, /"macOS",/);
+      assert.match(csv, /"Ubuntu",/);
+      await menu.click();
+    }
+    await page.getByRole("menuitem", { name: "表で表示" }).click();
+    const table = heatFrame.getByRole("table");
+    await table.getByRole("columnheader", { name: "OS" }).waitFor();
+    assert.equal(await table.getByRole("row").count(), 101);
+    await menu.click();
+    await page.getByRole("menuitem", { name: "グラフで表示" }).click();
+    await menu.click();
+    await page.getByRole("menuitem", { name: "拡大して表示" }).click();
+    await page.getByRole("dialog", { name: waitTitle }).locator("canvas").first().waitFor();
+    await page.getByRole("button", { name: "閉じる", exact: true }).click();
+    availability = "macos";
+    await page.reload();
+    await heatFrame.getByRole("img", { name: /Ubuntu · 計測なし/ }).locator("canvas").first().waitFor();
+    const missingSeries = await heatFrame.getByRole("img", { name: /Ubuntu · 計測なし/ }).evaluate((el) =>
+      el.echart.getOption().series.slice(2).map(({ data }) => data));
+    assert.deepEqual(missingSeries, [[], []]);
+    assert.match(await heatPlot.getAttribute("aria-label"), /Ubuntu · 計測なし/);
+    if (mobile) await heatFrame.locator(".time-plot-scale").getByText("Ubuntu · 計測なし", { exact: true }).waitFor();
+    availability = "empty";
+    await page.reload();
+    await heatFrame.getByText("開始待ちの計測はこの期間にありません。", { exact: true }).waitFor();
+    await scope.selectOption("overall");
+    await page.getByText("CI 開始待ち", { exact: true }).first().waitFor();
+    await modes.getByRole("radio", { name: "散布図" }).click();
+    const overallId = "execution-timing-scatter";
+    const overallPlot = plot(page, overallId);
+    const metric = page.getByRole("combobox", { name: "所要時間の指標" });
+    const runUrl = jobUrl.split("/job/")[0];
+    for (const selected of ["ci", "wait"]) {
+      await metric.selectOption(selected);
+      await overallPlot.locator("canvas").waitFor();
+      const overallViewport = mobile ? frame(page, overallId).locator(".time-plot-scroll") : overallPlot;
+      await overallViewport.scrollIntoViewIfNeeded();
+      if (mobile) await overallViewport.press("Home");
+      const runOpened = page.context().waitForEvent("page", { timeout: 7000 });
+      await activatePoint(overallPlot, "成功");
+      const runPage = await runOpened;
+      await runPage.waitForURL(runUrl);
+      await runPage.close();
+    }
+    assert.equal(await os.count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  });
+}

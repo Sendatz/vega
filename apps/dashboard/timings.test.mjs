@@ -60,9 +60,35 @@ test("timings collector scopes evidence, aggregates completed attempts and refre
     { ...run, databaseId: 5, attempt: 1 },
     { ...run, databaseId: 5, attempt: 2, status: "in_progress" },
   ]));
+  const job = { id: 11, name: "check", status: "completed", conclusion: "success",
+    runner_id: 42, created_at: iso(from - 5000), started_at: iso(from - 5000), completed_at: iso(from - 5000) };
+  await writeFile(join(root, "jobs.json"), JSON.stringify({ total_count: 14, jobs: [
+    { ...job, labels: ["macos-latest"] },
+    { ...job, id: 12, labels: ["ubuntu-24.04"], conclusion: "failure", created_at: iso(from - 164_000), started_at: iso(from - 157_000), completed_at: iso(from - 5000) },
+    ...[21, 22, 23].map((id) => ({ ...job, id, labels: ["macos-latest"],
+      runner_id: 0, runner_name: "", steps: [], conclusion: "cancelled",
+      created_at: iso(from - 902_000), started_at: iso(from - 902_000), completed_at: iso(from - 1000) })),
+    { ...job, id: 24, labels: ["macos-latest"], created_at: iso(from - 204_000),
+      started_at: iso(from - 201_000), completed_at: iso(from - 1000),
+      steps: [{ name: "Run npm run check", conclusion: "success", started_at: iso(from - 191_000), completed_at: iso(from - 28_000) }] },
+    { ...job, id: 25, labels: ["ubuntu-latest"], runner_id: 0, conclusion: "cancelled",
+      steps: [{ name: "Set up job", started_at: job.started_at }], completed_at: iso(from - 2000) },
+    { ...job, id: 26, labels: ["macos-latest"], runner_id: 0, created_at: undefined },
+    { ...job, id: 27, labels: ["macos-latest"], completed_at: iso(from - 6000) },
+    { ...job, id: 28, labels: ["macos-latest"], runner_id: undefined, conclusion: "cancelled" },
+    { ...job, id: 13, labels: ["linux"] },
+    { ...job, id: 15, name: "formal-models", labels: ["ubuntu-latest"] },
+    { ...job, id: 14, labels: ["ubuntu-latest"], conclusion: "skipped" },
+  ] }));
   await writeFile(join(root, "gh"), `#!/bin/sh
 printf '%s\\n' "$*" >> "$FIXTURE/calls"
-if [ "$1" = run ]; then cat "$FIXTURE/runs.json"; else echo '[]'; fi
+if [ "$1" = api ]; then
+  case "$2" in
+    *runs/2/attempts/2/jobs?per_page=100) cat "$FIXTURE/jobs.json" ;;
+    *runs/1[0-8]/attempts/1/jobs?per_page=100) cat "$FIXTURE/jobs.json" ;;
+    *) exit 1 ;;
+  esac
+elif [ "$1" = run ]; then cat "$FIXTURE/runs.json"; else echo '[]'; fi
 `, { mode: 0o700 });
   const collect = await collector(checkout, {
     PATH: root + ":" + process.env.PATH, FIXTURE: root, SVEGA_CACHE_DIR: root, VEGA_TRANSLATE: "0", VEGA_SWR: "1",
@@ -78,6 +104,14 @@ if [ "$1" = run ]; then cat "$FIXTURE/runs.json"; else echo '[]'; fi
   assert.equal(res.status, 200);
   const tag = res.headers.get("etag");
   const data = await res.json();
+  assert.equal(data.distribution, undefined);
+  const { distribution } = await (await fetch(url + "&distribution=1")).json();
+  assert.equal(distribution.gate.length, 848);
+  assert.deepEqual(distribution.test, [
+    { at: from, bucket: 0, durationMs: 10, status: "pass", mode: "test" },
+    { at: from + 1000, bucket: 0, durationMs: 30, status: "fail", mode: "test" },
+  ]);
+  assert.deepEqual(distribution.wait.map(({ runId, durationMs }) => [runId, durationMs]), [[1, 10_000]]);
   const flow = await (await fetch(base + "/api/v2/flow" + query)).json();
   assert.deepEqual(data.buckets, flow.buckets);
   assert.equal(data.stepMs, 60_000);
@@ -95,6 +129,40 @@ if [ "$1" = run ]; then cat "$FIXTURE/runs.json"; else echo '[]'; fi
   assert.equal(data.metrics.wait.p50, 10_000);
   assert.ok(data.recent.some((row) => row.kind === "gate" && row.taskId === "task-1"));
   assert.equal(data.recent.find((row) => row.runId === 2).waitMs, undefined);
+  const jobCalls = () => readFile(join(root, "calls"), "utf8");
+  assert.doesNotMatch(await jobCalls(), /^api /m);
+  const jobUrl = url + "&jobs=os&batch=fixture&distribution=1";
+  const [jobResponse, concurrent] = await Promise.all([fetch(jobUrl), fetch(jobUrl)]);
+  const jobs = await jobResponse.json();
+  assert.deepEqual(await concurrent.json(), jobs);
+  assert.deepEqual(jobs.coverage, {
+    total: 3, fetched: 1, pending: 0, failed: 2, partial: 1,
+    missing: { macos: 0, ubuntu: 0 },
+    missingByMetric: { macosWait: 0, ubuntuWait: 0, macosCheck: 0, ubuntuCheck: 1 },
+    preStartCancelled: { macos: 3, ubuntu: 0 }, source: "available", batchSize: 4,
+  });
+  assert.deepEqual(jobs.distribution.macosWait.map(({ durationMs, status }) => [durationMs, status]), [
+    [0, "pass"], [901_000, "preStartCancelled"], [901_000, "preStartCancelled"], [901_000, "preStartCancelled"], [3000, "pass"],
+  ]);
+  assert.equal(jobs.coverage.preStartCancelled.macos, 3);
+  assert.equal(jobs.metrics.macosCheck.p50, 163_000);
+  assert.equal(jobs.distribution.macosCheck[0].status, "pass");
+  assert.equal(jobs.metrics.macos.p95, 200_000);
+  assert.deepEqual(jobs.distribution.ubuntuWait.map(({ durationMs }) => durationMs), [7000, 0]);
+  assert.deepEqual(jobs.distribution.ubuntu.map(({ durationMs }) => durationMs), [152_000, 3000]);
+  assert.equal(jobs.metrics.ubuntu.p50, 77_500);
+  assert.equal(jobs.metrics.ubuntu.failed, 1);
+  assert.deepEqual(jobs.distribution.macos.map(({ at, runId, jobId }) => [at, runId, jobId]), [[from + 1000, 2, 11], [from + 1000, 2, 24]]);
+  const firstCalls = (await jobCalls()).match(/^api .+$/gm);
+  assert.equal(firstCalls.length, 2);
+  assert.ok(firstCalls.some((line) => line === "api repos/example/vega/actions/runs/2/attempts/2/jobs?per_page=100"));
+  assert.equal((await fetch(jobUrl, { headers: { "If-None-Match": jobResponse.headers.get("etag") } })).status, 304);
+  assert.equal((await fetch(jobUrl.replace("fixture", "retry"))).status, 200);
+  assert.deepEqual((await jobCalls()).match(/^api .+$/gm), firstCalls);
+  t.mock.timers.tick(31_000);
+  await fetch(jobUrl.replace("fixture", "later"));
+  assert.equal((await jobCalls()).match(/^api .+$/gm).length, 3);
+  t.mock.timers.setTime(now);
   const headers = { "If-None-Match": tag };
   assert.equal((await fetch(url, { headers })).status, 304);
   await appendFile(testLog, measurement(from + 2000, 200, "error"));
@@ -122,7 +190,53 @@ if [ "$1" = run ]; then cat "$FIXTURE/runs.json"; else echo '[]'; fi
   const prometheus = await collect.prometheus();
   assert.equal(prometheus.timingSamples.filter((row) => row.kind === "test").length, 16);
   assert.equal(prometheus.timingSamples.find((row) => row.runId === 1).waitMs, 10_000);
-  const calls = (await readFile(join(root, "calls"), "utf8")).trim().split("\n");
+  const calls = (await readFile(join(root, "calls"), "utf8")).trim().split("\n").filter((line) => !line.startsWith("api "));
   assert.equal(calls.length, 3);
   assert.match(calls.find((line) => line.startsWith("run ")), /startedAt,databaseId,attempt/);
+
+  await writeFile(join(root, "runs.json"), JSON.stringify(Array.from({ length: 9 }, (_, i) =>
+    ({ ...run, databaseId: i + 10, attempt: 1, updatedAt: iso(from + i * 10_000) }))));
+  for (const [i, count] of [4, 8, 9].entries()) {
+    const response = await fetch(url + `&jobs=os&batch=range-${i}` + (i === 0 ? "&force=1" : ""));
+    const { coverage, metrics } = await response.json();
+    assert.equal(coverage.fetched, count);
+    assert.equal(coverage.pending, 9 - count);
+    assert.equal(metrics.macos.n, 2 * count);
+    assert.equal((await jobCalls()).match(/^api .+$/gm).length, 3 + count);
+  }
+  const narrow = new URL(url);
+  narrow.searchParams.set("to", String(from + 10_000));
+  narrow.searchParams.set("jobs", "os");
+  narrow.searchParams.set("batch", "narrow");
+  const { coverage, metrics } = await (await fetch(narrow)).json();
+  assert.equal(coverage.total, 1);
+  assert.equal(metrics.ubuntu.n, 2);
+  assert.equal((await jobCalls()).match(/^api .+$/gm).length, 12);
+
+  const offline = dashboard(await collector(checkout, {
+    PATH: root + ":" + process.env.PATH, FIXTURE: root, SVEGA_CACHE_DIR: root, VEGA_OFFLINE: "1",
+  }));
+  offline.listen(0, "127.0.0.1");
+  await once(offline, "listening");
+  t.after(() => offline.close());
+  narrow.port = String(offline.address().port);
+  const offlineResult = await (await fetch(narrow)).json();
+  assert.equal(offlineResult.coverage.source, "unavailable");
+  assert.equal(offlineResult.metrics.macos.n, 0);
+  assert.equal((await jobCalls()).match(/^api .+$/gm).length, 12);
+});
+
+test("distribution keeps zero waits and assigns observations to half-open buckets", async () => {
+  const { buildTimings } = await import("./timings.mjs");
+  const from = 1000;
+  const to = 120001;
+  const source = { kind: "ci", durationMs: 0, waitMs: 0, status: "fail", internal: "private" };
+  const samples = [from - 1, from, 59999, 60000, 120000, to].map((at) => ({ ...source, at }));
+  samples.push({ ...source, at: from, waitMs: undefined }, { ...source, at: from, durationMs: -1, waitMs: -1 });
+  const { distribution, metrics } = buildTimings({ samples, warnings: [], from, to, step: "1m", includeDistribution: true });
+  assert.deepEqual(distribution.ci.map(({ bucket }) => bucket), [0, 0, 1, 2, 0]);
+  assert.deepEqual(distribution.wait.map(({ bucket, durationMs }) => [bucket, durationMs]), [[0, 0], [0, 0], [1, 0], [2, 0]]);
+  assert.deepEqual(distribution.ci[0], { at: from, bucket: 0, durationMs: 0, status: "fail", taskId: undefined, runId: undefined, mode: undefined });
+  assert.deepEqual(metrics.wait.counts, [2, 1, 1]);
+  assert.deepEqual(distribution.gate, []);
 });

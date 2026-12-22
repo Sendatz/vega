@@ -1,0 +1,133 @@
+.layout-trigger, .layout-dialog button {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-divider);
+  border-radius: var(--radius-md);
+  background: var(--surface-container-lowest);
+  color: inherit;
+  cursor: pointer;
+}
+.layout-trigger { font-size: var(--type-caption); white-space: nowrap; }
+.layout-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(440px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-divider);
+  border-radius: var(--radius-md);
+  background: var(--surface-container-lowest);
+  color: inherit;
+}
+.layout-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.layout-dialog header, .layout-dialog footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+}
+.layout-dialog header { border-bottom: 1px solid var(--border-divider); }
+.layout-dialog footer { border-top: 1px solid var(--border-divider); }
+.layout-dialog h2, .layout-dialog h3, .layout-dialog p { margin: 0; }
+.layout-dialog h2 { font-size: var(--type-headline); }
+.layout-dialog h3 { margin-top: 12px; font-size: var(--type-body); }
+.layout-scroll { padding: 8px 12px; overflow-y: auto; overscroll-behavior: contain; }
+.layout-scroll ol { padding: 0; margin: 4px 0; list-style: none; }
+.layout-scroll li {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto auto;
+  gap: 4px;
+  align-items: center;
+  border-bottom: 1px solid var(--border-divider);
+  padding-block: 2px;
+}
+.layout-scroll li[data-drop-target] { background: var(--accent-container); }
+.layout-scroll button { width: 36px; }
+.layout-scroll button[aria-disabled="true"] { opacity: .45; cursor: default; }
+.layout-handle { display: grid; place-items: center; align-self: stretch; cursor: grab; }
+.overview .kpi-grid > .execution-timing { grid-column: 1 / -1; min-width: 0; }
+@media (pointer: coarse) {
+  .layout-trigger, .layout-dialog button { min-height: 44px; }
+  .layout-scroll button { width: 44px; }
+}
+@media (min-width: 1200px) {
+  .live-board:has(> .aging-panel:first-child) {
+    grid-template-columns: minmax(280px, 5fr) minmax(0, 7fr);
+  }
+}
+@media (max-width: 480px) {
+  .analytics .analytics-nav > a {
+    flex: 1 1 auto;
+    min-width: 48px;
+    justify-content: center;
+    padding-inline: 4px;
+  }
+  .analytics-nav > .layout-trigger {
+    flex: 0 0 48px;
+    width: 48px;
+    height: 48px;
+    padding: 0;
+  }
+  .analytics-nav > .layout-trigger span { display: none; }
+}
+
+.live-board, .kpi-grid { overflow-anchor: none; }
+.card-move-title { cursor: grab; user-select: none; }
+.card-move-grip {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  vertical-align: middle;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: grab;
+  touch-action: none;
+}
+.card-move-grip:hover, .card-move-grip:focus-visible { background: var(--state-hover); }
+.kpi-placement, .aging-panel { position: relative; min-width: 0; }
+.kpi-placement .kpi { height: 100%; }
+.kpi-placement .kpi-name, .aging-panel .subhead { padding-inline-end: 26px; }
+.kpi-placement > .card-move-grip, .aging-panel > .card-move-grip {
+  position: absolute;
+  inset: 9px 7px auto auto;
+}
+.pipeline-move {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-block-end: 4px;
+  color: var(--ink-secondary);
+  font-size: var(--type-caption);
+}
+[data-card-moving] { opacity: .48; }
+.card-move-chip, .card-move-marker {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+}
+.card-move-chip {
+  max-width: calc(100vw - 8px);
+  padding: 6px 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
+  color: var(--ink-primary);
+  background: var(--surface-container-lowest);
+  box-shadow: var(--shadow-card);
+}
+.card-move-marker { background: var(--accent); border-radius: 2px; }
+@media (pointer: coarse) {
+  .card-move-title { cursor: auto; }
+  .card-move-grip { width: 40px; height: 40px; }
+  .kpi-placement .kpi-name, .aging-panel .subhead { padding-inline-end: 38px; }
+  .kpi-placement > .card-move-grip, .aging-panel > .card-move-grip { inset-block-start: 3px; }
+}

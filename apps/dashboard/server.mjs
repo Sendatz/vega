@@ -5,7 +5,7 @@ import { taskAskContext, validTaskAsk } from "./task-ask.mjs";
 import { createAI, routeForOperation, validReviewTranslation } from "./ai.mjs";
 import { statusSeries } from "./status.mjs";
 import { createPullRequestReader } from "./pr.mjs";
-import { ciTimings, createTimingReader } from "./timings.mjs";
+import { ciTimings, createJobTimingReader, createTimingReader } from "./timings.mjs";
 import { parseRange } from "./time-range.mjs";
 import { translateTasks, fillTranslations } from "./translate.mjs";
 import { health } from "./health.mjs";
@@ -91,10 +91,10 @@ function reviewNote(item, event) {
 }
 
 export async function collector(cwd, env = process.env) {
-  async function command(bin, args) {
+  async function command(bin, args, timeout = 25000) {
     const result = await run(bin, args, {
       cwd,
-      timeout: 25000,
+      timeout,
       maxBuffer: 8 * 1024 * 1024,
       env: { ...env, GH_PROMPT_DISABLED: "1", GIT_OPTIONAL_LOCKS: "0" },
     });
@@ -156,7 +156,7 @@ export async function collector(cwd, env = process.env) {
     return pending;
   }
 
-  async function snapshot({ from, to, now, interval, force, taskAsk, settings, v2, timings }) {
+  async function snapshot({ from, to, now, interval, force, taskAsk, settings, v2, timings, jobs }) {
     if (!github || env.VEGA_OFFLINE === "1") return local;
     const ci = { workflowName: settings.ciWorkflowName, branch: settings.ciBranch };
     const source = ci.workflowName + "\n" + ci.branch;
@@ -181,7 +181,7 @@ export async function collector(cwd, env = process.env) {
       ? requested
       : githubWindow(Math.min(from, to - 30 * DAY), to);
     const pending = refresh(window, ci, false);
-    if (timings && cover?.fetched.runs == null) return pending;
+    if (jobs || (timings && cover?.fetched.runs == null)) return pending;
     if (fallback) return fallback.fetched;
     return env.VEGA_SWR === "1" || (v2 && windows.length) ? local : pending;
   }
@@ -269,6 +269,9 @@ export async function collector(cwd, env = process.env) {
   const workPath = join(root, "repos", key, "evidence", "work.json");
   const logPath = join(root, "economics", key + ".jsonl");
   const verdictsPath = join(root, "repos", key, "evidence", "verdicts.json");
+  const readJobTimings = createJobTimingReader(async (id, attempt) => JSON.parse(await command("gh", [
+    "api", `repos/${repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
+  ], 5000)));
   const readTimings = createTimingReader(root, checkout, workPath, join(repoRoot, "evidence", "test-timings.jsonl"));
   const evidenceStamps = () => Promise.all([workPath, logPath, verdictsPath].map(evidenceStamp));
 
@@ -453,7 +456,16 @@ export async function collector(cwd, env = process.env) {
       source: prs ? "github" : "local",
     };
   };
-  collect.v2 = async (range, refreshSeconds = 60, force = false, { relative = false, settings, timings = false } = {}) => {
+  collect.v2 = async (range, refreshSeconds = 60, force = false, { relative = false, settings, timings = false, jobs = false, batch } = {}) => {
+    if (jobs) {
+      settings ??= await repoSettings.get();
+      const fetched = await snapshot({ ...range, now: Date.now(), interval: refreshMs(refreshSeconds), force, settings, v2: true, jobs });
+      const result = await readJobTimings(fetched, range, batch);
+      return {
+        stamp: createHash("sha256").update(JSON.stringify(result)).digest("hex"),
+        load: async () => ({ timingSamples: result.samples, jobCoverage: result.coverage, canLoadJobs: result.canLoad }),
+      };
+    }
     if (timings) {
       settings ??= await repoSettings.get();
       const [fetched, localTimings] = await Promise.all([
