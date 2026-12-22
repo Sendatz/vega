@@ -501,7 +501,11 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   }
 
   const documentationOnly = isDocumentationOnly(report.changedFiles ?? []);
-  const exercised = testResult !== undefined
+  const testExercises = testResult !== undefined
+    && testResult.status === 'pass'
+    && testResult.exitCode === 0
+    && testResult.execution?.status === 'success';
+  const exercised = testExercises
     || (reproResult !== undefined
       && recordedRepro !== undefined
       && reproExercises(
