@@ -94,6 +94,92 @@ test("an undatable execution charge makes the model's totals unknown", () => {
   assert.deepEqual([alone.model, alone.attempts, alone.completeCostCoverage, alone.totalUsd], ["m", 0, false, null]);
 });
 
+const phased = (task, phase, usd, model) => ({ ...execution(task, 1, { kind: "measured", usd }, phase), model });
+const observed = (model, harness = "codex") => ({ observed: model, harness });
+const unreported = { missing: "unrecorded" };
+const stoppedTask = (model) => ({ id: "task-2", kind: "bug", model, createdAt: at(0), updatedAt: at(3) });
+const success = (task, model) => sample(task, 1, true, { model, costUsd: 1 });
+const coverage = (models) => Object.fromEntries(models.map((row) =>
+  [row.model, [row.attempts, row.completeCostCoverage, row.totalUsd, row.costPerSuccessUsd]]));
+
+test("a stopped task's review and verification spend is charged to its implementation model", () => {
+  for (const phase of ["review", "verification"]) {
+    const { models } = build({
+      records: [stoppedTask("モデル未記録")],
+      samples: [success("task-1", "m-c")],
+      executions: [
+        phased("task-2", phase, 5, observed("m-reviewer", "claude")),
+        phased("task-2", "implementation", 70, observed("m-c")),
+      ],
+    });
+    assert.deepEqual(coverage(models), { "m-c": [2, true, 76, 76] });
+    assert.deepEqual([models[0].failedUsd, models[0].harness], [75, "codex"]);
+  }
+});
+
+test("a stopped task's unreported execution model falls back to the task's implementer", () => {
+  const charged = (...executions) => coverage(build({
+    records: [stoppedTask("m-c")], samples: [success("task-1", "m-c")], executions,
+  }).models);
+  const implementation = phased("task-2", "implementation", 50, unreported);
+  assert.deepEqual(charged(implementation), { "m-c": [2, true, 51, 51] });
+  assert.deepEqual(
+    charged(implementation, phased("task-2", "verification", 5, observed("m-verifier", "claude"))),
+    { "m-c": [2, true, 56, 56] },
+  );
+});
+
+test("a sibling verdict names the implementer before the task record or a verifier does", () => {
+  const { models } = build({
+    records: [stoppedTask("m-task")],
+    samples: [sample("task-2", 2, true, { model: "m-c", costUsd: 1 })],
+    executions: [phased("task-2", "verification", 5, observed("m-verifier"))],
+  });
+  assert.deepEqual(coverage(models), { "m-c": [2, true, 6, 6] });
+});
+
+test("a verdict without a model resolves its implementer like an execution-only attempt", () => {
+  const { models } = build({
+    records: [stoppedTask("m-task")],
+    samples: [sample("task-2", 1, true, { model: "モデル未記録" })],
+    executions: [
+      phased("task-2", "review", 5, observed("m-reviewer", "claude")),
+      phased("task-2", "implementation", 70, observed("m-c")),
+    ],
+  });
+  assert.deepEqual(coverage(models), { "m-c": [1, true, 75, 75] });
+  assert.equal(models[0].harness, "codex");
+});
+
+test("spend split between candidate models leaves each candidate's totals unknown", () => {
+  const candidates = (phases, task) => coverage(build({
+    records: [stoppedTask(task)],
+    samples: [success("task-1", "m-1"), success("task-3", "m-2"), success("task-4", "m-3")],
+    executions: phases.map((phase, index) => ({
+      ...phased("task-2", phase, 10, observed("m-" + (index + 1))), executionId: "e" + index,
+    })),
+  }).models);
+  const unknown = {
+    "m-1": [1, false, null, null], "m-2": [1, false, null, null], "m-3": [1, true, 1, 1],
+    "モデル未記録": [1, true, 20, null],
+  };
+  assert.deepEqual(candidates(["implementation", "implementation"], "m-3"), unknown);
+  assert.deepEqual(candidates(["review", "verification"], undefined), unknown);
+});
+
+test("undatable spend leaves every model observed in it with unknown totals", () => {
+  const { models } = build({
+    samples: [success("task-1", "m-c"), success("task-3", "m-reviewer"), success("task-4", "m-other")],
+    executions: [
+      phased("run-x", "implementation", 70, observed("m-c")),
+      phased("run-x", "review", 5, observed("m-reviewer")),
+    ],
+  });
+  assert.deepEqual(coverage(models), {
+    "m-c": [1, false, null, null], "m-reviewer": [1, false, null, null], "m-other": [1, true, 1, 1],
+  });
+});
+
 test("a 30 day preset measures tasks whose observation window matured inside it", () => {
   const records = [merged("task-1", 55), merged("task-2", 30), merged("task-3", 90)];
   const { window30d } = build({
