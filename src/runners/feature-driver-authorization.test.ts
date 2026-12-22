@@ -7,13 +7,13 @@ import type { VerifyDriverSpec } from '../types.js';
 import {
   runFeatureBaseline, runFeatureDrivers, type FeatureDriverOptions,
 } from './feature-driver.js';
-import { fastTeardownCommand, fixtureCommand } from './feature-driver.test.fixture.js';
 import { mapBounded } from './test-evidence.test.fixture.js';
 import {
   assertBlocked,
   baseline,
   enterFeatureDriverGitEnv,
   entry,
+  foregroundServiceCommands,
   leaveFeatureDriverGitEnv,
   retry,
   setup,
@@ -58,7 +58,7 @@ test('a baseline refuses a dirty caller before any driver step can overwrite its
     if (staged) await execGit(repoRoot, ['add', file]);
     const status = await execGit(repoRoot, ['status', '--porcelain']);
     assert.equal(status, `${code} ${file}\n`, kind);
-    const index = await execGit(repoRoot, ['ls-files', '--stage']);
+    const index = await readFile(join(repoRoot, '.git', 'index'));
     const guarded = {
       ...driver, envTemplate: { ...driver.envTemplate, DRAFT: draft }, start: touch, diagnose: touch,
       teardown: `${touch}; echo finished > "$DRAFT"`,
@@ -68,7 +68,7 @@ test('a baseline refuses a dirty caller before any driver step can overwrite its
     if (deleted) await assert.rejects(readFile(draft), { code: 'ENOENT' }, kind);
     else assert.equal(await readFile(draft, 'utf8'), 'user draft\n', kind);
     assert.equal(await execGit(repoRoot, ['status', '--porcelain']), status, kind);
-    assert.equal(await execGit(repoRoot, ['ls-files', '--stage']), index, kind);
+    assert.deepEqual(await readFile(join(repoRoot, '.git', 'index')), index, kind);
     assert.equal((await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim(), options.headSha, kind);
     assert.equal((await execGit(repoRoot, ['worktree', 'list'])).trim().split('\n').length, 1, kind);
   }));
@@ -106,7 +106,7 @@ test('a baseline needs the evaluated checkout, trust, a named scenario and a dis
 
 test('foreground start commands that only mention or disable daemonization still run', async (t) => {
   const { options, driver } = await setup(t);
-  const s = fixtureCommand('serve');
+  const { s, diagnose, teardown } = foregroundServiceCommands;
   const starts = [
     `${s} --daemonize no`, `${s} --detach=false`,
     `echo "pass --detach to setsid or nohup"; ${s}`, `echo nohup setsid; ${s} # never --daemonize`,
@@ -119,7 +119,7 @@ test('foreground start commands that only mention or disable daemonization still
   ];
   await mapBounded(starts, async (start) => {
     const fg: VerifyDriverSpec = {
-      ...driver, kind: 'web', start, diagnose: fixtureCommand('probe'), teardown: fastTeardownCommand,
+      ...driver, kind: 'web', start, diagnose, teardown,
     };
     const report = await runFeatureDrivers({ ...options, drivers: [fg] });
     const [f] = report.features;

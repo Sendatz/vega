@@ -1,11 +1,16 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+let cachedTs;
+function loadTs() {
+  cachedTs ??= createRequire(import.meta.url)('typescript');
+  return cachedTs;
+}
 
 const testCases = [
   {
@@ -94,6 +99,7 @@ function createScratch() {
 function runSpec(scratch, name, implementation, spec) {
   const cwd = mkdtempSync(join(scratch, `${name}-`));
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'module' }));
+  const ts = loadTs();
   for (const [object, stem] of [[implementation, name], [spec, `${name}.test`]]) {
     const output = ts.transpileModule(git(['cat-file', 'blob', object]), {
       compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext },

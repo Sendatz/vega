@@ -4,7 +4,19 @@ import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { VerifyDriverSpec } from '../types.js';
 import type { FeatureDriverOptions, FeatureDriverReport } from './feature-driver.js';
-import { fastReadinessClock, featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
+import { fastReadinessClock, fastTeardownCommand, featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
+
+export const foregroundServiceCommands = process.platform === 'win32'
+  ? {
+      s: fixtureCommand('serve'),
+      diagnose: fixtureCommand('probe'),
+      teardown: fastTeardownCommand,
+    }
+  : {
+      s: "sh -c ': > \"$SVEGA_TMP_DIR/rdy\"; exec sleep 30' s",
+      diagnose: 'i=0; while [ ! -f "$SVEGA_TMP_DIR/rdy" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; test -f "$SVEGA_TMP_DIR/rdy"',
+      teardown: 'test -f "$SVEGA_TMP_DIR/rdy"',
+    };
 
 const savedGitEnv = new Map<string, string | undefined>();
 
