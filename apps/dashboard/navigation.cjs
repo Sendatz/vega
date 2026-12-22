@@ -468,11 +468,11 @@ test("desktop card layout follows drag order, survives reload and resets", async
   assert.deepEqual(await order(), ["ci", "throughput", "cycle", "firstpass", "実行時間"]);
   const current = () => page.locator(".live-board > *").evaluateAll((cards) =>
     cards.map((card) => card.tagName));
-  assert.deepEqual(await current(), ["ASIDE", "DIV"]);
+  assert.deepEqual(await current(), ["ASIDE", "DIV", "SECTION"]);
   await edit.click();
   await dialog.getByRole("button", { name: "工程別の件数を上へ" }).click();
   await dialog.getByRole("button", { name: "完了" }).click();
-  assert.deepEqual(await current(), ["DIV", "ASIDE"]);
+  assert.deepEqual(await current(), ["DIV", "ASIDE", "SECTION"]);
 });
 
 test("phone analytics layout supports touch, keyboard focus and timing deep links", async (t) => {
