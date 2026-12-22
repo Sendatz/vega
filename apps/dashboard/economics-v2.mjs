@@ -51,32 +51,47 @@ function totals(attempts, unplacedSpend) {
   };
 }
 
+const distinct = (values) => [...new Set(values.filter(Boolean))];
 const only = (values) => {
-  const distinct = [...new Set(values.filter(Boolean))];
-  return distinct.length === 1 ? distinct[0] : null;
+  const found = distinct(values);
+  return found.length === 1 ? found[0] : null;
 };
 const cohortOf = (task) => (task?.kind === "bug" || task?.kind === "change" ? task.kind : "other");
+const modelName = (value) => (text(value) === UNRECORDED ? null : text(value));
+const observedModels = (rows) => distinct(rows.map((row) => modelName(row.model?.observed)));
+const implementationRows = (rows) => rows.filter((row) => row.phase === "implementation");
 
-function sampledAttempt(sample, rows, task) {
-  return {
-    model: text(sample.model) ?? text(rows?.find((row) => text(row.model?.observed))?.model.observed)
-      ?? text(task?.model) ?? UNRECORDED,
-    harness: text(sample.harness) ?? text(rows?.find((row) => text(row.model?.harness))?.model.harness),
-    passed: sample.passed === true,
-    outcome: outcomeKey(sample),
-    cohort: cohortOf(task),
-    cost: attemptCost(sample, rows),
-  };
+function implementerModel(sample, rows, peers, task) {
+  const implementers = observedModels(implementationRows(rows));
+  const recorded = modelName(sample?.model);
+  if (recorded) return { model: recorded, unplaced: [] };
+  if (implementers.length > 1) return { model: UNRECORDED, unplaced: implementers };
+  const model = implementers[0] ?? only(peers.map((peer) => modelName(peer.sample.model))) ?? modelName(task?.model);
+  if (model) return { model, unplaced: [] };
+  const candidates = observedModels(rows);
+  return candidates.length === 1
+    ? { model: candidates[0], unplaced: [] }
+    : { model: UNRECORDED, unplaced: candidates };
 }
 
-function unsampledAttempt(rows, peers, task) {
+function implementerHarness(sample, rows, peers) {
+  const observed = (own) => only(own.map((row) => text(row.model?.harness)));
+  return text(sample?.harness) ?? observed(implementationRows(rows))
+    ?? only(peers.map((peer) => text(peer.sample.harness))) ?? observed(rows);
+}
+
+function modelAttempt({ sample, executions, peers, task, undatable = false }) {
+  const rows = executions ?? [];
+  const { model, unplaced } = implementerModel(sample, rows, peers, task);
   return {
-    model: only(rows.map((row) => text(row.model?.observed)))
-      ?? only(peers.map(({ sample }) => text(sample.model))) ?? UNRECORDED,
-    harness: only(rows.map((row) => text(row.model?.harness))),
-    passed: false,
+    model,
+    harness: implementerHarness(sample, rows, peers),
+    passed: sample?.passed === true,
+    outcome: outcomeKey(sample ?? rows[0]),
     cohort: cohortOf(task),
-    cost: attemptCost({}, rows),
+    cost: attemptCost(sample, executions),
+    undatable,
+    unplaced: undatable ? [model, ...observedModels(rows)] : unplaced,
   };
 }
 
@@ -86,27 +101,29 @@ function modelAttempts({ samples, executions, linkTask, from, to }) {
   const dated = samples.map((sample) => ({ sample, at: Date.parse(sample.timestamp) }))
     .filter(({ at }) => Number.isFinite(at));
   const latest = new Map(dated.filter(({ at }) => within(at)).map(({ sample }) => [attemptKey(sample), sample]));
-  const attempts = [...latest].map(([key, sample]) => sampledAttempt(sample, executed.get(key), linkTask(sample)));
   const sampled = new Set(dated.map(({ sample }) => attemptKey(sample)));
   const byJob = Map.groupBy(dated, ({ sample }) => outcomeKey(sample));
   const byRun = Map.groupBy(dated, ({ sample }) => sample.runId);
+  const peersOf = (row) => byJob.get(outcomeKey(row)) ?? byRun.get(row.runId) ?? [];
+  const attempts = [...latest].map(([key, sample]) =>
+    modelAttempt({ sample, executions: executed.get(key), peers: peersOf(sample), task: linkTask(sample) }));
   for (const [key, rows] of executed) {
     if (sampled.has(key)) continue;
     const [row] = rows;
-    const peers = byJob.get(outcomeKey(row)) ?? byRun.get(row.runId) ?? [];
+    const peers = peersOf(row);
     const task = linkTask(row);
     const at = peers.length
       ? Math.max(...peers.map((peer) => peer.at))
       : Date.parse(task?.updatedAt ?? task?.createdAt);
     const undatable = !Number.isFinite(at);
-    if (undatable || within(at)) attempts.push({ ...unsampledAttempt(rows, peers, task), undatable });
+    if (undatable || within(at)) attempts.push(modelAttempt({ executions: rows, peers, task, undatable }));
   }
   return attempts;
 }
 
 function modelRows(input) {
   const entries = modelAttempts(input);
-  const unplacedSpend = new Set(entries.filter(({ undatable }) => undatable).map(({ model }) => model));
+  const unplacedSpend = new Set(entries.flatMap(({ unplaced }) => unplaced));
   return [...Map.groupBy(entries, ({ model }) => model)].map(([model, group]) => {
     const own = group.filter(({ undatable }) => !undatable);
     const unplaced = unplacedSpend.has(model);
