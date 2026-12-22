@@ -1,16 +1,11 @@
-import { missionTestBinary } from './mission-exercise.test.fixture.js';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { resolveCachePaths } from './core/cache.js';
-import { resolveOutcomeDir } from './core/outcome-trail.js';
 import { resolvePackSource } from './core/pack-sources.js';
 import { landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
-import { computeWorktreeId } from './core/stack-detector.js';
 import { dispatchAgentJobs } from './runners/agent-dispatch.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
@@ -82,150 +77,6 @@ test('Windows npm packs use the installed JavaScript CLI and keep the pack spec 
     env: { ...process.env, PATH: bin, PATHEXT: '.CMD', SVEGA_TEST_ARCHIVE: archive },
   });
   assert.equal(resolved.manifest.id, 'fixture');
-});
-
-test('verdict record imports an approved mission without re-entering its evidence', async (t) => {
-  const main = fixture(t);
-  mkdirSync(join(main.root, 'home', '.claude'), { recursive: true });
-  mkdirSync(join(main.root, 'home', '.codex'), { recursive: true });
-  main.git('switch', '-qc', 'stack-parent');
-  const baseSha = main.commit('parent.txt', 'Parent\n', 'Stack parent');
-  const jobId = 'mission-proof';
-  const prepared = await main.json(['mission', 'prepare', '--prompt', 'Add the result', '--job-id', jobId,
-    '--test-mode', 'unit', '--builder', 'claude', '--verifier', 'codex']);
-  assert.ok(prepared && typeof prepared === 'object' && 'runId' in prepared && typeof prepared.runId === 'string'
-    && 'jobs' in prepared && Array.isArray(prepared.jobs));
-  const { runId } = prepared;
-  const job: unknown = prepared.jobs[0];
-  assert.ok(job && typeof job === 'object' && 'worktreePath' in job && typeof job.worktreePath === 'string'
-    && 'branchName' in job && typeof job.branchName === 'string');
-
-  writeFileSync(join(job.worktreePath, 'result.txt'), 'Verified result\n');
-  const gate = await main.json(['mission', 'gate', runId, jobId,
-    '--svega-bin', missionTestBinary(main.root, 'result.txt', 'Verified result\n')]);
-  assert.partialDeepStrictEqual(gate, { status: 'pass', checks: [{ id: 'check', status: 'pass' }, { id: 'test', status: 'pass' }] });
-  assert.ok(gate && typeof gate === 'object' && 'treeSha' in gate && typeof gate.treeSha === 'string');
-  const importVerdict = ['verdict', 'record', '--from-mission', runId, '--job-id', jobId, '--pr', '77'];
-  const unfinalized = await main.cli(...importVerdict);
-  assert.equal(unfinalized.status, 1, unfinalized.stdout);
-  assert.match(unfinalized.stderr, /Mission job is not finalized/);
-  const summary = 'Read the result file and confirmed its contents.';
-  const finalize = ['mission', 'finalize', runId, jobId, '--verdict', 'approve', '--summary', summary, '--owner', 'alice'];
-  const selfApproval = await main.cli(...finalize, '--verifier', 'alice');
-  assert.equal(selfApproval.status, 1, selfApproval.stdout);
-  assert.match(selfApproval.stderr, /Mission approval requires an independent verifier distinct from the builder/);
-  assert.partialDeepStrictEqual(await main.json([...finalize, '--verifier', 'bob']), { verdict: 'approve' });
-
-  const candidate = main.checkout(join(main.root, 'candidate'));
-  main.git('worktree', 'add', '-q', candidate.cwd, job.branchName);
-  const headSha = candidate.git('rev-parse', 'HEAD');
-  candidate.git('commit', '--allow-empty', '-qm', 'Same candidate tree');
-  await candidate.json([...importVerdict, '--model', 'reviewer']);
-  assert.partialDeepStrictEqual(await main.json(['fleet', 'metrics']), { totalEstimatedCostUsd: 0, measuredVerdictCount: 0 });
-  const measuredImport = [...importVerdict, '--model', 'reviewer', '--cost', '1.5'];
-  await candidate.json([...importVerdict, '--cost', '1.5']);
-  assert.partialDeepStrictEqual(await main.json(['fleet', 'metrics']), {
-    totalEstimatedCostUsd: 1.5, measuredVerdictCount: 1, byModel: { reviewer: { runs: 1, totalCostUsd: 1.5 } },
-  });
-  await candidate.json([...importVerdict, '--model', 'reviewer', '--cost', '0']);
-  assert.partialDeepStrictEqual(await main.json(['fleet', 'metrics']), { totalEstimatedCostUsd: 0, measuredVerdictCount: 1 });
-  const record = await candidate.json(measuredImport);
-  assert.partialDeepStrictEqual(await main.json(['fleet', 'metrics']), { totalEstimatedCostUsd: 1.5, measuredVerdictCount: 1 });
-  assert.partialDeepStrictEqual(record, {
-    prRef: '77', ownerId: 'claude', verifierId: 'codex', baseSha, headSha, decision: 'pass', summary,
-    runId: `mission:${runId}:${jobId}`,
-    gateSummary: 'Passed checks: check, test', liveEvidence: [`mission:${runId}/${jobId}`, `tree:${gate.treeSha}`, 'gate:check', 'gate:test'],
-  });
-  assert.deepEqual(await main.json(['verdict', 'list']), [record]);
-
-  const reject = async (reason: RegExp, ...options: string[]) => {
-    const result = await candidate.cli(...importVerdict, ...options);
-    assert.equal(result.status, 1, result.stdout);
-    assert.match(result.stderr, reason);
-  };
-  await reject(/does not match the gated mission base/, '--base', 'main');
-  await reject(/does not match the finalized mission commit/, '--head', 'HEAD');
-  const overridden = await candidate.json([...importVerdict, '--head', 'HEAD^', '--base', 'stack-parent', '--owner', 'builder-override',
-    '--verifier', 'reviewer-override', '--decision', 'pass-notes', '--summary', 'Verified the update',
-    '--gate-summary', 'Reran the checks', '--evidence', 'Read the updated result', '--run-id', 'manual-review']);
-  assert.partialDeepStrictEqual(overridden, {
-    baseSha, headSha, ownerId: 'builder-override', verifierId: 'reviewer-override', runId: 'manual-review',
-    decision: 'pass-notes', summary: 'Verified the update', gateSummary: 'Reran the checks', liveEvidence: ['Read the updated result'],
-  });
-  const movedImport = importVerdict.slice(0, -1).concat('78');
-  const moved = await candidate.json([...movedImport, '--run-id', 'new-pr-review', '--evidence', 'Verified the result on the replacement PR',
-    '--cost', '2.5']);
-  assert.partialDeepStrictEqual(moved, { prRef: '78', runId: 'new-pr-review' });
-  const measured = await main.json(['fleet', 'metrics']);
-  assert.partialDeepStrictEqual(measured, {
-    totalEstimatedCostUsd: 2.5, measuredVerdictCount: 1, byModel: { reviewer: { runs: 1, totalCostUsd: 2.5 } },
-  });
-  const replayed = await candidate.json(importVerdict);
-  assert.deepEqual(await main.json(['fleet', 'metrics']), measured);
-  const gatePath = join(main.cache, 'runs', runId, 'job-1', 'gate.json');
-  writeFileSync(gatePath, JSON.stringify({ ...gate, treeSha: candidate.git('rev-parse', `${baseSha}^{tree}`) }));
-  await reject(/does not match the gated mission tree/, '--evidence', 'Read the verified result');
-  writeFileSync(gatePath, JSON.stringify(gate));
-  const newHead = candidate.commit('result.txt', 'Updated result\n', 'Update the candidate after approval');
-  await reject(/Checked-out worktree differs/);
-  await reject(/does not match the finalized mission commit/, '--head', newHead, '--evidence', 'Read the updated result');
-  assert.deepEqual(await main.json(['verdict', 'list']), [moved, replayed]);
-});
-
-test('verdict rejects invalid records, requires a patch-bound countersign, and carries across a rebase', async (t) => {
-  const { git, cli, json, commit } = fixture(t);
-  const base = commit('unit.test.js', "test('regression', () => {});\n", 'Add regression coverage');
-  git('switch', '-qc', 'topic');
-  git('rm', '-q', 'unit.test.js');
-  git('commit', '-qm', 'Remove obsolete test');
-  const originalHead = git('rev-parse', 'HEAD');
-  const options = ['--base', base, '--head', 'topic'];
-  const args = [...recordArgs('42'), ...options];
-  const rejected = async (reason: RegExp, ...flags: string[]) => {
-    const result = await cli(...args, ...flags);
-    assert.equal(result.status, 1, result.stdout);
-    assert.match(result.stderr, reason);
-  };
-  await rejected(/independent verifier/i, '--verifier', 'builder');
-  const empty = await cli('verdict', 'record', '--pr', '42', '--owner', 'builder', '--verifier', 'reviewer',
-    '--decision', 'pass', '--summary', 'No proof', '--evidence', '   ', ...options);
-  assert.equal(empty.status, 1, empty.stdout);
-  assert.match(empty.stderr, /live evidence/i);
-  await rejected(/countersign/i);
-  assert.deepEqual(await json(['verdict', 'list']), []);
-  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', ...options], 1), { valid: false });
-  const signerArgs = ['verdict', 'countersign', '--current', '--pr', '42', '--owner', 'builder', ...options,
-    '--reason', 'Obsolete behavior', '--proof', 'review/42'];
-  const selfSign = await cli(...signerArgs, '--by', 'builder');
-  assert.equal(selfSign.status, 1, selfSign.stdout);
-  assert.match(selfSign.stderr, /other than the author/i);
-  await json([...signerArgs, '--by', 'root']);
-  assert.deepEqual(await json(['verdict', 'list']), []);
-  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', ...options], 1), { valid: false });
-  assert.partialDeepStrictEqual(await json([...args, '--evidence', 'manual reproduction', '--gate-summary', 'Checks passed',
-    '--model', 'review-model', '--cost', '0.25', '--attempts', '1', '--duration-ms', '450']), {
-    decision: 'pass', headSha: originalHead, gateSummary: 'Checks passed', liveEvidence: ['test run', 'manual reproduction'],
-    metrics: { model: 'review-model', attempts: 1, durationMs: 450, estimatedCostUsd: 0.25 },
-  });
-
-  git('switch', '-q', 'main');
-  const trunk = commit('unrelated.txt', 'New trunk commit\n', 'Move trunk');
-  git('switch', '-q', 'topic');
-  git('rebase', 'main');
-  assert.notEqual(git('rev-parse', 'HEAD'), originalHead);
-  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42']), { valid: true, carriedByPatchId: true });
-  assert.partialDeepStrictEqual(await json(['verdict', 'list']), [{ headSha: originalHead, baseSha: base }]);
-  commit('additional.txt', 'Changed patch\n', 'Change verified patch');
-  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', '--base', trunk], 1), { valid: false });
-  assert.equal(git('status', '--porcelain'), '');
-
-  const rejectedArgs = [...recordArgs('44'), ...options];
-  assert.partialDeepStrictEqual(await json([...rejectedArgs, '--decision', 'fail']), { decision: 'fail' });
-  await json(['verdict', 'countersign', '--current', '--pr', '44', '--owner', 'builder', ...options,
-    '--by', 'root', '--reason', 'Obsolete behavior', '--proof', 'review/44']);
-  const repeated = await cli(...rejectedArgs);
-  assert.equal(repeated.status, 1, repeated.stdout);
-  assert.match(repeated.stderr, /already rejected/i);
 });
 
 test('land checks trunk overlap and requires a confirmed read-back for a full merge', async (t) => {
@@ -518,71 +369,5 @@ exit 1
   const divergentBase = await cli(...check, '--base', 'main');
   assert.equal(divergentBase.status, 1, divergentBase.stdout);
   assert.match(divergentBase.stderr, /merge base of the PR head and trunk/i);
-  assert.equal(git('status', '--porcelain'), '');
-});
-
-test('evolve mines mistakes and turns them into active pack rules without editing the target repo', async (t) => {
-  const { root, cwd, env, git, cli, json, commit } = fixture(t);
-  mkdirSync(join(cwd, 'migrations'));
-  commit('migrations/schema.sql', 'SELECT 1;\n', 'Add schema');
-  commit('migrations/schema.sql', 'SELECT 2;\n', 'Try first schema change');
-  git('revert', '--no-edit', 'HEAD');
-  commit('migrations/schema.sql', 'SELECT 3;\n', 'Try second schema change');
-  git('revert', '--no-edit', 'HEAD');
-  commit('migrations/schema.sql', 'SELECT 4;\n', 'fix: correct schema');
-  commit('AGENTS.md', '- Do not edit `migrations/schema.sql`.\n- Do not add `@ts-nocheck`.\n', 'Document guard rules');
-  const trail = resolveOutcomeDir(resolveCachePaths('generic', computeWorktreeId(realpathSync(cwd)), env));
-  mkdirSync(trail, { recursive: true });
-  writeFileSync(join(trail, 'trail.jsonl'), JSON.stringify({
-    jobId: 'rejected-schema-change', status: 'rejected', summary: 'Rejected an unsafe schema edit', files: ['migrations/schema.sql'],
-  }) + '\n');
-
-  const id = 'evolve/protect/migrations';
-  const mine = ['evolve', 'mine', '--lookback', '20', '--min-occurrences', '2'];
-  assert.partialDeepStrictEqual(await json(mine), {
-    scannedTrailEntries: 1,
-    mistakeClasses: [{ id, count: 4, evidence: [
-      { source: 'git-fix' }, { source: 'git-revert' }, { source: 'git-revert' }, { source: 'trail-reject' },
-    ] }],
-    proseAudit: [{ file: 'AGENTS.md', line: 2, alreadyEnforcedBy: 'svega suppression audit' }],
-  });
-  const markdown = await cli(...mine, '--format', 'markdown');
-  assert.equal(markdown.status, 0, markdown.stderr);
-  assert.match(markdown.stdout, /^# Evolve report/m);
-  assert.match(markdown.stdout, /## Mistake classes/);
-
-  const packDir = join(root, 'policy');
-  const packPath = join(packDir, 'svega-pack.json');
-  const manifest = JSON.stringify({ version: 1, id: 'evolved-policy', name: 'Evolved policy', scope: 'team' });
-  mkdirSync(packDir);
-  writeFileSync(packPath, manifest);
-  await json(['pack', 'add', packDir]);
-  const apply = ['evolve', 'apply', '--pack', '../policy', '--ids', id, '--lookback', '20', '--min-occurrences', '2'];
-  const preview = await json([...apply, '--dry-run']);
-  assert.partialDeepStrictEqual(preview, { dryRun: true, addedRuleIds: [id] });
-  assert.doesNotMatch(JSON.stringify(preview), /repinRequired/);
-  assert.equal(readFileSync(packPath, 'utf8'), manifest);
-  assert.partialDeepStrictEqual(await json(apply), { dryRun: false, addedRuleIds: [id], repinRequired: true });
-  const written = readFileSync(packPath, 'utf8');
-  assert.partialDeepStrictEqual(JSON.parse(written), {
-    guard: { protectedPaths: [{ id, pattern: 'migrations', enforce: 'locked' }] },
-  });
-  const reapplied = await json([...apply, '--pack', packPath]);
-  assert.partialDeepStrictEqual(reapplied, { addedRuleIds: [] });
-  assert.doesNotMatch(JSON.stringify(reapplied), /repinRequired/);
-  assert.equal(readFileSync(packPath, 'utf8'), written);
-
-  await json(['pack', 'sync', '--force']);
-  assert.deepEqual(await json(['evolve', 'audit-prose']), [{
-    file: 'AGENTS.md', line: 1, text: '- Do not edit `migrations/schema.sql`.', alreadyEnforcedBy: id,
-  }, {
-    file: 'AGENTS.md', line: 2, text: '- Do not add `@ts-nocheck`.', alreadyEnforcedBy: 'svega suppression audit',
-  }]);
-  const filePath = realpathSync(join(cwd, 'migrations/schema.sql'));
-  const hook = await runCliInProcess(['--cwd', cwd, 'hook', 'claude', '--json'], {
-    cwd, env, input: JSON.stringify({ cwd, tool_name: 'Write', tool_input: { file_path: filePath } }),
-  });
-  assert.equal(hook.status, 2, hook.stderr || hook.stdout);
-  assert.partialDeepStrictEqual(JSON.parse(hook.stdout), { allow: false, verdict: { action: 'block', ruleId: id, locked: true } });
   assert.equal(git('status', '--porcelain'), '');
 });

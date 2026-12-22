@@ -10,9 +10,7 @@ import { join } from 'node:path';
 
 import type { TestContext } from 'node:test';
 
-import { runCli } from './cli-main.js';
-
-import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 import { tryExecGitSyncInProcess } from './core/git.js';
 
@@ -30,24 +28,21 @@ const cleanCliGitEnv: NodeJS.ProcessEnv = {
 
 };
 
-export async function invoke(...args: string[]) {
-
-  let stdout = '';
-
-  let stderr = '';
-
-  const code = await runCli(args, {
-
+export async function invokeWith(
+  options: {
+    readonly commandExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['commandExecutor'];
+  },
+  ...args: string[]
+) {
+  const res = await runCliInProcess(args, {
     env: cleanCliGitEnv,
-
-    stdout: (data) => { stdout += data; },
-
-    stderr: (data) => { stderr += data; },
-
+    ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
   });
+  return { code: res.code, stdout: res.stdout, stderr: res.stderr };
+}
 
-  return { code, stdout, stderr };
-
+export async function invoke(...args: string[]) {
+  return invokeWith({}, ...args);
 }
 
 export function fixture(t: TestContext) {

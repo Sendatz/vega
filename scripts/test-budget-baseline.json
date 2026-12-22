@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 77,
-    "maxTotalLegacyCases": 389,
-    "maxTotalLegacySourceBytes": 664453
+    "maxTotalLegacyCases": 381,
+    "maxTotalLegacySourceBytes": 641971
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -110,8 +110,8 @@
     },
     "src/cli-economics.test.ts": {
       "limits": {
-        "cases": 6,
-        "sourceBytes": 12910,
+        "cases": 3,
+        "sourceBytes": 10508,
         "fsOps": 3072,
         "fixtureBytes": 2097152,
         "spawnAttempts": 24,
@@ -244,8 +244,8 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 18,
-        "sourceBytes": 48028,
+        "cases": 16,
+        "sourceBytes": 41982,
         "fsOps": 14500,
         "fixtureBytes": 8388608,
         "networkAttempts": 16,
@@ -331,12 +331,12 @@
     },
     "src/inverted-pyramid.test.ts": {
       "limits": {
-        "cases": 6,
-        "sourceBytes": 36898,
+        "cases": 3,
+        "sourceBytes": 22864,
         "networkAttempts": 2,
-        "fsOps": 8704,
+        "fsOps": 5120,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 72,
+        "spawnAttempts": 68,
         "realTimerRequests": 48,
         "requestedDelayMs": 1250000
       }
