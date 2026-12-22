@@ -36,13 +36,13 @@ function compareChartInViewport() {
   return box.top < innerHeight && box.bottom > 0;
 }
 
-test("analytics shows four collapsible sections with the full chart set", async (t) => {
+test("analytics shows five collapsible sections with the full chart set", async (t) => {
   const f = await startDashboard(t);
   const page = await open(f, "#/analytics");
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await ready(page);
-  for (const name of ["フロー", "品質", "CI と SLO", "比較"])
+  for (const name of ["フロー", "品質", "CI と SLO", "比較", "経済性・介入"])
     await page.getByRole("heading", { name, exact: true }).waitFor();
   for (const id of ["throughput", "cycle-distribution", "stage-dwell", "cfd", "first-pass", "outcomes", "stop-reasons", "gate-failures", "ci-success"])
     assert.equal(await frame(page, id).count(), 1, id);

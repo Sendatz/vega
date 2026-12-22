@@ -73,6 +73,7 @@ export const sections = {
   quality: "品質",
   ci: "CI と SLO",
   compare: "比較",
+  economics: "経済性・介入",
 };
 
 const redirectViews = {
