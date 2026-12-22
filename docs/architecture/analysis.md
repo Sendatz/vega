@@ -70,12 +70,12 @@ JSON
 printf 'export const value = 1;\n' > "$REPO/ui/view.ts"
 printf 'export const value = 2;\n' > "$REPO/db/query.ts"
 git -C "$REPO" add ui db
-git -C "$REPO" -c user.name=Example -c user.email=example@example.test -c commit.gpgsign=false commit -qm 'Add clean snapshot'
+git -C "$REPO" -c user.name=Example -c user.email=example@localhost -c commit.gpgsign=false commit -qm 'Add clean snapshot'
 BASE="$(git -C "$REPO" rev-parse HEAD)"
 
 printf "import '../db/query.js';\nexport const value = 1;\n" > "$REPO/ui/view.ts"
 git -C "$REPO" add ui/view.ts
-git -C "$REPO" -c user.name=Example -c user.email=example@example.test -c commit.gpgsign=false commit -qm 'Add forbidden dependency'
+git -C "$REPO" -c user.name=Example -c user.email=example@localhost -c commit.gpgsign=false commit -qm 'Add forbidden dependency'
 VIOLATION="$(git -C "$REPO" rev-parse HEAD)"
 
 BEFORE="$(git -C "$REPO" status --short)"

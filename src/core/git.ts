@@ -4011,7 +4011,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
     }
   }
   const authorName = options.authorName ?? env.GIT_AUTHOR_NAME ?? 'Test User';
-  const authorEmail = options.authorEmail ?? env.GIT_AUTHOR_EMAIL ?? 'test@example.com';
+  const authorEmail = options.authorEmail ?? env.GIT_AUTHOR_EMAIL ?? 'test@localhost';
   const committerName = options.committerName ?? options.authorName ?? env.GIT_COMMITTER_NAME ?? authorName;
   const committerEmail = options.committerEmail ?? options.authorEmail ?? env.GIT_COMMITTER_EMAIL ?? authorEmail;
   if ([authorName, authorEmail, committerName, committerEmail].some((v) => !v || /[\r\n<>]/.test(v))) {
