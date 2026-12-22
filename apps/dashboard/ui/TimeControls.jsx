@@ -1,5 +1,5 @@
 import { liveHint, liveMode, parseRefreshChoice, refreshLabel } from "./live-refresh.js";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
   ChevronDown,
@@ -155,6 +155,7 @@ function RangePicker({ range, apply }) {
 
 export function TimeWindow({ range, onRange }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef(null);
   const rolling = "minutes" in range;
   const label = rangeLabel(range);
 
@@ -175,6 +176,7 @@ export function TimeWindow({ range, onRange }) {
         </button>
         <Dialog.Root open={open} onOpenChange={setOpen} modal={false}>
           <Dialog.Trigger
+            ref={trigger}
             className="time-trigger"
             aria-label={label}
             title={label}
@@ -192,6 +194,14 @@ export function TimeWindow({ range, onRange }) {
           </Dialog.Trigger>
           <Dialog.Content
             className="time-picker"
+            onOpenAutoFocus={(event) => {
+              event.preventDefault();
+              event.currentTarget.querySelector("button")?.focus({ preventScroll: true });
+            }}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              trigger.current?.focus({ preventScroll: true });
+            }}
             onKeyDown={(e) => {
               if (e.key === "/") e.stopPropagation();
             }}

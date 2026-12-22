@@ -1,11 +1,13 @@
 import { useMemo, useState } from "react";
 import { useApp } from "../app-context.jsx";
-import { clock, number, time, timePlotLabel, usesDateAndClock } from "../format.js";
+import { clock, exactTime, number, time, timePlotLabel, usesDateAndClock } from "../format.js";
 import { isStringList, useChartPref } from "../use-chart-pref.js";
 import ChartFrame from "./ChartFrame.jsx";
 import { TimePlot, useCoarsePointer } from "./EChart.jsx";
 import { useChartSync } from "./sync.jsx";
 import { axisStyle, baseOption, escapeHtml, useChartTheme } from "./theme.js";
+import { useChartViewport } from "./viewport.jsx";
+import { validRange } from "./viewport-range.js";
 import { durationTicks, niceTicks, rateTicks } from "./ticks.js";
 
 export const LOW_N = 3;
@@ -54,7 +56,7 @@ function seriesCues(series, kind, theme) {
   for (const s of series) {
     if (kind !== "bar" || s.line) {
       const cue = lineCues[lineCount > 1 ? lineIndex++ % lineCues.length : 0];
-      cues.set(s.id, s.cue ?? { ...cue, line: true, color: theme.color(s.color) });
+      cues.set(s.id, s.cue ?? { ...cue, type: s.bridgeGaps ? "solid" : cue.type, line: true, color: theme.color(s.color) });
     } else {
       const index = barIndex++;
       cues.set(s.id, {
@@ -74,6 +76,47 @@ const annotationColor = {
   policy: "var(--status-info)",
 };
 export const annotationName = { ci: "CI 失敗", stop: "停止", policy: "ポリシー変更" };
+
+function eventBuckets(buckets, events) {
+  const marks = new Map();
+  for (const event of events) {
+    if (!Object.hasOwn(annotationName, event.kind)) continue;
+    let low = 0;
+    let high = buckets.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (buckets[mid].start <= event.at) low = mid + 1;
+      else high = mid;
+    }
+    const index = low - 1;
+    if (index < 0 || event.at >= buckets[index].end) continue;
+    if (!marks.has(index)) marks.set(index, []);
+    marks.get(index).push(event);
+  }
+  return marks;
+}
+
+function eventLabel(event, full = true) {
+  return [
+    annotationName[event.kind],
+    event.id,
+    full && event.pr != null ? "PR #" + event.pr : null,
+    full && event.reason,
+    full && event.from != null && event.to != null ? event.from + " → " + event.to : null,
+  ].filter(Boolean).join(" · ");
+}
+
+function EventDetails({ marks }) {
+  const events = [...marks.values()].flat().sort((a, b) => a.at - b.at);
+  return (
+    <details className="chart-event-details">
+      <summary>イベント注釈（{events.length} 件）</summary>
+      <ul>{events.map((event, i) => (
+        <li key={i}><time dateTime={new Date(event.at).toISOString()}>{exactTime(event.at)}</time> · {eventLabel(event)}</li>
+      ))}</ul>
+    </details>
+  );
+}
 
 export function alpha(rgb, a) {
   const [r, g, b] = rgb.match(/[\d.]+/g).map(Number);
@@ -95,7 +138,7 @@ export function buildRows(buckets, series) {
   });
 }
 
-function tooltipHtml(row, series, cues, fmt) {
+function tooltipHtml(row, series, cues, fmt, events) {
   const lines = series.map((s) => {
     const v = row["v_" + s.id];
     const n = row["n_" + s.id];
@@ -113,6 +156,10 @@ function tooltipHtml(row, series, cues, fmt) {
     `<div class="chart-tip" role="status"><b>${escapeHtml(time(row.t))} – ${escapeHtml(clock(row.end))}</b>` +
     (row.partial ? '<small class="partial-note">未完了の区間</small>' : "") +
     lines.join("") +
+    (events?.length ? '<ul class="chart-tip-events">' +
+      events.slice(0, 3).map((event) => '<li><small>' + escapeHtml(clock(event.at)) + '</small> ' + escapeHtml(eventLabel(event, false)) + '</li>').join("") +
+      (events.length > 3 ? '<li>他 ' + (events.length - 3) + ' 件 · イベント注釈で全件表示</li>' : "") +
+      '</ul>' : "") +
     "</div>"
   );
 }
@@ -137,7 +184,27 @@ function stackedPeak(series) {
   return peak;
 }
 
-export function timeOption({ rows, buckets, stepMs, series, kind, unit, domain, referenceY, format, stacked, axis, marks, theme, brush, allSeries = series, cues = seriesCues(allSeries, kind, theme) }) {
+function timingBridges(rows, value, color) {
+  const data = [];
+  let previous = -1;
+  rows.forEach((row, i) => {
+    if (value(i) == null) return;
+    if (previous >= 0 && (i > previous + 1 || row.partial || rows[previous].partial)) {
+      const lineStyle = row.partial || rows[previous].partial ? { color: alpha(color, 0.6) } : undefined;
+      data.push([{ coord: [previous, value(previous)], lineStyle }, { coord: [i, value(i)] }]);
+    }
+    previous = i;
+  });
+  return data.length ? {
+    silent: true,
+    symbol: "none",
+    lineStyle: { color, width: 2, type: [4, 4] },
+    label: { show: false },
+    data,
+  } : undefined;
+}
+
+export function timeOption({ rows, buckets, stepMs, series, kind, unit, domain, referenceY, format, stacked, axis, marks, theme, brush, rectangle, clipCompare = true, allSeries = series, cues = seriesCues(allSeries, kind, theme) }) {
   const fmt = format ?? ((v) => number(v, unit ? " " + unit : ""));
   const spanMs = buckets.length ? buckets.at(-1).end - buckets[0].start : 0;
   const dateAndClock = usesDateAndClock(stepMs, spanMs);
@@ -197,22 +264,38 @@ export function timeOption({ rows, buckets, stepMs, series, kind, unit, domain, 
       data: main,
       showAllSymbol: true,
       symbol: cue.symbol,
-      symbolSize: sparse || s.line ? 0 : 5,
+      symbolSize: !s.bridgeGaps && (sparse || s.line) ? 0 : 5,
+      markLine: s.bridgeGaps ? timingBridges(rows, row, color) : undefined,
       smooth: s.line ? 0.25 : false,
       lineStyle: { color, width: s.line ? 2.5 : 2, cap: "round", join: "round", type: cue.type },
       itemStyle: { color },
       connectNulls: Boolean(s.rate),
       emphasis: { disabled: true },
       z: 3,
-      areaStyle: allSeries.length === 1
+      areaStyle: !s.bridgeGaps && allSeries.length === 1
         ? { color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: alpha(color, theme.dark ? 0.22 : 0.16) }, { offset: 1, color: alpha(color, 0) }] } }
         : undefined,
     });
+    if (s.bridgeGaps) {
+      if (partials.some((i) => row(i) != null)) out.push({
+        name: s.label + "（未完了）",
+        type: "line",
+        data: rows.map((r, i) => r.partial ? row(i) : null),
+        showAllSymbol: true,
+        symbol: cue.symbol,
+        symbolSize: 5,
+        itemStyle: { color: theme.surface, borderColor: color, borderWidth: 1.5 },
+        lineStyle: { opacity: 0 },
+        silent: true,
+        z: 3,
+      });
+      return;
+    }
     for (const p of partials) {
       if (row(p) == null) continue;
       const step = p === 0 ? 1 : -1;
       let near = p + step;
-      while (!s.keepGaps && near >= 0 && near < rows.length && (rows[near].partial || row(near) == null)) near += step;
+      while (near >= 0 && near < rows.length && (rows[near].partial || row(near) == null)) near += step;
       out.push({
         name: s.label + "（未完了）",
         type: "line",
@@ -236,7 +319,7 @@ export function timeOption({ rows, buckets, stepMs, series, kind, unit, domain, 
       data: rows.map((row) => {
         const c = row["c_" + s.id];
         if (c == null) return null;
-        if (c > scale.max) return { value: scale.max, symbol: "triangle", symbolSize: 9, itemStyle: { color: theme.previous } };
+        if (clipCompare && c > scale.max) return { value: scale.max, symbol: "triangle", symbolSize: 9, itemStyle: { color: theme.previous } };
         return c;
       }),
       symbol: "none",
@@ -247,9 +330,13 @@ export function timeOption({ rows, buckets, stepMs, series, kind, unit, domain, 
       z: 4,
     });
   }
+  if (!out.length && marks?.size) {
+    out.push({ type: "line", data: rows.map(() => null), silent: true });
+  }
   const host = out[0];
   if (host && referenceY) {
     host.markLine = {
+      ...host.markLine,
       silent: true,
       symbol: "none",
       animation: false,
@@ -264,19 +351,23 @@ export function timeOption({ rows, buckets, stepMs, series, kind, unit, domain, 
         padding: [1, 4],
         borderRadius: 3,
       },
-      data: [{ yAxis: referenceY.value }],
+      data: [...(host.markLine?.data ?? []), { yAxis: referenceY.value }],
     };
   }
-  if (host && marks?.length) {
+  if (host && marks?.size) {
     host.markLine = {
       ...(host.markLine ?? { silent: true, symbol: "none", animation: false }),
       data: [
         ...(host.markLine?.data ?? []),
-        ...marks.map((m) => ({
-          xAxis: m.index,
-          lineStyle: { color: theme.color(annotationColor[m.kind]), width: 1.5, type: [2, 3] },
-          label: { show: true, position: "end", formatter: "▼", color: theme.color(annotationColor[m.kind]), fontSize: 10, backgroundColor: "transparent", padding: 0 },
-        })),
+        ...[...marks].map(([index, events]) => {
+          const singleKind = events.every((event) => event.kind === events[0].kind);
+          const color = singleKind ? theme.color(annotationColor[events[0].kind]) : theme.ink2;
+          return {
+            xAxis: index,
+            lineStyle: { color, width: 1.5, type: [2, 3] },
+            label: { show: true, position: "insideEndTop", formatter: events.length > 1 ? "+" : "▼", color, fontSize: 10, backgroundColor: "transparent", padding: 0 },
+          };
+        }),
       ],
     };
   }
@@ -304,15 +395,17 @@ export function timeOption({ rows, buckets, stepMs, series, kind, unit, domain, 
       ...baseOption(theme).tooltip,
       trigger: "axis",
       formatter: (params) => {
-        const row = rows[params?.[0]?.dataIndex ?? -1];
-        return row ? tooltipHtml(row, series, cues, fmt) : "";
+        const index = params?.[0]?.dataIndex ?? -1;
+        const row = rows[index];
+        return row ? tooltipHtml(row, series, cues, fmt, marks?.get(index)) : "";
       },
     },
     brush: brush
       ? {
           toolbox: [],
           xAxisIndex: 0,
-          brushType: "lineX",
+          yAxisIndex: rectangle ? 0 : undefined,
+          brushType: rectangle ? "rect" : "lineX",
           brushMode: "single",
           transformable: false,
           throttleType: "fixRate",
@@ -335,31 +428,28 @@ function summary(title, rows, series, fmt) {
   return title + "（" + time(rows[0].t) + " から " + rows.length + " 区間）: " + parts.join("、");
 }
 
-function Plot({ title, rows, buckets, stepMs, series, allSeries, cues, kind, unit, domain, referenceY, format, height, stacked, axis }) {
+function Plot({ title, rows, buckets, stepMs, series, allSeries, cues, kind, unit, domain, referenceY, format, height, stacked, axis, marks }) {
   const app = useApp();
-  const sync = useChartSync();
   const theme = useChartTheme();
   const coarse = useCoarsePointer();
+  const viewport = useChartViewport();
+  const rectangle = Boolean(viewport?.rectangle);
+  const clipCompare = !viewport?.fit && !viewport?.y;
+  const yValues = useMemo(() => stacked
+    ? rows.map((row) => {
+        const values = series.map((s) => row["v_" + s.id]).filter(Number.isFinite);
+        return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
+      })
+    : rows.flatMap((row) => series.flatMap((s) => [row["v_" + s.id], row["c_" + s.id]])), [stacked, rows, series]);
   const [selection, setSelection] = useState(null);
   const starts = useMemo(() => buckets.map((b) => b.start), [buckets]);
-  const marks = useMemo(() => {
-    if (!sync.annotations.enabled) return [];
-    const out = [];
-    for (const e of sync.annotations.events) {
-      if (!annotationColor[e.kind]) continue;
-      let index = -1;
-      for (let i = 0; i < buckets.length; i++) if (buckets[i].start <= e.at) index = i;
-      if (index >= 0 && e.at < buckets.at(-1).end) out.push({ kind: e.kind, index });
-    }
-    return out;
-  }, [sync.annotations, buckets]);
   const option = useMemo(
-    () => timeOption({ rows, buckets, stepMs, series, allSeries, cues, kind, unit, domain, referenceY, format, stacked, axis, marks, theme, brush: !coarse }),
-    [rows, buckets, stepMs, series, allSeries, cues, kind, unit, domain, referenceY, format, stacked, axis, marks, theme, coarse, app.zone],
+    () => timeOption({ rows, buckets, stepMs, series, allSeries, cues, kind, unit, domain, referenceY, format, stacked, axis, marks, theme, brush: !coarse, rectangle, clipCompare }),
+    [rows, buckets, stepMs, series, allSeries, cues, kind, unit, domain, referenceY, format, stacked, axis, marks, theme, coarse, rectangle, clipCompare, app.zone],
   );
   const fmt = format ?? ((v) => number(v, unit ? " " + unit : ""));
   const indexRange = (chart, area) => {
-    const [x0, x1] = area.range;
+    const [x0, x1] = rectangle ? area.range[0] : area.range;
     const toIndex = (x) => Math.max(0, Math.min(buckets.length - 1, Math.round(chart.convertFromPixel({ xAxisIndex: 0 }, x))));
     return [toIndex(Math.min(x0, x1)), toIndex(Math.max(x0, x1))];
   };
@@ -376,26 +466,33 @@ function Plot({ title, rows, buckets, stepMs, series, allSeries, cues, kind, uni
       if (!area?.range) return;
       const [a, b] = indexRange(chart, area);
       chart.dispatchAction({ type: "brush", areas: [] });
+      if (rectangle) {
+        const y = area.range[1].map((pixel) => chart.convertFromPixel({ yAxisIndex: 0 }, pixel)).sort((a, b) => a - b);
+        if (validRange(y) && Math.abs(area.range[1][1] - area.range[1][0]) >= 5) viewport.setY(y);
+      }
       if (a === b) return;
       const from = buckets[a].start;
       const to = Math.min(buckets[b].end, Date.now());
       if (to - from < 60_000) return;
-      app.setRange({ from, to }, { zoom: true });
+      if (viewport) viewport.selectPeriod({ from, to });
+      else app.setRange({ from, to }, { zoom: true });
     },
   };
-  const arm = (chart) => chart.dispatchAction({ type: "takeGlobalCursor", key: "brush", brushOption: { brushType: "lineX", brushMode: "single" } });
+  const arm = (chart) => chart.dispatchAction({ type: "takeGlobalCursor", key: "brush", brushOption: { brushType: rectangle ? "rect" : "lineX", brushMode: "single" } });
   return (
     <TimePlot
       count={rows.length}
       title={title}
       className="plot-area"
       option={option}
+      yValues={yValues}
+      yUnit={axis === "duration" ? " 分" : unit}
       height={height}
       label={summary(title, rows, series, fmt)}
       axis={{ starts }}
       events={coarse ? undefined : events}
       onSet={coarse ? undefined : arm}
-      data-marks={marks.length}
+      data-marks={marks.size}
       onDoubleClick={coarse ? undefined : () => app.zoomBack()}
     >
       {selection && (
@@ -452,6 +549,7 @@ export default function TimeChart({
   series,
   kind = "line",
   unit = "",
+  bucketCount = unit === "件",
   domain,
   referenceY,
   format,
@@ -462,6 +560,7 @@ export default function TimeChart({
   height = 260,
   axis,
   empty,
+  show,
 }) {
   const theme = useChartTheme();
   const cues = useMemo(() => seriesCues(series, kind, theme), [series, kind, theme]);
@@ -469,6 +568,19 @@ export default function TimeChart({
   const visible = useMemo(() => series.filter((s) => !hidden.includes(s.id)), [series, hidden]);
   const toggleSeries = (key) => setHidden(hidden.includes(key) ? hidden.filter((entry) => entry !== key) : [...hidden, key]);
   const rows = useMemo(() => (data ? buildRows(data.buckets, series) : []), [data, series]);
+  const bucketCounts = useMemo(() => {
+    if (!bucketCount || !data?.stepMs) return undefined;
+    const values = stacked
+      ? rows.map((row) => visible.reduce((sum, s) => sum + (row["v_" + s.id] ?? 0), 0))
+      : visible.flatMap((s) => s.values ?? []);
+    const comparisons = visible.flatMap((s) => s.compare?.values ?? []);
+    return { step: data.stepMs, positive: [...values, ...comparisons].filter((v) => Number.isFinite(v) && v > 0) };
+  }, [bucketCount, data?.stepMs, rows, stacked, visible]);
+  const { annotations } = useChartSync();
+  const marks = useMemo(
+    () => annotations.enabled ? eventBuckets(data?.buckets ?? [], annotations.events) : new Map(),
+    [annotations, data?.buckets],
+  );
   const tableColumns = columns ?? [
     { key: "start", label: "開始" },
     { key: "end", label: "終了" },
@@ -490,17 +602,23 @@ export default function TimeChart({
       rows={tableRows}
       controls={controls}
       height={height}
+      numeric
+      bucketCounts={bucketCounts}
+      show={show}
+      time
       empty={empty ?? (data && !data.buckets?.length ? "この期間のデータはありません。" : null)}
       footer={
         <>
           <Legend series={series} hidden={hidden} onToggle={toggleSeries} cues={cues} partial={hasPartial} reference={referenceY} sparse={kind === "line" && visible.some((s) => s.rate && (s.n ?? []).some((n, i) => n != null && n < LOW_N && s.values?.[i] != null))} />
+          {visible.some((s) => s.bridgeGaps) && <small>破線は計測の空白または未完了の区間</small>}
+          {marks.size > 0 && <EventDetails marks={marks} />}
           {footer}
         </>
       }
     >
       {({ height: h }) =>
         data ? (
-          <Plot {...{ title, rows, buckets: data.buckets, stepMs: data.stepMs, series: visible, allSeries: series, cues, kind, unit, domain, referenceY, format, stacked, axis }} height={h} />
+          <Plot {...{ title, rows, buckets: data.buckets, stepMs: data.stepMs, series: visible, allSeries: series, cues, kind, unit, domain, referenceY, format, stacked, axis, marks }} height={h} />
         ) : (
           <div className="loading"><div /><div /></div>
         )

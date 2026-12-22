@@ -1,4 +1,6 @@
 .tasks-screen {
+  align-content: start;
+  overflow-anchor: none;
   gap: 12px;
 }
 

@@ -1,3 +1,5 @@
+import { useLoadingHeight } from "../use-loading-height.js";
+import { CardLayoutEditor, CardTitle, useCardLayout } from "../components/CardLayout.jsx";
 import { ExecutionTiming } from "./ExecutionTiming.jsx";
 import { automaticStep } from "./timing-period.js";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -60,13 +62,13 @@ function ThroughputPanel({ base }) {
   const app = useApp();
   const [rolling, setRolling] = useChartPref("rolling", "none", (value) => rollingOptions.some(([option]) => option === value));
   const rolled = useApi("/api/v2/series", { ...base, measures: "throughput", transform: rolling }, { enabled: rolling !== "none" });
-  const { data } = useSeries(base, "throughput");
+  const { current: data } = useApi("/api/v2/series", { ...base, measures: "throughput" });
   const s = data?.series?.[0];
   const stepMs = data?.stepMs ?? 0;
   const pace = stepMs ? (app.metrics.targetPerDay * stepMs) / DAY : null;
   const average = useMemo(
-    () => (rolling !== "none" && rolled.data?.stepMs === stepMs ? rollingAverage(rolled.data, rolling, stepMs) : null),
-    [rolled.data, rolling, stepMs],
+    () => (rolling !== "none" && rolled.current?.stepMs === stepMs ? rollingAverage(rolled.current, rolling, stepMs) : null),
+    [rolled.current, rolling, stepMs],
   );
   const windowLabel = rollingOptions.find(([v]) => v === rolling)?.[1];
   const series = useMemo(
@@ -96,11 +98,6 @@ function ThroughputPanel({ base }) {
       }
     />
   );
-}
-
-function useSeries(base, measures, extra = {}) {
-  const result = useApi("/api/v2/series", { ...base, measures, ...extra });
-  return result;
 }
 
 function GateBreakdown({ rows }) {
@@ -156,11 +153,11 @@ function StopReasons({ events }) {
 }
 
 function SloCard({ slo }) {
-  if (!slo) return <Panel title="SLO エラーバジェット"><div className="loading"><div /></div></Panel>;
+  if (!slo) return <Panel title={<CardTitle>SLO エラーバジェット</CardTitle>}><div className="loading"><div /></div></Panel>;
   const used = slo.allowed ? Math.min(100, (slo.failed / slo.allowed) * 100) : slo.failed ? 100 : 0;
   const tone = slo.remaining == null ? "neutral" : slo.remaining < 0 ? "bad" : slo.burnRate > 1 ? "warn" : "good";
   return (
-    <Panel title="SLO エラーバジェット" className="slo-card" data-slo>
+    <Panel title={<CardTitle>SLO エラーバジェット</CardTitle>} className="slo-card" data-slo>
       <div className="slo-main">
         <strong>{slo.remaining == null ? "—" : Math.abs(slo.remaining)}</strong>
         <span>{slo.remaining != null && slo.remaining < 0 ? "件超過" : "件残り"} · 許容 {slo.allowed ?? "—"} 件</span>
@@ -195,13 +192,13 @@ function SloBanner({ slo, windowDays }) {
   );
 }
 
-function GroupCompare({ base }) {
+function GroupCompare({ base, layout }) {
   const [by, setBy] = useChartPref("groupBy", "model", (value) => ["model", "kind", "owner"].includes(value));
   const series = useApi("/api/v2/series", { ...base, measures: "throughput,cycle.p50", by, compare: "none" });
   const dist = useApi("/api/v2/distribution", { ...rangeParams(base.minutes ? { minutes: Number(base.minutes) } : { from: base.from, to: base.to }), measure: "cycle", by });
   const { dark } = useChartTheme();
-  const data = series.data;
-  const groups = dist.data?.groups ?? [];
+  const data = series.current;
+  const groups = dist.current?.groups ?? [];
   const grouped = (measure) => (data?.series ?? []).filter((s) => s.measure === measure && s.by != null);
   const throughput = grouped("throughput");
   const cycle = grouped("cycle.p50");
@@ -222,37 +219,39 @@ function GroupCompare({ base }) {
       <div className="compare-controls">
         <Segmented label="分類軸" value={by} options={[["model", "モデル"], ["kind", "種類"], ["owner", "担当"]]} onChange={setBy} />
       </div>
-      <div className="chart-lead">
-        <TimeChart id={"group-throughput-" + by} title="グループ別スループット" definition={{ metric: "throughput", text: "選択した軸ごとのマージ数。上位 7 グループとその他に分けます。" }} data={data} series={pick(throughput, true)} kind="line" unit="件" />
-      </div>
-      <TimeChart id={"group-cycle-" + by} title="グループ別サイクルタイム P50" definition={{ metric: "cycle.p50", text: "選択した軸ごとのサイクルタイム中央値。" }} data={data} series={pick(cycle)} kind="line" axis="duration" format={(v) => duration(v)} />
-      <ChartFrame
-        id={"group-table-" + by}
-        title="グループ別の比較"
-        definition={{ text: "選択期間にマージされたタスクをグループごとに集計しました。" }}
-        columns={[{ key: "by", label: "グループ" }, { key: "n", label: "n", num: true }, { key: "p50", label: "P50（分）", num: true }, { key: "p95", label: "P95（分）", num: true }]}
-        rows={groups.map((g) => ({ by: g.by, n: g.n, p50: g.quantiles.p50, p95: g.quantiles.p95 }))}
-        height={Math.max(120, groups.length * 36 + 40)}
-        empty={dist.data && !groups.length ? "比較できるグループがありません。" : null}
-      >
-        {() => (
-          <ScrollableTable>
-            <table className="data-table compact group-table" aria-label="グループ別の比較">
-              <thead><tr><th>グループ</th><th className="num">n</th><th className="num">P50</th><th>P95</th></tr></thead>
-              <tbody>
-                {groups.map((g) => (
-                  <tr key={g.by}>
-                    <td><i className="dot" style={{ color: cues.get(String(g.by))?.color ?? "var(--chart-axis)" }} />{g.by}</td>
-                    <td className="num">{g.n}</td>
-                    <td className="num">{duration(g.quantiles.p50)}</td>
-                    <td><span className="hbar slim"><b style={{ width: ((g.quantiles.p95 ?? 0) / maxP95) * 100 + "%", color: cues.get(String(g.by))?.color ?? "var(--chart-axis)" }} /></span> {duration(g.quantiles.p95)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </ScrollableTable>
-        )}
-      </ChartFrame>
+      {layout.cards("compare", {
+        throughput: <div className="chart-lead">
+          <TimeChart id={"group-throughput-" + by} title="グループ別スループット" definition={{ metric: "throughput", text: "選択した軸ごとのマージ数。上位 7 グループとその他に分けます。" }} data={data} series={pick(throughput, true)} kind="line" unit="件" />
+        </div>,
+        cycle: <TimeChart id={"group-cycle-" + by} title="グループ別サイクルタイム P50" definition={{ metric: "cycle.p50", text: "選択した軸ごとのサイクルタイム中央値。" }} data={data} series={pick(cycle)} kind="line" axis="duration" format={(v) => duration(v)} />,
+        table: <ChartFrame
+          id={"group-table-" + by}
+          title="グループ別の比較"
+          definition={{ text: "選択期間にマージされたタスクをグループごとに集計しました。" }}
+          columns={[{ key: "by", label: "グループ" }, { key: "n", label: "n", num: true }, { key: "p50", label: "P50（分）", num: true }, { key: "p95", label: "P95（分）", num: true }]}
+          rows={groups.map((g) => ({ by: g.by, n: g.n, p50: g.quantiles.p50, p95: g.quantiles.p95 }))}
+          height={Math.max(120, groups.length * 36 + 40)}
+          empty={dist.current && !groups.length ? "比較できるグループがありません。" : null}
+        >
+          {() => (
+            <ScrollableTable>
+              <table className="data-table compact group-table" aria-label="グループ別の比較">
+                <thead><tr><th>グループ</th><th className="num">n</th><th className="num">P50</th><th>P95</th></tr></thead>
+                <tbody>
+                  {groups.map((g) => (
+                    <tr key={g.by}>
+                      <td><i className="dot" style={{ color: cues.get(String(g.by))?.color ?? "var(--chart-axis)" }} />{g.by}</td>
+                      <td className="num">{g.n}</td>
+                      <td className="num">{duration(g.quantiles.p50)}</td>
+                      <td><span className="hbar slim"><b style={{ width: ((g.quantiles.p95 ?? 0) / maxP95) * 100 + "%", color: cues.get(String(g.by))?.color ?? "var(--chart-axis)" }} /></span> {duration(g.quantiles.p95)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </ScrollableTable>
+          )}
+        </ChartFrame>,
+      })}
     </div>
   );
 }
@@ -291,7 +290,23 @@ function useVisibleSection(open) {
   return visible;
 }
 
+const cardGroups = {
+  flow: { title: sections.flow, cards: {
+    throughput: "スループット", cycle: "サイクルタイム分布", dwell: "工程別の滞在時間", cfd: "累積フロー図",
+  } },
+  quality: { title: sections.quality, cards: {
+    firstPass: "初回レビュー合格率", outcomes: "手戻りと停止", stops: "停止の理由", gates: "ゲート失敗の内訳",
+  } },
+  ci: { title: sections.ci, cards: {
+    timing: "実行時間", success: "main CI 成功率", slo: "SLO エラーバジェット",
+  } },
+  compare: { title: sections.compare, cards: {
+    throughput: "グループ別スループット", cycle: "グループ別サイクルタイム P50", table: "グループ別の比較",
+  } },
+};
+
 export default function Analytics({ overview }) {
+  const layout = useCardLayout("analytics", cardGroups);
   const app = useApp();
   const [open, setOpen] = useState(() => {
     const saved = getObjectPref("analyticsSections");
@@ -359,12 +374,14 @@ export default function Analytics({ overview }) {
   const main = useApi("/api/v2/series", { ...base, ...cmpParam, measures: "throughput,cycle.p50,firstPass,ci.successRate,rework,stops" });
   const flow = useApi("/api/v2/flow", { ...base, statusSeries: 1 });
   const flowError = flow.status === "error";
+  const flowSize = useLoadingHeight(!flow.fresh && flow.loading);
   const flowData = flow.fresh && !flowError ? flow.data : null;
   const dist = useApi("/api/v2/distribution", { ...rangeParams(app.range), measure: "cycle" });
   const events = useApi("/api/v2/events", { ...rangeParams(app.range), kinds: "ci,stop,policy" });
   const slo = useApi("/api/v2/slo", { windowDays: app.metrics.sloWindowDays, target: app.metrics.sloTarget });
   const tasks = useAllTasks("tasks");
-  const data = main.data;
+  const size = useLoadingHeight([main, flow, dist, events, overview].some((result) => !result.fresh && result.loading));
+  const data = main.current;
   const pickSeries = (measure, extra) => {
     const s = data?.series.find((x) => x.measure === measure && x.by == null);
     const c = data?.compare?.series.find((x) => x.measure === measure && x.by == null);
@@ -390,14 +407,14 @@ export default function Analytics({ overview }) {
     }),
     [flowData],
   );
-  const annotations = useMemo(() => ({ enabled: annotate, events: events.data?.events ?? [] }), [annotate, events.data]);
+  const annotations = useMemo(() => ({ enabled: annotate, events: events.current?.events ?? [] }), [annotate, events.current]);
   const win = useMemo(() => data?.range ?? { from: Date.now() - DAY, to: Date.now() }, [data]);
   const buckets = useMemo(() => data?.buckets ?? [{ start: win.from, end: win.to }], [data, win]);
   const throughputBase = useMemo(() => ({ ...base, ...cmpParam }), [base, app.cmp]);
-  const rows = overview.data?.explore.rows ?? [];
+  const rows = overview.current?.explore.rows ?? [];
   return (
     <ChartSyncProvider annotations={annotations}>
-      <div className="screen analytics" aria-busy={main.loading}>
+      <div {...size} className="screen analytics" aria-busy={main.loading}>
         <header className="screen-head analytics-head sr-only">
           <h1>分析</h1>
         </header>
@@ -425,56 +442,63 @@ export default function Analytics({ overview }) {
               {label}
             </a>
           ))}
+          <CardLayoutEditor layout={layout} />
         </nav>
         <SloBanner slo={slo.data} windowDays={app.metrics.sloWindowDays} />
         <Section id="flow" title={sections.flow} open={open.flow} onToggle={() => toggle("flow")}>
-          <div className="chart-grid">
-            <div className="chart-lead"><ThroughputPanel base={throughputBase} /></div>
-            <CycleTimePanel tasks={tasks.items} dist={dist.data} range={win} buckets={buckets} />
-            <DwellPanel flow={flowData} />
-            <CfdPanel flow={flowData} flowSeries={flowSeries} error={flowError} />
+          <div {...flowSize} className="chart-grid">
+            {layout.cards("flow", {
+              throughput: <div className="chart-lead"><ThroughputPanel base={throughputBase} /></div>,
+              cycle: <CycleTimePanel tasks={tasks.items} dist={dist.current} range={win} buckets={buckets} />,
+              dwell: <DwellPanel flow={flowData} />,
+              cfd: <CfdPanel flow={flowData} flowSeries={flowSeries} error={flowError} />,
+            })}
           </div>
         </Section>
         <Section id="quality" title={sections.quality} open={open.quality} onToggle={() => toggle("quality")}>
           <div className="chart-grid">
-            <div className="chart-lead">
-              <TimeChart id="first-pass" title="初回レビュー合格率" definition={{ metric: "firstPass", text: "最初のレビュー試行で合格した割合。ツールチップに区間ごとの母数 n を表示します。" }} data={data} series={firstPass} kind="line" unit="%" domain={[0, 100]} format={(v) => number(v, "%", 0)} />
-            </div>
-            <TimeChart id="outcomes" title="手戻りと停止" definition={{ metric: "rework", text: "区間ごとのマージ数・停止数・レビュー差し戻し数。" }} data={data} series={outcomes} kind="bar" unit="件" />
-            <StopReasons events={events.data?.events ?? []} />
-            <GateBreakdown rows={rows} />
+            {layout.cards("quality", {
+              firstPass: <div className="chart-lead">
+                <TimeChart id="first-pass" title="初回レビュー合格率" definition={{ metric: "firstPass", text: "最初のレビュー試行で合格した割合。ツールチップに区間ごとの母数 n を表示します。" }} data={data} series={firstPass} kind="line" unit="%" domain={[0, 100]} format={(v) => number(v, "%", 0)} />
+              </div>,
+              outcomes: <TimeChart id="outcomes" title="手戻りと停止" definition={{ metric: "rework", text: "区間ごとのマージ数・停止数・レビュー差し戻し数。" }} data={data} series={outcomes} kind="bar" unit="件" />,
+              stops: <StopReasons events={events.current?.events ?? []} />,
+              gates: <GateBreakdown rows={rows} />,
+            })}
           </div>
         </Section>
         <Section id="ci" title={sections.ci} open={open.ci} onToggle={() => toggle("ci")}>
           <div className={focus === "timing" ? "chart-grid timing-focused" : "chart-grid"}>
-            <div className="chart-lead" id="section-timing"><ExecutionTiming query={base} repo={overview.data?.repo ?? app.meta?.repo} /></div>
-            <div className="chart-lead">
-              <TimeChart
-              id="ci-success"
-              title="main CI 成功率"
-              definition={{ metric: "ci.successRate", text: "マージ後の main CI が確定したもののうち成功した割合。" }}
-              data={data}
-              series={ciRate}
-              kind="line"
-              unit="%"
-              domain={[0, 100]}
-              format={(v) => number(v, "%", 0)}
-              controls={<label className="toggle"><input type="checkbox" checked={annotate} onChange={(e) => setAnnotate(e.target.checked)} />イベント注釈</label>}
-              footer={annotate && (
-                <small className="secondary annotation-key" role="status">
-                  注釈（{annotations.events.length} 件）:
-                  {Object.entries(annotationName).map(([kind, name]) => (
-                    <span key={kind} className={"mark-" + kind}><b aria-hidden="true">▼</b>{name} {annotations.events.filter((e) => e.kind === kind).length}</span>
-                  ))}
-                </small>
-              )}
-              />
-            </div>
-            <SloCard slo={slo.data} />
+            {layout.cards("ci", {
+              timing: <div className="chart-lead" id="section-timing"><ExecutionTiming query={base} repo={overview.current?.repo ?? app.meta?.repo} /></div>,
+              success: <div className="chart-lead">
+                <TimeChart
+                  id="ci-success"
+                  title="main CI 成功率"
+                  definition={{ metric: "ci.successRate", text: "マージ後の main CI が確定したもののうち成功した割合。" }}
+                  data={data}
+                  series={ciRate}
+                  kind="line"
+                  unit="%"
+                  domain={[0, 100]}
+                  format={(v) => number(v, "%", 0)}
+                  controls={<label className="toggle"><input type="checkbox" checked={annotate} onChange={(e) => setAnnotate(e.target.checked)} />イベント注釈</label>}
+                  footer={annotate && (
+                    <small className="secondary annotation-key" role="status">
+                      注釈（{annotations.events.length} 件）:
+                      {Object.entries(annotationName).map(([kind, name]) => (
+                        <span key={kind} className={"mark-" + kind}><b aria-hidden="true">▼</b>{name} {annotations.events.filter((e) => e.kind === kind).length}</span>
+                      ))}
+                    </small>
+                  )}
+                />
+              </div>,
+              slo: <SloCard slo={slo.data} />,
+            })}
           </div>
         </Section>
         <Section id="compare" title={sections.compare} open={open.compare} onToggle={() => toggle("compare")}>
-          <GroupCompare base={base} />
+          <GroupCompare base={base} layout={layout} />
         </Section>
       </div>
     </ChartSyncProvider>

@@ -433,3 +433,224 @@ test("modal inspector and scrim cover the chrome just below the docked breakpoin
   await page.getByRole("button", { name: "表示", exact: true }).click();
   await page.getByRole("dialog", { name: "表示の設定" }).waitFor();
 });
+
+test("desktop card layout follows drag order, survives reload and resets", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/overview");
+  const edit = page.getByRole("button", { name: "配置を編集" });
+  const dialog = page.getByRole("dialog", { name: "カードの配置" });
+  const order = () => page.locator(".kpi-grid > *").evaluateAll((cards) =>
+    cards.map((card) => card.dataset.kpi ?? card.querySelector("h3")?.textContent));
+  const defaults = ["throughput", "ci", "cycle", "firstpass", "実行時間"];
+  await edit.click();
+  const row = (name) => dialog.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
+  await row("実行時間").locator("[draggable]").dragTo(row("初回レビュー合格率"));
+  await page.keyboard.press("Escape");
+  assert.equal(await edit.evaluate((button) => button === document.activeElement), true);
+  const moved = ["throughput", "ci", "cycle", "実行時間", "firstpass"];
+  assert.deepEqual(await order(), moved);
+  await page.reload();
+  await edit.click();
+  assert.deepEqual(await order(), moved);
+  await dialog.getByRole("button", { name: "初期配置に戻す" }).click();
+  await dialog.getByRole("button", { name: "完了" }).click();
+  assert.deepEqual(await order(), defaults);
+  await page.reload();
+  await edit.waitFor();
+  assert.deepEqual(await order(), defaults);
+
+  await page.evaluate(() => localStorage.setItem("vega.card-layout.v1.overview", JSON.stringify({
+    live: ["aging", "removed", "aging"],
+    period: ["ci", "removed", 7, "ci"],
+  })));
+  await page.reload();
+  await page.locator(".aging-panel").waitFor();
+  assert.deepEqual(await order(), ["ci", "throughput", "cycle", "firstpass", "実行時間"]);
+  const current = () => page.locator(".live-board > *").evaluateAll((cards) =>
+    cards.map((card) => card.tagName));
+  assert.deepEqual(await current(), ["ASIDE", "DIV"]);
+  await edit.click();
+  await dialog.getByRole("button", { name: "工程別の件数を上へ" }).click();
+  await dialog.getByRole("button", { name: "完了" }).click();
+  assert.deepEqual(await current(), ["DIV", "ASIDE"]);
+});
+
+test("phone analytics layout supports touch, keyboard focus and timing deep links", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/analytics?section=timing", {
+    viewport: { width: 390, height: 540 }, isMobile: true, hasTouch: true,
+  });
+  const edit = page.getByRole("button", { name: "配置を編集" });
+  const dialog = page.getByRole("dialog", { name: "カードの配置" });
+  const annotation = page.getByLabel("イベント注釈");
+  const order = () => page.locator("#body-ci .chart-grid > *").evaluateAll((cards) =>
+    cards.map((card) => card.querySelector("h3, h2")?.textContent));
+  const defaults = ["実行時間", "main CI 成功率", "SLO エラーバジェット"];
+  await page.locator("#section-timing").waitFor();
+  await annotation.check();
+  await edit.tap();
+  const up = dialog.getByRole("button", { name: "main CI 成功率を上へ" });
+  await up.tap();
+  assert.ok(await up.evaluate((button) => button === document.activeElement));
+  const down = dialog.getByRole("button", { name: "main CI 成功率を下へ" });
+  await down.press("Enter");
+  assert.ok(await down.evaluate((button) => button === document.activeElement));
+  await up.press("Space");
+  await dialog.getByRole("button", { name: "完了" }).tap();
+  const moved = [defaults[1], defaults[0], defaults[2]];
+  assert.deepEqual(await order(), moved);
+  assert.equal(await annotation.isChecked(), true);
+  assert.match(hash(page), /section=timing/);
+  await page.reload();
+  await page.locator("#section-timing").waitFor();
+  assert.deepEqual(await order(), moved);
+  await edit.tap();
+  await dialog.getByRole("button", { name: "初期配置に戻す" }).tap();
+  await dialog.getByRole("button", { name: "完了" }).tap();
+  assert.deepEqual(await order(), defaults);
+});
+
+test("compact WebKit analytics layout navigation fits all touch targets", async (t) => {
+  const f = await startDashboard(t, { engine: "webkit" });
+  const page = await open(f, "#/analytics", {
+    viewport: { width: 320, height: 540 }, isMobile: true, hasTouch: true,
+  });
+  const nav = page.getByRole("navigation", { name: "分析セクション" });
+  const edit = nav.getByRole("button", { name: "配置を編集" });
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 540 });
+    const bounds = await nav.boundingBox();
+    let previousRight = bounds.x;
+    for (const target of [...await nav.getByRole("link").all(), edit]) {
+      const box = await target.boundingBox();
+      const label = await target.getAttribute("aria-label") ?? await target.innerText();
+      assert.ok(box.width >= 48 && box.height >= 48, label + " touch target at " + width);
+      assert.ok(box.x >= previousRight, label + " overlaps the previous target at " + width);
+      assert.ok(box.x + box.width <= bounds.x + bounds.width, label + " is clipped at " + width);
+      previousRight = box.x + box.width;
+    }
+  }
+  await page.setViewportSize({ width: 320, height: 540 });
+  await edit.tap();
+  await page.getByRole("dialog", { name: "カードの配置" }).waitFor();
+});
+
+test("direct overview title drag persists, cancels and preserves link clicks", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/overview", { viewport: { width: 1440, height: 900 } });
+  const source = page.locator('[data-kpi="throughput"] .kpi-name');
+  const target = page.locator('[data-kpi="ci"] .kpi-name');
+  const order = () => page.locator(".kpi-grid [data-kpi]").evaluateAll((cards) => cards.map((card) => card.dataset.kpi));
+  await source.scrollIntoViewIfNeeded();
+  async function drag() {
+    const from = await source.boundingBox();
+    const to = await target.boundingBox();
+    await page.mouse.move(from.x + from.width / 5, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 8 });
+  }
+  const initial = ["throughput", "ci", "cycle", "firstpass"];
+  await drag();
+  await page.locator(".card-move-chip").waitFor();
+  await page.locator(".card-move-marker").waitFor();
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await page.locator(".card-move-chip").waitFor({ state: "detached" });
+  assert.deepEqual(await order(), initial);
+  assert.match(hash(page), /^#\/overview/);
+  await drag();
+  await page.mouse.up();
+  const moved = ["ci", "throughput", "cycle", "firstpass"];
+  assert.deepEqual(await order(), moved);
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  await page.reload();
+  await source.waitFor();
+  assert.deepEqual(await order(), moved);
+  const grip = page.getByRole("button", { name: "スループットを移動" });
+  await grip.press("ArrowLeft");
+  assert.deepEqual(await order(), initial);
+  assert.equal(await grip.evaluate((el) => el === document.activeElement), true);
+  await source.click();
+  await page.waitForFunction(() => location.hash.startsWith("#/tasks"));
+});
+
+test("direct Chrome touch drag scrolls past timing, cancels and saves only on drop", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/analytics?section=timing", {
+    viewport: { width: 390, height: 600 }, isMobile: true, hasTouch: true,
+  });
+  const touch = await page.context().newCDPSession(page);
+  const send = (type, touchPoints = []) => touch.send("Input.dispatchTouchEvent", { type, touchPoints });
+  const source = page.getByRole("button", { name: "実行時間を移動" });
+  const target = page.getByRole("button", { name: "main CI 成功率を移動" });
+  const cards = page.locator("#body-ci .chart-grid > *");
+  const order = () => cards.evaluateAll((elements) => elements.map((el) => el.querySelector("h2,h3").textContent));
+  const initial = ["実行時間", "main CI 成功率", "SLO エラーバジェット"];
+  async function grab() {
+    await source.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    const box = await source.boundingBox();
+    await send("touchStart", [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }]);
+    await send("touchMove", [{ x: 180, y: 580 }]);
+    await page.locator(".card-move-chip").waitFor();
+  }
+  await grab();
+  await send("touchCancel");
+  await page.locator(".card-move-chip").waitFor({ state: "detached" });
+  assert.deepEqual(await order(), initial);
+  assert.equal(await page.evaluate(() => localStorage.getItem("vega.card-layout.v1.analytics")), null);
+
+  await grab();
+  await page.waitForFunction(() => {
+    const box = document.querySelector('[aria-label="main CI 成功率を移動"]')?.getBoundingClientRect();
+    return box?.top < innerHeight - 60;
+  });
+  const box = await target.boundingBox();
+  await send("touchMove", [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }]);
+  await page.locator(".card-move-marker").waitFor();
+  await send("touchEnd");
+  const moved = [initial[1], initial[0], initial[2]];
+  assert.deepEqual(await order(), moved);
+  assert.match(hash(page), /section=timing/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+  await page.reload();
+  await source.waitFor();
+  assert.deepEqual(await order(), moved);
+});
+
+test("direct WebKit chart move preserves active Y zoom, chart identity and hash", async (t) => {
+  const f = await startDashboard(t, { engine: "webkit" });
+  const page = await open(f, "#/analytics", { viewport: { width: 1440, height: 950 } });
+  const card = page.locator('[data-chart="throughput"]');
+  const plot = card.locator("[data-echart]");
+  const bounds = () => plot.evaluate((el) => el.echart.getModel().getComponent("yAxis", 0).axis.scale.getExtent());
+  await plot.waitFor();
+  await page.waitForFunction(() => document.querySelector('[data-chart="throughput"] [data-echart]')?.echart?.getModel());
+  const initial = await bounds();
+  await card.getByRole("button", { name: "ズーム", exact: true }).click();
+  await card.getByRole("button", { name: "Y軸を拡大" }).click();
+  const zoomed = await bounds();
+  assert.notDeepEqual(zoomed, initial);
+  await plot.evaluate((el) => { window.originalPlot = el; window.originalChart = el.echart; });
+  const heading = card.getByRole("heading", { name: "スループット" });
+  await heading.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  const from = await heading.boundingBox();
+  const target = page.locator("#body-flow .chart-grid > :nth-child(2)");
+  const to = await target.boundingBox();
+  const route = hash(page);
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(4, 4, { steps: 8 });
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => localStorage.getItem("vega.card-layout.v1.analytics")), null);
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width / 2, to.y + 32, { steps: 12 });
+  await page.locator(".card-move-marker").waitFor();
+  const scroll = await page.evaluate(() => scrollY);
+  await page.mouse.up();
+  assert.equal(await target.locator('[data-chart="throughput"]').count(), 1);
+  assert.deepEqual(await bounds(), zoomed);
+  assert.equal(await plot.evaluate((el) => el === window.originalPlot && el.echart === window.originalChart), true);
+  assert.equal(hash(page), route);
+  assert.equal(await page.evaluate(() => scrollY), scroll);
+});

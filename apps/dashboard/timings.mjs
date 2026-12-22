@@ -138,7 +138,7 @@ const conclusions = new Map([
   ["startup_failure", "error"], ["cancelled", "cancelled"],
 ]);
 
-export function ciTimings(runs) {
+function latestAttempts(runs) {
   const latest = new Map();
   for (const run of runs ?? []) {
     const key = Number.isSafeInteger(run.databaseId) ? run.databaseId :
@@ -148,8 +148,12 @@ export function ciTimings(runs) {
         ((run.attempt ?? 0) === (previous.attempt ?? 0) && run.updatedAt > previous.updatedAt))
       latest.set(key, run);
   }
+  return latest;
+}
+
+export function ciTimings(runs) {
   const samples = [];
-  for (const [key, run] of latest) {
+  for (const [key, run] of latestAttempts(runs)) {
     if (run.status !== "completed") continue;
     const at = time(run.updatedAt);
     const start = time(run.startedAt);
@@ -165,25 +169,153 @@ export function ciTimings(runs) {
   return samples;
 }
 
-export function buildTimings({ samples, warnings, from, to, step, tzOffsetMs }) {
+const runnerLabels = {
+  macos: /^macos-(?:latest|[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)*)$/i,
+  ubuntu: /^ubuntu-(?:latest|[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)*)$/i,
+};
+const runners = Object.keys(runnerLabels);
+const jobFields = { "": "durationMs", Wait: "waitMs", Check: "checkMs" };
+const jobMetrics = runners.flatMap((os) => Object.entries(jobFields).map(([suffix, field]) => ({
+  key: os + suffix, os, field,
+})));
+const positiveId = (value) => Number.isSafeInteger(value) && value > 0;
+const batchSize = 4;
+const jobTime = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) ? time(value) : NaN;
+
+function jobMeasurements(payload, runId) {
+  const { total_count: total, jobs } = payload ?? {};
+  if (!Array.isArray(jobs) || !Number.isSafeInteger(total) || total < jobs.length) throw new Error();
+  const samples = [];
+  const seen = new Set();
+  let partial = total !== jobs.length;
+  for (const job of jobs) {
+    const { id, name, status, conclusion, labels, created_at, started_at, completed_at, runner_id, runner_name, steps } = job ?? {};
+    if (typeof name !== "string" || !/^check(?: \((?:macos|ubuntu)-[^()]+\))?$/.test(name) || conclusion === "skipped") continue;
+    const kinds = runners.filter((os) => Array.isArray(labels) && labels.some((label) =>
+      typeof label === "string" && runnerLabels[os].test(label)));
+    if (kinds.length === 0) continue;
+    if (kinds.length !== 1 || status !== "completed" || typeof conclusion !== "string" || !positiveId(id)) {
+      partial = true;
+      continue;
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const created = jobTime(created_at);
+    const started = jobTime(started_at);
+    const completed = jobTime(completed_at);
+    const executedSteps = Array.isArray(steps) ? steps.filter((step) =>
+      step?.conclusion !== "skipped" && Number.isFinite(jobTime(step?.started_at))) : [];
+    const executionEvidence = positiveId(runner_id) ||
+      (typeof runner_name === "string" && runner_name.trim() !== "") || executedSteps.length > 0;
+    const preStartCancelled = conclusion === "cancelled" && !executionEvidence &&
+      (runner_id === 0 || runner_name === "") && Array.isArray(steps);
+    const elapsed = completed - started;
+    const durationMs = executionEvidence && duration(elapsed) ? elapsed : null;
+    const wait = preStartCancelled ? completed - created : started - created;
+    const waitMs = (preStartCancelled || durationMs !== null) && duration(wait) ? wait : null;
+    const check = executedSteps.find((step) => step.name === "Run npm run check");
+    const checkStart = jobTime(check?.started_at);
+    const checkEnd = jobTime(check?.completed_at);
+    const checkMs = checkStart >= started && checkEnd <= completed && duration(checkEnd - checkStart)
+      ? checkEnd - checkStart : null;
+    if (waitMs === null || (!preStartCancelled && durationMs === null)) partial = true;
+    samples.push({ kind: kinds[0], jobId: id, runId, durationMs, waitMs, checkMs,
+      checkStatus: conclusions.get(check?.conclusion) ?? "other",
+      status: preStartCancelled ? "preStartCancelled" : conclusions.get(conclusion) ?? "other" });
+  }
+  return { samples, partial };
+}
+
+export function createJobTimingReader(fetchJobs) {
+  const cache = new Map();
+  const tokens = new Set();
+  let inFlight;
+
+  return async (fetched, { from, to }, batch) => {
+    const cohort = [...latestAttempts(fetched.runs).values()]
+      .filter((run) => run.status === "completed" && time(run.updatedAt) >= from && time(run.updatedAt) < to)
+      .sort((a, b) => time(b.updatedAt) - time(a.updatedAt));
+    const attempts = cohort.filter((run) => positiveId(run.databaseId) && positiveId(run.attempt))
+      .map(({ databaseId: id, attempt, updatedAt }) => ({ id, attempt, at: time(updatedAt), key: id + "/" + attempt }));
+    if (batch && !tokens.has(batch)) {
+      tokens.add(batch);
+      if (tokens.size > 512) tokens.delete(tokens.values().next().value);
+      if (!inFlight) {
+        const eligible = attempts.filter(({ key }) => !cache.has(key) || cache.get(key).retryAt <= Date.now());
+        eligible.sort((a, b) => Number(cache.has(a.key)) - Number(cache.has(b.key)));
+        inFlight = Promise.all(eligible.slice(0, batchSize).map(async ({ id, attempt, key }) => {
+          let entry;
+          try {
+            entry = jobMeasurements(await fetchJobs(id, attempt), id);
+          } catch {
+            entry = { retryAt: Date.now() + 30_000 };
+          }
+          cache.delete(key);
+          cache.set(key, entry);
+          if (cache.size > 5000) cache.delete(cache.keys().next().value);
+        })).finally(() => { inFlight = undefined; });
+      }
+    }
+    if (inFlight) await inFlight;
+    const coverage = {
+      total: cohort.length, fetched: 0, pending: 0, failed: cohort.length - attempts.length, partial: 0,
+      missing: { macos: 0, ubuntu: 0 },
+      source: !Array.isArray(fetched.runs) ? "unavailable" : fetched.truncatedFeeds?.runs ? "limited" : "available",
+      missingByMetric: { macosWait: 0, ubuntuWait: 0, macosCheck: 0, ubuntuCheck: 0 },
+      preStartCancelled: { macos: 0, ubuntu: 0 }, batchSize,
+    };
+    const samples = [];
+    for (const { key, at } of attempts) {
+      const entry = cache.get(key);
+      if (!entry) coverage.pending++;
+      else if (!entry.samples) coverage.failed++;
+      else {
+        coverage.fetched++;
+        if (entry.partial) coverage.partial++;
+        for (const { key: metric, os, field } of jobMetrics) {
+          if (entry.samples.some((sample) => sample.kind === os && duration(sample[field]))) continue;
+          if (metric === os) coverage.missing[os]++;
+          else coverage.missingByMetric[metric]++;
+        }
+        for (const sample of entry.samples) {
+          if (sample.status === "preStartCancelled") coverage.preStartCancelled[sample.kind]++;
+        }
+        for (const sample of entry.samples) samples.push({ ...sample, at });
+      }
+    }
+    return { samples, coverage, canLoad: coverage.pending > 0 || attempts.some(({ key }) => cache.get(key)?.retryAt != null) };
+  };
+}
+
+export function buildTimings({ samples, warnings, from, to, step, tzOffsetMs, includeDistribution = false, coverage, canLoad }) {
   const { stepMs, buckets } = buildBuckets(from, to, step, tzOffsetMs);
   const locate = bucketLocator(buckets, stepMs);
   const metrics = {};
   const recent = [];
-  for (const kind of ["test", "gate", "ci", "wait"]) {
+  const distribution = includeDistribution ? {} : null;
+  const definitions = coverage ? jobMetrics : ["test", "gate", "ci", "wait"].map((key) => ({
+    key, os: key === "wait" ? "ci" : key, field: key === "wait" ? "waitMs" : "durationMs",
+  }));
+  for (const { key: kind, os: sampleKind, field } of definitions) {
     const cells = buckets.map(() => []);
     const values = [];
     const records = [];
     let failed = 0;
+    const observations = distribution ? (distribution[kind] = []) : null;
     for (const sample of samples) {
-      if (sample.kind !== (kind === "wait" ? "ci" : kind)) continue;
+      if (sample.kind !== sampleKind) continue;
       const index = locate(sample.at);
-      const value = kind === "wait" ? sample.waitMs : sample.durationMs;
+      const value = sample[field];
       if (index < 0 || !duration(value)) continue;
+      const status = field === "checkMs" ? sample.checkStatus ?? "other" : sample.status;
+      if (observations) {
+        const { at, taskId, runId, mode, jobId } = sample;
+        observations.push({ at, bucket: index, durationMs: value, status, taskId, runId, mode, ...(jobId ? { jobId } : {}) });
+      }
       values.push(value);
       cells[index].push(value);
-      if (sample.status === "fail" || sample.status === "error") failed++;
-      if (kind !== "wait") records.push(sample);
+      if (status === "fail" || status === "error") failed++;
+      if (!coverage && kind !== "wait") records.push(sample);
     }
     const { count: n, p50, p95 } = percentiles(values);
     const stats = cells.map(percentiles);
@@ -195,5 +327,5 @@ export function buildTimings({ samples, warnings, from, to, step, tzOffsetMs }) 
     };
     recent.push(...records.sort((a, b) => b.at - a.at).slice(0, 10));
   }
-  return { stepMs, buckets, metrics, recent: recent.sort((a, b) => b.at - a.at), warnings };
+  return { stepMs, buckets, metrics, recent: recent.sort((a, b) => b.at - a.at), warnings, ...(coverage ? { coverage, canLoad } : {}), ...(distribution ? { distribution } : {}) };
 }

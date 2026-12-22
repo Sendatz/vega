@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AxisGestures, useChartViewport, viewportOption } from "./viewport.jsx";
 import echarts from "./echarts.js";
 import { useChartSync, useHover } from "./sync.jsx";
 
@@ -62,20 +63,29 @@ function scrollTooltipPosition([x, y], params, content, rect, { contentSize }) {
   ];
 }
 
-export function TimePlot({ count, height, option, title, onSet, ...props }) {
+export function TimePlot({ count, height, option, title, onSet, yValues, yUnit, stacked, ...props }) {
   const coarse = useCoarsePointer();
   const viewport = useRef(null);
   const [available, setAvailable] = useState(0);
   const [ticks, setTicks] = useState([]);
   const width = Math.min(2048, 64 + count * 14);
   const overflow = coarse && available > 0 && width > available;
-  const plotOption = useMemo(() => overflow
-    ? {
-        ...option,
-        yAxis: { ...option.yAxis, position: "right", axisLabel: { ...option.yAxis.axisLabel, color: "transparent" } },
-        tooltip: { ...option.tooltip, position: scrollTooltipPosition },
-      }
-    : option, [option, overflow]);
+  const chartViewport = useChartViewport();
+  const scaled = useMemo(() => viewportOption(option, chartViewport, yValues, yUnit), [option, chartViewport?.y, chartViewport?.fit, yValues, yUnit]);
+  const plotOption = useMemo(() => {
+    const hideLabels = (axis) => ({
+      ...axis, position: "right", axisLabel: { ...axis.axisLabel, color: "transparent" },
+      ...(stacked ? { name: "" } : {}),
+    });
+    return overflow
+      ? {
+          ...scaled,
+          yAxis: stacked ? scaled.yAxis.map(hideLabels) : hideLabels(scaled.yAxis),
+          ...(stacked ? { grid: scaled.grid.map((grid) => ({ ...grid, left: 8 })) } : {}),
+          tooltip: { ...scaled.tooltip, position: scrollTooltipPosition },
+        }
+      : scaled;
+  }, [scaled, overflow, stacked]);
 
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -92,11 +102,19 @@ export function TimePlot({ count, height, option, title, onSet, ...props }) {
   }, [overflow, available, width]);
 
   const updateScale = (chart) => {
-    const axis = chart.getModel().getComponent("yAxis", 0).axis;
-    setTicks(axis.getViewLabels().map(({ formattedLabel, tick }) => ({
-      label: formattedLabel,
-      top: chart.convertToPixel({ yAxisIndex: 0 }, tick.value),
-    })));
+    const axes = stacked ? option.yAxis : [option.yAxis];
+    setTicks(axes.flatMap(({ name }, index) => {
+      const axis = chart.getModel().getComponent("yAxis", index).axis;
+      const labels = axis.getViewLabels().map(({ formattedLabel, tick }) => ({
+        label: formattedLabel,
+        top: chart.convertToPixel({ yAxisIndex: index }, tick.value),
+      }));
+      if (stacked) labels.push({
+        label: name,
+        top: chart.getModel().getComponent("grid", index).coordinateSystem.getRect().y - 8,
+      });
+      return labels;
+    }));
   };
 
   const navigate = (event) => {
@@ -123,12 +141,13 @@ export function TimePlot({ count, height, option, title, onSet, ...props }) {
             option={plotOption}
             onSet={onSet}
             onLayout={overflow ? updateScale : undefined}
+            numeric={Boolean(yValues)}
             height={overflow ? height - 36 : height}
             width={overflow ? width : undefined}
             pixelRatioLimit={coarse ? 2 : Infinity}
           />
         </div>
-        {overflow && <div className="time-plot-scale" aria-hidden="true" style={{ color: option.yAxis.axisLabel.color }}>
+        {overflow && <div className="time-plot-scale" aria-hidden="true" style={{ color: (stacked ? option.yAxis[0] : option.yAxis).axisLabel.color }}>
           {ticks.map(({ label, top }) => <span key={top} style={{ top }}>{label}</span>)}
         </div>}
       </div>
@@ -136,14 +155,26 @@ export function TimePlot({ count, height, option, title, onSet, ...props }) {
   );
 }
 
-export default function EChart({ option, height, width, pixelRatioLimit = Infinity, label, axis, events, onSet, onLayout, className = "", children, ...rest }) {
+export default function EChart({ option, numeric, yValues, yUnit, height, width, pixelRatioLimit = Infinity, label, axis, events, onSet, onLayout, className = "", children, ...rest }) {
+  const viewport = useChartViewport();
+  const interactive = viewport && (numeric || yValues);
+  const styled = useMemo(() => viewportOption(option, viewport, yValues, yUnit), [option, viewport?.y, viewport?.fit, yValues, yUnit]);
+  const [geometry, setGeometry] = useState(null);
   const node = useRef(null);
   const [chart, setChart] = useState(null);
   const self = useRef(Symbol("chart")).current;
   const handlers = useRef(events);
   handlers.current = events;
   const layout = useRef(onLayout);
-  layout.current = onLayout;
+  layout.current = (instance) => {
+    onLayout?.(instance);
+    if (!interactive) return;
+    const rect = gridRect(instance);
+    if (rect) setGeometry({
+      grid: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      width: instance.getWidth(), right: styled.yAxis.position === "right",
+    });
+  };
   const axisRef = useRef(axis);
   axisRef.current = axis;
   const { hover } = useChartSync();
@@ -186,15 +217,16 @@ export default function EChart({ option, height, width, pixelRatioLimit = Infini
   }, [chart, width]);
 
   useLayoutEffect(() => {
-    if (!chart || !option) return;
-    chart.setOption(option, { notMerge: true });
+    if (!chart || !styled) return;
+    chart.setOption(styled, { notMerge: true });
     onSet?.(chart);
     layout.current?.(chart);
-  }, [chart, option]);
+  }, [chart, styled]);
 
   return (
-    <div className={"echart-wrap " + className} style={{ height, width }} {...rest}>
+    <div className={"echart-wrap " + className + (interactive ? " chart-gestures" : "") + (interactive && viewport.pinch ? " chart-pinch-active" : "")} style={{ height, width }} {...rest}>
       <div ref={node} className="echart" data-echart="" role="img" aria-label={label} style={{ height }} />
+      {chart && interactive && <AxisGestures chart={chart} viewport={viewport} layout={geometry} />}
       {chart && axis && <Crosshair chart={chart} axis={axis} self={self} />}
       {children}
     </div>

@@ -847,6 +847,52 @@ const retryEngines = [
   { engine: "chromium", skip: false },
   { engine: "webkit", skip: !fs.existsSync(webkit.executablePath()) && "Playwright WebKit is not installed" },
 ];
+test("changing the period keeps the scrolled task viewport stable in mobile WebKit", { skip: retryEngines[1].skip }, async (t) => {
+  const ai = titleAi("list", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    throw new Error("offline");
+  });
+  const f = await startDashboard(t, { engine: "webkit", ai });
+  const page = await open(f, "#/tasks?last=720", {
+    isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 },
+  });
+  const retry = page.locator(".title-batch-failure").getByRole("button", { name: "再試行" });
+  const toolbar = page.locator(".tasks-toolbar");
+  const scroll = () => page.evaluate(() => scrollY);
+  const tap = async (locator) => {
+    await locator.waitFor();
+    const box = await locator.boundingBox();
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  };
+  await retry.waitFor();
+  await page.waitForLoadState("networkidle");
+  const toolbarHeight = await toolbar.evaluate((node) => node.offsetHeight);
+  await page.evaluate(() => scrollTo(0, 460));
+  await page.waitForFunction(() => scrollY === 460);
+
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/v2/tasks?*", async (route) => {
+    await pending;
+    await route.continue();
+  });
+  let loading;
+  try {
+    await tap(page.locator(".time-trigger"));
+    await tap(page.locator(".time-presets").getByText("直近7日", { exact: true }));
+    await page.waitForFunction(() => location.hash.includes("last=10080"));
+    await rows(page).first().waitFor({ state: "hidden" });
+    loading = [await scroll(), await toolbar.evaluate((node) => node.offsetHeight)];
+  } finally {
+    release();
+  }
+
+  await rows(page).first().waitFor();
+  await retry.waitFor();
+  await page.waitForLoadState("networkidle");
+  assert.deepEqual([...loading, await scroll()], [460, toolbarHeight, 460], "scroll during loading, toolbar height during loading, and scroll after translation failure");
+});
+
 for (const { engine, skip } of retryEngines) {
   test("repeated taps on the title retry never reach another action or send twice (" + engine + ")", { skip }, async (t) => {
     const failing = "Fix pipeline 3";

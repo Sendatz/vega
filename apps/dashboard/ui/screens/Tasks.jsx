@@ -1,3 +1,4 @@
+import { useLoadingHeight } from "../use-loading-height.js";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Check, CircleCheck, CircleX, Clock3, Download, Languages, Link2, ListFilter, Search, X } from "lucide-react";
 import { useApp } from "../app-context.jsx";
@@ -563,6 +564,7 @@ export default function Tasks({ overview }) {
   const filters = restoreReviewList ? { ...locationFilters, target: "attempts" } : locationFilters;
   const attempts = filters.target === "attempts";
   const list = useAllTasks(filters.target);
+  const size = useLoadingHeight(list.status === "loading");
   const definitions = attempts ? reviewColumns : taskColumns;
   const [narrow, setNarrow] = useState(() => matchMedia(narrowTaskColumnsQuery).matches);
   useEffect(() => {
@@ -646,7 +648,7 @@ export default function Tasks({ overview }) {
   const showTitleTranslation = app.japanese && config?.titleTranslation?.mode === "list";
   const searchText = useMemo(() => {
     const map = {};
-    for (const row of overview.data?.explore.rows ?? []) {
+    for (const row of overview.current?.explore.rows ?? []) {
       const source = (app.japanese && row.descriptionJa) || row.description;
       map[row.id] = { text: excerpt(source) };
     }
@@ -657,11 +659,11 @@ export default function Tasks({ overview }) {
       };
     }
     return map;
-  }, [overview.data, app.japanese, base, showTitleTranslation, titleRoute, translationTick]);
+  }, [overview.current, app.japanese, base, showTitleTranslation, titleRoute, translationTick]);
 
   const associatedTasks = useMemo(
-    () => new Map((overview.data?.explore.rows ?? []).map((row) => [row.id, row])),
-    [overview.data],
+    () => new Map((overview.current?.explore.rows ?? []).map((row) => [row.id, row])),
+    [overview.current],
   );
   const { rows, unsearched } = useMemo(() => {
     const sorted = (items) => sortRows(items, sortColumn, sort.endsWith(":asc") ? "asc" : "desc");
@@ -782,7 +784,7 @@ export default function Tasks({ overview }) {
     coverage.current?.focus();
   };
   return (
-    <div className="screen tasks-screen">
+    <div {...size} className="screen tasks-screen">
       <h1 className="sr-only">タスク</h1>
       <div className="tasks-toolbar">
         <label className="search">
