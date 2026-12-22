@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 77,
-    "maxTotalLegacyCases": 430,
-    "maxTotalLegacySourceBytes": 691272
+    "maxTotalLegacyCases": 389,
+    "maxTotalLegacySourceBytes": 664453
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -50,37 +50,37 @@
     },
     "src/ci-approval-consumer.test.ts": {
       "limits": {
-        "cases": 41,
-        "sourceBytes": 50988,
-        "networkAttempts": 862,
-        "fsOps": 3072,
+        "cases": 12,
+        "sourceBytes": 36427,
+        "networkAttempts": 150,
+        "fsOps": 2048,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 11,
-        "realTimerRequests": 661,
+        "spawnAttempts": 8,
+        "realTimerRequests": 120,
         "requestedDelayMs": 1154512
       }
     },
     "src/ci-approval-producer.test.ts": {
       "limits": {
-        "cases": 10,
-        "sourceBytes": 17811,
-        "networkAttempts": 326,
+        "cases": 1,
+        "sourceBytes": 9842,
+        "networkAttempts": 4,
         "fsOps": 2048,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 6,
-        "realTimerRequests": 233,
+        "spawnAttempts": 2,
+        "realTimerRequests": 4,
         "requestedDelayMs": 437000
       }
     },
     "src/ci-approval-required-workflow.test.ts": {
       "limits": {
-        "cases": 9,
-        "sourceBytes": 7333,
-        "networkAttempts": 216,
+        "cases": 7,
+        "sourceBytes": 4129,
+        "networkAttempts": 140,
         "fsOps": 2048,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 33,
-        "realTimerRequests": 181,
+        "spawnAttempts": 26,
+        "realTimerRequests": 90,
         "requestedDelayMs": 336200
       }
     },
@@ -163,12 +163,12 @@
     },
     "src/cli-mission-schedule.test.ts": {
       "limits": {
-        "cases": 10,
-        "sourceBytes": 9494,
-        "fsOps": 26624,
+        "cases": 9,
+        "sourceBytes": 8506,
+        "fsOps": 23500,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 16,
-        "realTimerRequests": 12,
+        "spawnAttempts": 12,
+        "realTimerRequests": 10,
         "requestedDelayMs": 500
       }
     },
@@ -371,11 +371,11 @@
     "src/runners/autonomous-loop.test.ts": {
       "limits": {
         "cases": 10,
-        "sourceBytes": 19023,
-        "fsOps": 15360,
+        "sourceBytes": 18926,
+        "fsOps": 13500,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 10,
-        "realTimerRequests": 140,
+        "spawnAttempts": 8,
+        "realTimerRequests": 80,
         "requestedDelayMs": 7500
       }
     },

@@ -66,7 +66,7 @@ function requireRecord(value, label) {
   return value;
 }
 
-async function fetchResponse(url, token, deadline) {
+async function fetchResponse(url, token, deadline, fetchImpl) {
   const headers = {
     accept: 'application/vnd.github+json',
     'x-github-api-version': '2022-11-28',
@@ -75,7 +75,9 @@ async function fetchResponse(url, token, deadline) {
   const budget = remainingMilliseconds(deadline, 'GitHub API request');
   let response;
   try {
-    response = await fetch(url, { headers, signal: AbortSignal.timeout(budget) });
+    response = fetchImpl !== undefined
+      ? await fetchImpl(url, { headers })
+      : await fetch(url, { headers, signal: AbortSignal.timeout(budget) });
   } catch (error) {
     throw new PendingEvidence(`GitHub API request did not complete: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -89,8 +91,8 @@ async function fetchResponse(url, token, deadline) {
   return response;
 }
 
-async function fetchJson(url, token, deadline) {
-  const response = await fetchResponse(url, token, deadline);
+async function fetchJson(url, token, deadline, fetchImpl) {
+  const response = await fetchResponse(url, token, deadline, fetchImpl);
   try {
     return await response.json();
   } catch (error) {
@@ -98,8 +100,8 @@ async function fetchJson(url, token, deadline) {
   }
 }
 
-async function fetchArchive(url, token, deadline) {
-  const response = await fetchResponse(url, token, deadline);
+async function fetchArchive(url, token, deadline, fetchImpl) {
+  const response = await fetchResponse(url, token, deadline, fetchImpl);
   const bytes = Buffer.from(await response.arrayBuffer());
   if (bytes.length > maximumArtifactBytes) throw new RejectedEvidence('approval artifact archive exceeds the size limit');
   return bytes;
@@ -225,7 +227,7 @@ async function selectRunArtifact(context, intended, run, prefix, deadline) {
   let fallback;
   for (let page = 1; ; page += 1) {
     const url = `${context.apiUrl}/repos/${context.owner}/${context.repo}/actions/runs/${run.id}/artifacts?per_page=100&page=${page}`;
-    const value = await fetchJson(url, context.token, deadline);
+    const value = await fetchJson(url, context.token, deadline, context.fetchImpl);
     if (!isRecord(value) || !Array.isArray(value.artifacts)) throw new RejectedEvidence('workflow artifact list response was malformed');
     const named = value.artifacts.filter((artifact) => isRecord(artifact) && typeof artifact.name === 'string');
     const exact = named.find((artifact) => artifact.name === expectedName);
@@ -361,7 +363,7 @@ async function evaluateArtifact(context, intended, run, artifact, deadline) {
     throw new RejectedEvidence('workflow artifact id is missing or malformed');
   }
   const url = `${context.apiUrl}/repos/${context.owner}/${context.repo}/actions/artifacts/${artifact.id}/zip`;
-  const archive = await fetchArchive(url, context.token, deadline);
+  const archive = await fetchArchive(url, context.token, deadline, context.fetchImpl);
   const entry = extractSingleZipFile(archive);
   let parsed;
   try {
@@ -378,7 +380,7 @@ async function scanOnce(context, intended, deadline) {
     const workflow = encodeURIComponent('ci-approval.yml');
     const query = `event=pull_request_target&status=completed&per_page=100&page=${page}`;
     const url = `${context.apiUrl}/repos/${context.owner}/${context.repo}/actions/workflows/${workflow}/runs?${query}`;
-    const value = await fetchJson(url, context.token, deadline);
+    const value = await fetchJson(url, context.token, deadline, context.fetchImpl);
     if (!isRecord(value) || !Array.isArray(value.workflow_runs)) throw new RejectedEvidence('workflow run list response was malformed');
     for (const run of value.workflow_runs) {
       if (!usableRun(run)) continue;
@@ -407,7 +409,7 @@ function writeOutput(path, result) {
   appendFileSync(path, `digest=${result.digest}\ndecision=${result.decision}\n`);
 }
 
-async function main(argv = process.argv.slice(2), env = process.env, writeOut = (s) => process.stdout.write(s)) {
+async function main(argv = process.argv.slice(2), env = process.env, writeOut = (s) => process.stdout.write(s), fetchImpl = undefined) {
   const args = parseArgs(argv);
   const prNumber = integer(args['pr-number'], '--pr-number', 0);
   const headSha = requireSha(args['head-sha'], 'pull request head SHA', 40);
@@ -422,6 +424,7 @@ async function main(argv = process.argv.slice(2), env = process.env, writeOut = 
     owner,
     repo,
     token: env.GITHUB_TOKEN ?? env.GH_TOKEN,
+    fetchImpl,
   };
   const actualInputs = executableConfigInputs(args.root);
   const intended = { repository, prNumber, headSha, mergeSha, actualInputs };
@@ -446,11 +449,11 @@ async function main(argv = process.argv.slice(2), env = process.env, writeOut = 
   throw new Error(`independent executable-config approval is absent or still unavailable after bounded waiting: ${lastReason}`);
 }
 
-export async function runCiApprovalConsumer({ argv, env }) {
+export async function runCiApprovalConsumer({ argv, env, fetchImpl }) {
   let stdout = '';
   let stderr = '';
   try {
-    await main(argv, env, (s) => { stdout += s; });
+    await main(argv, env, (s) => { stdout += s; }, fetchImpl);
     return { status: 0, stdout, stderr };
   } catch (error) {
     stderr += `ci-approval-consumer fail: ${error instanceof Error ? error.message : String(error)}\n`;
