@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { build } from "esbuild";
 import { causeRows, interventionView, isCohort, modelRows, regressionView } from "./ui/screens/economics-view.js";
-import { sections } from "./ui/url-state.js";
+import { readFilters, sections, taskViewPatch } from "./ui/url-state.js";
 
 const params = new URLSearchParams("last=4320&section=economics");
 const figures = (patch) => ({
@@ -72,9 +73,27 @@ test("regression windows separate unmeasured, immature and measured cohorts", ()
   assert.equal(measured.items[0].href, "#/analytics?last=4320&section=economics&task=task-3");
 });
 
-test("causes link to their tasks and to a task search", () => {
-  const [row] = causeRows([{ causeId: "money.rounding", count: 3, interventions: 0, regressions: 1, trailCount: 2, taskIds: ["task-1"] }], params);
+test("model rows show failed cost only when it is known", () => {
+  const failed = (patch, cohort) => modelRows([model(patch)], cohort, params)[0].failed;
+  assert.equal(failed({ failedUsd: 1.25 }, "all"), "$1.25");
+  assert.equal(failed({ failedUsd: null }, "all"), "未計測");
+  assert.equal(failed({ failedUsd: 1, completeCostCoverage: false }, "all"), "未計測");
+  assert.equal(failed({ failedUsd: 1 }, "bug"), "—");
+  const change = (patch) => failed({ cohorts: { change: figures(patch) } }, "change");
+  assert.deepEqual([change({ failedRetries: 0 }), change({ completeCostCoverage: false })], ["$0.00", "未計測"]);
+});
+
+test("causes link to their tasks and to exactly those task rows", async () => {
+  const [row] = causeRows([{ causeId: "money.rounding", count: 3, interventions: 0, regressions: 1, trailCount: 2, taskIds: ["task-1", "task-2"] }], params);
   assert.equal(row.breakdown, "介入 0 / 回帰 1 / 履歴 2");
-  assert.equal(row.searchHref, "#/tasks?last=4320&q=money.rounding");
+  assert.equal(row.searchHref, "#/tasks?last=4320&ids=task-1%2Ctask-2");
+  assert.equal(causeRows([{ causeId: "ci/flaky-timeout", taskIds: [] }], params)[0].searchHref, null);
+  const filters = readFilters(new URLSearchParams(row.searchHref.split("?")[1]));
+  const noBoot = { name: "no-boot", setup: (b) => b.onLoad({ filter: /app-context\.jsx$/ }, () => ({ contents: "export * from \"./url-state.js\"; export const useApp = null;", resolveDir: import.meta.dirname + "/ui" })) };
+  const bundle = await build({ entryPoints: ["ui/screens/Tasks.jsx"], absWorkingDir: import.meta.dirname, bundle: true, write: false, format: "esm", jsx: "automatic", loader: { ".css": "empty" }, logLevel: "silent", plugins: [noBoot] });
+  const { filterRows } = await import("data:text/javascript," + encodeURIComponent(bundle.outputFiles[0].text));
+  const rows = ["task-1", "task-2", "task-10"].map((id) => ({ id }));
+  assert.deepEqual(filterRows(rows, filters, 60).map(({ id }) => id), ["task-1", "task-2"]);
+  assert.deepEqual([taskViewPatch("all", params).ids, taskViewPatch("stale", params).ids], [null, null]);
   assert.equal(row.tasks[0].href, "#/analytics?last=4320&section=economics&task=task-1");
 });

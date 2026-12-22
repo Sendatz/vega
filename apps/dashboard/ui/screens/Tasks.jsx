@@ -62,6 +62,7 @@ export function filterRows(rows, filters, staleMinutes, extra = {}) {
   return rows.filter((row) => {
     if (!matchesView(row, filters.view, staleMinutes) || !matchesView(row, filters.attention, staleMinutes)) return false;
     if (filters.failed && !(row.failures > 0)) return false;
+    if (filters.ids?.length && !filters.ids.includes(row.id)) return false;
     for (const key of facetKeys) {
       const selected = filters.facets[key];
       if (selected?.length && !facetValue(row, key).some((v) => selected.includes(v))) return false;
@@ -165,6 +166,7 @@ function ActiveFilters({ filters, attempts }) {
   if (!attempts && filters.failed) chips.push(["failed", "差し戻しあり", { failed: null }]);
   if (attempts && filters.first) chips.push(["first", "初回試行のみ", { first: null }]);
   if (attempts && filters.passed) chips.push(["passed", filters.passed === "true" ? "合格のみ" : "不合格のみ", { passed: null }]);
+  if (filters.ids.length) chips.push(["ids", "対象タスク " + filters.ids.length + " 件", { ids: null }]);
   if (filters.q) chips.push(["q", "検索: " + filters.q, { q: null }]);
   if (!chips.length) return null;
   return (
@@ -176,7 +178,7 @@ function ActiveFilters({ filters, attempts }) {
           <button type="button" aria-label={label + " を外す"} onClick={() => navigate({ ...patch, task: null })}><X size={14} aria-hidden="true" /></button>
         </span>
       ))}
-      <button type="button" className="link clear" onClick={() => navigate({ ...Object.fromEntries(facetKeys.map((k) => ["f." + k, null])), q: null, failed: null, view: null, attention: null, passed: null, first: null, task: null })}>条件をクリア</button>
+      <button type="button" className="link clear" onClick={() => navigate({ ...Object.fromEntries(facetKeys.map((k) => ["f." + k, null])), q: null, ids: null, failed: null, view: null, attention: null, passed: null, first: null, task: null })}>条件をクリア</button>
     </div>
   );
 }
@@ -642,8 +644,8 @@ export default function Tasks({ overview }) {
   }, []);
 
   const base = useMemo(() => attempts ? list.items : list.items.filter(
-    (row) => row.stage !== "merged" || row.inWindow !== false,
-  ), [attempts, list.items]);
+    (row) => row.stage !== "merged" || row.inWindow !== false || filters.ids.includes(row.id),
+  ), [attempts, list.items, filters.ids.join()]);
   const titleRoute = config?.titleTranslation?.list;
   const showTitleTranslation = app.japanese && config?.titleTranslation?.mode === "list";
   const searchText = useMemo(() => {
@@ -672,6 +674,7 @@ export default function Tasks({ overview }) {
       const matched = (filters.first ? firstAttempts(base) : base).map((row) => ({ ...row, task: associatedTasks.get(row.id) })).filter(
         (r) =>
           (filters.passed === "" || String(r.passed) === filters.passed) &&
+          (!filters.ids.length || filters.ids.includes(r.id)) &&
           (!filters.facets.model?.length || filters.facets.model.includes(r.model ?? "unknown")) &&
           (!needle || [r.id, r.jobId, r.task?.title, r.task?.titleJa].join(" ").toLowerCase().includes(needle)),
       );
@@ -685,7 +688,7 @@ export default function Tasks({ overview }) {
       rows: matched,
       unsearched: sorted(candidates.filter((row) => !found.has(row) && sourceTitle(row) && searchText[row.id]?.translatedTitle === undefined)),
     };
-  }, [base, filters.target, filters.view, filters.attention, filters.q, filters.failed, filters.passed, filters.first, JSON.stringify(filters.facets), staleMinutes, sort, sortColumn, searchText, showTitleTranslation, associatedTasks]);
+  }, [base, filters.target, filters.view, filters.attention, filters.q, filters.failed, filters.passed, filters.first, filters.ids.join(), JSON.stringify(filters.facets), staleMinutes, sort, sortColumn, searchText, showTitleTranslation, associatedTasks]);
 
   const candidates = useMemo(() => attempts ? [] : filterRows(base, {
     ...filters, view: "all", attention: null, facets: { ...filters.facets, stage: undefined },
@@ -768,7 +771,7 @@ export default function Tasks({ overview }) {
   }
   const resultTotal = attempts ? list.total : base.length;
   const filterCount = (attempts ? ["model"] : facetKeys).reduce((n, k) => n + (filters.facets[k]?.length ?? 0), 0) + (!attempts && filters.failed ? 1 : 0) + (attempts && filters.first ? 1 : 0);
-  const resetKey = JSON.stringify([filters.target, filters.view, filters.attention, filters.q, filters.failed, filters.passed, filters.first, filters.facets, sort, pageSize]);
+  const resetKey = JSON.stringify([filters.target, filters.view, filters.attention, filters.q, filters.failed, filters.passed, filters.first, filters.ids, filters.facets, sort, pageSize]);
   const [shown, setShown] = useState(pageSize);
   useEffect(() => setShown(pageSize), [resetKey, pageSize]);
   const visibleRows = rows.slice(0, shown);

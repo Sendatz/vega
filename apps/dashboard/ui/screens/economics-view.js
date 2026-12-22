@@ -25,6 +25,8 @@ export function modelRows(models, cohort, params) {
       failedRetries: figures.failedRetries,
       costed: figures.costedAttempts + " / " + figures.attempts,
       total: covered && figures.totalUsd != null ? usd(figures.totalUsd) : "未計測",
+      failed: !covered ? "未計測" : cohort !== "all" ? (figures.failedRetries === 0 ? usd(0) : "—")
+        : figures.failedUsd != null ? usd(figures.failedUsd) : "未計測",
       perSuccess: !covered ? "未計測" : figures.costPerSuccessUsd != null ? usd(figures.costPerSuccessUsd) : "—",
     }];
   });
@@ -79,7 +81,7 @@ export function causeRows(causes, params) {
     causeId: cause.causeId,
     count: cause.count,
     breakdown: "介入 " + cause.interventions + " / 回帰 " + cause.regressions + " / 履歴 " + cause.trailCount,
-    searchHref: screenHref("tasks", { q: cause.causeId }, params),
+    searchHref: cause.taskIds?.length ? screenHref("tasks", { ids: cause.taskIds.join(",") }, params) : null,
     tasks: (cause.taskIds ?? []).map((id) => ({ id, href: taskHref(id, params) })),
   }));
 }

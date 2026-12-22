@@ -15,6 +15,7 @@ const modelColumns = [
   { key: "failedRetries", label: "失敗リトライ", num: true },
   { key: "costed", label: "原価計測", num: true },
   { key: "total", label: "総原価", num: true },
+  { key: "failed", label: "失敗原価", num: true },
   { key: "perSuccess", label: "成功単価（失敗分込）", num: true },
 ];
 
@@ -49,6 +50,7 @@ function Models({ models, pending, params }) {
                   <td className="num">{row.failedRetries}</td>
                   <td className="num">{row.costed}</td>
                   <td className="num">{row.total}</td>
+                  <td className="num">{row.failed}</td>
                   <td className="num"><strong>{row.perSuccess}</strong></td>
                 </tr>
               ))}
@@ -139,7 +141,7 @@ function Causes({ causes, pending, params }) {
         <ul className="economics-list" aria-label="再発原因 ID">
           {rows.map((row) => (
             <li key={row.causeId}>
-              <a className="link" href={row.searchHref}>{row.causeId}</a>
+              <TaskLink href={row.searchHref}>{row.causeId}</TaskLink>
               <strong>{row.count} 回</strong>
               <span className="secondary">{row.breakdown}</span>
               <span className="economics-tasks">{row.tasks.map((task) => <TaskLink key={task.id} href={task.href}>{task.id}</TaskLink>)}</span>
