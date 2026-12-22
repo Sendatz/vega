@@ -58,6 +58,26 @@ test("a missing charge or cost leaves totals unknown instead of zero", () => {
   );
 });
 
+test("a recorded cost is added to spend outside implementation and never to implementation spend", () => {
+  const verification = execution("task-1", 1, { kind: "measured", usd: 0.1 }, "verification");
+  const implementation = execution("task-1", 1, { kind: "measured", usd: 1.5 });
+  const charged = (extra, ...executions) =>
+    coverage(build({ samples: [sample("task-1", 1, true, extra)], executions }).models);
+  assert.deepEqual(charged({ costUsd: 2 }, verification), { m: [1, true, 2.1, 2.1] });
+  assert.deepEqual(charged({ costUsd: 2 }, implementation, verification), { m: [1, true, 1.6, 1.6] });
+});
+
+test("spend outside implementation without a recorded cost leaves totals unknown", () => {
+  for (const phase of ["verification", "review", "ci"]) {
+    const { models } = build({
+      samples: [sample("task-1", 1, true)],
+      executions: [execution("task-1", 1, { kind: "measured", usd: 0.1 }, phase)],
+    });
+    assert.deepEqual(coverage(models), { m: [1, false, null, null] });
+    assert.equal(models[0].costedAttempts, 0);
+  }
+});
+
 test("an execution-only retry is charged as a failed attempt of the successful outcome", () => {
   const [model] = build({
     samples: [sample("task-1", 2, true, { costUsd: 1 })],
@@ -135,7 +155,7 @@ test("a sibling verdict names the implementer before the task record or a verifi
     samples: [sample("task-2", 2, true, { model: "m-c", costUsd: 1 })],
     executions: [phased("task-2", "verification", 5, observed("m-verifier"))],
   });
-  assert.deepEqual(coverage(models), { "m-c": [2, true, 6, 6] });
+  assert.deepEqual(coverage(models), { "m-c": [2, false, null, null] });
 });
 
 test("a verdict without a model resolves its implementer like an execution-only attempt", () => {
@@ -166,7 +186,7 @@ test("spend split between candidate models leaves each candidate's totals unknow
   assert.deepEqual(candidates(["implementation", "implementation"], "m-3"), unknown);
   assert.deepEqual(candidates(["review", "verification"], undefined), {
     "m-1": [1, true, 1, 1], "m-2": [1, true, 1, 1], "m-3": [1, true, 1, 1],
-    "モデル未記録": [1, true, 20, null],
+    "モデル未記録": [1, false, null, null],
   });
 });
 

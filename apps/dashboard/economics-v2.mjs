@@ -26,11 +26,16 @@ function taskLinks(records) {
   };
 }
 
+const chargeUsd = ({ charge }) =>
+  charge?.kind === "measured" || charge?.kind === "estimated" ? usd(charge.usd) : null;
+
 function attemptCost(sample, executions) {
-  if (!executions) return usd(sample.costUsd);
-  const amounts = executions.map(({ charge }) =>
-    charge?.kind === "measured" || charge?.kind === "estimated" ? usd(charge.usd) : null);
-  return amounts.includes(null) ? null : sum(amounts);
+  const recorded = usd(sample?.costUsd);
+  if (!executions?.length) return recorded;
+  const amounts = executions.map(chargeUsd);
+  if (amounts.includes(null)) return null;
+  if (executions.some((row) => row.phase === "implementation")) return sum(amounts);
+  return recorded === null ? null : recorded + sum(amounts);
 }
 
 function totals(attempts, unplacedSpend) {
