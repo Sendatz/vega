@@ -254,8 +254,6 @@ test('cleans up a wide parallel dispatch after its gates finish together', { tim
   const gateJobIds: string[] = [];
   let release: (() => void) | undefined;
   const allGates = new Promise<void>((resolve) => { release = resolve; });
-  const fallback = setTimeout(() => release?.(), 1000);
-  t.after(() => clearTimeout(fallback));
   const report = await dispatchAgentJobs({
     repoRoot, cacheRoot, routing, jobs, parallel: true,
     executor: async () => ({ exitCode: 0, stdout: '', stderr: '' }),

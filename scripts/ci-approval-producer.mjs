@@ -98,13 +98,15 @@ function apiBaseUrl(value) {
   return (value ?? 'https://api.github.com').replace(/\/+$/, '');
 }
 
-async function fetchJson(url, token) {
+async function fetchJson(url, token, fetchImpl) {
   const headers = {
     accept: 'application/vnd.github+json',
     'x-github-api-version': '2022-11-28',
   };
   if (token !== undefined && token.trim() !== '') headers.authorization = `Bearer ${token}`;
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+  const response = fetchImpl !== undefined
+    ? await fetchImpl(url, { headers })
+    : await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 1000);
     const error = new Error(`GitHub API request failed with HTTP ${response.status}: ${detail}`);
@@ -114,9 +116,9 @@ async function fetchJson(url, token) {
   return response.json();
 }
 
-async function readMergeRef({ apiUrl, token, owner, repo, number }) {
+async function readMergeRef({ apiUrl, token, owner, repo, number, fetchImpl }) {
   const url = `${apiUrl}/repos/${owner}/${repo}/git/matching-refs/pull/${number}/merge`;
-  const value = await fetchJson(url, token);
+  const value = await fetchJson(url, token, fetchImpl);
   const entries = Array.isArray(value) ? value : isRecord(value) ? [value] : [];
   const match = entries.find((entry) => isRecord(entry) && entry.ref === `refs/pull/${number}/merge`);
   if (!isRecord(match) || !isRecord(match.object) || match.object.type !== 'commit' || !isCommitSha(match.object.sha)) {
@@ -125,8 +127,8 @@ async function readMergeRef({ apiUrl, token, owner, repo, number }) {
   return match.object.sha;
 }
 
-async function readCommit({ apiUrl, token, owner, repo, mergeSha }) {
-  const value = await fetchJson(`${apiUrl}/repos/${owner}/${repo}/commits/${mergeSha}`, token);
+async function readCommit({ apiUrl, token, owner, repo, mergeSha, fetchImpl }) {
+  const value = await fetchJson(`${apiUrl}/repos/${owner}/${repo}/commits/${mergeSha}`, token, fetchImpl);
   if (!isRecord(value) || value.sha !== mergeSha || !Array.isArray(value.parents)) return { mergeSha, parents: [] };
   return {
     mergeSha,
@@ -138,11 +140,11 @@ function encodedContentPath(path) {
   return path.split('/').map(encodeURIComponent).join('/');
 }
 
-async function readContentInput({ apiUrl, token, owner, repo, mergeSha, path }) {
+async function readContentInput({ apiUrl, token, owner, repo, mergeSha, path, fetchImpl }) {
   const url = `${apiUrl}/repos/${owner}/${repo}/contents/${encodedContentPath(path)}?ref=${mergeSha}`;
   let value;
   try {
-    value = await fetchJson(url, token);
+    value = await fetchJson(url, token, fetchImpl);
   } catch (error) {
     if (error instanceof Error && 'status' in error && error.status === 404) return { path, state: 'absent' };
     throw error;
@@ -169,7 +171,7 @@ function writeGitHubOutput(path, values) {
   appendFileSync(path, Object.entries(values).map(([key, value]) => `${key}=${value}\n`).join(''));
 }
 
-async function main(argv = process.argv.slice(2), env = process.env, writeOut = (s) => process.stdout.write(s)) {
+async function main(argv = process.argv.slice(2), env = process.env, writeOut = (s) => process.stdout.write(s), fetchImpl = undefined) {
   const args = parseArgs(argv);
   if (env.GITHUB_EVENT_NAME !== 'pull_request_target') throw new Error('ci-approval-producer must run only on pull_request_target');
   const workflowRef = requiredString(env.GITHUB_WORKFLOW_REF, 'GITHUB_WORKFLOW_REF');
@@ -183,7 +185,7 @@ async function main(argv = process.argv.slice(2), env = process.env, writeOut = 
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
   const [owner, repo] = [repository.owner, repository.repo];
 
-  const mergeSha = await readMergeRef({ apiUrl, token, owner, repo, number: event.number });
+  const mergeSha = await readMergeRef({ apiUrl, token, owner, repo, number: event.number, fetchImpl });
   let revisionBinding = { ok: false, reason: 'merge-ref-missing' };
   let merge;
   let executable = {
@@ -193,13 +195,13 @@ async function main(argv = process.argv.slice(2), env = process.env, writeOut = 
     unsupported: [],
   };
   if (mergeSha !== undefined) {
-    merge = await readCommit({ apiUrl, token, owner, repo, mergeSha });
+    merge = await readCommit({ apiUrl, token, owner, repo, mergeSha, fetchImpl });
     const [testedBaseSha, testedHeadSha] = merge.parents;
     revisionBinding = merge.parents.length === 2 && testedHeadSha === event.headSha
       ? { ok: true, testedBaseSha, testedHeadSha }
       : { ok: false, reason: 'revision-binding-mismatch', testedBaseSha, testedHeadSha };
     const readInputs = await Promise.all(executableInputNames.map((path) => readContentInput({
-      apiUrl, token, owner, repo, mergeSha, path,
+      apiUrl, token, owner, repo, mergeSha, path, fetchImpl,
     })));
     const files = readInputs.filter((input) => input.state === 'file');
     const overlay = files.find((input) => input.path === '.svega.json');
@@ -279,11 +281,11 @@ async function main(argv = process.argv.slice(2), env = process.env, writeOut = 
   writeOut(`ci-approval-producer decision=${outcome.decision} reason=${outcome.reason} artifact=${artifactName}\n`);
 }
 
-export async function runCiApprovalProducer({ argv, env }) {
+export async function runCiApprovalProducer({ argv, env, fetchImpl }) {
   let stdout = '';
   let stderr = '';
   try {
-    await main(argv, env, (s) => { stdout += s; });
+    await main(argv, env, (s) => { stdout += s; }, fetchImpl);
     return { status: 0, stdout, stderr };
   } catch (error) {
     stderr += `ci-approval-producer fail: ${error instanceof Error ? error.message : String(error)}\n`;

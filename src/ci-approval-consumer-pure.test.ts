@@ -1,0 +1,849 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
+import { ensureDir, resolveCacheRoot } from './core/cache.js';
+
+type ApiFetch = (url: string, init?: { readonly headers?: Readonly<Record<string, string>> }) => Promise<Response>;
+
+interface ScriptRunResult {
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+type ScriptRunner = (input: {
+  readonly argv: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
+  readonly fetchImpl?: ApiFetch;
+}) => Promise<ScriptRunResult>;
+
+let cachedConsumerRunner: Promise<ScriptRunner> | undefined;
+let cachedProducerRunner: Promise<ScriptRunner> | undefined;
+
+function loadConsumerRunner(): Promise<ScriptRunner> {
+  cachedConsumerRunner ??= import(pathToFileURL(consumerScript).href).then((m: unknown) => {
+    const fn = isRecord(m) ? m.runCiApprovalConsumer : undefined;
+    if (typeof fn !== 'function') throw new Error('runCiApprovalConsumer export missing');
+    return fn as ScriptRunner;
+  });
+  return cachedConsumerRunner;
+}
+
+function loadProducerRunner(): Promise<ScriptRunner> {
+  cachedProducerRunner ??= import(pathToFileURL(producerScript).href).then((m: unknown) => {
+    const fn = isRecord(m) ? m.runCiApprovalProducer : undefined;
+    if (typeof fn !== 'function') throw new Error('runCiApprovalProducer export missing');
+    return fn as ScriptRunner;
+  });
+  return cachedProducerRunner;
+}
+
+const cacheRoot = resolveCacheRoot();
+await ensureDir(cacheRoot);
+const project = fileURLToPath(new URL('..', import.meta.url));
+const consumerScript = join(project, 'scripts', 'ci-approval-consumer.mjs');
+const producerScript = join(project, 'scripts', 'ci-approval-producer.mjs');
+const approvalSchema = 'svega/executable-config-approval/v1';
+const approvalVariable = 'SVEGA_APPROVED_CONFIG_SHA256';
+const approvalWorkflowPath = '.github/workflows/ci-approval.yml';
+const prNumber = 42;
+const headSha = '2'.repeat(40);
+const mergeSha = '3'.repeat(40);
+const testedBaseSha = '5'.repeat(40);
+const overlayText = '{}\n';
+const cruiserText = 'module.exports = { forbidden: [] };\n';
+
+function sha256Text(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function canonicalDigest(value: unknown): string {
+  return sha256Text(canonicalJson(value));
+}
+
+const overlaySha256 = sha256Text(overlayText);
+const cruiserSha256 = sha256Text(cruiserText);
+const digest = canonicalDigest([overlayText, [['.dependency-cruiser.cjs', cruiserSha256]]]);
+const emptyConfigDigest = sha256Text('');
+const defaultCandidateFiles: ReadonlyMap<string, string> = new Map([
+  ['.svega.json', overlayText],
+  ['.dependency-cruiser.cjs', cruiserText],
+]);
+const runId = 123456;
+const runAttempt = 2;
+const artifactId = 987;
+const artifactName = `svega-executable-config-approval-pr-${prNumber}-head-${headSha}-run-${runId}-attempt-${runAttempt}`;
+
+function crc32(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    let value = (crc ^ byte) & 0xff;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) === 1 ? (0xedb88320 ^ (value >>> 1)) >>> 0 : value >>> 1;
+    }
+    crc = (crc >>> 8) ^ value;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function zipSingleFile(name: string, text: string): Buffer {
+  const nameBytes = Buffer.from(name, 'utf8');
+  const content = Buffer.from(text, 'utf8');
+  const compressed = deflateRawSync(content);
+  const crc = crc32(content);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(0, 6);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt16LE(0, 10);
+  local.writeUInt16LE(0, 12);
+  local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(content.length, 22);
+  local.writeUInt16LE(nameBytes.length, 26);
+  local.writeUInt16LE(0, 28);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(0, 8);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt16LE(0, 12);
+  central.writeUInt16LE(0, 14);
+  central.writeUInt32LE(crc, 16);
+  central.writeUInt32LE(compressed.length, 20);
+  central.writeUInt32LE(content.length, 24);
+  central.writeUInt16LE(nameBytes.length, 28);
+  central.writeUInt16LE(0, 30);
+  central.writeUInt16LE(0, 32);
+  central.writeUInt16LE(0, 34);
+  central.writeUInt16LE(0, 36);
+  central.writeUInt32LE(0, 38);
+  central.writeUInt32LE(0, 42);
+  const localEnd = local.length + nameBytes.length + compressed.length;
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + nameBytes.length, 12);
+  end.writeUInt32LE(localEnd, 16);
+  end.writeUInt16LE(0, 20);
+  return Buffer.concat([local, nameBytes, compressed, central, nameBytes, end]);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+interface RecordOptions {
+  readonly schema?: string;
+  readonly decision?: string;
+  readonly reason?: string;
+  readonly repositoryFullName?: string;
+  readonly pullRequestNumber?: number;
+  readonly headSha?: string;
+  readonly mergeSha?: string;
+  readonly configHash?: string;
+  readonly hasExecutableConfig?: boolean;
+  readonly workflowPath?: string;
+  readonly eventName?: string;
+  readonly producerRunId?: string;
+  readonly producerRunAttempt?: string;
+  readonly producerArtifactName?: string;
+}
+
+function approvalRecord(options: RecordOptions = {}): Record<string, unknown> {
+  const recordHeadSha = options.headSha ?? headSha;
+  const recordRunId = options.producerRunId ?? String(runId);
+  const recordRunAttempt = options.producerRunAttempt ?? String(runAttempt);
+  const hasExecutableConfig = options.hasExecutableConfig ?? true;
+  const configHash = options.configHash ?? (hasExecutableConfig ? digest : emptyConfigDigest);
+  return {
+    schema: options.schema ?? approvalSchema,
+    repository: { fullName: options.repositoryFullName ?? 'upstream/vega', id: 111 },
+    pullRequest: {
+      number: options.pullRequestNumber ?? prNumber,
+      base: { ref: 'main', sha: '1'.repeat(40), testedSha: testedBaseSha },
+      head: {
+        ref: 'contributor-branch',
+        sha: recordHeadSha,
+        repository: { fullName: 'contributor/vega', id: 222, fork: true },
+      },
+      mergeSha: options.mergeSha ?? mergeSha,
+    },
+    executableConfig: {
+      configHash,
+      hasExecutableConfig,
+      inputs: hasExecutableConfig ? [
+        { path: '.svega.json', sha256: overlaySha256 },
+        { path: '.dependency-cruiser.cjs', sha256: cruiserSha256 },
+      ] : [],
+      unsupported: [],
+    },
+    authorization: {
+      variable: 'SVEGA_APPROVED_CONFIG_SHA256',
+      present: true,
+      digest: configHash,
+    },
+    decision: options.decision ?? 'approved',
+    reason: options.reason ?? 'digest-match',
+    producer: {
+      trustedActor: 'github-actions-workflow-run',
+      evidenceChannel: 'github-actions-workflow-run-artifact',
+      eventName: options.eventName ?? 'pull_request_target',
+      workflowPath: options.workflowPath ?? approvalWorkflowPath,
+      workflowRef: `upstream/vega/${approvalWorkflowPath}@refs/heads/main`,
+      workflowSha: '6'.repeat(40),
+      runId: recordRunId,
+      runAttempt: recordRunAttempt,
+      job: 'produce',
+      serverUrl: 'https://github.test',
+      artifactName: options.producerArtifactName ?? `svega-executable-config-approval-pr-${options.pullRequestNumber ?? prNumber}-head-${recordHeadSha}-run-${recordRunId}-attempt-${recordRunAttempt}`,
+    },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+interface RecordedApiRequest {
+  readonly method: string;
+  readonly url: string;
+}
+
+interface InMemoryApi {
+  readonly apiUrl: string;
+  readonly requests: RecordedApiRequest[];
+  readonly fetchImpl: ApiFetch;
+}
+
+function jsonReply(statusCode: number, value: unknown): Response {
+  return new Response(JSON.stringify(value), {
+    status: statusCode,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function zipReply(bytes: Buffer): Response {
+  return new Response(new Uint8Array(bytes), {
+    status: 200,
+    headers: { 'content-type': 'application/zip' },
+  });
+}
+
+function buildInMemoryApi(handler: (url: URL) => Response): InMemoryApi {
+  const requests: RecordedApiRequest[] = [];
+  const fetchImpl: ApiFetch = async (rawUrl) => {
+    const url = new URL(rawUrl);
+    requests.push({ method: 'GET', url: `${url.pathname}${url.search}` });
+    return handler(url);
+  };
+  return { apiUrl: 'https://api.github.test', requests, fetchImpl };
+}
+
+interface ConsumerApiOptions {
+  readonly record?: Record<string, unknown>;
+  readonly zipBytes?: Buffer;
+  readonly run?: Record<string, unknown>;
+  readonly runs?: readonly Record<string, unknown>[];
+  readonly hiddenArtifactLists?: number;
+  readonly paginateMatch?: boolean;
+  readonly listedArtifactName?: string;
+}
+
+function consumerApiFixture(options: ConsumerApiOptions = {}): InMemoryApi {
+  const record = options.record ?? approvalRecord();
+  const zipBytes = options.zipBytes ?? zipSingleFile('approval-record.json', `${JSON.stringify(record, null, 2)}\n`);
+  const run: Record<string, unknown> = {
+    id: runId,
+    run_attempt: runAttempt,
+    event: 'pull_request_target',
+    path: approvalWorkflowPath,
+    status: 'completed',
+    conclusion: 'success',
+    ...options.run,
+  };
+  let artifactLists = 0;
+  const hiddenArtifactLists = options.hiddenArtifactLists ?? 0;
+  return buildInMemoryApi((url) => {
+    if (url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
+      assert.equal(url.searchParams.get('event'), 'pull_request_target');
+      assert.equal(url.searchParams.get('status'), 'completed');
+      const page = Number(url.searchParams.get('page') ?? '1');
+      const fillers = Array.from({ length: 100 }, (_, index) => ({
+        id: runId + 1000 + index,
+        run_attempt: 1,
+        event: 'push',
+        path: approvalWorkflowPath,
+        status: 'completed',
+        conclusion: 'success',
+      }));
+      const listedRuns = options.runs ?? [run];
+      const runs = options.paginateMatch === true && page === 1 ? fillers : listedRuns;
+      return jsonReply(200, { workflow_runs: runs });
+    }
+    const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
+    if (artifactListMatch !== null) {
+      artifactLists += 1;
+      const requestedRunId = Number(artifactListMatch[1]);
+      const visible = requestedRunId === runId && artifactLists > hiddenArtifactLists;
+      const exactArtifact = { id: artifactId, name: options.listedArtifactName ?? artifactName, expired: false };
+      return jsonReply(200, { artifacts: visible ? [exactArtifact] : [] });
+    }
+    if (url.pathname === `/repos/upstream/vega/actions/artifacts/${artifactId}/zip`) {
+      return zipReply(zipBytes);
+    }
+    return jsonReply(404, { message: 'not found' });
+  });
+}
+
+function approvalRun(run: number): Record<string, unknown> {
+  return {
+    id: run,
+    run_attempt: runAttempt,
+    event: 'pull_request_target',
+    path: approvalWorkflowPath,
+    status: 'completed',
+    conclusion: 'success',
+  };
+}
+
+function approvalNameForRun(run: number): string {
+  return `svega-executable-config-approval-pr-${prNumber}-head-${headSha}-run-${run}-attempt-${runAttempt}`;
+}
+
+interface ProducedEvidence {
+  readonly runId: number;
+  readonly artifactId: number;
+  readonly artifactName: string;
+  readonly zip: Buffer;
+  readonly record: Record<string, unknown>;
+}
+
+interface ProduceEvidenceOptions {
+  readonly runId: number;
+  readonly mergeSha?: string | null;
+  readonly parents?: readonly [string, string];
+  readonly authorization?: string | null;
+  readonly files?: ReadonlyMap<string, string>;
+  readonly fork?: boolean;
+}
+
+function producerPullRequestEvent(fork: boolean): Record<string, unknown> {
+  return {
+    number: prNumber,
+    pull_request: {
+      number: prNumber,
+      base: { ref: 'main', sha: '1'.repeat(40) },
+      head: {
+        ref: fork ? 'contributor-branch' : 'maintainer-branch',
+        sha: headSha,
+        repo: {
+          full_name: fork ? 'contributor/vega' : 'upstream/vega',
+          id: fork ? 222 : 111,
+          fork,
+        },
+      },
+    },
+    repository: { full_name: 'upstream/vega', id: 111, default_branch: 'main' },
+  };
+}
+
+async function produceEvidence(t: TestContext, options: ProduceEvidenceOptions): Promise<ProducedEvidence> {
+  const outer = mkdtempSync(join(cacheRoot, 'svega-approval-produced-evidence-'));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  const evidenceMergeSha = options.mergeSha === undefined ? mergeSha : options.mergeSha;
+  const files = options.files ?? defaultCandidateFiles;
+  const parents = options.parents ?? [testedBaseSha, headSha];
+  const api = buildInMemoryApi((url) => {
+    const prefix = '/repos/upstream/vega';
+    if (url.pathname === `${prefix}/git/matching-refs/pull/${prNumber}/merge`) {
+      return jsonReply(200, evidenceMergeSha === null ? [] : [{ ref: `refs/pull/${prNumber}/merge`, object: { type: 'commit', sha: evidenceMergeSha } }]);
+    }
+    if (evidenceMergeSha !== null && url.pathname === `${prefix}/commits/${evidenceMergeSha}`) {
+      return jsonReply(200, { sha: evidenceMergeSha, parents: parents.map((sha) => ({ sha })) });
+    }
+    if (url.pathname.startsWith(`${prefix}/contents/`)) {
+      const path = decodeURIComponent(url.pathname.slice(`${prefix}/contents/`.length));
+      const content = files.get(path);
+      if (content === undefined || evidenceMergeSha === null || url.searchParams.get('ref') !== evidenceMergeSha) {
+        return jsonReply(404, { message: 'Not Found' });
+      }
+      return jsonReply(200, {
+        type: 'file',
+        size: Buffer.byteLength(content, 'utf8'),
+        encoding: 'base64',
+        content: Buffer.from(content, 'utf8').toString('base64'),
+      });
+    }
+    return jsonReply(404, { message: 'Not Found' });
+  });
+  const eventPath = join(outer, 'event.json');
+  const outPath = join(outer, 'approval-record.json');
+  writeFileSync(eventPath, JSON.stringify(producerPullRequestEvent(options.fork ?? true)));
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GITHUB_EVENT_NAME: 'pull_request_target',
+    GITHUB_REPOSITORY: 'upstream/vega',
+    GITHUB_API_URL: api.apiUrl,
+    GITHUB_SERVER_URL: 'https://github.test',
+    GITHUB_TOKEN: 'fixture-token',
+    GITHUB_RUN_ID: String(options.runId),
+    GITHUB_RUN_ATTEMPT: String(runAttempt),
+    GITHUB_JOB: 'produce',
+    GITHUB_WORKFLOW_REF: `upstream/vega/${approvalWorkflowPath}@refs/heads/main`,
+    GITHUB_WORKFLOW_SHA: '6'.repeat(40),
+  };
+  if (options.authorization === null) delete env[approvalVariable];
+  else env[approvalVariable] = options.authorization ?? digest;
+  const runProducerInProcess = await loadProducerRunner();
+  const { status, stdout, stderr } = await runProducerInProcess({
+    argv: ['--event-path', eventPath, '--out', outPath],
+    env,
+    fetchImpl: api.fetchImpl,
+  });
+  assert.equal(status, 0, `${stdout}${stderr}`);
+  const parsed: unknown = JSON.parse(readFileSync(outPath, 'utf8'));
+  assert.ok(isRecord(parsed));
+  const producer = parsed.producer;
+  assert.ok(isRecord(producer));
+  const artifactNameValue = producer.artifactName;
+  if (typeof artifactNameValue !== 'string') throw new Error('producer did not record an artifact name');
+  return {
+    runId: options.runId,
+    artifactId: options.runId + 1000,
+    artifactName: artifactNameValue,
+    zip: zipSingleFile('approval-record.json', readFileSync(outPath, 'utf8')),
+    record: parsed,
+  };
+}
+
+function producedEvidenceApiFixture(evidence: readonly ProducedEvidence[]): InMemoryApi {
+  return buildInMemoryApi((url) => {
+    if (url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
+      return jsonReply(200, { workflow_runs: evidence.map((item) => approvalRun(item.runId)) });
+    }
+    const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
+    if (artifactListMatch !== null) {
+      const item = evidence.find((entry) => entry.runId === Number(artifactListMatch[1]));
+      return jsonReply(200, {
+        artifacts: item === undefined ? [] : [{ id: item.artifactId, name: item.artifactName, expired: false }],
+      });
+    }
+    const zipMatch = /^\/repos\/upstream\/vega\/actions\/artifacts\/(\d+)\/zip$/.exec(url.pathname);
+    if (zipMatch !== null) {
+      const item = evidence.find((entry) => entry.artifactId === Number(zipMatch[1]));
+      if (item === undefined) return jsonReply(404, { message: 'not found' });
+      return zipReply(item.zip);
+    }
+    return jsonReply(404, { message: 'not found' });
+  });
+}
+
+function staleThenCurrentApiFixture() {
+  const staleRecord = approvalRecord({
+    mergeSha: '7'.repeat(40),
+    producerRunId: String(runId + 100),
+    producerRunAttempt: String(runAttempt),
+  });
+  const currentRecord = approvalRecord({
+    mergeSha,
+    producerRunId: String(runId + 200),
+    producerRunAttempt: String(runAttempt),
+  });
+  const stale = {
+    runId: runId + 100,
+    artifactId: artifactId + 100,
+    zip: zipSingleFile('approval-record.json', `${JSON.stringify(staleRecord, null, 2)}\n`),
+  };
+  const current = {
+    runId: runId + 200,
+    artifactId: artifactId + 200,
+    zip: zipSingleFile('approval-record.json', `${JSON.stringify(currentRecord, null, 2)}\n`),
+  };
+  const evidence = [stale, current];
+  const api = buildInMemoryApi((url) => {
+    if (url.pathname === '/repos/upstream/vega/actions/workflows/ci-approval.yml/runs') {
+      return jsonReply(200, { workflow_runs: [approvalRun(stale.runId), approvalRun(current.runId)] });
+    }
+    const artifactListMatch = /^\/repos\/upstream\/vega\/actions\/runs\/(\d+)\/artifacts$/.exec(url.pathname);
+    if (artifactListMatch !== null) {
+      const requestedRunId = Number(artifactListMatch[1]);
+      const item = evidence.find((entry) => entry.runId === requestedRunId);
+      if (item === undefined) return jsonReply(200, { artifacts: [] });
+      return jsonReply(200, {
+        artifacts: [{ id: item.artifactId, name: approvalNameForRun(item.runId), expired: false }],
+      });
+    }
+    const zipMatch = /^\/repos\/upstream\/vega\/actions\/artifacts\/(\d+)\/zip$/.exec(url.pathname);
+    if (zipMatch !== null) {
+      const item = evidence.find((entry) => entry.artifactId === Number(zipMatch[1]));
+      if (item === undefined) return jsonReply(404, { message: 'not found' });
+      return zipReply(item.zip);
+    }
+    return jsonReply(404, { message: 'not found' });
+  });
+  return { ...api, staleRunId: stale.runId, currentRunId: current.runId };
+}
+
+interface ConsumerResult {
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly output: string;
+}
+
+async function runConsumer(
+  t: TestContext,
+  api: InMemoryApi,
+  args: readonly string[] = [],
+  candidateFiles: ReadonlyMap<string, string> = defaultCandidateFiles,
+): Promise<ConsumerResult> {
+  const outer = mkdtempSync(join(cacheRoot, 'svega-approval-consumer-'));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  const outputPath = join(outer, 'github-output');
+  const candidateRoot = join(outer, 'candidate');
+  mkdirSync(candidateRoot, { recursive: true });
+  for (const [path, content] of candidateFiles) writeFileSync(join(candidateRoot, path), content);
+  const cliArgs = [
+    '--pr-number', String(prNumber),
+    '--head-sha', headSha,
+    '--merge-sha', mergeSha,
+    '--root', candidateRoot,
+    '--output', outputPath,
+    ...args,
+  ];
+  const env: NodeJS.ProcessEnv = {
+    GITHUB_REPOSITORY: 'upstream/vega',
+    GITHUB_API_URL: api.apiUrl,
+    GITHUB_SERVER_URL: 'https://github.test',
+    GITHUB_TOKEN: 'fixture-token',
+  };
+  const runConsumerInProcess = await loadConsumerRunner();
+  const res = await runConsumerInProcess({ argv: cliArgs, env, fetchImpl: api.fetchImpl });
+  let output = '';
+  try {
+    output = readFileSync(outputPath, 'utf8');
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+  }
+  if (res.status !== 0) {
+    assert.match(res.stderr, /^ci-approval-consumer fail:/);
+    assert.equal(res.stdout, '');
+    assert.equal(output, '');
+  }
+  return { status: res.status, stdout: res.stdout, stderr: res.stderr, output };
+}
+
+test('consumer rejects positive evidence when the tested checkout digest differs', async (t) => {
+  const changedFiles = new Map(defaultCandidateFiles);
+  changedFiles.set('.dependency-cruiser.cjs', "module.exports = { forbidden: [\"changed\"] };\n");
+  const api = consumerApiFixture();
+  const result = await runConsumer(t, api, ['--once'], changedFiles);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /tested merge revision digest|does not match the tested checkout/i);
+  assert.equal(result.output, '');
+
+  const missing = await runConsumer(t, api, ['--once'], new Map());
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /tested merge revision digest/i);
+
+  const record = approvalRecord();
+  assert.ok(isRecord(record.executableConfig));
+  record.executableConfig.inputs = [];
+  const incomplete = consumerApiFixture({ record });
+  const incompleteResult = await runConsumer(t, incomplete, ['--once']);
+  assert.equal(incompleteResult.status, 1);
+  assert.match(incompleteResult.stderr, /input list/i);
+});
+
+test('consumer accepts exact approved evidence for a same-repository head repository', async (t) => {
+  const record = approvalRecord();
+  const pullRequest = record.pullRequest;
+  assert.ok(isRecord(pullRequest));
+  const head = pullRequest.head;
+  assert.ok(isRecord(head));
+  head.repository = { fullName: 'upstream/vega', id: 111, fork: false };
+  const api = consumerApiFixture({ record });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /decision=approved/);
+});
+
+test('consumer paginates workflow runs backward until it finds the matching artifact', async (t) => {
+  const api = consumerApiFixture({ paginateMatch: true });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(api.requests.some((request) => request.url.includes('page=2')), true);
+});
+
+test('absent approval evidence fails closed without releasing a digest', async (t) => {
+  const api = consumerApiFixture({ hiddenArtifactLists: 100 });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing|absent|no approval/i);
+  assert.equal(result.output, '');
+  assert.equal(api.requests.filter((request) => request.url.includes('/actions/workflows/ci-approval.yml/runs')).length, 1);
+
+  const unrelated = consumerApiFixture({ listedArtifactName: 'build-output' });
+  const unrelatedResult = await runConsumer(t, unrelated, ['--once']);
+  assert.equal(unrelatedResult.status, 1);
+  assert.equal(unrelated.requests.some((request) => request.url.endsWith('/zip')), false);
+});
+
+test('an exact denied record is a negative independent decision', async (t) => {
+  const api = consumerApiFixture({
+    record: approvalRecord({ decision: 'denied', reason: 'digest-mismatch' }),
+  });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /denied|digest-mismatch/);
+  assert.equal(result.output, '');
+
+  const record = approvalRecord();
+  assert.ok(isRecord(record.authorization));
+  record.authorization.digest = '9'.repeat(64);
+  const mismatched = consumerApiFixture({ record });
+  const invalid = await runConsumer(t, mismatched, ['--once']);
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /authorization digest/i);
+});
+
+test('consumer skips stale same-head evidence and accepts the exact revision in a later run', async (t) => {
+  const api = staleThenCurrentApiFixture();
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${api.currentRunId}`));
+  assert.match(result.output, /decision=approved\n/);
+});
+
+test('a record bound to an older merge revision is inapplicable and never approval', async (t) => {
+  const api = consumerApiFixture({
+    record: approvalRecord({ mergeSha: '7'.repeat(40) }),
+  });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing|absent|no approval/i);
+  assert.equal(result.output, '');
+});
+
+test('consumer treats genuine merge-ref-missing evidence as unbound and uses exact approval already available', async (t) => {
+  const unbound = await produceEvidence(t, { runId: runId + 300, mergeSha: null });
+  const approved = await produceEvidence(t, { runId: runId + 400, authorization: digest, fork: false });
+  const pullRequest = unbound.record.pullRequest;
+  assert.ok(isRecord(pullRequest));
+  assert.equal(unbound.record.decision, 'denied');
+  assert.equal(unbound.record.reason, 'merge-ref-missing');
+  assert.equal('mergeSha' in pullRequest, false);
+  const api = producedEvidenceApiFixture([unbound, approved]);
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`run=${approved.runId}`));
+  assert.match(result.output, /decision=approved\n/);
+  assert.deepEqual(
+    api.requests.filter((request) => request.url.includes('/actions/artifacts/')).map((request) => request.url),
+    [
+      `/repos/upstream/vega/actions/artifacts/${unbound.artifactId}/zip`,
+      `/repos/upstream/vega/actions/artifacts/${approved.artifactId}/zip`,
+    ],
+  );
+});
+
+test('a genuine denial for the intended merge stops before an older approval', async (t) => {
+  const denied = await produceEvidence(t, { runId: runId + 330, authorization: '9'.repeat(64) });
+  const olderApproval = await produceEvidence(t, { runId: runId + 430, authorization: digest });
+  assert.equal(denied.record.decision, 'denied');
+  assert.equal(denied.record.reason, 'digest-mismatch');
+  const api = producedEvidenceApiFixture([denied, olderApproval]);
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /denied|digest-mismatch/);
+  assert.equal(result.output, '');
+  assert.equal(api.requests.some((request) => request.url.includes(`/actions/runs/${olderApproval.runId}/artifacts`)), false);
+  assert.equal(api.requests.some((request) => request.url.includes(`/actions/artifacts/${olderApproval.artifactId}/zip`)), false);
+});
+
+test('a genuine revision-binding denial for the intended merge remains authoritative', async (t) => {
+  const bindingDenied = await produceEvidence(t, {
+    runId: runId + 340,
+    parents: [testedBaseSha, '8'.repeat(40)],
+    authorization: digest,
+  });
+  const olderApproval = await produceEvidence(t, { runId: runId + 450, authorization: digest });
+  assert.equal(bindingDenied.record.decision, 'denied');
+  assert.equal(bindingDenied.record.reason, 'revision-binding-mismatch');
+  const api = producedEvidenceApiFixture([bindingDenied, olderApproval]);
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /denied|revision-binding-mismatch/);
+  assert.equal(result.output, '');
+  assert.equal(api.requests.some((request) => request.url.includes(`/actions/artifacts/${olderApproval.artifactId}/zip`)), false);
+});
+
+test('consumer accepts a genuine not-required record for an empty tested revision', async (t) => {
+  const notRequired = await produceEvidence(t, {
+    runId: runId + 440,
+    files: new Map<string, string>(),
+    authorization: null,
+  });
+  assert.equal(notRequired.record.decision, 'not-required');
+  assert.equal(notRequired.record.reason, 'no-executable-config');
+  const api = producedEvidenceApiFixture([notRequired]);
+  const result = await runConsumer(t, api, ['--once'], new Map<string, string>());
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.output, /decision=not-required\n/);
+});
+
+test('an unbound record cannot become positive approval without an evaluated merge', async (t) => {
+  const record = approvalRecord({ decision: 'approved' });
+  const pullRequest = record.pullRequest;
+  assert.ok(isRecord(pullRequest));
+  delete pullRequest.mergeSha;
+  const executable = record.executableConfig;
+  assert.ok(isRecord(executable));
+  executable.configHash = null;
+  executable.hasExecutableConfig = false;
+  executable.inputs = [];
+  executable.unsupported = [];
+  const api = consumerApiFixture({ record });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /evaluated merge|merge-ref-missing|positive approval|malformed/i);
+  assert.equal(result.output, '');
+});
+
+test('mismatched revision, repository, schema, and producer identity are rejected', async (t) => {
+  const cases: readonly { readonly name: string; readonly record: Record<string, unknown>; readonly pattern: RegExp }[] = [
+    { name: 'schema', record: approvalRecord({ schema: 'other/schema' }), pattern: /schema/i },
+    { name: 'repository', record: approvalRecord({ repositoryFullName: 'other/vega' }), pattern: /repository/i },
+    { name: 'pull request', record: approvalRecord({ pullRequestNumber: prNumber + 1 }), pattern: /pull request|number/i },
+    { name: 'head', record: approvalRecord({ headSha: '8'.repeat(40) }), pattern: /head/i },
+    { name: 'malformed merge revision', record: approvalRecord({ mergeSha: 'not-a-commit-sha' }), pattern: /merge revision|malformed/i },
+    { name: 'malformed digest', record: approvalRecord({ configHash: '0'.repeat(63) }), pattern: /digest|malformed/i },
+    { name: 'workflow path', record: approvalRecord({ workflowPath: '.github/workflows/ci.yml' }), pattern: /workflow.*path|ci-approval/i },
+    { name: 'event', record: approvalRecord({ eventName: 'pull_request' }), pattern: /event|pull_request_target/i },
+    { name: 'run id', record: approvalRecord({ producerRunId: String(runId + 1) }), pattern: /run id|runId/i },
+    { name: 'run attempt', record: approvalRecord({ producerRunAttempt: String(runAttempt + 1) }), pattern: /run attempt|runAttempt/i },
+    { name: 'artifact name', record: approvalRecord({ producerArtifactName: `${artifactName}-forged` }), pattern: /artifact.*name/i },
+  ];
+  for (const entry of cases) {
+    await t.test(entry.name, async () => {
+      const api = consumerApiFixture({ record: entry.record });
+      const result = await runConsumer(t, api, ['--once']);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, entry.pattern);
+      assert.equal(result.output, '');
+    });
+  }
+});
+
+test('a prefix-matching artifact with a noncanonical producing-run name is rejected', async (t) => {
+  const forgedName = `${artifactName}-forged`;
+  const api = consumerApiFixture({
+    listedArtifactName: forgedName,
+    record: approvalRecord({ producerArtifactName: forgedName }),
+  });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /exact producing-run artifact name/i);
+  assert.equal(result.output, '');
+});
+
+test('a successful run from the wrong workflow or event cannot supply approval', async (t) => {
+  for (const run of [
+    { event: 'pull_request' },
+    { path: '.github/workflows/ci.yml' },
+    { conclusion: 'failure' },
+    { status: 'in_progress' },
+  ]) {
+    const api = consumerApiFixture({ run });
+    const result = await runConsumer(t, api, ['--once']);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /missing|absent|no approval/i);
+    assert.equal(result.output, '');
+  }
+});
+
+test('a zip entry declaring an oversized uncompressed file is rejected before inflation', async (t) => {
+  const zipBytes = zipSingleFile('approval-record.json', `${JSON.stringify(approvalRecord(), null, 2)}\n`);
+  let centralOffset = -1;
+  for (let offset = 0; offset + 4 <= zipBytes.length; offset += 1) {
+    if (zipBytes.readUInt32LE(offset) === 0x02014b50) {
+      centralOffset = offset;
+      break;
+    }
+  }
+  assert.ok(centralOffset >= 0);
+  zipBytes.writeUInt32LE(5 * 1024 * 1024 + 1, centralOffset + 24);
+  const api = consumerApiFixture({ zipBytes });
+  const result = await runConsumer(t, api, ['--once']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /zip entry exceeds the size limit/i);
+  assert.equal(result.output, '');
+});
+
+test('malformed artifact archives and malformed records fail closed', async (t) => {
+  const malformedZip = consumerApiFixture({ zipBytes: Buffer.from('not a zip') });
+  const zipResult = await runConsumer(t, malformedZip, ['--once']);
+  assert.equal(zipResult.status, 1);
+  assert.match(zipResult.stderr, /zip|archive|malformed/i);
+
+  const zipBytes = zipSingleFile('approval-record.json', JSON.stringify(approvalRecord()));
+  const centralOffset = zipBytes.readUInt32LE(zipBytes.length - 6);
+  const checksum = zipBytes.readUInt32LE(centralOffset + 16);
+  zipBytes.writeUInt32LE((checksum ^ 1) >>> 0, centralOffset + 16);
+  const damaged = consumerApiFixture({ zipBytes });
+  const damagedResult = await runConsumer(t, damaged, ['--once']);
+  assert.equal(damagedResult.status, 1);
+  assert.match(damagedResult.stderr, /integrity/i);
+
+  const malformedJson = consumerApiFixture({ zipBytes: zipSingleFile('approval-record.json', '{') });
+  const jsonResult = await runConsumer(t, malformedJson, ['--once']);
+  assert.equal(jsonResult.status, 1);
+  assert.match(jsonResult.stderr, /json|malformed|parse/i);
+});
+
+test('not-required releases only a revision recorded with no executable-config input', async (t) => {
+  const valid = consumerApiFixture({
+    record: approvalRecord({ decision: 'not-required', reason: 'no-executable-config', hasExecutableConfig: false }),
+  });
+  const validResult = await runConsumer(t, valid, ['--once'], new Map());
+  assert.equal(validResult.status, 0, validResult.stderr);
+  assert.match(validResult.output, /decision=not-required\n/);
+
+  const inconsistent = consumerApiFixture({
+    record: approvalRecord({ decision: 'not-required', reason: 'no-executable-config', hasExecutableConfig: true }),
+  });
+  const inconsistentResult = await runConsumer(t, inconsistent, ['--once']);
+  assert.equal(inconsistentResult.status, 1);
+  assert.match(inconsistentResult.stderr, /not-required|executable-config/i);
+});
