@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { build } from "esbuild";
+import { collector, dashboard } from "./server.mjs";
+import { cellText, sortRows, taskColumns } from "./ui/screens/task-columns.js";
 import { causeRows, interventionView, isCohort, modelRows, regressionView } from "./ui/screens/economics-view.js";
 import { readFilters, sections, taskViewPatch } from "./ui/url-state.js";
 
@@ -17,6 +25,12 @@ const model = (patch) => ({
   },
   ...patch,
 });
+
+async function tasksScreen() {
+  const noBoot = { name: "no-boot", setup: (b) => b.onLoad({ filter: /app-context\.jsx$/ }, () => ({ contents: "export * from \"./url-state.js\"; export const useApp = null;", resolveDir: import.meta.dirname + "/ui" })) };
+  const bundle = await build({ entryPoints: ["ui/screens/Tasks.jsx"], absWorkingDir: import.meta.dirname, bundle: true, write: false, format: "esm", jsx: "automatic", loader: { ".css": "empty" }, logLevel: "silent", plugins: [noBoot] });
+  return import("data:text/javascript," + encodeURIComponent(bundle.outputFiles[0].text));
+}
 
 test("economics is an analytics section", () => {
   assert.equal(sections.economics, "経済性・介入");
@@ -89,11 +103,37 @@ test("causes link to their tasks and to exactly those task rows", async () => {
   assert.equal(row.searchHref, "#/tasks?last=4320&ids=task-1%2Ctask-2");
   assert.equal(causeRows([{ causeId: "ci/flaky-timeout", taskIds: [] }], params)[0].searchHref, null);
   const filters = readFilters(new URLSearchParams(row.searchHref.split("?")[1]));
-  const noBoot = { name: "no-boot", setup: (b) => b.onLoad({ filter: /app-context\.jsx$/ }, () => ({ contents: "export * from \"./url-state.js\"; export const useApp = null;", resolveDir: import.meta.dirname + "/ui" })) };
-  const bundle = await build({ entryPoints: ["ui/screens/Tasks.jsx"], absWorkingDir: import.meta.dirname, bundle: true, write: false, format: "esm", jsx: "automatic", loader: { ".css": "empty" }, logLevel: "silent", plugins: [noBoot] });
-  const { filterRows } = await import("data:text/javascript," + encodeURIComponent(bundle.outputFiles[0].text));
+  const { filterRows } = await tasksScreen();
   const rows = ["task-1", "task-2", "task-10"].map((id) => ({ id }));
   assert.deepEqual(filterRows(rows, filters, 60).map(({ id }) => id), ["task-1", "task-2"]);
   assert.deepEqual([taskViewPatch("all", params).ids, taskViewPatch("stale", params).ids], [null, null]);
   assert.equal(row.tasks[0].href, "#/analytics?last=4320&section=economics&task=task-1");
+});
+
+test("a drilled task merged before the period is served by id as a table row", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "dashboard-drill-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  execFileSync("git", ["init", "--quiet", repo]);
+  const key = createHash("sha256").update(join(repo, ".git")).digest("hex").slice(0, 12);
+  const evidence = join(root, "repos", key, "evidence");
+  await mkdir(evidence, { recursive: true });
+  const at = new Date(Date.now() - 20 * 86_400_000).toISOString();
+  await writeFile(join(evidence, "work.json"), JSON.stringify({ items: [
+    { id: "task-old", title: "Old", stage: "merged", createdAt: at, updatedAt: at, landing: { prNumber: 1, mergedAt: at }, history: [{ at, from: "created", to: "merged" }] },
+  ] }));
+  const server = dashboard(await collector(repo, { SVEGA_CACHE_DIR: root, VEGA_OFFLINE: "1", VEGA_TRANSLATE: "0", PATH: process.env.PATH })).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const get = async (path) => (await fetch("http://127.0.0.1:" + server.address().port + path)).json();
+  assert.deepEqual((await get("/api/v2/tasks?minutes=10080")).items, []);
+  const row = await get("/api/v2/tasks/task-old");
+  const { filterRows } = await tasksScreen();
+  const filters = readFilters(new URLSearchParams("ids=task-old"));
+  assert.deepEqual(filterRows([row], filters, 60), [row]);
+  for (const column of taskColumns) {
+    assert.deepEqual(sortRows([row], column, "desc"), [row]);
+    assert.doesNotMatch(String(cellText(column, row)), /NaN|Invalid|object|undefined/, column.key);
+  }
+  assert.equal(row.mergedAt, Date.parse(at));
 });

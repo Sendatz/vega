@@ -565,7 +565,7 @@ export default function Tasks({ overview }) {
     !history.state?.continuedTaskList && getPref("taskListTarget") === "attempts";
   const filters = restoreReviewList ? { ...locationFilters, target: "attempts" } : locationFilters;
   const attempts = filters.target === "attempts";
-  const list = useAllTasks(filters.target);
+  const list = useAllTasks(filters.target, { ids: filters.ids });
   const size = useLoadingHeight(list.status === "loading");
   const definitions = attempts ? reviewColumns : taskColumns;
   const [narrow, setNarrow] = useState(() => matchMedia(narrowTaskColumnsQuery).matches);
