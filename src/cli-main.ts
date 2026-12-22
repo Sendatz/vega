@@ -10,7 +10,7 @@ import type { ParseArgsOptionsConfig } from 'node:util';
 import { ALL_HARNESSES, detectInstalledHarnesses, harnessHookEvents, installHarnesses, listHarnessHookPaths, uninstallHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent, parseHookPayload, parseSessionStartCwd, renderHookVerdict, renderSessionStart, scopePolicyForHook } from './adapters/hook-bridge.js';
 import type { SessionStartHarness } from './adapters/hook-bridge.js';
-import { checkRemoteVersion, formatRemoteVersionText } from './adapters/remote-version.js';
+import { checkRemoteVersion, formatRemoteVersionText, type DetectedInstallInfo } from './adapters/remote-version.js';
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './adapters/schedules.js';
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
@@ -182,6 +182,7 @@ export interface CliIO {
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly remoteFetch?: typeof fetch;
+  readonly remoteInstallInfo?: DetectedInstallInfo;
   readonly workExecutor?: WorkExecutor;
   readonly commandExecutor?: (
     spec: HarnessCommandSpec & { readonly env?: NodeJS.ProcessEnv },
@@ -2687,7 +2688,12 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
     : Promise.resolve([]);
   const [standard, custom, suppressions, patterns] = await Promise.all([
     staticChecks,
-    runGenericCustomChecks({ ...options, policy: { ...options.policy, checks: permitted }, trustStatus: 'trusted' }),
+    runGenericCustomChecks({
+      ...options,
+      policy: { ...options.policy, checks: permitted },
+      trustStatus: 'trusted',
+      ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
+    }),
     runSuppressionAudit({ worktreeRoot: root, scope }),
     runPatternAudit({ worktreeRoot: root, scope, rules: options.policy.patternChecks }),
   ]);
@@ -6670,6 +6676,16 @@ async function verify(args: Invocation): Promise<number> {
     ...(packConfig === undefined ? {} : { packConfig }),
     ...(configPath === undefined ? {} : { configPath }),
     ...(specFilter === undefined ? {} : { specFilter }),
+    ...(args.io.workExecutor === undefined ? {} : {
+      executor: async (cmd, cmdArgs, execCwd, execEnv) => {
+        const w = args.io.workExecutor;
+        if (w === undefined) return { exitCode: 1, stdout: '', stderr: '' };
+        const res = packConfig?.command !== undefined
+          ? await w('/bin/sh', ['-c', cmd], { cwd: execCwd, env: execEnv, timeoutMs: 0 })
+          : await w(cmd, cmdArgs, { cwd: execCwd, env: execEnv, timeoutMs: 0 });
+        return { exitCode: res.exitCode ?? 1, stdout: res.stdout.toString('utf8'), stderr: res.stderr.toString('utf8') };
+      },
+    }),
   });
   args.print(report, formatVerifyReportText(report));
   return report.status === 'pass' || report.status === 'dry-run' ? 0 : 1;
@@ -6702,6 +6718,17 @@ async function contract(args: Invocation): Promise<number> {
     ...(explicit === undefined ? {} : { openApiSpecPath: resolve(args.cwd, explicit) }),
     ...(apiCwd === undefined ? {} : { apiRoot: resolve(args.cwd, apiCwd) }),
     ...(scope === undefined ? {} : { changedFiles: scope.changedFiles.map((file) => resolve(repo.root, file)) }),
+    ...(args.io.workExecutor === undefined ? {} : {
+      executor: async (cmd, execCwd) => {
+        const w = args.io.workExecutor;
+        if (w === undefined) throw new Error('missing workExecutor');
+        const res = await w('/bin/sh', ['-c', cmd], { cwd: execCwd, env: args.env, timeoutMs: 0 });
+        if ((res.exitCode ?? 1) !== 0) {
+          throw new Error(res.stderr.toString('utf8').trim() || `Route extractor exited with code ${String(res.exitCode)}`);
+        }
+        return res.stdout.toString('utf8');
+      },
+    }),
   });
   args.print(report, formatContractReportText(report));
   return report.status === 'pass' ? 0 : 1;
@@ -7710,6 +7737,7 @@ async function upgrade(args: Invocation): Promise<number> {
       installedVersion: currentVersion,
       ...(channel === undefined ? {} : { channel }),
       ...(args.io.remoteFetch === undefined ? {} : { fetchImpl: args.io.remoteFetch }),
+      ...(args.io.remoteInstallInfo === undefined ? {} : { installInfo: args.io.remoteInstallInfo }),
     });
     args.print(result, formatRemoteVersionText(result));
     return exitCode;

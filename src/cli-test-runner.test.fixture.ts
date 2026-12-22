@@ -218,6 +218,31 @@ function tryEvalSimpleShellProbe(
   script: string,
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
 ): WorkExecResult | undefined {
+  const trimmed = script.trim();
+  if (trimmed === 'true' || trimmed === ':') return buildWorkExecResult(0, '');
+  if (trimmed === 'false') return buildWorkExecResult(1, '');
+  const exitMatch = /^exit(?:\s+(\d+))?$/.exec(trimmed);
+  if (exitMatch !== null) return buildWorkExecResult(Number(exitMatch[1] ?? '0'), '');
+  const echoSimple = /^echo\s+([A-Za-z0-9_./:-]+)$/.exec(trimmed);
+  if (echoSimple !== null) return buildWorkExecResult(0, `${echoSimple[1] ?? ''}\n`);
+  const printfLit = /^printf\s+"([^"$`\\]*)"$/.exec(trimmed);
+  if (printfLit !== null) return buildWorkExecResult(0, decodeShellPrintfEscapes(printfLit[1] ?? ''));
+  const printfEnvVar = /^printf\s+"%s"\s+"\$([A-Za-z_][A-Za-z0-9_]*)"$/.exec(trimmed);
+  if (printfEnvVar !== null && printfEnvVar[1] !== undefined) {
+    return buildWorkExecResult(0, String(options.env[printfEnvVar[1]] ?? ''));
+  }
+  const npmRunMatch = /^npm\s+run\s+([A-Za-z0-9_:-]+)$/.exec(trimmed);
+  if (npmRunMatch !== null && npmRunMatch[1] !== undefined) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(options.cwd, 'package.json'), 'utf8')) as {
+        readonly scripts?: Readonly<Record<string, unknown>>;
+      };
+      const sub = pkg.scripts?.[npmRunMatch[1]];
+      if (typeof sub === 'string' && !/^npm\s+run\b/.test(sub.trim())) {
+        return tryEvalSimpleShellProbe(sub, options);
+      }
+    } catch {}
+  }
   const tapIfMatch = /^PATH=\/usr\/bin:\/bin\nif grep -(Eq|q) '([^']+)' ([A-Za-z0-9_./-]+); then\n  printf "([^"]+)"\n  exit 0\nelse\n  printf "([^"]+)"\n  exit 1\nfi$/.exec(script);
   if (tapIfMatch !== null) {
     const [, flag = '', pattern = '', file = '', okRaw = '', failRaw = ''] = tapIfMatch;

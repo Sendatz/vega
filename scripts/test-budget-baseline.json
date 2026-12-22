@@ -16,8 +16,8 @@
   },
   "ratchetCeilings": {
     "maxLegacyUnits": 77,
-    "maxTotalLegacyCases": 448,
-    "maxTotalLegacySourceBytes": 716035
+    "maxTotalLegacyCases": 430,
+    "maxTotalLegacySourceBytes": 691272
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -30,13 +30,12 @@
     },
     "src/capability-contract.test.ts": {
       "limits": {
-        "cases": 6,
-        "sourceBytes": 9316,
-        "networkAttempts": 4,
-        "fsOps": 4608,
+        "cases": 2,
+        "sourceBytes": 3911,
+        "networkAttempts": 3,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 34,
-        "realTimerRequests": 13,
+        "spawnAttempts": 8,
+        "realTimerRequests": 4,
         "requestedDelayMs": 101000
       }
     },
@@ -245,12 +244,12 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 24,
-        "sourceBytes": 57770,
-        "fsOps": 17500,
+        "cases": 18,
+        "sourceBytes": 48028,
+        "fsOps": 14500,
         "fixtureBytes": 8388608,
         "networkAttempts": 16,
-        "spawnAttempts": 76,
+        "spawnAttempts": 56,
         "realTimerRequests": 52,
         "requestedDelayMs": 550000
       }
@@ -399,11 +398,11 @@
     },
     "src/runners/code-runners.test.ts": {
       "limits": {
-        "cases": 26,
-        "sourceBytes": 28675,
+        "cases": 18,
+        "sourceBytes": 19059,
         "fixtureBytes": 2097152,
         "fsOps": 2048,
-        "spawnAttempts": 45
+        "spawnAttempts": 32
       }
     },
     "src/runners/direct-node-launch.test.ts": {
