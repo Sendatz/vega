@@ -414,7 +414,11 @@ export async function collector(cwd, env = process.env) {
       lifecycles: flowItems(records),
       verdicts: async () => Array.isArray(verdicts) ? verdicts : null,
       economics: {
-        executions: executions ?? [],
+        executions: (executions ?? []).map((row) => {
+          const observed = row?.model?.observed;
+          const model = normalizeModelTag(observed, observed);
+          return model === observed ? row : { ...row, model: { ...row.model, observed: model } };
+        }),
         interventions: interventions ?? [],
         regressions: regressions ?? [],
         availability: {

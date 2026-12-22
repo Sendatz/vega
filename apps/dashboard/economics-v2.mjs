@@ -33,11 +33,11 @@ function attemptCost(sample, executions) {
   return amounts.includes(null) ? null : sum(amounts);
 }
 
-function totals(attempts) {
+function totals(attempts, unplacedSpend) {
   const known = attempts.filter(({ cost }) => cost !== null);
   const passed = attempts.filter((attempt) => attempt.passed);
   const successfulOutcomes = new Set(passed.map(({ outcome }) => outcome)).size;
-  const completeCostCoverage = attempts.length > 0 && known.length === attempts.length;
+  const completeCostCoverage = !unplacedSpend && attempts.length > 0 && known.length === attempts.length;
   const total = sum(known.map(({ cost }) => cost));
   return {
     attempts: attempts.length,
@@ -51,36 +51,76 @@ function totals(attempts) {
   };
 }
 
-function modelRows({ samples, executions, linkTask, from, to }) {
+const only = (values) => {
+  const distinct = [...new Set(values.filter(Boolean))];
+  return distinct.length === 1 ? distinct[0] : null;
+};
+const cohortOf = (task) => (task?.kind === "bug" || task?.kind === "change" ? task.kind : "other");
+
+function sampledAttempt(sample, rows, task) {
+  return {
+    model: text(sample.model) ?? text(rows?.find((row) => text(row.model?.observed))?.model.observed)
+      ?? text(task?.model) ?? UNRECORDED,
+    harness: text(sample.harness) ?? text(rows?.find((row) => text(row.model?.harness))?.model.harness),
+    passed: sample.passed === true,
+    outcome: outcomeKey(sample),
+    cohort: cohortOf(task),
+    cost: attemptCost(sample, rows),
+  };
+}
+
+function unsampledAttempt(rows, peers, task) {
+  return {
+    model: only(rows.map((row) => text(row.model?.observed)))
+      ?? only(peers.map(({ sample }) => text(sample.model))) ?? UNRECORDED,
+    harness: only(rows.map((row) => text(row.model?.harness))),
+    passed: false,
+    cohort: cohortOf(task),
+    cost: attemptCost({}, rows),
+  };
+}
+
+function modelAttempts({ samples, executions, linkTask, from, to }) {
+  const within = (time) => time >= from && time <= to;
   const executed = Map.groupBy(executions, attemptKey);
-  const latest = new Map();
-  for (const sample of samples) {
-    const at = Date.parse(sample.timestamp);
-    if (at >= from && at <= to) latest.set(attemptKey(sample), sample);
+  const dated = samples.map((sample) => ({ sample, at: Date.parse(sample.timestamp) }))
+    .filter(({ at }) => Number.isFinite(at));
+  const latest = new Map(dated.filter(({ at }) => within(at)).map(({ sample }) => [attemptKey(sample), sample]));
+  const attempts = [...latest].map(([key, sample]) => sampledAttempt(sample, executed.get(key), linkTask(sample)));
+  const sampled = new Set(dated.map(({ sample }) => attemptKey(sample)));
+  const byJob = Map.groupBy(dated, ({ sample }) => outcomeKey(sample));
+  const byRun = Map.groupBy(dated, ({ sample }) => sample.runId);
+  for (const [key, rows] of executed) {
+    if (sampled.has(key)) continue;
+    const [row] = rows;
+    const peers = byJob.get(outcomeKey(row)) ?? byRun.get(row.runId) ?? [];
+    const task = linkTask(row);
+    const at = peers.length
+      ? Math.max(...peers.map((peer) => peer.at))
+      : Date.parse(task?.updatedAt ?? task?.createdAt);
+    const undatable = !Number.isFinite(at);
+    if (undatable || within(at)) attempts.push({ ...unsampledAttempt(rows, peers, task), undatable });
   }
-  const attempts = [...latest].map(([key, sample]) => {
-    const rows = executed.get(key);
-    const task = linkTask(sample);
-    return {
-      model: text(sample.model) ?? text(rows?.find((row) => text(row.model?.observed))?.model.observed)
-        ?? text(task?.model) ?? UNRECORDED,
-      harness: text(sample.harness) ?? text(rows?.find((row) => text(row.model?.harness))?.model.harness),
-      passed: sample.passed === true,
-      outcome: outcomeKey(sample),
-      cohort: task?.kind === "bug" || task?.kind === "change" ? task.kind : "other",
-      cost: attemptCost(sample, rows),
-    };
-  });
-  return [...Map.groupBy(attempts, ({ model }) => model)].map(([model, own]) => {
-    const harnesses = [...new Set(own.map(({ harness }) => harness).filter(Boolean))];
+  return attempts;
+}
+
+function modelRows(input) {
+  const entries = modelAttempts(input);
+  const unplacedSpend = new Set(entries.filter(({ undatable }) => undatable).map(({ model }) => model));
+  return [...Map.groupBy(entries, ({ model }) => model)].map(([model, group]) => {
+    const own = group.filter(({ undatable }) => !undatable);
+    const unplaced = unplacedSpend.has(model);
+    const harnesses = [...new Set(group.map(({ harness }) => harness).filter(Boolean))];
     const failed = own.filter((attempt) => !attempt.passed);
     return {
       model,
       harness: harnesses.length === 1 ? harnesses[0] : null,
-      ...totals(own),
-      failedUsd: failed.every(({ cost }) => cost !== null) ? round4(sum(failed.map(({ cost }) => cost))) : null,
+      ...totals(own, unplaced),
+      failedUsd: !unplaced && failed.every(({ cost }) => cost !== null)
+        ? round4(sum(failed.map(({ cost }) => cost)))
+        : null,
       cohorts: Object.fromEntries(["bug", "change"].map((kind) =>
-        [kind, totals(own.filter(({ cohort }) => cohort === kind))])),
+        [kind, totals(own.filter(({ cohort }) => cohort === kind), unplaced)])),
     };
   }).sort((a, b) => b.attempts - a.attempts || a.model.localeCompare(b.model));
 }
@@ -129,9 +169,13 @@ function interventionSummary(spans, activeTasks, available) {
   };
 }
 
-function cohortWindow({ merged, regressions, windowMs, observedNow, available }) {
-  const mature = merged.filter(({ mergedMs }) => observedNow - mergedMs >= windowMs);
-  const base = { matureTasks: mature.length, immatureTasks: merged.length - mature.length };
+function cohortWindow({ merged, regressions, windowMs, observedNow, available, from, to }) {
+  const isMature = ({ mergedMs }) => observedNow - mergedMs >= windowMs;
+  const inRange = (time) => time >= from && time < to;
+  const mature = merged.filter((task) =>
+    isMature(task) && (inRange(task.mergedMs) || inRange(task.mergedMs + windowMs)));
+  const immature = merged.filter((task) => !isMature(task) && task.mergedMs >= from && task.mergedMs <= to);
+  const base = { matureTasks: mature.length, immatureTasks: immature.length };
   if (!available || mature.length === 0)
     return { status: available ? "insufficient-maturity" : "unavailable", ...base, regressedTasks: null, rate: null, items: [] };
   const mergedAt = new Map(mature.map(({ id, mergedMs }) => [id, mergedMs]));
@@ -187,10 +231,11 @@ export function buildEconomics({
   const activeTasks = new Set(rows.filter((row) => known.has(row.id) && !(Date.parse(row.createdAt) > to)).map((row) => row.id));
   const spans = interventions.map((row) => interventionSpan(row, observedNow))
     .filter(({ start, end }) => start <= to && end >= from);
-  const merged = records.map((item) => ({ id: item.id, mergedMs: Date.parse(item.landing?.mergedAt) }))
-    .filter(({ mergedMs }) => within(mergedMs));
+  const merged = [...new Map(records.map((item) => [item.id, Date.parse(item.landing?.mergedAt)]))]
+    .map(([id, mergedMs]) => ({ id, mergedMs }))
+    .filter(({ mergedMs }) => Number.isFinite(mergedMs));
   const window = (days) => cohortWindow({
-    merged, regressions, observedNow, windowMs: days * DAY, available: availability.regressions,
+    merged, regressions, observedNow, from, to, windowMs: days * DAY, available: availability.regressions,
   });
   const occurrence = (row, source, at) => {
     const task = linkTask(row);

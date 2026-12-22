@@ -58,6 +58,54 @@ test("a missing charge or cost leaves totals unknown instead of zero", () => {
   );
 });
 
+test("an execution-only retry is charged as a failed attempt of the successful outcome", () => {
+  const [model] = build({
+    samples: [sample("task-1", 2, true, { costUsd: 1 })],
+    executions: [execution("task-1", 1, { kind: "measured", usd: 9 })],
+  }).models;
+  assert.deepEqual(
+    [model.attempts, model.failedRetries, model.totalUsd, model.failedUsd, model.costPerSuccessUsd, model.completeCostCoverage],
+    [2, 1, 10, 9, 10, true],
+  );
+});
+
+test("a stopped task's execution charge is dated by its task record", () => {
+  const stopped = [execution("task-2", 1, { kind: "measured", usd: 90 })];
+  const [model] = build({
+    records: [{ id: "task-2", kind: "bug", createdAt: at(-9), updatedAt: at(3) }],
+    samples: [sample("task-1", 1, true, { costUsd: 1 })],
+    executions: stopped,
+  }).models;
+  assert.deepEqual(
+    [model.attempts, model.failedRetries, model.totalUsd, model.failedUsd, model.cohorts.bug.attempts],
+    [2, 1, 91, 90, 1],
+  );
+  assert.deepEqual(build({ records: [{ id: "task-2", createdAt: at(-9) }], executions: stopped }).models, []);
+});
+
+test("an undatable execution charge makes the model's totals unknown", () => {
+  const orphan = [execution("run-x", 1, { kind: "measured", usd: 5 })];
+  const [model] = build({ samples: [sample("task-1", 1, true, { costUsd: 1 })], executions: orphan }).models;
+  assert.deepEqual(
+    [model.attempts, model.completeCostCoverage, model.totalUsd, model.failedUsd, model.costPerSuccessUsd],
+    [1, false, null, null, null],
+  );
+  const [alone] = build({ executions: orphan }).models;
+  assert.deepEqual([alone.model, alone.attempts, alone.completeCostCoverage, alone.totalUsd], ["m", 0, false, null]);
+});
+
+test("a 30 day preset measures tasks whose observation window matured inside it", () => {
+  const records = [merged("task-1", 55), merged("task-2", 30), merged("task-3", 90)];
+  const { window30d } = build({
+    records, from: T0 + 70 * DAY, to: T0 + 100 * DAY, observedNow: T0 + 100 * DAY,
+    regressions: [{ id: "r", taskId: "task-1", detectedAt: at(60) }],
+  }).regressions;
+  assert.deepEqual(
+    [window30d.status, window30d.matureTasks, window30d.immatureTasks, window30d.rate],
+    ["measured", 1, 1, 100],
+  );
+});
+
 test("samples outside the range are ignored and models sort by attempts then name", () => {
   const models = build({
     samples: [
