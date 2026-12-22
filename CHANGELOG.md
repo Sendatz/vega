@@ -4,13 +4,29 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 
+- Deterministic test budgets (`testBudget`) that meter test size and runtime effects without wall-clock limits, with `svega pr verify-budget` and `svega pr check-budget`. This repository holds new test units to zero subprocess, worker, timer, blocking-wait and network effects (`newUnitDefaults`) and only lets `scripts/test-budget-baseline.json` tighten.
+- Verified Changes admission: `svega pr verify-features` and `svega pr check-features`, signed admission required for unattended PR and task landings, post-merge holds with `svega pr list-holds` and `svega pr resolve-hold`.
+- `svega audit-architecture --policy <json-file> --base <rev> [--head <rev>]` audits architecture rules between two committed revisions.
+- Validated scope decisions on review (`svega task record-review --scope-target <key> --scope-decision <approve|split> --scope-reason <text>`). A task marked for splitting stays out of the implementation and approval loop.
+- Task check results now carry a runtime build-identity receipt, kept in task history.
+- Execution charge tracking: `svega agents record-execution <file>` and `svega agents executions` report measured, estimated and missing costs separately.
+- Independent approval of executable CI configuration: `ci-approval.yml` and `ci-approval-required.yml` check it against `SVEGA_APPROVED_CONFIG_SHA256`.
+- Completed standalone and task test modes record private timings in `test-timings.jsonl`.
+- An optional Vega Dashboard served on local loopback only, available from the source repository (`apps/dashboard`).
 - `svega agents compare --input <path>` compares recorded model trials from a JSON file. It needs all four arms (`low` and `reference` price tiers, each with `legacy` and `hardened` gates) covering the same task, base and repeat set, with one model per price tier and one observation period. It runs no models. A cost field (`implementationUsd`, `verificationUsd` or `ciUsd`) set to `null` makes that arm's total for the field, `totalUsd` and `costPerSuccessUsd` unknown, while leaving the field out is an error.
 - `svega pr watch-post-merge <pr> --release-check <name>` advises investigating the release and gives no revert command when every failed check is a named release check. With `--json` the status is `investigate-release`. The command still exits nonzero. A name cannot be both a release check and an expected check.
 
+### Changed
+
+- This repository's full test suite runs 8.1x faster, with scheduling tuned for cold CI and an incremental `npm run test:changed`.
+
 ### Fixed
 
+- Policy exceptions are rechecked for authorization and policy identity before review is invited, and any landing preview involving an exception requires human review.
 - `svega task next` now asks for a fresh independent review when no recorded review applies to the current change, for example after the approved base moves.
 - The dependency-cruiser check in `svega check` now finds both CLI filenames, `dependency-cruise.mjs` and `dependency-cruiser.mjs`, and picks the nearest installation found from the repository root before falling back to the one available to Vega.
 - Read-only lookups such as `svega doctor` can now reopen a local archive rule set that Vega already resolved, including after the archive file moves. The archive contents must be unchanged.
