@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 
 import { join } from 'node:path';
 
@@ -70,4 +70,38 @@ test('select-agent --economics preserves configured routing when no sample match
 
   assert.equal(await succeed('select-agent', '--economics', '--samples', 'samples.json', '--json'), await succeed('select-agent', '--json'));
   assert.equal(await succeed('select-agent', '--economics', '--samples', 'samples.json'), await succeed('select-agent'));
+});
+
+test('headless job-run records every round', async (t) => {
+  const { run, stored } = setupPureRepo(t, {
+    commandExecutor: async () => ({ exitCode: 1, stdout: '', stderr: '' }),
+  });
+
+  const result = await run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--max-fix-rounds', '1');
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]),
+    [[1, false, 'cheap'], [2, false, 'cheap']]);
+});
+
+test('headless job-run records attempts when finalization fails', async (t) => {
+  let cacheDir = '';
+  const { env, run, stored } = setupPureRepo(t, {
+    commandExecutor: async () => {
+      const runsDir = join(cacheDir, 'runs');
+      for (const entry of readdirSync(runsDir)) {
+        if (entry.endsWith('.json')) {
+          mkdirSync(join(runsDir, entry.slice(0, -'.json'.length), 'job-1', 'finalization.json'), { recursive: true });
+        }
+      }
+      return { exitCode: 1, stdout: '', stderr: '' };
+    },
+  });
+  cacheDir = env.SVEGA_CACHE_DIR ?? '';
+
+  const result = await run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--max-fix-rounds', '0', '--json');
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(JSON.parse(result.stdout).jobs[0].finalized, false);
+  assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]), [[1, false, 'cheap']]);
 });

@@ -16,7 +16,12 @@ import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync
 
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
-export function fixture(t: TestContext) {
+export function fixture(
+  t: TestContext,
+  options: {
+    readonly commandExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['commandExecutor'];
+  } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), 'svega-pyramid-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, 'repo');
@@ -37,7 +42,11 @@ export function fixture(t: TestContext) {
     };
 
     async function cli(...args: string[]) {
-      return runCliInProcess(['--cwd', cwd, ...args], { cwd, env: processEnv });
+      return runCliInProcess(['--cwd', cwd, ...args], {
+        cwd,
+        env: processEnv,
+        ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
+      });
     }
 
     async function json(args: readonly string[], code = 0): Promise<unknown> {

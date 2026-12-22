@@ -231,6 +231,15 @@ function tryEvalSimpleShellProbe(
   if (printfEnvVar !== null && printfEnvVar[1] !== undefined) {
     return buildWorkExecResult(0, String(options.env[printfEnvVar[1]] ?? ''));
   }
+  const testCatEq = /^test\s+"\$\(cat\s+'([^']+)'\)"\s+=\s+([A-Za-z0-9_.-]+)$/.exec(trimmed);
+  if (testCatEq !== null && testCatEq[1] !== undefined && testCatEq[2] !== undefined) {
+    try {
+      const val = readFileSync(testCatEq[1], 'utf8').replace(/\r?\n$/, '');
+      return buildWorkExecResult(val === testCatEq[2] ? 0 : 1, '');
+    } catch {
+      return buildWorkExecResult(1, '');
+    }
+  }
   const npmRunMatch = /^npm\s+run\s+([A-Za-z0-9_:-]+)$/.exec(trimmed);
   if (npmRunMatch !== null && npmRunMatch[1] !== undefined) {
     try {

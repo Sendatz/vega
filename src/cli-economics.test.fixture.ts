@@ -84,7 +84,12 @@ export function linkExitOneShim(targetPath: string): void {
   }
 }
 
-export function setupPureRepo(t: test.TestContext) {
+export function setupPureRepo(
+  t: test.TestContext,
+  options: {
+    readonly commandExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['commandExecutor'];
+  } = {},
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-economics-repo-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -116,7 +121,12 @@ export function setupPureRepo(t: test.TestContext) {
   };
   const run = async (...args: string[]) => runCliInProcess(
     ['--cwd', repo, '--home', home, ...args],
-    { cwd: repo, env, timeoutMs: 60_000 },
+    {
+      cwd: repo,
+      env,
+      timeoutMs: 60_000,
+      ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
+    },
   );
   const succeed = async (...args: string[]) => {
     const result = await run(...args);

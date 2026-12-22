@@ -15,16 +15,6 @@ import { economicsSamplesPath } from './core/economics-store.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
 
-function giveTargetsModels(repo: string, escalation?: { afterFailures: number; target: string }) {
-  writeFileSync(join(dirname(repo), 'home', '.config', 'svega', 'agents.json'), JSON.stringify({
-    version: 1, strategy: { kind: 'fixed', target: 'strong' }, ...(escalation === undefined ? {} : { escalation }),
-    targets: [
-      { id: 'cheap', harness: 'claude', costTier: 'low', model: 'vendor-small' },
-      { id: 'strong', harness: 'claude', costTier: 'high', model: 'vendor-large' },
-    ],
-  }));
-}
-
 function git(cwd: string, ...args: string[]): string {
   return (tryExecGitSyncInProcess(cwd, args) ?? execFileSync('git', args, { cwd, encoding: 'utf8' })).trim();
 }
@@ -207,41 +197,5 @@ test('agents economics counts one run when concurrent job-run finish calls both 
   const [summary] = JSON.parse(await succeed('agents', 'economics', '--json')).economics;
   assert.equal(summary.totalRuns, 1);
   assert.equal(summary.passedRuns, 1);
-});
-
-test('headless job-run records every round', async (t) => {
-  const { bin, run, stored } = setupRepo(t);
-  linkExitOneShim(join(bin, 'claude'));
-
-  const result = await run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--max-fix-rounds', '1');
-
-  assert.equal(result.status, 1, result.stderr);
-  assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]),
-    [[1, false, 'cheap'], [2, false, 'cheap']]);
-});
-
-test('headless job-run records attempts when finalization fails', async (t) => {
-  const { bin, run, stored } = setupRepo(t);
-  writeFileSync(join(bin, 'claude'),
-    '#!/bin/sh\nfor run in "$SVEGA_CACHE_DIR"/runs/*.json; do mkdir -p "${run%.json}/job-1/finalization.json"; done\nexit 1\n', { mode: 0o755 });
-
-  const result = await run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong', '--max-fix-rounds', '0', '--json');
-
-  assert.equal(result.status, 1, result.stderr);
-  assert.equal(JSON.parse(result.stdout).jobs[0].finalized, false);
-  assert.deepEqual(stored().map(({ attempt, passed, targetId }) => [attempt, passed, targetId]), [[1, false, 'cheap']]);
-});
-
-test('headless job-run keeps each attempt and its own target model across a retry escalation', async (t) => {
-  const { repo, bin, run, stored } = setupRepo(t);
-  giveTargetsModels(repo, { afterFailures: 1, target: 'strong' });
-  linkExitOneShim(join(bin, 'claude'));
-
-  const result = await run('job-run', 'run', '--prompt', 'Update notes', '--builder', 'cheap', '--verifier', 'strong',
-    '--allow-same-verifier', '--max-fix-rounds', '1');
-
-  assert.equal(result.status, 1, result.stderr);
-  assert.deepEqual(stored().map(({ attempt, passed, targetId, model }) => [attempt, passed, targetId, model]),
-    [[1, false, 'cheap', 'vendor-small'], [2, false, 'strong', 'vendor-large']]);
 });
 });

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { test } from 'node:test';
 
-import { fixture } from './inverted-pyramid.test.fixture.js';
+import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
 
 test('fleet rejects adding merged items directly, replaces owners, and requires verification before merge', async (t) => {
   const { cli, json } = fixture(t);
@@ -35,4 +35,62 @@ test('evolve apply rejects an unknown rule ID without changing the pack', async 
   assert.equal(result.status, 1, result.stdout);
   assert.match(result.stderr, /unknown evolved rule IDs: unknown-id/i);
   assert.equal(readFileSync(pack, 'utf8'), manifest);
+});
+
+test('verdict rejects invalid records, requires a patch-bound countersign, and carries across a rebase', async (t) => {
+  const { git, cli, json, commit } = fixture(t);
+  const base = commit('unit.test.js', "test('regression', () => {});\n", 'Add regression coverage');
+  git('switch', '-qc', 'topic');
+  git('rm', '-q', 'unit.test.js');
+  git('commit', '-qm', 'Remove obsolete test');
+  const originalHead = git('rev-parse', 'HEAD');
+  const options = ['--base', base, '--head', 'topic'];
+  const args = [...recordArgs('42'), ...options];
+  const rejected = async (reason: RegExp, ...flags: string[]) => {
+    const result = await cli(...args, ...flags);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, reason);
+  };
+  await rejected(/independent verifier/i, '--verifier', 'builder');
+  const empty = await cli('verdict', 'record', '--pr', '42', '--owner', 'builder', '--verifier', 'reviewer',
+    '--decision', 'pass', '--summary', 'No proof', '--evidence', '   ', ...options);
+  assert.equal(empty.status, 1, empty.stdout);
+  assert.match(empty.stderr, /live evidence/i);
+  await rejected(/countersign/i);
+  assert.deepEqual(await json(['verdict', 'list']), []);
+  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', ...options], 1), { valid: false });
+  const signerArgs = ['verdict', 'countersign', '--current', '--pr', '42', '--owner', 'builder', ...options,
+    '--reason', 'Obsolete behavior', '--proof', 'review/42'];
+  const selfSign = await cli(...signerArgs, '--by', 'builder');
+  assert.equal(selfSign.status, 1, selfSign.stdout);
+  assert.match(selfSign.stderr, /other than the author/i);
+  await json([...signerArgs, '--by', 'root']);
+  assert.deepEqual(await json(['verdict', 'list']), []);
+  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', ...options], 1), { valid: false });
+  assert.partialDeepStrictEqual(await json([...args, '--evidence', 'manual reproduction', '--gate-summary', 'Checks passed',
+    '--model', 'review-model', '--cost', '0.25', '--attempts', '1', '--duration-ms', '450']), {
+    decision: 'pass', headSha: originalHead, gateSummary: 'Checks passed', liveEvidence: ['test run', 'manual reproduction'],
+    metrics: { model: 'review-model', attempts: 1, durationMs: 450, estimatedCostUsd: 0.25 },
+  });
+
+  git('switch', '-q', 'main');
+  const trunk = commit('unrelated.txt', 'New trunk commit\n', 'Move trunk');
+  git('branch', '-f', 'topic', 'main');
+  git('switch', '-q', 'topic');
+  git('rm', '-q', 'unit.test.js');
+  git('commit', '-qm', 'Remove obsolete test');
+  assert.notEqual(git('rev-parse', 'HEAD'), originalHead);
+  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42']), { valid: true, carriedByPatchId: true });
+  assert.partialDeepStrictEqual(await json(['verdict', 'list']), [{ headSha: originalHead, baseSha: base }]);
+  commit('additional.txt', 'Changed patch\n', 'Change verified patch');
+  assert.partialDeepStrictEqual(await json(['verdict', 'check', '--pr', '42', '--base', trunk], 1), { valid: false });
+  assert.equal(git('status', '--porcelain'), '');
+
+  const rejectedArgs = [...recordArgs('44'), ...options];
+  assert.partialDeepStrictEqual(await json([...rejectedArgs, '--decision', 'fail']), { decision: 'fail' });
+  await json(['verdict', 'countersign', '--current', '--pr', '44', '--owner', 'builder', ...options,
+    '--by', 'root', '--reason', 'Obsolete behavior', '--proof', 'review/44']);
+  const repeated = await cli(...rejectedArgs);
+  assert.equal(repeated.status, 1, repeated.stdout);
+  assert.match(repeated.stderr, /already rejected/i);
 });

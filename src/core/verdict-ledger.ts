@@ -262,12 +262,27 @@ export async function changedPaths(worktreeRoot: string, range: string): Promise
         const remAdd = added.filter((a) => !usedAdd.has(a.path));
         let disjointSizes = remDel.length === 0 || remAdd.length === 0;
         if (!disjointSizes && remDel.length <= 8 && remAdd.length <= 8) {
-          const delSizes = await Promise.all(remDel.map(async (d) =>
-            d.oldMode === '160000' ? -1 : Buffer.byteLength((await tryReadLooseCommitFileUtf8(worktreeRoot, baseSha, d.path)) ?? '', 'utf8') || -1));
-          const addSizes = await Promise.all(remAdd.map(async (a) =>
-            a.newMode === '160000' ? -1 : Buffer.byteLength((await tryReadLooseCommitFileUtf8(worktreeRoot, headSha, a.path)) ?? '', 'utf8') || -1));
-          if (delSizes.every((s) => s > 0) && addSizes.every((s) => s > 0)) {
-            disjointSizes = delSizes.every((ds) => addSizes.every((as) => Math.min(ds, as) * 2 < Math.max(ds, as)));
+          const delTexts = await Promise.all(remDel.map((d) =>
+            d.oldMode === '160000' ? Promise.resolve(undefined) : tryReadLooseCommitFileUtf8(worktreeRoot, baseSha, d.path)));
+          const addTexts = await Promise.all(remAdd.map((a) =>
+            a.newMode === '160000' ? Promise.resolve(undefined) : tryReadLooseCommitFileUtf8(worktreeRoot, headSha, a.path)));
+          if (
+            delTexts.every((s): s is string => s !== undefined && s.length > 0 && !s.includes('\0'))
+            && addTexts.every((s): s is string => s !== undefined && s.length > 0 && !s.includes('\0'))
+          ) {
+            const gitChunks = (text: string): readonly string[] => text.match(/[^\n]{0,63}\n|[^\n]{1,64}/g) ?? [];
+            disjointSizes = delTexts.every((dt) => {
+              const ds = Buffer.byteLength(dt, 'utf8');
+              const dChunkSet = ds <= 4096 && !dt.includes('\r') ? new Set(gitChunks(dt)) : undefined;
+              return addTexts.every((at) => {
+                const as = Buffer.byteLength(at, 'utf8');
+                if (Math.min(ds, as) * 2 < Math.max(ds, as)) return true;
+                if (dChunkSet !== undefined && as <= 4096 && !at.includes('\r')) {
+                  return !gitChunks(at).some((chunk) => dChunkSet.has(chunk));
+                }
+                return false;
+              });
+            });
           }
         }
         if (disjointSizes) {
