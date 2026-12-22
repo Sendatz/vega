@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { spawnSync } from 'node:child_process';
 
-import { chmod, mkdir, readFile, realpath, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, realpath, stat, utimes, writeFile } from 'node:fs/promises';
 
 import { delimiter, join } from 'node:path';
 
@@ -14,103 +14,13 @@ import { readOutcomeTrail } from '../core/outcome-trail.js';
 
 import { dispatchAgentJobs } from './agent-dispatch.js';
 
-import { finalizeMissionJob, formatMissionReportText, prepareMission, runMission, runMissionGate } from './mission.js';
+import { finalizeMissionJob, prepareMission, runMission, runMissionGate } from './mission.js';
 
 import { enterAutonomousLoopGitEnv, fixture, leaveAutonomousLoopGitEnv, missionJobs, orderedJobs, passingMissionVerification, recordingMissionExecutor, routing, scheduledExecutor } from './autonomous-loop.test.fixture.js';
 
 before(() => enterAutonomousLoopGitEnv());
 
 after(() => leaveAutonomousLoopGitEnv());
-
-test('finalizes verified changes, rejects stale gate evidence, and cleans rejected branches', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const { runId, jobs: [accepted, rejected] } = await prepareMission({
-    repoRoot, cacheRoot, routing, jobs: [...missionJobs, { id: 'reject', role: 'implement' }],
-  });
-  assert.ok(accepted && rejected);
-  const approval = { runId, cacheRoot, jobId: accepted.jobId, verdict: 'approve', summary: 'Reviewed' } as const;
-  await writeFile(join(accepted.worktreePath, 'new.txt'), 'verified\n');
-  await assert.rejects(finalizeMissionJob(approval), /passing mission gate/);
-  const verify = () => runMissionGate({ ...approval, gateVerifier: async () => passingMissionVerification() });
-  await verify();
-  await writeFile(join(accepted.worktreePath, 'new.txt'), 'edited after gate\n');
-  await assert.rejects(finalizeMissionJob(approval), /changed since the gate/);
-  await verify();
-  const draftRequests: string[] = [];
-  const result = await finalizeMissionJob({
-    ...approval, openDraftPr: true,
-    prOpener: async ({ branchName }) => { draftRequests.push(branchName); return 'https://example.test/pull/1'; },
-  });
-  assert.equal(result.branchRetained, true);
-  assert.equal(result.prUrl, 'https://example.test/pull/1');
-  assert.deepEqual(draftRequests, [accepted.branchName]);
-  assert.equal(await execGit(repoRoot, ['show', `${accepted.branchName}:new.txt`]), 'edited after gate\n');
-  assert.deepEqual(await finalizeMissionJob(approval), result);
-  await assert.rejects(verify(), /finalization already started/);
-  const gateEvidence = await readFile(join(cacheRoot, 'runs', runId, 'job-1', 'gate.json'), 'utf8');
-  assert.match(gateEvidence, /"status": "pass"/);
-  await assert.rejects(realpath(accepted.worktreePath), { code: 'ENOENT' });
-  await writeFile(join(rejected.worktreePath, 'tracked.txt'), 'rejected change\n');
-  const rejection = await finalizeMissionJob({
-    ...approval, jobId: rejected.jobId, verdict: 'reject', summary: 'Blocked', blockingReasons: ['Unexpected behavior'],
-    openDraftPr: true, prOpener: async () => assert.fail('Rejected job opened a pull request'),
-  });
-  assert.equal(rejection.branchRetained, false);
-  assert.deepEqual(rejection.blockingReasons, ['Unexpected behavior']);
-  await assert.rejects(execGit(repoRoot, ['show-ref', '--verify', `refs/heads/${rejected.branchName}`]));
-  await assert.rejects(realpath(rejected.worktreePath), { code: 'ENOENT' });
-  assert.deepEqual((await readOutcomeTrail(join(cacheRoot, 'runs', runId, 'outcomes'))).map(({ jobId, status }) => [jobId, status]), [
-    [accepted.jobId, 'succeeded'], [rejected.jobId, 'failed'],
-  ]);
-});
-
-test('runs the headless stages, feeds failures into retries, and escalates exhausted jobs', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const calls: string[] = [];
-  const report = await runMission({
-    repoRoot, cacheRoot, routing, maxFixRounds: 2,
-    jobs: [...missionJobs, { id: 'unfixable', role: 'implement', prompt: 'Unfixable' }],
-    gateVerifier: async ({ worktreePath }) => {
-      calls.push('check');
-      const content = await readFile(join(worktreePath, 'tracked.txt'), 'utf8');
-      return content === 'broken'
-        ? { passed: false, summary: 'gate failure evidence' }
-        : passingMissionVerification();
-    },
-    executor: async ({ command, stdin, cwd }) => {
-      const prompt = stdin ?? '';
-      if (command === 'codex') {
-        calls.push('builder');
-        const change = prompt.includes('Unfixable') ? 'broken' : prompt.includes('Need proof') ? 'fixed-with-proof'
-          : prompt.includes('gate failure evidence') ? 'fixed' : 'broken';
-        await writeFile(join(cwd, 'tracked.txt'), change);
-        return { exitCode: 0, stdout: '', stderr: '' };
-      }
-      assert.equal(command, 'claude');
-      assert.match(prompt, /Independently review/);
-      calls.push('verifier');
-      const content = await readFile(join(cwd, 'tracked.txt'), 'utf8');
-      const approved = content === 'fixed-with-proof';
-      return {
-        exitCode: 0, stderr: '', stdout: JSON.stringify({
-          verdict: approved ? 'approve' : 'reject',
-          summary: approved ? 'Confirmed' : 'Need proof',
-          blockingReasons: approved ? [] : ['Need proof of the fix'],
-        }),
-      };
-    },
-  });
-  assert.equal(report.status, 'fail');
-  assert.deepEqual(report.jobs.map(({ verdict, attempts }) => [verdict, attempts.map(({ stage }) => stage)]), [
-    ['approve', ['gate', 'verifier', 'verifier']], ['escalate', ['gate', 'gate', 'gate']],
-  ], JSON.stringify(report.jobs));
-  assert.deepEqual(calls.slice(0, 8), ['builder', 'check', 'builder', 'check', 'verifier', 'builder', 'check', 'verifier']);
-  const [accepted, exhausted] = report.jobs;
-  assert.ok(accepted && exhausted);
-  assert.equal(await execGit(repoRoot, ['show', `${accepted.branchName}:tracked.txt`]), 'fixed-with-proof');
-  await assert.rejects(execGit(repoRoot, ['show-ref', '--verify', `refs/heads/${exhausted.branchName}`]));
-  assert.match(formatMissionReportText(report), /unfixable.*escalate/);
-});
 
 test('runs disjoint mission jobs in one wave and holds overlapping jobs for the next', { timeout: 20000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);

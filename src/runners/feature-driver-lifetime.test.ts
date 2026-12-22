@@ -79,11 +79,11 @@ after(leaveFeatureDriverGitEnv);
 
 test('a hung exercise is bounded and its process group is killed', async (t) => {
   const feature = await runOne(t, {
-    kind: 'custom', timeoutMs: 500,
+    kind: 'custom', timeoutMs: 120,
     exercise: 'echo $$ > "$PID_DIR/leader.pid"; sleep 60 & echo $! > "$PID_DIR/child.pid"; wait',
   }, ['leader', 'child']);
   assert.equal(feature.status, 'fail');
-  assert.deepEqual(feature.reasons, ['Exercise exceeded 500ms.']);
+  assert.deepEqual(feature.reasons, ['Exercise exceeded 120ms.']);
   assert.equal(feature.steps.exercise?.timedOut, true);
   assert.equal(feature.steps.exercise.exitCode, null);
 });

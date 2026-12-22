@@ -34,7 +34,7 @@ writeFileSync(process.env.SVEGA_OBSERVED_JSON, JSON.stringify({ state, extra: tr
 process.exit(state === 'broken' ? 1 : 0);
 `;
 
-interface Fixture {
+export interface Fixture {
   readonly options: VerifiedCandidateOptions;
   readonly parent: string;
   readonly root: string;

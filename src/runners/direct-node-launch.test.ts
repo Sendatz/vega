@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { previewTestCommand, runGenericTest } from './generic.js';
 
@@ -39,61 +39,67 @@ function run(
   });
 }
 
-test('runs the selected normal or isolated literal Node pair directly', async (context) => {
-  const { worktreeRoot, cacheRoot, marker } = await fixture(context);
-  const normal = await run(worktreeRoot, cacheRoot, nodeCommand);
+describe('direct-node-launch', { concurrency: 2 }, () => {
+test('runs the selected normal or isolated literal Node pair directly', async (t) => {
+  const { worktreeRoot: wt, cacheRoot, marker } = await fixture(t);
+  const [normal, isolated] = await Promise.all([
+    run(wt, cacheRoot, nodeCommand),
+    run(wt, cacheRoot, 'exit 19', { isolated: true, isolatedCommand: nodeCommand }),
+  ]);
   assert.equal(normal.execution?.status, 'success');
-  const isolated = await run(worktreeRoot, cacheRoot, 'exit 19', { isolated: true, isolatedCommand: nodeCommand });
   assert.equal(isolated.execution?.status, 'success');
   assert.equal(await readFile(marker, 'utf8'), '11');
   assert.deepEqual(await readdir(cacheRoot), []);
 });
 
-test('runs a direct pair under the read-only worktree sandbox on macOS', { skip: process.platform !== 'darwin' }, async (context) => {
-  const { worktreeRoot, cacheRoot } = await fixture(context);
-  const result = await run(worktreeRoot, cacheRoot, nodeCommand, { readOnlyWorktree: true });
+test('runs a direct pair under the read-only worktree sandbox on macOS', { skip: process.platform !== 'darwin' }, async (t) => {
+  const { worktreeRoot: wt, cacheRoot } = await fixture(t);
+  const result = await run(wt, cacheRoot, nodeCommand, { readOnlyWorktree: true });
   assert.equal(result.execution?.status, 'success');
 });
 
-test('preserves preview and execution behavior for trimmed, filtered, overridden and missing inputs', async (context) => {
-  const { worktreeRoot, cacheRoot } = await fixture(context);
+test('preserves preview and execution behavior for trimmed, filtered, overridden and missing inputs', async (t) => {
+  const { worktreeRoot: wt, cacheRoot } = await fixture(t);
   const trailingCommand = `${nodeCommand}\n`;
-  assert.equal(previewTestCommand({ worktreeRoot, mode: 'unit', spec: { command: trailingCommand } }).command, nodeCommand);
-  const trailing = await run(worktreeRoot, cacheRoot, trailingCommand);
+  assert.equal(previewTestCommand({ worktreeRoot: wt, mode: 'unit', spec: { command: trailingCommand } }).command, nodeCommand);
+  const [trailing, filtered, overridden] = await Promise.all([
+    run(wt, cacheRoot, trailingCommand),
+    run(wt, cacheRoot, nodeCommand, { file: script }),
+    run(wt, cacheRoot, nodeCommand, { env: { NODE_OPTIONS: '' } }),
+  ]);
   assert.equal(trailing.command, nodeCommand);
   assert.equal(trailing.status, 'pass');
   assert.equal(trailing.execution?.status, 'unknown');
-  const filtered = await run(worktreeRoot, cacheRoot, nodeCommand, { file: script });
   assert.equal(filtered.status, 'pass');
   assert.equal(filtered.execution?.status, 'success');
-  const overridden = await run(worktreeRoot, cacheRoot, nodeCommand, { env: { NODE_OPTIONS: '' } });
   assert.equal(overridden.status, 'pass');
   assert.equal(overridden.execution?.status, 'unknown');
-  await rm(join(worktreeRoot, script));
-  const missing = await run(worktreeRoot, cacheRoot, nodeCommand);
+  await rm(join(wt, script));
+  const missing = await run(wt, cacheRoot, nodeCommand);
   assert.equal(missing.status, 'pass');
   assert.equal(missing.execution?.status, 'unknown');
 });
 
-test('keeps untrusted and dry-run commands from launching and reports direct Node failures', async (context) => {
-  const { worktreeRoot, cacheRoot } = await fixture(context);
-  const untrusted = await run(worktreeRoot, cacheRoot, nodeCommand, { trustStatus: 'untrusted' });
+test('keeps untrusted and dry-run commands from launching and reports direct Node failures', async (t) => {
+  const { worktreeRoot: wt, cacheRoot } = await fixture(t);
+  const untrusted = await run(wt, cacheRoot, nodeCommand, { trustStatus: 'untrusted' });
   assert.equal(untrusted.execution?.status, 'not-run');
-  const dryRun = await run(worktreeRoot, cacheRoot, nodeCommand, { dryRun: true });
+  const dryRun = await run(wt, cacheRoot, nodeCommand, { dryRun: true });
   assert.equal(dryRun.execution?.status, 'not-run');
-  await writeFile(join(worktreeRoot, script), "require('node:test')('failure',()=>{throw Error('failed')})");
-  const failed = await run(worktreeRoot, cacheRoot, nodeCommand);
+  await writeFile(join(wt, script), "require('node:test')('failure',()=>{throw Error('failed')})");
+  const failed = await run(wt, cacheRoot, nodeCommand);
   assert.equal(failed.execution?.status, 'failure');
 });
 
-test('executes symlinked pair members through the existing shell behavior', async (context) => {
-  const { root, worktreeRoot, cacheRoot } = await fixture(context);
-  const scriptPath = join(worktreeRoot, script);
+test('executes symlinked pair members through the existing shell behavior', async (t) => {
+  const { root, worktreeRoot: wt, cacheRoot } = await fixture(t);
+  const scriptPath = join(wt, script);
   const outside = join(root, 'outside.cjs');
   await writeFile(outside, "require('node:test')('arithmetic',()=>{})");
   await rm(scriptPath);
   await symlink(outside, scriptPath);
-  const result = await run(worktreeRoot, cacheRoot, nodeCommand);
+  const result = await run(wt, cacheRoot, nodeCommand);
   assert.equal(result.status, 'pass');
   assert.equal(result.execution?.status, 'unknown');
+});
 });
