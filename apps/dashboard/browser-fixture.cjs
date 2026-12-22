@@ -117,6 +117,7 @@ async function startDashboard(t, { now = Date.now(), ai, engine = "chromium", mo
         attempts: data.explore.attempts,
         now,
         verdicts: async () => [],
+        economics: { executions: [], interventions: [], regressions: [], availability: { samples: true, executions: false, interventions: false, regressions: false } },
       }),
     };
   };
