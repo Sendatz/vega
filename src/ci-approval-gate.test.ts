@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+
+interface ScriptResult {
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+type DigestRunner = (input: { readonly argv: readonly string[] }) => ScriptResult;
+type ApprovalGateRunner = (input: { readonly argv: readonly string[]; readonly env: NodeJS.ProcessEnv }) => ScriptResult;
 
 const cacheRoot = resolveCacheRoot();
 await ensureDir(cacheRoot);
@@ -23,6 +32,17 @@ const executableFiles: ReadonlyMap<string, string> = new Map([
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+
+const digestMod: unknown = await import(pathToFileURL(digestScript).href);
+const gateMod: unknown = await import(pathToFileURL(approvalGateScript).href);
+if (!isRecord(digestMod) || typeof digestMod.runCiConfigDigest !== 'function') {
+  throw new Error('runCiConfigDigest export missing');
+}
+if (!isRecord(gateMod) || typeof gateMod.runCiApprovalGate !== 'function') {
+  throw new Error('runCiApprovalGate export missing');
+}
+const runCiConfigDigest = digestMod.runCiConfigDigest as DigestRunner;
+const runCiApprovalGate = gateMod.runCiApprovalGate as ApprovalGateRunner;
 
 function candidateFixture(t: TestContext, files: ReadonlyMap<string, string>) {
   const outer = mkdtempSync(join(cacheRoot, 'svega-approval-enforcement-'));
@@ -46,8 +66,8 @@ function candidateFixture(t: TestContext, files: ReadonlyMap<string, string>) {
 
 type Fixture = ReturnType<typeof candidateFixture>;
 
-function runDigest({ root, env }: Fixture) {
-  return spawnSync(process.execPath, [digestScript, '--root', root], { cwd: root, env, encoding: 'utf8' });
+function runDigest({ root }: Fixture): ScriptResult {
+  return runCiConfigDigest({ argv: ['--root', root] });
 }
 
 function executableConfigDigest(fixture: Fixture): string {
@@ -60,12 +80,13 @@ function executableConfigDigest(fixture: Fixture): string {
   return parsed.configHash;
 }
 
-function runApprovalGate(fixture: Fixture, outputPath: string, approvedDigest?: string) {
+function runApprovalGate(fixture: Fixture, outputPath: string, approvedDigest?: string): ScriptResult {
   const env = { ...fixture.env };
   if (approvedDigest !== undefined) env[approvalVariable] = approvedDigest;
-  return spawnSync(process.execPath, [
-    approvalGateScript, '--root', fixture.root, '--output', outputPath, '--report', join(fixture.outer, 'report.json'),
-  ], { cwd: fixture.root, encoding: 'utf8', env });
+  return runCiApprovalGate({
+    argv: ['--root', fixture.root, '--output', outputPath, '--report', join(fixture.outer, 'report.json')],
+    env,
+  });
 }
 
 function shellQuote(value: string): string {
@@ -76,28 +97,26 @@ function overlayWithProtectedCommand(command: string): string {
   return JSON.stringify({ checks: [{ id: 'protected', command }] }, null, 2) + '\n';
 }
 
-function vegaTrustDigest(t: TestContext, files: ReadonlyMap<string, string>): string {
+async function vegaTrustDigest(t: TestContext, files: ReadonlyMap<string, string>): Promise<string> {
   const { root, home, env } = candidateFixture(t, files);
-  execFileSync('git', ['init', '-q'], { cwd: root, env });
-  const result = spawnSync(process.execPath, [
-    join(project, 'bin', 'svega'), 'trust', 'status', '--cwd', root, '--home', home, '--json',
-  ], { cwd: root, env, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+  initEmptyMainGitRepo(root);
+  const result = await runCliInProcess(['trust', 'status', '--cwd', root, '--home', home, '--json'], { cwd: root, env });
+  assert.equal(result.code, 0, result.stderr);
   const parsed: unknown = JSON.parse(result.stdout);
   assert.ok(isRecord(parsed) && typeof parsed.currentHash === 'string');
   return parsed.currentHash;
 }
 
-test('local enforcement digest matches the Vega trust digest for overlay and dependency-cruiser inputs', (t) => {
+test('local enforcement digest matches the Vega trust digest for overlay and dependency-cruiser inputs', async (t) => {
   const fixture = candidateFixture(t, executableFiles);
 
-  assert.equal(executableConfigDigest(fixture), vegaTrustDigest(t, executableFiles));
+  assert.equal(executableConfigDigest(fixture), await vegaTrustDigest(t, executableFiles));
 });
 
-test('approval gate accepts the Vega trust digest for a dependency-cruiser config alone', (t) => {
+test('approval gate accepts the Vega trust digest for a dependency-cruiser config alone', async (t) => {
   const files = new Map([['.dependency-cruiser.cjs', cruiserText]]);
   const fixture = candidateFixture(t, files);
-  const digest = vegaTrustDigest(t, files);
+  const digest = await vegaTrustDigest(t, files);
   assert.equal(executableConfigDigest(fixture), digest);
 
   const outputPath = join(fixture.outer, 'github-output');
@@ -106,12 +125,12 @@ test('approval gate accepts the Vega trust digest for a dependency-cruiser confi
   assert.equal(readFileSync(outputPath, 'utf8'), `digest=${digest}\ndecision=approved\n`);
 });
 
-test('one extra newline in the dependency-cruiser config invalidates its approval', (t) => {
+test('one extra newline in the dependency-cruiser config invalidates its approval', async (t) => {
   const path = '.dependency-cruiser.cjs';
-  const approvedDigest = vegaTrustDigest(t, new Map([[path, cruiserText]]));
+  const approvedDigest = await vegaTrustDigest(t, new Map([[path, cruiserText]]));
   const files = new Map([[path, cruiserText + '\n']]);
   const fixture = candidateFixture(t, files);
-  const changedDigest = vegaTrustDigest(t, files);
+  const changedDigest = await vegaTrustDigest(t, files);
   assert.notEqual(changedDigest, approvedDigest);
   assert.equal(executableConfigDigest(fixture), changedDigest);
 

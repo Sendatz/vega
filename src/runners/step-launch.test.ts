@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict';
-
-import { execFileSync } from 'node:child_process';
-
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-
 import { join } from 'node:path';
-
 import { after, before, describe, test } from 'node:test';
-
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-
 import { launchStep } from './step-launch.js';
+
+function execOut(file: string, args: readonly string[], opts: { readonly cwd?: string; readonly env: NodeJS.ProcessEnv }): Promise<string> {
+  return new Promise((res, rej) => {
+    execFile(file, args, { ...opts, encoding: 'utf8' }, (err, stdout) => (err ? rej(err) : res(stdout)));
+  });
+}
 
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -99,7 +98,7 @@ interface Reported {
   coverage: string | null;
 }
 
-describe('launchStep', () => {
+describe('launchStep', { concurrency: 2 }, () => {
   let scratch = '';
 
   before(async () => {
@@ -118,30 +117,21 @@ describe('launchStep', () => {
   });
 
   async function fromCoveredParent(mode: 'default' | 'undefined' | 'frozen' | 'explicit') {
-    const parentCoverage = join(scratch, `${mode} parent coverage`);
-    const explicitCoverage = join(scratch, `${mode} explicit coverage`);
-    await ensureDir(parentCoverage);
-    await ensureDir(explicitCoverage);
-    const output = execFileSync(
+    const [pCov, eCov] = [join(scratch, `${mode} p-cov`), join(scratch, `${mode} e-cov`)];
+    await Promise.all([ensureDir(pCov), ensureDir(eCov)]);
+    const out = await execOut(
       process.execPath,
-      [join(scratch, 'parent.mjs'), `${node} report.cjs`, scratch, mode, explicitCoverage],
-      {
-        env: { PATH: process.env['PATH'] ?? '', NODE_V8_COVERAGE: parentCoverage, PARENT_ONLY_MARKER: 'parent' },
-        encoding: 'utf8',
-        timeout: 15_000,
-      },
+      [join(scratch, 'parent.mjs'), `${node} report.cjs`, scratch, mode, eCov],
+      { env: { PATH: process.env['PATH'] ?? '', NODE_V8_COVERAGE: pCov, PARENT_ONLY_MARKER: 'parent' } },
     );
-    const observed = JSON.parse(output) as Observed;
+    const observed = JSON.parse(out) as Observed;
     assert.equal(observed.code, 0);
     const child = JSON.parse(observed.stdout) as Reported;
-    const hasChildCoverage = async (directory: string): Promise<boolean> =>
-      (await readdir(directory)).some((name) => name.startsWith(`coverage-${child.pid}-`));
+    const hasCov = async (d: string) => (await readdir(d)).some((n) => n.startsWith(`coverage-${child.pid}-`));
     return {
-      observed,
-      child,
-      explicitCoverage,
-      inParentDirectory: await hasChildCoverage(parentCoverage),
-      inExplicitDirectory: await hasChildCoverage(explicitCoverage),
+      observed, child, explicitCoverage: eCov,
+      inParentDirectory: await hasCov(pCov),
+      inExplicitDirectory: await hasCov(eCov),
     };
   }
 
@@ -166,11 +156,9 @@ describe('launchStep', () => {
     assert.deepEqual(result.observed.keysAfter, result.observed.keys);
   });
 
-  test('leaves out a label inherited from Object.prototype', () => {
-    const output = execFileSync(process.execPath, [join(scratch, 'polluted.mjs'), `${node} report.cjs`, scratch], {
+  test('leaves out a label inherited from Object.prototype', async () => {
+    const output = await execOut(process.execPath, [join(scratch, 'polluted.mjs'), `${node} report.cjs`, scratch], {
       env: { PATH: process.env['PATH'] ?? '' },
-      encoding: 'utf8',
-      timeout: 15_000,
     });
     const observed = JSON.parse(output) as { code: number | null; stdout: string; unchanged: boolean };
     assert.equal(observed.code, 0);
@@ -201,11 +189,11 @@ describe('launchStep', () => {
     assert.equal((launched.error as NodeJS.ErrnoException).code, 'ENOTDIR');
   });
 
-  test('reports a launch that could not open output streams as a failure', () => {
-    const output = execFileSync(
+  test('reports a launch that could not open output streams as a failure', async () => {
+    const output = await execOut(
       '/bin/sh',
       ['-c', 'ulimit -n 64; exec "$0" "$@"', process.execPath, join(scratch, 'exhausted.mjs'), `${node} report.cjs`],
-      { cwd: scratch, env: { PATH: process.env['PATH'] ?? '' }, encoding: 'utf8', timeout: 15_000 },
+      { cwd: scratch, env: { PATH: process.env['PATH'] ?? '' } },
     );
     assert.deepEqual(JSON.parse(output), { ok: false });
   });
