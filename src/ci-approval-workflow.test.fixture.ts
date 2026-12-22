@@ -10,16 +10,31 @@ import { ensureDir, resolveCacheRoot } from './core/cache.js';
 
 const workflowPath = '.github/workflows/ci-approval.yml';
 
-type Runner = (input: { argv: string[]; env: NodeJS.ProcessEnv }) => Promise<{
+type FetchImpl = (
+  url: string,
+  init?: { readonly headers?: Readonly<Record<string, string>>; readonly signal?: AbortSignal },
+) => Promise<Response>;
+
+type Runner = (input: { argv: string[]; env: NodeJS.ProcessEnv; fetchImpl?: FetchImpl }) => Promise<{
   status: number;
   stdout: string;
   stderr: string;
 }>;
 
+type SyncRunner = (input: { argv?: string[]; env?: NodeJS.ProcessEnv }) => {
+  status: number;
+  stdout: string;
+  stderr: string;
+};
+
 const { runCiApprovalProducer }: { runCiApprovalProducer: Runner } =
   await import(new URL('../scripts/ci-approval-producer.mjs', import.meta.url).href);
 const { runCiApprovalConsumer }: { runCiApprovalConsumer: Runner } =
   await import(new URL('../scripts/ci-approval-consumer.mjs', import.meta.url).href);
+const { runCiApprovalGate }: { runCiApprovalGate: SyncRunner } =
+  await import(new URL('../scripts/ci-approval-gate.mjs', import.meta.url).href);
+const { runCiConfigDigest }: { runCiConfigDigest: SyncRunner } =
+  await import(new URL('../scripts/ci-config-digest.mjs', import.meta.url).href);
 
 export function recordArchive(record: Buffer): Buffer {
   const name = Buffer.from('approval-record.json');
@@ -86,12 +101,10 @@ async function githubFixture(
     [`${prefix}/actions/workflows/ci-approval.yml/runs`, JSON.stringify({ workflow_runs: [run] })],
   ]);
   if (inMemoryFetch) {
-    t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
-    t.mock.method(globalThis, 'fetch', async (inputUrl: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(typeof inputUrl === 'string' ? inputUrl : inputUrl instanceof URL ? inputUrl.href : inputUrl.url);
-      const method = (init?.method ?? 'GET').toUpperCase();
+    const fetchImpl: FetchImpl = async (rawUrl, init) => {
+      const url = new URL(rawUrl);
       const authHeader = new Headers(init?.headers).get('authorization');
-      if (method === 'GET' && authHeader === 'Bearer fixture') {
+      if (authHeader === 'Bearer fixture') {
         const body = responses.get(url.pathname);
         if (body !== undefined) {
           return typeof body === 'string' ? new Response(body, { status: 200 }) : new Response(new Uint8Array(body), { status: 200 });
@@ -104,9 +117,19 @@ async function githubFixture(
         }
       }
       return new Response('', { status: 403 });
+    };
+    t.mock.method(AbortSignal, 'timeout', () => new AbortController().signal);
+    t.mock.method(globalThis, 'fetch', async (inputUrl: string | URL | Request, init?: RequestInit) => {
+      const resolvedUrl = typeof inputUrl === 'string' ? inputUrl : inputUrl instanceof URL ? inputUrl.href : inputUrl.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method !== 'GET') return new Response('', { status: 403 });
+      const headers: Record<string, string> = {};
+      new Headers(init?.headers).forEach((value, key) => { headers[key] = value; });
+      return fetchImpl(resolvedUrl, { headers });
     });
     return {
       url: 'https://api.github.test',
+      fetchImpl,
       publish(name: string, record: Buffer) {
         responses.set(`${prefix}/actions/runs/123/artifacts`, JSON.stringify({ artifacts: [{ id: 789, name }] }));
         responses.set(`${prefix}/actions/artifacts/789/zip`, recordArchive(record));
@@ -134,6 +157,7 @@ async function githubFixture(
   assert.ok(address && typeof address === 'object');
   return {
     url: `http://127.0.0.1:${address.port}`,
+    fetchImpl: undefined,
     publish(name: string, record: Buffer) {
       responses.set(`${prefix}/actions/runs/123/artifacts`, JSON.stringify({ artifacts: [{ id: 789, name }] }));
       responses.set(`${prefix}/actions/artifacts/789/zip`, recordArchive(record));
@@ -180,6 +204,7 @@ export async function produceArtifact(
       GITHUB_RUN_ATTEMPT: String(run.run_attempt),
       SVEGA_APPROVED_CONFIG_SHA256: scenario.approval ?? '',
     },
+    ...(api.fetchImpl === undefined ? {} : { fetchImpl: api.fetchImpl }),
   });
   assert.equal(produced.status, 0, produced.stderr);
   const outputs = readFileSync(output, 'utf8');
@@ -188,10 +213,13 @@ export async function produceArtifact(
   const bytes = readFileSync(record);
   api.publish(artifactName, bytes);
   const evidence: Record<string, unknown> = JSON.parse(bytes.toString('utf8'));
-  return { root, candidate, env, evidence, headRepo };
+  return { root, candidate, env, evidence, headRepo, fetchImpl: api.fetchImpl };
 }
 
-export { base, digest, hash, head, merge, runCiApprovalConsumer, scenarios, testedBase, workflowPath };
+export {
+  base, digest, hash, head, merge, runCiApprovalConsumer, runCiApprovalGate, runCiConfigDigest,
+  scenarios, testedBase, workflowPath,
+};
 
 const { homepage }: { homepage: string } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 export const workflowRepository = new URL(homepage).pathname.slice(1);

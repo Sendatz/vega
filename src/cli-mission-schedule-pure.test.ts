@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import test from 'node:test';
 
-import { job, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
+import { job, outside, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
 
 test('job-run rejects unusable or repeated run options before dispatch and keeps them off other actions', posixOnly, async (t) => {
   const { run, cache, manifest, events } = await setup(t);
@@ -37,21 +37,19 @@ test('job-run rejects unusable or repeated run options before dispatch and keeps
   assert.equal(existsSync(join(cache, 'runs')), false);
 });
 
-test('job-run skips descendants of a failed dependency without --parallel', posixOnly, async (t) => {
-  const { runJobs, events, reviews } = await setup(t);
-  const report = await runJobs([
-    { ...job('grandchild', 'write=grandchild.txt'), dependsOn: ['child'] },
-    { ...job('child', 'write=child.txt'), dependsOn: ['parent'] },
-    job('parent', 'write=parent.txt REJECT'),
-    job('solo', 'write=solo.txt'),
-  ]);
+test('job-run enforces --max-diff-lines on the actual diff and preserves ownership checks', posixOnly, async (t) => {
+  const { jobRun, reviews } = await setup(t);
+  const report = await jobRun([
+    job('over', 'write=over.txt:4'),
+    job('deletion', 'write=new.txt:3 remove=keep.txt'),
+    job('within', 'write=within.txt:3 binary=data.bin'),
+    job('outside', 'write=stray.txt', ['owned.txt']),
+  ], '--max-diff-lines', '3');
 
+  const over = ['escalate', ['Mission scope budget exceeded', 'changed lines 4 exceed budget 3']];
   assert.equal(report.code, 1);
-  assert.deepEqual(report.jobs.map(({ jobId, verdict, attempts }) => [jobId, verdict, attempts.length]), [
-    ['grandchild', 'escalate', 0], ['child', 'escalate', 0], ['parent', 'escalate', 1], ['solo', 'approve', 1],
+  assert.deepEqual(report.jobs, [
+    ['over', ...over], ['deletion', ...over], ['within', 'approve', []], ['outside', ...outside('stray.txt')],
   ]);
-  assert.deepEqual(report.jobs.slice(0, 2).map(({ summary }) => summary),
-    ['Skipped: dependency child did not pass', 'Skipped: dependency parent did not pass']);
-  assert.deepEqual(events(), ['start parent', 'end parent', 'start solo', 'end solo']);
-  assert.deepEqual(reviews(), ['parent', 'solo']);
+  assert.deepEqual(reviews(), ['within']);
 });

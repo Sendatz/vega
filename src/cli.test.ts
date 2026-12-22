@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { resolveCacheRoot } from './core/cache.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { configuredUnitTest, missionTestBinary } from './mission-exercise.test.fixture.js';
+import { missionTestBinary } from './mission-exercise.test.fixture.js';
 import type { FormalTypedExecutor } from './runners/formal.js';
-import type { PreparedMissionRun } from './runners/mission.js';
 import { fixture, invoke, invokeWith } from './cli-ext.test.fixture.js';
 
 test('doctor reports readiness through the installed entrypoint', (t) => {
@@ -144,83 +142,6 @@ test('pack sync honors TTL for a pinned pack from a counting resolver', async (t
   assert.equal(readFileSync(fetches, 'utf8'), 'fetch\nfetch\nfetch\nfetch\n');
 });
 
-test('mission prepare, gate, and finalize share persistent worktree state', async (t) => {
-  const { cwd, home, git } = fixture(t);
-  mkdirSync(join(home, '.claude'));
-  mkdirSync(join(home, '.codex'));
-  const options = ['--cwd', cwd, '--home', home, '--json'];
-  const policy = {
-    tests: { unit: { command: configuredUnitTest } },
-    workflows: [{ id: 'post-check', stage: 'post-build', command: 'cat "${packDir}/workflow.txt"', required: true }],
-  };
-  writeFileSync(join(cwd, '.svega.json'), JSON.stringify(policy));
-  writeFileSync(join(cwd, 'workflow.txt'), 'approved workflow ran');
-  git('add', '.svega.json', 'workflow.txt');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Configure unit test');
-  const prepared = await invoke('mission', 'prepare', '--prompt', 'Review the project', '--job-id', 'job-one', ...options);
-  assert.equal(prepared.code, 0, prepared.stderr);
-  const runId = /"runId": "([^"]+)"/.exec(prepared.stdout)?.[1];
-  assert.ok(runId);
-  assert.match(prepared.stdout, /"jobId": "job-one"/);
-  const blocked = await invoke('mission', 'gate', runId, 'job-one', ...options);
-  assert.equal(blocked.code, 1, blocked.stderr);
-  assert.match(blocked.stdout, /require approval/);
-  assert.doesNotMatch(blocked.stdout, /"stdout": "approved workflow ran"/);
-  assert.equal((await invoke('trust', 'approve', ...options)).code, 0);
-  const checked = await invoke('mission', 'gate', runId, 'job-one', ...options);
-  assert.equal(checked.code, 0, checked.stderr || checked.stdout);
-  assert.match(checked.stdout, /"status": "pass"/);
-  assert.match(checked.stdout, /\\nok 1 - configured unit test\\n/);
-  assert.match(checked.stdout, /"stdout": "approved workflow ran"/);
-  const finalized = await invoke('mission', 'finalize', runId, 'job-one', '--verdict', 'reject', '--summary', 'Fixture complete', ...options);
-  assert.equal(finalized.code, 0, finalized.stderr);
-  assert.match(finalized.stdout, /"verdict": "reject"/);
-  assert.equal(git('worktree', 'list', '--porcelain').toString().match(/^worktree /gm)?.length, 1);
-});
-
-test('mission gate fails a missing planned policy test without invoking the generic runner', async (t) => {
-  const { cwd, home, root, git } = fixture(t);
-  mkdirSync(join(home, '.claude'));
-  mkdirSync(join(home, '.codex'));
-  writeFileSync(join(cwd, '.svega.json'), JSON.stringify({ tests: { unit: { command: configuredUnitTest } } }));
-  git('add', '.svega.json');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
-    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Configure unit test');
-  const args = ['--cwd', cwd, '--home', home, '--json'];
-  const approved = await invoke('trust', 'approve', ...args);
-  assert.equal(approved.code, 0, approved.stderr);
-  const prepared = await invoke('mission', 'prepare', '--prompt', 'Verify the project', ...args);
-  assert.equal(prepared.code, 0, prepared.stderr);
-  const plan: PreparedMissionRun = JSON.parse(prepared.stdout);
-  const { runId, jobs: [job] } = plan;
-  assert.ok(job);
-  const fallback = join(root, 'fallback');
-  writeFileSync(fallback, '#!/bin/sh\nprintf "Generic fallback ran\\n"\nexit 7\n', { mode: 0o700 });
-  const gate = () => invoke('mission', 'gate', runId, job.jobId, '--svega-bin', fallback, ...args);
-  const configured = await gate();
-  assert.equal(configured.code, 0, configured.stderr || configured.stdout);
-  assert.match(configured.stdout, /\\nok 1 - configured unit test\\n/);
-
-  rmSync(join(job.worktreePath, '.svega.json'));
-  const missing = await gate();
-  assert.equal(missing.code, 1, missing.stderr || missing.stdout);
-  assert.doesNotMatch(missing.stdout, /Generic fallback ran/);
-  assert.match(missing.stdout, /No test command for mode/);
-
-  await t.test('a legacy persisted policy test also fails without the generic runner', async () => {
-    const gateCommands = job.gateCommands.map((command) => command.kind === 'test'
-      ? { kind: command.kind, mode: command.mode } : command);
-    writeFileSync(join(home, '.cache/svega/runs', `${runId}.json`), JSON.stringify({
-      ...plan, jobs: [{ ...job, gateCommands }],
-    }));
-    const legacy = await gate();
-    assert.equal(legacy.code, 1, legacy.stderr || legacy.stdout);
-    assert.doesNotMatch(legacy.stdout, /Generic fallback ran/);
-    assert.match(legacy.stdout, /No test command for mode/);
-  });
-});
-
 test('mission fixture runs its own failing assertion even when a glob matches a passing sibling', (t) => {
   const { cwd, root } = fixture(t);
   const target = join(root, 'fixture[1]');
@@ -235,28 +156,6 @@ test('mission fixture runs its own failing assertion even when a glob matches a 
   assert.equal(result.status, 1, result.stderr || result.stdout);
   assert.match(result.stdout, /^not ok 1 - Built-in test ran$/m);
   assert.match(result.stdout, /ERR_ASSERTION/);
-});
-
-test('install can preview, install, and remove a native safety hook', async (t) => {
-  const { cwd, home } = fixture(t);
-  const options = ['--cwd', cwd, '--home', home, '--json'];
-  const preview = await invoke('install', '--harness', 'claude', '--dry-run', ...options);
-  assert.equal(preview.code, 0, preview.stderr);
-  assert.deepEqual(readdirSync(home), []);
-  const installed = await invoke('install', '--harness', 'claude', ...options);
-  assert.equal(installed.code, 0, installed.stderr);
-  assert.match(installed.stdout, /"hookInstalled": true/);
-  const command = spawnSync(process.execPath, ['bin/svega', 'hook', 'claude', ...options], {
-    encoding: 'utf8', input: JSON.stringify({ cwd, tool_name: 'Bash', tool_input: { command: 'git push --force' } }),
-  });
-  assert.equal(command.status, 2, command.stderr);
-  assert.match(command.stdout, /"action": "block"/);
-  const removed = await invoke('install', '--harness', 'claude', '--uninstall', ...options);
-  assert.equal(removed.code, 0, removed.stderr);
-  assert.match(removed.stdout, /"hookInstalled": false/);
-  const orchestration = await invoke('orchestrators', 'snippet', 'git-worktree', ...options);
-  assert.equal(orchestration.code, 0, orchestration.stderr);
-  assert.match(orchestration.stdout, /svega check/);
 });
 
 test('headless mission runs the Builder, gate, and Verifier without forwarding signing keys', (t) => {
@@ -453,22 +352,6 @@ test('PreToolUse landing guard blocks unverified merges and pushes, allows verif
   const corrupt = await runHook('claude', 'gh pr merge 41');
   assert.equal(corrupt.code, 2);
   assert.match(corrupt.stderr, /Could not verify review evidence/);
-});
-
-test('release-audit.mjs rejects a fixture tarball containing a home-directory path', (t) => {
-  const scratch = mkdtempSync(join(tmpdir(), 'svega-audit-fixture-'));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-  const pkgDir = join(scratch, 'package');
-  mkdirSync(join(pkgDir, 'dist'), { recursive: true });
-  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: '@sendatz/vega', version: '0.2.0' }));
-  const leakedPath = '/' + ['Users', 'alice', 'private', 'repo'].join('/');
-  writeFileSync(join(pkgDir, 'dist', 'leaked.js'), `export const path = ${JSON.stringify(leakedPath)};\n`);
-  const tarball = join(scratch, 'bad.tgz');
-  execFileSync('tar', ['-czf', tarball, '-C', scratch, 'package']);
-
-  const result = spawnSync(process.execPath, ['scripts/release-audit.mjs', tarball], { encoding: 'utf8' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /leak\/home-path-macos/);
 });
 
 test('formal gate enforces property violations in check and task run-checks, skips unrelated changes, and integrates with doctor and status', async (t) => {

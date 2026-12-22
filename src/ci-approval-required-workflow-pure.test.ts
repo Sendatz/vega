@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
-import { assertApprovalFirst, job, workflow, workflowRepository as repository } from './ci-approval-workflow.test.fixture.js';
+import {
+  assertApprovalFirst, digest, hash, head, job, merge, produceArtifact,
+  runCiApprovalConsumer, runCiApprovalGate, runCiConfigDigest, scenarios, workflow,
+  workflowRepository as repository,
+} from './ci-approval-workflow.test.fixture.js';
 
 const file = '.github/workflows/ci-approval-required.yml';
 const guard = [
@@ -96,3 +102,61 @@ test('callers pin approval and fail before checkout', () => {
     for (const name of caller === 'ci' ? ['check', 'formal-models'] : ['build']) assertApprovalFirst(caller, name);
   }
 });
+
+for (const scenario of scenarios.slice(1)) {
+  test(`workflow outputs for ${scenario.label}`, async (t) => {
+    const { root, candidate, env, fetchImpl } = await produceArtifact(t, scenario, { inMemoryFetch: true });
+    const output = join(root, 'pr-output');
+    const pr = await runCiApprovalConsumer({
+      argv: [
+        '--pr-number', '41',
+        '--head-sha', head,
+        '--merge-sha', merge,
+        '--timeout-ms', '600000',
+        '--interval-ms', '5000',
+        '--root', candidate,
+        '--output', output,
+      ],
+      env: {
+        GITHUB_OUTPUT: output,
+        GITHUB_API_URL: env.GITHUB_API_URL,
+        GITHUB_REPOSITORY: env.GITHUB_REPOSITORY,
+        GH_TOKEN: env.GITHUB_TOKEN,
+        GITHUB_SHA: merge,
+        PR_NUMBER: '41',
+        HEAD_SHA: head,
+      },
+      ...(fetchImpl === undefined ? {} : { fetchImpl }),
+    });
+    const expectedDigest = scenario.empty ? hash('') : digest;
+    const expected = `digest=${expectedDigest}\ndecision=${scenario.decision}\n`;
+    if (scenario.decision === 'denied') {
+      assert.equal(pr.status, 1);
+      assert.match(pr.stderr, new RegExp(scenario.reason));
+      assert.equal(existsSync(output), false);
+    } else {
+      assert.equal(pr.status, 0, pr.stderr);
+      assert.equal(readFileSync(output, 'utf8'), expected);
+    }
+
+    if (scenario.fork || scenario.secondParent) return;
+    const digestRes = runCiConfigDigest({ argv: ['--root', candidate] });
+    assert.equal(digestRes.status, 0, digestRes.stderr);
+    const reviewed: unknown = JSON.parse(digestRes.stdout);
+    assert.ok(typeof reviewed === 'object' && reviewed !== null && 'configHash' in reviewed);
+    assert.equal((reviewed as { readonly configHash: unknown }).configHash, expectedDigest);
+    const pushOutput = join(root, 'push-output');
+    const push = runCiApprovalGate({
+      argv: ['--root', candidate, '--output', pushOutput],
+      env: { GITHUB_OUTPUT: pushOutput, SVEGA_APPROVED_CONFIG_SHA256: scenario.approval ?? '' },
+    });
+    if (scenario.decision === 'denied') {
+      assert.equal(push.status, 1);
+      assert.match(push.stderr, scenario.approval ? /does not match independently approved digest/ : /requires independent approval/);
+      assert.equal(existsSync(pushOutput), false);
+    } else {
+      assert.equal(push.status, 0, push.stderr);
+      assert.equal(readFileSync(pushOutput, 'utf8'), expected);
+    }
+  });
+}

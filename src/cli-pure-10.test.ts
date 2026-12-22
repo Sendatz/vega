@@ -1,14 +1,10 @@
 import assert from 'node:assert/strict';
-
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-
 import { test } from 'node:test';
-
 import { cliVersion } from './cli-main.js';
-
 import { fixture, invoke } from './cli-ext.test.fixture.js';
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 
 test('convergent upgrade: mixed auto + manual applies auto unit, retains manual finding, exits 1, and never claims clean', async (t) => {
   const { cwd, home, root, git } = fixture(t);
@@ -49,4 +45,26 @@ test('convergent upgrade: mixed auto + manual applies auto unit, retains manual 
 
   const updatedCfg = JSON.parse(readFileSync(configPath, 'utf8'));
   assert.equal(updatedCfg.lastInitVersion, cliVersion());
+});
+
+test('install can preview, install, and remove a native safety hook', async (t) => {
+  const { cwd, home } = fixture(t);
+  const options = ['--cwd', cwd, '--home', home, '--json'];
+  const preview = await invoke('install', '--harness', 'claude', '--dry-run', ...options);
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.deepEqual(readdirSync(home), []);
+  const installed = await invoke('install', '--harness', 'claude', ...options);
+  assert.equal(installed.code, 0, installed.stderr);
+  assert.match(installed.stdout, /"hookInstalled": true/);
+  const command = await runCliInProcess(['hook', 'claude', ...options], {
+    input: JSON.stringify({ cwd, tool_name: 'Bash', tool_input: { command: 'git push --force' } }),
+  });
+  assert.equal(command.status, 2, command.stderr);
+  assert.match(command.stdout, /"action": "block"/);
+  const removed = await invoke('install', '--harness', 'claude', '--uninstall', ...options);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.match(removed.stdout, /"hookInstalled": false/);
+  const orchestration = await invoke('orchestrators', 'snippet', 'git-worktree', ...options);
+  assert.equal(orchestration.code, 0, orchestration.stderr);
+  assert.match(orchestration.stdout, /svega check/);
 });

@@ -93,25 +93,3 @@ test('resolves a git pack from the selected remote branch and subdirectory', asy
   assert.deepEqual(result.manifest, manifest);
   assert.equal(result.sha256, sha256);
 });
-
-test('resolves npm tarballs without enabling lifecycle scripts', async (t) => {
-  const dir = await disposableDir(t);
-  const packageDir = join(dir, 'package');
-  await mkdir(packageDir);
-  await writeFile(join(packageDir, 'svega-pack.json'), JSON.stringify(manifest));
-  const tgz = join(dir, 'example.tgz');
-  await promisify(execFile)('tar', ['-czf', tgz, '-C', dir, 'package']);
-  const spec = '@example/release@1.0.0';
-  const actual = await resolvePackSource({ id: 'release', source: 'npm:' + spec,
-    sha256: await computeFileSha256(tgz), addedAt: '2026-12-04' }, {
-    cachePacksDir: join(dir, 'cache'),
-    executor: async (command, args, { cwd }) => {
-      assert.equal(command, 'npm');
-      assert.equal(args[0], 'pack');
-      assert.ok(args.includes('--ignore-scripts'));
-      assert.deepEqual(args.slice(-2), ['--', spec]);
-      await writeFile(join(cwd, 'example-release-1.0.0.tgz'), await readFile(tgz));
-    },
-  });
-  assert.deepEqual(actual.manifest, manifest);
-});

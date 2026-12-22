@@ -23,7 +23,7 @@ export const MISSION_PROCESS_LIMITS = { timeout: 1_800_000, maxBuffer: 4 * 1024 
 const runFile = promisify(execFile);
 const requireSvega = createRequire(import.meta.url);
 export { dependencyCruiserConfigs };
-type TsJsCheckOptions = StaticCheckOptions & { readonly trustStatus?: TrustStatus };
+type TsJsCheckOptions = StaticCheckOptions & { readonly trustStatus?: TrustStatus; readonly executor?: GenericCommandExecutor };
 
 function resolveEntrypoint(require: NodeJS.Require, entrypoint: string): string | undefined {
   try {
@@ -365,7 +365,7 @@ export async function runTsJsTypecheck(options: TsJsCheckOptions): Promise<RawCh
               errors.push(`${tool} exited with code ${inProc.exitCode}. ${inProc.formatted.trim()}`.trim());
             }
           } else {
-            const output = await executeFile(process.execPath, args, root);
+            const output = await executeFile(process.execPath, args, root, undefined, false, undefined, options.executor);
             const diagnostics = parseTscOutput([output.stdout, output.stderr].join('\n'), root, tool);
             findings.push(...diagnostics);
             if (output.error !== undefined) {
@@ -410,7 +410,7 @@ export async function runTsJsDepcruise(options: TsJsCheckOptions): Promise<RawCh
     const args = [depcruise, '--config', config, '--output-type', 'json', '--no-cache', '--',
       ...(targets.length === 0 ? ['.'] : targets.map((target) => findingPath(root, target) || '.'))];
     command = displayCommand(process.execPath, args);
-    const output = await executeFile(process.execPath, args, root);
+    const output = await executeFile(process.execPath, args, root, undefined, false, undefined, options.executor);
     findings = parseDepcruiseJson(output.stdout, root);
     error = output.error;
     if (error === undefined && findings.length === 0 && (output.exitCode !== 0 || !hasDepcruiseReport(output.stdout))) {

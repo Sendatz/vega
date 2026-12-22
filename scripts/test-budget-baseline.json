@@ -15,9 +15,9 @@
     "networkAttempts": 0
   },
   "ratchetCeilings": {
-    "maxLegacyUnits": 77,
-    "maxTotalLegacyCases": 375,
-    "maxTotalLegacySourceBytes": 623223
+    "maxLegacyUnits": 76,
+    "maxTotalLegacyCases": 333,
+    "maxTotalLegacySourceBytes": 573007
   },
   "legacyUnits": {
     "src/adapters/adapters.test.ts": {
@@ -33,9 +33,7 @@
         "cases": 1,
         "sourceBytes": 2356,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 5,
-        "realTimerRequests": 4,
-        "requestedDelayMs": 101000
+        "spawnAttempts": 5
       }
     },
     "src/check-tests.test.ts": {
@@ -49,14 +47,14 @@
     },
     "src/ci-approval-consumer.test.ts": {
       "limits": {
-        "cases": 12,
-        "sourceBytes": 36427,
-        "networkAttempts": 150,
+        "cases": 1,
+        "sourceBytes": 10275,
+        "networkAttempts": 4,
         "fsOps": 2048,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 8,
-        "realTimerRequests": 120,
-        "requestedDelayMs": 1154512
+        "spawnAttempts": 2,
+        "realTimerRequests": 4,
+        "requestedDelayMs": 437000
       }
     },
     "src/ci-approval-producer.test.ts": {
@@ -73,14 +71,14 @@
     },
     "src/ci-approval-required-workflow.test.ts": {
       "limits": {
-        "cases": 7,
-        "sourceBytes": 4129,
-        "networkAttempts": 140,
+        "cases": 2,
+        "sourceBytes": 3488,
+        "networkAttempts": 30,
         "fsOps": 2048,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 26,
-        "realTimerRequests": 90,
-        "requestedDelayMs": 336200
+        "spawnAttempts": 14,
+        "realTimerRequests": 16,
+        "requestedDelayMs": 60000
       }
     },
     "src/cli-admission-freshness.test.ts": {
@@ -162,12 +160,12 @@
     },
     "src/cli-mission-schedule.test.ts": {
       "limits": {
-        "cases": 9,
-        "sourceBytes": 8506,
-        "fsOps": 23500,
+        "cases": 7,
+        "sourceBytes": 7410,
+        "fsOps": 21000,
         "fixtureBytes": 4194304,
-        "spawnAttempts": 12,
-        "realTimerRequests": 10,
+        "spawnAttempts": 10,
+        "realTimerRequests": 8,
         "requestedDelayMs": 500
       }
     },
@@ -243,14 +241,13 @@
     },
     "src/cli.test.ts": {
       "limits": {
-        "cases": 13,
-        "sourceBytes": 33049,
-        "fsOps": 14500,
+        "cases": 8,
+        "sourceBytes": 26209,
+        "fsOps": 9500,
         "fixtureBytes": 8388608,
-        "networkAttempts": 4,
-        "spawnAttempts": 36,
-        "realTimerRequests": 36,
-        "requestedDelayMs": 550000
+        "spawnAttempts": 16,
+        "realTimerRequests": 20,
+        "requestedDelayMs": 100000
       }
     },
     "src/core/doctor-runtime.test.ts": {
@@ -308,8 +305,8 @@
     },
     "src/core/policy-pack-guard.test.ts": {
       "limits": {
-        "cases": 5,
-        "sourceBytes": 5556,
+        "cases": 4,
+        "sourceBytes": 4565,
         "moduleBytes": 8388608,
         "fsOps": 1024,
         "fixtureBytes": 2097152,
@@ -351,13 +348,6 @@
         "requestedDelayMs": 104840
       }
     },
-    "src/replay-location.test.ts": {
-      "limits": {
-        "cases": 7,
-        "sourceBytes": 3736,
-        "spawnAttempts": 16
-      }
-    },
     "src/run-tests.test.ts": {
       "limits": {
         "cases": 4,
@@ -397,11 +387,11 @@
     },
     "src/runners/code-runners.test.ts": {
       "limits": {
-        "cases": 18,
-        "sourceBytes": 19059,
+        "cases": 9,
+        "sourceBytes": 9171,
         "fixtureBytes": 2097152,
-        "fsOps": 2048,
-        "spawnAttempts": 32
+        "fsOps": 1024,
+        "spawnAttempts": 16
       }
     },
     "src/runners/direct-node-launch.test.ts": {
@@ -448,7 +438,7 @@
     "src/runners/feature-driver-authorization.test.ts": {
       "limits": {
         "cases": 4,
-        "sourceBytes": 7272,
+        "sourceBytes": 7195,
         "fsOps": 7168,
         "networkAttempts": 32,
         "fixtureBytes": 2097152,
@@ -642,11 +632,11 @@
     },
     "src/runners/local-commit.test.ts": {
       "limits": {
-        "cases": 9,
-        "sourceBytes": 11337,
-        "fsOps": 3072,
+        "cases": 7,
+        "sourceBytes": 10542,
+        "fsOps": 2048,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 24
+        "spawnAttempts": 20
       }
     },
     "src/runners/node-reports.test.ts": {

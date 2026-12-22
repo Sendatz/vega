@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { tryExecGitSyncInProcess } from '../core/git.js';
 import { localCommit } from './candidate.js';
 import {
   fixtureEnvironment,
@@ -14,6 +15,21 @@ describe('local commit', () => {
   const inheritedEnvironment = { ...process.env };
   before(() => replaceGitVariables(fixtureEnvironment()));
   after(() => replaceGitVariables(inheritedEnvironment));
+
+  for (const objectFormat of ['sha1', 'sha256'] as const) {
+    test(`returns the literal first parent of a ${objectFormat} merge that a legacy graft rearranges`, async (t) => {
+      const { remote, initial, feature, merge } = await pureFixture(t, objectFormat);
+      const landed = await merge();
+      assert.equal(tryExecGitSyncInProcess(remote, ['rev-parse', 'feature'], fixtureEnvironment())?.trim(), feature);
+      await mkdir(join(remote, '.git', 'info'), { recursive: true });
+      await writeFile(join(remote, '.git', 'info', 'grafts'), `${landed} ${feature} ${initial}\n`);
+      assert.equal(tryExecGitSyncInProcess(remote, ['rev-parse', `${landed}^1`], fixtureEnvironment())?.trim(), feature);
+      const before = await state(remote);
+      assert.equal(await localCommit(remote, landed), landed);
+      assert.equal(await localCommit(remote, landed, '^1'), initial);
+      assert.equal(await state(remote), before);
+    });
+  }
 
   for (const objectFormat of ['sha1', 'sha256'] as const) {
     test(`keeps a ${objectFormat} shallow boundary whose parent objects are present`, async (t) => {
