@@ -1634,6 +1634,7 @@ for (const engine of ["chromium", "webkit"]) {
     await modes.getByRole("radio", { name: "ヒートマップ" }).click();
     const heatId = "execution-timing-heatmap";
     await plot(page, heatId).locator("canvas").first().waitFor();
+    await frame(page, heatId).getByRole("combobox", { name: "所要時間の区切り" }).selectOption("legacy");
     const heat = await seriesData(page, heatId);
     assert.deepEqual(heat[0].data, [[0, 0, 1], [0, 4, 12], [1, 6, 1]]);
     assert.ok(heat[1].data.some(([x, , n]) => x === 2 && n === 0));
@@ -1770,6 +1771,10 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
     const secondBatch = new Promise((resolve) => { releaseSecond = resolve; });
     t.after(releaseSecond);
     let availability = "both";
+    const durationRange = Array.from({ length: 12 }, (_, index) => ({
+      kind: index % 2 ? "macos" : "ubuntu", at: from + 1000,
+      durationMs: 130000 + index * 15000, status: "pass",
+    }));
     const samples = [
       { kind: "macos", at: from + 1000, durationMs: 0, waitMs: 3000, checkMs: 2000, status: "pass", runId: 50924816383 },
       { kind: "ubuntu", at: from + 2000, durationMs: 7000, waitMs: 7000, checkMs: 4000, checkStatus: "pass", status: "fail", runId: 50924816383, jobId: 157202556348 },
@@ -1792,7 +1797,7 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
       const coverage = os ? { total: 9, fetched: 9 - pending - failed, pending, failed, partial: 0,
         missing: { macos: 0, ubuntu: 0 }, preStartCancelled: { macos: 1, ubuntu: 0 }, source: "available", batchSize: 4 } : undefined;
       return route.fulfill({ json: buildTimings({
-        samples: os ? samples.filter(({ kind }) => availability === "both" || availability === kind) : [{ ...samples[0], kind: "ci", waitMs: 10, runId: 50924816383 }], warnings: [],
+        samples: os ? (availability === "duration-range" ? durationRange : samples.filter(({ kind }) => availability === "both" || availability === kind)) : [{ ...samples[0], kind: "ci", waitMs: 10, runId: 50924816383 }], warnings: [],
         from, to, step: params.get("step"), coverage, canLoad: pending > 0,
         includeDistribution: params.get("distribution") === "1",
       }) });
@@ -1970,6 +1975,9 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
     await modes.getByRole("radio", { name: "ヒートマップ" }).click();
     const heat = "execution-timing-jobs-heatmap";
     await plot(page, heat).locator("canvas").first().waitFor();
+    const widths = frame(page, heat).getByRole("combobox", { name: "所要時間の区切り" });
+    assert.equal(await widths.inputValue(), "auto");
+    await widths.selectOption("legacy");
     const heatData = await seriesData(page, heat);
     assert.deepEqual(heatData[0].data, [[0, 0, 1]]);
     assert.deepEqual(heatData[2].data, [[0, 4, 1], [1, 6, 1]]);
@@ -2017,8 +2025,19 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
     await measure.selectOption("Wait");
     const waitTitle = "CI ジョブの開始待ちのヒートマップ";
     await frame(page, heat).getByRole("heading", { name: waitTitle }).waitFor();
-    assert.deepEqual((await seriesData(page, heat))[0].data, [[0, 3, 1], [0, 8, 1]]);
+    const auto = await plot(page, heat).evaluate((el) => {
+      const { series, yAxis } = el.echart.getOption();
+      return [0, 2].map((index) => series[index].data.map(([, row, count]) => [yAxis[index / 2].data[row], count]).sort());
+    });
+    assert.deepEqual(auto[0], [["0:03", 1], ["15:01", 1]]);
+    assert.deepEqual(auto[1], [["0 ms", 1], ["0:07", 1], ["15:01", 2]]);
     assert.equal(osRequests, heatRequests);
+    await widths.selectOption("5000");
+    await page.reload();
+    await widths.waitFor();
+    assert.equal(await widths.inputValue(), "5000");
+    await widths.selectOption("legacy");
+    assert.deepEqual((await seriesData(page, heat))[0].data, [[0, 3, 1], [0, 8, 1]]);
     await page.reload();
     await frame(page, heat).getByRole("heading", { name: waitTitle }).waitFor();
     assert.equal(await measure.inputValue(), "Wait");
@@ -2052,7 +2071,23 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
     assert.deepEqual(missingSeries, [[], []]);
     assert.match(await heatPlot.getAttribute("aria-label"), /Ubuntu · 計測なし/);
     if (mobile) await heatFrame.locator(".time-plot-scale").getByText("Ubuntu · 計測なし", { exact: true }).waitFor();
+    availability = "duration-range";
+    await page.reload();
+    await measure.selectOption("");
+    await widths.selectOption("auto");
+    await heatPlot.locator("canvas").first().waitFor();
+    const jobBands = await heatPlot.evaluate((el) => {
+      const { series, yAxis } = el.echart.getOption();
+      return {
+        shared: JSON.stringify(yAxis[0].data) === JSON.stringify(yAxis[1].data),
+        rows: series.filter((_, index) => index % 2 === 0).flatMap(({ data }) => data.map(([, row, count]) => [row, count])),
+      };
+    });
+    assert.equal(jobBands.shared, true);
+    assert.equal(new Set(jobBands.rows.map(([row]) => row)).size, 12);
+    assert.ok(jobBands.rows.every(([, count]) => count === 1));
     availability = "empty";
+    await measure.selectOption("Wait");
     await page.reload();
     await heatFrame.getByText("開始待ちの計測はこの期間にありません。", { exact: true }).waitFor();
     await scope.selectOption("overall");

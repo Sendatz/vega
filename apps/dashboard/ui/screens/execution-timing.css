@@ -122,6 +122,8 @@
   isolation: isolate;
 }
 
+.timing-canvas .time-plot-scale span { line-height: 14px; }
+
 .timing-selection {
   position: absolute;
   z-index: 20;
@@ -157,4 +159,16 @@
 .timing-actions-link {
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.timing-band-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-caption);
+}
+.timing-band-control select { min-height: 36px; }
+@media (pointer: coarse) {
+  .timing-band-control select { min-height: 44px; }
 }
