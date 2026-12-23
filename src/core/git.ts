@@ -1904,9 +1904,11 @@ export function isUnsafeWindowsName(name: string): boolean {
     && /[\\:*?"<>|\x00-\x1f]|[. ]$|^(?:\.git|git~\d|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name);
 }
 
-function needsCrlfConversion(payload: Buffer, dirs: { readonly gitDir: string; readonly commonDir: string }): boolean {
+function needsCrlfConversion(payload: Buffer, dirs: { readonly gitDir: string; readonly commonDir: string }, worktreeRoot: string, relPath = ''): boolean {
   return process.platform === 'win32' && payload[0] === 0x62 && payload.includes(0x0d)
-    && !inspectWorktreeConfigSafetySync(dirs, ambientEnv(), true).safeForCleanCheck;
+    && (!inspectWorktreeConfigSafetySync(dirs, ambientEnv(), true).safeForCleanCheck
+      || (['', '0', 'false'].includes(ambientEnv().GIT_ATTR_NOSYSTEM ?? '') && existsSync(join(dirname(systemGitConfigPath()), 'gitattributes')))
+      || relPath.split('/').some((_, depth, parts) => existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitattributes'))));
 }
 
 function computeDiskTreeOid(dirPath: string, prefix: string, isRoot: boolean, state: DiskTreeWalkState): Buffer | null {
@@ -4061,7 +4063,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   } = { filesSeen: 0, aborted: false, payloads: [], indexFiles: [] };
   const rootOid = collectDiskCommitTreeSync(worktreeRoot, '', true, repoFmt, state);
   if (state.aborted || rootOid === null) return undefined;
-  if (state.payloads.some((payload) => needsCrlfConversion(payload, dirs))) return undefined;
+  if (state.payloads.some((payload) => needsCrlfConversion(payload, dirs, worktreeRoot))) return undefined;
   if (options.onlyTracked === true) {
     if (existingIndexEntries === undefined) return undefined;
     for (const file of state.indexFiles) {
@@ -5032,7 +5034,7 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
       const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : process.platform === 'win32' ? '\tignorecase = true\n' : '';
       writeFileSync(
         join(dotGit, 'config'),
-        `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}`,
+        `[core]\n\trepositoryformatversion = 0\n\tfilemode = ${process.platform !== 'win32'}\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}`,
       );
       return quiet ? '' : `Initialized empty Git repository in ${realpathSync(dotGit)}/\n`;
     } catch {
@@ -6777,8 +6779,8 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       writeFileSync(
         join(dotGit, 'config'),
         bare
-          ? `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = true\n\tbare = true\n${darwinLines}${extLines}`
-          : `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}${extLines}`,
+          ? `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = ${process.platform !== 'win32'}\n\tbare = true\n${darwinLines}${extLines}`
+          : `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = ${process.platform !== 'win32'}\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}${extLines}`,
       );
       clearSyncTurnGitCache();
       return quiet ? '' : `Initialized empty Git repository in ${realpathSync(dotGit)}/\n`;
@@ -8579,7 +8581,7 @@ function tryCommitAllTrackedGeneralSync(
     const st = lstatSync(full, { throwIfNoEntry: false });
     if (st === undefined) continue;
     const hashed = hashDiskItemSync(full, repoFmt, item.mode, st);
-    if (hashed === undefined || needsCrlfConversion(hashed.payload, dirs)) return undefined;
+    if (hashed === undefined || needsCrlfConversion(hashed.payload, dirs, worktreeRoot, item.path)) return undefined;
     payloads.push(hashed.payload);
     nextEntries.push({
       path: item.path,
@@ -9239,7 +9241,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
         if (aborted) return;
       } else if (st.isFile() || st.isSymbolicLink()) {
         const hashed = hashDiskItemSync(full, repoFmt, (stageZero.get(rel) ?? conflictStages.get(rel)?.get(2))?.mode, st);
-        if (hashed === undefined || needsCrlfConversion(hashed.payload, dirs)) { aborted = true; return; }
+        if (hashed === undefined || needsCrlfConversion(hashed.payload, dirs, worktreeRoot, rel)) { aborted = true; return; }
         diskFiles.set(rel, { mode: hashed.mode, oid: hashed.oid });
       } else if (st.isSocket()) {
         continue;

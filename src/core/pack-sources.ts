@@ -12,6 +12,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { writeTextAtomic } from './cache.js';
+import { isUnsafeWindowsName } from './git.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { ambientEnv, pathCandidates, withoutReceiptSigningKeys } from './signing-env.js';
@@ -524,7 +525,7 @@ function resolveFirstTarOnPath(rawPath: string | undefined): string | undefined 
 }
 
 function isSystemTarActive(): boolean {
-  const firstTar = resolveFirstTarOnPath(ambientEnv().PATH ?? process.env.PATH);
+  const firstTar = resolveFirstTarOnPath(ambientEnv().PATH ?? (process.platform === 'win32' ? ambientEnv().Path : undefined) ?? process.env.PATH);
   return firstTar !== undefined && (trustedSystemTarDirs.has(dirname(firstTar)) || /[\\/]windows[\\/]system32[\\/]tar\.exe$/i.test(firstTar));
 }
 
@@ -640,7 +641,7 @@ function parseTarOctalField(block: Buffer, start: number, len: number): number |
   return Number.parseInt(raw, 8);
 }
 
-async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string): Promise<string | undefined> {
+export async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string): Promise<string | undefined> {
   if (!isSystemTarActive()) return undefined;
   const st = statSync(archivePath, { throwIfNoEntry: false });
   if (!st?.isFile() || st.size > 4 * 1024 * 1024) return undefined;
@@ -717,6 +718,7 @@ async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string)
       if (posix.isAbsolute(cleaned) || cleaned === '..' || cleaned.startsWith('../')) {
         throw new Error('Archive entry escapes the policy pack directory');
       }
+      if (process.platform === 'win32' && cleaned.split('/').some((name) => name.includes('~') || isUnsafeWindowsName(name))) return undefined;
       entries.push({ relPath: cleaned, isDir, exec: (tarMode & 0o111) !== 0, data: entryBytes });
     }
     offset = nextOffset;

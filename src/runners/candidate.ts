@@ -563,7 +563,7 @@ function getSharedGitSkeleton(objectFormat: string): string | undefined {
       const extBlock = objectFormat === 'sha256' ? '[extensions]\n\tobjectformat = sha256\n' : '';
       writeFileSync(
         join(dotGit, 'config'),
-        `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${ignoreCaseLine}\thooksPath = /dev/null\n\tprecomposeunicode = false\n${extBlock}`,
+        `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = ${process.platform !== 'win32'}\n\tbare = false\n\tlogallrefupdates = true\n${ignoreCaseLine}\thooksPath = /dev/null\n\tprecomposeunicode = false\n${extBlock}`,
       );
       sharedGitSkeletons.set(objectFormat, dotGit);
       return dotGit;
