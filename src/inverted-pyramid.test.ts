@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { resolvePackSource } from './core/pack-sources.js';
 import { landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
-import { linkNodeExecutable } from './cli-test-runner.test.fixture.js';
 import { dispatchAgentJobs } from './runners/agent-dispatch.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
@@ -163,7 +162,7 @@ function runGh(args) {
 }
 `;
   if (process.platform === 'win32') {
-    linkNodeExecutable(join(bin, 'gh.exe'));
+    copyFileSync(process.execPath, join(bin, 'gh.exe'));
     const preload = join(bin, 'gh.cjs');
     writeFileSync(preload, gh + `
 if (basename(process.execPath).toLowerCase() === 'gh.exe') {

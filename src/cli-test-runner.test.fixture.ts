@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
+import { copyFileSync, appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -77,14 +77,6 @@ export function shellScript(command: string, args: readonly string[]): string | 
   return args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1');
 }
 
-export function linkNodeExecutable(target: string): void {
-  try {
-    symlinkSync(process.execPath, target, 'file');
-  } catch {
-    linkSync(process.execPath, target);
-  }
-}
-
 export function svegaBinary(t: { after(fn: () => void): void }, home: string): string {
   const script = join(process.cwd(), 'bin', 'svega');
   if (process.platform !== 'win32') return script;
@@ -97,7 +89,7 @@ if (basename(process.execPath) === 'svega.exe') {
 }
 `);
   const binary = join(home, 'svega.exe');
-  linkNodeExecutable(binary);
+  copyFileSync(process.execPath, binary);
   const previous = process.env.NODE_OPTIONS;
   process.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`;
   t.after(() => {
