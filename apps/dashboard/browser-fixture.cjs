@@ -118,6 +118,13 @@ async function startDashboard(t, { now = Date.now(), ai, engine = "chromium", mo
         now,
         verdicts: async () => [],
         economics: { executions: [], interventions: [], regressions: [], availability: { samples: true, executions: false, interventions: false, regressions: false } },
+        evolution: {
+          interventions: [], regressions: [], backtests: [], structuralFixes: [], gitCorrections: [],
+          availability: {
+            tasks: true, reviews: true, interventions: false, regressions: false, backtests: false,
+            structuralFixes: false, githubRuns: true,
+          },
+        },
       }),
     };
   };
