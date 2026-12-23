@@ -26,6 +26,7 @@ import { parseFeatureArguments } from './cli-feature-arguments.js';
 import { assertHoldRecordingOptions } from './cli-hold-options.js';
 import { landedIncidents } from './cli-landed-incidents.js';
 import { runTaskRecords, type TaskRecordAction } from './cli-interventions.js';
+import { projectSplitNextAction, runTaskSplit } from './cli-task-split.js';
 import { runPackEvolution, type PackEvolutionAction } from './cli-evolution.js';
 import { addDetectorBacktest, backtestFile, defaultBacktestStorePath, defaultStructuralFixStorePath, loadRecords, parseBacktestOrigin, withBacktestRecorder, type DetectorBacktest, type DetectorBacktestInput } from './core/evolution-store.js';
 import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch } from './cli-features.js';
@@ -113,6 +114,7 @@ import { exceptionFindingText, exceptionSummary } from './core/task-exception-te
 import { taskExceptionValid } from './core/task-exception.js';
 import { appendTaskException } from './core/work-exception.js';
 import { matchesRejectedChange } from './core/review-rejection.js';
+import { DEFAULT_HARD_MAX_DIFF_LINES, DEFAULT_MAX_DIFF_LINES } from './core/scope-budget.js';
 import { evaluateScopeReviewTrigger } from './core/scope-review-trigger.js';
 import { recordScopeReview, scopeReviewApplies } from './core/scope-review-record.js';
 import { makeScopeDecision, scopeTargetKey } from './core/scope-decision.js';
@@ -391,8 +393,9 @@ const commands = {
   task: {
     usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--harness <id>] [--model <full-id>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
-      + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>] [--harness <id> --model <full-id>]\n'
+      + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>] [--hard-max-diff-lines <n>] [--harness <id> --model <full-id>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>] [--scope-target <key> --scope-decision <approve|split> --scope-reason <text>]\n'
+      + '       svega task split <id> --children <file|-> [--base <ref>]\n'
       + '       svega task approve-exception <id> --finding <id> --by <id> --reason <text> --proof <text> --expires-at <UTC>\n'
       + '       svega task check-merge <id> [--stacked] [--auto-merge] [--merge-queue] [--risk-auto] [--trunk <ref>]\n'
       + '       svega task merge <id> [--auto-merge] [--merge-queue] [--risk-auto] [--dry-run] [--trunk <ref>]\n'
@@ -410,7 +413,8 @@ const commands = {
       + '       svega task plan-waves --tasks <file|->',
     options: {
       tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, harness: option, branch: option, worktree: option,
-      base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option,
+      base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option, 'hard-max-diff-lines': option,
+      children: option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
       finding: option, proof: option, 'expires-at': option,
       'scope-target': option, 'scope-decision': option, 'scope-reason': option,
@@ -4854,15 +4858,15 @@ async function projectScopeReviewKickoff(
   if (target === undefined) return undefined;
   const key = scopeTargetKey(target);
   const displayId = formatTaskDisplayId(item.id);
-  const approval = `svega task record-review ${displayId} --pass-with-notes --by <your-id> --evidence "<what you ran and observed>" --scope-target ${key} --scope-decision approve --scope-reason "<why this is one coherent change>"`;
-  const split = `svega task record-review ${displayId} --fail --by <your-id> --evidence "<what you ran and observed>" --summary "<what should be split>" --scope-target ${key} --scope-decision split --scope-reason "<suggested responsibility split>"`;
+  const approval = `svega task record-review ${displayId} --pass-with-notes --by <your-id> --evidence "<what you ran and observed>" --scope-target ${key} --scope-decision approve --scope-reason "<why this diff cannot be staged into smaller verifiable slices>"`;
+  const split = `svega task record-review ${displayId} --fail --by <your-id> --evidence "<what you ran and observed>" --summary "<what should be split>" --scope-target ${key} --scope-decision split --scope-reason "<suggested staged slice split>"`;
   return `${kickoff}\n\nScope review advisory (diff exceeded ${record.maxDiffLines} lines):\n\n${scopeReview.prompt}\n\nUse the current target key below. A review without valid scope evidence records no verdict. Include commands run and observed results as evidence.\nApprove: ${approval}\nSplit: ${split}`;
 }
 
 function scopeReviewCommand(item: WorkItem): string | undefined {
   const target = scopeTargetForReview(item);
   if (target === undefined) return undefined;
-  return `svega task record-review ${formatTaskDisplayId(item.id)} --pass-with-notes --by <reviewer-id> --evidence "<observed result>" --scope-target ${scopeTargetKey(target)} --scope-decision approve --scope-reason "<why this is one coherent change>"`;
+  return `svega task record-review ${formatTaskDisplayId(item.id)} --pass-with-notes --by <reviewer-id> --evidence "<observed result>" --scope-target ${scopeTargetKey(target)} --scope-decision approve --scope-reason "<why this diff cannot be staged into smaller verifiable slices>"`;
 }
 
 function scopeReviewHold(action: WorkNext): WorkNext {
@@ -4916,7 +4920,14 @@ async function assertBoundWorktreeIdentity(worktreeRoot: string, branch: string,
 async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const identity = declaredRetryIdentity(args);
-  const maxDiffLines = integer(args.value('max-diff-lines') ?? '400', '--max-diff-lines', 1);
+  const maxDiffLines = integer(args.value('max-diff-lines') ?? String(DEFAULT_MAX_DIFF_LINES), '--max-diff-lines', 1);
+  const rawHardMax = args.value('hard-max-diff-lines');
+  const hardMaxDiffLines = rawHardMax === undefined
+    ? Math.max(DEFAULT_HARD_MAX_DIFF_LINES, maxDiffLines)
+    : integer(rawHardMax, '--hard-max-diff-lines', 1);
+  if (hardMaxDiffLines < maxDiffLines) {
+    throw new Error(`--hard-max-diff-lines (${hardMaxDiffLines}) must be >= --max-diff-lines (${maxDiffLines}).`);
+  }
   const { initialStore, openItems, observed } = await observeSnapshot(args, state, { skipRemote: true, targetId: rawId });
   const preview = reconcileObservedSnapshot(initialStore, openItems, observed, new Date().toISOString());
   const preItem = findWorkItemOrThrow(preview.store, rawId);
@@ -5120,23 +5131,40 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     let scopeReview: ReturnType<typeof evaluateScopeReviewTrigger> | undefined;
     if (outcome.passed) {
       const diff = await diffSize(worktreeRoot, outcome.proof.baseSha, outcome.proof.headSha);
-      const target = {
-        baseSha: outcome.proof.baseSha,
-        headSha: outcome.proof.headSha,
-        policyHash: outcome.proof.policyHash,
-        maxDiffLines,
-      };
-      const record = recordScopeReview(target, diff.changedLineCount);
       scopeReview = evaluateScopeReviewTrigger({
         taskId: displayId,
         title: claimed.title,
         ...(claimed.contract === undefined ? {} : { expectedResult: claimed.contract }),
         ...diff,
         maxDiffLines,
+        hardMaxDiffLines,
+        failedVerdicts: claimed.failedVerdicts,
       });
-      const proof = { ...outcome.proof } as typeof outcome.proof & { scopeReview?: unknown };
-      delete proof.scopeReview;
-      outcome = { ...outcome, proof: withScopeReview(proof, record) };
+      if (scopeReview.action === 'block') {
+        const blockReason = scopeReview.budget.reasons.join('; ');
+        outcome = {
+          passed: false,
+          reason: blockReason,
+          failure: {
+            headSha: outcome.proof.headSha,
+            failing: ['scope-budget'],
+            ...(outcome.proof.models === undefined ? {} : { models: outcome.proof.models }),
+            ...(outcome.proof.runtime === undefined ? {} : { runtime: outcome.proof.runtime }),
+            ranAt: outcome.proof.ranAt,
+          },
+        };
+      } else {
+        const target = {
+          baseSha: outcome.proof.baseSha,
+          headSha: outcome.proof.headSha,
+          policyHash: outcome.proof.policyHash,
+          maxDiffLines,
+        };
+        const record = recordScopeReview(target, diff.changedLineCount);
+        const proof = { ...outcome.proof } as typeof outcome.proof & { scopeReview?: unknown };
+        delete proof.scopeReview;
+        outcome = { ...outcome, proof: withScopeReview(proof, record) };
+      }
     }
 
     if (outcome.passed && outcome.proof.exception !== undefined) {
@@ -5189,7 +5217,9 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
 
     const reason = outcome.passed ? 'checks failed' : (outcome.reason ?? outcome.failure.failing.join('; '));
     const failing = outcome.passed ? [] : outcome.failure.failing;
-    const nextLine = `fix ${failing.join(', ')}, then run svega task run-checks ${displayId}`;
+    const nextLine = scopeReview?.action === 'block'
+      ? `split or narrow ${displayId} (${reason}), then run svega task run-checks ${displayId}`
+      : `fix ${failing.join(', ')}, then run svega task run-checks ${displayId}`;
     const fixes = gateReport === undefined ? undefined : formatAgentFixFeedback(gateReport);
     const fixFeedback = fixes !== undefined && fixes.totalFindings > 0 ? fixes : undefined;
     const target = outcome.passed ? undefined : outcome.failure.exceptionTarget;
@@ -6034,12 +6064,12 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
         outcome = { error };
       }
     }
-    let action = nextActionAfterImpact(item, seen, {
+    let action = projectSplitNextAction(store, item, nextActionAfterImpact(item, seen, {
       svegaRoot,
       ...(discoveredTrunk === undefined || discoveredTrunk === `refs/heads/${item.binding.branch}` ? {} : { trunkRef: discoveredTrunk }),
       ...(verifySurface === undefined ? {} : { verifySurface }),
       ...(requiredCi === undefined ? {} : { requiredCi }),
-    }, outcome);
+    }, outcome));
     if (item.stage === 'checks-passed' && action.actor === 'verifier' && Object.hasOwn(item.gate, 'scopeReview')) {
       try {
         const kickoff = await projectScopeReviewKickoff(item, action.kickoff ?? '');
@@ -6176,9 +6206,38 @@ async function workDispatch(args: Invocation, state: Awaited<ReturnType<typeof w
   return 0;
 }
 
+async function workSplit(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+  return runTaskSplit(
+    {
+      cwd: args.cwd,
+      positionals: args.positionals,
+      commandArgs: args.commandArgs,
+      value: (name) => args.value(name),
+      flag: (name) => args.flag(name),
+      readStdin: () => readStreamText(args.io.stdin ?? process.stdin),
+      print: (data, text) => args.print(data, text),
+    },
+    {
+      storePath: state.storePath,
+      reconcileTarget: async (rawId) => (await observeAndReconcileAll(args, state, { skipRemote: true, targetId: rawId })).store,
+      resolveBase: (explicitRef) => resolveWorkBase(state.root, explicitRef),
+      resolveExternalBinding: (requestedWorktree, requestedBranch, baseRef, baseSha) =>
+        resolveExternalWorkBinding(state.root, args.cwd, requestedWorktree, requestedBranch, baseRef, baseSha),
+      createWorktree: ({ jobId, baseSha, branch }) => createIsolatedWorktree({
+        repoRoot: state.root,
+        cacheRoot: state.repoCacheRoot,
+        jobId,
+        baseRef: baseSha,
+        ...(branch === undefined ? {} : { branch }),
+      }),
+      removeWorktree: (isolated, deleteBranch) => removeIsolatedWorktree(isolated, { deleteBranch }),
+    },
+  );
+}
+
 async function work(args: Invocation): Promise<number> {
   const rawAction = args.positionals[0] ?? 'status';
-  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next' | 'check-worker' | 'dispatch' | TaskRecordAction>> = {
+  const actionMap: Readonly<Record<string, 'add' | 'reproduce' | 'run-checks' | 'record-review' | 'split' | 'approve-exception' | 'check-merge' | 'merge' | 'land' | 'stop' | 'status' | 'next' | 'plan-waves' | 'plan-next' | 'check-worker' | 'dispatch' | TaskRecordAction>> = {
     add: 'add',
     reproduce: 'reproduce',
     repro: 'reproduce',
@@ -6186,6 +6245,7 @@ async function work(args: Invocation): Promise<number> {
     gate: 'run-checks',
     'record-review': 'record-review',
     verdict: 'record-review',
+    split: 'split',
     'approve-exception': 'approve-exception',
     'check-merge': 'check-merge',
     merge: 'merge',
@@ -6203,7 +6263,7 @@ async function work(args: Invocation): Promise<number> {
   };
   const action = Object.hasOwn(actionMap, rawAction) ? actionMap[rawAction] : undefined;
   if (action === undefined) {
-    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker, dispatch, intervention, record-regression, regressions');
+    throw new Error('Task action must be one of add, reproduce, run-checks, record-review, split, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker, dispatch, intervention, record-regression, regressions');
   }
   if (action === 'plan-waves') return workPlanWaves(args);
   if (action === 'plan-next') return workPlanNext(args);
@@ -6220,6 +6280,9 @@ async function work(args: Invocation): Promise<number> {
   } else if (action === 'run-checks') {
     required(args.positionals[1], 'Task ID');
     declaredRetryIdentity(args);
+  } else if (action === 'split') {
+    required(args.positionals[1], 'Task ID');
+    required(args.value('children'), '--children');
   }
   const state = await workState(args);
   if (action === 'dispatch') return workDispatch(args, state);
@@ -6229,6 +6292,7 @@ async function work(args: Invocation): Promise<number> {
     case 'reproduce': return workRepro(args, state);
     case 'run-checks': return workGate(args, state);
     case 'record-review': return workVerdict(args, state);
+    case 'split': return workSplit(args, state);
     case 'approve-exception': return workApproveException(args, state);
     case 'check-merge': return workLand(args, state, 'check-merge');
     case 'merge': return workLand(args, state, 'merge');
@@ -8416,6 +8480,8 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
     const singleUse = canonical === 'job-run' ? [{ owners: ['run'], names: ['parallel', 'max-diff-lines'] }]
       : canonical === 'task' ? [
           { owners: ['add', 'run-checks', 'gate'], names: ['model', 'harness'] },
+          { owners: ['run-checks', 'gate'], names: ['max-diff-lines', 'hard-max-diff-lines'] },
+          { owners: ['split'], names: ['children'] },
           { owners: ['check-merge', 'merge', 'land'], names: ['dry-run'] },
           { owners: ['record-review', 'verdict'], names: ['scope-target', 'scope-decision', 'scope-reason'] },
         ] : [];

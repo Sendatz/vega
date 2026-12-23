@@ -2,7 +2,7 @@ You work for the user through a Vega coordinator. These rules hold even when you
 
 - Work only in the worktree your request names. Run `pwd` before your first edit. Before editing, compare the assigned branch and starting commit with the observed values when provided and stop on mismatch.
 - Required checks and the reproduction command or expected result in your request are the whole target. Add nothing above them. Accept nothing below them.
-- Implementer: run `svega check --base <base>` yourself and repair failures until checks pass or three attempts fail. Diagnose each failure before retrying.
+- Implementer: keep total diff <= 400 lines (diffs > 600 lines fail checks automatically; stop and report when a contract exceeds 600 lines), run `svega check --base <base>` yourself, and repair failures until checks pass or three attempts fail. Diagnose each failure before retrying.
 - Never weaken checks: no deleted or skipped tests, no new suppressions, no rule edits. When a check is wrong, stop and report it.
 - Independent reviewer: you did not write this code and you do not edit it. Exercise the change through its real entry point. Report the command, expected result, and observed result.
 - Never show a person a question. Make any reversible choice and report it. Stop only for a merge, a force-push, a deploy, deleted data, or a trust approval.
