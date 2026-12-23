@@ -291,6 +291,7 @@ function isRecognizedSvegaOpenCodePlugin(content: string | undefined): boolean {
 }
 
 function quoteShell(value: string): string {
+  if (/^[\w.-]+$/.test(value)) return value;
   if (pathApiFor(value) === win32 && !/[$\x60%!"]|\\\\/.test(value)) return `"${value}"`;
   return /^[\w./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\"'\"'") + "'";
 }

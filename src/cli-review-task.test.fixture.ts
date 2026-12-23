@@ -9,7 +9,7 @@ import type { RepoFixture } from './work-cli.test.fixture.js';
 
 function offlineEnv(fx: RepoFixture): NodeJS.ProcessEnv {
   const env = envWithoutGh(fx.env, fx.root);
-  return { ...env, PATH: `${join(fx.root, 'no-gh-bin')}${delimiter}${dirname(process.execPath)}` };
+  return { ...env, PATH: `${env.PATH}${delimiter}${dirname(process.execPath)}` };
 }
 
 export function commitAdmission(fx: RepoFixture, worktree: string, value: string): string {

@@ -59,7 +59,7 @@ const systemTempPrefixes: readonly string[] = (() => {
 const immutableSystemPathDirs: ReadonlySet<string> = (() => {
   const sepChar = process.platform === 'win32' ? ';' : delimiter;
   const dirs = new Set<string>();
-  for (const entry of (process.env.PATH ?? '').split(sepChar)) {
+  for (const entry of (process.env.PATH ?? process.env.Path ?? '').split(sepChar)) {
     if (!entry) continue;
     const resolved = resolve(entry);
     if (!systemTempPrefixes.some((prefix) => resolved === prefix || resolved.startsWith(prefix + sep))) {
@@ -84,17 +84,19 @@ export function detectOrchestrators(options: OrchestratorDetectionOptions = {}):
   const { env = process.env, platform = process.platform } = options;
   const nativePlatform = platform === process.platform;
   const home = resolve(options.homeDir ?? (env.HOME || homedir()));
-  const separator = platform === 'win32' ? ';' : delimiter;
+  const windows = platform === 'win32';
+  const separator = windows ? ';' : delimiter;
+  const searchPath = env.PATH ?? (windows ? env.Path : undefined) ?? '';
   const seenDirs = new Set<string>();
   const paths: { readonly raw: string; readonly resolved: string }[] = [];
-  for (const raw of (env.PATH ?? '').split(separator)) {
+  for (const raw of searchPath.split(separator)) {
     if (!raw) continue;
     const resolved = resolve(raw);
     if (seenDirs.has(resolved)) continue;
     seenDirs.add(resolved);
     paths.push({ raw, resolved });
   }
-  const extensions = platform === 'win32' ? (env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
+  const extensions = windows ? (env.PATHEXT ?? env.Pathext ?? '.EXE;.CMD;.BAT').split(';') : [''];
   return ALL_ORCHESTRATORS.map((kind): OrchestratorStatus => {
     const program = programs[kind];
     if (kind === 'orca' && env.ORCA_CLI_COMMAND) {

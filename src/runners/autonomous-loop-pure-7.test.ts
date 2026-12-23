@@ -78,7 +78,7 @@ test('gates a prepared job and reports diff evidence while enforcing workflow tr
   commands.length = 0;
   const trusted = await runMissionGate({ ...inputs, trustStatus: 'trusted' });
   assert.equal(trusted.status, 'pass');
-  const shell = process.platform === 'win32' ? 'cmd.exe /d /s /c' : 'sh -c';
+  const shell = process.platform === 'win32' ? `${process.env.ComSpec || 'cmd.exe'} /d /s /c` : 'sh -c';
   assert.deepEqual(commands, [
     `test-svega check --base ${job.baseSha}`, 'test-svega test --mode migration-check', `${shell} verify build`, `${shell} verify pr`,
   ]);

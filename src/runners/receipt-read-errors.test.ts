@@ -115,8 +115,8 @@ test('classifies a receipt replaced after open as invalid stored evidence', asyn
     ) => {
       if (candidate === path && options?.bigint && !replaced) {
         replaced = true;
-        await fs.writeFile(`${path}.new`, 'replacement');
-        await fs.rename(`${path}.new`, path);
+        await fs.rename(path, `${path}.old`);
+        await fs.writeFile(path, 'replacement');
       }
       return original(candidate, options);
     };

@@ -38,9 +38,13 @@ export async function missingCli(): Promise<never> {
   throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
 }
 
+const isolatedGitEnv: NodeJS.ProcessEnv = {
+  PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
+};
+
 export function inProcessGit(cwd: string, args: readonly string[]): string {
   const full = ['-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', ...args];
-  const out = tryExecGitSyncInProcess(cwd, full);
+  const out = tryExecGitSyncInProcess(cwd, full, isolatedGitEnv);
   if (out === undefined) throw new Error(`Unexpected external git in pure specialized-runners test: ${args.join(' ')}`);
   return out;
 }

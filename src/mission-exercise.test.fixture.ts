@@ -17,6 +17,11 @@ function shellSingleQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+export function hookShellWord(path: string): string {
+  if (process.platform === 'win32') return `"${path}"`;
+  return /^[\w./-]+$/.test(path) ? path : `'${path.replaceAll("'", `'"'"'`)}'`;
+}
+
 let sharedMissionRunnerShim: string | undefined;
 
 function tapLines(ok: boolean): readonly string[] {

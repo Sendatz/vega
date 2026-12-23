@@ -99,7 +99,7 @@ test('canonicalizes only pack directories equal to or contained by the tree', ()
     undefined,
   ]);
   assert.deepEqual(mergedEntries[0]?.[1], {
-    ...entries[1], packDir: `${sourceRoot}/packs/local`,
+    ...entries[1], packDir: join(sourceRoot, 'packs', 'local'),
   });
   assert.deepEqual(entries.map((pack) => pack.packDir), originalEntries);
 });
@@ -117,7 +117,7 @@ test('preserves optional entry metadata and defaults missing verify fields to em
   ], { policyPreset: 'standard' })));
   assert.equal(metadata.source, 'file:local');
   assert.equal(metadata.sha256, 'a'.repeat(64));
-  assert.equal(metadata.packDir, `${tree}/packs/local`);
+  assert.equal(metadata.packDir, join(tree, 'packs', 'local'));
   assert.deepEqual(toLandedPolicy(input(tree, [])).featureMap, []);
   assert.deepEqual(toLandedPolicy(input(tree, [])).drivers, []);
 });

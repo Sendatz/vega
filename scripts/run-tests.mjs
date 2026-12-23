@@ -90,6 +90,9 @@ const win32PosixOnlyCases = {
   'dist/ci-approval-required-workflow.test.js': [
     'workflow outputs for reviewed config',
   ],
+  'dist/cli-risk-landing-pure-6.test.js': [
+    'check-merge accepts a tracked filename that is a single space',
+  ],
   'dist/core/pack-sources.test.js': [
     'pack archive tar processes never inherit verification-only variables or TAR_OPTIONS',
   ],

@@ -14,6 +14,10 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 
 import { tryExecGitSyncInProcess } from './core/git.js';
 
+export function quote(file: string): string {
+  return process.platform === 'win32' ? `"${file}"` : `'${file}'`;
+}
+
 export function fixture(t: TestContext, parent = tmpdir()) {
   const root = realpathSync.native(mkdtempSync(join(parent, 'svega-capabilities-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));

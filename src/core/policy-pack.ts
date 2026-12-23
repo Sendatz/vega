@@ -824,10 +824,11 @@ export function expandPackVars(value: string, packDir?: string): string {
 
 export function resolvePackPath(value: string, packDir?: string): string {
   if (packDir === undefined) return value;
-  const directory = resolve(packDir);
+  const pathApi = pathApiFor(packDir);
+  const directory = pathApi.resolve(packDir);
   const expanded = expandPackVars(value, directory);
-  if (pathApiFor(expanded) === win32) return win32.normalize(expanded);
-  return isAbsolute(expanded) || win32.isAbsolute(expanded) ? expanded : resolve(directory, expanded);
+  if (!isAbsolute(expanded) && !win32.isAbsolute(expanded)) return pathApi.resolve(directory, expanded);
+  return pathApiFor(expanded) === win32 ? win32.normalize(expanded) : expanded;
 }
 
 export interface MergePolicyPackOptions {
