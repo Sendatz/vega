@@ -23,7 +23,7 @@ test('init records an absolute svega path in hooks and stays idempotent across r
   const claudeCommand: string = claude.hooks.PreToolUse[0].hooks[0].command;
   assert.ok(claudeCommand.endsWith(' hook claude'), claudeCommand);
   assert.notEqual(claudeCommand, 'svega hook claude');
-  assert.ok(isAbsolute(claudeCommand.replace(/^'/, '')), claudeCommand);
+  assert.ok(isAbsolute(claudeCommand.replace(/^["']/, '')), claudeCommand);
 
   const custom = await invoke('init', '--svega-bin', '/opt/custom bin/svega', ...options);
   assert.equal(custom.code, 0, custom.stderr);

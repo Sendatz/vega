@@ -65,7 +65,8 @@ test('reinstalling hooks upgrades bare-name and duplicated Vega hooks in place w
   const afterClaude = JSON.parse(await readFile(claudeSettings, 'utf8'));
   assert.equal(afterClaude.hooks.PreToolUse.length, 2);
   assert.deepEqual(afterClaude.hooks.PreToolUse[0], userHook);
-  const hookCommand = `${/^[\w./-]+$/.test(bundledBin) ? bundledBin : `'${bundledBin}'`} hook claude`;
+  const posixWord = /^[\w./-]+$/.test(bundledBin) ? bundledBin : `'${bundledBin}'`;
+  const hookCommand = `${process.platform === 'win32' ? `"${bundledBin}"` : posixWord} hook claude`;
   assert.equal(afterClaude.hooks.PreToolUse[1].hooks[0].command, hookCommand);
   assert.ok((await readFile(openCodeHook, 'utf8')).includes(`spawnSync(${JSON.stringify(bundledBin)}`));
 
