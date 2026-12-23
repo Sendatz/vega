@@ -1901,14 +1901,20 @@ function readLinkTarget(path: string): Buffer {
 
 export function isUnsafeWindowsName(name: string): boolean {
   return process.platform === 'win32'
-    && /[\\:*?"<>|\x00-\x1f]|[. ]$|^(?:\.git|git~\d|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name);
+    && /[\\~:*?"<>|\x00-\x1f]|[. ]$|^(?:\.git|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name);
+}
+
+function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {
+  return relPath.split('/').some((_, depth, parts) => existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitattributes')));
+}
+
+function needsWindowsAttributes(dirs: { readonly gitDir: string; readonly commonDir: string }, worktreeRoot: string, targets: readonly string[], tracked: readonly string[] = []): boolean {
+  return process.platform === 'win32' && (!inspectWorktreeConfigSafetySync(dirs, ambientEnv(), true).safeForCleanCheck
+    || tracked.some((path) => basename(path) === '.gitattributes') || targets.some((path) => hasAttributesAbove(worktreeRoot, path)));
 }
 
 function needsCrlfConversion(payload: Buffer, dirs: { readonly gitDir: string; readonly commonDir: string }, worktreeRoot: string, relPath = ''): boolean {
-  return process.platform === 'win32' && payload[0] === 0x62 && payload.includes(0x0d)
-    && (!inspectWorktreeConfigSafetySync(dirs, ambientEnv(), true).safeForCleanCheck
-      || (['', '0', 'false'].includes(ambientEnv().GIT_ATTR_NOSYSTEM ?? '') && existsSync(join(dirname(systemGitConfigPath()), 'gitattributes')))
-      || relPath.split('/').some((_, depth, parts) => existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitattributes'))));
+  return payload[0] === 0x62 && payload.includes(0x0d) && needsWindowsAttributes(dirs, worktreeRoot, [relPath]);
 }
 
 function computeDiskTreeOid(dirPath: string, prefix: string, isRoot: boolean, state: DiskTreeWalkState): Buffer | null {
@@ -5463,10 +5469,13 @@ function tryResolveLooseCommitSync(worktreeRoot: string, ref: string): string | 
   return undefined;
 }
 
-function systemGitConfigPath(): string {
+function systemEtcPaths(name: string): readonly string[] {
   const binDir = process.platform === 'win32' && initialSystemGitBinary !== undefined ? dirname(initialSystemGitBinary) : undefined;
-  const candidates = binDir === undefined ? [] : ['..', '../..'].map((parent) => resolve(binDir, parent, 'etc', 'gitconfig'));
-  return candidates.find((path) => existsSync(path)) ?? '/etc/gitconfig';
+  return binDir === undefined ? [] : ['..', '../..'].map((parent) => resolve(binDir, parent, 'etc', name));
+}
+
+function systemGitConfigPath(): string {
+  return systemEtcPaths('gitconfig').find((path) => existsSync(path)) ?? '/etc/gitconfig';
 }
 
 function inspectWorktreeConfigSafetySync(
@@ -5513,6 +5522,7 @@ function inspectWorktreeConfigSafetySync(
   if (!ignoreContentFilters && (!env.GIT_ATTR_NOSYSTEM || env.GIT_ATTR_NOSYSTEM === '0' || env.GIT_ATTR_NOSYSTEM === 'false')) {
     if (cachedSysGitattributesExists === undefined) {
       cachedSysGitattributesExists = ['/etc/gitattributes', '/usr/local/etc/gitattributes', '/opt/homebrew/etc/gitattributes']
+        .concat(systemEtcPaths('gitattributes'))
         .some((attrPath) => statSync(attrPath, { throwIfNoEntry: false }) !== undefined);
     }
     if (cachedSysGitattributesExists) return unsafe;
@@ -5877,6 +5887,7 @@ function tryFastCheckoutOrSwitchSync(
     let entries: GeneralIndexEntry[] | undefined;
     try { entries = parseGeneralDircV2Index(readFileSync(join(dirs.gitDir, 'index')), 'sha1'); } catch { return undefined; }
     if (entries === undefined || entries.some((e) => e.stage !== 0)) return undefined;
+    if (needsWindowsAttributes(dirs, canonicalCwd, [relPath], entries.map((e) => e.path))) return undefined;
     const target = entries.find((e) => e.path === relPath);
     if (target === undefined || (target.mode !== 0o100644 && target.mode !== 0o100755)) return undefined;
     const blobBytes = readLooseBlobBytesInDirs(objectsDirs, target.oid.toString('hex'), 262_144);
@@ -7220,6 +7231,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
             const byPath = new Map<string, GeneralIndexEntry>();
             for (const entry of parsed) byPath.set(entry.path, entry);
             const updates: { readonly full: string; readonly bytes: Buffer; readonly mode: number }[] = [];
+            if (needsWindowsAttributes(dirs, canonicalCwd, relPaths, [...byPath.keys()])) return undefined;
             let restoreSafe = true;
             for (const rel of relPaths) {
               const entry = byPath.get(rel);
@@ -8613,7 +8625,7 @@ function flattenLooseGeneralTreeSync(
     const map = parseLooseTreeMapInDirs(objectsDirs, oid, true, true);
     if (map === undefined) return false;
     for (const [name, entry] of map) {
-      if (isUnsafeWindowsName(name)) return false;
+      if (isUnsafeWindowsName(name) || (process.platform === 'win32' && name === '.gitattributes')) return false;
       const full = prefix === '' ? name : `${prefix}/${name}`;
       if (entry.mode === '040000') {
         if (!walk(entry.oid, full)) return false;
@@ -8713,6 +8725,7 @@ function trySwitchCleanLooseTreeGeneralSync(
     try { writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent); return ''; } catch { return undefined; }
   }
   const targetFlat = flattenLooseGeneralTreeSync(objectsDirs, targetTree, repoFmt);
+  if (needsWindowsAttributes(dirs, canonicalCwd, [])) return undefined;
   if (targetFlat === undefined || [...targetFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) {
     return undefined;
   }
@@ -9584,6 +9597,7 @@ function tryExtendedAddSync(
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
     }
+    if (hasAttributesAbove(worktreeRoot, cleaned)) return undefined;
     stageTarget(cleaned);
     if (aborted) return undefined;
   }
@@ -10634,6 +10648,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (
       currentFlat === undefined || targetFlat === undefined
       || [...targetFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)
+      || needsWindowsAttributes(dirs, canonicalCwd, [...targetFlat.keys()])
     ) return undefined;
     const indexPath = join(dirs.gitDir, 'index');
     let existingIdx: GeneralIndexEntry[] = [];

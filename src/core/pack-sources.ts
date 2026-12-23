@@ -718,7 +718,7 @@ export async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: 
       if (posix.isAbsolute(cleaned) || cleaned === '..' || cleaned.startsWith('../')) {
         throw new Error('Archive entry escapes the policy pack directory');
       }
-      if (process.platform === 'win32' && cleaned.split('/').some((name) => name.includes('~') || isUnsafeWindowsName(name))) return undefined;
+      if (cleaned.split('/').some(isUnsafeWindowsName)) return undefined;
       entries.push({ relPath: cleaned, isDir, exec: (tarMode & 0o111) !== 0, data: entryBytes });
     }
     offset = nextOffset;

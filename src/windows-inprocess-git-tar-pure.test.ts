@@ -44,6 +44,26 @@ test('commit -a leaves CRLF files governed by .gitattributes to git on Windows',
   assert.equal(commit(), undefined);
 });
 
+test('nested .gitattributes sends add, checkout and restore to git on Windows', (t) => {
+  const root = windowsFixture(t);
+  const commands = ['add', 'checkout', 'restore'].map((name) => [name, '--', 'src/lib/a.txt']);
+  for (const command of commands) assert.equal(tryExecGitSyncInProcess(root, command, env), '', command[0]);
+  writeFileSync(join(root, 'src/lib/a.txt'), 'b\r\n');
+  writeFileSync(join(root, 'src/.gitattributes'), '* text=auto\n*.txt text eol=crlf\n');
+  for (const command of commands) assert.equal(tryExecGitSyncInProcess(root, command, env), undefined, command[0]);
+});
+
+test('trees with 8.3 short names are not checked out in-process on Windows', (t) => {
+  const root = windowsFixture(t);
+  const git = (...args: string[]) => tryExecGitSyncInProcess(root, args, env);
+  const base = git('rev-parse', 'HEAD')?.trim() ?? '';
+  writeFileSync(join(root, 'PROGRA~1'), 'x\n');
+  git('add', 'PROGRA~1');
+  git('-c', 'user.name=T', '-c', 'user.email=t@localhost', 'commit', '-qm', 'short');
+  assert.equal(git('switch', '--detach', base), '');
+  for (const command of ['switch', 'checkout']) assert.equal(git(command, 'main'), undefined);
+});
+
 test('archives with unsafe Windows names are not unpacked in-process', async (t) => {
   const root = windowsFixture(t);
   const unpack = (name: string, tarEnv: NodeJS.ProcessEnv = { Path: '/usr/bin:/bin' }) => {
