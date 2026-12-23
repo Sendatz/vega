@@ -99,7 +99,7 @@ export function chatEnrichment(snapshot, range, { question } = {}) {
   const trends = detectTrends({ snapshot, rangeParams: rangeQuery });
   return { trends, artifacts: suggestAskArtifacts(question, { trends, rangeQuery }) };
 }
-const withCitations = (sources, trends) =>
+export const withCitations = (sources, trends) =>
   [...new Set([...sources, ...trends.flatMap((trend) => trend.citations)])].slice(0, 24);
 
 export function chatContext(snapshot, range, { question, turns, engine }) {

@@ -19,9 +19,10 @@ async function fixture(t) {
   const evidence = join(root, "repos", key, "evidence");
   await mkdir(evidence, { recursive: true });
   const at = new Date(Date.now() - 3_600_000).toISOString();
-  await writeFile(join(evidence, "work.json"), JSON.stringify({ items: [1, 2, 3].map((n) => ({
-    id: "task-" + n, title: "Fixture", stage: "merged", createdAt: at, updatedAt: at,
-    landing: { mergedAt: at, prNumber: n },
+  const earlier = new Date(Date.now() - 30 * 3_600_000).toISOString();
+  await writeFile(join(evidence, "work.json"), JSON.stringify({ items: [1, 2, 3, 4, 5, 6, 7].map((n) => ({
+    id: "task-" + n, title: "Fixture", stage: "merged", createdAt: n > 3 ? earlier : at, updatedAt: n > 3 ? earlier : at,
+    landing: { mergedAt: n > 3 ? earlier : at, prNumber: n },
   })) }));
   const collect = await collector(repo, { SVEGA_CACHE_DIR: root, VEGA_OFFLINE: "1", VEGA_TRANSLATE: "0", PATH: process.env.PATH });
   const server = dashboard(collect).listen(0, "127.0.0.1");
@@ -70,6 +71,9 @@ test("ask returns validated artifacts and trends that a conversation can store",
   assert.ok(Array.isArray(reply.trends));
   const stream = await (await post(path, body, { Accept: "application/x-ndjson" })).text();
   assert.deepEqual(JSON.parse(stream.trim().split("\n").at(-1)).artifacts.cliEquivalent, "svega pr list-holds --json");
+  const first = await (await post(path + "&q=" + encodeURIComponent(body.question), {})).json();
+  const cited = first.trends.flatMap((trend) => trend.citations);
+  assert.ok(cited.length && cited.every((citation) => first.sources.includes(citation)));
   const general = await (await post(path, { ...body, includeReference: false })).json();
   assert.deepEqual([general.artifacts.chart, general.trends], [null, []]);
   const save = (artifacts) => post("/api/v2/conversations", {

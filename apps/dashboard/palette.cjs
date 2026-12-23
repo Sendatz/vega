@@ -391,9 +391,12 @@ test("shared conversation history resumes on a phone, stays scoped, and saves on
 
 test("an Ask Vega turn drafts a proposal that a human approves, and notifications opt in", async (t) => {
   const f = await startDashboard(t);
+  const at = new Date(f.now - 30 * 3_600_000).toISOString();
+  for (let n = 200; n < 240; n++) f.items.push({ ...f.items[0], id: "task-" + n, createdAt: at, updatedAt: at, history: [], landing: { prNumber: n, mergedAt: at } });
   const page = await open(f, "#/overview");
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  await page.evaluate(() => Object.defineProperty(crypto, "randomUUID", { value: undefined }));
   await page.getByRole("button", { name: "Ask Vega" }).click();
   const chat = page.getByRole("dialog", { name: "Ask Vega" });
   await chat.getByRole("textbox", { name: "質問" }).fill("CI の状況は？");
@@ -402,7 +405,9 @@ test("an Ask Vega turn drafts a proposal that a human approves, and notification
   await chat.getByRole("button", { name: "この回答から変更提案を下書き" }).click();
   assert.ok(await chat.getByRole("textbox", { name: "仮説" }).inputValue());
   await chat.getByRole("textbox", { name: "受け入れ条件（必須）" }).fill("CI が通る");
+  const saved = page.waitForRequest((r) => r.url().endsWith("/api/v2/proposals") && r.method() === "POST");
   await chat.getByRole("button", { name: "下書きを保存" }).click();
+  assert.ok((await saved).postDataJSON().citations.some((citation) => citation.startsWith("pr:")));
   await chat.getByText("承認待ち（未実行）").waitFor();
   assert.equal(await chat.getByText("svega task add").count(), 0);
   await chat.getByRole("button", { name: "承認", exact: true }).click();
