@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, dirname } from 'node:path';
 import type test from 'node:test';
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryExecGitSyncInProcess } from './core/git.js';
@@ -79,6 +79,9 @@ export function makeFixture(t: test.TestContext, files: Record<string, string> =
 }
 
 export function envWithoutGh(baseEnv: NodeJS.ProcessEnv, root: string): NodeJS.ProcessEnv {
+  if (process.platform === 'win32') {
+    return { ...baseEnv, PATH: [dirname(cachedRealGitPath()), dirname(process.execPath)].join(delimiter), ComSpec: process.env.ComSpec };
+  }
   const safeBin = join(root, 'no-gh-bin');
   const git = join(safeBin, 'git');
   if (!existsSync(git)) {

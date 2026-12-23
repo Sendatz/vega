@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { tryExecGitSyncInProcess } from './core/git.js';
@@ -59,7 +59,7 @@ function run(data: ReturnType<typeof fixture>, argv: readonly string[]) {
     env: {
       ...process.env, HOME: data.home, SVEGA_CACHE_DIR: data.cache,
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
-      GH_CALL_LOG: join(data.root, '..', 'gh.calls'), PATH: `${join(data.root, '..', 'bin')}:${process.env.PATH ?? ''}`,
+      GH_CALL_LOG: join(data.root, '..', 'gh.calls'), PATH: `${join(data.root, '..', 'bin')}${delimiter}${process.env.PATH ?? ''}`,
     },
   });
 }

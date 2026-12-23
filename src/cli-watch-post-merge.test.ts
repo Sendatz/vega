@@ -124,11 +124,7 @@ function setup(t: test.TestContext, pr: object, pages: readonly (readonly object
   writeFileSync(join(bin, 'commits.raw.out'), rawLines.join(''));
   writeFileSync(join(bin, 'job.out'), JSON.stringify(job));
   writeFileSync(join(bin, 'ann.out'), JSON.stringify(annotations));
-  if (process.platform !== 'win32') {
-    symlinkSync(ensureSharedWatchGhShim(), join(bin, 'gh'));
-  } else {
-    writeFileSync(join(bin, 'gh'), '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
-  }
+  symlinkSync(ensureSharedWatchGhShim(), join(bin, 'gh'));
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,

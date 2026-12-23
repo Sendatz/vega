@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
@@ -85,7 +85,7 @@ function run(data: Fixture, bin: string, mergeCommit: string) {
       SVEGA_CACHE_DIR: data.cache,
       GH_CALL_LOG: log,
       SVEGA_TEST_MERGE_COMMIT: mergeCommit,
-      PATH: `${nodeBin}:${bin}:${process.env.PATH ?? ''}`,
+      PATH: `${nodeBin}${delimiter}${bin}${delimiter}${process.env.PATH ?? ''}`,
     },
   });
 }

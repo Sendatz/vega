@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { resolveCacheRoot } from './core/cache.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { missionTestBinary } from './mission-exercise.test.fixture.js';
+import { missionTestBinary, runMissionTestBinary } from './mission-exercise.test.fixture.js';
 import type { FormalTypedExecutor } from './runners/formal.js';
 import { fixture, invoke, invokeWith } from './cli-ext.test.fixture.js';
 
@@ -152,7 +152,7 @@ test('mission fixture runs its own failing assertion even when a glob matches a 
   const binary = missionTestBinary(target, 'result.txt', 'expected');
   missionTestBinary(decoy, 'result.txt', 'actual');
 
-  const result = spawnSync(binary, [], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: 5_000 });
+  const result = runMissionTestBinary(binary, cwd);
   assert.equal(result.status, 1, result.stderr || result.stdout);
   assert.match(result.stdout, /^not ok 1 - Built-in test ran$/m);
   assert.match(result.stdout, /ERR_ASSERTION/);
