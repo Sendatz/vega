@@ -195,10 +195,20 @@ export function resolveHarnessBinary(harness: AgentHarness, env?: NodeJS.Process
   return resolveExecutable(harnessBinaries[harness], env);
 }
 
-interface CommandLaunch {
+export interface CommandLaunch {
   readonly command: string;
   readonly args: readonly string[];
   readonly windowsVerbatimArguments?: true;
+}
+
+export function resolveShellCommandLaunch(
+  command: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env,
+): CommandLaunch {
+  if (platform !== 'win32') return { command: '/bin/sh', args: ['-c', command] };
+  return {
+    command: env.ComSpec || env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', '"' + command + '"'],
+    windowsVerbatimArguments: true,
+  };
 }
 
 function quoteBatchArgument(arg: string): string {

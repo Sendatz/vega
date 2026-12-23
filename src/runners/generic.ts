@@ -2,6 +2,7 @@ import { exec, execFile, type ExecFileException } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
+import { resolveShellCommandLaunch } from '../core/agent-router.js';
 import { ensureDir, prospectivePath, resolveCacheRoot } from '../core/cache.js';
 import { TOOL_EVIDENCE } from '../core/check-evidence.js';
 import { parseFindings } from '../core/finding-parsers.js';
@@ -23,7 +24,9 @@ export { withoutReceiptSigningKeys };
 export type GenericCommandExecutor = (
   command: string,
   args: readonly string[],
-  options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
+  options: {
+    readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly windowsVerbatimArguments?: boolean;
+  },
 ) => Promise<{
   readonly exitCode: number | null;
   readonly stdout: Buffer | string;
@@ -48,9 +51,12 @@ function runShell(command: string, cwd: string, options: {
   if (executor !== undefined && sandboxProfile === undefined) {
     const cleanEnv = withoutReceiptSigningKeys({ ...env, NODE_TEST_CONTEXT: undefined });
     const execOpts = { cwd, env: cleanEnv, timeoutMs: timeoutMs ?? 0 };
+    const launch = resolveShellCommandLaunch(command, process.platform, cleanEnv);
     const pending = directNode !== undefined
       ? executor(directNode.executable, directNode.args, execOpts)
-      : executor('/bin/sh', ['-c', command], execOpts);
+      : executor(launch.command, launch.args, {
+        ...execOpts, ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      });
     return pending.then(
       (res) => {
         const stdout = typeof res.stdout === 'string' ? res.stdout : res.stdout.toString('utf8');

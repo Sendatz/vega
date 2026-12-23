@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync, renameSync } from 'node:fs';
 import fsPromises, { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,8 @@ import { evaluateHookEvent } from './adapters/hook-bridge.js';
 import { sameFilesystemPath } from './adapters/orchestrators.js';
 import { generateScheduleArtifact } from './adapters/schedules.js';
 import { shellInvocation } from './cli-main.js';
+import { resolveShellCommandLaunch } from './core/agent-router.js';
+import { acquireLock, releaseLock } from './core/lock.js';
 import { resolvePackSource } from './core/pack-sources.js';
 import { matchesProtectedPath, mergePolicyPacks } from './core/policy-pack.js';
 
@@ -111,9 +114,10 @@ test('schedules keep explicit POSIX repository and cache paths', () => {
 
 test('shell commands use the platform shell', () => {
   const comSpec = 'C:\\Windows\\System32\\cmd.exe';
-  assert.deepEqual(shellInvocation('echo ok', 'win32', { ComSpec: comSpec }), [comSpec, ['/d', '/s', '/c', 'echo ok']]);
-  assert.deepEqual(shellInvocation('echo ok', 'win32', {}), ['cmd.exe', ['/d', '/s', '/c', 'echo ok']]);
-  assert.deepEqual(shellInvocation('echo ok', 'linux', { ComSpec: comSpec }), ['/bin/sh', ['-c', 'echo ok']]);
+  const verbatim = { windowsVerbatimArguments: true };
+  assert.deepEqual(shellInvocation('echo ok', 'win32', { ComSpec: comSpec }), [comSpec, ['/d', '/s', '/c', '"echo ok"'], verbatim]);
+  assert.deepEqual(shellInvocation('echo ok', 'win32', {}), ['cmd.exe', ['/d', '/s', '/c', '"echo ok"'], verbatim]);
+  assert.deepEqual(shellInvocation('echo ok', 'linux', { ComSpec: comSpec }), ['/bin/sh', ['-c', 'echo ok'], {}]);
 });
 
 test('npm runs through its JavaScript entry point, or cmd.exe on Windows without one', async () => {
@@ -122,4 +126,34 @@ test('npm runs through its JavaScript entry point, or cmd.exe on Windows without
     [process.execPath, ['C:\\npm\\bin\\npm-cli.js', 'run', 'check']]);
   assert.deepEqual(npmInvocation(['run', 'check'], 'win32', {}), ['cmd.exe', ['/d', '/s', '/c', 'npm', 'run', 'check']]);
   assert.deepEqual(npmInvocation(['run', 'check'], 'linux', { npm_execpath: '/usr/lib/yarn.js' }), ['npm', ['run', 'check']]);
+});
+
+for (const code of ['EPERM', 'EACCES']) {
+  test(`directory lock contention reported as ${code} is detected only for an existing lock directory`, async (t) => {
+    const locks = await mkdtemp(join(tmpdir(), 'svega-windows-lock-'));
+    t.after(() => rm(locks, { recursive: true, force: true }));
+    const renameDir = (from: string, to: string) => {
+      if (existsSync(to)) throw Object.assign(new Error(`${code}: rename`), { code });
+      renameSync(from, to);
+    };
+    const path = join(locks, 'job.lock');
+    await mkdir(path);
+    await writeFile(join(path, '2147483647-00000000-0000-0000-0000-000000000000.pid'), '');
+    const held = await acquireLock(locks, 'job', { renameDir });
+    await assert.rejects(acquireLock(locks, 'job', { renameDir }), { message: `Lock job is held by PID ${process.pid}` });
+    await releaseLock(held);
+    const denied = () => { throw Object.assign(new Error(`${code}: rename`), { code }); };
+    await assert.rejects(acquireLock(locks, 'job', { renameDir: denied }), { code });
+    await writeFile(path, '');
+    await assert.rejects(acquireLock(locks, 'job', { renameDir: denied }), { code });
+  });
+}
+
+test('cmd.exe receives shell commands verbatim so inner quotes survive', () => {
+  const command = 'node -e "process.exit(1)"';
+  const comSpec = 'C:\\Windows\\System32\\cmd.exe';
+  assert.deepEqual(resolveShellCommandLaunch(command, 'win32', { ComSpec: comSpec }), {
+    command: comSpec, args: ['/d', '/s', '/c', '"node -e "process.exit(1)""'], windowsVerbatimArguments: true,
+  });
+  assert.deepEqual(resolveShellCommandLaunch(command, 'linux', {}), { command: '/bin/sh', args: ['-c', command] });
 });
