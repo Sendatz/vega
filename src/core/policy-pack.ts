@@ -6,7 +6,7 @@ import type {
   ResolvedModeBudget, ResolvedPolicySet, ResolvedTestBudget, StackId, TestBudgetAdapter, TestBudgetSpec, TestModeSpec,
   VerifyDriverSpec, VerifyTarget, WithOrigin,
 } from '../types.js';
-import { ArchitecturePolicyError, parseArchitecturePolicySpec } from './architecture-policy.js';
+import { ArchitecturePolicyError, enforcesArchitecture, parseArchitecturePolicySpec } from './architecture-policy.js';
 import { isStaticCheckTool } from './check-evidence.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
 import { normalizeFeaturePath } from './feature-map.js';
@@ -1351,7 +1351,7 @@ export function countLockedManifestRules(manifest: PolicyPackManifest): number {
     ...(manifest.reviewCriteria ?? []),
     ...(manifest.checks ?? []),
     ...Object.values(manifest.tests ?? {}),
-    ...(manifest.architecture === undefined ? [] : [manifest.architecture]),
+    ...(manifest.architecture !== undefined && enforcesArchitecture(manifest.architecture) ? [manifest.architecture] : []),
   ];
   const budgetLocks = manifest.testBudget?.enforce === 'locked' ? Object.keys(manifest.testBudget.modes).length : 0;
   return rules.filter((rule) => rule.enforce === 'locked' && !rule.disabled).length + budgetLocks;

@@ -155,7 +155,7 @@ import { runTerraformStaticChecks } from './runners/terraform.js';
 import { runArchitectureAudit } from './runners/architecture.js';
 import { runGateArchitectureCheck } from './runners/architecture-worktree.js';
 import { formatArchitectureAuditText } from './core/architecture-audit-text.js';
-import { parseArchitecturePolicy } from './core/architecture-policy.js';
+import { enforcesArchitecture, parseArchitecturePolicy } from './core/architecture-policy.js';
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, immediateWorkExecResult, isImmediateWorkExecutor, markImmediateWorkExecutor, observeWork, readImmediateWorkExecResult, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
@@ -2598,7 +2598,7 @@ function readinessExecutables(repo: Repository, resolved: PolicyResolution): rea
     trusted: true,
   }));
   const { architecture } = resolved.policy;
-  const architectureChecks: readonly ReadinessExecutable[] = architecture === undefined ? [] : [{
+  const architectureChecks: readonly ReadinessExecutable[] = architecture === undefined || !enforcesArchitecture(architecture) ? [] : [{
     kind: 'architecture',
     id: 'architecture',
     commands: [],

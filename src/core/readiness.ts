@@ -401,9 +401,8 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
       .filter((executable) => executable.trusted && executable.kind === 'pattern')
       .map(({ id }) => `pattern:${id}`),
     ...facts.executables
-      .filter((executable) => executable.trusted && executable.kind === 'architecture'
-        && !facts.builtins.some(({ tool }) => tool === 'architecture'))
-      .map(() => 'architecture'),
+      .filter((executable) => executable.trusted && executable.kind === 'architecture')
+      .map(({ id }) => id),
   ];
 
   const gated = facts.executables.some((executable) => executable.trusted && executable.layer !== 'core');
