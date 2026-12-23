@@ -121,6 +121,10 @@ export function parseArchitecturePolicy(input: unknown): ArchitecturePolicy {
   return { modules, retired };
 }
 
+export function enforcesArchitecture(policy: Pick<ArchitecturePolicy, 'modules'>): boolean {
+  return policy.modules.length > 0;
+}
+
 export function parseArchitecturePolicySpec(input: unknown): EnforcedArchitecturePolicy {
   if (!isRecord(input)) throw new ArchitecturePolicyError(['policy must be an object']);
   const { enforce, ...rest } = input;

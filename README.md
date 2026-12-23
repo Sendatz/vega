@@ -26,7 +26,7 @@ Check changes → record an independent review → check whether the PR can merg
 
 ## Quickstart
 
-**Requirements:** Linux or macOS, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega pack bundle`, `svega pack export-shared`, and archived rule sets. Native Windows support is tracked in [#6](https://github.com/Sendatz/vega/issues/6).)
+**Requirements:** Linux, macOS, or Windows, Node.js 22+, and Git. (`tar` on `PATH` is required for `svega pack bundle`, `svega pack export-shared`, and archived rule sets.)
 
 Install from GitHub (or from npm once published):
 
