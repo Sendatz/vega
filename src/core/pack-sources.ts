@@ -12,7 +12,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { writeTextAtomic } from './cache.js';
-import { execGit, isUnsafeWindowsEntry } from './git.js';
+import { execGit, isUnsafeWindowsEntry, readWindowsTrackedModes } from './git.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { ambientEnv, pathCandidates, withoutReceiptSigningKeys } from './signing-env.js';
@@ -444,16 +444,16 @@ function verifyPin(registration: PackRegistration, actual: string): void {
 
 async function followTrackedLink(root: string, path: string): Promise<string> {
   if (process.platform !== 'win32' || !(await lstat(path)).isFile()) return path;
-  const staged = await execGit(root, ['ls-files', '--stage', '--', relative(root, path)]).catch(() => '');
-  return staged.startsWith('120000 ') ? realpath(resolve(dirname(path), await readFile(path, 'utf8'))) : path;
+  const name = relative(await realpath(root), path).replaceAll('\\', '/');
+  const linked = readWindowsTrackedModes(root)?.get(name) === 0o120000 || (await execGit(root, ['ls-files', '--stage', '--', name]).catch(() => '')).startsWith('120000 ');
+  return linked ? realpath(resolve(dirname(path), await readFile(path, 'utf8'))) : path;
 }
 
 async function localPackPath(source: LocalPackSource, root: string): Promise<string> {
   if (source.kind === 'file') return realpath(source.path);
   if (!isInside(root, source.path)) throw new Error('In-repo pack source must stay inside the worktree');
-  const realRoot = await realpath(root);
-  const path = await followTrackedLink(realRoot, await realpath(source.path));
-  if (!isInside(realRoot, path)) throw new Error('In-repo pack source must stay inside the worktree');
+  const path = await followTrackedLink(root, await realpath(source.path));
+  if (!isInside(await realpath(root), path)) throw new Error('In-repo pack source must stay inside the worktree');
   return path;
 }
 
