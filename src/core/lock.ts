@@ -119,7 +119,14 @@ export async function acquireLock(
         if (!contended) throw error;
       }
       const owner = readLockOwnerSync(path);
-      if (owner === undefined) continue;
+      if (owner === undefined) {
+        try {
+          rmdirSync(path);
+        } catch (error) {
+          if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
+        }
+        continue;
+      }
       if (pidIsAlive(owner.pid)) throw new Error(`Lock ${name} is held by PID ${owner.pid}`);
       await releaseLock(owner);
     }

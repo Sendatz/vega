@@ -149,6 +149,23 @@ for (const code of ['EPERM', 'EACCES']) {
   });
 }
 
+for (const code of ['EPERM', 'EACCES']) {
+  test(`an empty lock directory is removed and acquired when renaming onto it fails with ${code}`, async (t) => {
+    const locks = await mkdtemp(join(tmpdir(), 'svega-windows-lock-'));
+    t.after(() => rm(locks, { recursive: true, force: true }));
+    await mkdir(join(locks, 'job.lock'));
+    let attempts = 0;
+    const renameDir = (from: string, to: string) => {
+      if (++attempts > 3) throw new Error('acquireLock kept retrying an empty lock directory');
+      if (existsSync(to)) throw Object.assign(new Error(`${code}: rename`), { code });
+      renameSync(from, to);
+    };
+    const held = await acquireLock(locks, 'job', { renameDir });
+    assert.equal(existsSync(join(held.path, held.ownerFile)), true);
+    await releaseLock(held);
+  });
+}
+
 test('cmd.exe receives shell commands verbatim so inner quotes survive', () => {
   const command = 'node -e "process.exit(1)"';
   const comSpec = 'C:\\Windows\\System32\\cmd.exe';
