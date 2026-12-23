@@ -8,6 +8,8 @@ import { parseRange } from "./time-range.mjs";
 import { DEFAULT_TZ_OFFSET_MS, MAX_BUCKETS } from "./buckets.mjs";
 import { AnnotationLimitError } from "./annotations.mjs";
 import { DEFAULT_REPO_SETTINGS } from "./repo-settings.mjs";
+import { compareProposalRollout } from "./proposals.mjs";
+import { buildNotifications } from "./notifications.mjs";
 import {
   buildDistribution,
   buildEvents,
@@ -51,7 +53,7 @@ function resolveRange(url, route, now, settings) {
   return parseRange(params, now);
 }
 
-const WRITE_ROUTES = /^(?:repo-settings|annotations|annotations\/[^/]+)$/;
+const WRITE_ROUTES = /^(?:repo-settings|annotations|annotations\/[^/]+|proposals|proposals\/[^/]+\/(?:decide|link-task))$/;
 
 export const isV2Write = (method, pathname) =>
   method !== "GET" && WRITE_ROUTES.test(pathname.slice("/api/v2/".length));
@@ -75,7 +77,8 @@ export async function serveV2Write({ req, res, url, collect, origin, readJson })
   };
   const route = url.pathname.slice("/api/v2/".length);
   const target = /^annotations\/([^/]+)$/.exec(route);
-  const service = route === "repo-settings" ? collect.repoSettings : collect.annotations;
+  const proposal = /^proposals(?:\/([^/]+)\/(decide|link-task))?$/.exec(route);
+  const service = route === "repo-settings" ? collect.repoSettings : proposal ? collect.proposals : collect.annotations;
   if (!service) return fail(404);
   const allowed = target ? "DELETE" : "POST";
   if (req.method !== allowed) return fail(405);
@@ -90,10 +93,14 @@ export async function serveV2Write({ req, res, url, collect, origin, readJson })
     }
     try {
       if (route === "repo-settings") return sendJson(res, 200, await service.save(input));
+      if (proposal?.[1]) {
+        const method = proposal[2] === "decide" ? "decide" : "linkTask";
+        return sendJson(res, 200, await service[method](decodeURIComponent(proposal[1]), input));
+      }
       return sendJson(res, 201, await service.create(input));
     } catch (error) {
       if (error instanceof AnnotationLimitError) return fail(409);
-      if (error instanceof RangeError) return fail(400);
+      if (error instanceof RangeError || error instanceof URIError) return fail(400);
       throw error;
     }
   }
@@ -107,6 +114,61 @@ export async function serveV2Write({ req, res, url, collect, origin, readJson })
   return sendJson(res, 200, { deleted: id });
 }
 
+const evolutionInput = (ctx) => ({
+  records: ctx.records,
+  runs: ctx.runs,
+  ...(ctx.evolution ?? {}),
+  interventions: ctx.evolution?.interventions ?? ctx.economics?.interventions ?? [],
+  regressions: ctx.evolution?.regressions ?? ctx.economics?.regressions ?? [],
+  availability: {
+    tasks: true,
+    reviews: ctx.economics?.availability?.samples ?? true,
+    interventions: ctx.economics?.availability?.interventions ?? false,
+    regressions: ctx.economics?.availability?.regressions ?? false,
+    backtests: false,
+    structuralFixes: false,
+    githubRuns: Array.isArray(ctx.runs),
+    ...(ctx.evolution?.availability ?? {}),
+  },
+});
+
+const contextRows = (ctx) => ctx.enrichedRows ?? enrichRows(ctx.rows, ctx.records);
+
+async function loadRecent(collect, now, days, settings) {
+  const handle = await collect.v2?.({ from: now - days * DAY, to: now }, 60, false, { relative: true, settings });
+  return handle?.load();
+}
+
+async function serveProposals(res, collect, now) {
+  const proposals = await collect.proposals.list();
+  const settings = (await collect.repoSettings?.get()) ?? DEFAULT_REPO_SETTINGS;
+  const ctx = await loadRecent(collect, now, 30, settings);
+  const available = ctx?.evolution?.availability?.regressions ?? ctx?.economics?.availability?.regressions;
+  const regressions = available ? ctx.evolution?.regressions ?? ctx.economics?.regressions ?? [] : null;
+  return sendJson(res, 200, {
+    proposals: proposals.map((proposal) => ({
+      ...proposal, rollout: compareProposalRollout(proposal, { records: ctx?.records ?? [], regressions, now }),
+    })),
+  });
+}
+
+async function serveNotifications(res, collect, now) {
+  const settings = (await collect.repoSettings?.get()) ?? DEFAULT_REPO_SETTINGS;
+  if (!settings.notificationsEnabled) return sendJson(res, 200, buildNotifications({ enabled: false, now }));
+  const { windowDays, ciTarget } = settings.slo;
+  const days = Math.max(30, windowDays);
+  const [ctx, factory] = await Promise.all([loadRecent(collect, now, days, settings), collect.factory?.({ force: false })]);
+  if (!ctx) return sendJson(res, 200, buildNotifications({ enabled: true, now }));
+  const rows = contextRows(ctx);
+  return sendJson(res, 200, buildNotifications({
+    enabled: true,
+    slo: buildSlo({ rows, windowDays, target: ciTarget ?? 99, now }),
+    factory: buildFactory({ ...factory, records: ctx.records, rows, staleMinutes: settings.staleMinutes, now: ctx.now }),
+    evolution: buildEvolution({ ...evolutionInput(ctx), from: now - days * DAY, to: now }),
+    now,
+  }));
+}
+
 export async function serveV2({ req, res, url, collect, now }) {
   const send = (status, body, headers = {}) => {
     res.writeHead(status, headers);
@@ -114,6 +176,8 @@ export async function serveV2({ req, res, url, collect, now }) {
   };
   const route = url.pathname.slice("/api/v2/".length);
   const detail = /^tasks\/([^/]+)$/.exec(route);
+  if (route === "proposals") return collect.proposals ? serveProposals(res, collect, now) : send(404);
+  if (route === "notifications") return serveNotifications(res, collect, now);
   if (route === "repo-settings" || route === "annotations") {
     const service = route === "repo-settings" ? collect.repoSettings : collect.annotations;
     if (!service) return send(404);
@@ -198,25 +262,7 @@ export async function serveV2({ req, res, url, collect, now }) {
         records: ctx.records, rows: rows(), samples: ctx.samples, ...ctx.economics, from, to, observedNow: now,
       }));
     if (route === "evolution")
-      return respond(buildEvolution({
-        records: ctx.records,
-        runs: ctx.runs,
-        ...(ctx.evolution ?? {}),
-        interventions: ctx.evolution?.interventions ?? ctx.economics?.interventions ?? [],
-        regressions: ctx.evolution?.regressions ?? ctx.economics?.regressions ?? [],
-        availability: {
-          tasks: true,
-          reviews: ctx.economics?.availability?.samples ?? true,
-          interventions: ctx.economics?.availability?.interventions ?? false,
-          regressions: ctx.economics?.availability?.regressions ?? false,
-          backtests: false,
-          structuralFixes: false,
-          githubRuns: Array.isArray(ctx.runs),
-          ...(ctx.evolution?.availability ?? {}),
-        },
-        from,
-        to,
-      }));
+      return respond(buildEvolution({ ...evolutionInput(ctx), from, to }));
     if (route === "series")
       return respond(
         buildSeries({
