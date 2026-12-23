@@ -10,6 +10,8 @@ import { namesReportedFile, workspaceFiles } from './report-files.js';
 
 import { cacheFixture, file, fixture } from './report-files.test.fixture.js';
 
+const posixOnly = { skip: process.platform === 'win32' };
+
 test('a cyclic symlink is conservatively treated as a file', (t) => {
   const { root } = fixture(t);
   symlinkSync('second', join(root, 'first'));
@@ -29,7 +31,7 @@ test('a nested working directory reaches internal siblings but not external ones
   assert.equal(namesFile('../../../outside/external.test.js'), false);
 });
 
-test('a reported name matches literal backslashes or the control characters they print for', (t) => {
+test('a reported name matches literal backslashes or the control characters they print for', posixOnly, (t) => {
   const { root } = fixture(t);
   const controls = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
   for (const [letter, character] of Object.entries(controls)) {
@@ -45,7 +47,7 @@ test('a reported name matches literal backslashes or the control characters they
   assert.equal(namesReportedFile(namesFile, 'absent-\\n.js'), false);
 });
 
-test('a printed name mixing literal backslashes and control characters names the file in either order', async (t) => {
+test('a printed name mixing literal backslashes and control characters names the file in either order', posixOnly, async (t) => {
   const { root } = await cacheFixture(t);
   file(join(root, 'literal-first-\\t-\t.js'));
   file(join(root, 'control-first-\n-\\n.js'));
@@ -59,7 +61,7 @@ test('a printed name mixing literal backslashes and control characters names the
   assert.equal(namesReportedFile(namesFile, 'absent-\\t-\\t.js'), false);
 });
 
-test('a printed name with more than eight ambiguous sequences is only proved literally or fully decoded', async (t) => {
+test('a printed name with more than eight ambiguous sequences is only proved literally or fully decoded', posixOnly, async (t) => {
   const { root } = await cacheFixture(t);
   const printed = (prefix: string): string => `${prefix}-${'\\t'.repeat(9)}.js`;
   file(join(root, printed('literal')));

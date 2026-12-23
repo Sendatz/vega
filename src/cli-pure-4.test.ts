@@ -37,7 +37,7 @@ test('pack bootstrap --apply moves bare to bootstrapped, pins, trusts, seeds bas
     writeFileSync(lintScript, `process.exit(Number(require('node:fs').readFileSync(${JSON.stringify(lintStateFile)}, 'utf8')));\n`);
   }
   const scripts = process.platform === 'win32'
-    ? { lint: `"${process.execPath}" "${lintScript}"`, test: `"${process.execPath}" -e "process.exit(0)"` }
+    ? { lint: `node "${lintScript}"`, test: 'node -e "process.exit(0)"' }
     : { lint: `test "$(cat '${lintStateFile}')" = 0`, test: 'true' };
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: 'widgets', scripts }));
   writeFileSync(join(cwd, 'AGENTS.md'), 'Never run `rm -rf build/`.\n');
@@ -77,7 +77,7 @@ test('pack bootstrap --apply moves bare to bootstrapped, pins, trusts, seeds bas
 
   writeFileSync(lintStateFile, '1');
   const checkFail = await invoke('check', '--cwd', cwd, '--home', home, '--json');
-  assert.equal(checkFail.code, 1);
+  assert.equal(checkFail.code, 1, `${applied.stdout}\n${checkFail.stdout}`);
   writeFileSync(lintStateFile, '0');
 
   const otherRepo = join(root, 'other-repo');

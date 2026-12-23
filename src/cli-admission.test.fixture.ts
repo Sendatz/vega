@@ -100,6 +100,12 @@ export async function reviewed(t: test.TestContext) {
   renameDirsBottomUp(join(root, 'cache'));
   let relWt = tpl.relWorktree;
   for (const [oldH, newH] of hashMap) relWt = relWt.replaceAll(oldH, newH);
+  const spell = [
+    (path: string) => path,
+    (path: string) => path.replaceAll('\\', '\\\\'),
+    (path: string) => path.replaceAll('\\', '/'),
+  ];
+  const rootSpellings = spell.map((as) => [as(tpl.root), as(root)] as const);
   const rewriteFiles = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.name === 'objects' || entry.name === 'index') continue;
@@ -112,7 +118,9 @@ export async function reviewed(t: test.TestContext) {
         if (buf.includes(0)) continue;
         let text = buf.toString('utf8');
         let changed = false;
-        if (text.includes(tpl.root)) { text = text.replaceAll(tpl.root, root); changed = true; }
+        for (const [from, to] of rootSpellings) {
+          if (text.includes(from)) { text = text.replaceAll(from, to); changed = true; }
+        }
         for (const [oldH, newH] of hashMap) {
           if (text.includes(oldH)) { text = text.replaceAll(oldH, newH); changed = true; }
         }

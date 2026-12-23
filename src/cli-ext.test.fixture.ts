@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { execFileSync } from 'node:child_process';
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 
 import { tmpdir } from 'node:os';
 
@@ -50,7 +50,7 @@ export async function invoke(...args: string[]) {
 
 export function fixture(t: TestContext) {
 
-  const root = mkdtempSync(join(tmpdir(), 'svega-cli-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-cli-')));
 
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
