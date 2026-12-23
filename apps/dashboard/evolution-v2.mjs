@@ -9,6 +9,7 @@ const MAX_FIXES = 25;
 const MECHANICAL = ["types", "static-rules", "runtime-checks", "formal-models"];
 const PRE_MERGE = ["design", ...MECHANICAL, "review"];
 const LAYERS = [...PRE_MERGE, "production"];
+const BACKTEST_COUNTS = ["truePositives", "trueNegatives", "falsePositives", "falseNegatives", "sampleCount"];
 
 const stableCause = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const revertSubject = /^Revert ".+"/i;
@@ -19,9 +20,9 @@ const scopeSplit = /\bscope[- ]split\b|--scope-decision\s+split/i;
 const notRun = /\(execution not-run\)/i;
 const worktreeChanged = /^The worktree changed during the gate\.?$/i;
 const gatePatterns = {
-  types: /^(?:tsc|typecheck):|\bTS\d{3,5}\b/i,
-  "static-rules": /^(?:policy|depcruise|dependency-cruiser|pattern|suppression|custom|eslint|lint|guard|audit-architecture):/i,
-  "runtime-checks": /^(?:test|repro|verify|contract|playwright)(?::|\b)|\b(?:AssertionError|ERR_ASSERTION|BUDGET EXCEEDED)\b/i,
+  types: /^(?:tsc|typecheck|vue-tsc|pyright|mypy|sorbet):|\bTS\d{3,5}\b/i,
+  "static-rules": /^(?:policy|depcruise|dependency-cruiser|pattern|suppression|custom|eslint|lint|guard|audit-architecture|js-syntax|biome|oxlint|ruff|clippy|golangci-lint|rubocop|tflint|dart-analyze|flutter-analyze):/i,
+  "runtime-checks": /^(?:test|repro|verify|contract|playwright)(?::|\b)|^(?:jest|vitest|node-test|pytest|cargo-test|go-test|flutter-test):|\b(?:AssertionError|ERR_ASSERTION|BUDGET EXCEEDED)\b/i,
   "formal-models": /^(?:model|check-model|formal):|\b(?:quint|apalache)\b/i,
 };
 const typeCause = /(?:^|[^a-z])(?:typ(?:es?|ed|ing)|schemas?)(?![a-z])/i;
@@ -32,13 +33,39 @@ const total = (items, field) => items.reduce((sum, item) => sum + item[field], 0
 const percent = (part, whole) => (whole > 0 ? round1((part / whole) * 100) : null);
 const newestFirst = (items) => [...items].sort((a, b) => b.at - a.at);
 const prOf = (item) => item.landing?.prNumber ?? item.prNumber ?? item.pr ?? null;
+const isStableId = (value) => typeof value === "string" && stableCause.test(value);
+const isText = (value) => typeof value === "string" && value.trim() !== "";
+const isTime = (value) => typeof value === "string" && Number.isFinite(Date.parse(value));
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const isStructuralFix = (fix) =>
+  isText(fix?.id) && isStableId(fix.causeId) && PRE_MERGE.includes(fix.layer) && isTime(fix.recordedAt);
+const isBacktest = (row) =>
+  isText(row?.ruleId) && isTime(row.recordedAt) && typeof row.passed === "boolean" &&
+  BACKTEST_COUNTS.every((field) => isCount(row[field]));
 const sentBack = (event) => event.to === "in-progress" || event.to === "stopped";
 
-export function parseGitCorrections(log) {
+export function parseGitHistory(log, maxCommits) {
   const fields = log.split("\0");
-  const corrections = [];
+  const commits = [];
   for (let index = 0; index + 3 < fields.length; index += 4) {
     const [sha, seconds, subject, trailers] = fields.slice(index, index + 4);
+    commits.push({ sha, committedAt: Number(seconds) * 1000, subject, trailers });
+  }
+  const scanned = commits.slice(0, maxCommits);
+  return {
+    gitCorrections: correctionsIn(scanned),
+    gitCoverage: {
+      available: scanned.length > 0,
+      truncated: commits.length > maxCommits,
+      scannedCommits: scanned.length,
+      oldestCommitAt: scanned.at(-1)?.committedAt ?? null,
+    },
+  };
+}
+
+function correctionsIn(commits) {
+  const corrections = [];
+  for (const { sha, committedAt, subject, trailers } of commits) {
     const found = {};
     for (const line of trailers.split("\n")) {
       const [, name, value] = trailerLine.exec(line) ?? [];
@@ -48,7 +75,7 @@ export function parseGitCorrections(log) {
     const reverted = revertSubject.test(subject);
     if (reverted || fixSubject.test(subject) || found.invariant)
       corrections.push({
-        sha, committedAt: Number(seconds) * 1000, source: reverted ? "git-revert" : "git-fix", subject, ...found,
+        sha, committedAt, source: reverted ? "git-revert" : "git-fix", subject, ...found,
       });
   }
   return corrections;
@@ -59,8 +86,7 @@ function readGate(note) {
   const checks = clauses.filter((clause) => !worktreeChanged.test(clause));
   const executed = checks.filter((clause) => !notRun.test(clause));
   const layers = MECHANICAL.filter((layer) => executed.some((clause) => gatePatterns[layer].test(clause)));
-  const operational = checks.length < clauses.length;
-  return { layers, operational, unclassified: !layers.length && (operational ? executed : checks).length > 0 };
+  return { layers, operational: checks.length < clauses.length, unclassified: !layers.length && executed.length > 0 };
 }
 
 function preMergeCatches(records, within) {
@@ -224,7 +250,7 @@ function backtestSummary({ backtests, available, within }) {
   const own = available ? backtests.filter((row) => within(Date.parse(row.recordedAt))) : [];
   const promotedRules = (rows) => new Set(rows.filter(({ promoted }) => promoted).map(({ ruleId }) => ruleId)).size;
   const [truePositives, trueNegatives, falsePositives, falseNegatives, totalSamples] =
-    ["truePositives", "trueNegatives", "falsePositives", "falseNegatives", "sampleCount"].map((field) => total(own, field));
+    BACKTEST_COUNTS.map((field) => total(own, field));
   return {
     status: available ? "measured" : "unavailable",
     windowRuns: own.length,
@@ -242,31 +268,45 @@ function backtestSummary({ backtests, available, within }) {
 const landsFix = (entry, fix) => entry.source === "gitCorrections" &&
   ((fix.commitSha && entry.sha.startsWith(fix.commitSha)) || entry.pr === fix.prNumber);
 
-function structuralFixSummary({ structuralFixes, occurrences, available, within }) {
+function recurrenceCoverage(availability, gitCoverage) {
+  const recurrenceSources = Object.fromEntries(
+    ["regressions", "interventions", "gitHistory"].map((name) => [name, Boolean(availability[name])]),
+  );
+  const anySource = Object.values(recurrenceSources).some(Boolean);
+  const gitStart = recurrenceSources.gitHistory && gitCoverage?.truncated && Number.isFinite(gitCoverage.oldestCommitAt)
+    ? gitCoverage.oldestCommitAt : -Infinity;
+  return { recurrenceSources, covers: (fixedAt) => anySource && fixedAt >= gitStart };
+}
+
+function structuralFixSummary({ structuralFixes, occurrences, availability, gitCoverage, within }) {
+  const available = Boolean(availability.structuralFixes);
+  const { recurrenceSources, covers } = recurrenceCoverage(availability, gitCoverage);
   const fixes = (available ? structuralFixes : []).map((fix) => {
     const fixedAt = Date.parse(fix.recordedAt);
     const later = occurrences.filter((entry) =>
       entry.tagged && entry.causeId === fix.causeId && entry.at > fixedAt && !landsFix(entry, fix));
     return {
       ...fix,
-      held: later.length === 0,
+      held: later.length ? false : covers(fixedAt) ? true : null,
       postFixOccurrences: later.length,
       postFixTaskIds: distinct(newestFirst(later).map(({ taskId }) => taskId)),
     };
   });
-  const verifiedHeld = fixes.filter(({ held }) => held).length;
+  const countHeld = (value) => fixes.filter(({ held }) => held === value).length;
   return {
     status: available ? "measured" : "unavailable",
     total: fixes.length,
     inWindow: fixes.filter(({ recordedAt }) => within(Date.parse(recordedAt))).length,
-    verifiedHeld,
-    recurredAfterFix: fixes.length - verifiedHeld,
+    verifiedHeld: countHeld(true),
+    recurredAfterFix: countHeld(false),
+    unverifiedCoverage: countHeld(null),
+    recurrenceSources,
     byLayer: Object.fromEntries(PRE_MERGE.map((name) => [name, fixes.filter(({ layer }) => layer === name).length])),
     items: fixes.sort((a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt)).slice(0, MAX_FIXES),
   };
 }
 
-function normalizationOf({ records, availability, from, to, within }) {
+function normalizationOf({ records, availability, gitCoverage, from, to, within }) {
   const tasksIn = (times) => (availability.tasks
     ? new Set(records.filter((item) => times(item).some((time) => within(Date.parse(time)))).map(({ id }) => id)).size
     : null);
@@ -279,17 +319,24 @@ function normalizationOf({ records, availability, from, to, within }) {
     mergedTasks: tasksIn((item) => [item.landing?.mergedAt]),
     layers: LAYERS,
     sources: Object.fromEntries(
-      ["tasks", "reviews", "interventions", "regressions", "backtests", "structuralFixes", "githubRuns"]
+      ["tasks", "reviews", "interventions", "regressions", "backtests", "structuralFixes", "githubRuns", "gitHistory"]
         .map((name) => [name, Boolean(availability[name])]),
     ),
+    gitCoverage: {
+      available: Boolean(availability.gitHistory),
+      truncated: Boolean(gitCoverage?.truncated),
+      oldestCommitAt: gitCoverage?.oldestCommitAt ?? null,
+    },
     comparable: Boolean(availability.tasks && availability.reviews && availability.regressions),
   };
 }
 
 export function buildEvolution({
-  records = [], runs = [], interventions = [], regressions = [], backtests = [], structuralFixes = [],
-  gitCorrections = [], availability, from, to,
+  records = [], runs = [], interventions = [], regressions = [], backtests: backtestRows = [],
+  structuralFixes: fixRows = [], gitCorrections = [], gitCoverage, availability, from, to,
 }) {
+  const backtests = backtestRows.filter(isBacktest);
+  const structuralFixes = fixRows.filter(isStructuralFix);
   const within = (time) => time >= from && time <= to;
   const occurrences = causeOccurrences({ records, regressions, interventions, gitCorrections });
   return {
@@ -298,9 +345,7 @@ export function buildEvolution({
     pyramid: buildPyramid({ records, regressions, runs, availability, within }),
     recurring: recurringCauses({ occurrences, backtests, structuralFixes, within }),
     backtests: backtestSummary({ backtests, available: Boolean(availability.backtests), within }),
-    structuralFixes: structuralFixSummary({
-      structuralFixes, occurrences, available: Boolean(availability.structuralFixes), within,
-    }),
-    normalization: normalizationOf({ records, availability, from, to, within }),
+    structuralFixes: structuralFixSummary({ structuralFixes, occurrences, availability, gitCoverage, within }),
+    normalization: normalizationOf({ records, availability, gitCoverage, from, to, within }),
   };
 }

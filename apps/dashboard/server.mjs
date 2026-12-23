@@ -27,7 +27,7 @@ import { enrichRows, flowItems, seriesSources } from "./series-v2.mjs";
 import { indexEvidence, overview, ask } from "./metrics.mjs";
 import { serveV2, serveV2Write, isV2Write } from "./api-v2.mjs";
 import { createOrcaReader } from "./factory.mjs";
-import { parseGitCorrections } from "./evolution-v2.mjs";
+import { parseGitHistory } from "./evolution-v2.mjs";
 import { evidenceStamp, liveEvents } from "./live-events.mjs";
 import { fileStamp, readJsonFile } from "./json-store.mjs";
 import { createRepoSettings } from "./repo-settings.mjs";
@@ -38,6 +38,7 @@ const run = promisify(execFile);
 const host = "127.0.0.1";
 const recentWindowLimit = 8;
 const githubLimit = 1000;
+const MAX_GIT_COMMITS = 5000;
 const DAY = 86400000;
 const buildCacheLimit = 6;
 const assets = existsSync(new URL("./dist/index.html", import.meta.url))
@@ -315,18 +316,20 @@ export async function collector(cwd, env = process.env) {
     return { items: [...(Array.isArray(listed) ? listed : []), ...stored] };
   }
 
-  let corrections = { headSha: "", items: [] };
+  const noGitHistory = parseGitHistory("", MAX_GIT_COMMITS);
+  let gitHistory = { headSha: "", ...noGitHistory };
   async function readGitCorrections() {
     const headSha = await command("git", ["rev-parse", "--verify", "--quiet", "HEAD"]).catch(() => "");
-    if (!headSha) return [];
-    if (corrections.headSha !== headSha) {
+    if (!headSha) return noGitHistory;
+    if (gitHistory.headSha !== headSha) {
       const log = await command("git", [
-        "log", "-z", "--format=%H%x00%ct%x00%s%x00%(trailers:only=true,unfold=true)", "--max-count=200", headSha, "--",
+        "log", "-z", "--format=%H%x00%ct%x00%s%x00%(trailers:only=true,unfold=true)",
+        "--max-count=" + (MAX_GIT_COMMITS + 1), headSha, "--",
       ]).catch(() => "");
-      if (!log) return [];
-      corrections = { headSha, items: parseGitCorrections(log) };
+      if (!log) return noGitHistory;
+      gitHistory = { headSha, ...parseGitHistory(log, MAX_GIT_COMMITS) };
     }
-    return corrections.items;
+    return gitHistory;
   }
 
   async function prepare({ days, range, refreshSeconds, force, taskAsk, settings, v2 }) {
@@ -346,7 +349,8 @@ export async function collector(cwd, env = process.env) {
     const warnings = [...notes];
     if (!prs) warnings.push("マージ数はローカルの記録のみです。");
     const [
-      work, log, verdicts, executions, interventions, regressions, backtests, structuralFixes, gitCorrections,
+      work, log, verdicts, executions, interventions, regressions, backtests, structuralFixes,
+      { gitCorrections, gitCoverage },
     ] = await Promise.all([
       readFile(workPath, "utf8").catch(() => null),
       readFile(logPath, "utf8").catch(() => null),
@@ -477,6 +481,7 @@ export async function collector(cwd, env = process.env) {
         backtests: backtests ?? [],
         structuralFixes: structuralFixes ?? [],
         gitCorrections,
+        gitCoverage,
         availability: {
           tasks: tasksAvailable,
           reviews: typeof log === "string",
@@ -485,6 +490,7 @@ export async function collector(cwd, env = process.env) {
           backtests: backtests !== null,
           structuralFixes: structuralFixes !== null,
           githubRuns: Array.isArray(runs),
+          gitHistory: gitCoverage.available,
         },
       },
       availability: {
