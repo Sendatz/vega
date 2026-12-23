@@ -26,7 +26,7 @@
 
 ## クイックスタート
 
-**動作要件:** Linux または macOS、Node.js 22 以上、Git。（`svega pack bundle`、`svega pack export-shared`、アーカイブ形式のルールセットには `PATH` 上の `tar` が必要です。ネイティブ Windows 対応は [#6](https://github.com/Sendatz/vega/issues/6) で追跡しています。）
+**動作要件:** Linux、macOS、または Windows、Node.js 22 以上、Git。（`svega pack bundle`、`svega pack export-shared`、アーカイブ形式のルールセットには `PATH` 上の `tar` が必要です。）
 
 GitHub から直接インストールします（npm 公開後はパッケージ名でも導入できます）。
 

@@ -880,7 +880,7 @@ async function inspectPackTrust(args: Invocation, root: string) {
     const appliedPacks = new Set(executables.map(({ packId }) => packId));
     const grouped = new Map<string, { readonly blocked: { readonly kind: 'check' | 'test' | 'workflow'; readonly id: string }[]; readonly fix: string }>();
     for (const executable of executables) {
-      if (executable.trusted || executable.kind === 'pattern') continue;
+      if (executable.trusted || executable.kind === 'pattern' || executable.kind === 'architecture') continue;
       const existing = grouped.get(executable.packId);
       const entry = { kind: executable.kind, id: executable.id };
       if (existing === undefined) {
@@ -2597,7 +2597,16 @@ function readinessExecutables(repo: Repository, resolved: PolicyResolution): rea
     packId: rule.origin.packId,
     trusted: true,
   }));
-  return [...checks, ...tests, ...workflows, ...patternChecks];
+  const { architecture } = resolved.policy;
+  const architectureChecks: readonly ReadinessExecutable[] = architecture === undefined ? [] : [{
+    kind: 'architecture',
+    id: 'architecture',
+    commands: [],
+    layer: architecture.origin.scope,
+    packId: architecture.origin.packId,
+    trusted: true,
+  }];
+  return [...checks, ...tests, ...workflows, ...patternChecks, ...architectureChecks];
 }
 
 function modelReadinessFor(

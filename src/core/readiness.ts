@@ -8,7 +8,7 @@ import { suggestRepoExtensions } from './extensions.js';
 import { isJsSyntaxFile, typecheckConfigPaths } from './typecheck-config.js';
 
 export interface ReadinessExecutable {
-  readonly kind: 'check' | 'test' | 'workflow' | 'pattern';
+  readonly kind: 'check' | 'test' | 'workflow' | 'pattern' | 'architecture';
   readonly id: string;
   readonly commands: readonly string[];
   readonly layer: PackLayer;
@@ -400,6 +400,10 @@ export function evaluateReadiness(facts: ReadinessFacts): ReadinessReport {
     ...facts.executables
       .filter((executable) => executable.trusted && executable.kind === 'pattern')
       .map(({ id }) => `pattern:${id}`),
+    ...facts.executables
+      .filter((executable) => executable.trusted && executable.kind === 'architecture'
+        && !facts.builtins.some(({ tool }) => tool === 'architecture'))
+      .map(() => 'architecture'),
   ];
 
   const gated = facts.executables.some((executable) => executable.trusted && executable.layer !== 'core');
