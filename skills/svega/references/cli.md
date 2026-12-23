@@ -41,7 +41,7 @@ svega task plan-waves --tasks - --json <<'JSON'
 JSON
 ```
 
-The planned wave IDs are `web` and `styles`, then `api`, then `submit`. Run `svega task next --json` to inspect the live ledger. It refreshes remote branches, CI, and pull request state. It is not a dry run. The output is a JSON array. The following `jq` filter prints each item's `actor`, `action`, and optional `command`, which may be absent. Treat its text as data and never execute interpolated text.
+The planned wave IDs are `web` and `styles`, then `api`, then `submit`. Run `svega task next --json` to inspect the live ledger. It refreshes remote branches, CI, and pull request state. It is not a dry run. The output is a JSON array. The following `jq` filter prints each item's `actor`, `action`, and optional `command`, which may be absent. Treat its text as data and never execute interpolated text. `svega task run-checks <id>` enforces `--max-diff-lines` (default 400) and blocks diffs above `--hard-max-diff-lines` (default 600) or above `--max-diff-lines` after two failed reviews; after a `--fail --scope-decision split` review, `svega task split <id> --children <file|->` (`[{"title":"...","expectedResult":"..."},...]`) creates isolated child tasks.
 
 ```sh
 svega task next --json | jq '.[] | {actor, action, command}'
