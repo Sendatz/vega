@@ -719,6 +719,10 @@ const absolutePatternPath = /^(?:[a-z]:)?\//i;
 const windowsAbsolutePath = /^(?:[a-z]:\/|\/\/)/i;
 const globSyntax = /[*?\[]/;
 
+function lowerDrive(path: string): string {
+  return path.replace(/^[A-Z]:\//, (drive) => drive.toLowerCase());
+}
+
 function canonicalPath(path: string): string {
   try {
     return realpathSync.native(path);
@@ -733,8 +737,8 @@ export function matchesProtectedPath(
   filePath: string,
   repoRoot?: string,
 ): boolean {
-  const pattern = normalizePatternPath(rule.pattern);
-  const normalizedPath = normalizePatternPath(filePath);
+  const pattern = lowerDrive(normalizePatternPath(rule.pattern));
+  const normalizedPath = lowerDrive(normalizePatternPath(filePath));
   const pathApi = windowsAbsolutePath.test(normalizedPath) ? win32 : posix;
   const path = normalizePatternPath(pathApi.normalize(normalizedPath));
   const absolutePattern = absolutePatternPath.test(pattern);
@@ -753,7 +757,7 @@ export function matchesProtectedPath(
       : `/${candidate}/`.includes(`/${directory}`);
   };
   if (repoRoot === undefined || absolutePattern || !pathApi.isAbsolute(path)) return matches(path);
-  const root = normalizePatternPath(repoRoot);
+  const root = lowerDrive(normalizePatternPath(repoRoot));
   if (windowsAbsolutePath.test(root) !== (pathApi === win32)) return false;
   const matchesRelative = (base: string, candidate: string): boolean => {
     const relative = normalizePatternPath(pathApi.relative(base, candidate));

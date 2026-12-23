@@ -458,7 +458,10 @@ async function publishSnapshot(cache: string, folder: string, sha256: string): P
   try {
     await rename(folder, destination);
   } catch (error) {
-    if (!hasErrorCode(error, 'EEXIST') && !hasErrorCode(error, 'ENOTEMPTY')) throw error;
+    const occupied = hasErrorCode(error, 'EEXIST') || hasErrorCode(error, 'ENOTEMPTY')
+      || ((hasErrorCode(error, 'EPERM') || hasErrorCode(error, 'EACCES'))
+        && (await lstat(destination).catch(() => undefined))?.isDirectory() === true);
+    if (!occupied) throw error;
     if (await computeDirectorySha256(destination) !== sha256) throw new Error('Cached pack snapshot has changed');
   }
   return destination;

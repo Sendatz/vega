@@ -6,6 +6,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execNpm } from './npm-exec.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
@@ -39,7 +40,7 @@ try {
     renameSync(join(temp, pack.filename), tarballPath);
   }
 
-  execFileSync('npm', ['install', '--prefix', 'installed', '--no-audit', '--no-fund', tarballPath], {
+  execNpm(['install', '--prefix', 'installed', '--no-audit', '--no-fund', tarballPath], {
     cwd: temp,
     stdio: 'inherit',
   });

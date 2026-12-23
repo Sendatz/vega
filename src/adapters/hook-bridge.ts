@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
-import { join, resolve, win32 } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 import type { GuardVerdict, ResolvedPolicySet } from '../types.js';
 import { evaluateBashCommand, evaluateWritePath } from '../core/guard-engine.js';
 import { gitWorktreeRootSync, readRemoteOriginUrlSync } from '../core/git.js';
@@ -144,10 +144,13 @@ export function scopePolicyForHook(
   };
 }
 
+const windowsPath = /^(?:[a-z]:[/\\]|\\\\)/i;
+
 function resolvePath(cwd: string, path: string): string {
-  const windowsPath = /^(?:[a-z]:[/\\]|\\\\)/i;
   if (windowsPath.test(path)) return win32.normalize(path);
-  return windowsPath.test(cwd) ? win32.resolve(cwd, path) : resolve(cwd, path.replaceAll('\\', '/'));
+  if (windowsPath.test(cwd)) return win32.resolve(cwd, path);
+  const relativePath = path.replaceAll('\\', '/');
+  return cwd.startsWith('/') ? posix.resolve(cwd, relativePath) : resolve(cwd, relativePath);
 }
 
 function evaluateTool(event: HookEvent | undefined, options: HookEvaluationOptions): GuardVerdict {
@@ -156,14 +159,16 @@ function evaluateTool(event: HookEvent | undefined, options: HookEvaluationOptio
   const cwd = event.cwd === undefined ? fallback : resolvePath(fallback, event.cwd);
   const needRepoRoot = event.kind === 'write' || (options.policy !== undefined && options.scopeConfig !== undefined);
   const fastTop = needRepoRoot ? gitWorktreeRootSync(cwd) : undefined;
-  const repoRoot = needRepoRoot
+  const topLevel = needRepoRoot
     ? (fastTop !== undefined ? (fastTop || cwd) : (gitValue(cwd, ['rev-parse', '--show-toplevel']) || cwd))
     : cwd;
+  const repoRoot = windowsPath.test(cwd) || windowsPath.test(topLevel) ? win32.normalize(topLevel) : topLevel;
+  const toolCwd = windowsPath.test(repoRoot) ? win32.resolve(repoRoot, cwd) : cwd;
   const policy = scopePolicyForHook(cwd, repoRoot, options.policy, options.scopeConfig);
   if (event.kind === 'bash') return evaluateBashCommand(event.command, policy);
   let firstBlock: GuardVerdict | undefined;
   for (const filePath of [event.filePath, ...event.additionalPaths ?? []]) {
-    const verdict = evaluateWritePath(resolvePath(cwd, filePath), policy, repoRoot);
+    const verdict = evaluateWritePath(resolvePath(toolCwd, filePath), policy, repoRoot);
     if (verdict.action === 'allow') continue;
     if (verdict.locked) return verdict;
     firstBlock ??= verdict;
