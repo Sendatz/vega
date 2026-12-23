@@ -11,7 +11,7 @@
         "src/core/work.ts",
         "src/core/landing-guard.ts"
       ],
-      "syncedCommitSha": "36f5cc144d7e48c5ef2b048c8fdac34573eb9736"
+      "syncedCommitSha": "7f7ae2f946a48223607dc7e8217b14f86661a2ac"
     },
     {
       "id": "upgrade-reconciler",
@@ -48,7 +48,7 @@
         "src/runners/mission.ts",
         "src/core/task-wave-planner.ts"
       ],
-      "syncedCommitSha": "36f5cc144d7e48c5ef2b048c8fdac34573eb9736"
+      "syncedCommitSha": "7f7ae2f946a48223607dc7e8217b14f86661a2ac"
     },
     {
       "id": "step-lifetime",
@@ -60,7 +60,7 @@
       "coveredFiles": [
         "src/runners/feature-step.ts"
       ],
-      "syncedCommitSha": "36f5cc144d7e48c5ef2b048c8fdac34573eb9736"
+      "syncedCommitSha": "7f7ae2f946a48223607dc7e8217b14f86661a2ac"
     },
     {
       "id": "dispatch",
