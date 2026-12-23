@@ -11,7 +11,7 @@ export function repositoryPackPath(root: string, path: string): string | undefin
   for (const segment of path.slice(ancestor.length).split(sep)) {
     ancestor = join(ancestor, segment);
     if (!existsSync(ancestor)) break;
-    if (realpathSync(ancestor) === root) return relative(ancestor, path);
+    if (realpathSync.native(ancestor) === root) return relative(ancestor, path);
   }
   return undefined;
 }
@@ -22,5 +22,5 @@ export async function landedPackRegistration(
 ): Promise<PackRegistration> {
   const parsed = parsePackSource(registration.source, root);
   const path = parsed.kind === 'file' ? repositoryPackPath(root, parsed.path) : undefined;
-  return path === undefined ? fallback(registration, root) : { ...registration, source: `./${path}` };
+  return path === undefined ? fallback(registration, root) : { ...registration, source: `./${path.replaceAll(sep, '/')}` };
 }

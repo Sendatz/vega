@@ -22,7 +22,7 @@ test('directory reads count against later names and keep earlier answers', async
   assert.equal(files.noMultilineChildren(), true);
 });
 
-test('the reads of a refused directory are charged too', { skip: process.platform === 'win32' }, async (t) => {
+test('the reads of a refused directory are charged too', async (t) => {
   const { root } = await cacheFixture(t);
   file(join(root, 'only\n.js'));
   const files = workspaceFiles({ cwd: root, root });

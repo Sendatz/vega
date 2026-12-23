@@ -157,9 +157,10 @@ export async function writeReceipt(store: ReceiptStore, data: string): Promise<v
 
 async function readStored(directory: string, ref: string): Promise<Buffer> {
   const path = join(directory, ref);
-  const resolved = await realpath(path).catch((error: unknown) => {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
-    throw error;
+  const resolved = await realpath(path).catch(async (error: unknown) => {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    await canonicalPath(path);
+    return undefined;
   });
   if (resolved === undefined) throw new InvalidStoredEvidence(`Stored evidence is missing: ${ref}`);
   if (resolved !== path || !(await lstat(path)).isFile()) {

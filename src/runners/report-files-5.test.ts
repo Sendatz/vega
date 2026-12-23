@@ -10,9 +10,7 @@ import { workspaceFiles } from './report-files.js';
 
 import { cacheFixture, directoryProof, file } from './report-files.test.fixture.js';
 
-const posixOnly = { skip: process.platform === 'win32' };
-
-test('a root alias whose stored target has a parent component maps to the physical root', posixOnly, async (t) => {
+test('a root alias whose stored target has a parent component maps to the physical root', async (t) => {
   const { root: base } = await cacheFixture(t);
   const root = join(base, 'nested', 'repo');
   mkdirSync(join(base, 'nested', 'dir'), { recursive: true });
@@ -35,7 +33,7 @@ test('a root alias whose stored target has a parent component maps to the physic
   }
 });
 
-test('a complete source directory has no multiline child, and subdirectories are not walked', posixOnly, async (t) => {
+test('a complete source directory has no multiline child, and subdirectories are not walked', async (t) => {
   const { root } = await cacheFixture(t);
   const cwd = join(root, 'tools');
   file(join(cwd, 'own.test.MJS'));
@@ -55,7 +53,7 @@ test('a directory without a regular source file proves nothing', async (t) => {
   assert.equal(directoryProof(root), true);
 });
 
-test('a CR or LF in any child name proves nothing', posixOnly, async (t) => {
+test('a CR or LF in any child name proves nothing', async (t) => {
   const { root } = await cacheFixture(t);
   for (const [index, name] of ['line\nfeed.js', 'carriage\rreturn.txt', 'folder\n'].entries()) {
     const cwd = join(root, `case-${index}`);

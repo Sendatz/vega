@@ -1,18 +1,27 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, renameSync } from 'node:fs';
 import fsPromises, { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { inspectHarnessStatuses, installHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent } from './adapters/hook-bridge.js';
-import { sameFilesystemPath } from './adapters/orchestrators.js';
+import { detectOrchestrators, sameFilesystemPath } from './adapters/orchestrators.js';
 import { generateScheduleArtifact } from './adapters/schedules.js';
 import { shellInvocation } from './cli-main.js';
 import { resolveShellCommandLaunch } from './core/agent-router.js';
 import { acquireLock, releaseLock } from './core/lock.js';
 import { resolvePackSource } from './core/pack-sources.js';
-import { matchesProtectedPath, mergePolicyPacks } from './core/policy-pack.js';
+import { pathApiFor } from './core/path-flavor.js';
+import { matchesProtectedPath, mergePolicyPacks, resolvePackPath } from './core/policy-pack.js';
+import { approveRepoTrust, computeConfigHash, evaluateRepoTrust } from './core/trust.js';
+import { settledExit } from './runners/feature-step.js';
+import { quoteShellArgument } from './runners/generic.js';
+import { readBlob } from './runners/receipt-files.js';
+import { matchesSpecLocation } from './runners/spec-location.js';
+import { canonicalPath } from './runners/verify.js';
 
 async function packFixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'svega-windows-compat-')));
@@ -116,7 +125,7 @@ test('shell commands use the platform shell', () => {
   const comSpec = 'C:\\Windows\\System32\\cmd.exe';
   const verbatim = { windowsVerbatimArguments: true };
   assert.deepEqual(shellInvocation('echo ok', 'win32', { ComSpec: comSpec }), [comSpec, ['/d', '/s', '/c', '"echo ok"'], verbatim]);
-  assert.deepEqual(shellInvocation('echo ok', 'win32', {}), ['cmd.exe', ['/d', '/s', '/c', '"echo ok"'], verbatim]);
+  assert.deepEqual(shellInvocation('echo ok', 'win32', {}), [process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '"echo ok"'], verbatim]);
   assert.deepEqual(shellInvocation('echo ok', 'linux', { ComSpec: comSpec }), ['/bin/sh', ['-c', 'echo ok'], {}]);
 });
 
@@ -173,4 +182,98 @@ test('cmd.exe receives shell commands verbatim so inner quotes survive', () => {
     command: comSpec, args: ['/d', '/s', '/c', '"node -e "process.exit(1)""'], windowsVerbatimArguments: true,
   });
   assert.deepEqual(resolveShellCommandLaunch(command, 'linux', {}), { command: '/bin/sh', args: ['-c', command] });
+});
+
+test('explicit POSIX and Windows paths keep their own path rules on every host', () => {
+  assert.equal(pathApiFor('/repo/a').normalize('/repo/a'), '/repo/a');
+  assert.equal(pathApiFor('/opt/svega').join('/opt/svega', 'worker.md'), '/opt/svega/worker.md');
+  assert.equal(pathApiFor('C:/repo').normalize('C:/repo/a'), 'C:\\repo\\a');
+  assert.equal(pathApiFor('\\\\host\\share').join('\\\\host\\share\\', 'a'), '\\\\host\\share\\a');
+  assert.equal(resolvePackPath('D:\\packs\\one/STYLE.md', '/packs/one'), 'D:\\packs\\one\\STYLE.md');
+  assert.equal(resolvePackPath('docs/STYLE.md', 'D:\\packs\\one'), 'D:\\packs\\one\\docs\\STYLE.md');
+  assert.equal(resolvePackPath('${packDir}/STYLE.md', 'D:\\packs\\one'), 'D:\\packs\\one\\STYLE.md');
+  assert.equal(resolvePackPath('/shared/STYLE.md', '/packs/one'), '/shared/STYLE.md');
+  const configHash = computeConfigHash('config');
+  for (const [given, key] of [['/projects/example/.', '/projects/example'], ['D:/projects/example/.', 'D:\\projects\\example']] as const) {
+    const store = approveRepoTrust({ version: 1, repos: {}, trustedSources: [] }, given, configHash);
+    assert.deepEqual(Object.keys(store.repos), [key]);
+    assert.equal(evaluateRepoTrust({ repoRoot: key, configHash, hasExecutableConfig: true, store }).status, 'trusted');
+  }
+});
+
+test('a forced Windows exit is reported as a runner kill only after a kill was requested', () => {
+  const killed = { exitCode: null, signal: 'SIGKILL' };
+  assert.deepEqual(settledExit(1, null, true, 'win32'), killed);
+  assert.deepEqual(settledExit(1, null, false, 'win32'), { exitCode: 1, signal: null });
+  assert.deepEqual(settledExit(0, null, true, 'win32'), { exitCode: 0, signal: null });
+  assert.deepEqual(settledExit(1, null, true, 'linux'), { exitCode: 1, signal: null });
+});
+
+test('spec locations match Windows drive paths, file URLs and both separators', () => {
+  const root = createHash('sha256').update('C:\\repo').digest('hex');
+  for (const location of ['test\\a b.mjs', 'test/a b.mjs', 'C:\\repo\\test\\a b.mjs']) {
+    assert.equal(matchesSpecLocation(location, 'C:\\repo\\test\\a b.mjs', root), true, location);
+    assert.equal(matchesSpecLocation(location, 'file:///C:/repo/test/a%20b.mjs', root), true, location);
+    assert.equal(matchesSpecLocation(location, 'D:\\repo\\test\\a b.mjs', root), false, location);
+  }
+  assert.equal(matchesSpecLocation('a b.mjs', 'C:\\repo\\test\\a b.mjs', root), false);
+});
+
+test('a path below a regular file is ENOTDIR even when the platform reports ENOENT', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'svega-windows-errno-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'blobs'), 'not a directory');
+  const original = fsPromises.realpath;
+  const mocked = t.mock.method(fsPromises, 'realpath', (path: string) => original(path).catch((error: unknown) => {
+    throw Object.assign(new Error('ENOENT: realpath', { cause: error }), { code: 'ENOENT' });
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  await assert.rejects(canonicalPath(join(root, 'blobs', 'child', 'deeper')), { code: 'ENOTDIR' });
+  await assert.rejects(readBlob(root, `blobs/${'a'.repeat(64)}`), { code: 'ENOTDIR' });
+  assert.equal(await canonicalPath(join(root, 'missing', 'deeper')), join(root, 'missing', 'deeper'));
+});
+
+test('Windows hook commands are double quoted and OpenCode starts the script through node', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'svega-windows-hooks-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const settings = join(home, '.claude', 'settings.json');
+  const plugin = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
+  const install = async (svegaBin: string) => {
+    const options = { homeDir: home, env: {}, svegaRoot: process.cwd(), svegaBin };
+    await installHarnesses({ ...options, harnesses: ['claude', 'opencode'] });
+    const statuses = await inspectHarnessStatuses(options);
+    for (const id of ['claude', 'opencode']) assert.equal(statuses.find(({ harness }) => harness === id)?.hookInstalled, true);
+    const { hooks } = JSON.parse(await readFile(settings, 'utf8'));
+    assert.equal(hooks.PreToolUse.length, 1);
+    return { command: hooks.PreToolUse[0].hooks[0].command, plugin: await readFile(plugin, 'utf8') };
+  };
+  const script = await install('C:\\Program Files\\svega\\bin\\svega');
+  assert.equal(script.command, '"C:\\Program Files\\svega\\bin\\svega" hook claude');
+  assert.match(script.plugin, /spawnProcess\('node', \[file, \.\.\.args\], options\)/);
+  assert.match(script.plugin, /spawnSync\("C:\\\\Program Files\\\\svega\\\\bin\\\\svega", \['hook', 'claude'\]/);
+  assert.doesNotMatch((await install('C:\\svega\\svega.exe')).plugin, /spawnProcess/);
+  assert.equal((await install('/opt/alt tools/svega')).command, "'/opt/alt tools/svega' hook claude");
+});
+
+test('test file arguments are quoted for the shell that runs them', () => {
+  assert.equal(quoteShellArgument('C:\\a b\\it\'s.test.js', 'win32'), '"C:\\a b\\it\'s.test.js"');
+  assert.equal(quoteShellArgument('C:\\100%\\a"b\\', 'win32'), '"C:\\100"^%"\\a""b\\\\"');
+  assert.equal(quoteShellArgument("it's", 'linux'), "'it'\\''s'");
+});
+
+test('orchestrators are found through the Windows spelling of the search path', async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'svega-windows-path-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'orca.EXE'), '', { mode: 0o755 });
+  const find = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => {
+    const orca = detectOrchestrators({ env, platform, homeDir: directory }).find(({ kind }) => kind === 'orca');
+    return orca?.available ? orca.path : undefined;
+  };
+  assert.equal(find({ Path: directory }, 'win32'), join(directory, 'orca.EXE'));
+  assert.equal(find({ PATH: '', Path: directory }, 'win32'), undefined);
+  assert.equal(find({ Path: directory }, 'linux'), undefined);
 });

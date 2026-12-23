@@ -21,7 +21,7 @@ test('an unreadable directory proves nothing', { skip: process.getuid === undefi
   }
 });
 
-test('the directory is read only when asked, and either answer is kept', { skip: process.platform === 'win32' }, async (t) => {
+test('the directory is read only when asked, and either answer is kept', async (t) => {
   const { root } = await cacheFixture(t);
   const late = join(root, 'late\n.js');
   const files = workspaceFiles({ cwd: root, root });

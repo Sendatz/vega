@@ -12,8 +12,6 @@ import { withCandidate, type Candidate } from './candidate.js';
 
 import { assertCleanCheckout, commit, enterCandidateCheckoutGitEnv, fixture, git, leaveCandidateCheckoutGitEnv, leftovers, makeDirty, snapshot, workingFiles } from './candidate-checkout.test.fixture.js';
 
-const posixOnly = { skip: process.platform === 'win32' };
-
 before(() => enterCandidateCheckoutGitEnv());
 
 after(() => leaveCandidateCheckoutGitEnv());
@@ -25,7 +23,7 @@ test('leaves the candidate without a checkout unless materialize is requested', 
   });
 });
 
-test('materializes a fast-forward head without touching a dirty caller', posixOnly, async (t) => {
+test('materializes a fast-forward head without touching a dirty caller', async (t) => {
   const { repo, cache, base, head, input } = await fixture(t);
   await makeDirty(repo);
   const before = await snapshot(repo);
@@ -44,7 +42,7 @@ test('materializes a fast-forward head without touching a dirty caller', posixOn
   assert.deepEqual(await snapshot(repo), before);
 });
 
-test('materializes the merge of a diverged trunk and head without touching a dirty caller', posixOnly, async (t) => {
+test('materializes the merge of a diverged trunk and head without touching a dirty caller', async (t) => {
   const { repo, cache, head, input } = await fixture(t);
   const trunk = await commit(repo, { 'trunk.txt': 't\n' });
   await makeDirty(repo);

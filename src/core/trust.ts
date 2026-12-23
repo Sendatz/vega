@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type { TrustRecord, TrustStatus, TrustStore } from '../types.js';
 import { writeTextAtomic } from './cache.js';
+import { pathApiFor } from './path-flavor.js';
 
 export function defaultTrustStorePath(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   const xdgConfigHome = env.XDG_CONFIG_HOME;
@@ -85,6 +86,10 @@ export async function saveTrustStore(store: TrustStore, path = defaultTrustStore
   return path;
 }
 
+function trustKey(repoRoot: string): string {
+  return pathApiFor(repoRoot).resolve(repoRoot);
+}
+
 export function evaluateRepoTrust(options: {
   readonly repoRoot: string;
   readonly configHash: string;
@@ -95,7 +100,7 @@ export function evaluateRepoTrust(options: {
   const { configHash: currentHash, hasExecutableConfig, store, fallbackRepoRoots = [] } = options;
   if (!hasExecutableConfig) return { status: 'not-needed', currentHash };
   const record = [options.repoRoot, ...fallbackRepoRoots]
-    .map((candidate) => resolve(candidate))
+    .map(trustKey)
     .map((key) => (Object.hasOwn(store.repos, key) ? store.repos[key] : undefined))
     .find((entry) => entry !== undefined);
   if (record === undefined) return { status: 'untrusted', currentHash };
@@ -110,12 +115,12 @@ export function approveRepoTrust(
   approvedAt = new Date().toISOString(),
 ): TrustStore {
   if (!isConfigHash(configHash)) throw new Error('Config hash must be a lowercase SHA-256 digest.');
-  const root = resolve(repoRoot);
+  const root = trustKey(repoRoot);
   return { ...store, repos: { ...store.repos, [root]: { repoRoot: root, configHash, approvedAt } } };
 }
 
 export function revokeRepoTrust(store: TrustStore, repoRoot: string): TrustStore {
-  const root = resolve(repoRoot);
+  const root = trustKey(repoRoot);
   if (!Object.hasOwn(store.repos, root)) return store;
   const repos = { ...store.repos };
   delete repos[root];

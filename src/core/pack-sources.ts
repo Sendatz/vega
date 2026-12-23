@@ -3,7 +3,7 @@ import { createHash, type Hash } from 'node:crypto';
 import { constants, createWriteStream, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -12,9 +12,10 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { writeTextAtomic } from './cache.js';
+import { execGit, isUnsafeWindowsEntry } from './git.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
-import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
+import { ambientEnv, pathCandidates, withoutReceiptSigningKeys } from './signing-env.js';
 import { computeConfigHash } from './trust.js';
 
 const manifestFile = 'svega-pack.json';
@@ -45,11 +46,21 @@ function parseGitSource(raw: string): Extract<ParsedPackSource, { kind: 'git' }>
   return { kind: 'git', uri: url.href, ...(ref === null ? {} : { ref }), ...(path === null ? {} : { path }) };
 }
 
+function parseFileUrlPath(raw: string): string {
+  const url = new URL(raw);
+  if (process.platform === 'win32' && !url.hostname && !/%2f|%5c/i.test(url.pathname)) {
+    const path = decodeURIComponent(url.pathname);
+    if (/^\/(?![a-z]:)[^/]/i.test(path)) return posix.resolve(path);
+  }
+  return resolve(fileURLToPath(url));
+}
+
 export function parsePackSource(raw: string, baseDir = process.cwd()): ParsedPackSource {
   if (!raw.trim() || raw.includes('\0')) throw new Error('Pack source must be non-empty');
   if (isAbsolute(raw)) return { kind: 'file', path: resolve(raw) };
+  if (raw.startsWith('file://')) return { kind: 'file', path: parseFileUrlPath(raw) };
   if (raw.startsWith('file:')) {
-    const path = raw.startsWith('file://') ? fileURLToPath(raw) : raw.slice(5);
+    const path = raw.slice(5);
     if (!path) throw new Error('File pack source must have a path');
     return { kind: 'file', path: resolve(baseDir, path) };
   }
@@ -431,11 +442,18 @@ function verifyPin(registration: PackRegistration, actual: string): void {
   }
 }
 
+async function followTrackedLink(root: string, path: string): Promise<string> {
+  if (process.platform !== 'win32' || !(await lstat(path)).isFile()) return path;
+  const staged = await execGit(root, ['ls-files', '--stage', '--', relative(root, path)]).catch(() => '');
+  return staged.startsWith('120000 ') ? realpath(resolve(dirname(path), await readFile(path, 'utf8'))) : path;
+}
+
 async function localPackPath(source: LocalPackSource, root: string): Promise<string> {
   if (source.kind === 'file') return realpath(source.path);
   if (!isInside(root, source.path)) throw new Error('In-repo pack source must stay inside the worktree');
-  const path = await realpath(source.path);
-  if (!isInside(await realpath(root), path)) throw new Error('In-repo pack source must stay inside the worktree');
+  const realRoot = await realpath(root);
+  const path = await followTrackedLink(realRoot, await realpath(source.path));
+  if (!isInside(realRoot, path)) throw new Error('In-repo pack source must stay inside the worktree');
   return path;
 }
 
@@ -503,12 +521,10 @@ const tarUtf8 = new TextDecoder('utf-8', { fatal: true });
 const trustedSystemTarDirs = new Set(['/usr/bin', '/bin']);
 
 function resolveFirstTarOnPath(rawPath: string | undefined): string | undefined {
-  if (!rawPath || process.platform === 'win32') return undefined;
-  for (const dir of rawPath.split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, 'tar');
+  if (!rawPath) return undefined;
+  for (const candidate of pathCandidates(rawPath, 'tar')) {
     const st = statSync(candidate, { throwIfNoEntry: false });
-    if (st?.isFile() && (st.mode & 0o111) !== 0) {
+    if (process.platform === 'win32' ? st?.isFile() ?? trustedSystemTarDirs.has(dirname(candidate)) : st?.isFile() && (st.mode & 0o111) !== 0) {
       return candidate;
     }
   }
@@ -516,8 +532,8 @@ function resolveFirstTarOnPath(rawPath: string | undefined): string | undefined 
 }
 
 function isSystemTarActive(): boolean {
-  const firstTar = resolveFirstTarOnPath(ambientEnv().PATH ?? process.env.PATH);
-  return firstTar !== undefined && trustedSystemTarDirs.has(dirname(firstTar));
+  const firstTar = resolveFirstTarOnPath(ambientEnv().PATH ?? (process.platform === 'win32' ? ambientEnv().Path : undefined) ?? process.env.PATH);
+  return firstTar !== undefined && (trustedSystemTarDirs.has(dirname(firstTar)) || /[\\/]windows[\\/]system32[\\/]tar\.exe$/i.test(firstTar));
 }
 
 function splitUstarPath(tarPath: string): { readonly name: Buffer; readonly prefix: Buffer } | undefined {
@@ -632,7 +648,7 @@ function parseTarOctalField(block: Buffer, start: number, len: number): number |
   return Number.parseInt(raw, 8);
 }
 
-async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string): Promise<string | undefined> {
+export async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string): Promise<string | undefined> {
   if (!isSystemTarActive()) return undefined;
   const st = statSync(archivePath, { throwIfNoEntry: false });
   if (!st?.isFile() || st.size > 4 * 1024 * 1024) return undefined;
@@ -709,6 +725,7 @@ async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: string)
       if (posix.isAbsolute(cleaned) || cleaned === '..' || cleaned.startsWith('../')) {
         throw new Error('Archive entry escapes the policy pack directory');
       }
+      if (cleaned.split('/').some((part) => isUnsafeWindowsEntry(part))) return undefined;
       entries.push({ relPath: cleaned, isDir, exec: (tarMode & 0o111) !== 0, data: entryBytes });
     }
     offset = nextOffset;

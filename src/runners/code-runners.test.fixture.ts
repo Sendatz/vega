@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 
 import { tmpdir } from 'node:os';
 
@@ -13,7 +13,7 @@ import { resolveCachePaths } from '../core/cache.js';
 import type { StaticCheckOptions } from '../types.js';
 
 export async function fixture(context: TestContext): Promise<StaticCheckOptions> {
-  const directory = await mkdtemp(join(tmpdir(), 'svega-code-runners-'));
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'svega-code-runners-')));
   context.after(() => rm(directory, { recursive: true, force: true }));
   const worktreeRoot = join(directory, 'target');
   await mkdir(worktreeRoot);
@@ -28,6 +28,8 @@ export async function fixture(context: TestContext): Promise<StaticCheckOptions>
     svegaRoot: fileURLToPath(new URL('../..', import.meta.url)),
   };
 }
+
+export const printScratchDirectories = `"${process.execPath}" -e "for(const k of ['TMPDIR','XDG_CACHE_HOME']){const d=process.env[k];fs.readdirSync(d);console.log(d)}"`;
 
 export async function put(root: string, file: string, contents: string, mode?: number): Promise<void> {
   const path = join(root, file);

@@ -10,9 +10,7 @@ import { workspaceFiles } from './report-files.js';
 
 import { cacheFixture, file, osSeesFile } from './report-files.test.fixture.js';
 
-const posixOnly = { skip: process.platform === 'win32' };
-
-test('a symlink target that climbs above the root is conservatively treated as a file', posixOnly, async (t) => {
+test('a symlink target that climbs above the root is conservatively treated as a file', async (t) => {
   const { root } = await cacheFixture(t);
   mkdirSync(join(root, 'folder'));
   symlinkSync('../root/folder', join(root, 'relative-climb'));
@@ -22,7 +20,7 @@ test('a symlink target that climbs above the root is conservatively treated as a
   assert.equal(namesFile('absolute-climb'), true);
 });
 
-test('redundant delimiters and dot components in a symlink target root prefix stay internal', posixOnly, async (t) => {
+test('redundant delimiters and dot components in a symlink target root prefix stay internal', async (t) => {
   const { root, outside } = await cacheFixture(t);
   const realRoot = realpathSync(root);
   const alias = join(outside, 'alias');
@@ -57,7 +55,7 @@ test('redundant delimiters and dot components in a symlink target root prefix st
   }
 });
 
-test('a symlink target whose prefix only resembles a root is conservatively treated as a file', posixOnly, async (t) => {
+test('a symlink target whose prefix only resembles a root is conservatively treated as a file', async (t) => {
   const { root, outside } = await cacheFixture(t);
   const realRoot = realpathSync(root);
   const alias = join(outside, 'alias');
@@ -77,7 +75,7 @@ test('a symlink target whose prefix only resembles a root is conservatively trea
   }
 });
 
-test('a linked working directory applies parent components in operating system order', posixOnly, async (t) => {
+test('a linked working directory applies parent components in operating system order', async (t) => {
   const { root } = await cacheFixture(t);
   mkdirSync(join(root, 'nested', 'child'), { recursive: true });
   symlinkSync('nested/child', join(root, 'via'));

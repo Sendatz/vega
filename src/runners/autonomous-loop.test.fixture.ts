@@ -74,7 +74,7 @@ export function ensureLoopRepoTemplate(): string {
 
     mkdirSync(tplRepo);
 
-    if (process.platform === 'darwin' || process.platform === 'linux') {
+    if (['darwin', 'linux', 'win32'].includes(process.platform)) {
 
       const dotGit = join(tplRepo, '.git');
 
@@ -86,7 +86,7 @@ export function ensureLoopRepoTemplate(): string {
 
       writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
 
-      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : process.platform === 'win32' ? '\tignorecase = true\n' : '';
 
       writeFileSync(
 

@@ -27,6 +27,7 @@ import type {
   WorkStore,
   WorkVerdictRef,
 } from '../types.js';
+import { pathApiFor } from './path-flavor.js';
 import { isAgentHarness } from './agent-router.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { isGateRuntimeReceipt } from './gate-runtime-receipt.js';
@@ -1520,7 +1521,7 @@ export function verifierKickoff(
   context: { readonly svegaRoot: string; readonly verifySurface?: string },
 ): string {
   const displayId = formatTaskDisplayId(item.id);
-  const workerPath = join(context.svegaRoot, 'skills', 'svega', 'worker.md');
+  const workerPath = pathApiFor(context.svegaRoot).join(context.svegaRoot, 'skills', 'svega', 'worker.md');
   const reproLine = 'repro' in item && item.repro !== undefined
     ? item.repro.expectation === 'pass'
       ? `Base command (--accept-passing-base): \`${formatCommandArgv(item.repro.command)}\` exited ${item.repro.exitCode} on base and 0 on head.`
@@ -1552,7 +1553,7 @@ export function builderKickoff(
   context: { readonly svegaRoot: string },
 ): string {
   const displayId = formatTaskDisplayId(item.id);
-  const workerPath = join(context.svegaRoot, 'skills', 'svega', 'worker.md');
+  const workerPath = pathApiFor(context.svegaRoot).join(context.svegaRoot, 'skills', 'svega', 'worker.md');
   const lines = [
     `Read ${workerPath} before anything else.`,
     `You are the implementer for ${formatTaskLabel(item)} (${item.kind}).`,
