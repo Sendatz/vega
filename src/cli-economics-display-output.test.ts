@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import type { ActualModelSummary } from './core/routing-economics.js';
 
 function setup(t: test.TestContext) {
@@ -25,6 +25,7 @@ function setup(t: test.TestContext) {
   initCommittedGitRepo(repo, { 'source.js': 'export const value = 1;\n' });
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...hermeticGitEnv,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),

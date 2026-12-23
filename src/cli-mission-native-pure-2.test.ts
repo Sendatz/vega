@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { tryExecGitSyncInProcess } from './core/git.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 
@@ -20,8 +20,9 @@ test('native mission gate returns one structured built-in unit run', async (t) =
   mkdirSync(join(home, '.claude'));
   mkdirSync(join(home, '.codex'));
   const git = (...args: string[]) => {
-    const fast = tryExecGitSyncInProcess(cwd, args);
-    return fast !== undefined ? Buffer.from(fast, 'utf8') : execFileSync('git', args, { cwd, stdio: 'pipe' });
+    const env = { ...process.env, ...hermeticGitEnv };
+    const fast = tryExecGitSyncInProcess(cwd, args, env);
+    return fast !== undefined ? Buffer.from(fast, 'utf8') : execFileSync('git', args, { cwd, env, stdio: 'pipe' });
   };
   git('init', '-q');
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'commonjs' }));
@@ -38,7 +39,8 @@ test('native mission test', () => {
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add native unit test');
   const options = ['--cwd', cwd, '--home', home, '--json'];
   const env = {
-    PATH: `${dirname(process.execPath)}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
+    ...hermeticGitEnv,
+    PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),
     SVEGA_CACHE_DIR: cacheRoot,
   };
   const invoke = (...args: string[]) => runCliInProcess(args, { cwd, env });
@@ -88,8 +90,9 @@ async function runNativeMissionEnvironment(t: import('node:test').TestContext, e
   mkdirSync(join(selectedHome, '.claude'));
   mkdirSync(join(selectedHome, '.codex'));
   const git = (...args: string[]) => {
-    const fast = tryExecGitSyncInProcess(cwd, args);
-    return fast !== undefined ? Buffer.from(fast, 'utf8') : execFileSync('git', args, { cwd, stdio: 'pipe' });
+    const env = { ...process.env, ...hermeticGitEnv };
+    const fast = tryExecGitSyncInProcess(cwd, args, env);
+    return fast !== undefined ? Buffer.from(fast, 'utf8') : execFileSync('git', args, { cwd, env, stdio: 'pipe' });
   };
   git('init', '-q');
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'commonjs' }));
@@ -104,7 +107,8 @@ test('native mission environment', () => {
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Add native environment test');
   const options = ['--cwd', cwd, '--home', selectedHome, '--json'];
   const env = {
-    PATH: `${dirname(process.execPath)}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
+    ...hermeticGitEnv,
+    PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),
     HOME: ambientHome,
     ...(explicitCacheEnabled ? { SVEGA_CACHE_DIR: explicitCache } : {}),
   };
