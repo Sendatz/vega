@@ -6,10 +6,12 @@ import { describe, test } from 'node:test';
 import { callerSnapshot } from './caller-snapshot.js';
 import { fixture, installCallerSnapshotGitEnv, unusual } from './caller-snapshot.test.fixture.js';
 
+const posixOnly = { skip: process.platform === 'win32' };
+
 describe('caller snapshot', () => {
   installCallerSnapshotGitEnv();
 
-  test('includes missing parents, staged deletions and the destination of a rename', async (t) => {
+  test('includes missing parents, staged deletions and the destination of a rename', posixOnly, async (t) => {
     const { repo, git, write, snapshot } = await fixture(t);
     await rm(join(repo, 'nested'), { recursive: true });
     const removed = await snapshot();
@@ -36,7 +38,7 @@ describe('caller snapshot', () => {
     await assert.rejects(snapshot(), /parent/);
   });
 
-  test('refuses a directory or a socket in place of a tracked file', async (t) => {
+  test('refuses a directory or a socket in place of a tracked file', posixOnly, async (t) => {
     const { repo, snapshot } = await fixture(t);
     const file = join(repo, 'tracked');
     await rm(file);

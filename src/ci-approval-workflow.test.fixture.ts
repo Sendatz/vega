@@ -248,6 +248,7 @@ export function assertApprovalFirst(caller: string, name: string): void {
     '            echo "independent executable-config approval did not pass: $APPROVAL_RESULT" >&2',
     '            exit 1',
     '          fi',
+    ...(name === 'check' ? ['        shell: bash'] : []),
     '      - uses: actions/checkout@v7',
   ].join('\n') + '\n'), `${caller} / ${name} must fail before checkout`);
 }

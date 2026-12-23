@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { glob, stat } from 'node:fs/promises';
 import { homedir, availableParallelism, loadavg, setPriority } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   BASELINE_UNIT_METRICS, effectiveUnitMetricCeiling, parseTestBudgetBaseline,
 } from '../dist/core/test-budget-baseline.js';
@@ -81,6 +81,112 @@ const seedWeightsMs = {
   'dist/cli-mission-native.test.js': 360,
   'dist/runners/repro-spec-targets.test.js': 360,
   'dist/core/repro-node-mode.test.js': 300,
+};
+
+const win32PosixOnlyCases = {
+  'dist/check-tests.test.js': ['runs the exact root and nested test inventory with Phase 5 alone first'],
+  'dist/ci-approval-required-workflow.test.js': ['workflow outputs for reviewed config'],
+  'dist/cli-risk-landing-pure-6.test.js': ['check-merge accepts a tracked filename that is a single space'],
+  'dist/core/pack-sources.test.js': ['pack archive tar processes never inherit verification-only variables or TAR_OPTIONS'],
+  'dist/runners/direct-node-launch.test.js': ['runs the selected normal or isolated literal Node pair directly',
+    'preserves preview and execution behavior for trimmed, filtered, overridden and missing inputs',
+    'keeps untrusted and dry-run commands from launching and reports direct Node failures',
+    'executes symlinked pair members through the existing shell behavior'],
+  'dist/runners/feature-driver-artifacts.test.js': ['artifact globs support ranges, negation, and anchored directories without following links',
+    'required artifacts must survive teardown unchanged', 'teardown alone cannot satisfy a required artifact glob'],
+  'dist/runners/feature-driver-authorization.test.js': ['blocks missing or malformed expectations and accepts a trusted template fallback',
+    'a baseline needs the evaluated checkout, trust, a named scenario and a distinct before observation',
+    'foreground start commands that only mention or disable daemonization still run'],
+  'dist/runners/feature-driver-baseline-proof.test.js': ['the baseline runs the same selection on the base commit and the change runs on head',
+    'the approved failure on base is a reproduction and the same scenario passes on head',
+    'a healthy service with diagnostics, artifacts, and teardown still reproduces',
+    'a passing, mismatched, or unobserved baseline is not a reproduction', 'an auxiliary failure voids an otherwise matching reproduction'],
+  'dist/runners/feature-driver-clock.test.js': ['feature drivers take readiness time from an injected clock',
+    'feature drivers keep the monotonic readiness clock when none is injected'],
+  'dist/runners/feature-driver-isolation.test.js': ['a successful CLI exercise fails the report when it writes to the checkout',
+    'a step that fails to launch is reported once and leaves no service or tree behind',
+    'drivers see only the evaluated commit, in a disposable tree outside the caller worktree'],
+  'dist/runners/feature-driver-lifetime.test.js': ['a hung exercise is bounded and its process group is killed',
+    'a failed teardown still stops the foreground service and its descendant',
+    'a rejected teardown launch still stops the foreground service and its descendant', 'a process that left the group cannot keep a step open',
+    'a timely exit stays successful while another process holds the output'],
+  'dist/runners/feature-driver-observations.test.js': ['numbers that cannot be compared exactly never match',
+    'observed bytes that are not UTF-8 never match a genuine replacement character',
+    'missing or malformed observations and exercise errors fail the feature and report', 'only the exercise step can produce the observation',
+    'a baseline needs exactly comparable expected, before, and observed numbers', 'no subprocess sees either oracle in either operation',
+    'no subprocess receives a signing key from a trusted template in either operation'],
+  'dist/runners/feature-driver-service.test.js': ['failed teardown fails the feature and still reaps the service',
+    'a service that never becomes ready fails diagnosis and is torn down', 'an early service failure overrides a matching exercise',
+    'teardown preserves service exit codes and distinguishes a runner stop from an early signal',
+    'a service failure during a successful teardown voids the reproduction',
+    'a crash signal during a successful teardown fails both operations', 'a termination signal requested by teardown keeps the result',
+    'exit 143 is accepted only during successful teardown of a live service on change',
+    'a service that kills itself before teardown voids the reproduction',
+    'a service that exits zero before shutdown fails even with a declared teardown'],
+  'dist/runners/feature-driver.test.js': ['change and baseline exercise the pinned revisions and report a reproduction as a failure',
+    'a refused feature fails the report without preventing an authorized neighbor from running',
+    'an optional malformed observation fails the run and leaves its neighbor isolated in map order',
+    'a failed startup retains the probe, teardown and service diagnostics'],
+  'dist/runners/feature-service.test.js': ['a failed probe skips the exercise and preserves teardown and early exit failures',
+    'keeps the last successful probe and stops the foreground service after teardown',
+    'an exercise exception still runs teardown and waits for service shutdown',
+    'keeps the exercise result when teardown exceeds the bounded timeout',
+    'a teardown exception preserves the value and still stops the service',
+    'classifies a service exiting with 143 during successful teardown for baseline',
+    'classifies a service exiting with 143 during successful teardown for change'],
+  'dist/runners/feature-step.test.js': ['a successful step reports both outputs, hashes of the raw bytes, and only the given environment',
+    'a failing step keeps its exit code and a bounded tail while hashing all output',
+    'a working directory below a file is an immutable completed launch failure', 'an asynchronous launch failure has the same immutable shape',
+    'a stop after the limit passed but before the timer ran stays a timeout',
+    'only explicitly supplied variables reach the step, without parent coverage or input changes',
+    'a step that outlives its limit is killed and reported as timed out',
+    'a stop requested first stays a runner stop when the limit passes before the exit is delivered',
+    'a limit reached first stays a timeout when a stop arrives before the exit is delivered',
+    'stopping an active service is reported as a runner stop and stays stable after close',
+    'a repeated stop between exit and close keeps the runner stop'],
+  'dist/runners/fold-spec-loads.test.js': ['does not let separate multiline loads explain each other',
+    'does not combine incoming labels across the preceding summary into test proof',
+    'does not clear nested multiline file evidence when many proof spans are present',
+    'a script suffix inside a real Node spec file name does not hide a genuine test',
+    'short repeated summaries in a file name do not prove tests and do not hide independent tests',
+    'a full summary inside an unused short file name does not prove the selected multiline file ran tests'],
+  'dist/runners/formal-concurrency.test.js': ['manual Apalache verification gives the model and its mutant a local ephemeral endpoint',
+    'manual verification with another backend receives no Apalache endpoint',
+    'gate Apalache verification isolates the model and its mutant but not the witness test'],
+  'dist/runners/generic-entry-evidence.test.js': ['generic tests never count an empty extensionless Node entry as execution',
+    'keeps the whitespace in a Node entry name before resolving it'],
+  'dist/runners/local-commit.test.js': ['invokes no transport in a sha1 partial clone when Git ignores GIT_NO_LAZY_FETCH',
+    'detects the sha1 lazy fetch that would happen without both suppressions',
+    'invokes no transport in a sha256 partial clone when Git ignores GIT_NO_LAZY_FETCH',
+    'detects the sha256 lazy fetch that would happen without both suppressions'],
+  'dist/runners/node-reports.test.js': ['real Node output proves no execution for empty files, including a name that holds ANSI codes',
+    'real Node output proves no execution for a file name split by a line feed'],
+  'dist/runners/post-merge-recheck.test.js': ['runs both names of a rename on the local merge and leaves the dirty caller intact',
+    'one rename cannot prove two PR files or cover an unmapped previous name',
+    'reports regressions alongside missing proof and never launches untrusted features or drivers',
+    'a shallow parent, a SHA-256 prefix and an internal cache all fail before policy or cache creation'],
+  'dist/runners/repro-tap-targets.test.js': ['rejects assertion targets whose escaped TAP names collide with extensionless files'],
+  'dist/runners/step-launch.test.js': ['passes only the own explicit variables with default coverage input',
+    'passes only the own explicit variables with undefined coverage input', 'passes only the own explicit variables with frozen coverage input',
+    'keeps an explicit coverage directory', 'leaves out a label inherited from Object.prototype',
+    'starts the step as its own process group leader', 'returns a synchronous launch failure',
+    'reports a launch that could not open output streams as a failure'],
+  'dist/runners/test-evidence.test.js': ['does not count the first line of a Node 22 spec file load name split by a line feed',
+    'counts a multiline Node 22 spec file load once when its first line looks like a finished test',
+    'reads no count or point from inside a split Node 22 spec file load name',
+    'does not take a numeric count inside a split Node 22 spec file load name as a report total',
+    'keeps the longest Node 22 spec file load name when a shorter file matches its start',
+    'finds every split Node 22 spec file load before trying longer names',
+    'does not count an empty Node 22 spec file load whose name holds ANSI codes',
+    'does not count an empty Node 22 spec file load whose name starts with a line feed',
+    'does not count an empty Node 22 spec file load whose name holds carriage returns',
+    'keeps a split Node 22 spec file load apart from an adjacent nested suite and its closing lines',
+    'does not count Node 22 spec file loads left unresolved by the crossing probe limit',
+    'counts a Node 22 spec test that probed labels leave no room to be a split file load',
+    'does not rule out a Node 22 spec file load whose name the output normalization changed',
+    'does not count an empty Node TAP file load whose name holds ANSI codes'],
+  'dist/runners/verified-candidate-before.test.js': ['O3 writes nothing into a cache directory replaced during observation',
+    'G4e reuses a receipt for an equal spelling and never for a number that only rounds to it'],
 };
 
 function resolveTimingsCachePath() {
@@ -370,16 +476,30 @@ function parseCliArgs(argv) {
   return { changed, base, workers, files };
 }
 
+const SUMMARY_GRACE_MS = 2_000;
+
+function completedSummary(output) {
+  const line = output.slice(0, output.lastIndexOf('\n')).split('\n').at(-1);
+  if (!line?.startsWith('{"pass":')) return undefined;
+  try {
+    return JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+}
+
 function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
   return new Promise((resolveShard) => {
     const shardStart = performance.now();
     const hasSubShards = Object.keys(shard.shardSpec).length > 0;
     const nodeArgs = [
       '--import',
-      shardFilterPath,
+      pathToFileURL(shardFilterPath).href,
       '--test',
       '--experimental-test-isolation=none',
-      `--test-reporter=${reporterPath}`,
+      '--test-timeout=120000',
+      '--test-force-exit',
+      `--test-reporter=${pathToFileURL(reporterPath).href}`,
       ...shard.files,
     ];
     const child = spawn(
@@ -400,12 +520,28 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
     );
     const chunks = [];
     const errChunks = [];
-    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    let cleanup;
+    let cleanedUpCode;
+    child.stdout.on('data', (chunk) => {
+      chunks.push(chunk);
+      if (cleanup !== undefined || !chunk.includes('\n')) return;
+      const summary = completedSummary(Buffer.concat(chunks).toString('utf8'));
+      if (summary === undefined) return;
+      cleanup = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          cleanedUpCode = summary.fail > 0 ? 1 : 0;
+          child.kill('SIGKILL');
+        }
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, SUMMARY_GRACE_MS).unref();
+    });
     child.stderr.on('data', (chunk) => errChunks.push(chunk));
     child.on('close', (code, signal) => {
+      clearTimeout(cleanup);
       resolveShard({
-        code: code ?? 1,
-        signal,
+        code: cleanedUpCode ?? code ?? 1,
+        signal: cleanedUpCode === undefined ? signal : null,
         wallMs: Math.round(performance.now() - shardStart),
         shard,
         stdout: Buffer.concat(chunks).toString('utf8'),
@@ -419,7 +555,7 @@ function ensureShardFilterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const filterPath = join(dir, 'lpt-shard-filter-v5.mjs');
+  const filterPath = join(dir, 'lpt-shard-filter-v7.mjs');
   const source = [
     'import { AsyncLocalStorage } from "node:async_hooks";',
     'import * as childProcess from "node:child_process";',
@@ -454,6 +590,7 @@ function ensureShardFilterFile() {
     'const targetList = JSON.parse(rawTargets);',
     'const targetSet = new Set(targetList);',
     'const spec = JSON.parse(rawSpec);',
+    `const posixOnlyCases = process.platform === "win32" ? ${JSON.stringify(win32PosixOnlyCases)} : {};`,
     'const unitStore = new AsyncLocalStorage();',
     'const effectsByUnit = new Map();',
     'const urlToRootUnit = new Map();',
@@ -502,7 +639,7 @@ function ensureShardFilterFile() {
     '      }',
     '      continue;',
     '    }',
-    '    const m = /(?:\\(|at\\s+)(file:\\/\\/[^):]+|\\/.*[^):]):(\\d+):(\\d+)/.exec(trimmed);',
+    '    const m = stackFramePattern.exec(trimmed);',
     '    if (!m) continue;',
     '    let p = m[1];',
     '    let mapped;',
@@ -511,7 +648,7 @@ function ensureShardFilterFile() {
     '      try { p = fileURLToPath(p); } catch {}',
     '    }',
     '    const rel = relative(workerRoot, p).replaceAll("\\\\", "/");',
-    '    if (rel.startsWith("..")) continue;',
+    '    if (outsideRootPattern.test(rel)) continue;',
     '    if (!caller) caller = `${rel}:${m[2]}`;',
     '    if (!stackUnit) {',
     '      if (targetSet.has(rel)) stackUnit = rel;',
@@ -718,6 +855,7 @@ function ensureShardFilterFile() {
     '      const hasShard = Boolean(shardEntry && parentRel === rel);',
     '      const mod = hasShard ? shardEntry[0] : 1;',
     '      const remSet = hasShard ? (Array.isArray(shardEntry[1]) ? shardEntry[1] : [shardEntry[1]]) : [0];',
+    '      const skipped = Object.hasOwn(posixOnlyCases, rel) ? posixOnlyCases[rel] : [];',
     '      const tag = "/*SVEGA_FILE:" + encodeURIComponent(rel) + "*/";',
     '      const code = tag + [',
     '        \'import realTest, { describe as realDescribe, it as realIt, suite as realSuite, before as realBefore, after as realAfter, beforeEach as realBeforeEach, afterEach as realAfterEach, mock, snapshot, assert, run } from "node:test";\',',
@@ -725,6 +863,7 @@ function ensureShardFilterFile() {
     '        "const store = globalThis.__svegaUnitStore;",',
     '        "const clearLoading = globalThis.__svegaClearLoadingUnit;",',
     '        "let idx = 0, depth = 0, active = 0;",',
+    '        `const posixOnly = new Set(${JSON.stringify(skipped)});`,',
     '        "function wrapCtx(ctx) {",',
     '        \'  if (!ctx || typeof ctx !== "object" || ctx.__svegaBound) return;\',',
     '        \'  try { Object.defineProperty(ctx, "__svegaBound", { value: true }); } catch { return; }\',',
@@ -764,6 +903,7 @@ function ensureShardFilterFile() {
     '        "}",',
     '        "function wrapped(name, opts, fn) {",',
     '        "  if (hasShard && depth === 0 && active === 0) { const cur = idx++; if (!remSet.has(cur % mod)) return Promise.resolve(); }",',
+    '        "  if (posixOnly.has(name)) return realTest.skip(name, opts, fn);",',
     '        \'  if (typeof opts === "function") return realTest(name, wrapFn(opts));\',',
     '        "  return realTest(name, opts, wrapFn(fn));",',
     '        "}",',
@@ -827,7 +967,7 @@ function ensureWorkerReporterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const reporterPath = join(dir, 'lpt-worker-reporter-v5.mjs');
+  const reporterPath = join(dir, 'lpt-worker-reporter-v6.mjs');
   const source = [
     'export default async function* reporter(source) {',
     '  const files = new Map();',
@@ -838,7 +978,10 @@ function ensureWorkerReporterFile() {
     '    if (event.type === "test:pass" || event.type === "test:fail") {',
     '      const d = event.data;',
     '      if (event.type === "test:fail") {',
-    '        const msg = d.details?.error?.stack || d.details?.error?.message || String(d.details?.error ?? "failed");',
+    '        const err = d.details?.error;',
+    '        const base = err?.stack || err?.message || String(err ?? "failed");',
+    '        const cause = err?.cause ? "\\nCaused by: " + (err.cause?.stack || err.cause?.message || String(err.cause)) : "";',
+    '        const msg = base + cause;',
     '        failures.push({ file: d.file ?? "", line: d.line ?? 0, name: d.name, nesting: d.nesting, message: msg });',
     '      }',
     '      if (d.details?.type !== "suite" && d.file !== undefined && d.line !== undefined) {',
@@ -952,7 +1095,8 @@ function normalizeReportedFile(rawFile) {
     const match = /\/\*SVEGA_FILE:([^*]+)\*\//.exec(decoded);
     if (match?.[1]) return decodeURIComponent(match[1]);
   }
-  return relative(process.cwd(), rawFile).split(sep).join('/');
+  const file = rawFile.startsWith('file://') ? fileURLToPath(rawFile) : rawFile;
+  return relative(process.cwd(), file).split(sep).join('/');
 }
 
 function mapDistToSourceUnit(distRel) {

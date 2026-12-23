@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { existsSync, writeFileSync } from 'node:fs';
 
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 
 import test from 'node:test';
 
@@ -27,7 +27,7 @@ test('published v0.1 aliases keep working including land merge stack-handoff def
   assert.equal(rec.code, 0, rec.stderr);
 
   const ghBin = makeFakeGhDir(fx.root, 'merged', branch, headSha, trunkSha);
-  const ghEnv = { ...fx.env, PATH: `${ghBin}:${fx.env.PATH ?? ''}` };
+  const ghEnv = { ...fx.env, PATH: `${ghBin}${delimiter}${fx.env.PATH ?? ''}` };
 
   const legacyLandMerge = await fx.run(['land', 'merge', '--pr', '42', '--base', 'main', '--head', 'HEAD', '--trunk', 'main'], { env: ghEnv });
   assert.equal(legacyLandMerge.code, 0, `${legacyLandMerge.stdout}\n${legacyLandMerge.stderr}`);

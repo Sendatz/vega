@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, delimiter, dirname } from 'node:path';
 import { test } from 'node:test';
-import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess, cachedRealGitPath } from './cli-test-runner.test.fixture.js';
 
 const isolatedGitEnv: NodeJS.ProcessEnv = {
-  PATH: '/usr/bin:/bin',
+  PATH: process.platform === 'win32'
+    ? [dirname(process.execPath), dirname(cachedRealGitPath())].join(delimiter)
+    : '/usr/bin:/bin',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_ATTR_NOSYSTEM: '1',

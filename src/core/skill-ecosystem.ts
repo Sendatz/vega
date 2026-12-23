@@ -1,6 +1,6 @@
 import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type SkillStatus =
@@ -77,7 +77,7 @@ export function formatSkillEcosystemText(report: SkillEcosystemReport): string {
 }
 
 function formatSkill(skill: SkillStatus): string {
-  return `  ${skill.name} — ${skill.installed ? skill.path : 'missing'}`;
+  return `  ${skill.name} — ${skill.installed ? skill.path.replaceAll(sep, '/') : 'missing'}`;
 }
 
 function readDirEntries(dir: string): ReadonlySet<string> | undefined {

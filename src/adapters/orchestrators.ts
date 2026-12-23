@@ -1,5 +1,5 @@
 import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OrchestratorKind } from '../types.js';
 import type { SkillStatus } from '../core/skill-ecosystem.js';
@@ -10,6 +10,7 @@ import {
   tryResolveLooseCommit, trySafeDeleteLooseBranchInProcess,
 } from '../core/git.js';
 import { releaseLock } from '../core/lock.js';
+import { isAbsentFromSystemPathDir, isImmutableSystemPathDir } from '../core/path-lookup.js';
 import { ambientEnv } from '../core/signing-env.js';
 import { acquireWorkLockWithRetry } from '../core/work.js';
 
@@ -44,35 +45,11 @@ function isExecutable(path: string): boolean {
   }
 }
 
-const systemTempPrefixes: readonly string[] = (() => {
-  const out = new Set<string>();
-  for (const raw of [tmpdir(), '/tmp', '/private/tmp', '/var/folders']) {
-    const resolved = resolve(raw);
-    out.add(resolved);
-    try {
-      out.add(realpathSync(resolved));
-    } catch {}
-  }
-  return [...out];
-})();
-
-const immutableSystemPathDirs: ReadonlySet<string> = (() => {
-  const sepChar = process.platform === 'win32' ? ';' : delimiter;
-  const dirs = new Set<string>();
-  for (const entry of (process.env.PATH ?? '').split(sepChar)) {
-    if (!entry) continue;
-    const resolved = resolve(entry);
-    if (!systemTempPrefixes.some((prefix) => resolved === prefix || resolved.startsWith(prefix + sep))) {
-      dirs.add(resolved);
-    }
-  }
-  return dirs;
-})();
-
 const systemExecutableMemo = new Map<string, boolean>();
 
 function isSystemOrLiveExecutable(candidate: string, directory: string, nativePlatform: boolean): boolean {
-  if (!nativePlatform || !immutableSystemPathDirs.has(directory)) return isExecutable(candidate);
+  if (!nativePlatform || !isImmutableSystemPathDir(directory)) return isExecutable(candidate);
+  if (isAbsentFromSystemPathDir(directory, basename(candidate))) return false;
   const cached = systemExecutableMemo.get(candidate);
   if (cached !== undefined) return cached;
   const ok = isExecutable(candidate);
@@ -84,17 +61,19 @@ export function detectOrchestrators(options: OrchestratorDetectionOptions = {}):
   const { env = process.env, platform = process.platform } = options;
   const nativePlatform = platform === process.platform;
   const home = resolve(options.homeDir ?? (env.HOME || homedir()));
-  const separator = platform === 'win32' ? ';' : delimiter;
+  const windows = platform === 'win32';
+  const separator = windows ? ';' : delimiter;
+  const searchPath = env.PATH ?? (windows ? env.Path : undefined) ?? '';
   const seenDirs = new Set<string>();
   const paths: { readonly raw: string; readonly resolved: string }[] = [];
-  for (const raw of (env.PATH ?? '').split(separator)) {
+  for (const raw of searchPath.split(separator)) {
     if (!raw) continue;
     const resolved = resolve(raw);
     if (seenDirs.has(resolved)) continue;
     seenDirs.add(resolved);
     paths.push({ raw, resolved });
   }
-  const extensions = platform === 'win32' ? (env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
+  const extensions = windows ? (env.PATHEXT ?? env.Pathext ?? '.EXE;.CMD;.BAT').split(';') : [''];
   return ALL_ORCHESTRATORS.map((kind): OrchestratorStatus => {
     const program = programs[kind];
     if (kind === 'orca' && env.ORCA_CLI_COMMAND) {

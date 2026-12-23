@@ -1,4 +1,4 @@
-import { missionTestBinary } from './mission-exercise.test.fixture.js';
+import { hookShellWord, missionTestBinary } from './mission-exercise.test.fixture.js';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -37,7 +37,7 @@ async function fixture(t: TestContext) {
   await Promise.all([mkdir(repo), mkdir(home)]);
   const env = {
     ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: undefined, XDG_CACHE_HOME: undefined,
-    GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
     CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: undefined, GEMINI_CLI_HOME: undefined,
     NODE_TEST_CONTEXT: undefined, SVEGA_CACHE_DIR: cache, SVEGA_PSTACK: undefined,
   };
@@ -272,7 +272,7 @@ test('Phase 5 init and install link every skill and install hooks without MCP re
   await checkSkillLinks(join(claude, 'skills'));
   await checkSkillLinks(shared);
   const bin = join(project, 'bin', 'svega');
-  const word = /^[\w./-]+$/.test(bin) ? bin : `'${bin.replaceAll("'", `'"'"'`)}'`;
+  const word = hookShellWord(bin);
   const settings = record(JSON.parse(await readFile(join(claude, 'settings.json'), 'utf8')));
   assert.deepEqual(record(settings.hooks).PreToolUse, [{ matcher: 'Bash|Shell|Edit|Write|MultiEdit|NotebookEdit|apply_patch', hooks: [{ type: 'command', command: `${word} hook claude` }] }]);
   await checkZeroMcp();

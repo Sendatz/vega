@@ -55,18 +55,20 @@ test('CI and release install only after approval and use the exact tested revisi
   for (const caller of ['ci', 'release']) {
     assert.match(workflow(caller), /^permissions:\n  contents: read\n\n/m);
     assert.doesNotMatch(workflow(caller), /continue-on-error|\|\| true|trust approve/);
-    for (const name of caller === 'ci' ? ['check', 'formal-models'] : ['build', 'smoke', 'publish']) {
+    for (const name of caller === 'ci' ? ['check', 'formal-models'] : ['build', 'smoke', 'github-release', 'npm-publish']) {
       const block = job(caller, name);
       assert.match(block, /actions\/checkout@v7\n        with:\n          ref: \$\{\{ github\.sha \}\}\n(?:          fetch-depth: 0\n)?          persist-credentials: false\n/);
       const nodeGuard = caller === 'ci' && name === 'check'
         ? "        if: matrix.os != 'macos-latest' || runner.os == 'macOS'\n"
         : '';
-      assert.ok(block.includes(`actions/setup-node@v7\n${nodeGuard}        with:\n          node-version: ${name === 'publish' ? 24 : 22}\n`));
-      if (name === 'smoke' || name === 'publish') {
-        const needs = name === 'smoke' ? ['approval', 'build'] : ['approval', 'build', 'smoke'];
+      assert.ok(block.includes(`actions/setup-node@v7\n${nodeGuard}        with:\n          node-version: ${name === 'npm-publish' ? 24 : 22}\n`));
+      const releaseNeeds = ['approval', 'build', 'smoke', 'github-release'];
+      const needs = releaseNeeds.slice(0, ['smoke', 'github-release', 'npm-publish'].indexOf(name) + 2);
+      if (caller === 'release' && name !== 'build') {
         assert.deepEqual(block.split('\n').slice(1, 3), [
           `    needs: [${needs.join(', ')}]`,
-          "    if: always()" + needs.map(id => ` && needs.${id}.result == 'success'`).join(''),
+          "    if: always()" + needs.map(id => ` && needs.${id}.result == 'success'`).join('')
+            + (name === 'npm-publish' ? " && vars.NPM_PUBLISH_ENABLED == 'true'" : ''),
         ]);
         assert.match(block, /actions\/download-artifact@v8\n/);
       } else {
@@ -80,10 +82,18 @@ test('CI and release install only after approval and use the exact tested revisi
     }
   }
   const ciCheck = job('ci', 'check');
-  assert.match(ciCheck, /runs-on: \$\{\{ \(github\.event_name == 'push' \|\| contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:macos'\)\) && matrix\.os \|\| 'ubuntu-latest' \}\}/);
-  assert.match(ciCheck, /os: \[ubuntu-latest, macos-latest\]/);
+  assert.ok(ciCheck.includes("runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && !contains(github.event.pull_request.labels.*.name, 'ci:macos') && 'ubuntu-latest' || matrix.os }}\n"));
+  assert.match(ciCheck, /os: \[ubuntu-latest, macos-latest, windows-latest\]/);
   assert.equal((ciCheck.match(/if: matrix\.os != 'macos-latest' \|\| runner\.os == 'macOS'/g) ?? []).length, 6);
   assert.match(job('release', 'build'), /actions\/upload-artifact@v7\n/);
+  const smoke = job('release', 'smoke');
+  assert.match(smoke, /os: \[ubuntu-latest, windows-latest\]/);
+  assert.match(smoke, /run: node scripts\/tarball-smoke\.mjs "\$\{TARBALL\}"\n        shell: bash$/);
+  const [github, npm] = [job('release', 'github-release'), job('release', 'npm-publish')];
+  for (const block of [github, npm]) assert.ok(block.includes('test "${actual}" = "${EXPECTED_SHA256}"\n'));
+  assert.match(github, /    permissions:\n      contents: write\n    steps:/);
+  assert.doesNotMatch(github, /npm publish|environment:/);
+  assert.match(npm, /    environment: npm\n    permissions:\n      contents: read\n      id-token: write\n    steps:/);
 });
 
 test('formal verification receives the independent digest, full history and pinned toolchain', () => {

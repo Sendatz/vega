@@ -10,6 +10,7 @@ import { ArchitecturePolicyError, enforcesArchitecture, parseArchitecturePolicyS
 import { isStaticCheckTool } from './check-evidence.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
 import { normalizeFeaturePath } from './feature-map.js';
+import { pathApiFor } from './path-flavor.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
 
@@ -823,9 +824,11 @@ export function expandPackVars(value: string, packDir?: string): string {
 
 export function resolvePackPath(value: string, packDir?: string): string {
   if (packDir === undefined) return value;
-  const directory = resolve(packDir);
+  const pathApi = pathApiFor(packDir);
+  const directory = pathApi.resolve(packDir);
   const expanded = expandPackVars(value, directory);
-  return isAbsolute(expanded) || win32.isAbsolute(expanded) ? expanded : resolve(directory, expanded);
+  if (!isAbsolute(expanded) && !win32.isAbsolute(expanded)) return pathApi.resolve(directory, expanded);
+  return pathApiFor(expanded) === win32 ? win32.normalize(expanded) : expanded;
 }
 
 export interface MergePolicyPackOptions {

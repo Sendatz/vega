@@ -24,7 +24,7 @@ let sharedExitOneShim: string | undefined;
 function getSharedExitOneShim(): string {
   if (sharedExitOneShim !== undefined) return sharedExitOneShim;
   const dir = mkdtempSync(join(tmpdir(), 'svega-econ-shims-'));
-  process.once('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
+  process.once('exit', () => { try { rmSync(dir, { recursive: true, force: true }) } catch {} });
   const shim = join(dir, 'exit-1.sh');
   writeFileSync(shim, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   return (sharedExitOneShim = shim);
@@ -37,7 +37,7 @@ function linkExitOneShim(targetPath: string): void {
 }
 
 function setupRepo(t: test.TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-economics-repo-')));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-economics-repo-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
@@ -165,7 +165,7 @@ test('agents economics counts one run when concurrent job-run finish calls both 
       }
       Date.now = now;
       const contents = readError?.code === 'ENOENT' ? 'missing' : readError ? 'error' : result.length === 0 ? 'empty' : 'non-empty';
-      writeFileSync(${JSON.stringify(`${barrier}/read-`)} + process.pid, contents);
+      writeFileSync(${JSON.stringify(join(barrier, 'read-'))} + process.pid, contents);
       while (readdirSync(${JSON.stringify(barrier)}).filter((name) => name.startsWith('read-')).length < 2) await delay(10);
       if (readError) throw readError;
       return result;
@@ -188,7 +188,7 @@ test('agents economics counts one run when concurrent job-run finish calls both 
   if (originalNodeOptions === undefined) delete env.NODE_OPTIONS;
   else env.NODE_OPTIONS = originalNodeOptions;
   const readMarkers = readdirSync(barrier).filter((name) => name.startsWith('read-'));
-  assert.equal(new Set(readMarkers.map((name) => name.slice('read-'.length))).size, 2);
+  assert.equal(new Set(readMarkers.map((name) => name.slice(5))).size, 2);
   assert.equal(readMarkers.length, 2);
   for (const marker of readMarkers) assert.match(readFileSync(join(barrier, marker), 'utf8'), /^(missing|empty)$/);
 

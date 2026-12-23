@@ -2,12 +2,13 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { cp, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isAgentHarness, resolveExecutable, resolveHarnessBinary } from '../core/agent-router.js';
 import { ensureDir, writeJsonAtomic } from '../core/cache.js';
 import { acquireLock, releaseLock } from '../core/lock.js';
+import { pathApiFor } from '../core/path-flavor.js';
 import { BUNDLED_SKILLS, RETIRED_SKILLS } from '../core/skill-ecosystem.js';
 import type { HarnessStatus, SupportedHarness } from '../types.js';
 
@@ -134,7 +135,7 @@ const providerHarnesses = ['claude', 'codex', 'cursor', 'build'] as const;
 type HookOwner = 'direct' | 't3';
 
 const validHookTargets = new Set(['claude', 'codex', 'cursor', 'build', 'gemini', 'devin']);
-const openCodePluginPattern = /^import \{ spawnSync \} from 'node:child_process';[\s\S]*?const result = spawnSync\(("(?:[^"\\]|\\.)*"), \['hook', 'claude'\], \{/;
+const openCodePluginPattern = /^import \{ spawnSync(?: as spawnProcess)? \} from 'node:child_process';[\s\S]*?const result = spawnSync\(("(?:[^"\\]|\\.)*"), \['hook', 'claude'\], \{/;
 const selfPackageRoot = (() => {
   try {
     return resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -290,11 +291,17 @@ function isRecognizedSvegaOpenCodePlugin(content: string | undefined): boolean {
 }
 
 function quoteShell(value: string): string {
+  if (/^[\w.-]+$/.test(value)) return value;
+  if (pathApiFor(value) === win32 && !/[$\x60%!"]|\\\\/.test(value)) return `"${value}"`;
   return /^[\w./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\"'\"'") + "'";
 }
 
 function openCodePlugin(bin: string): string {
-  return `import { spawnSync } from 'node:child_process';
+  const needsNode = pathApiFor(bin) === win32 && !/\.(?:exe|cmd|bat)$/i.test(bin);
+  const spawnImport = needsNode
+    ? "import { spawnSync as spawnProcess } from 'node:child_process';\nconst spawnSync = (file, args, options) => spawnProcess('node', [file, ...args], options);"
+    : "import { spawnSync } from 'node:child_process';";
+  return `${spawnImport}
 
 function runSvegaHook(tool, args, directory) {
   if (!['bash', 'shell', 'write', 'edit', 'apply_patch'].includes(tool)) return;

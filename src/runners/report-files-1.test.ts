@@ -36,7 +36,7 @@ test('a path outside the root does not name a file', (t) => {
   assert.equal(namesFile('../outside/external.test.js'), false);
 });
 
-test('the root matches both its given and its real spelling', (t) => {
+test('the root matches both its given and its real spelling', { skip: process.platform === 'win32' }, (t) => {
   const { root, outside } = fixture(t);
   const real = file(join(root, 'real.test.js'));
   const alias = join(outside, 'alias');

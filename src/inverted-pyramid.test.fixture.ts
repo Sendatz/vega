@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 
 import { execFileSync } from 'node:child_process';
 
-import { copyFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, realpathSync } from 'node:fs';
 
 import { tmpdir } from 'node:os';
 
@@ -14,7 +14,6 @@ import type { TestContext } from 'node:test';
 
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 
-import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
 export function fixture(
   t: TestContext,
@@ -22,7 +21,7 @@ export function fixture(
     readonly commandExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['commandExecutor'];
   } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), 'svega-pyramid-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-pyramid-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, 'repo');
   const cache = join(root, 'cache');
@@ -146,59 +145,16 @@ export async function previewLanding(main: ReturnType<typeof fixture>, worktree:
   const bin = join(main.root, 'preview-gh');
   mkdirSync(bin, { recursive: true });
   const env: NodeJS.ProcessEnv = { ...main.env, PATH: [bin, main.env.PATH ?? main.env.Path ?? ''].join(delimiter) };
-  if (process.platform === 'win32') {
-    const gh = `
-const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const { writeSync } = require('node:fs');
-const { basename } = require('node:path');
-const requiredCiFixture = ${requiredCiFixture.toString()};
-
-function runGh(args) {
-  const rev = (ref) => execFileSync('git', ['rev-parse', ref], { cwd: process.cwd(), encoding: 'utf8' }).trim();
-  const head = rev('HEAD');
-  const trunk = rev('refs/heads/main');
-  const respond = (value) => writeSync(1, JSON.stringify(value) + '\\n');
-  const command = JSON.stringify(args);
-  if (command === JSON.stringify(['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'])) {
-    respond({ defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'example/repo' });
-    return;
-  }
-  if (command === JSON.stringify(['pr', 'view', '${pr}', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid'])) {
-    respond({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
-    return;
-  }
-  const requiredCi = args[0] === 'api' && !args.includes('--hostname')
-    ? requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head })
-    : undefined;
-  assert.notEqual(requiredCi, undefined, 'Unexpected gh invocation: ' + args.join(' '));
-  respond(requiredCi);
-}
-`;
-    copyFileSync(process.execPath, join(bin, 'gh.exe'));
-    const preload = join(bin, 'gh.cjs');
-    writeFileSync(preload, gh + `
-if (basename(process.execPath).toLowerCase() === 'gh.exe') {
-  runGh(process.argv.slice(1));
-  process.exit(0);
-}
-`);
-    env.NODE_OPTIONS = [env.NODE_OPTIONS, '--require ' + JSON.stringify(preload)].filter(Boolean).join(' ');
-  } else {
-    writeFileSync(join(bin, 'expected-pr'), `${pr}\n`);
-    const ghTarget = join(bin, 'gh');
-    rmSync(ghTarget, { force: true });
-    symlinkSync(getSharedPreviewGhShim(), ghTarget);
-  }
+  writeFileSync(join(bin, 'expected-pr'), `${pr}\n`);
+  const ghTarget = join(bin, 'gh');
+  rmSync(ghTarget, { force: true });
+  symlinkSync(getSharedPreviewGhShim(), ghTarget);
   const preview = main.checkout(worktree.cwd, env);
   const read = (number: string, ...extra: string[]) => {
     const ghArgs = ['pr', 'view', number, '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid', ...extra];
-    if (process.platform !== 'win32') {
-      const fast = evalSimpleGhShimInProcess(bin, ghArgs, preview.cwd, env);
-      if (fast.status !== 0) throw new Error(fast.stderr);
-      return fast.stdout;
-    }
-    return execFileSync('gh', ghArgs, { cwd: preview.cwd, env, encoding: 'utf8', stdio: 'pipe' });
+    const fast = evalSimpleGhShimInProcess(bin, ghArgs, preview.cwd, env);
+    if (fast.status !== 0) throw new Error(fast.stderr);
+    return fast.stdout;
   };
   assert.partialDeepStrictEqual(JSON.parse(read(pr)), {
     headRefOid: tryResolveLooseHeadSync(preview.cwd) ?? preview.git('rev-parse', 'HEAD'),

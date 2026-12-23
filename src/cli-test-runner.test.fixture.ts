@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -62,11 +62,71 @@ export function cachedRealGitPath(): string {
   return cachedGitBinary;
 }
 
-const cleanTemplateGitEnv: NodeJS.ProcessEnv = {
-  PATH: process.env.PATH,
+export function linkHostTools(bin: string): NodeJS.ProcessEnv {
+  if (process.platform === 'win32') {
+    return { PATH: [bin, dirname(process.execPath), dirname(cachedRealGitPath())].join(delimiter), ComSpec: process.env.ComSpec };
+  }
+  symlinkSync(process.execPath, join(bin, 'node'));
+  symlinkSync(cachedRealGitPath(), join(bin, 'git'));
+  return { PATH: bin };
+}
+
+export function shellScript(command: string, args: readonly string[]): string | undefined {
+  if (command === '/bin/sh' || command === 'sh') return args.length === 2 && args[0] === '-c' ? args[1] : undefined;
+  if (!/(?:^|[\\/])cmd(?:\.exe)?$/i.test(command) || args.at(-2) !== '/c') return undefined;
+  return args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1');
+}
+
+export function checkOutLinkCommit(repo: string, worktree: string, branch: string, commit: string): void {
+  const git = (cwd: string, ...args: string[]): void => {
+    if (tryExecGitSyncInProcess(cwd, args, cleanTemplateGitEnv) === undefined) {
+      throw new Error(`Unsupported in-process git fixture command: git ${args.join(' ')}`);
+    }
+  };
+  git(repo, 'worktree', 'add', '-q', '-b', branch, worktree, `${commit}~1`);
+  git(worktree, 'update-ref', `refs/heads/${branch}`, commit);
+  git(worktree, 'read-tree', commit);
+}
+
+export function linkNodeExecutable(target: string): void {
+  try {
+    symlinkSync(process.execPath, target, 'file');
+  } catch {
+    linkSync(process.execPath, target);
+  }
+}
+
+export function svegaBinary(t: { after(fn: () => void): void }, home: string): string {
+  const script = join(process.cwd(), 'bin', 'svega');
+  if (process.platform !== 'win32') return script;
+  const preload = join(home, 'svega-preload.cjs');
+  writeFileSync(preload, `const { basename } = require('node:path');
+if (basename(process.execPath) === 'svega.exe') {
+  const env = { ...process.env, NODE_OPTIONS: '' };
+  const argv = [${JSON.stringify(script)}, basename(process.argv[1]), ...process.argv.slice(2)];
+  process.exit(require('node:child_process').spawnSync(${JSON.stringify(process.execPath)}, argv, { env, stdio: 'inherit' }).status ?? 1);
+}
+`);
+  const binary = join(home, 'svega.exe');
+  linkNodeExecutable(binary);
+  const previous = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`;
+  t.after(() => {
+    if (previous === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previous;
+  });
+  return binary;
+}
+
+export const hermeticGitEnv = {
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_ATTR_NOSYSTEM: '1',
+} as const;
+
+const cleanTemplateGitEnv: NodeJS.ProcessEnv = {
+  PATH: process.env.PATH,
+  ...hermeticGitEnv,
   GIT_AUTHOR_NAME: 'Test User',
   GIT_AUTHOR_EMAIL: 'test@example.com',
   GIT_COMMITTER_NAME: 'Test User',
@@ -78,7 +138,7 @@ export function initEmptyMainGitRepo(
   user = { name: 'Test User', email: 'test@example.com' },
 ): void {
   if (
-    (process.platform === 'darwin' || process.platform === 'linux')
+    ['darwin', 'linux', 'win32'].includes(process.platform)
     && !/[\r\n]/.test(user.name)
     && !/[\r\n]/.test(user.email)
   ) {
@@ -87,7 +147,7 @@ export function initEmptyMainGitRepo(
       mkdirSync(join(dotGit, sub), { recursive: true });
     }
     writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
-    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : process.platform === 'win32' ? '\tignorecase = true\n' : '';
     writeFileSync(
       join(dotGit, 'config'),
       `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\tname = ${user.name}\n\temail = ${user.email}\n`,
@@ -324,8 +384,8 @@ function tryEvalSimpleGhShimOnPath(
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
   explicitBinDir?: string,
 ): WorkExecResult | undefined {
-  const rawPath = explicitBinDir ?? options.env.PATH;
-  if (!rawPath || process.platform === 'win32') return undefined;
+  const rawPath = explicitBinDir ?? envPath(options.env);
+  if (!rawPath) return undefined;
   for (const dir of explicitBinDir !== undefined ? [explicitBinDir] : rawPath.split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, 'gh');
@@ -333,7 +393,7 @@ function tryEvalSimpleGhShimOnPath(
     if (text === undefined) {
       const st = statSync(candidate, { throwIfNoEntry: false });
       if (st === undefined) continue;
-      if (!st.isFile() || st.size > 8192 || (st.mode & 0o111) === 0) return undefined;
+      if (!st.isFile() || st.size > 8192 || (process.platform !== 'win32' && (st.mode & 0o111) === 0)) return undefined;
       try { text = readFileSync(candidate, 'utf8'); } catch { return undefined; }
       if (text !== '#!/bin/sh\nexit 1\n' && (
         text.includes('read -r branch < "$root_dir/branch"')
@@ -901,21 +961,41 @@ function transpileSimpleEsmToCommonJs(source: string): string {
 const builtinRequire = createRequire(import.meta.url);
 const realNodeExecPath = realpathSync(process.execPath);
 
+const nodeLauncherNames = process.platform === 'win32' ? ['node.com', 'node.exe', 'node.bat', 'node.cmd'] : ['node'];
+
+function envPath(env: NodeJS.ProcessEnv): string | undefined {
+  return env.PATH ?? (process.platform === 'win32' ? env.Path : undefined);
+}
+
 function isRealNodeOnPath(rawPath: string | undefined): boolean {
   if (!rawPath) return false;
   for (const dir of rawPath.split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, 'node');
-    const st = statSync(candidate, { throwIfNoEntry: false });
-    if (st?.isFile() && (st.mode & 0o111) !== 0) {
-      try {
-        return realpathSync(candidate) === realNodeExecPath;
-      } catch {
-        return false;
+    for (const name of nodeLauncherNames) {
+      const candidate = join(dir, name);
+      const st = statSync(candidate, { throwIfNoEntry: false });
+      if (st?.isFile() && (process.platform === 'win32' || (st.mode & 0o111) !== 0)) {
+        try {
+          return realpathSync(candidate) === realNodeExecPath;
+        } catch {
+          return false;
+        }
       }
     }
   }
   return false;
+}
+
+function expandNpmRunScript(script: string, cwd: string): string {
+  const name = /^npm run ([\w:-]+)$/.exec(script)?.[1];
+  if (name === undefined) return script;
+  try {
+    const pkg: unknown = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
+    const body = isObjectRecord(pkg) && isObjectRecord(pkg.scripts) ? pkg.scripts[name] : undefined;
+    return typeof body === 'string' && body.startsWith('node ') ? body : script;
+  } catch {
+    return script;
+  }
 }
 
 function discoverInProcessTestFiles(root: string): string[] {
@@ -944,7 +1024,8 @@ function discoverInProcessTestFiles(root: string): string[] {
 }
 
 function parseSimpleShellWords(script: string): string[] | undefined {
-  if (/[\0\r\n|&;<>()`$\\]/.test(script)) return undefined;
+  const windows = process.platform === 'win32';
+  if ((windows ? /[\0\r\n|&<>^%!]/ : /[\0\r\n|&;<>()`$\\]/).test(script)) return undefined;
   const words: string[] = [];
   let cur = '';
   let hasToken = false;
@@ -956,7 +1037,7 @@ function parseSimpleShellWords(script: string): string[] | undefined {
       if (ch === quote) quote = null;
       else cur += ch;
       hasToken = true;
-    } else if (ch === "'" || ch === '"') {
+    } else if (ch === '"' || (ch === "'" && !windows)) {
       quote = ch;
       hasToken = true;
     } else if (ch === ' ' || ch === '\t') {
@@ -1377,13 +1458,14 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
     const simpleGh = tryEvalSimpleGhShimOnPath(args, execOptions);
     if (simpleGh !== undefined) return immediateWorkExecResult(simpleGh);
   }
-  if ((command === '/bin/sh' || command === 'sh') && args.length === 2 && args[0] === '-c' && args[1] !== undefined) {
-    const shRes = tryEvalSimpleShellProbe(args[1], execOptions);
+  const script = shellScript(command, args);
+  if (script !== undefined) {
+    const shRes = tryEvalSimpleShellProbe(script, execOptions);
     if (shRes !== undefined) return immediateWorkExecResult(shRes);
-    const words = parseSimpleShellWords(args[1]);
+    const words = parseSimpleShellWords(expandNpmRunScript(script, execOptions.cwd));
     if (words !== undefined && words[0] !== undefined) {
       const first = words[0];
-      if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(execOptions.env.PATH))) {
+      if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
         return tryRunInProcessNodeScript(words.slice(1), execOptions, true).then((nodeRes) =>
           nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
       }
@@ -1400,7 +1482,7 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
       }
     }
   }
-  if (command === process.execPath || ((basename(command) === 'node' || basename(command) === 'node.exe') && isRealNodeOnPath(execOptions.env.PATH))) {
+  if (command === process.execPath || ((basename(command) === 'node' || basename(command) === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
     return tryRunInProcessNodeScript(args, execOptions, true).then((nodeRes) =>
       nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
   }

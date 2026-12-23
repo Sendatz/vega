@@ -11,7 +11,7 @@ import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 export const rule = { id: 'no-console', pattern: 'console.log(', reason: 'Use structured logger' };
 
 export function setup(t: test.TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-pack-synth-')));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-pack-synth-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'home');
   const cwd = join(root, 'work');

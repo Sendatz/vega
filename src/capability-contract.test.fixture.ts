@@ -14,8 +14,12 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 
 import { tryExecGitSyncInProcess } from './core/git.js';
 
+export function quote(file: string): string {
+  return process.platform === 'win32' ? `"${file}"` : `'${file}'`;
+}
+
 export function fixture(t: TestContext, parent = tmpdir()) {
-  const root = realpathSync(mkdtempSync(join(parent, 'svega-capabilities-')));
+  const root = realpathSync.native(mkdtempSync(join(parent, 'svega-capabilities-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
@@ -23,7 +27,7 @@ export function fixture(t: TestContext, parent = tmpdir()) {
   mkdirSync(home);
   const env = {
     PATH: process.env.PATH, HOME: home, USERPROFILE: home, SVEGA_CACHE_DIR: cache,
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
+    GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
   };
   initCommittedGitRepo(repo, {}, 'Initial commit');
   const git = (...args: string[]) => (tryExecGitSyncInProcess(repo, args, env) ?? execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' })).trim();

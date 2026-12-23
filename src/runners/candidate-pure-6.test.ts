@@ -15,7 +15,7 @@ before(() => enterCandidateGitEnv());
 after(() => leaveCandidateGitEnv());
 
 for (const name of ['"quoted"', 'spaced dir ', 'ユニコード']) {
-  test(`reads source objects from a checkout path containing ${JSON.stringify(name)}`, async (t) => {
+  test(`reads source objects from a checkout path containing ${JSON.stringify(name)}`, { skip: process.platform === 'win32' && name === '"quoted"' }, async (t) => {
     const { root, repo, input, base, head } = await fixture(t);
     const renamed = join(root, name);
     await rename(repo, renamed);

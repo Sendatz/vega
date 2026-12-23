@@ -20,7 +20,7 @@ test('checks 4, 5, 6, 7, 8: repro execution, passing refusal + --accept-passing-
   assert.equal(add.code, 0, add.stderr);
   assert.match(add.stdout, /^Created task-1  Fix crash \(bug\)/);
   assert.match(add.stdout, /Branch  svega\/task-1/);
-  assert.match(add.stdout, /worktrees\/task-1/);
+  assert.match(add.stdout, /worktrees[\\/]task-1/);
   assert.match(lastNonEmptyLine(add.stdout), /^next: /);
 
   const blocked = await fx.run(['work', 'repro', 'task-1', '--', 'git', 'push', '--force', 'origin', 'main']);

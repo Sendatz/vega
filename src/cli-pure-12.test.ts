@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import { test } from 'node:test';
 import { fixture, invoke, invokeWith } from './cli-ext.test.fixture.js';
+import { hermeticGitEnv } from './cli-test-runner.test.fixture.js';
 
 test('context --json exposes upgrade status and clears it after svega upgrade --apply', async (t) => {
   const { cwd, home } = fixture(t);
@@ -42,7 +43,7 @@ test('check-model unions repository formal/ and pack formalDir, disambiguates co
     '#!/bin/sh\necho "[ok] No violation found"\nexit 0\n',
     { mode: 0o755 },
   );
-  const env = { PATH: `${bin}:${process.env.PATH ?? ''}` };
+  const env = { ...hermeticGitEnv, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` };
   const invokeWithEnv = (...cliArgs: string[]) => invokeWith({
     env,
     formalTypedExecutor: async () => ({ kind: 'exit', exitCode: 0, stdout: '[ok] No violation found\n', stderr: '' }),

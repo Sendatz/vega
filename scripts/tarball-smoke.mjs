@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, execSync } from 'node:child_process';
+import { execFile, execFileSync, execSync, spawnSync } from 'node:child_process';
 import {
   lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execNpm } from './npm-exec.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -128,6 +128,18 @@ try {
   const sessionParsed = JSON.parse(sessionOut);
   assert.equal(sessionParsed.hookSpecificOutput?.hookEventName, 'SessionStart');
   assert.match(sessionParsed.hookSpecificOutput?.additionalContext ?? '', /Vega uses built-in checks here/);
+
+  if (process.platform === 'win32') {
+    const router = join(installed, 'node_modules', '@sendatz', 'vega', 'dist', 'core', 'agent-router.js');
+    const { resolveCommandLaunch } = await import(pathToFileURL(router).href);
+    writeFileSync(join(temp, 'agent.BAT'), `@echo off\r\n"${process.execPath}" -p "JSON.stringify(process.argv.slice(1))" -- %*\r\n`);
+    const batchEnv = { ...process.env, PATH: temp, PATHEXT: '.BAT' };
+    const args = ['review this', '', 'C:\\work tree\\'];
+    const launch = resolveCommandLaunch('agent', args, batchEnv);
+    const child = spawnSync(launch.command, launch.args, { env: batchEnv, windowsVerbatimArguments: true, encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), args, 'batch launchers must receive arguments unchanged');
+  }
 
   process.stdout.write(`tarball-smoke pass (${expectedVersion})\n`);
 } finally {

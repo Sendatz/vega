@@ -59,6 +59,7 @@ function candidateFixture(t: TestContext, files: ReadonlyMap<string, string>) {
     XDG_CONFIG_HOME: join(home, '.config'),
     SVEGA_CACHE_DIR: join(outer, 'cache'),
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
   };
   return { outer, root, home, env };

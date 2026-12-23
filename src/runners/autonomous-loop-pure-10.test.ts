@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
+import { checkOutLinkCommit } from '../cli-test-runner.test.fixture.js';
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
 import { execGit } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
@@ -20,6 +21,7 @@ test('reports required mission procedures missing when their files are unavailab
   const outside = join(cacheRoot, 'outside.md');
   await mkdir(packDir, { recursive: true });
   await writeFile(outside, 'Content outside both procedure roots.\n');
+  await execGit(repoRoot, ['config', 'core.symlinks', 'true']);
   await symlink(outside, join(repoRoot, 'BUILD.md'));
   await symlink('..', join(packDir, 'redirect'));
   await execGit(repoRoot, ['add', 'BUILD.md']);
@@ -45,7 +47,17 @@ test('reports required mission procedures missing when their files are unavailab
     ],
   }));
   const extensions = resolveRepoExtensions(repoRoot, loadExtensionsConfig(extensionsFile));
-  const { jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, jobs: missionJobs, routing, policy, extensions });
+  const linkedCheckout = join(cacheRoot, 'linked');
+  if (process.platform === 'win32') {
+    checkOutLinkCommit(repoRoot, linkedCheckout, 'linked', (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim());
+    await symlink(outside, join(linkedCheckout, 'BUILD.md'));
+  }
+  const { jobs: [job] } = await prepareMission({
+    repoRoot, cacheRoot, routing, policy, extensions,
+    ...(process.platform === 'win32'
+      ? { executionMode: 'orchestrator-native', jobs: missionJobs.map((entry) => ({ ...entry, worktree: linkedCheckout })) }
+      : { jobs: missionJobs }),
+  });
   assert.ok(job);
   assert.match(job.builderPrompt, /Skill build \[pre-build, required\]: missing or unreadable/);
   assert.match(job.builderPrompt, /Skill configured \[pre-build, required\]: missing or unreadable/);

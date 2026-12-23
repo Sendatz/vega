@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import test from 'node:test';
 import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { listAutomationHolds, recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
@@ -74,8 +74,8 @@ function fixture(t: test.TestContext) {
   const bin = join(root, 'bin');
   const env = {
     ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SVEGA_'))),
-    HOME: home, SVEGA_CACHE_DIR: cache, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
-    PATH: `${bin}:${process.env.PATH ?? ''}`,
+    HOME: home, SVEGA_CACHE_DIR: cache, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
+    PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
   };
   initEmptyMainGitRepo(repo);
   const gitConfig = join(repo, '.git', 'config');

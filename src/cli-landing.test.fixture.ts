@@ -7,7 +7,9 @@ import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import type { WorkExecResult } from './runners/work.js';
 
 export function landingFeature(coveredFiles: string[], probe: string, bug = false) {
-  const exercise = `if [ -f "$SVEGA_REPO_ROOT/${probe}" ]; then printf '{"ready":true}'; else printf '{"ready":false}'; exit 1; fi > "$SVEGA_OBSERVED_JSON"`;
+  const exercise = process.platform === 'win32'
+    ? `"${process.execPath}" -e "const fs=require('node:fs'),e=process.env;const ready=fs.existsSync(e.SVEGA_REPO_ROOT+'/${probe}');fs.writeFileSync(e.SVEGA_OBSERVED_JSON,JSON.stringify({ready}));process.exit(ready?0:1)"`
+    : `if [ -f "$SVEGA_REPO_ROOT/${probe}" ]; then printf '{"ready":true}'; else printf '{"ready":false}'; exit 1; fi > "$SVEGA_OBSERVED_JSON"`;
   return {
     drivers: [{
       id: 'smoke', kind: 'cli', exercise,
@@ -244,7 +246,7 @@ export function tryRunInstalledFakeGhInProcess(
   runCustomApiHelper?: (helperPath: string, helperArgs: readonly string[]) => WorkExecResult | undefined,
 ): WorkExecResult | undefined {
   if (sharedRiskLandingGhShimRealpath === undefined) return undefined;
-  const rawPath = options.env.PATH;
+  const rawPath = options.env.PATH ?? (process.platform === 'win32' ? options.env.Path : undefined);
   if (!rawPath) return undefined;
   let candidate: string | undefined;
   for (const dir of rawPath.split(delimiter)) {

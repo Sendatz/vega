@@ -77,7 +77,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -93,14 +93,72 @@ jobs:
       - env:
           TARBALL: ${{ needs.build.outputs.tarball }}
         run: node scripts/tarball-smoke.mjs "${TARBALL}"
+        shell: bash
 
-  publish:
+  github-release:
     needs: [approval, build, smoke]
     if: always() && needs.approval.result == 'success' && needs.build.result == 'success' && needs.smoke.result == 'success'
     runs-on: ubuntu-latest
-    environment: npm
     permissions:
       contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          name: tarball
+      - name: Verify tarball SHA-256
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          actual="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+          echo "Releasing ${TARBALL} (sha256: ${actual})"
+          test "${actual}" = "${EXPECTED_SHA256}"
+      - name: Extract release notes and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: |
+          node -e '
+            const { readFileSync, writeFileSync } = require("node:fs");
+            const version = process.env.RELEASE_VERSION;
+            const text = readFileSync("CHANGELOG.md", "utf8");
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const heading = new RegExp(`^## \\[${escaped}\\][^\\n]*\\r?\\n`, "m").exec(text);
+            if (!heading) {
+              console.error(`Missing changelog section for ${version}`);
+              process.exit(1);
+            }
+            const rest = text.slice(heading.index + heading[0].length);
+            const next = /^## \[/m.exec(rest);
+            const notes = (next ? rest.slice(0, next.index) : rest).trim();
+            if (!notes) {
+              console.error(`Empty changelog section for ${version}`);
+              process.exit(1);
+            }
+            writeFileSync("release-notes.md", notes + "\n");
+          '
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${TARBALL}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${TARBALL}" --title "${RELEASE_TAG}" --notes-file release-notes.md
+          fi
+
+  npm-publish:
+    needs: [approval, build, smoke, github-release]
+    if: always() && needs.approval.result == 'success' && needs.build.result == 'success' && needs.smoke.result == 'success' && needs.github-release.result == 'success' && vars.NPM_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v7
@@ -126,29 +184,3 @@ jobs:
           TARBALL: ${{ needs.build.outputs.tarball }}
           DIST_TAG: ${{ needs.build.outputs.dist-tag }}
         run: npm publish "${TARBALL}" --provenance --access public --tag "${DIST_TAG}"
-      - name: Extract release notes and create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.build.outputs.version }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          node -e '
-            const { readFileSync, writeFileSync } = require("node:fs");
-            const version = process.env.RELEASE_VERSION;
-            const text = readFileSync("CHANGELOG.md", "utf8");
-            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const heading = new RegExp(`^## \\[${escaped}\\][^\\n]*\\r?\\n`, "m").exec(text);
-            if (!heading) {
-              console.error(`Missing changelog section for ${version}`);
-              process.exit(1);
-            }
-            const rest = text.slice(heading.index + heading[0].length);
-            const next = /^## \[/m.exec(rest);
-            const notes = (next ? rest.slice(0, next.index) : rest).trim();
-            if (!notes) {
-              console.error(`Empty changelog section for ${version}`);
-              process.exit(1);
-            }
-            writeFileSync("release-notes.md", notes + "\n");
-          '
-          gh release create "${RELEASE_TAG}" --title "${RELEASE_TAG}" --notes-file release-notes.md

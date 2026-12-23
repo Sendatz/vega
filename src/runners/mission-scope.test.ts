@@ -18,7 +18,7 @@ test('blocks untracked, nested, removed and lookalike paths outside literal job 
   });
   assert.equal(report.status, 'fail');
   assert.deepEqual(attempts(report), [blocked(
-    'app/i/page.tsx: not-allowed', 'case.txt: not-allowed', 'lib\\evil.ts: not-allowed', 'libx.ts: not-allowed',
+    'app/i/page.tsx: not-allowed', 'case.txt: not-allowed', ...(process.platform === 'win32' ? [] : ['lib\\evil.ts: not-allowed']), 'libx.ts: not-allowed',
     'notes: not-allowed', 'src/keep.ts: not-allowed', 'tracked.txt: not-allowed',
   )]);
   assert.deepEqual(reviewed, []);

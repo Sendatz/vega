@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { fixture, installCallerSnapshotGitEnv, unusual } from './caller-snapshot.test.fixture.js';
 
+const posixOnly = { skip: process.platform === 'win32' };
+
 describe('caller snapshot', () => {
   installCallerSnapshotGitEnv();
 
@@ -56,7 +58,7 @@ describe('caller snapshot', () => {
     assert.notEqual(next.fingerprint, topic.fingerprint);
   });
 
-  test('hashes untracked bytes and executable bits under the exact Git name', async (t) => {
+  test('hashes untracked bytes and executable bits under the exact Git name', posixOnly, async (t) => {
     const { repo, git, write, snapshot } = await fixture(t);
     await git('config', 'status.showUntrackedFiles', 'no');
     await write(unusual, 'one');
@@ -70,7 +72,7 @@ describe('caller snapshot', () => {
     assert.notEqual((await snapshot()).fingerprint, second.fingerprint);
   });
 
-  test('hashes the raw symlink text and never follows its target', async (t) => {
+  test('hashes the raw symlink text and never follows its target', posixOnly, async (t) => {
     const { repo, root, snapshot } = await fixture(t);
     const link = join(repo, 'link');
     const target = join(root, 'outside');

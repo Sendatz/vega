@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { added, addedColumn, bangColumn, crlf, debt, debtLines, fixture, spec } from './cli-policy-legacy.test.fixture.js';
 
 test('a CRLF checkout of an LF blob forgives unchanged assertion sites only (core.autocrlf part 1b)', async (t) => {
-  const { set, check, git, read, snapshot, legacy } = await fixture(t);
+  const { set, check, checkOutCrlf, git, read, snapshot, legacy } = await fixture(t);
   void git;
   void set;
   git('config', 'core.autocrlf', 'true');
-  rmSync(read.path(spec));
-  git('checkout', '--', spec);
+  checkOutCrlf(spec);
   assert.equal(read.text(spec), crlf(debt));
   for (const { name, source, expected } of [
     {

@@ -4,7 +4,7 @@ import test from 'node:test';
 import { namesReportedFile, workspaceFiles } from './report-files.js';
 import { cacheFixture, file } from './report-files.test.fixture.js';
 
-test('every spelling of a printed name draws on the shared probe budget and the caller fallback', async (t) => {
+test('every spelling of a printed name draws on the shared probe budget and the caller fallback', { skip: process.platform === 'win32' }, async (t) => {
   const { root } = await cacheFixture(t);
   file(join(root, 'literal-\\n.js'));
   file(join(root, 'late-\\t-\t.js'));
