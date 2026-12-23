@@ -58,7 +58,10 @@ test('CI and release install only after approval and use the exact tested revisi
     for (const name of caller === 'ci' ? ['check', 'formal-models'] : ['build', 'smoke', 'publish']) {
       const block = job(caller, name);
       assert.match(block, /actions\/checkout@v7\n        with:\n          ref: \$\{\{ github\.sha \}\}\n(?:          fetch-depth: 0\n)?          persist-credentials: false\n/);
-      assert.ok(block.includes(`actions/setup-node@v7\n        with:\n          node-version: ${name === 'publish' ? 24 : 22}\n`));
+      const nodeGuard = caller === 'ci' && name === 'check'
+        ? "        if: matrix.os != 'macos-latest' || runner.os == 'macOS'\n"
+        : '';
+      assert.ok(block.includes(`actions/setup-node@v7\n${nodeGuard}        with:\n          node-version: ${name === 'publish' ? 24 : 22}\n`));
       if (name === 'smoke' || name === 'publish') {
         const needs = name === 'smoke' ? ['approval', 'build'] : ['approval', 'build', 'smoke'];
         assert.deepEqual(block.split('\n').slice(1, 3), [
@@ -69,11 +72,17 @@ test('CI and release install only after approval and use the exact tested revisi
       } else {
         assert.match(block, /node-version: 22\n          cache: npm/);
         assert.deepEqual(block.match(/npm ci.*$/gm), ['npm ci --ignore-scripts']);
-        assert.ok(block.includes(`npm ci --ignore-scripts\n      - run: npm run ${name === 'formal-models' ? 'build' : 'check'}\n`));
+        const expectedRun = caller === 'ci' && name === 'check'
+          ? "      - if: matrix.os != 'macos-latest' || runner.os == 'macOS'\n        run: npm ci --ignore-scripts\n      - if: matrix.os != 'macos-latest' || runner.os == 'macOS'\n        run: npm run check\n"
+          : `npm ci --ignore-scripts\n      - run: npm run ${name === 'formal-models' ? 'build' : 'check'}\n`;
+        assert.ok(block.includes(expectedRun));
       }
     }
   }
-  assert.match(job('ci', 'check'), /os: \[ubuntu-latest, macos-latest\]/);
+  const ciCheck = job('ci', 'check');
+  assert.match(ciCheck, /runs-on: \$\{\{ \(github\.event_name == 'push' \|\| contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:macos'\)\) && matrix\.os \|\| 'ubuntu-latest' \}\}/);
+  assert.match(ciCheck, /os: \[ubuntu-latest, macos-latest\]/);
+  assert.equal((ciCheck.match(/if: matrix\.os != 'macos-latest' \|\| runner\.os == 'macOS'/g) ?? []).length, 6);
   assert.match(job('release', 'build'), /actions\/upload-artifact@v7\n/);
 });
 

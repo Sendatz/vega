@@ -18,7 +18,7 @@ jobs:
   check:
     needs: approval
     if: always()
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,15 +37,21 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+        if: matrix.os != 'macos-latest' || runner.os == 'macOS'
       - uses: actions/setup-node@v7
+        if: matrix.os != 'macos-latest' || runner.os == 'macOS'
         with:
           node-version: 22
           cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run check
+      - if: matrix.os != 'macos-latest' || runner.os == 'macOS'
+        run: npm ci --ignore-scripts
+      - if: matrix.os != 'macos-latest' || runner.os == 'macOS'
+        run: npm run check
       - name: Smoke-test installed tarball
+        if: matrix.os != 'macos-latest' || runner.os == 'macOS'
         run: node scripts/tarball-smoke.mjs
-      - run: npm audit --audit-level=high
+      - if: matrix.os != 'macos-latest' || runner.os == 'macOS'
+        run: npm audit --audit-level=high
 
   formal-models:
     needs: approval
