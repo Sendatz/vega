@@ -62,6 +62,12 @@ export function cachedRealGitPath(): string {
   return cachedGitBinary;
 }
 
+export function shellScript(command: string, args: readonly string[]): string | undefined {
+  if (command === '/bin/sh' || command === 'sh') return args.length === 2 && args[0] === '-c' ? args[1] : undefined;
+  if (!/(?:^|[\\/])cmd(?:\.exe)?$/i.test(command) || args.at(-2) !== '/c') return undefined;
+  return args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1');
+}
+
 const cleanTemplateGitEnv: NodeJS.ProcessEnv = {
   PATH: process.env.PATH,
   GIT_CONFIG_NOSYSTEM: '1',

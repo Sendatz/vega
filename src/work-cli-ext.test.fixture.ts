@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 
 import { tmpdir } from 'node:os';
 
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
@@ -91,6 +91,10 @@ exit 1
 `, { mode: 0o755 });
   sharedWorkCliGhShim = shim;
   return shim;
+}
+
+export function withPath(env: NodeJS.ProcessEnv, bin: string): NodeJS.ProcessEnv {
+  return { ...env, PATH: `${bin}${delimiter}${env.PATH ?? ''}` };
 }
 
 export function makeFakeGhDir(root: string, behavior: 'merged' | 'open-after-merge', branch: string, headSha: string, trunkSha: string): string {
