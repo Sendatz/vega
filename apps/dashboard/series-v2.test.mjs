@@ -780,6 +780,21 @@ test("Prometheus keeps complete merge metrics when only CI runs hit the API cap"
   assert.doesNotMatch(body, /vega_ci_(success_rate_percent|completed|failed|pending|unknown)\{/);
 });
 
+test("GET /api/v2/evolution reports GitHub runs that hit the API cap", async (t) => {
+  const now = Date.now();
+  const truncatedWith = async (count) => {
+    const runRows = Array.from({ length: count }, (_, index) => {
+      const createdAt = new Date(now - (index + 1) * MIN).toISOString();
+      return { workflowName: "CI", headSha: "sha" + index, conclusion: "success", status: "completed", createdAt, updatedAt: createdAt };
+    });
+    const { base } = await fixture(t, { runRows, now });
+    const { normalization, pyramid } = await (await fetch(base + "/api/v2/evolution?days=7")).json();
+    return [normalization.githubRunsTruncated, pyramid.summary.productionBreakdown.githubRunsTruncated];
+  };
+  assert.deepEqual(await truncatedWith(1000), [true, true]);
+  assert.deepEqual(await truncatedWith(999), [false, false]);
+});
+
 test("Prometheus ignores truncation of the unrelated all-state PR backfill", async (t) => {
   const fixedNow = Date.now();
   const allRows = Array.from({ length: 1000 }, (_, index) => ({

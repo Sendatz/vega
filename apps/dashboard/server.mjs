@@ -297,9 +297,10 @@ export async function collector(cwd, env = process.env) {
   const holdsPath = join(repoRoot, "evidence", "holds.json");
   const holdDir = join(repoRoot, "evidence", "automation", "holds");
   const resolutionDir = join(repoRoot, "evidence", "automation", "resolutions");
+  const shallowPath = join(common, "shallow");
   const evidenceStamps = () => Promise.all([
     workPath, logPath, verdictsPath, executionsPath, interventionsPath, regressionsPath,
-    backtestsPath, structuralFixesPath, dispatchPath, holdsPath, holdDir, resolutionDir, headLogPath,
+    backtestsPath, structuralFixesPath, dispatchPath, holdsPath, holdDir, resolutionDir, headLogPath, shallowPath,
   ].map(evidenceStamp));
   const jsonNames = async (dir) => (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".json"));
   const readOrca = createOrcaReader({ checkout, repo, env });
@@ -317,17 +318,19 @@ export async function collector(cwd, env = process.env) {
   }
 
   const noGitHistory = parseGitHistory("", MAX_GIT_COMMITS);
-  let gitHistory = { headSha: "", ...noGitHistory };
+  let gitHistory = { key: "", ...noGitHistory };
   async function readGitCorrections() {
     const headSha = await command("git", ["rev-parse", "--verify", "--quiet", "HEAD"]).catch(() => "");
     if (!headSha) return noGitHistory;
-    if (gitHistory.headSha !== headSha) {
+    const grafts = (await readFile(shallowPath, "utf8").catch(() => "")).trim();
+    const key = headSha + "\n" + grafts;
+    if (gitHistory.key !== key) {
       const log = await command("git", [
         "log", "-z", "--format=%H%x00%ct%x00%s%x00%(trailers:only=true,unfold=true)",
         "--max-count=" + (MAX_GIT_COMMITS + 1), headSha, "--",
       ]).catch(() => "");
       if (!log) return noGitHistory;
-      gitHistory = { headSha, ...parseGitHistory(log, MAX_GIT_COMMITS) };
+      gitHistory = { key, ...parseGitHistory(log, MAX_GIT_COMMITS, { shallow: grafts.length > 0 }) };
     }
     return gitHistory;
   }
@@ -490,6 +493,7 @@ export async function collector(cwd, env = process.env) {
           backtests: backtests !== null,
           structuralFixes: structuralFixes !== null,
           githubRuns: Array.isArray(runs),
+          githubRunsTruncated: truncatedFeeds?.runs === true,
           gitHistory: gitCoverage.available,
         },
       },

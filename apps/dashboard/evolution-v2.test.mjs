@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { buildEvolution, parseGitHistory } from "./evolution-v2.mjs";
 import { collector, dashboard } from "./server.mjs";
 
@@ -68,8 +69,52 @@ test("each catch is attributed to the layer that stopped it", () => {
   assert.deepEqual(result.pyramid.summary, {
     totalPreMergeCatches: 11, mechanicalCatches: 6, reviewCatches: 2, designCatches: 3, shiftLeftPct: 81.8,
     reproVerifiedTasks: 1, failedGateRuns: 5, operationalAborts: 0, unclassifiedGateCatches: 0, productionLeaks: 3,
-    productionBreakdown: { recordedRegressions: 1, postMergeCiFailures: 2, regressionsAvailable: true, githubRunsAvailable: true },
+    productionBreakdown: {
+      recordedRegressions: 1, postMergeCiFailures: 2, regressionsAvailable: true, githubRunsAvailable: true, githubRunsTruncated: false,
+    },
   });
+});
+
+test("a structured scope split is a design catch whatever the reviewer wrote", () => {
+  const verdictWith = (decision) => counts(build({
+    records: [task("task-1", [{
+      ...event("verdict", "in-progress", "Please separate the API from the UI"), from: "checks-passed",
+      scopeDecision: { target: { taskId: "task-1" }, verifierId: "reviewer", decision, reason: "two concerns" },
+    }])],
+  }));
+  const split = verdictWith("split");
+  assert.deepEqual([split.design, split.review], [1, 0]);
+  const approved = verdictWith("approve");
+  assert.deepEqual([approved.design, approved.review], [0, 1]);
+});
+
+test("starting a repeat gate is not a failed gate run", () => {
+  const claim = { ...gate("repeat gate started"), from: "checks-passed" };
+  const summaryOf = (history) => {
+    const { summary } = build({ records: [task("task-1", history)] }).pyramid;
+    return [summary.failedGateRuns, summary.operationalAborts, summary.unclassifiedGateCatches, summary.totalPreMergeCatches];
+  };
+  assert.deepEqual(summaryOf([claim]), [0, 0, 0, 0]);
+  assert.deepEqual(summaryOf([claim, gate("tsc: 1 error", 2)]), [1, 0, 0, 1]);
+});
+
+test("a recorded base result counts for bug and change tasks", () => {
+  const { summary } = build({
+    records: [
+      task("bug", [event("repro", "base-result-recorded")]),
+      task("change", [event("repro", "created", "pass")]),
+      task("unrecorded", [event("repro", "created")]),
+    ],
+  }).pyramid;
+  assert.equal(summary.reproVerifiedTasks, 2);
+});
+
+test("truncated GitHub runs are flagged and make the result incomparable", () => {
+  const { normalization, pyramid } = build({ availability: { githubRunsTruncated: true } });
+  assert.deepEqual(
+    [normalization.githubRunsTruncated, normalization.comparable, pyramid.summary.productionBreakdown.githubRunsTruncated],
+    [true, false, true],
+  );
 });
 
 test("operational aborts and unexplained gate failures never become a defect layer", () => {
@@ -81,6 +126,9 @@ test("operational aborts and unexplained gate failures never become a defect lay
   assert.deepEqual(summaryOf("The worktree changed during the gate."), [0, 1, 1, 0]);
   assert.deepEqual(summaryOf("The worktree changed during the gate.; test:unit (execution not-run)"), [0, 1, 1, 0]);
   assert.deepEqual(summaryOf("The worktree changed during the gate.; test:unit (exit 1)"), [1, 1, 1, 0]);
+  const untrusted = "requires repository trust. Review the repository and run svega trust approve.";
+  assert.deepEqual(summaryOf("depcruise: .dependency-cruiser.cjs " + untrusted), [0, 1, 1, 0]);
+  assert.deepEqual(summaryOf("vue-tsc: vue-tsc " + untrusted + "; test:unit (exit 1)"), [1, 1, 1, 0]);
   assert.deepEqual(summaryOf("disk is full"), [0, 1, 0, 1]);
   assert.deepEqual(summaryOf("test:unit (execution not-run)"), [0, 1, 0, 0]);
   assert.deepEqual(summaryOf("policy: 1 blocking findings; test:unit (execution not-run)"), [1, 1, 0, 0]);
@@ -130,7 +178,7 @@ test("evidence that was never recorded is reported as missing instead of zero", 
   const runs = [{ conclusion: "failure", headSha: "x", createdAt: at(1) }];
   const partial = build({ runs, availability: { regressions: false } });
   assert.deepEqual(partial.pyramid.summary.productionBreakdown, {
-    recordedRegressions: null, postMergeCiFailures: 1, regressionsAvailable: false, githubRunsAvailable: true,
+    recordedRegressions: null, postMergeCiFailures: 1, regressionsAvailable: false, githubRunsAvailable: true, githubRunsTruncated: false,
   });
   assert.equal(layer(partial, "production").count, 1);
   assert.equal(partial.normalization.comparable, false);
@@ -215,10 +263,13 @@ test("a fix older than truncated git history is unverified unless its cause is k
   };
   assert.deepEqual(auditAt(2), [null, 0, 0, 1]);
   assert.deepEqual(auditAt(2, { recurs: true }), [false, 0, 1, 0]);
-  assert.deepEqual(auditAt(3), [true, 1, 0, 0]);
+  assert.deepEqual(auditAt(3), [null, 0, 0, 1]);
   assert.deepEqual(auditAt(4), [true, 1, 0, 0]);
   const complete = { available: true, truncated: false, scannedCommits: 9, oldestCommitAt: T0 + 3 * DAY };
   assert.deepEqual(auditAt(2, { gitCoverage: complete }), [true, 1, 0, 0]);
+  const shallow = { ...complete, truncated: true, shallow: true };
+  assert.deepEqual(auditAt(4, { gitCoverage: shallow }), [null, 0, 0, 1]);
+  assert.deepEqual(auditAt(4, { gitCoverage: shallow, recurs: true }), [false, 0, 1, 0]);
 });
 
 test("a fix is verified only when some feed could have reported a recurrence", () => {
@@ -256,6 +307,7 @@ test("malformed structural fixes and backtests are ignored", () => {
       backtest("no-time", 2, { recordedAt: undefined }),
       backtest("no-result", 2, { passed: undefined, causeId: "money.rounding", promoted: true }),
       backtest("blank-rule", 2, { ruleId: " " }),
+      backtest("string-promoted", 2, { promoted: "false", causeId: "money.rounding" }),
     ],
   });
   assert.deepEqual([structuralFixes.total, structuralFixes.verifiedHeld, structuralFixes.unverifiedCoverage], [1, 1, 0]);
@@ -348,12 +400,16 @@ test("git history yields only corrections with stable invariant trailers", () =>
     { sha: "b", committedAt, source: "git-revert", subject: 'Revert "feat: y"' },
     { sha: "c", committedAt, source: "git-fix", subject: "feat: z", invariant: "ui.focus" },
   ]);
-  assert.deepEqual(gitCoverage, { available: true, truncated: false, scannedCommits: 5, oldestCommitAt: committedAt });
+  assert.deepEqual(gitCoverage, {
+    available: true, truncated: false, shallow: false, scannedCommits: 5, oldestCommitAt: committedAt,
+  });
   const limited = parseGitHistory(log, 2);
   assert.deepEqual(limited.gitCorrections.map(({ sha }) => sha), ["a", "b"]);
   assert.deepEqual([limited.gitCoverage.truncated, limited.gitCoverage.scannedCommits], [true, 2]);
+  const { gitCoverage: grafted } = parseGitHistory(log, 5, { shallow: true });
+  assert.deepEqual([grafted.shallow, grafted.truncated, grafted.scannedCommits], [true, true, 5]);
   assert.deepEqual(parseGitHistory("", 5), {
-    gitCorrections: [], gitCoverage: { available: false, truncated: false, scannedCommits: 0, oldestCommitAt: null },
+    gitCorrections: [], gitCoverage: { available: false, truncated: false, shallow: false, scannedCommits: 0, oldestCommitAt: null },
   });
 });
 
@@ -371,7 +427,8 @@ test("normalization states the unit, window, denominator and sources", () => {
     schemaVersion: 1, unit: "prevention-event", windowDays: 10, denominatorTasks: 2, mergedTasks: 1,
     layers: ["design", "types", "static-rules", "runtime-checks", "formal-models", "review", "production"],
     sources: { ...all, backtests: false },
-    gitCoverage: { available: true, truncated: true, oldestCommitAt: T0 }, comparable: true,
+    gitCoverage: { available: true, truncated: true, shallow: false, oldestCommitAt: T0 },
+    githubRunsTruncated: false, comparable: true,
   });
 });
 
@@ -383,7 +440,7 @@ async function serve(t, collect) {
   return "http://127.0.0.1:" + server.address().port + "/api/v2/evolution?days=7";
 }
 
-async function repository(t) {
+async function repository(t, cloneArgs) {
   const temporary = await mkdtemp(join(tmpdir(), "vega-evolution-"));
   t.after(() => rm(temporary, { recursive: true, force: true }));
   const cwd = join(temporary, "repo");
@@ -392,13 +449,13 @@ async function repository(t) {
   const git = (args, input) => execFileSync("git", [
     "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args,
   ], { cwd, input });
-  git(["init", "--quiet"]);
+  git(cloneArgs ? ["clone", "--quiet", ...cloneArgs, "."] : ["init", "--quiet"]);
   const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]).toString().trim();
   const key = createHash("sha256").update(resolve(common)).digest("hex").slice(0, 12);
   const evidence = join(cache, "repos", key, "evidence");
   await mkdir(evidence, { recursive: true });
   const collect = await collector(cwd, { ...process.env, SVEGA_CACHE_DIR: cache, VEGA_OFFLINE: "1", VEGA_TRANSLATE: "0" });
-  return { evidence, git, collect };
+  return { cwd, evidence, git, collect };
 }
 
 function importCommits(git, count, start, messageOf) {
@@ -455,7 +512,9 @@ test("GET /api/v2/evolution finds a recurrence more than 200 commits ago", async
   const body = await (await fetch(await serve(t, collect))).json();
   assert.equal(body.recurring.reduce((sum, { sources }) => sum + sources.gitCorrections, 0), 210);
   assert.equal(body.structuralFixes.items[0].held, false);
-  assert.deepEqual(body.normalization.gitCoverage, { available: true, truncated: false, oldestCommitAt: start * 1000 });
+  assert.deepEqual(body.normalization.gitCoverage, {
+    available: true, truncated: false, shallow: false, oldestCommitAt: start * 1000,
+  });
 });
 
 test("GET /api/v2/evolution reports git history beyond its scan limit as truncated", async (t) => {
@@ -464,11 +523,39 @@ test("GET /api/v2/evolution reports git history beyond its scan limit as truncat
   importCommits(git, 5001, start, (index) => "feat: step " + index + (index ? "" : "\n\nInvariant: money.rounding"));
   const fixAt = (id, seconds) => fix(id, "money.rounding", 0, { recordedAt: new Date(seconds * 1000).toISOString() });
   await writeFile(join(evidence, "structural-fixes.json"), JSON.stringify({
-    version: 1, items: [fixAt("before", start - 60), fixAt("covered", start + 1)],
+    version: 1, items: [fixAt("before", start - 60), fixAt("boundary", start + 1), fixAt("covered", start + 2)],
   }));
   const body = await (await fetch(await serve(t, collect))).json();
-  assert.deepEqual(body.normalization.gitCoverage, { available: true, truncated: true, oldestCommitAt: (start + 1) * 1000 });
-  assert.deepEqual(body.structuralFixes.items.map(({ id, held }) => [id, held]), [["covered", true], ["before", null]]);
+  assert.deepEqual(body.normalization.gitCoverage, {
+    available: true, truncated: true, shallow: false, oldestCommitAt: (start + 1) * 1000,
+  });
+  assert.deepEqual(body.structuralFixes.items.map(({ id, held }) => [id, held]), [["covered", true], ["boundary", null], ["before", null]]);
+});
+
+test("GET /api/v2/evolution never verifies a fix from a shallow clone and refreshes once it is deepened", async (t) => {
+  const origin = await repository(t);
+  const start = Math.floor(Date.now() / 1000) - 3600;
+  importCommits(origin.git, 3, start, (index) => "feat: step " + index + (index === 1 ? "\n\nInvariant: money.rounding" : ""));
+  const { evidence, git, collect } = await repository(t, ["--depth", "1", pathToFileURL(origin.cwd).href]);
+  await writeFile(join(evidence, "structural-fixes.json"), JSON.stringify({
+    version: 1, items: [fix("f", "money.rounding", 0, { recordedAt: new Date(start * 1000).toISOString() })],
+  }));
+  const url = await serve(t, collect);
+  const read = async () => {
+    const { normalization, structuralFixes } = await (await fetch(url)).json();
+    return [normalization.gitCoverage, structuralFixes.items[0].held, structuralFixes.unverifiedCoverage];
+  };
+  assert.deepEqual(await read(), [
+    { available: true, truncated: true, shallow: true, oldestCommitAt: (start + 2) * 1000 }, null, 1,
+  ]);
+  const head = git(["rev-parse", "HEAD"]).toString();
+  const stamp = await collect.liveStamp();
+  git(["fetch", "--quiet", "--unshallow"]);
+  assert.equal(git(["rev-parse", "HEAD"]).toString(), head);
+  assert.notEqual(await collect.liveStamp(), stamp);
+  assert.deepEqual(await read(), [
+    { available: true, truncated: false, shallow: false, oldestCommitAt: start * 1000 }, false, 0,
+  ]);
 });
 
 test("GET /api/v2/evolution answers a collector without evolution data and supports ETag revalidation", async (t) => {

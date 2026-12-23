@@ -18,7 +18,8 @@ const trailerLine = /^(Invariant|Feature|Repro):[ \t]*(.*?)[ \t]*$/i;
 const subjectPr = /\(#(\d+)\)\s*$/;
 const scopeSplit = /\bscope[- ]split\b|--scope-decision\s+split/i;
 const notRun = /\(execution not-run\)/i;
-const worktreeChanged = /^The worktree changed during the gate\.?$/i;
+const operationalClause = /^The worktree changed during the gate\.?$|\brequires repository trust\b/i;
+const gateClaim = /^repeat gate started\.?$/i;
 const gatePatterns = {
   types: /^(?:tsc|typecheck|vue-tsc|pyright|mypy|sorbet):|\bTS\d{3,5}\b/i,
   "static-rules": /^(?:policy|depcruise|dependency-cruiser|pattern|suppression|custom|eslint|lint|guard|audit-architecture|js-syntax|biome|oxlint|ruff|clippy|golangci-lint|rubocop|tflint|dart-analyze|flutter-analyze):/i,
@@ -41,10 +42,16 @@ const isStructuralFix = (fix) =>
   isText(fix?.id) && isStableId(fix.causeId) && PRE_MERGE.includes(fix.layer) && isTime(fix.recordedAt);
 const isBacktest = (row) =>
   isText(row?.ruleId) && isTime(row.recordedAt) && typeof row.passed === "boolean" &&
+  typeof row.promoted === "boolean" &&
   BACKTEST_COUNTS.every((field) => isCount(row[field]));
 const sentBack = (event) => event.to === "in-progress" || event.to === "stopped";
+const isScopeSplit = (event) => sentBack(event) && (event.scopeDecision?.decision === "split" ||
+  [event.note, event.noteOriginal].some((note) => scopeSplit.test(note ?? "")));
+const isGateClaim = (event) => event.cause === "gate" && gateClaim.test(String(event.note ?? "").trim());
+const isBaseResult = (event) => event.cause === "repro" &&
+  (event.to === "base-result-recorded" || (event.to === "created" && event.note === "pass"));
 
-export function parseGitHistory(log, maxCommits) {
+export function parseGitHistory(log, maxCommits, { shallow = false } = {}) {
   const fields = log.split("\0");
   const commits = [];
   for (let index = 0; index + 3 < fields.length; index += 4) {
@@ -56,7 +63,8 @@ export function parseGitHistory(log, maxCommits) {
     gitCorrections: correctionsIn(scanned),
     gitCoverage: {
       available: scanned.length > 0,
-      truncated: commits.length > maxCommits,
+      truncated: Boolean(shallow) || commits.length > maxCommits,
+      shallow: Boolean(shallow),
       scannedCommits: scanned.length,
       oldestCommitAt: scanned.at(-1)?.committedAt ?? null,
     },
@@ -83,7 +91,7 @@ function correctionsIn(commits) {
 
 function readGate(note) {
   const clauses = String(note ?? "").split(/;\s*/).map((clause) => clause.trim()).filter(Boolean);
-  const checks = clauses.filter((clause) => !worktreeChanged.test(clause));
+  const checks = clauses.filter((clause) => !operationalClause.test(clause));
   const executed = checks.filter((clause) => !notRun.test(clause));
   const layers = MECHANICAL.filter((layer) => executed.some((clause) => gatePatterns[layer].test(clause)));
   return { layers, operational: checks.length < clauses.length, unclassified: !layers.length && executed.length > 0 };
@@ -100,10 +108,10 @@ function preMergeCatches(records, within) {
     if (item.stop?.reason === "cannot-reproduce" && within(stoppedAt)) catchDesign(stoppedAt);
     for (const event of item.history ?? []) {
       const at = Date.parse(event.at);
-      if (!within(at)) continue;
-      const split = sentBack(event) && [event.note, event.noteOriginal].some((note) => scopeSplit.test(note ?? ""));
+      if (!within(at) || isGateClaim(event)) continue;
+      const split = isScopeSplit(event);
       if (split || (event.cause === "repro" && event.to === "stopped")) catchDesign(at);
-      if (event.cause === "repro" && event.to === "base-result-recorded") reproVerified.add(item.id);
+      if (isBaseResult(event)) reproVerified.add(item.id);
       if (event.cause === "verdict" && sentBack(event) && !split) catches.push({ layer: "review", taskId: item.id, at });
       if (event.cause !== "gate" || !sentBack(event)) continue;
       const gate = readGate(event.note);
@@ -168,6 +176,7 @@ function buildPyramid({ records, regressions, runs, availability, within }) {
         postMergeCiFailures: failed?.length ?? null,
         regressionsAvailable: recorded !== null,
         githubRunsAvailable: failed !== null,
+        githubRunsTruncated: Boolean(availability.githubRunsTruncated),
       },
     },
   };
@@ -219,7 +228,7 @@ function recurringCauses({ occurrences, backtests, structuralFixes, within }) {
       regressions: count("regressions"), interventions: count("interventions"), gitCorrections: count("gitCorrections"),
     };
     const tested = backtests.filter(({ causeId }) => causeId === id);
-    const promotedRuleIds = distinct(tested.filter(({ promoted }) => promoted).map(({ ruleId }) => ruleId));
+    const promotedRuleIds = distinct(tested.filter(({ promoted }) => promoted === true).map(({ ruleId }) => ruleId));
     const fixedLayers = distinct(structuralFixes.filter(({ causeId }) => causeId === id).map(({ layer }) => layer));
     const promoted = promotedRuleIds.length > 0 || fixedLayers.includes("static-rules");
     const tagged = own.some((entry) => entry.tagged);
@@ -248,7 +257,7 @@ function recurringCauses({ occurrences, backtests, structuralFixes, within }) {
 
 function backtestSummary({ backtests, available, within }) {
   const own = available ? backtests.filter((row) => within(Date.parse(row.recordedAt))) : [];
-  const promotedRules = (rows) => new Set(rows.filter(({ promoted }) => promoted).map(({ ruleId }) => ruleId)).size;
+  const promotedRules = (rows) => new Set(rows.filter(({ promoted }) => promoted === true).map(({ ruleId }) => ruleId)).size;
   const [truePositives, trueNegatives, falsePositives, falseNegatives, totalSamples] =
     BACKTEST_COUNTS.map((field) => total(own, field));
   return {
@@ -275,7 +284,7 @@ function recurrenceCoverage(availability, gitCoverage) {
   const anySource = Object.values(recurrenceSources).some(Boolean);
   const gitStart = recurrenceSources.gitHistory && gitCoverage?.truncated && Number.isFinite(gitCoverage.oldestCommitAt)
     ? gitCoverage.oldestCommitAt : -Infinity;
-  return { recurrenceSources, covers: (fixedAt) => anySource && fixedAt >= gitStart };
+  return { recurrenceSources, covers: (fixedAt) => anySource && !gitCoverage?.shallow && fixedAt > gitStart };
 }
 
 function structuralFixSummary({ structuralFixes, occurrences, availability, gitCoverage, within }) {
@@ -325,9 +334,13 @@ function normalizationOf({ records, availability, gitCoverage, from, to, within 
     gitCoverage: {
       available: Boolean(availability.gitHistory),
       truncated: Boolean(gitCoverage?.truncated),
+      shallow: Boolean(gitCoverage?.shallow),
       oldestCommitAt: gitCoverage?.oldestCommitAt ?? null,
     },
-    comparable: Boolean(availability.tasks && availability.reviews && availability.regressions),
+    githubRunsTruncated: Boolean(availability.githubRunsTruncated),
+    comparable: Boolean(
+      availability.tasks && availability.reviews && availability.regressions && !availability.githubRunsTruncated,
+    ),
   };
 }
 
