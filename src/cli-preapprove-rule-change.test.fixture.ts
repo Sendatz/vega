@@ -45,7 +45,7 @@ export function readPending(path: string): { version: number; approvals: Array<R
 
 export function offlineEnv(fx: RepoFixture): NodeJS.ProcessEnv {
   const env = envWithoutGh(fx.env, fx.root);
-  return { ...env, PATH: `${join(fx.root, 'no-gh-bin')}${delimiter}${dirname(process.execPath)}` };
+  return { ...env, PATH: `${env.PATH}${delimiter}${dirname(process.execPath)}` };
 }
 
 export const keepTest = "import test from 'node:test'; import assert from 'node:assert/strict'; import { value } from './app.mjs'; "
