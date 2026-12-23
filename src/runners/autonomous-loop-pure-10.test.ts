@@ -20,6 +20,7 @@ test('reports required mission procedures missing when their files are unavailab
   const outside = join(cacheRoot, 'outside.md');
   await mkdir(packDir, { recursive: true });
   await writeFile(outside, 'Content outside both procedure roots.\n');
+  await execGit(repoRoot, ['config', 'core.symlinks', 'true']);
   await symlink(outside, join(repoRoot, 'BUILD.md'));
   await symlink('..', join(packDir, 'redirect'));
   await execGit(repoRoot, ['add', 'BUILD.md']);

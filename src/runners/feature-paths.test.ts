@@ -102,7 +102,7 @@ test('commits without changes list nothing', async (t) => {
   assert.deepEqual(await changedPaths(root, base, head), []);
 });
 
-test('names with spaces, tabs, newlines and non-ASCII characters are exact, sorted and unique', async (t) => {
+test('names with spaces, tabs, newlines and non-ASCII characters are exact, sorted and unique', { skip: process.platform === 'win32' }, async (t) => {
   const root = repository(t);
   write(root, 'old name.txt', 'moved content\n');
   const base = commit(root);

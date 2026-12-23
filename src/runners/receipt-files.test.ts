@@ -201,8 +201,8 @@ for (const { name, leaf, prior, write } of writes) {
       replacement = path;
       return true;
     }, async () => {
-      await writeFile(`${replacement}.next`, 'not ours');
-      await rename(`${replacement}.next`, replacement);
+      await rename(replacement, `${replacement}.moved`);
+      await writeFile(replacement, 'not ours');
     });
 
     await assert.rejects(write(store, 'new'), /Cache file was replaced/);

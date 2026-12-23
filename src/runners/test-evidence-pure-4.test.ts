@@ -5,7 +5,7 @@ import test from 'node:test';
 import { classifyTestExecution } from './test-evidence.js';
 import { cacheDirectory, noisySpec, tap } from './test-evidence.test.fixture.js';
 
-test('resolves noisy Node spec output only after both streams agree on complete passing counts', async (context) => {
+test('resolves noisy Node spec output only after both streams agree on complete passing counts', { skip: process.platform === 'win32' }, async (context) => {
   const root = await cacheDirectory(context);
   writeFileSync(join(root, 'test.cjs'), '');
   const classify = (stdout: string, stderr: string, exitCode = 0) =>

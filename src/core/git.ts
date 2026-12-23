@@ -3871,7 +3871,7 @@ interface PendingCommitIndexFile {
   readonly oidBuf: Buffer;
 }
 
-function readWindowsTrackedModes(worktreeRoot: string): ReadonlyMap<string, number> | undefined {
+export function readWindowsTrackedModes(worktreeRoot: string): ReadonlyMap<string, number> | undefined {
   if (process.platform !== 'win32') return new Map();
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   const raw = dirs && readOptionalIndexSync(join(dirs.gitDir, 'index'));

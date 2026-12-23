@@ -33,7 +33,7 @@ function discoverNodeTests(root: string): string[] {
 }
 
 const inProcessTsJsExecutor: GenericCommandExecutor = async (command, args, options) => {
-  if (!command.includes('/')) {
+  if (!command.includes('/') && !command.includes('\\')) {
     const found = (options.env.PATH ?? '').split(delimiter).some((dir) =>
       dir !== '' && statSync(join(dir, command), { throwIfNoEntry: false })?.isFile() === true);
     if (!found) {

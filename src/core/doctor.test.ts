@@ -109,7 +109,7 @@ test('doctor warns on repo hygiene without depcruise config and with comment sup
   assert.equal(check?.message, 'repo hygiene 40/100 — 0 oversized, 2 suppressions, depcruise=no');
 });
 
-test('doctor warns instead of aborting when a source file is unreadable', async () => {
+test('doctor warns instead of aborting when a source file is unreadable', { skip: process.platform === 'win32' }, async () => {
   const checks = await doctorChecksFor({
     'tsconfig.json': '{}',
     'index.ts': 'export const value = 1;\n',

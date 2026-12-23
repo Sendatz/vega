@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict';
-
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
-
 import { join } from 'node:path';
-
-import { test } from 'node:test';
-
-import { fixture } from './capability-contract.test.fixture.js';
+import test from 'node:test';
+import { fixture, quote } from './capability-contract.test.fixture.js';
 
 test('a custom test mode checks its env file before spawn and supports isolation and scrubbing', async (t) => {
   const { root, repo, cache, git, run } = fixture(t);
@@ -38,7 +34,7 @@ test('a custom test mode checks its env file before spawn and supports isolation
   git('add', '.');
   git('commit', '-qm', 'Configure test mode');
   const preview = await run([...args, '--isolated', '--dry-run'], 0, { env });
-  assert.ok(preview.includes(`${probe}" isolated '${file}'`));
+  assert.ok(preview.includes(`.cjs" isolated ${quote(file)}`));
   assert.match(preview, /Scrub.*FIXTURE_TOKEN/i);
   assert.doesNotMatch(preview, /secret-value/);
   assert.equal(existsSync(marker), false);

@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 
 import { withCandidate, type Candidate } from './candidate.js';
 
-import { commit, diverge, enterCandidateGitEnv, fixture, git, leaveCandidateGitEnv, leftovers, rejectsWithoutUse, snapshot } from './candidate.test.fixture.js';
+import { commit, diverge, enterCandidateGitEnv, fixture, git, hooksConfig, leaveCandidateGitEnv, leftovers, rejectsWithoutUse, snapshot } from './candidate.test.fixture.js';
 
 before(() => enterCandidateGitEnv());
 
@@ -79,7 +79,7 @@ test('keeps global hooks away from Git run by the callback', async (t) => {
   await mkdir(hooks);
   await writeFile(join(hooks, 'reference-transaction'), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
   const globalConfig = join(root, 'gitconfig');
-  await writeFile(globalConfig, `[core]\n\thooksPath = ${hooks}\n`);
+  await writeFile(globalConfig, hooksConfig(hooks));
   const sourceConfig = await readFile(join(repo, '.git', 'config'), 'utf8');
   const saved = process.env['GIT_CONFIG_GLOBAL'];
   process.env['GIT_CONFIG_GLOBAL'] = globalConfig;
@@ -93,5 +93,5 @@ test('keeps global hooks away from Git run by the callback', async (t) => {
     else process.env['GIT_CONFIG_GLOBAL'] = saved;
   }
   assert.equal(await readFile(join(repo, '.git', 'config'), 'utf8'), sourceConfig);
-  assert.equal(await readFile(globalConfig, 'utf8'), `[core]\n\thooksPath = ${hooks}\n`);
+  assert.equal(await readFile(globalConfig, 'utf8'), hooksConfig(hooks));
 });

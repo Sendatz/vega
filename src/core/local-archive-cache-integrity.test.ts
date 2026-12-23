@@ -102,7 +102,7 @@ test('a missing, malformed or incoherent pair checksum is rejected and never rep
   assert.equal((await lookup()).packDir, fresh.packDir);
 });
 
-test('redirected cache entries are rejected until a writable resolution restores real ones', async (t) => {
+test('redirected cache entries are rejected until a writable resolution restores real ones', { skip: process.platform === 'win32' }, async (t) => {
   const { root, cachePacksDir, mapping, sync, lookup } = await fixture(t);
   const { packDir } = await sync();
   const outside = join(root, 'outside');

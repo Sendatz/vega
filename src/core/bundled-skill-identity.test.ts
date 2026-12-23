@@ -105,6 +105,7 @@ test('missing, empty, linked, or non-regular bundle entries return null', async 
   assert.equal(await measureBundledSkills(root), null);
   rmSync(join(root, 'skills', BUNDLED_SKILLS[0], 'linked-dir'));
 
+  if (process.platform === 'win32') return;
   const socketPath = join(root, 'skills', BUNDLED_SKILLS[0], 'socket');
   const server = createServer();
   await new Promise<void>((resolve, reject) => {

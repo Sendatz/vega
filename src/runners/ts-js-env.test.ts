@@ -102,11 +102,12 @@ test('Windows package manager lookup accepts case-insensitive supplied environme
   mkdirSync(root, { recursive: true });
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(root, 'package.json'), '{"type":"module","scripts":{"test":"pass"}}\n');
-  writeFileSync(join(bin, 'pnpm.cmd'), 'Windows package manager fixture\n');
-  writeFileSync(join(bin, 'pnpm.exe'), 'Windows package manager fixture\n');
-  const commandShell = join(directory, 'command-shell');
-  writeFileSync(commandShell, '#!/bin/sh\nprintf "windows-launcher-selected\\n%s\\n" "$SVEGA_PACKAGE_MANAGER_ARG_0"\n');
-  chmodSync(commandShell, 0o755);
+  writeFileSync(join(bin, 'pnpm.cmd'), '@echo windows-launcher-selected\r\n@echo %~f0\r\n');
+  writeFileSync(join(bin, 'pnpm.exe'), 'x');
+  const fakeShell = join(directory, 'command-shell');
+  const commandShell = process.env.ComSpec ?? fakeShell;
+  writeFileSync(fakeShell, '#!/bin/sh\nprintf "windows-launcher-selected\\n%s\\n" "$SVEGA_PACKAGE_MANAGER_ARG_0"\n');
+  chmodSync(fakeShell, 0o755);
   const environment = Object.freeze({
     pAtH: bin,
     pAtHeXt: '.CMD',
@@ -121,12 +122,12 @@ test('Windows package manager lookup accepts case-insensitive supplied environme
 
     const [runnerPath, root, workCache, bin, commandShell, directory, missingBin, missingCommandShell] = process.argv.slice(1);
     if ([runnerPath, root, workCache, bin, commandShell, directory, missingBin, missingCommandShell].some((value) => value === undefined)) {
-      throw new Error('Missing Windows lookup fixture arguments.');
+      throw new Error('Missing arguments.');
     }
     const hostPlatform = process.platform;
     let observerFailure;
     const observer = setInterval(() => {
-      if (process.platform !== hostPlatform) observerFailure = new Error('The host platform changed during the isolated import.');
+      if (process.platform !== hostPlatform) observerFailure = new Error('Host platform changed.');
     }, 0);
     try {
       const context = vm.createContext({
@@ -161,7 +162,7 @@ test('Windows package manager lookup accepts case-insensitive supplied environme
       await runner.link(linker);
       await runner.evaluate();
       const runTsJsTest = runner.namespace.runTsJsTest;
-      if (typeof runTsJsTest !== 'function') throw new Error('Runner export was not loaded.');
+      if (typeof runTsJsTest !== 'function') throw new Error('No runner.');
       const options = { worktreeRoot: root, cacheRoot: workCache, mode: 'unit', packageManager: 'pnpm' };
       const result = await runTsJsTest(options, Object.freeze({ pAtH: bin, pAtHeXt: '.CMD', COMSPEC: commandShell }));
       assert.equal(result.status, 'pass', result.tool + ' ' + result.command + '\\n' + result.stderr);

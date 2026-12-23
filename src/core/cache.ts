@@ -18,12 +18,12 @@ export async function ensureDir(path: string): Promise<void> {
   mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
-export async function prospectivePath(path: string): Promise<string> {
+export async function prospectivePath(path: string, canonicalize: (path: string) => string = realpathSync): Promise<string> {
   const target = resolve(path);
   let cur = target;
   for (;;) {
     try {
-      const resolved = realpathSync(cur);
+      const resolved = canonicalize(cur);
       if (cur === target) return resolved;
       return resolve(resolved, relative(cur, target));
     } catch (err) {
@@ -38,7 +38,7 @@ export async function prospectivePath(path: string): Promise<string> {
     return await realpath(path);
   } catch (error) {
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    return resolve(await prospectivePath(dirname(path)), relative(dirname(path), path));
+    return resolve(await prospectivePath(dirname(path), canonicalize), relative(dirname(path), path));
   }
 }
 

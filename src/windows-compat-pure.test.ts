@@ -8,16 +8,19 @@ import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { inspectHarnessStatuses, installHarnesses } from './adapters/harness-installer.js';
 import { evaluateHookEvent } from './adapters/hook-bridge.js';
-import { sameFilesystemPath } from './adapters/orchestrators.js';
+import { detectOrchestrators, sameFilesystemPath } from './adapters/orchestrators.js';
 import { generateScheduleArtifact } from './adapters/schedules.js';
 import { shellInvocation } from './cli-main.js';
+import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
 import { resolveShellCommandLaunch } from './core/agent-router.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { acquireLock, releaseLock } from './core/lock.js';
-import { resolvePackSource } from './core/pack-sources.js';
+import { resolvePackSource, resolvePackSourceReadOnly } from './core/pack-sources.js';
 import { pathApiFor } from './core/path-flavor.js';
 import { matchesProtectedPath, mergePolicyPacks, resolvePackPath } from './core/policy-pack.js';
 import { approveRepoTrust, computeConfigHash, evaluateRepoTrust } from './core/trust.js';
 import { settledExit } from './runners/feature-step.js';
+import { quoteShellArgument } from './runners/generic.js';
 import { readBlob } from './runners/receipt-files.js';
 import { matchesSpecLocation } from './runners/spec-location.js';
 import { canonicalPath } from './runners/verify.js';
@@ -189,6 +192,9 @@ test('explicit POSIX and Windows paths keep their own path rules on every host',
   assert.equal(pathApiFor('C:/repo').normalize('C:/repo/a'), 'C:\\repo\\a');
   assert.equal(pathApiFor('\\\\host\\share').join('\\\\host\\share\\', 'a'), '\\\\host\\share\\a');
   assert.equal(resolvePackPath('D:\\packs\\one/STYLE.md', '/packs/one'), 'D:\\packs\\one\\STYLE.md');
+  assert.equal(resolvePackPath('docs/STYLE.md', 'D:\\packs\\one'), 'D:\\packs\\one\\docs\\STYLE.md');
+  assert.equal(resolvePackPath('${packDir}/STYLE.md', 'D:\\packs\\one'), 'D:\\packs\\one\\STYLE.md');
+  assert.equal(resolvePackPath('/shared/STYLE.md', '/packs/one'), '/shared/STYLE.md');
   const configHash = computeConfigHash('config');
   for (const [given, key] of [['/projects/example/.', '/projects/example'], ['D:/projects/example/.', 'D:\\projects\\example']] as const) {
     const store = approveRepoTrust({ version: 1, repos: {}, trustedSources: [] }, given, configHash);
@@ -253,4 +259,32 @@ test('Windows hook commands are double quoted and OpenCode starts the script thr
   assert.match(script.plugin, /spawnSync\("C:\\\\Program Files\\\\svega\\\\bin\\\\svega", \['hook', 'claude'\]/);
   assert.doesNotMatch((await install('C:\\svega\\svega.exe')).plugin, /spawnProcess/);
   assert.equal((await install('/opt/alt tools/svega')).command, "'/opt/alt tools/svega' hook claude");
+});
+
+test('test file arguments are quoted for the shell that runs them', () => {
+  assert.equal(quoteShellArgument('C:\\a b\\it\'s.test.js', 'win32'), '"C:\\a b\\it\'s.test.js"');
+  assert.equal(quoteShellArgument('C:\\100%\\a"b\\', 'win32'), '"C:\\100"^%"\\a""b\\\\"');
+  assert.equal(quoteShellArgument("it's", 'linux'), "'it'\\''s'");
+});
+
+test('orchestrators are found through the Windows spelling of the search path', async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'svega-windows-path-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'orca.EXE'), '', { mode: 0o755 });
+  const find = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => detectOrchestrators({ env, platform, homeDir: directory }).find(({ kind }) => kind === 'orca');
+  assert.deepEqual(find({ Path: directory }, 'win32'), { kind: 'orca', available: true, path: join(directory, 'orca.EXE') });
+  assert.deepEqual(find({ PATH: '', Path: directory }, 'win32'), { kind: 'orca', available: false });
+  assert.deepEqual(find({ Path: directory }, 'linux'), { kind: 'orca', available: false });
+});
+
+test('a Windows symlink placeholder pack resolves only inside the worktree', async (t) => {
+  const repo = join(await realpath(await mkdtemp(join(tmpdir(), 'svega-windows-link-'))), 'repo');
+  const { platform } = process;
+  t.after(() => { Object.defineProperty(process, 'platform', { value: platform }); return rm(dirname(repo), { recursive: true, force: true }); });
+  initCommittedGitRepo(repo, { 'pack/svega-pack.json': '{"version":1,"id":"p","name":"P","scope":"team"}', inside: 'pack', escaping: '../outside', '../outside/svega-pack.json': '{}' });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  for (const link of ['inside', 'escaping']) assert.equal(tryExecGitSyncInProcess(repo, ['update-index', '--add', '--cacheinfo', `120000,${'1'.repeat(40)},${link}`]), '');
+  const resolvePack = (link: string) => resolvePackSourceReadOnly({ id: 'p', source: `./${link}`, addedAt: '2026-01-01T00:00:00.000Z' }, { cachePacksDir: join(repo, '../cache'), worktreeRoot: repo });
+  assert.equal((await resolvePack('inside')).packDir, join(repo, 'pack'));
+  await assert.rejects(resolvePack('escaping'), /stay inside the worktree/);
 });

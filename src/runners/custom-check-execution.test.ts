@@ -17,7 +17,7 @@ const inProcessCustomCheckExecutor: GenericCommandExecutor = async (_command, ar
   if (!statSync(options.cwd).isDirectory()) {
     throw Object.assign(new Error('spawn /bin/sh ENOTDIR'), { code: 'ENOTDIR' });
   }
-  const script = args[1] ?? '';
+  const script = (args.at(-2) === '/c' ? args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1') ?? '' : args[1]) ?? '';
   if (script === 'exit 0') return { exitCode: 0, stdout: '', stderr: '' };
   if (script === 'printf "ready"') return { exitCode: 0, stdout: 'ready', stderr: '' };
   if (script === 'printf "Tests: 1 passed, 1 total"') return { exitCode: 0, stdout: 'Tests: 1 passed, 1 total', stderr: '' };
