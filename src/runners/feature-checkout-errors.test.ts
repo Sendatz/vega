@@ -75,7 +75,7 @@ test('a failed caller recheck keeps an undefined result and still inspects the c
   assert.deepEqual(await readdir(input.runDir), []);
 });
 
-test('cleanup failure retains an undefined result and records the removal failure', async (t) => {
+test('cleanup failure retains an undefined result and records the removal failure', { skip: process.platform === 'win32' }, async (t) => {
   const input = await fixture(t);
   const result = await runCheckout(input, async () => {
     await rename(input.runDir, input.runDir + '.moved');

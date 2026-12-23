@@ -53,6 +53,16 @@ function commitAll(repo: string): string {
   return sha;
 }
 
+function commitObjects(repo: string, sources: Readonly<Record<string, string>>, executable?: string): string {
+  const run = (...args: string[]) => assert.notEqual(tryExecGitSyncInProcess(repo, args, isolatedGitEnv), undefined);
+  for (const [path, body] of Object.entries(sources)) {
+    const oid = writeLooseObject(repo, Buffer.from(`blob ${Buffer.byteLength(body)}\0${body}`));
+    run('update-index', '--add', '--cacheinfo', path === executable ? '100755' : '100644', oid, path);
+  }
+  run('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'c');
+  return readFileSync(join(repo, '.git', 'refs', 'heads', 'main'), 'utf8').trim();
+}
+
 async function blobsOf(repo: string, commit: string): Promise<{ path: string; object: string }[]> {
   return [...await withAmbientEnv(isolatedGitEnv, () => listArchitectureBlobs(repo, commit))]
     .sort((a, b) => (a.path < b.path ? -1 : 1));
@@ -76,8 +86,9 @@ test('lists committed source blobs with nested, tab and LF paths intact', async 
     'src/with\nfeed.mjs': 'feed\n',
     'src/with space "quoted" é.cts': 'quoted\n',
   };
-  for (const [path, body] of Object.entries(sources)) await write(repo, path, body);
-  const commit = commitAll(repo);
+  const windows = process.platform === 'win32';
+  if (!windows) for (const [path, body] of Object.entries(sources)) await write(repo, path, body);
+  const commit = windows ? commitObjects(repo, sources) : commitAll(repo);
 
   assert.deepEqual(await blobsOf(repo, commit), expected(sources));
 });
@@ -87,6 +98,7 @@ test('keeps regular and executable files and drops symlinks, gitlinks and non-so
   await write(repo, 'plain.ts', 'plain\n');
   await write(repo, 'run.js', 'run\n');
   await chmod(join(repo, 'run.js'), 0o755);
+  if (process.platform === 'win32') commitObjects(repo, { 'run.js': 'run\n' }, 'run.js');
   await write(repo, 'README.md', 'docs\n');
   await write(repo, 'data.json', '{}\n');
   await symlink('plain.ts', join(repo, 'link.ts'));

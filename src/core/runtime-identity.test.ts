@@ -211,7 +211,7 @@ test('rejects symlink escapes for entries, dist, internal modules, and manifest'
   }
 });
 
-test('returns unavailable for unreadable manifest and preserves missing entry as invalid', async () => {
+test('returns unavailable for unreadable manifest and preserves missing entry as invalid', { skip: process.platform === 'win32' }, async () => {
   const root = await fixture();
   try {
     await installManifest(root);

@@ -39,7 +39,9 @@ test('prepareFeatureWorkspace creates empty private directories and routes each 
   assert.equal(dirname(result.featureDir), runDir);
   assert.equal(new Set(dirs).size, 4);
   assert.deepEqual((await readdir(result.featureDir)).sort(), ['evidence', 'service-evidence', 'tmp', 'work']);
-  for (const dir of [result.featureDir, ...dirs]) assert.equal((await stat(dir)).mode & 0o777, 0o700);
+  if (process.platform !== 'win32') {
+    for (const dir of [result.featureDir, ...dirs]) assert.equal((await stat(dir)).mode & 0o777, 0o700);
+  }
   for (const dir of dirs) {
     assert.equal(dirname(dir), result.featureDir);
     assert.deepEqual(await readdir(dir), []);
