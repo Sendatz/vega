@@ -4,6 +4,26 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-24
+
+### Added
+
+- Declarative Policy Pack `architecture` boundary gate in `svega check`: `modules` and `rules` with `locked`, `default` or `advisory` enforcement, listed by `svega pack show-active` and counted as an `architecture` capability in the readiness report.
+- Native Windows (`win32`) support across the CLI (#6): in-process Git, tar and candidate materialization, memoized `PATH` × `PATHEXT` command lookup, harness installers and process-tree teardown, with `windows-latest` CI and release smoke checks.
+- `svega task split <id>` creates child tasks after a review marks a task for splitting.
+- `svega task intervention`, `svega task record-regression` and `svega task regressions` record human interventions and post-merge regressions.
+- Local Vega Dashboard (source repository): Live Factory panel, economics and evolution analytics, bounded read-only Ask Vega investigative tools, human-reviewed structured governance proposals with a before/after recurrence comparison once the linked task merges, and opt-in in-dashboard notifications.
+
+### Changed
+
+- `svega task run-checks` now blocks changes above a hard ceiling of changed lines (600 by default, set with `--hard-max-diff-lines`) and requires a split.
+- The release workflow smoke-tests the tarball on `ubuntu-latest` and `windows-latest`, attaches the `.tgz` to the GitHub Release, and publishes to npm only when the `NPM_PUBLISH_ENABLED` repository variable is `true`.
+
+### Fixed
+
+- Windows: policy-pack and cache paths given in `8.3` short form now resolve to the same location, `EPERM`/`EACCES` contention on locks and pack snapshots is handled, explicit POSIX paths stay POSIX, and `cmd.exe` shell commands are passed verbatim.
+- An `architecture` policy without modules no longer counts as a configured or locked gate in the readiness report.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
