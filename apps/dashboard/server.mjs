@@ -27,6 +27,7 @@ import { enrichRows, flowItems, seriesSources } from "./series-v2.mjs";
 import { indexEvidence, overview, ask } from "./metrics.mjs";
 import { serveV2, serveV2Write, isV2Write } from "./api-v2.mjs";
 import { createOrcaReader } from "./factory.mjs";
+import { parseGitCorrections } from "./evolution-v2.mjs";
 import { evidenceStamp, liveEvents } from "./live-events.mjs";
 import { fileStamp, readJsonFile } from "./json-store.mjs";
 import { createRepoSettings } from "./repo-settings.mjs";
@@ -112,9 +113,10 @@ export async function collector(cwd, env = process.env) {
     });
     return result.stdout.trim();
   }
-  const [common, checkout] = await Promise.all([
+  const [common, checkout, headLogPath] = await Promise.all([
     command("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
     command("git", ["rev-parse", "--show-toplevel"]),
+    command("git", ["rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]),
   ]);
   const key = createHash("sha256")
     .update(resolve(common))
@@ -284,6 +286,8 @@ export async function collector(cwd, env = process.env) {
   const executionsPath = join(root, "economics", key + ".executions.json");
   const interventionsPath = join(repoRoot, "evidence", "interventions.json");
   const regressionsPath = join(repoRoot, "evidence", "regressions.json");
+  const backtestsPath = join(repoRoot, "evidence", "backtests.json");
+  const structuralFixesPath = join(repoRoot, "evidence", "structural-fixes.json");
   const readJobTimings = createJobTimingReader(async (id, attempt) => JSON.parse(await command("gh", [
     "api", `repos/${repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
   ], 5000)));
@@ -294,7 +298,7 @@ export async function collector(cwd, env = process.env) {
   const resolutionDir = join(repoRoot, "evidence", "automation", "resolutions");
   const evidenceStamps = () => Promise.all([
     workPath, logPath, verdictsPath, executionsPath, interventionsPath, regressionsPath,
-    dispatchPath, holdsPath, holdDir, resolutionDir,
+    backtestsPath, structuralFixesPath, dispatchPath, holdsPath, holdDir, resolutionDir, headLogPath,
   ].map(evidenceStamp));
   const jsonNames = async (dir) => (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".json"));
   const readOrca = createOrcaReader({ checkout, repo, env });
@@ -309,6 +313,20 @@ export async function collector(cwd, env = process.env) {
     }));
     const listed = Array.isArray(legacy) ? legacy : legacy?.items ?? legacy?.holds;
     return { items: [...(Array.isArray(listed) ? listed : []), ...stored] };
+  }
+
+  let corrections = { headSha: "", items: [] };
+  async function readGitCorrections() {
+    const headSha = await command("git", ["rev-parse", "--verify", "--quiet", "HEAD"]).catch(() => "");
+    if (!headSha) return [];
+    if (corrections.headSha !== headSha) {
+      const log = await command("git", [
+        "log", "-z", "--format=%H%x00%ct%x00%s%x00%(trailers:only=true,unfold=true)", "--max-count=200", headSha, "--",
+      ]).catch(() => "");
+      if (!log) return [];
+      corrections = { headSha, items: parseGitCorrections(log) };
+    }
+    return corrections.items;
   }
 
   async function prepare({ days, range, refreshSeconds, force, taskAsk, settings, v2 }) {
@@ -327,13 +345,18 @@ export async function collector(cwd, env = process.env) {
     const { prs, runs, closed, warnings: notes, syncedAt, truncatedFeeds } = fetched;
     const warnings = [...notes];
     if (!prs) warnings.push("マージ数はローカルの記録のみです。");
-    const [work, log, verdicts, executions, interventions, regressions] = await Promise.all([
+    const [
+      work, log, verdicts, executions, interventions, regressions, backtests, structuralFixes, gitCorrections,
+    ] = await Promise.all([
       readFile(workPath, "utf8").catch(() => null),
       readFile(logPath, "utf8").catch(() => null),
       readJsonFile(verdictsPath),
       readEvidenceList(executionsPath, true, warnings),
       readEvidenceList(interventionsPath, false, warnings),
       readEvidenceList(regressionsPath, false, warnings),
+      readEvidenceList(backtestsPath, false, warnings),
+      readEvidenceList(structuralFixesPath, false, warnings),
+      readGitCorrections(),
     ]);
     let items;
     try {
@@ -448,6 +471,22 @@ export async function collector(cwd, env = process.env) {
           regressions: regressions !== null,
         },
       },
+      evolution: {
+        interventions: interventions ?? [],
+        regressions: regressions ?? [],
+        backtests: backtests ?? [],
+        structuralFixes: structuralFixes ?? [],
+        gitCorrections,
+        availability: {
+          tasks: tasksAvailable,
+          reviews: typeof log === "string",
+          interventions: interventions !== null,
+          regressions: regressions !== null,
+          backtests: backtests !== null,
+          structuralFixes: structuralFixes !== null,
+          githubRuns: Array.isArray(runs),
+        },
+      },
       availability: {
         tasks: tasksAvailable,
         reviews: typeof log === "string",
@@ -548,12 +587,12 @@ export async function collector(cwd, env = process.env) {
       warnings: [...prepared.fetched.warnings],
       async load() {
         const data = await loadDataset(prepared);
-        const { views, records, samples, prs, runs, sources, lifecycles, verdicts, index, economics } = data;
+        const { views, records, samples, prs, runs, sources, lifecycles, verdicts, index, economics, evolution } = data;
         if (!views.has(id)) {
           let selection;
           const evidence = () => selection ??= selectEvidence(data.enriched, range.from, range.to, prepared.now);
           views.set(id, {
-            records, samples, prs, runs, sources, lifecycles, verdicts, economics,
+            records, samples, prs, runs, sources, lifecycles, verdicts, economics, evolution,
             recordById: index.recordById,
             now: prepared.now,
             get rows() { return evidence().rows; },
