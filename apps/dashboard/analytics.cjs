@@ -42,7 +42,7 @@ test("analytics shows five collapsible sections with the full chart set", async 
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await ready(page);
-  for (const name of ["フロー", "品質", "CI と SLO", "比較", "経済性・介入"])
+  for (const name of ["フロー", "品質", "CI と SLO", "比較", "経済性・介入", "防御層と進化"])
     await page.getByRole("heading", { name, exact: true }).waitFor();
   for (const id of ["throughput", "cycle-distribution", "stage-dwell", "cfd", "first-pass", "outcomes", "stop-reasons", "gate-failures", "ci-success"])
     assert.equal(await frame(page, id).count(), 1, id);

@@ -6,7 +6,7 @@
     "build": "node build.mjs",
     "start": "node build.mjs && node server.mjs",
     "test": "node --test *.test.mjs",
-    "test:browser": "node build.mjs && node --test navigation.cjs touch-shell.cjs table-swipe.cjs analytics.cjs tasks.cjs settings.cjs palette.cjs a11y-visual.cjs inspector.cjs"
+    "test:browser": "node build.mjs && node --test navigation.cjs touch-shell.cjs table-swipe.cjs analytics.cjs tasks.cjs settings.cjs palette.cjs a11y-visual.cjs inspector.cjs reachability-benchmark.cjs"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.3.4",
