@@ -46,6 +46,8 @@ export function enterCandidateCheckoutGitEnv(): void {
 
   process.env['GIT_CONFIG_NOSYSTEM'] = '1';
 
+  process.env['GIT_ATTR_NOSYSTEM'] = '1';
+
 }
 
 export function leaveCandidateCheckoutGitEnv(): void {

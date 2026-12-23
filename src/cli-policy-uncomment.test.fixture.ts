@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { copyTemplateDirSync, resolveCachePaths } from './core/cache.js';
 import { execGit, tryCommitAllLooseSync, tryRefreshWorktreeIndexStatCacheSync, tryResolveLooseHeadSync } from './core/git.js';
 import { buildBaselineSnapshot } from './core/ratchet.js';
@@ -85,19 +85,7 @@ function getOrCreateTemplate(source: string | Buffer): CachedUncommentTemplate {
   set('tsconfig.json', '{"compilerOptions":{"lib":["es5"],"types":[]}}\n');
   set('src/main.ts', 'export const ok = 1;\n');
   set(spec, source);
-  const prevNoSys = process.env.GIT_CONFIG_NOSYSTEM;
-  const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
-  process.env.GIT_CONFIG_NOSYSTEM = '1';
-  process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-  let committed: string | undefined;
-  try {
-    committed = tryCommitAllLooseSync(repoDir, { message: 'base' });
-  } finally {
-    if (prevNoSys === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
-    else process.env.GIT_CONFIG_NOSYSTEM = prevNoSys;
-    if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-    else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
-  }
+  const committed = withAmbientEnv({ ...process.env, ...hermeticGitEnv }, () => tryCommitAllLooseSync(repoDir, { message: 'base' }));
   if (committed === undefined) {
     execFileSync('git', ['add', '.'], { cwd: repoDir });
     execFileSync('git', ['commit', '-qm', 'base'], { cwd: repoDir });

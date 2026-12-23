@@ -37,7 +37,7 @@ async function fixture(t: TestContext) {
   await Promise.all([mkdir(repo), mkdir(home)]);
   const env = {
     ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: undefined, XDG_CACHE_HOME: undefined,
-    GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
     CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: undefined, GEMINI_CLI_HOME: undefined,
     NODE_TEST_CONTEXT: undefined, SVEGA_CACHE_DIR: cache, SVEGA_PSTACK: undefined,
   };

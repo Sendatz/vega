@@ -74,7 +74,7 @@ function fixture(t: test.TestContext) {
   const bin = join(root, 'bin');
   const env = {
     ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SVEGA_'))),
-    HOME: home, SVEGA_CACHE_DIR: cache, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
+    HOME: home, SVEGA_CACHE_DIR: cache, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
     PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
   };
   initEmptyMainGitRepo(repo);

@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 
 import type test from 'node:test';
 
-import { initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 
 import { tryExecGitSyncInProcess } from './core/git.js';
 
@@ -31,6 +31,7 @@ export function setup(t: test.TestContext) {
   }));
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...hermeticGitEnv,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
@@ -57,7 +58,7 @@ export function giveTargetsModels(repo: string, escalation?: { afterFailures: nu
 }
 
 export function git(cwd: string, ...args: string[]): string {
-  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
   return (tryExecGitSyncInProcess(cwd, args, env) ?? execFileSync('git', args, { cwd, env, encoding: 'utf8' })).trim();
 }
 
@@ -116,6 +117,7 @@ export function setupPureRepo(
     TMPDIR: root,
     ...tools,
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
   };
   const run = async (...args: string[]) => runCliInProcess(

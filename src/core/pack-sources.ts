@@ -12,7 +12,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { writeTextAtomic } from './cache.js';
-import { execGit, isUnsafeWindowsEntry } from './git.js';
+import { execGit, isUnsafeWindowsEntry, readWindowsTrackedModes } from './git.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { ambientEnv, pathCandidates, withoutReceiptSigningKeys } from './signing-env.js';
@@ -444,8 +444,12 @@ function verifyPin(registration: PackRegistration, actual: string): void {
 
 async function followTrackedLink(root: string, path: string): Promise<string> {
   if (process.platform !== 'win32' || !(await lstat(path)).isFile()) return path;
-  const staged = await execGit(root, ['ls-files', '--stage', '--', relative(root, path)]).catch(() => '');
-  return staged.startsWith('120000 ') ? realpath(resolve(dirname(path), await readFile(path, 'utf8'))) : path;
+  const relPath = relative(root, path);
+  const modes = readWindowsTrackedModes(root);
+  const linked = modes === undefined
+    ? (await execGit(root, ['ls-files', '--stage', '--', relPath]).catch(() => '')).startsWith('120000 ')
+    : modes.get(relPath.replaceAll('\\', '/')) === 0o120000;
+  return linked ? realpath(resolve(dirname(path), await readFile(path, 'utf8'))) : path;
 }
 
 async function localPackPath(source: LocalPackSource, root: string): Promise<string> {

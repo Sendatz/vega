@@ -3871,7 +3871,7 @@ interface PendingCommitIndexFile {
   readonly oidBuf: Buffer;
 }
 
-function readWindowsTrackedModes(worktreeRoot: string): ReadonlyMap<string, number> | undefined {
+export function readWindowsTrackedModes(worktreeRoot: string): ReadonlyMap<string, number> | undefined {
   if (process.platform !== 'win32') return new Map();
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   const raw = dirs && readOptionalIndexSync(join(dirs.gitDir, 'index'));
@@ -10962,8 +10962,7 @@ export function tryQueryGitCommonDirSync(
   env: NodeJS.ProcessEnv,
 ): { readonly ok: true; readonly stdout: string } | { readonly ok: false } | undefined {
   if (
-    process.platform === 'win32'
-    || args.length !== 3
+    args.length !== 3
     || args[0] !== 'rev-parse'
     || args[1] !== '--path-format=absolute'
     || args[2] !== '--git-common-dir'

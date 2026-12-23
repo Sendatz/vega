@@ -96,7 +96,7 @@ test('roots evolved write rules at the Git top level for absolute hook paths', a
   const repo = join(root, 'repo');
   const cwd = join(repo, 'nested');
   await mkdir(cwd, { recursive: true });
-  assert.notEqual(tryExecGitSyncInProcess(repo, ['init', '-q', '-b', 'main'], { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }), undefined);
+  assert.notEqual(tryExecGitSyncInProcess(repo, ['init', '-q', '-b', 'main'], { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }), undefined);
   const rule = { reason: 'Requires review', suggestedCommand: 'verify', enforce: 'locked' } as const;
   const policy = mergePolicyPacks([{
     source: 'test',

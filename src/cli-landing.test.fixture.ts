@@ -246,7 +246,7 @@ export function tryRunInstalledFakeGhInProcess(
   runCustomApiHelper?: (helperPath: string, helperArgs: readonly string[]) => WorkExecResult | undefined,
 ): WorkExecResult | undefined {
   if (sharedRiskLandingGhShimRealpath === undefined) return undefined;
-  const rawPath = options.env.PATH;
+  const rawPath = options.env.PATH ?? (process.platform === 'win32' ? options.env.Path : undefined);
   if (!rawPath) return undefined;
   let candidate: string | undefined;
   for (const dir of rawPath.split(delimiter)) {

@@ -55,7 +55,7 @@ export async function setup(t: TestContext) {
     PATH: [sharedBin, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
     HOME: home, XDG_CONFIG_HOME: dirname(configDir), XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'), TMPDIR: root,
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   };
   const git = (...args: string[]) => {
     const fast = tryExecGitSyncInProcess(repo, args, env);
