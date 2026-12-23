@@ -13,6 +13,7 @@ export const metricDefaults = {
   sloTarget: 99,
   sloWindowDays: 7,
   defaultStep: "auto",
+  notificationsEnabled: false,
 };
 const refreshChoices = [0, 15, 30, 60, 300, liveMode];
 

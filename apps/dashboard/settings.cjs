@@ -69,7 +69,7 @@ test("metrics chapter changes thresholds and targets everywhere", async (t) => {
   assert.equal((await posted).status(), 200);
   await page.getByText("30 日換算 1,500 件").waitFor();
   const prefs = await stored(page);
-  assert.deepEqual(prefs.metrics, { staleHours: 6, targetPerDay: 50, sloTarget: 95, sloWindowDays: 14, defaultStep: "1h" });
+  assert.deepEqual(prefs.metrics, { staleHours: 6, targetPerDay: 50, sloTarget: 95, sloWindowDays: 14, defaultStep: "1h", notificationsEnabled: false });
   const server = await (await fetch(f.base + "api/v2/repo-settings")).json();
   assert.deepEqual(
     { staleMinutes: server.staleMinutes, targetMergesPerDay: server.targetMergesPerDay, ciTarget: server.slo.ciTarget, windowDays: server.slo.windowDays, defaultStep: server.defaultStep },

@@ -2,7 +2,7 @@ import { liveHint, parseRefreshChoice, refreshLabel } from "../live-refresh.js";
 import { useEffect, useId, useRef, useState } from "react";
 import { BrainCircuit, Check, ExternalLink, KeyRound, Monitor, ShieldCheck, Target } from "lucide-react";
 import { reasoningOptions } from "../../reasoning.mjs";
-import { useApp } from "../app-context.jsx";
+import { useApi, useApp } from "../app-context.jsx";
 import {
   bodyModes, call, displayModes, displaySections, keyLinks, models, normalizeConfig, providerNames,
   remoteProviders, titleModes, useIntelligence,
@@ -103,24 +103,36 @@ function NumberField({ label, value, min, max, step = 1, onChange, suffix }) {
   );
 }
 
-const fromServer = (s) => ({
+export const fromServer = (s) => ({
   staleHours: s.staleMinutes / 60,
   targetPerDay: s.targetMergesPerDay,
   sloTarget: s.slo.ciTarget,
   sloWindowDays: s.slo.windowDays,
   defaultStep: s.defaultStep,
+  notificationsEnabled: s.notificationsEnabled === true,
 });
-const toServer = (m) => ({
+export const toServer = (m) => ({
   staleMinutes: Math.round(m.staleHours * 60),
   targetMergesPerDay: m.targetPerDay,
   slo: { ciTarget: m.sloTarget, windowDays: m.sloWindowDays },
   defaultStep: m.defaultStep,
+  notificationsEnabled: m.notificationsEnabled,
 });
+
+export function Notices({ items = [] }) {
+  return items.map((item) => (
+    <p key={item.id} className={item.severity === "critical" ? "banner bad" : "banner"}>
+      <b>{item.titleJa}</b> {item.detailJa} <a href={item.href}>確認する</a>
+    </p>
+  ));
+}
 
 function Metrics() {
   const app = useApp();
   const m = app.metrics;
   const [sync, setSync] = useState("local");
+  const [saves, setSaves] = useState(0);
+  const notifications = useApi("/api/v2/notifications", { saves }, { enabled: m.notificationsEnabled });
   const edited = useRef(false);
   useEffect(() => {
     const c = new AbortController();
@@ -138,11 +150,18 @@ function Metrics() {
     edited.current = true;
     app.setMetrics(patch);
     fetch("/api/v2/repo-settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(toServer({ ...m, ...patch })) })
-      .then((r) => setSync(r.ok ? "server" : "local"))
+      .then((r) => {
+        setSync(r.ok ? "server" : "local");
+        setSaves((count) => count + 1);
+      })
       .catch(() => setSync("local"));
   };
   return (
     <Chapter title="指標と目標" scope={["repo"]} note={sync === "server" ? "変更はすぐに反映され、サーバーにも保存されます。" : "変更はすぐに反映されます。現在はこのブラウザーに保存しています。"}>
+      {m.notificationsEnabled && <Notices items={notifications.data?.items} />}
+      <Group title="通知">
+        <Row label="ローカル通知" hint="SLO の悪化や停滞をこの画面に表示します。"><Segmented label="ローカル通知" value={m.notificationsEnabled ? "on" : "off"} options={[["off", "オフ（既定）"], ["on", "オン"]]} onChange={(v) => change({ notificationsEnabled: v === "on" })} /></Row>
+      </Group>
       <Group title="タスクの進捗">
         <Row label="滞留しきい値" hint="この時間を超えて同じ工程にあるタスクを「滞留」とします。"><NumberField label="滞留しきい値（時間）" value={m.staleHours} min={1} max={720} onChange={(v) => change({ staleHours: v })} suffix="時間" /></Row>
         <Row label="目標ペース" hint={"1 日 " + m.targetPerDay + " 件 = 30 日換算 " + (m.targetPerDay * 30).toLocaleString("ja-JP") + " 件"}><NumberField label="目標ペース（件/日）" value={m.targetPerDay} min={1} max={100000} onChange={(v) => change({ targetPerDay: v })} suffix="件 / 日" /></Row>
