@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { fixture } from './adapters.test.fixture.js';
+import { svegaBinary } from '../cli-test-runner.test.fixture.js';
 import { installHarnesses } from './harness-installer.js';
 import { generateScheduleArtifact } from './schedules.js';
 
@@ -28,7 +29,7 @@ test('generated OpenCode plugin exports v2 default definition and preserves v1 S
     await writeFile(join(bundle, 'skills', name, 'SKILL.md'), `# ${name}\n`);
   }
 
-  const svegaBin = join(process.cwd(), 'bin', 'svega');
+  const svegaBin = svegaBinary(t, home);
   await installHarnesses({
     homeDir: home,
     env: { XDG_CONFIG_HOME: join(home, '.config') },
@@ -37,8 +38,8 @@ test('generated OpenCode plugin exports v2 default definition and preserves v1 S
     svegaBin,
   });
 
-  const openCodePluginPath = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
-  const imported: unknown = await import(`${pathToFileURL(openCodePluginPath).href}?t=${Date.now()}`);
+  const pluginPath = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
+  const imported: unknown = await import(`${pathToFileURL(pluginPath).href}?t=${Date.now()}`);
   assert.equal(typeof imported, 'object');
   assert.ok(imported !== null);
 
@@ -66,32 +67,32 @@ test('generated OpenCode plugin exports v2 default definition and preserves v1 S
   assert.equal(mod.default?.id, 'svega-safety');
   assert.equal(typeof mod.default?.setup, 'function');
 
-  let registeredName: string | undefined;
-  let executeBefore: ((event: { readonly tool: string; readonly input: unknown }) => void) | undefined;
+  let hooked: string | undefined;
+  let before: ((event: { readonly tool: string; readonly input: unknown }) => void) | undefined;
   await mod.default?.setup?.({
     location: { directory: process.cwd() },
     tool: {
       hook(name, handler) {
-        registeredName = name;
-        executeBefore = handler;
+        hooked = name;
+        before = handler;
       },
     },
   });
 
-  assert.equal(registeredName, 'execute.before');
-  assert.equal(typeof executeBefore, 'function');
+  assert.equal(hooked, 'execute.before');
+  assert.equal(typeof before, 'function');
 
   assert.throws(() => {
-    executeBefore?.({ tool: 'shell', input: { command: 'git push --force' } });
+    before?.({ tool: 'shell', input: { command: 'git push --force' } });
   }, Error);
   assert.doesNotThrow(() => {
-    executeBefore?.({ tool: 'shell', input: { command: 'git status' } });
+    before?.({ tool: 'shell', input: { command: 'git status' } });
   });
   assert.doesNotThrow(() => {
-    executeBefore?.({ tool: 'read', input: { filePath: 'README.md' } });
+    before?.({ tool: 'read', input: { filePath: 'README.md' } });
   });
   assert.doesNotThrow(() => {
-    executeBefore?.({ tool: 'shell', input: null });
+    before?.({ tool: 'shell', input: null });
   });
 
   assert.equal(typeof mod.Svega, 'function');
