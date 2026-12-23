@@ -5,16 +5,17 @@ import { fileStamp, readJsonFile, serialized, writeJsonFile } from "./json-store
 
 export const MAX_PROPOSALS = 200;
 export const PROPOSAL_STATUSES = Object.freeze(["draft", "approved", "rejected"]);
-export const TASK_KINDS = Object.freeze(["change", "bug", "rule"]);
+export const TASK_KINDS = Object.freeze(["change", "bug"]);
 const HOUR = 3_600_000;
 const LAYERS_BY_STRENGTH = ["review", "design", "runtime-checks", "static-rules", "types", "formal-models"];
 
 // The svega argument parser reads a leading dash as an option even inside shell quotes, and a control character can hide that dash.
 const stripLeadingDashes = (text) => text.replace(/^[\s-]+/, "");
-const cleanOperand = (value, max) => stripLeadingDashes(sanitizeUntrustedText(value, max) ?? "") || null;
+const stripC1 = (value) => typeof value === "string" ? value.replace(/[\u0080-\u009f]/g, "") : null;
+const cleanOperand = (value, max) => stripLeadingDashes(sanitizeUntrustedText(stripC1(value), max) ?? "") || null;
 
 function shellOperand(value) {
-  const text = stripLeadingDashes(String(value).replace(/[\u0000-\u001f\u007f]/g, ""));
+  const text = stripLeadingDashes(String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, ""));
   if (!text) throw new RangeError("Handoff operand is empty");
   return "'" + text.replaceAll("'", "'\\''") + "'";
 }
@@ -127,13 +128,15 @@ export function compareProposalRollout(proposal, { records = [], occurrences, re
     return { status: "in-flight", taskStage: task?.stage ?? "unknown", ...pending, summaryJa: "ロールアウト待ち（タスク未マージ）" };
   const { causeId } = proposal;
   const mergedAt = new Date(mergedAtMs).toISOString();
-  if (causeId && !Array.isArray(occurrences) && !Array.isArray(regressions))
+  if (!Array.isArray(occurrences) && !Array.isArray(regressions))
     return { status: "unavailable", ...pending, mergedAt, summaryJa: "回帰データが利用できないため、再発は未測定です。" };
+  if (!causeId)
+    return { status: "unavailable", ...pending, mergedAt, summaryJa: "原因IDがないため、再発は測定できません。" };
   const spanMs = Math.min(windowMs, Math.max(0, now - mergedAtMs));
   const events = Array.isArray(occurrences) ? occurrences
-    : (regressions ?? []).map((row) => ({ causeId: row.causeId, taskId: row.taskId, at: Date.parse(row.detectedAt) }));
+    : regressions.map((row) => ({ causeId: row.causeId, taskId: row.taskId, at: Date.parse(row.detectedAt) }));
   const times = events
-    .filter((entry) => causeId && entry.causeId === causeId && !(entry.taskId === task.id && Math.abs(entry.at - mergedAtMs) < 60_000))
+    .filter((entry) => entry.causeId === causeId && !(entry.taskId === task.id && Math.abs(entry.at - mergedAtMs) < 60_000))
     .map(({ at }) => at);
   const preCount = times.filter((at) => at >= mergedAtMs - spanMs && at < mergedAtMs).length;
   const postCount = times.filter((at) => at > mergedAtMs && at <= mergedAtMs + spanMs).length;
@@ -149,6 +152,6 @@ export function compareProposalRollout(proposal, { records = [], occurrences, re
   return {
     status, mergedAt, preCount, postCount,
     feedbackLayer: status === "recurred" ? stronger : null,
-    summaryJa: causeId ? counts + conclusion[status] : "原因IDがないため、再発は測定できません。",
+    summaryJa: counts + conclusion[status],
   };
 }

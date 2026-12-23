@@ -97,7 +97,7 @@ test("handoff text stays inert inside single quotes and never starts with a dash
   const { proposals } = await store(t);
   const { cliHandoff } = await proposals.create({ ...input, title: "--owner", acceptanceTest: "- passes" });
   assert.equal(cliHandoff, "svega task add 'owner' --change --expected-result 'passes'");
-  for (const [hidden, visible] of [["\u0001--help", "help"], ["\u0000 - --branch=evil", "branch=evil"]]) {
+  for (const [hidden, visible] of [["\u0001--help", "help"], ["\u0000 - --branch=evil", "branch=evil"], ["\u0085-\u009b-he\u0080lp", "help"]]) {
     const operands = { title: hidden, acceptanceTest: hidden };
     const handoffs = [buildCliHandoff(operands), (await proposals.create({ ...input, ...operands })).cliHandoff];
     assert.deepEqual(handoffs, Array(2).fill(`svega task add '${visible}' --change --expected-result '${visible}'`));
@@ -127,12 +127,18 @@ test("rollout comparison covers every status and escalates one layer on recurren
   const regressions = [{ causeId: "type/id", taskId: "task-2", detectedAt: new Date(T0 + HOUR).toISOString() }];
   for (const [recommendedLayer, expected] of [["runtime-checks", "static-rules"], ["formal-models", "formal-models"], [undefined, "types"]])
     assert.equal(compare({ recommendedLayer }, { regressions }).feedbackLayer, expected);
-  assert.match(compare({ causeId: null }, { regressions }).summaryJa, /測定できません/);
 });
 
-test("rollout comparison without a regression feed is unavailable instead of holding", () => {
+test("rollout comparison without a regression feed or a cause id is unavailable instead of holding", () => {
   const mergedAt = new Date(T0).toISOString();
-  const options = { records: [{ id: "task-7", stage: "merged", landing: { mergedAt } }], regressions: null, now: T0 + DAY };
-  assert.deepEqual(compareProposalRollout({ linkedTaskId: "task-7", causeId: "type/id" }, options),
-    { status: "unavailable", mergedAt, preCount: null, postCount: null, feedbackLayer: null, summaryJa: "回帰データが利用できないため、再発は未測定です。" });
+  const options = { records: [{ id: "task-7", stage: "merged", landing: { mergedAt } }], now: T0 + DAY };
+  const regressions = [{ causeId: "type/id", taskId: "task-2", detectedAt: new Date(T0 + HOUR).toISOString() }];
+  for (const [causeId, feed, reason] of [
+    ["type/id", {}, /未測定/], ["type/id", { regressions: null }, /未測定/], [null, {}, /未測定/], [null, { regressions: null }, /未測定/],
+    [null, { regressions }, /測定できません/], [undefined, { occurrences: [] }, /測定できません/],
+  ]) {
+    const { summaryJa, ...result } = compareProposalRollout({ linkedTaskId: "task-7", causeId }, { ...options, ...feed });
+    assert.deepEqual(result, { status: "unavailable", mergedAt, preCount: null, postCount: null, feedbackLayer: null });
+    assert.match(summaryJa, reason);
+  }
 });
