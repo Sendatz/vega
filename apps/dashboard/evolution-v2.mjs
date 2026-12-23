@@ -20,7 +20,8 @@ const scopeSplit = /\bscope[- ]split\b|--scope-decision\s+split/i;
 const notRun = /\(execution not-run\)/i;
 const worktreeChanged = /^The worktree changed during the gate\.?$/i;
 const nothingExercised = /^Nothing exercised this change\./i;
-const trustRefused = /\b(?:requires? (?:repository trust|trust approval)|repository trust approval is required|not approved by repository trust)\b/i;
+const trustRefused =
+  /\b(?:svega trust (?:approve|add-source)|requires? (?:repository trust|trust approval)|repository-defined commands require approval|repository trust approval is required|not approved by repository trust)\b/i;
 const gateClaim = /^repeat gate started\.?$/i;
 const gatePatterns = {
   types: /^(?:tsc|typecheck|vue-tsc|pyright|mypy|sorbet):|\bTS\d{3,5}\b/i,

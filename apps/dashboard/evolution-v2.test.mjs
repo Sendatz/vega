@@ -158,6 +158,26 @@ test("a command refused for missing trust is an operational abort, not a defect 
   }
 });
 
+test("an untrusted repository test command is an operational abort, not a runtime catch", () => {
+  for (const fix of ["svega trust approve", "svega trust add-source '/tmp/pack'"]) {
+    const note = "custom: Custom check x requires trust approval for .svega.json. Run: " + fix +
+      "; test:unit (Repository-defined commands require approval. Run: " + fix + ")";
+    const result = build({ records: [task("task-1", [gate(note)])] });
+    const { mechanicalCatches, operationalAborts, failedGateRuns, unclassifiedGateCatches } = result.pyramid.summary;
+    assert.deepEqual(
+      {
+        staticRules: layer(result, "static-rules").count, runtimeChecks: layer(result, "runtime-checks").count,
+        mechanicalCatches, operationalAborts, failedGateRuns, unclassifiedGateCatches,
+      },
+      {
+        staticRules: 0, runtimeChecks: 0,
+        mechanicalCatches: 0, operationalAborts: 1, failedGateRuns: 1, unclassifiedGateCatches: 0,
+      },
+      note,
+    );
+  }
+});
+
 test("gate failures from every supported stack reach the layer of their tool", () => {
   const tools = {
     types: ["tsc", "vue-tsc", "pyright", "mypy", "sorbet"],
