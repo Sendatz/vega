@@ -25,7 +25,7 @@ const trustRefused =
 const gateClaim = /^repeat gate started\.?$/i;
 const gatePatterns = {
   types: /^(?:tsc|typecheck|vue-tsc|pyright|mypy|sorbet):|\bTS\d{3,5}\b/i,
-  "static-rules": /^(?:policy|depcruise|dependency-cruiser|pattern|suppression|custom|eslint|lint|guard|audit-architecture|js-syntax|biome|oxlint|ruff|clippy|golangci-lint|rubocop|terraform|tflint|dart-analyze|flutter|flutter-analyze):/i,
+  "static-rules": /^(?:policy|depcruise|dependency-cruiser|pattern|suppression|custom|eslint|lint|guard|audit-architecture|architecture|js-syntax|biome|oxlint|ruff|clippy|golangci-lint|rubocop|terraform|tflint|dart-analyze|flutter|flutter-analyze):/i,
   "runtime-checks": /^(?:test|repro|verify|contract|playwright)(?::|\b)|^(?:jest|vitest|node-test|generic-test|test-budget|pytest|cargo-test|go-test|flutter-test):|\b(?:AssertionError|ERR_ASSERTION|BUDGET EXCEEDED)\b/i,
   "formal-models": /^(?:model|check-model|formal):|\b(?:quint|apalache)\b/i,
 };

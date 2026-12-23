@@ -182,7 +182,7 @@ test("gate failures from every supported stack reach the layer of their tool", (
   const tools = {
     types: ["tsc", "vue-tsc", "pyright", "mypy", "sorbet"],
     "static-rules": [
-      "js-syntax", "biome", "oxlint", "ruff", "clippy", "golangci-lint", "rubocop", "tflint", "dart-analyze", "flutter-analyze",
+      "architecture", "js-syntax", "biome", "oxlint", "ruff", "clippy", "golangci-lint", "rubocop", "tflint", "dart-analyze", "flutter-analyze",
     ],
     "runtime-checks": ["jest", "vitest", "node-test", "pytest", "cargo-test", "go-test", "flutter-test"],
   };

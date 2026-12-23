@@ -153,6 +153,7 @@ import type { ScoutLens, ScoutSuggestion } from './runners/scout.js';
 import { readTrackerTickets } from './runners/tracker-tickets.js';
 import { runTerraformStaticChecks } from './runners/terraform.js';
 import { runArchitectureAudit } from './runners/architecture.js';
+import { runGateArchitectureCheck } from './runners/architecture-worktree.js';
 import { formatArchitectureAuditText } from './core/architecture-audit-text.js';
 import { parseArchitecturePolicy } from './core/architecture-policy.js';
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
@@ -2778,6 +2779,18 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
   return { ...options, outputs, typescriptPolicy, repo, resolved, effectivePreset: policyPreset ?? policy.policyPreset };
 }
 
+function scopeArchitectureCheck(result: RatchetedCheckResult, selected: ReadonlySet<string>): RatchetedCheckResult {
+  const blocking = result.blocking.filter(({ file }) => selected.has(file));
+  const advisoryFindings = result.advisoryFindings?.filter(({ file }) => selected.has(file));
+  return {
+    ...result,
+    blocking,
+    status: blocking.length === 0 ? 'pass' : 'fail',
+    execution: blocking.length === 0 ? 'success' : 'failure',
+    ...(advisoryFindings === undefined ? {} : { advisoryFindings }),
+  };
+}
+
 async function runGate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
   const { profile, cachePaths, outputs, typescriptPolicy, repo, resolved, effectivePreset } = await inspectChecks(args, cwd, base, full, files, policyPreset, approvalRoot);
   const baselinePath = join(cachePaths.baselineDir, `${profile.baseSha}.json`);
@@ -2815,7 +2828,7 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
     : files.length > 0
       ? scope.changedFiles
       : await computeModelTriggerPaths(repo.root, profile.baseSha);
-  const [formalResult, budgetResult] = await Promise.all([
+  const [formalResult, budgetResult, architectureResult] = await Promise.all([
     runFormalGateChecks({
       worktreeRoot: repo.root,
       baseSha: profile.baseSha,
@@ -2835,7 +2848,13 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
       policy: resolved.policy,
       effectivePreset,
     }),
+    resolved.policy.architecture === undefined
+      ? undefined
+      : runGateArchitectureCheck({ repoRoot: repo.root, baseSha: profile.baseSha, policy: resolved.policy.architecture, full }),
   ]);
+  const architectureCheck = architectureResult === undefined || files.length === 0
+    ? architectureResult
+    : scopeArchitectureCheck(architectureResult, selected);
 
   const budgetCheck: RatchetedCheckResult | undefined = budgetResult.blockingFindings.length === 0
     ? undefined
@@ -2851,15 +2870,15 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
         command: 'svega check (test-budget)',
       };
 
-  const mergedChecks = budgetCheck === undefined ? baseReport.checks : [...baseReport.checks, budgetCheck];
+  const mergedChecks = [...baseReport.checks, ...[budgetCheck, architectureCheck].filter((entry) => entry !== undefined)];
   const mergedStatus: GateReport['status'] = baseReport.status === 'error' || formalResult.status === 'error'
     ? 'error'
-    : baseReport.status === 'fail' || formalResult.status === 'fail' || budgetCheck !== undefined
+    : baseReport.status === 'fail' || formalResult.status === 'fail' || budgetCheck !== undefined || architectureCheck?.status === 'fail'
       ? 'fail'
       : 'pass';
 
   const includeTestBudget = resolved.policy.testBudget !== undefined || budgetCheck !== undefined;
-  const report: GateReport = formalResult.outcomes.length === 0 && !includeTestBudget
+  const report: GateReport = formalResult.outcomes.length === 0 && !includeTestBudget && architectureCheck === undefined
     ? baseReport
     : {
         ...baseReport,
@@ -2868,7 +2887,8 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
         ...(formalResult.outcomes.length === 0 ? {} : { models: formalResult.outcomes }),
         ...(formalResult.warnings.length > 0 ? { modelWarnings: formalResult.warnings } : {}),
         ...(includeTestBudget ? { testBudget: budgetResult.outcomes } : {}),
-        totalDurationMs: baseReport.totalDurationMs + formalResult.totalDurationMs + (includeTestBudget ? budgetResult.totalDurationMs : 0),
+        totalDurationMs: baseReport.totalDurationMs + formalResult.totalDurationMs + (includeTestBudget ? budgetResult.totalDurationMs : 0)
+          + (architectureCheck?.durationMs ?? 0),
       };
 
   if (formalResult.outcomes.length > 0) {
@@ -2928,7 +2948,13 @@ async function check(args: Invocation, full = args.flag('full')): Promise<number
     explicitPreset === undefined ? undefined : preset(explicitPreset),
   );
   const readiness = readinessFor(repo, resolved, effectivePreset, changedFiles);
-  const advisories = uiChangeAdvisories(changedFiles);
+  const architectureAdvisoryCount = report.checks.find(({ tool }) => tool === 'architecture')?.advisoryFindings?.length ?? 0;
+  const advisories = [
+    ...uiChangeAdvisories(changedFiles),
+    ...(architectureAdvisoryCount === 0
+      ? []
+      : [`Architecture advisory: ${architectureAdvisoryCount} new architecture violation(s) detected (enforce: advisory).`]),
+  ];
   const agentFeedback = args.flag('agent-feedback') ? formatAgentFixFeedback(report) : undefined;
   args.print(
     { tool: 'svega', ...report, readiness, advisories, ...(agentFeedback === undefined ? {} : { agentFeedback }) },

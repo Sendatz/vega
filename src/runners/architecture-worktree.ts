@@ -56,7 +56,8 @@ export async function runGateArchitectureCheck(options: ArchitectureGateOptions)
     analyzeArchitectureSnapshot(baseSources, policy),
     analyzeArchitectureSnapshot(await readWorktreeSources(repoRoot), policy),
   );
-  const blocking = policy.enforce === 'advisory' ? [] : compared.blocking.map(toGateFinding);
+  const introduced = compared.blocking.map(toGateFinding);
+  const blocking = policy.enforce === 'advisory' ? [] : introduced;
   const passed = blocking.length === 0;
   return {
     tool: 'architecture',
@@ -66,6 +67,7 @@ export async function runGateArchitectureCheck(options: ArchitectureGateOptions)
     execution: passed ? 'success' : 'failure',
     durationMs: performance.now() - startedAt,
     blocking,
+    ...(policy.enforce === 'advisory' && introduced.length > 0 ? { advisoryFindings: introduced } : {}),
     suppressedBaselineCount: compared.findings.length - compared.blocking.length,
     command: 'svega check (architecture)',
   };
