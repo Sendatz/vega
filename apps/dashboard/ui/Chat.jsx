@@ -34,7 +34,7 @@ export function VegaMark({ size = 22 }) {
   </svg>;
 }
 
-function CopyAnswer({ answer }) {
+export function CopyAnswer({ answer, label = "コピー" }) {
   const [feedback, setFeedback] = useState("");
   async function copy() {
     try {
@@ -45,12 +45,12 @@ function CopyAnswer({ answer }) {
     }
   }
   return <div className="chat-copy">
-    <button type="button" className="link" onClick={copy}><Copy size={15} aria-hidden="true" />コピー</button>
+    <button type="button" className="link" onClick={copy}><Copy size={15} aria-hidden="true" />{label}</button>
     <span role="status">{feedback}</span>
   </div>;
 }
 
-async function readReply(response, onDelta) {
+export async function readReply(response, onDelta) {
   if (!/^application\/x-ndjson(?:\s*;|$)/i.test(response.headers.get("content-type") ?? ""))
     return response.json();
   let answer = "";
@@ -58,7 +58,10 @@ async function readReply(response, onDelta) {
     const event = JSON.parse(line);
     if (event.type === "done" && answer.trim() && Array.isArray(event.sources) &&
         event.sources.every((source) => typeof source === "string") && typeof event.prUnavailable === "boolean")
-      return { answer, sources: event.sources, prUnavailable: event.prUnavailable, truncated: event.truncated };
+      return {
+        answer, sources: event.sources, prUnavailable: event.prUnavailable, truncated: event.truncated,
+        artifacts: event.artifacts, trends: event.trends,
+      };
     if (event.type !== "delta" || typeof event.text !== "string")
       throw new Error("Invalid reply");
     answer += event.text;
@@ -164,11 +167,12 @@ export default function Chat({ label, heading, drafts, ready, request, options, 
           !Array.isArray(result.sources) || result.sources.some((source) => typeof source !== "string"))
         throw new Error("Invalid reply");
       follow.current = streamed ? isAtEnd(thread.current) && "end" : shouldFollowReply(thread.current) && "turn";
-      const { answer, sources, prUnavailable, truncated } = result;
+      const { answer, sources, prUnavailable, truncated, artifacts } = result;
       void conversation.complete({
         question: submitted, answer, sources,
         ...(typeof prUnavailable === "boolean" && { prUnavailable }),
         ...(typeof truncated === "boolean" && { truncated }),
+        ...(artifacts && { artifacts }),
       });
     } catch (failure) {
       if (controller.signal.aborted) return;

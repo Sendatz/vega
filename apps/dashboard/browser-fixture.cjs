@@ -162,6 +162,7 @@ async function startDashboard(t, { now = Date.now(), ai, engine = "chromium", mo
   const settingsRoot = await mkdtemp(join(tmpdir(), "svega-dashboard-"));
   t.after(() => rm(settingsRoot, { recursive: true, force: true }));
   collect.repoSettings = createRepoSettings({ root: settingsRoot });
+  collect.proposals = (await import("./proposals.mjs")).createProposals({ root: settingsRoot });
   collect.conversations = createConversations({ root: settingsRoot });
   const server = dashboard(collect);
   server.listen(0, "127.0.0.1");

@@ -388,3 +388,36 @@ test("shared conversation history resumes on a phone, stays scoped, and saves on
   await phone.getByText("回答 タスク専用").waitFor();
   assert.equal(saves.length, 3);
 });
+
+test("an Ask Vega turn drafts a proposal that a human approves, and notifications opt in", async (t) => {
+  const f = await startDashboard(t);
+  const page = await open(f, "#/overview");
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.getByRole("button", { name: "Ask Vega" }).click();
+  const chat = page.getByRole("dialog", { name: "Ask Vega" });
+  await chat.getByRole("textbox", { name: "質問" }).fill("CI の状況は？");
+  await chat.getByRole("button", { name: "送信" }).click();
+  await chat.locator(".task-ask-answer").waitFor();
+  await chat.getByRole("textbox", { name: "質問" }).fill("CI の状況は？");
+  await chat.getByRole("button", { name: "送信" }).click();
+  await chat.getByText("svega pr list-holds --json").waitFor();
+  await chat.getByRole("button", { name: "この回答から変更提案を下書き" }).last().click();
+  assert.ok(await chat.getByRole("textbox", { name: "仮説" }).inputValue());
+  await chat.getByRole("textbox", { name: "受け入れ条件（必須）" }).fill("CI が通る");
+  await chat.getByRole("button", { name: "下書きを保存" }).click();
+  await chat.getByText("承認待ち（未実行）").waitFor();
+  assert.equal(await chat.getByText("svega task add").count(), 0);
+  await chat.getByRole("button", { name: "承認", exact: true }).click();
+  await chat.locator("code", { hasText: "svega task add" }).waitFor();
+  await chat.getByRole("textbox", { name: "実行タスク ID" }).fill("task-1");
+  await chat.getByRole("button", { name: "タスクを紐付け" }).click();
+  await chat.getByText(/ロールアウト比較: (未測定|観察中|再発)/).waitFor();
+  await chat.getByRole("button", { name: "CI と SLO" }).click();
+  await chat.waitFor({ state: "detached" });
+  assert.ok(hash(page).startsWith("#/analytics?section=ci"));
+  await page.goto(page.url().split("#")[0] + "#/settings?chapter=metrics");
+  await page.getByRole("radio", { name: "オン", exact: true }).click();
+  await page.locator(".chapter .banner").first().waitFor();
+  assert.deepEqual(errors, []);
+});

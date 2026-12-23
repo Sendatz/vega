@@ -1,12 +1,23 @@
 import { useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ExternalLink, Search, X } from "lucide-react";
-import Chat, { VegaMark } from "../Chat.jsx";
+import Chat, { CopyAnswer, VegaMark } from "../Chat.jsx";
+import ProposalPanel from "../ProposalPanel.jsx";
 import { ConversationActions, engineIdentity, useConversation } from "../ConversationHistory.jsx";
 import { providerNames, useIntelligence } from "../Intelligence.jsx";
 import { navigate } from "../url-state.js";
 
 const drafts = ["今の開発状況をまとめて", "改善するなら何から始める？", "CI の状況は？"];
+
+export function AskArtifacts({ artifacts, onOpenView }) {
+  const { chart, savedView, cliEquivalent } = artifacts ?? {};
+  if (!chart && !savedView && !cliEquivalent) return null;
+  return <div className="ask-artifacts">
+    {chart && <p><span className="badge scope">{chart.id}</span> {chart.summaryJa}</p>}
+    {savedView && <button type="button" className="link" onClick={() => onOpenView(savedView.href)}>{savedView.labelJa ?? "保存ビューを開く"}</button>}
+    {cliEquivalent && <><code>{cliEquivalent}</code><CopyAnswer answer={cliEquivalent} label="コマンドをコピー" /></>}
+  </div>;
+}
 
 export default function GlobalAsk(props) {
   const { config } = useIntelligence();
@@ -21,6 +32,7 @@ function GlobalConversation({ mode, onModeChange, overview, config, settingsKey 
     try { return localStorage.getItem(storageKey); } catch { return null; }
   });
   const [includeReference, setIncludeReference] = useState(true);
+  const [proposal, setProposal] = useState({ open: false, seed: null });
   const range = overview.fresh ? overview.data?.range : null;
   const provider = config?.askProvider;
   const model = config?.askModel;
@@ -45,6 +57,18 @@ function GlobalConversation({ mode, onModeChange, overview, config, settingsKey 
   function openSource(target) {
     close();
     navigate(target);
+  }
+  function openView(href) {
+    close();
+    window.location.hash = href;
+  }
+  function draftFrom({ question, artifacts, sources }) {
+    setProposal({ open: true, seed: {
+      id: crypto.randomUUID(),
+      hypothesis: (artifacts?.chart?.summaryJa ?? question).slice(0, 1000),
+      causeId: sources.find((source) => source.startsWith("cause:"))?.slice(6),
+      citations: sources,
+    } });
   }
   function request(question, turns, controller) {
     const params = new URLSearchParams({ from: Date.parse(range.from), to: Date.parse(range.to) });
@@ -78,6 +102,9 @@ function GlobalConversation({ mode, onModeChange, overview, config, settingsKey 
             <Dialog.Close className="chat-close" aria-label="閉じる"><X size={20} aria-hidden="true" /></Dialog.Close>
           </header>
           <Dialog.Description className="sr-only">Vega と会話できます。</Dialog.Description>
+          <ProposalPanel {...proposal}
+            onToggle={(open) => setProposal((current) => ({ ...current, open }))}
+            onCreated={() => setProposal((current) => ({ ...current, seed: null }))} />
           <Chat
             label="ダッシュボードの会話"
             heading={engine === "metrics" ? "開発の状況を聞いてみる" : "Vega に聞いてみる"}
@@ -111,7 +138,7 @@ function GlobalConversation({ mode, onModeChange, overview, config, settingsKey 
                 ? `${providerNames[provider]} に送信します。API 利用料が発生する場合があります。`
                 : "端末内で処理します。"}</>}
               {configured && remote && engine !== "configured" && " クラウドのモデルを選ぶと API 利用料が発生する場合があります。"}</small>}
-            renderSources={(turn) => <div className="task-ask-sources">
+            renderSources={(turn) => <><div className="task-ask-sources">
               {turn.sources?.map((source, i) => {
                 if (source.startsWith("task:"))
                   return <button type="button" key={i} className="link" onClick={() => openSource({ task: source.slice(5), pane: null })}>{source.slice(5)}</button>;
@@ -122,7 +149,9 @@ function GlobalConversation({ mode, onModeChange, overview, config, settingsKey 
                 return <small key={i}>{source}</small>;
               })}
               {!!turn.sources?.length && <button type="button" className="link" onClick={() => openSource({ screen: "analytics", task: null })}>分析で開く</button>}
-            </div>}
+            </div>
+            <AskArtifacts artifacts={turn.artifacts} onOpenView={openView} />
+            <button type="button" className="link" onClick={() => draftFrom(turn)}>この回答から変更提案を下書き</button></>}
           />
         </div>
       </Dialog.Content>

@@ -327,3 +327,13 @@
   .chat-header { gap: 2px; }
   .chat-header h2 { font-size: 16px; }
 }
+.proposal-panel { flex: none; max-height: 60%; overflow: auto; padding: 4px clamp(14px, 4vw, 34px); border-bottom: 1px solid var(--border-subtle); font-size: 13px; }
+.proposal-panel summary { min-height: 32px; align-content: center; cursor: pointer; font-weight: 600; }
+.proposal-form, .proposal-form label, .proposal-panel li, .ask-artifacts { display: grid; gap: 4px; justify-items: start; }
+.proposal-form label, .proposal-form :is(textarea, input) { width: 100%; }
+.proposal-panel ul { list-style: none; margin: 8px 0; padding: 0; }
+.proposal-panel li { padding: 8px 0; border-top: 1px solid var(--border-subtle); }
+.proposal-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ask-artifacts { margin-top: 8px; }
+.ask-artifacts code, .proposal-panel code { white-space: pre-wrap; }
+@media (max-height: 500px) { .proposal-panel:not([open]) { display: none; } }
