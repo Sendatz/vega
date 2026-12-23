@@ -1,4 +1,5 @@
 import { exec, execFile, type ExecFileException } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
@@ -104,7 +105,7 @@ export function isInside(root: string, path: string): boolean {
 }
 
 export async function scratchDirectory(root: string, cache: string, prefix: string): Promise<string> {
-  const path = await prospectivePath(resolve(cache));
+  const path = await prospectivePath(resolve(cache), realpathSync.native);
   if (isInside(await realpath(root), path)) throw new Error('Runner cache must be outside the target worktree.');
   await ensureDir(path);
   return mkdtemp(join(path, prefix));
@@ -182,7 +183,12 @@ export async function runGenericCustomChecks(
   return results;
 }
 
-function quoteShellArgument(value: string): string {
+export function quoteShellArgument(value: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    const escaped = value.replace(/(\\*)("|%|$)/g, (_match: string, slashes: string, special: string) =>
+      slashes + slashes + (special === '"' ? '""' : special === '%' ? '"^%"' : ''));
+    return `"${escaped}"`;
+  }
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 

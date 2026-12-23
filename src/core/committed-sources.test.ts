@@ -61,6 +61,16 @@ function commitAll(repo: string): string {
   return sha;
 }
 
+function commitObjects(repo: string, sources: Readonly<Record<string, string>>, executable?: string): string {
+  const run = (...args: string[]) => assert.notEqual(tryExecGitSyncInProcess(repo, args, isolatedGitEnv), undefined);
+  for (const [path, body] of Object.entries(sources)) {
+    const oid = writeLooseObject(repo, Buffer.from(`blob ${Buffer.byteLength(body)}\0${body}`));
+    run('update-index', '--add', '--cacheinfo', path === executable ? '100755' : '100644', oid, path);
+  }
+  run('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'c');
+  return readFileSync(join(repo, '.git', 'refs', 'heads', 'main'), 'utf8').trim();
+}
+
 const readCommitted = (repo: string, sha: string, files: readonly string[]) =>
   withAmbientEnv(isolatedGitEnv, () => readCommittedSources(repo, sha, files));
 
@@ -83,9 +93,11 @@ test('returns exact committed contents for special paths, executables and duplic
     '-option.ts': 'option\n',
     ':(glob)*.ts': 'pathspec\n',
   };
-  for (const [path, body] of Object.entries(sources)) await write(repo, path, body);
-  await chmod(join(repo, 'run.ts'), 0o755);
-  const sha = commitAll(repo);
+  const windows = process.platform === 'win32';
+  if (windows) await mkdir(join(repo, 'src'));
+  else for (const [path, body] of Object.entries(sources)) await write(repo, path, body);
+  if (!windows) await chmod(join(repo, 'run.ts'), 0o755);
+  const sha = windows ? commitObjects(repo, sources, 'run.ts') : commitAll(repo);
   const listing = await withAmbientEnv(isolatedGitEnv, () => execGit(repo, ['ls-tree', '-r', '-z', '--full-tree', sha]));
   assert.ok(listing.split('\0').some((line) => line.startsWith('100755 ') && line.endsWith('\trun.ts')));
 

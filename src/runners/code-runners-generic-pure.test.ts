@@ -18,6 +18,8 @@ function advanceClockTick(): void {
   }
 }
 
+const shellText = (args: readonly string[]) => args.at(-2) === '/c' ? args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1') ?? '' : args[1];
+
 test('structured pack checks ratchet one new finding after suppressing baseline debt', async (context) => {
   const options = await fixture(context);
   const root = options.profile.worktreeRoot;
@@ -71,7 +73,7 @@ test('trusted custom checks report nonzero exit status through the selected ratc
   });
   const executor: GenericCommandExecutor = async (_cmd, args) => {
     advanceClockTick();
-    if (args[1] === command) return { exitCode: 7, stdout: 'report', stderr: 'details' };
+    if (shellText(args) === command) return { exitCode: 7, stdout: 'report', stderr: 'details' };
     return { exitCode: 0, stdout: 'ready', stderr: '' };
   };
   const [success, failure] = await runGenericCustomChecks({ ...options, policy, trustStatus: 'trusted', executor });
@@ -99,7 +101,7 @@ test('trusted custom checks resolve cwd inside the worktree and reject escapes',
     { id: 'symlink', command: `touch "${marker}"`, cwd: 'escape' },
   ] } });
   const executor: GenericCommandExecutor = async (_cmd, args, { cwd }) => {
-    if (args[1] === 'cat report.json') {
+    if (shellText(args) === 'cat report.json') {
       return { exitCode: 0, stdout: await readFile(join(cwd, 'report.json'), 'utf8'), stderr: '' };
     }
     await writeFile(marker, '');
@@ -154,7 +156,7 @@ test('isolated generic tests require and select the isolated command', async (co
   const marker = join(dirname(root), 'default-command-ran');
   const spec = { command: `touch "${marker}"` };
   const executor: GenericCommandExecutor = async (_cmd, args) => {
-    if (args[1] === 'printf "isolated"') return { exitCode: 0, stdout: 'isolated', stderr: '' };
+    if (shellText(args) === 'printf "isolated"') return { exitCode: 0, stdout: 'isolated', stderr: '' };
     await writeFile(marker, '');
     return { exitCode: 0, stdout: '', stderr: '' };
   };

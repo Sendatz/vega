@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 import test, { after, before } from 'node:test';
 
@@ -75,7 +75,7 @@ test('dispatches in parallel cache worktrees and escalates a gate failure', { ti
   ]);
   assert.equal(initialWorktrees.size, 2);
   for (const cwd of initialWorktrees) {
-    assert.ok(cwd.startsWith(`${cacheRoot}/worktrees/dispatch/`));
+    assert.ok(cwd.replaceAll('\\', '/').startsWith(`${cacheRoot.replaceAll('\\', '/')}/worktrees/dispatch/`));
     await assert.rejects(readFile(join(cwd, 'tracked.txt')), { code: 'ENOENT' });
   }
   assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');
@@ -102,7 +102,7 @@ test('prepares a persistent native plan with isolated jobs and policy-aware prom
   assert.equal(job.jobId, 'repair/api');
   assert.equal(job.branchName, (await execGit(job.worktreePath, ['branch', '--show-current'])).trim());
   assert.equal(job.baseSha, (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim());
-  assert.ok(job.worktreePath.startsWith(`${cacheRoot}/worktrees/mission/`));
+  assert.ok(job.worktreePath.startsWith(join(cacheRoot, 'worktrees', 'mission') + sep));
   assert.match(job.builderPrompt, /pstack is enabled/);
   assert.match(job.builderPrompt, /Use explicit retry limits/);
   assert.match(job.verifierPrompt, /blocking.*Retry bounds.*Prove retries are bounded/);

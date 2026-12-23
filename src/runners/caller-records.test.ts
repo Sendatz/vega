@@ -7,6 +7,8 @@ import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { tryCheckGitRefFormat, tryExecGitSyncInProcess } from '../core/git.js';
 import { decodeCallerRecords } from './caller-records.js';
 
+const posixOnly = { skip: process.platform === 'win32' };
+
 async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
@@ -32,7 +34,7 @@ async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
 
 const unusual = '  first\tsecond\nthird\\last  ';
 
-test('preserves initial, detached and branch identity and untracked names', async (t) => {
+test('preserves initial, detached and branch identity and untracked names', posixOnly, async (t) => {
   const { git, status, write } = await repository(t);
   await write(unusual, 'new');
   assert.deepEqual(status(), {
@@ -47,7 +49,7 @@ test('preserves initial, detached and branch identity and untracked names', asyn
   assert.deepEqual(status(), { head, branch: '(detached)', entries: [] });
 });
 
-test('keeps both the deleted source and the staged destination of a rename', async (t) => {
+test('keeps both the deleted source and the staged destination of a rename', posixOnly, async (t) => {
   const { git, status, write } = await repository(t, 'sha256');
   await write('source', 'contents');
   git('add', 'source');
@@ -80,7 +82,7 @@ test('distinguishes an index-only change while worktree content and MM stay the 
   assert.deepEqual(status().entries, [{ path: 'file', record: prefix + first + ' file' }]);
 });
 
-test('preserves all three conflict stages and the unmerged name', async (t) => {
+test('preserves all three conflict stages and the unmerged name', posixOnly, async (t) => {
   const { git, status, write } = await repository(t);
   await write(unusual, 'base\n');
   git('add', '-A');

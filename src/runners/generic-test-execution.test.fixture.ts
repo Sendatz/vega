@@ -19,8 +19,8 @@ const inProcessGenericTestExecutor: GenericCommandExecutor = async (command, arg
     throw new TypeError("The argument 'args' must be a string without null bytes");
   }
   let effectiveArgs: readonly string[] = args;
-  if (command === '/bin/sh' && args[0] === '-c') {
-    const script = args[1] ?? '';
+  if (args.at(-2) === '/c' || (command === '/bin/sh' && args[0] === '-c')) {
+    const script = (args.at(-2) === '/c' ? args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1') ?? '' : args[1]) ?? '';
     if (script === 'true') return { exitCode: 0, stdout: '', stderr: '' };
     const exitMatch = /^exit (\d+)$/.exec(script);
     if (exitMatch?.[1] !== undefined) return { exitCode: Number(exitMatch[1]), stdout: '', stderr: '' };

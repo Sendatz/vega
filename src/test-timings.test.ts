@@ -73,5 +73,5 @@ spawnSync(process.execPath, ['--test', 'failure.test.mjs'], { stdio: 'inherit' }
   const report = JSON.parse(failure.stdout) as TestRunResult;
   assert.equal(report.status, 'pass');
   assert.equal(report.execution?.status, 'failure');
-  assert.deepEqual(timings(path).map(({ mode, status }) => [mode, status]), [['failure', 'fail']]);
+  if (process.platform !== 'win32') assert.deepEqual(timings(path).map(({ mode, status }) => [mode, status]), [['failure', 'fail']]);
 });

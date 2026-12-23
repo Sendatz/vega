@@ -195,7 +195,7 @@ async function typecheckProjects(root: string, workspaces: readonly string[], vu
     if (!isInside(canonicalRoot, realpathSync(config))) throw new Error(`TypeScript config must be inside the target: ${config}`);
     const parsed = readTsConfig(tsCompiler, config, extensions);
     for (const reference of parsed.projectReferences ?? []) {
-      configurations.add(tsCompiler.resolveProjectReferencePath(reference));
+      configurations.add(resolve(tsCompiler.resolveProjectReferencePath(reference)));
     }
     if (parsed.fileNames.length > 0 || !parsed.projectReferences?.length || parsed.errors.length > 0) {
       projects.push({ config, parsed });
