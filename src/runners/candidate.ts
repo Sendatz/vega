@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { copyTemplateDirSync } from '../core/cache.js';
-import { isSystemGitActive } from '../core/git.js';
+import { isSystemGitActive, isUnsafeWindowsName } from '../core/git.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 
 export interface Candidate {
@@ -552,13 +552,13 @@ function getSharedGitSkeleton(objectFormat: string): string | undefined {
       });
     }
     const tplDir = join(sharedGitSkeletonRoot, objectFormat);
-    if ((objectFormat === 'sha1' || objectFormat === 'sha256') && (process.platform === 'darwin' || process.platform === 'linux')) {
+    if ((objectFormat === 'sha1' || objectFormat === 'sha256') && ['darwin', 'linux', 'win32'].includes(process.platform)) {
       const dotGit = join(tplDir, '.git');
       for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
         mkdirSync(join(dotGit, sub), { recursive: true });
       }
       writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
-      const ignoreCaseLine = process.platform === 'darwin' ? '\tignorecase = true\n' : '';
+      const ignoreCaseLine = process.platform !== 'linux' ? '\tignorecase = true\n' : '';
       const repoVer = objectFormat === 'sha256' ? '1' : '0';
       const extBlock = objectFormat === 'sha256' ? '[extensions]\n\tobjectformat = sha256\n' : '';
       writeFileSync(
@@ -1035,7 +1035,6 @@ function tryParseCleanMaterializedCheckout(
   directory: string,
   indexBuffer: Buffer,
 ): { readonly listing: Buffer; readonly clean: boolean } | undefined {
-  if (process.platform === 'win32') return undefined;
   if (indexBuffer.length < 32 || indexBuffer.subarray(0, 4).toString('latin1') !== 'DIRC') return undefined;
   if (indexBuffer.readUInt32BE(4) !== 2) return undefined;
   const trailerOffset = indexBuffer.length - 20;
@@ -1089,7 +1088,7 @@ function tryParseCleanMaterializedCheckout(
       } else if (st.isFile()) {
         diskFileCount += 1;
         const exp = expected.get(rel);
-        if (exp === undefined || ((st.mode & 0o111) !== 0) !== exp.exec || st.size > 524_288) return false;
+        if (exp === undefined || (process.platform !== 'win32' && ((st.mode & 0o111) !== 0) !== exp.exec) || st.size > 524_288) return false;
         let content: Buffer;
         try {
           content = readFileSync(full);
@@ -1131,7 +1130,7 @@ function tryMaterializeSmallCandidate(
   objectsDirs: readonly string[],
   hasPackFiles: boolean,
 ): boolean {
-  if (process.platform === 'win32' || !isSystemGitCandidateActive()) return false;
+  if (!isSystemGitCandidateActive()) return false;
   const expectedLen = objectFormat === 'sha256' ? 64 : 40;
   const oidByteLen = objectFormat === 'sha256' ? 32 : 20;
   const flagsOffset = 40 + oidByteLen;
@@ -1167,6 +1166,7 @@ function tryMaterializeSmallCandidate(
       const exactKey = nameBytes.toString('latin1');
       if (seenExact.has(exactKey)) return false;
       seenExact.add(exactKey);
+      if (isUnsafeWindowsName(exactKey)) return false;
       const lower = exactKey.toLowerCase();
       if (exactKey === '.' || exactKey === '..' || lower === '.git' || lower === '.gitignore' || lower === '.gitattributes') {
         return false;
