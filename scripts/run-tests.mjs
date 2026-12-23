@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { glob, stat } from 'node:fs/promises';
 import { homedir, availableParallelism, loadavg, setPriority } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   BASELINE_UNIT_METRICS, effectiveUnitMetricCeiling, parseTestBudgetBaseline,
 } from '../dist/core/test-budget-baseline.js';
@@ -370,16 +370,30 @@ function parseCliArgs(argv) {
   return { changed, base, workers, files };
 }
 
+const SUMMARY_GRACE_MS = 2_000;
+
+function completedSummary(output) {
+  const line = output.slice(0, output.lastIndexOf('\n')).split('\n').at(-1);
+  if (!line?.startsWith('{"pass":')) return undefined;
+  try {
+    return JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+}
+
 function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
   return new Promise((resolveShard) => {
     const shardStart = performance.now();
     const hasSubShards = Object.keys(shard.shardSpec).length > 0;
     const nodeArgs = [
       '--import',
-      shardFilterPath,
+      pathToFileURL(shardFilterPath).href,
       '--test',
       '--experimental-test-isolation=none',
-      `--test-reporter=${reporterPath}`,
+      '--test-timeout=30000',
+      '--test-force-exit',
+      `--test-reporter=${pathToFileURL(reporterPath).href}`,
       ...shard.files,
     ];
     const child = spawn(
@@ -400,12 +414,28 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
     );
     const chunks = [];
     const errChunks = [];
-    child.stdout.on('data', (chunk) => chunks.push(chunk));
+    let cleanup;
+    let cleanedUpCode;
+    child.stdout.on('data', (chunk) => {
+      chunks.push(chunk);
+      if (cleanup !== undefined || !chunk.includes('\n')) return;
+      const summary = completedSummary(Buffer.concat(chunks).toString('utf8'));
+      if (summary === undefined) return;
+      cleanup = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          cleanedUpCode = summary.fail > 0 ? 1 : 0;
+          child.kill('SIGKILL');
+        }
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, SUMMARY_GRACE_MS).unref();
+    });
     child.stderr.on('data', (chunk) => errChunks.push(chunk));
     child.on('close', (code, signal) => {
+      clearTimeout(cleanup);
       resolveShard({
-        code: code ?? 1,
-        signal,
+        code: cleanedUpCode ?? code ?? 1,
+        signal: cleanedUpCode === undefined ? signal : null,
         wallMs: Math.round(performance.now() - shardStart),
         shard,
         stdout: Buffer.concat(chunks).toString('utf8'),
@@ -419,7 +449,7 @@ function ensureShardFilterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const filterPath = join(dir, 'lpt-shard-filter-v5.mjs');
+  const filterPath = join(dir, 'lpt-shard-filter-v6.mjs');
   const source = [
     'import { AsyncLocalStorage } from "node:async_hooks";',
     'import * as childProcess from "node:child_process";',
@@ -502,7 +532,7 @@ function ensureShardFilterFile() {
     '      }',
     '      continue;',
     '    }',
-    '    const m = /(?:\\(|at\\s+)(file:\\/\\/[^):]+|\\/.*[^):]):(\\d+):(\\d+)/.exec(trimmed);',
+    '    const m = stackFramePattern.exec(trimmed);',
     '    if (!m) continue;',
     '    let p = m[1];',
     '    let mapped;',
@@ -511,7 +541,7 @@ function ensureShardFilterFile() {
     '      try { p = fileURLToPath(p); } catch {}',
     '    }',
     '    const rel = relative(workerRoot, p).replaceAll("\\\\", "/");',
-    '    if (rel.startsWith("..")) continue;',
+    '    if (outsideRootPattern.test(rel)) continue;',
     '    if (!caller) caller = `${rel}:${m[2]}`;',
     '    if (!stackUnit) {',
     '      if (targetSet.has(rel)) stackUnit = rel;',
@@ -827,7 +857,7 @@ function ensureWorkerReporterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const reporterPath = join(dir, 'lpt-worker-reporter-v5.mjs');
+  const reporterPath = join(dir, 'lpt-worker-reporter-v6.mjs');
   const source = [
     'export default async function* reporter(source) {',
     '  const files = new Map();',
@@ -838,7 +868,10 @@ function ensureWorkerReporterFile() {
     '    if (event.type === "test:pass" || event.type === "test:fail") {',
     '      const d = event.data;',
     '      if (event.type === "test:fail") {',
-    '        const msg = d.details?.error?.stack || d.details?.error?.message || String(d.details?.error ?? "failed");',
+    '        const err = d.details?.error;',
+    '        const base = err?.stack || err?.message || String(err ?? "failed");',
+    '        const cause = err?.cause ? "\\nCaused by: " + (err.cause?.stack || err.cause?.message || String(err.cause)) : "";',
+    '        const msg = base + cause;',
     '        failures.push({ file: d.file ?? "", line: d.line ?? 0, name: d.name, nesting: d.nesting, message: msg });',
     '      }',
     '      if (d.details?.type !== "suite" && d.file !== undefined && d.line !== undefined) {',
@@ -952,7 +985,8 @@ function normalizeReportedFile(rawFile) {
     const match = /\/\*SVEGA_FILE:([^*]+)\*\//.exec(decoded);
     if (match?.[1]) return decodeURIComponent(match[1]);
   }
-  return relative(process.cwd(), rawFile).split(sep).join('/');
+  const file = rawFile.startsWith('file://') ? fileURLToPath(rawFile) : rawFile;
+  return relative(process.cwd(), file).split(sep).join('/');
 }
 
 function mapDistToSourceUnit(distRel) {

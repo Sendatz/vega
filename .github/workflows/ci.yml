@@ -18,12 +18,11 @@ jobs:
   check:
     needs: approval
     if: always()
-    runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && matrix.os || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && !contains(github.event.pull_request.labels.*.name, 'ci:macos') && 'ubuntu-latest' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # Native Windows support is tracked in https://github.com/Sendatz/vega/issues/6
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Require independent approval
         env:
@@ -33,6 +32,7 @@ jobs:
             echo "independent executable-config approval did not pass: $APPROVAL_RESULT" >&2
             exit 1
           fi
+        shell: bash
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
