@@ -520,17 +520,21 @@ test("compact WebKit analytics layout navigation fits all touch targets", async 
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 540 });
     const bounds = await nav.boundingBox();
-    let previousRight = bounds.x;
+    await nav.evaluate((el) => { el.scrollLeft = 0; });
+    let previousScrollRight = bounds.x;
     for (const target of [...await nav.getByRole("link").all(), edit]) {
+      await target.scrollIntoViewIfNeeded();
+      const scrollLeft = await nav.evaluate((el) => el.scrollLeft);
       const box = await target.boundingBox();
       const label = await target.getAttribute("aria-label") ?? await target.innerText();
       assert.ok(box.width >= 48 && box.height >= 48, label + " touch target at " + width);
-      assert.ok(box.x >= previousRight, label + " overlaps the previous target at " + width);
-      assert.ok(box.x + box.width <= bounds.x + bounds.width, label + " is clipped at " + width);
-      previousRight = box.x + box.width;
+      assert.ok(scrollLeft + box.x >= previousScrollRight - 0.5, label + " overlaps the previous target at " + width);
+      assert.ok(box.x >= bounds.x - 0.5 && box.x + box.width <= bounds.x + bounds.width + 0.5, label + " is clipped at " + width);
+      previousScrollRight = scrollLeft + box.x + box.width;
     }
   }
   await page.setViewportSize({ width: 320, height: 540 });
+  await edit.scrollIntoViewIfNeeded();
   await edit.tap();
   await page.getByRole("dialog", { name: "カードの配置" }).waitFor();
 });

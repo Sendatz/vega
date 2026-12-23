@@ -168,6 +168,17 @@ function Spark({ values, color }) {
   );
 }
 
+const ciFailureRate = (c) => {
+  const done = c ? c.success + c.failed : 0;
+  return done ? (c.failed * 100) / done : null;
+};
+
+const worsened = (current, previous, lowerIsBetter) => {
+  if (current == null || previous == null) return false;
+  const diff = Number((current - previous).toFixed(1));
+  return lowerIsBetter ? diff > 0 : diff < 0;
+};
+
 function Delta({ current, previous, unit, lowerIsBetter = false, format, cmp }) {
   const name = compareNames[cmp];
   if (current == null || previous == null) return <span className="delta neutral">{name}: データなし</span>;
@@ -204,9 +215,9 @@ function useComparison(data, cmp) {
     ? { from: String(Date.parse(data.range.from) - 7 * 86_400_000), to: String(Date.parse(data.range.to) - 7 * 86_400_000) }
     : null;
   const weekAgo = useApi("/api/overview", shifted ?? {}, { enabled: Boolean(shifted) });
-  if (!data || cmp === "none") return null;
-  if (cmp === "P7D") return weekAgo.current?.current ?? null;
-  return data.previous;
+  if (!data || cmp === "none") return { previous: null, previousCi: null };
+  if (cmp === "P7D") return { previous: weekAgo.current?.current ?? null, previousCi: weekAgo.current?.ci ?? null };
+  return { previous: data.previous, previousCi: data.previousCi ?? null };
 }
 
 function splitDuration(minutes) {
@@ -229,7 +240,7 @@ export default function Overview({ overview }) {
   });
   const dist = useApi("/api/v2/distribution", { ...rangeParams(app.range), measure: "cycle" });
   const slo = useApi("/api/v2/slo", { windowDays: app.metrics.sloWindowDays, target: app.metrics.sloTarget });
-  const previous = useComparison(overview.current, app.cmp);
+  const { previous, previousCi } = useComparison(overview.current, app.cmp);
   const head = (
     <header className="screen-head overview-head sr-only">
       <h1>概要</h1>
@@ -252,13 +263,15 @@ export default function Overview({ overview }) {
   const perDay = spanDays > 0 ? data.current.merged / spanDays : null;
   const ci = data.ci;
   const ciDone = ci ? ci.success + ci.failed : 0;
-  const ciFailRate = ciDone ? (ci.failed * 100) / ciDone : null;
+  const ciFailRate = ciFailureRate(ci);
+  const prevCiFailRate = ciFailureRate(previousCi);
   const q = dist.current?.quantiles;
   const rate = (list) => list.map((v) => (v == null ? null : 100 - v));
   const firstFail = data.current.firstTotal - data.current.firstPassed;
   const [cycleValue, cycleUnit] = splitDuration(q?.p50 ?? data.current.cycle);
   const total = live.data ? live.data.active : null;
   const comparing = app.cmp !== "none";
+  const cycleWorsened = comparing && worsened(data.current.cycle, previous?.cycle, true);
   const periodReady = overview.fresh;
   return (
     <div className="screen overview">
@@ -313,6 +326,7 @@ export default function Overview({ overview }) {
               value={ciFailRate == null ? "—" : number(ciFailRate, "", 1)}
               unit={ciFailRate == null ? "" : "%"}
               sub={ciDone ? ci.failed + " / " + ciDone + " 件が失敗" + (ci.pending ? " · 保留 " + ci.pending : "") : "判定済みの CI がありません"}
+              delta={comparing ? <Delta cmp={app.cmp} current={ciFailRate} previous={prevCiFailRate} lowerIsBetter unit=" pt" /> : null}
               spark={rate(find("ci.successRate"))}
               color="var(--chart-primary)"
             />,
@@ -320,7 +334,9 @@ export default function Overview({ overview }) {
               ready={periodReady}
               id="cycle"
               name="サイクルタイム P50"
-              href={screenHref("analytics", { section: "flow" }, app.params)}
+              href={cycleWorsened
+                ? screenHref("tasks", { view: "merged", sort: "minutes:desc" }, app.params)
+                : screenHref("analytics", { section: "flow" }, app.params)}
               value={cycleValue}
               unit={cycleUnit}
               sub={"P95 " + duration(q?.p95) + " · " + (dist.current?.n ?? "—") + " 件"}

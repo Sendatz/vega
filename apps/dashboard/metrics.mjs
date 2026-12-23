@@ -202,6 +202,15 @@ export function overview({
           pending: merges.filter((r) => r.ci === "pending").length,
         }
       : null;
+  const prevMerges = selectEvidence(index, start - width, start, observedAt).rows.filter((r) => r.inWindow && r.pr != null);
+  const previousCi =
+    runs !== null && prevMerges.length
+      ? {
+          success: prevMerges.filter((r) => r.ci === "success").length,
+          failed: prevMerges.filter((r) => r.ci === "failure").length,
+          pending: prevMerges.filter((r) => r.ci === "pending").length,
+        }
+      : null;
   const ciWarning = merges.some((r) => r.ciReason)
     ? "一部のマージは CI 結果が未取得またはキャンセル済みです。"
     : null;
@@ -218,6 +227,7 @@ export function overview({
     series,
     tasks,
     ci,
+    previousCi,
   };
 }
 export function ask(snapshot, q) {
