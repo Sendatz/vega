@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { mkdir, writeFile } from 'node:fs/promises';
 
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 import { after, before, test } from 'node:test';
 
@@ -168,7 +168,7 @@ test('Quint prefers the worktree binary, then the nearest formal binary, then PA
   const resolved = await resolveExternalQuint({
     worktreeRoot,
     packDirs: [join(root, 'pack')],
-    env: { PATH: `${worktreeBin}:${formalBin}:${externalBin}` },
+    env: { PATH: [worktreeBin, formalBin, externalBin].join(delimiter) },
   });
   assert.equal(resolved.binary, external);
   assert.ok(resolved.skippedLocal.includes(local));
@@ -177,7 +177,7 @@ test('Quint prefers the worktree binary, then the nearest formal binary, then PA
   const withoutExternal = await resolveExternalQuint({
     worktreeRoot,
     packDirs: [join(root, 'pack')],
-    env: { PATH: `${worktreeBin}:${formalBin}` },
+    env: { PATH: [worktreeBin, formalBin].join(delimiter) },
   });
   assert.equal(withoutExternal.binary, undefined);
   assert.ok(withoutExternal.skippedLocal.includes(local));

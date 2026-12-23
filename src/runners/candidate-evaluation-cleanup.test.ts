@@ -28,7 +28,7 @@ test('a thrown callback keeps the known tree and plan and removes the checkout',
   assert.deepEqual(await readdir(options.cacheRoot), []);
 });
 
-test('a cleanup error invalidates a successful callback', async (t) => {
+test('a cleanup error invalidates a successful callback', { skip: process.platform === 'win32' }, async (t) => {
   const { options, candidateTreeSha } = await fixture(t);
   const result = await evaluateCandidate(options, async () => {
     await rename(options.cacheRoot, options.cacheRoot + '.moved');

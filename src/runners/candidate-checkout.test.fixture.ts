@@ -145,8 +145,9 @@ async function files(directory: string): Promise<Record<string, string>> {
   const found: Record<string, string> = {};
   for (const entry of entries) {
     const path = join(entry.parentPath, entry.name);
-    if (entry.isSymbolicLink()) found[relative(directory, path)] = `-> ${await readlink(path)}`;
-    else if (entry.isFile()) found[relative(directory, path)] = (await readFile(path)).toString('base64');
+    const key = relative(directory, path).replaceAll('\\', '/');
+    if (entry.isSymbolicLink()) found[key] = `-> ${await readlink(path)}`;
+    else if (entry.isFile()) found[key] = (await readFile(path)).toString('base64');
   }
   return found;
 }

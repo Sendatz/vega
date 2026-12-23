@@ -74,7 +74,7 @@ test('keeps the longest file name when a shorter one matches its start', () => {
   assert.deepEqual([...result.fileLoads], [0]);
 });
 
-test('a longer split name cannot hide a second file load beside a printed checkmark', async (context) => {
+test('a longer split name cannot hide a second file load beside a printed checkmark', { skip: process.platform === 'win32' }, async (context) => {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
   const root = await mkdtemp(join(cacheRoot, 'fold-spec-loads-'));

@@ -257,3 +257,7 @@ export function commitNames(repo: string, parent: string, names: readonly Buffer
   const tree = writeLooseGitObjectSync(repo, 'tree', Buffer.concat(rawEntries));
   return writeLooseCommitSync(repo, { tree, parents: [parent], message: 'names' });
 }
+
+export function hooksConfig(hooks: string): string {
+  return `[core]\n\thooksPath = ${hooks.replaceAll('\\', '/')}\n`;
+}

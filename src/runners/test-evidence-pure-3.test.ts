@@ -6,7 +6,9 @@ import { classifyTestExecution } from './test-evidence.js';
 
 import { node22, oneTestReport, printedPoints, specStatusWithFiles, tap, totals } from './test-evidence.test.fixture.js';
 
-test('does not join adjacent Node 22 spec tests that together spell a file name', async (context) => {
+const posixOnly = { skip: process.platform === 'win32' };
+
+test('does not join adjacent Node 22 spec tests that together spell a file name', posixOnly, async (context) => {
   const report = ['✔ a (1ms)', '✔ b (2ms)', ...totals('ℹ', 2, 0, 2, 0)];
   assert.equal(await specStatusWithFiles(context, ['a (1ms)\n✔ b'], report), 'success');
   const many = Array.from({ length: 300 }, (_, index) => `✔ case ${index} (1ms)`);
@@ -27,12 +29,12 @@ test('closes a Node 22 spec suite by its complete name', () => {
   assert.equal(node22(...report('﹣ pending (0.1ms) # SKIP'), ...totals('ℹ', 1, 1, 0, 1)), 'skipped');
 });
 
-test('keeps a Node 22 spec point that only a longer file name would cover', async (context) => {
+test('keeps a Node 22 spec point that only a longer file name would cover', posixOnly, async (context) => {
   const report = ['✔ a (1ms)', 'b (2ms)', '✔ c (3ms)', ...totals('ℹ', 2, 0, 2, 0)];
   assert.equal(await specStatusWithFiles(context, ['a (1ms)\nb', 'a (1ms)\nb (2ms)\n✔ c'], report), 'success');
 });
 
-test('counts two empty Node 22 spec loads with one normalized name beside a longer file that covers both', async (context) => {
+test('counts two empty Node 22 spec loads with one normalized name beside a longer file that covers both', posixOnly, async (context) => {
   const pairs = [
     ['a\x1b[31mb\nend', 'ab\nend', 'ab\nend'],
     ['a\nb\nend', 'a\r\nb\nend', 'a\nb\nend'],

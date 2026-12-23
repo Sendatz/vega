@@ -6,7 +6,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 
 import { createRequire } from 'node:module';
 
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 import { test } from 'node:test';
 
@@ -97,7 +97,7 @@ test('Playwright previews and runs trusted pack commands with cache evidence and
   assert.match(formatVerifyReportText(report), /^Verify pass\n/);
   const dryCustom = await runUiVerify({ ...trusted, dryRun: true });
   assert.match(formatVerifyReportText(dryCustom), /^Verify dry-run\n/);
-  assert.ok(report.reportPath.startsWith(cachePaths.evidenceDir + '/'));
+  assert.ok(report.reportPath.startsWith(cachePaths.evidenceDir + sep));
   assert.deepEqual(JSON.parse(await readFile(report.reportPath, 'utf8')), ['from-pack', 'one spec']);
   assert.deepEqual(await readdir(worktreeRoot), []);
 });

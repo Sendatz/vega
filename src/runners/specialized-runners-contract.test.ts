@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
 
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 import { test } from 'node:test';
 
@@ -225,10 +225,10 @@ test('Playwright puts each run report and screenshots in cache and rejects a wor
       assert.ok(args.includes('--update-snapshots=none'));
       const artifacts = args[args.indexOf('--output') + 1];
       const reportPath = env.PLAYWRIGHT_JSON_OUTPUT_FILE;
-      assert.ok(artifacts && artifacts.startsWith(cachePaths.evidenceDir + '/'));
-      assert.ok(reportPath && reportPath.startsWith(cachePaths.evidenceDir + '/'));
-      assert.ok(env.PLAYWRIGHT_LAST_RUN_OUTPUT_FILE?.startsWith(cachePaths.evidenceDir + '/'));
-      assert.ok(env.PLAYWRIGHT_TRANSFORM_CACHE_DIR?.startsWith(cachePaths.evidenceDir + '/'));
+      assert.ok(artifacts && artifacts.startsWith(cachePaths.evidenceDir + sep));
+      assert.ok(reportPath && reportPath.startsWith(cachePaths.evidenceDir + sep));
+      assert.ok(env.PLAYWRIGHT_LAST_RUN_OUTPUT_FILE?.startsWith(cachePaths.evidenceDir + sep));
+      assert.ok(env.PLAYWRIGHT_TRANSFORM_CACHE_DIR?.startsWith(cachePaths.evidenceDir + sep));
       await mkdir(artifacts);
       await writeFile(join(artifacts, 'screenshot.png'), 'image');
       await writeFile(reportPath, '{}');

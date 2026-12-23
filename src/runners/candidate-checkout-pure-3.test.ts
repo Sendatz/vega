@@ -41,7 +41,7 @@ for (const { name, names, tree } of collisions.slice(6)) {
   });
 }
 
-test('materializes symlinks, submodules, equal peers and decomposed names as stored', async (t) => {
+test('materializes symlinks, submodules, equal peers and decomposed names as stored', { skip: process.platform === 'win32' }, async (t) => {
   const { repo, root, base, input } = await fixture(t);
   const outside = join(root, 'outside');
   await writeFile(outside, 'o\n');

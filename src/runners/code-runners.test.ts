@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { mkdir, readdir, realpath } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { describe, test } from 'node:test';
 import { previewTestCommand, runGenericTest } from './generic.js';
 import { runTsJsDepcruise, runTsJsTest, runTsJsTypecheck } from './ts-js.js';
-import { fixture, put } from './code-runners.test.fixture.js';
+import { fixture, printScratchDirectories as command, put } from './code-runners.test.fixture.js';
 
 describe('iso-1', { concurrency: 2 }, () => {
 test('typechecks workspace configs with their local compiler and no executable shim', async (context) => {
@@ -107,7 +107,7 @@ test('generic tests use and clean up temporary directories outside the worktree'
   const root = options.profile.worktreeRoot;
   const cacheRoot = options.cachePaths.rootDir;
   const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot,
-    spec: { command: 'test -d "$TMPDIR" && test -d "$XDG_CACHE_HOME" && printf "%s\\n" "$TMPDIR" "$XDG_CACHE_HOME"', env: { TMPDIR: root, XDG_CACHE_HOME: root } },
+    spec: { command, env: { TMPDIR: root, XDG_CACHE_HOME: root } },
   } as const;
   const blocked = await runGenericTest({ ...testOptions, cacheRoot: join(root, 'forbidden-cache') });
   assert.equal(blocked.status, 'error');
@@ -118,7 +118,7 @@ test('generic tests use and clean up temporary directories outside the worktree'
   assert.equal(new Set(directories).size, 2);
   const canonicalCache = await realpath(cacheRoot);
   for (const directory of directories) {
-    assert.ok(directory.startsWith(`${canonicalCache}/`));
+    assert.ok(directory.startsWith(canonicalCache + sep));
     await assert.rejects(readdir(directory), { code: 'ENOENT' });
   }
   assert.deepEqual(await readdir(root), []);

@@ -15,6 +15,7 @@ import type { ReadinessClock } from './feature-ready.js';
 const script = fileURLToPath(new URL('../../scripts/verification/feature-driver-fixture.mjs', import.meta.url));
 
 function quote(value: string): string {
+  if (process.platform === 'win32') return `"${value.replaceAll('"', '""')}"`;
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 

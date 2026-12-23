@@ -68,7 +68,7 @@ test('strict evaluation preserves callback error identity', async (t) => {
   assert.deepEqual(await readdir(options.cacheRoot), []);
 });
 
-test('strict evaluation rejects cleanup errors after a valid receipt on a non-empty checkout', async (t) => {
+test('strict evaluation rejects cleanup errors after a valid receipt on a non-empty checkout', { skip: process.platform === 'win32' }, async (t) => {
   const { options } = await fixture(t);
   await assert.rejects(
     evaluateCandidate(
