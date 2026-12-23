@@ -32,6 +32,8 @@ import { evidenceStamp, liveEvents } from "./live-events.mjs";
 import { fileStamp, readJsonFile } from "./json-store.mjs";
 import { createRepoSettings } from "./repo-settings.mjs";
 import { createAnnotations } from "./annotations.mjs";
+import { createProposals } from "./proposals.mjs";
+import { validateAskArtifacts } from "./ask-tools.mjs";
 import { cachePath as translationCachePath } from "./translate.mjs";
 
 const run = promisify(execFile);
@@ -680,6 +682,7 @@ export async function collector(cwd, env = process.env) {
   collect.repoSettings = repoSettings;
   collect.conversations = createConversations({ root: repoRoot });
   collect.annotations = createAnnotations({ root: repoRoot });
+  collect.proposals = createProposals({ root: repoRoot });
   collect.ai = createAI({ root: join(root, "repos", key), env });
   collect.pr = createPullRequestReader({
     root,
@@ -831,20 +834,23 @@ export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) 
               return fail(400);
             }
             const metrics = input.engine === "metrics";
+            const reference = ({ sources, artifacts, trends }) => input.includeReference === false
+              ? { sources, prUnavailable: false, artifacts: validateAskArtifacts(), trends: [] }
+              : { sources, prUnavailable: false, artifacts, trends };
             const model = metrics ? null : await collect.ai?.prepareChat?.(input.engine, input.route);
             if (!metrics && !model) return fail(409);
             if (res.destroyed) return;
             if (!metrics && input.includeReference === false) {
               const { question, turns } = input;
-              return await sendAsk(req, res, model, { question, turns }, { sources: [], prUnavailable: false }, json, fail, true);
+              return await sendAsk(req, res, model, { question, turns }, reference({ sources: [] }), json, fail, true);
             }
             const snapshot = await collect((range.to - range.from) / 86400000, range, 60, false, false, input);
             if (metrics) {
-              const { answer, sources } = chatMetrics(snapshot, range, input);
-              return await sendAsk(req, res, async () => answer, null, { sources, prUnavailable: false }, json, fail, true);
+              const result = chatMetrics(snapshot, range, input);
+              return await sendAsk(req, res, async () => result.answer, null, reference(result), json, fail, true);
             }
-            const { request, sources } = chatContext(snapshot, range, input);
-            return await sendAsk(req, res, model, request, { sources, prUnavailable: false }, json, fail, true);
+            const result = chatContext(snapshot, range, input);
+            return await sendAsk(req, res, model, result.request, reference(result), json, fail, true);
           }
           const q = url.searchParams.get("q")?.trim() ?? "";
           if (Object.keys(input).length !== 0 || !q || q.length > 500) return fail(400);

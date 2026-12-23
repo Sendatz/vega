@@ -1,3 +1,4 @@
+import { detectTrends, executeAskTool, suggestAskArtifacts, UNTRUSTED_DATA_INSTRUCTION } from "./ask-tools.mjs";
 import { validHistory, validPrompt } from "./conversation.mjs";
 import { ask } from "./metrics.mjs";
 import { parseRange, resolveRange } from "./time-range.mjs";
@@ -93,6 +94,14 @@ export function chatTaskIds({ question, turns }) {
     .map(ids).find((matches) => matches.length) ?? []).slice(0, 8);
 }
 
+export function chatEnrichment(snapshot, range, { question } = {}) {
+  const rangeQuery = "from=" + range.from + "&to=" + range.to;
+  const trends = detectTrends({ snapshot, rangeParams: rangeQuery });
+  return { trends, artifacts: suggestAskArtifacts(question, { trends, rangeQuery }) };
+}
+const withCitations = (sources, trends) =>
+  [...new Set([...sources, ...trends.flatMap((trend) => trend.citations)])].slice(0, 24);
+
 export function chatContext(snapshot, range, { question, turns, engine }) {
   const apple = engine === "apple";
   const limit = apple ? 2 : 8;
@@ -108,8 +117,13 @@ export function chatContext(snapshot, range, { question, turns, engine }) {
     id: clean(row.id, 128), stage: clean(row.stage, 80), model: clean(row.model, 80),
     minutes: row.minutes, stageMinutes: row.stageMinutes, failures: row.failures,
   });
+  const { trends, artifacts } = chatEnrichment(snapshot, range, { question });
   const context = {
     range,
+    untrustedDataNotice: UNTRUSTED_DATA_INSTRUCTION,
+    trends: trends.slice(0, 5),
+    toolObservations: executeAskTool("get_task_evidence",
+      { limit: apple ? 2 : 4, ...(selected[0] ? { taskId: selected[0] } : {}) }, { snapshot }).rows,
     ...(apple && { verifiedBrief: `${range.label}。 ${ask(snapshot, "今どんな感じ？").answer}` +
       (Number.isFinite(snapshot.current?.cycle) ? ` タスク作成からマージまでの中央値は ${snapshot.current.cycle} 分です。` : "") }),
     coverage: { source: snapshot.source, observedAt: snapshot.updatedAt, warnings: snapshot.warnings?.length ?? 0 },
@@ -130,7 +144,9 @@ export function chatContext(snapshot, range, { question, turns, engine }) {
   const sources = ["Vega · " + range.label, ...new Set(details
     .map((row) => row.id).filter((id) => /^[a-z0-9_-]{1,128}$/i.test(id)).map((id) => "task:" + id))];
   return {
-    sources,
+    sources: withCitations(sources, trends),
+    artifacts,
+    trends,
     request: { context, turns, question },
   };
 }
@@ -151,6 +167,7 @@ export function chatMetrics(snapshot, range, { question, turns }) {
     }
   }
   result ??= ask(snapshot, "今どんな感じ？");
-  return { ...result, answer: `${range.label}。 ${result.answer}`,
-    sources: result.sources.map((source) => source.replace(/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)$/, "pr:$1")) };
+  const { trends, artifacts } = chatEnrichment(snapshot, range, { question });
+  const sources = result.sources.map((source) => source.replace(/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)$/, "pr:$1"));
+  return { ...result, answer: `${range.label}。 ${result.answer}`, sources: withCitations(sources, trends), artifacts, trends };
 }
