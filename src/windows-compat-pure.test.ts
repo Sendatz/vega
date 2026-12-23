@@ -271,11 +271,20 @@ test('orchestrators are found through the Windows spelling of the search path', 
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'svega-windows-path-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await writeFile(join(directory, 'orca.EXE'), '', { mode: 0o755 });
-  const find = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => {
-    const orca = detectOrchestrators({ env, platform, homeDir: directory }).find(({ kind }) => kind === 'orca');
-    return orca?.available ? orca.path : undefined;
-  };
-  assert.equal(find({ Path: directory }, 'win32'), join(directory, 'orca.EXE'));
-  assert.equal(find({ PATH: '', Path: directory }, 'win32'), undefined);
-  assert.equal(find({ Path: directory }, 'linux'), undefined);
+  const find = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => detectOrchestrators({ env, platform, homeDir: directory }).find(({ kind }) => kind === 'orca');
+  assert.deepEqual(find({ Path: directory }, 'win32'), { kind: 'orca', available: true, path: join(directory, 'orca.EXE') });
+  assert.deepEqual(find({ PATH: '', Path: directory }, 'win32'), { kind: 'orca', available: false });
+  assert.deepEqual(find({ Path: directory }, 'linux'), { kind: 'orca', available: false });
+});
+
+test('a Windows symlink placeholder pack resolves only inside the worktree', async (t) => {
+  const repo = join(await realpath(await mkdtemp(join(tmpdir(), 'svega-windows-link-'))), 'repo');
+  const { platform } = process;
+  t.after(() => { Object.defineProperty(process, 'platform', { value: platform }); return rm(dirname(repo), { recursive: true, force: true }); });
+  initCommittedGitRepo(repo, { 'pack/svega-pack.json': '{"version":1,"id":"p","name":"P","scope":"team"}', inside: 'pack', escaping: '../outside', '../outside/svega-pack.json': '{}' });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  for (const link of ['inside', 'escaping']) assert.equal(tryExecGitSyncInProcess(repo, ['update-index', '--add', '--cacheinfo', `120000,${'1'.repeat(40)},${link}`]), '');
+  const resolvePack = (link: string) => resolvePackSourceReadOnly({ id: 'p', source: `./${link}`, addedAt: '2026-01-01T00:00:00.000Z' }, { cachePacksDir: join(repo, '../cache'), worktreeRoot: repo });
+  assert.equal((await resolvePack('inside')).packDir, join(repo, 'pack'));
+  await assert.rejects(resolvePack('escaping'), /stay inside the worktree/);
 });
