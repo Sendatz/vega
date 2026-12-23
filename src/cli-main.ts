@@ -26,6 +26,8 @@ import { parseFeatureArguments } from './cli-feature-arguments.js';
 import { assertHoldRecordingOptions } from './cli-hold-options.js';
 import { landedIncidents } from './cli-landed-incidents.js';
 import { runTaskRecords, type TaskRecordAction } from './cli-interventions.js';
+import { runPackEvolution, type PackEvolutionAction } from './cli-evolution.js';
+import { addDetectorBacktest, backtestFile, defaultBacktestStorePath, defaultStructuralFixStorePath, loadRecords, parseBacktestOrigin, updateRecords } from './core/evolution-store.js';
 import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch } from './cli-features.js';
 import { assertFeatureSources } from './cli-feature-sources.js';
 import { prepareLandedSources } from './cli-feature-sources.js';
@@ -323,7 +325,10 @@ const commands = {
       + '       svega pack sync [--update-all-checksums] [--ttl-seconds <n>]\n'
       + '       svega pack migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
       + '       svega pack add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
-      + '       svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--regex] [--files <glob>] [--suggested-fix <hint>] [--severity <error|warn>] [--ratchet-mode <diff-lines|diff-files|baseline-fingerprint>] [--samples <path> [--promote <pack-dir>]]\n'
+      + '       svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--regex] [--files <glob>] [--suggested-fix <hint>] [--severity <error|warn>] [--ratchet-mode <diff-lines|diff-files|baseline-fingerprint>] [--samples <path> [--promote <pack-dir>] [--cause <cause-id>] [--at <UTC>] [--no-record]]\n'
+      + '       svega pack backtests [--rule <rule-id>] [--cause <cause-id>]\n'
+      + '       svega pack record-fix --cause <cause-id> --layer <design|types|static-rules|runtime-checks|formal-models|review> --by <operator> --summary <text> [--rule <rule-id>] [--pr <n>] [--commit <sha>] [--at <UTC>]\n'
+      + '       svega pack fixes [--cause <cause-id>] [--layer <layer>]\n'
       + '       svega pack test-restriction <path> (--command <cmd> | --write <file>)\n'
       + '       svega pack export-shared <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--include-checks-tests-and-verify]\n'
       + '       svega pack find-recurring-issues [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
@@ -340,6 +345,7 @@ const commands = {
       'finding-scope': option, ratchet: option, severity: option, locked: flag,
       lookback: option, 'min-occurrences': option, format: option, 'rules-file': option, pack: option, ids: option, 'dry-run': flag,
       samples: option, promote: option, 'suggested-fix': option, 'ratchet-mode': option,
+      'no-record': flag, cause: option, rule: option, layer: option, by: option, at: option, summary: option, pr: option, commit: option,
     },
     summary: 'Create and manage rule packs for checks, tests and restricted operations.',
     group: 'checks',
@@ -1757,22 +1763,60 @@ async function packSynthRule(args: Invocation): Promise<number> {
   if (promoteArg !== undefined && samplesPath === undefined) {
     throw new Error('--promote requires --samples so the rule is backtested before promotion');
   }
+  const causeId = args.value('cause');
+  const at = args.value('at');
   if (samplesPath === undefined) {
+    const unused = causeId !== undefined ? '--cause' : at !== undefined ? '--at' : args.flag('no-record') ? '--no-record' : undefined;
+    if (unused !== undefined) throw new Error(`${unused} requires --samples`);
     args.print({ rule }, JSON.stringify(rule, null, 2));
     return 0;
   }
+  const origin = parseBacktestOrigin({ at: at ?? new Date().toISOString(), causeId });
   const samples = await loadPatternBacktestSamples(resolve(args.cwd, samplesPath));
   const backtest = backtestPatternRule(rule, samples);
+  const evidenceDir = args.flag('no-record') ? undefined : await backtestEvidenceDir(args);
   const promotion = promoteArg === undefined || !backtest.passed
     ? undefined
     : await promoteSynthesizedRule(args, required(promoteArg, '--promote'), rule, samples);
-  args.print({ rule, backtest, ...promotion }, [
+  const recorded = evidenceDir === undefined ? undefined : await updateRecords(evidenceDir, backtestFile, (items) => addDetectorBacktest(items, {
+    ...origin,
+    ruleId: rule.id,
+    passed: backtest.passed,
+    promoted: promotion?.promoted === true,
+    sampleCount: samples.length,
+    truePositives: backtest.truePositives,
+    trueNegatives: backtest.trueNegatives,
+    falsePositives: backtest.falsePositives,
+    falseNegatives: backtest.falseNegatives,
+  }));
+  args.print({ rule, backtest, ...promotion, ...(recorded === undefined ? {} : { recorded }) }, [
     `Backtest ${backtest.passed ? 'passed' : 'failed'} for ${rule.id}: ${backtest.truePositives} true positives, `
       + `${backtest.trueNegatives} true negatives, ${backtest.falsePositives} false positives, ${backtest.falseNegatives} false negatives`,
     ...backtest.failures.map(({ file, expected }) => `  ${file}: expected ${expected ? 'a match' : 'no match'}`),
     ...(promotion === undefined ? [] : [promotion.notice]),
   ].join('\n'));
   return backtest.passed ? 0 : 1;
+}
+
+async function backtestEvidenceDir(args: Invocation): Promise<string | undefined> {
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  if (root === undefined) return undefined;
+  const { evidenceDir } = await autopilotState(args, args.cwd, root, (dir) => [dirname(dir), defaultBacktestStorePath(dir), join(dir, 'work.lock')]);
+  await loadRecords(evidenceDir, backtestFile);
+  return evidenceDir;
+}
+
+async function packEvolution(action: PackEvolutionAction, args: Invocation): Promise<number> {
+  const root = await repoRoot(args.cwd).catch(() => {
+    throw new Error(`Run svega pack ${action} inside a Git repository.`);
+  });
+  const state = await autopilotState(args, args.cwd, root, (dir) => [
+    dirname(dir),
+    defaultBacktestStorePath(dir),
+    defaultStructuralFixStorePath(dir),
+    join(dir, 'work.lock'),
+  ]);
+  return runPackEvolution(action, args, state);
 }
 
 async function promoteSynthesizedRule(
@@ -2155,6 +2199,9 @@ async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
     'add-pattern-check': 'add-rule',
     'add-rule': 'add-rule',
     'synth-rule': 'synth-rule',
+    backtests: 'backtests',
+    'record-fix': 'record-fix',
+    fixes: 'fixes',
     'test-restriction': 'test-guard',
     'test-guard': 'test-guard',
     'export-shared': 'promote',
@@ -2178,6 +2225,7 @@ async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
   if (action === 'promote') return packPromote(args, operand);
   if (action === 'add-rule') return packAddRule(args, operand);
   if (action === 'synth-rule') return packSynthRule(args);
+  if (action === 'backtests' || action === 'record-fix' || action === 'fixes') return packEvolution(action, args);
   if (action === 'list') {
     const entries = await registries();
     args.print(entries, entries.map(({ id, scope, source }) => `${id} (${scope ?? 'manifest'}) — ${source}`).join('\n') || 'No registered policy packs');
