@@ -24,6 +24,7 @@ export async function makeCheckedTask(t: TestContext) {
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
   }, root);
   const nodeBin = join(root, 'node-bin');

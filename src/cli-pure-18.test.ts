@@ -3,6 +3,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fixture, invoke } from './cli-ext.test.fixture.js';
+import { checkOutLinkCommit } from './cli-test-runner.test.fixture.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 
 test('mission prepare reads repository-local pack procedures from the job worktree', async (t) => {
@@ -43,7 +44,13 @@ test('mission prepare reads repository-local pack procedures from the job worktr
     assert.doesNotMatch(prompt, /Uncommitted source convention/);
   }
 
-  const redirected = await invoke(...args, '--base', redirectedBase);
+  const linkedCheckout = join(root, 'linked');
+  if (process.platform === 'win32') {
+    checkOutLinkCommit(cwd, linkedCheckout, 'linked', redirectedBase);
+    writeFileSync(join(linkedCheckout, '.svega.json'), JSON.stringify({ packs: ['./policy'] }));
+    writeFileSync(join(linkedCheckout, 'policy'), outsidePack.replaceAll('\\', '/'));
+  }
+  const redirected = await invoke(...args, '--base', redirectedBase, ...(process.platform === 'win32' ? ['--worktree', linkedCheckout] : []));
   assert.equal(redirected.code, 1);
   assert.match(redirected.stderr, /In-repo pack source must stay inside the worktree/);
   assert.doesNotMatch(redirected.stdout, /External file content|Uncommitted source convention/);

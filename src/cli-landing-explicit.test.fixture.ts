@@ -107,7 +107,7 @@ export async function reviewedTask(t: test.TestContext) {
     'notes.txt': notes(),
   }, 'init');
   git(root, 'init', '-b', 'main', '--bare', origin);
-  git(repo, 'remote', 'add', 'origin', origin);
+  git(repo, 'remote', 'add', 'origin', origin.replaceAll('\\', '/'));
   git(repo, 'push', '-u', 'origin', 'main');
   git(repo, 'push', 'origin', 'main:refs/heads/release');
   git(repo, 'remote', 'set-head', 'origin', 'main');

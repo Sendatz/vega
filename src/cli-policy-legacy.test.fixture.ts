@@ -193,5 +193,14 @@ export async function fixture(t: TestContext, specSource: string | Buffer = debt
   const check = (...args: string[]) => run('check', ...args);
   const path = (file: string) => join(cwd, file);
   const read = { path, text: (file: string) => readFileSync(path(file), 'utf8') };
-  return { set, check, git, read, audit: () => run('nightly-audit'), snapshot, legacy };
+  const checkOutCrlf = (file: string) => {
+    if (process.platform === 'win32') {
+      set(file, crlf(read.text(file)));
+      assert.ok(tryRefreshWorktreeIndexStatCacheSync(cwd));
+      return;
+    }
+    rmSync(path(file));
+    git('checkout', '--', file);
+  };
+  return { set, check, checkOutCrlf, git, read, audit: () => run('nightly-audit'), snapshot, legacy };
 }

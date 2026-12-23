@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -77,6 +77,25 @@ export function shellScript(command: string, args: readonly string[]): string | 
   return args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1');
 }
 
+export function checkOutLinkCommit(repo: string, worktree: string, branch: string, commit: string): void {
+  const git = (cwd: string, ...args: string[]): void => {
+    if (tryExecGitSyncInProcess(cwd, args, cleanTemplateGitEnv) === undefined) {
+      throw new Error(`Unsupported in-process git fixture command: git ${args.join(' ')}`);
+    }
+  };
+  git(repo, 'worktree', 'add', '-q', '-b', branch, worktree, `${commit}~1`);
+  git(worktree, 'update-ref', `refs/heads/${branch}`, commit);
+  git(worktree, 'read-tree', commit);
+}
+
+export function linkNodeExecutable(target: string): void {
+  try {
+    symlinkSync(process.execPath, target, 'file');
+  } catch {
+    linkSync(process.execPath, target);
+  }
+}
+
 export function svegaBinary(t: { after(fn: () => void): void }, home: string): string {
   const script = join(process.cwd(), 'bin', 'svega');
   if (process.platform !== 'win32') return script;
@@ -89,7 +108,7 @@ if (basename(process.execPath) === 'svega.exe') {
 }
 `);
   const binary = join(home, 'svega.exe');
-  copyFileSync(process.execPath, binary);
+  linkNodeExecutable(binary);
   const previous = process.env.NODE_OPTIONS;
   process.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`;
   t.after(() => {
@@ -99,11 +118,15 @@ if (basename(process.execPath) === 'svega.exe') {
   return binary;
 }
 
-const cleanTemplateGitEnv: NodeJS.ProcessEnv = {
-  PATH: process.env.PATH,
+export const hermeticGitEnv = {
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_ATTR_NOSYSTEM: '1',
+} as const;
+
+const cleanTemplateGitEnv: NodeJS.ProcessEnv = {
+  PATH: process.env.PATH,
+  ...hermeticGitEnv,
   GIT_AUTHOR_NAME: 'Test User',
   GIT_AUTHOR_EMAIL: 'test@example.com',
   GIT_COMMITTER_NAME: 'Test User',
@@ -361,7 +384,7 @@ function tryEvalSimpleGhShimOnPath(
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
   explicitBinDir?: string,
 ): WorkExecResult | undefined {
-  const rawPath = explicitBinDir ?? options.env.PATH;
+  const rawPath = explicitBinDir ?? envPath(options.env);
   if (!rawPath) return undefined;
   for (const dir of explicitBinDir !== undefined ? [explicitBinDir] : rawPath.split(delimiter)) {
     if (!dir) continue;
@@ -938,21 +961,41 @@ function transpileSimpleEsmToCommonJs(source: string): string {
 const builtinRequire = createRequire(import.meta.url);
 const realNodeExecPath = realpathSync(process.execPath);
 
+const nodeLauncherNames = process.platform === 'win32' ? ['node.com', 'node.exe', 'node.bat', 'node.cmd'] : ['node'];
+
+function envPath(env: NodeJS.ProcessEnv): string | undefined {
+  return env.PATH ?? (process.platform === 'win32' ? env.Path : undefined);
+}
+
 function isRealNodeOnPath(rawPath: string | undefined): boolean {
   if (!rawPath) return false;
   for (const dir of rawPath.split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, 'node');
-    const st = statSync(candidate, { throwIfNoEntry: false });
-    if (st?.isFile() && (st.mode & 0o111) !== 0) {
-      try {
-        return realpathSync(candidate) === realNodeExecPath;
-      } catch {
-        return false;
+    for (const name of nodeLauncherNames) {
+      const candidate = join(dir, name);
+      const st = statSync(candidate, { throwIfNoEntry: false });
+      if (st?.isFile() && (process.platform === 'win32' || (st.mode & 0o111) !== 0)) {
+        try {
+          return realpathSync(candidate) === realNodeExecPath;
+        } catch {
+          return false;
+        }
       }
     }
   }
   return false;
+}
+
+function expandNpmRunScript(script: string, cwd: string): string {
+  const name = /^npm run ([\w:-]+)$/.exec(script)?.[1];
+  if (name === undefined) return script;
+  try {
+    const pkg: unknown = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
+    const body = isObjectRecord(pkg) && isObjectRecord(pkg.scripts) ? pkg.scripts[name] : undefined;
+    return typeof body === 'string' && body.startsWith('node ') ? body : script;
+  } catch {
+    return script;
+  }
 }
 
 function discoverInProcessTestFiles(root: string): string[] {
@@ -981,7 +1024,8 @@ function discoverInProcessTestFiles(root: string): string[] {
 }
 
 function parseSimpleShellWords(script: string): string[] | undefined {
-  if (/[\0\r\n|&;<>()`$\\]/.test(script)) return undefined;
+  const windows = process.platform === 'win32';
+  if ((windows ? /[\0\r\n|&<>^%!]/ : /[\0\r\n|&;<>()`$\\]/).test(script)) return undefined;
   const words: string[] = [];
   let cur = '';
   let hasToken = false;
@@ -993,7 +1037,7 @@ function parseSimpleShellWords(script: string): string[] | undefined {
       if (ch === quote) quote = null;
       else cur += ch;
       hasToken = true;
-    } else if (ch === "'" || ch === '"') {
+    } else if (ch === '"' || (ch === "'" && !windows)) {
       quote = ch;
       hasToken = true;
     } else if (ch === ' ' || ch === '\t') {
@@ -1418,10 +1462,10 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
   if (script !== undefined) {
     const shRes = tryEvalSimpleShellProbe(script, execOptions);
     if (shRes !== undefined) return immediateWorkExecResult(shRes);
-    const words = parseSimpleShellWords(script);
+    const words = parseSimpleShellWords(expandNpmRunScript(script, execOptions.cwd));
     if (words !== undefined && words[0] !== undefined) {
       const first = words[0];
-      if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(execOptions.env.PATH))) {
+      if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
         return tryRunInProcessNodeScript(words.slice(1), execOptions, true).then((nodeRes) =>
           nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
       }
@@ -1438,7 +1482,7 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
       }
     }
   }
-  if (command === process.execPath || ((basename(command) === 'node' || basename(command) === 'node.exe') && isRealNodeOnPath(execOptions.env.PATH))) {
+  if (command === process.execPath || ((basename(command) === 'node' || basename(command) === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
     return tryRunInProcessNodeScript(args, execOptions, true).then((nodeRes) =>
       nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
   }

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 
 test('mission gate preserves the missing JavaScript integration diagnostic', async (t) => {
@@ -48,7 +48,8 @@ async function runMissingMissionTest(t: import('node:test').TestContext, mode: '
   );
   const options = ['--cwd', cwd, '--home', home, '--json'];
   const env = {
-    PATH: `${dirname(process.execPath)}${process.env.PATH === undefined ? '' : `:${process.env.PATH}`}`,
+    ...hermeticGitEnv,
+    PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),
     SVEGA_CACHE_DIR: join(root, 'cache'),
   };
   const invoke = (...args: string[]) => runCliInProcess(args, { cwd, env });
