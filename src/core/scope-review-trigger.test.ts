@@ -60,3 +60,37 @@ test('blocks path violations without offering an AI override', () => {
     }
   }
 });
+
+test('blocks diffs above hardMaxDiffLines or over budget after two failed reviews without AI override', () => {
+  const hardBlocked = evaluateScopeReviewTrigger({
+    ...task,
+    changedLineCount: 16,
+    maxDiffLines: 10,
+    hardMaxDiffLines: 15,
+  });
+  assert.equal(hardBlocked.action, 'block');
+  assert.equal('prompt' in hardBlocked, false);
+  assert.equal(hardBlocked.budget.hardLineBudgetExceeded, true);
+
+  const retryBlocked = evaluateScopeReviewTrigger({
+    ...task,
+    changedLineCount: 11,
+    maxDiffLines: 10,
+    hardMaxDiffLines: 15,
+    failedVerdicts: 2,
+  });
+  assert.equal(retryBlocked.action, 'block');
+  assert.equal('prompt' in retryBlocked, false);
+  assert.equal(retryBlocked.budget.retryBudgetBlocked, true);
+
+  const firstRetry = evaluateScopeReviewTrigger({
+    ...task,
+    changedLineCount: 11,
+    maxDiffLines: 10,
+    hardMaxDiffLines: 15,
+    failedVerdicts: 1,
+  });
+  assert.equal(firstRetry.action, 'needs-ai-scope-review');
+  assert.match(firstRetry.prompt, /Default to `split` whenever this diff can be staged into smaller sequential slices/);
+  assert.match(firstRetry.prompt, /indivisible atomic change/);
+});

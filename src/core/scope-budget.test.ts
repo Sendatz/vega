@@ -57,4 +57,54 @@ test('throws on invalid line counts and budgets', () => {
   for (const maxDiffLines of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
     assert.throws(() => evaluateTaskScope({ changedFiles: [], changedLineCount: 0, maxDiffLines }), /maxDiffLines/);
   }
+  for (const hardMaxDiffLines of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => evaluateTaskScope({ changedFiles: [], changedLineCount: 0, hardMaxDiffLines }), /hardMaxDiffLines/);
+  }
+  assert.throws(
+    () => evaluateTaskScope({ changedFiles: [], changedLineCount: 0, maxDiffLines: 10, hardMaxDiffLines: 9 }),
+    /hardMaxDiffLines \(9\) must be >= maxDiffLines \(10\)/,
+  );
+  for (const failedVerdicts of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => evaluateTaskScope({ changedFiles: [], changedLineCount: 0, failedVerdicts }), /failedVerdicts/);
+  }
+});
+
+test('flags hardLineBudgetExceeded above hardMaxDiffLines and retryBudgetBlocked after two failed reviews', () => {
+  const withinHard = evaluateTaskScope({
+    changedFiles: [],
+    changedLineCount: 15,
+    maxDiffLines: 10,
+    hardMaxDiffLines: 15,
+    failedVerdicts: 1,
+  });
+  assert.equal(withinHard.verdict, 'block');
+  assert.equal(withinHard.lineBudgetExceeded, true);
+  assert.equal(withinHard.hardLineBudgetExceeded, undefined);
+  assert.equal(withinHard.retryBudgetBlocked, undefined);
+  assert.deepEqual(withinHard.reasons, ['changed lines 15 exceed budget 10']);
+
+  const overHard = evaluateTaskScope({
+    changedFiles: [],
+    changedLineCount: 16,
+    maxDiffLines: 10,
+    hardMaxDiffLines: 15,
+  });
+  assert.equal(overHard.verdict, 'block');
+  assert.equal(overHard.lineBudgetExceeded, true);
+  assert.equal(overHard.hardLineBudgetExceeded, true);
+  assert.deepEqual(overHard.reasons, ['changed lines 16 exceed hard ceiling 15 (split required)']);
+
+  const retryBlocked = evaluateTaskScope({
+    changedFiles: [],
+    changedLineCount: 11,
+    maxDiffLines: 10,
+    hardMaxDiffLines: 15,
+    failedVerdicts: 2,
+  });
+  assert.equal(retryBlocked.verdict, 'block');
+  assert.equal(retryBlocked.lineBudgetExceeded, true);
+  assert.equal(retryBlocked.retryBudgetBlocked, true);
+  assert.deepEqual(retryBlocked.reasons, [
+    'changed lines 11 exceed budget 10 after 2 failed reviews (split or narrow required)',
+  ]);
 });
