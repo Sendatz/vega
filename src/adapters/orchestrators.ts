@@ -226,6 +226,15 @@ function containsPath(root: string, path: string): boolean {
   return child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
+function comparablePath(path: string): string {
+  if (!/^(?:[a-z]:[/\\]|\\\\)/i.test(path)) return path;
+  return path.replaceAll('\\', '/').replace(/^[A-Z]:/, (drive) => drive.toLowerCase());
+}
+
+export function sameFilesystemPath(left: string, right: string): boolean {
+  return comparablePath(left) === comparablePath(right);
+}
+
 function canonicalPathSync(path: string, depth = 0): string {
   if (depth > 32) throw new Error(`Symlink loop while resolving ${path}`);
   try {
@@ -298,7 +307,7 @@ async function assertPathOutsideRepoWorktrees(
     return;
   }
   const ancestorCommonDir = await gitCommonDir(ancestor).catch(() => undefined);
-  if (ancestorCommonDir === repoCommonDir) {
+  if (ancestorCommonDir !== undefined && sameFilesystemPath(ancestorCommonDir, repoCommonDir)) {
     throw new Error('The worktree cache must be inside the cache root and outside the source repository worktrees');
   }
 }
@@ -398,7 +407,8 @@ export async function removeIsolatedWorktree(
   const locksDir = canonicalPathSync(join(cacheRoot, 'locks'));
   await assertPathOutsideRepoWorktrees(repoRoot, repoCommonDir, cacheRoot, locksDir);
   return withGitWorktreeLock(locksDir, async () => {
-    const registered = (await worktrees(repoRoot)).find(([entry]) => entry === `worktree ${worktreeRoot}`);
+    const registered = (await worktrees(repoRoot)).find(([entry]) =>
+      entry?.startsWith('worktree ') && sameFilesystemPath(entry.slice('worktree '.length), worktreeRoot));
     const ref = `refs/heads/${branch}`;
     if (registered !== undefined) {
       if (!registered.includes(`branch ${ref}`)) throw new Error(`Git worktree ${worktreeRoot} no longer uses ${branch}`);

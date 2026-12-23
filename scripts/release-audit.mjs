@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { execNpm } from './npm-exec.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const tarUtf8 = new TextDecoder('utf-8', { fatal: true });
@@ -386,7 +387,7 @@ export function runReleaseAudit(argv = []) {
   try {
     let tarballPath = explicitTarball;
     if (tarballPath === undefined) {
-      execFileSync('npm', ['run', 'check'], { cwd: repoRoot, stdio: 'inherit' });
+      execNpm(['run', 'check'], { cwd: repoRoot, stdio: 'inherit' });
       tempPackDir = mkdtempSync(join(tmpdir(), 'svega-audit-pack-'));
       const [pack] = JSON.parse(execSync('npm pack --json', {
         cwd: repoRoot,

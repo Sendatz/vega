@@ -196,6 +196,12 @@ export interface CliIO {
   ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
 }
 
+export function shellInvocation(
+  cmd: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env,
+): readonly [string, readonly string[]] {
+  return platform === 'win32' ? [env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmd]] : ['/bin/sh', ['-c', cmd]];
+}
+
 const svegaRoot = fileURLToPath(new URL('../', import.meta.url));
 
 function write(output: Output, data: string): void {
@@ -2690,7 +2696,7 @@ async function checkScope(root: string, base: string, files: readonly string[], 
     const paths = [...new Set(await Promise.all(files.map(async (file) => {
       const path = await prospectivePath(resolve(root, file));
       if (!isInside(root, path) || path === root) throw new Error(`File must be inside the target worktree: ${file}`);
-      return relative(root, path);
+      return relative(root, path).replaceAll(sep, '/');
     })))];
     return { ...scope, changedFiles: paths, changedLines: new Map(paths.map((path) =>
       [path, (full ? undefined : scope.changedLines.get(path)) ?? allLines])) };
@@ -6842,7 +6848,7 @@ async function verify(args: Invocation): Promise<number> {
         const w = args.io.workExecutor;
         if (w === undefined) return { exitCode: 1, stdout: '', stderr: '' };
         const res = packConfig?.command !== undefined
-          ? await w('/bin/sh', ['-c', cmd], { cwd: execCwd, env: execEnv, timeoutMs: 0 })
+          ? await w(...shellInvocation(cmd), { cwd: execCwd, env: execEnv, timeoutMs: 0 })
           : await w(cmd, cmdArgs, { cwd: execCwd, env: execEnv, timeoutMs: 0 });
         return { exitCode: res.exitCode ?? 1, stdout: res.stdout.toString('utf8'), stderr: res.stderr.toString('utf8') };
       },
@@ -6883,7 +6889,7 @@ async function contract(args: Invocation): Promise<number> {
       executor: async (cmd, execCwd) => {
         const w = args.io.workExecutor;
         if (w === undefined) throw new Error('missing workExecutor');
-        const res = await w('/bin/sh', ['-c', cmd], { cwd: execCwd, env: args.env, timeoutMs: 0 });
+        const res = await w(...shellInvocation(cmd), { cwd: execCwd, env: args.env, timeoutMs: 0 });
         if ((res.exitCode ?? 1) !== 0) {
           throw new Error(res.stderr.toString('utf8').trim() || `Route extractor exited with code ${String(res.exitCode)}`);
         }

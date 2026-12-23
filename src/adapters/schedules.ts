@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, join, posix, resolve } from 'node:path';
 
 const targets = ['github-actions', 'launchd', 'cron', 'systemd', 'docker'] as const;
 const canonicalModes = ['full-check', 'fix-suggestions', 'suggest-tickets', 'suggest-by-impact'] as const;
@@ -72,6 +72,10 @@ function clockField(value: number, maximum: number, name: string): number {
 function singleLine(value: string, name: string): string {
   if (!value.trim() || /[\u0000-\u001f\u007f\ufffe\uffff]/.test(value)) throw new Error(`Invalid schedule ${name}`);
   return value;
+}
+
+function absolutePath(value: string): string {
+  return /^\/(?!\/)/.test(value) ? posix.resolve(value) : resolve(value);
 }
 
 function shellArg(value: string): string {
@@ -264,11 +268,11 @@ export function generateScheduleArtifact(options: GenerateScheduleOptions): Sche
   if (!isScheduleMode(options.mode)) throw new Error(`Unsupported schedule mode: ${options.mode}`);
   const mode = normalizeScheduleMode(options.mode);
   const argv = modeCommandArgv[mode];
-  const repo = resolve(singleLine(options.repoRoot, 'repository path'));
+  const repo = absolutePath(singleLine(options.repoRoot, 'repository path'));
   const slug = (options.slug ?? basename(repo)).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
   const hour = clockField(options.hour ?? 2, 23, 'hour');
   const minute = clockField(options.minute ?? 0, 59, 'minute');
-  const customCache = options.cacheRoot === undefined ? undefined : resolve(singleLine(options.cacheRoot, 'cache path'));
+  const customCache = options.cacheRoot === undefined ? undefined : absolutePath(singleLine(options.cacheRoot, 'cache path'));
   const cache = customCache ?? join(options.homeDir ?? homedir(), '.cache', 'svega');
   const files = renderers[target]({
     mode, argv, repo, slug, name: `svega-${slug}-${mode}`, hour, minute,
