@@ -398,11 +398,8 @@ test("an Ask Vega turn drafts a proposal that a human approves, and notification
   const chat = page.getByRole("dialog", { name: "Ask Vega" });
   await chat.getByRole("textbox", { name: "質問" }).fill("CI の状況は？");
   await chat.getByRole("button", { name: "送信" }).click();
-  await chat.locator(".task-ask-answer").waitFor();
-  await chat.getByRole("textbox", { name: "質問" }).fill("CI の状況は？");
-  await chat.getByRole("button", { name: "送信" }).click();
   await chat.getByText("svega pr list-holds --json").waitFor();
-  await chat.getByRole("button", { name: "この回答から変更提案を下書き" }).last().click();
+  await chat.getByRole("button", { name: "この回答から変更提案を下書き" }).click();
   assert.ok(await chat.getByRole("textbox", { name: "仮説" }).inputValue());
   await chat.getByRole("textbox", { name: "受け入れ条件（必須）" }).fill("CI が通る");
   await chat.getByRole("button", { name: "下書きを保存" }).click();
