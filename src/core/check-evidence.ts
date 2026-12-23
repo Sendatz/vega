@@ -19,6 +19,7 @@ export const TOOL_EVIDENCE = {
   'node-test': 'exercise',
   'generic-test': 'exercise',
   'test-budget': 'static',
+  architecture: 'static',
 } as const satisfies Record<GateTool, CheckEvidenceClassification>;
 
 export function isStaticCheckTool(tool: GateTool): boolean {

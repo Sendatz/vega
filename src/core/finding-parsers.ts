@@ -201,6 +201,7 @@ const gateTools = {
   'node-test': true,
   'generic-test': true,
   'test-budget': false,
+  architecture: false,
 } satisfies Record<GateTool, boolean>;
 
 function isGateTool(value: unknown): value is GateTool {

@@ -545,6 +545,33 @@ export interface TestBudgetReadinessSummary {
   readonly structuralOnlyModes: number;
 }
 
+export interface ArchitectureModule {
+  readonly id: string;
+  readonly root: string;
+  readonly allow: readonly string[];
+}
+
+export interface RetiredExport {
+  readonly module: string;
+  readonly export: string;
+  readonly replacement: string;
+}
+
+export interface ArchitecturePolicy {
+  readonly modules: readonly ArchitectureModule[];
+  readonly retired: readonly RetiredExport[];
+}
+
+export type ArchitectureEnforcement = EnforcementLevel | 'advisory';
+
+export type EnforcedArchitecturePolicy = ArchitecturePolicy & { readonly enforce?: ArchitectureEnforcement };
+
+export interface ArchitecturePolicySpec {
+  readonly modules: readonly ArchitectureModule[];
+  readonly retired?: readonly RetiredExport[];
+  readonly enforce?: ArchitectureEnforcement;
+}
+
 export interface PolicyPackManifest {
   readonly version: 1;
   readonly minVegaVersion?: string;
@@ -573,6 +600,7 @@ export interface PolicyPackManifest {
   readonly formalDir?: string;
   readonly repositoryModelDirs?: readonly string[];
   readonly requiredModelChecks?: readonly ModelRequirementSelector[];
+  readonly architecture?: ArchitecturePolicySpec;
 }
 
 export interface PackRegistration {
@@ -623,6 +651,7 @@ export interface ResolvedPolicySet {
   readonly formalDirs: readonly WithOrigin<{ readonly dir: string }>[];
   readonly repositoryModelDirs: readonly WithOrigin<{ readonly dir: string }>[];
   readonly requiredModelChecks: readonly WithOrigin<ModelRequirementSelector>[];
+  readonly architecture?: WithOrigin<EnforcedArchitecturePolicy>;
 }
 
 export interface TrustRecord {
@@ -655,7 +684,8 @@ export type GateTool =
   | 'vitest'
   | 'node-test'
   | 'generic-test'
-  | 'test-budget';
+  | 'test-budget'
+  | 'architecture';
 
 export type GateSeverity = 'error' | 'warn';
 

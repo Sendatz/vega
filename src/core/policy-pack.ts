@@ -1,11 +1,12 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type {
-  Assurance, BlockedCommandRule, CostLimits, CostMetric, EnforcementLevel, FeatureMapEntry, LandingVerdictRule, ModeBudget,
+  ArchitectureEnforcement, ArchitecturePolicySpec, Assurance, BlockedCommandRule, CostLimits, CostMetric, EnforcementLevel, FeatureMapEntry, LandingVerdictRule, ModeBudget,
   ModelRequirementSelector, PackLayer, PackMatch, PackOrigin, PatternCheckDefinition, PolicyPackManifest, ProtectedPathRule,
   ResolvedModeBudget, ResolvedPolicySet, ResolvedTestBudget, StackId, TestBudgetAdapter, TestBudgetSpec, TestModeSpec,
   VerifyDriverSpec, VerifyTarget, WithOrigin,
 } from '../types.js';
+import { ArchitecturePolicyError, parseArchitecturePolicySpec } from './architecture-policy.js';
 import { isStaticCheckTool } from './check-evidence.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
 import { normalizeFeaturePath } from './feature-map.js';
@@ -306,6 +307,15 @@ const validateTestBudgetField: Validator = (value, field) => {
   }
 };
 
+const validateArchitectureField: Validator = (value, field) => {
+  try {
+    parseArchitecturePolicySpec(value);
+  } catch (error) {
+    if (error instanceof ArchitecturePolicyError) throw new Error(`${field}: ${error.issues.join('; ')}`);
+    throw error;
+  }
+};
+
 const capabilityFields = {
   policyPreset: oneOf('strict', 'standard', 'off'),
   guard: object({}, {
@@ -358,6 +368,7 @@ const capabilityFields = {
   formalDir: nonEmpty,
   repositoryModelDirs: arrayOf(repoRelativeDir),
   requiredModelChecks: arrayOf(modelRequirementSelector),
+  architecture: validateArchitectureField,
 };
 
 export type PolicyPackCapabilities = Pick<PolicyPackManifest, keyof typeof capabilityFields>;
@@ -822,7 +833,7 @@ export interface MergePolicyPackOptions {
 
 const coreOrigin: PackOrigin = { packId: 'core', scope: 'core', source: 'builtin:core' };
 
-type Enforceable = { readonly enforce?: EnforcementLevel; readonly disabled?: boolean };
+type Enforceable = { readonly enforce?: ArchitectureEnforcement; readonly disabled?: boolean };
 type PolicyItem = Enforceable & { readonly id: string };
 
 const governanceLayers: ReadonlySet<PackLayer> = new Set(['core', 'org', 'team', 'product']);
@@ -965,6 +976,16 @@ function mergeLandingRule(
     ...(incoming.branches === undefined ? {} : { branches: [...incoming.branches] }),
     origin,
   };
+}
+
+function mergeArchitecturePolicy(
+  before: ResolvedPolicySet['architecture'],
+  incoming: ArchitecturePolicySpec | undefined,
+  origin: PackOrigin,
+): ResolvedPolicySet['architecture'] {
+  if (incoming === undefined) return before;
+  const parsed = parseArchitecturePolicySpec(incoming);
+  return canReplace(before, parsed, origin) ? { ...parsed, origin } : before;
 }
 
 function mergeVerifyTargets(
@@ -1144,6 +1165,10 @@ export function mergePolicyPacks(
         const testBudget = mergeTestBudget(resolved.testBudget, manifest.testBudget, origin);
         return testBudget === undefined ? {} : { testBudget };
       })(),
+      ...(() => {
+        const architecture = mergeArchitecturePolicy(resolved.architecture, manifest.architecture, origin);
+        return architecture === undefined ? {} : { architecture };
+      })(),
       ...(verify === undefined ? {} : { verify: {
         ...resolved.verify,
         origin,
@@ -1189,13 +1214,17 @@ export function mergePolicyPacks(
     .filter(([, mode]) => mode.locked)
     .map(([name]) => `test-budget:${name}`);
   const lockedLanding = merged.landing?.enforce === 'locked' ? ['landing/required'] : [];
-  return { ...merged, lockedRuleIds: [...new Set([...lockedRules, ...lockedModes, ...lockedBudgets, ...lockedLanding])] };
+  const lockedArchitecture = merged.architecture?.enforce === 'locked' ? ['architecture/policy'] : [];
+  return {
+    ...merged,
+    lockedRuleIds: [...new Set([...lockedRules, ...lockedModes, ...lockedBudgets, ...lockedLanding, ...lockedArchitecture])],
+  };
 }
 
 export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
   const lines = [`Policy preset: ${resolved.policyPreset}`, 'Packs:'];
   for (const pack of resolved.packs) lines.push(`  ${pack.scope} ${pack.id} (${pack.source})`);
-  const describe = (label: string, { origin, enforce }: WithOrigin<{ readonly enforce?: EnforcementLevel }>) =>
+  const describe = (label: string, { origin, enforce }: WithOrigin<{ readonly enforce?: ArchitectureEnforcement }>) =>
     `  ${label} (${origin.scope}/${origin.packId}${enforce === 'locked' ? ', locked' : ''})`;
   const checks = resolved.checks.map((check) => {
     const tags = [
@@ -1226,7 +1255,7 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     const originLabels = mode.origins.map((o) => `${o.scope}/${o.packId}`).join(', ');
     return `  ${parts.join(' ')} (${originLabels}${mode.locked ? ', locked' : ''})`;
   });
-  const { verify, contract } = resolved;
+  const { architecture, verify, contract } = resolved;
   const verifyFields = verify === undefined ? [] : [
     verify.config && describe(`config ${verify.config}`, verify),
     verify.command && describe(`command ${verify.command}`, verify),
@@ -1277,6 +1306,9 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     ['Checks:', checks],
     ['Tests:', tests],
     ['Test budgets:', testBudgets],
+    ['Architecture:', architecture === undefined ? [] : [
+      describe(`${architecture.modules.length} modules, ${architecture.retired.length} retired exports`, architecture),
+    ]],
     ['Verify:', verifyFields],
     ['Contract:', contractFields],
     ['Workflows:', resolved.workflows.map((hook) => describe(`${hook.id} ${hook.command}`, hook))],
@@ -1307,7 +1339,7 @@ export function hasPackMatch(match: PackMatch | undefined): boolean {
 }
 
 export function countLockedManifestRules(manifest: PolicyPackManifest): number {
-  const rules: readonly { readonly enforce?: EnforcementLevel; readonly disabled?: boolean }[] = [
+  const rules: readonly Enforceable[] = [
     ...(manifest.guard?.blockedCommands ?? []),
     ...(manifest.guard?.protectedPaths ?? []),
     ...(manifest.filePatternChecks ?? []),
@@ -1315,6 +1347,7 @@ export function countLockedManifestRules(manifest: PolicyPackManifest): number {
     ...(manifest.reviewCriteria ?? []),
     ...(manifest.checks ?? []),
     ...Object.values(manifest.tests ?? {}),
+    ...(manifest.architecture === undefined ? [] : [manifest.architecture]),
   ];
   const budgetLocks = manifest.testBudget?.enforce === 'locked' ? Object.keys(manifest.testBudget.modes).length : 0;
   return rules.filter((rule) => rule.enforce === 'locked' && !rule.disabled).length + budgetLocks;

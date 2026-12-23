@@ -1,19 +1,6 @@
-export interface ArchitectureModule {
-  readonly id: string;
-  readonly root: string;
-  readonly allow: readonly string[];
-}
+import type { ArchitectureModule, ArchitecturePolicy, EnforcedArchitecturePolicy, RetiredExport } from '../types.js';
 
-export interface RetiredExport {
-  readonly module: string;
-  readonly export: string;
-  readonly replacement: string;
-}
-
-export interface ArchitecturePolicy {
-  readonly modules: readonly ArchitectureModule[];
-  readonly retired: readonly RetiredExport[];
-}
+export type { ArchitectureModule, ArchitecturePolicy, ArchitecturePolicySpec, RetiredExport } from '../types.js';
 
 export class ArchitecturePolicyError extends Error {
   readonly issues: readonly string[];
@@ -132,4 +119,15 @@ export function parseArchitecturePolicy(input: unknown): ArchitecturePolicy {
   }
   if (issues.length > 0) throw new ArchitecturePolicyError(issues);
   return { modules, retired };
+}
+
+export function parseArchitecturePolicySpec(input: unknown): EnforcedArchitecturePolicy {
+  if (!isRecord(input)) throw new ArchitecturePolicyError(['policy must be an object']);
+  const { enforce, ...rest } = input;
+  const policy = parseArchitecturePolicy({ retired: [], ...rest });
+  if (enforce === undefined) return policy;
+  if (enforce !== 'default' && enforce !== 'advisory' && enforce !== 'locked') {
+    throw new ArchitecturePolicyError(['policy.enforce must be one of default, advisory, locked']);
+  }
+  return { ...policy, enforce };
 }
