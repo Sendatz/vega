@@ -19,6 +19,7 @@ const cite = (tokens) => [...new Set(tokens.filter((token) => typeof token === "
 export function sanitizeUntrustedText(value, maxLength = 240) {
   if (typeof value !== "string" || !value.trim()) return null;
   const text = value
+    .slice(0, Math.max(4096, maxLength * 4))
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
     .replace(/\b(?:[a-z][a-z0-9+.-]{0,32}:\/\/|www\.|javascript:|data:)\S+/gi, "[URL]")
     .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AIza)[\w-]+/g, "[redacted]")
@@ -87,7 +88,7 @@ export function detectTrends({ snapshot, evolution, economics, factory, rangePar
         { chartId: "ci-success", cli: "svega pr list-holds --json", view: "#/analytics?section=ci", citations: prs(failures.length ? failures : rows) });
   }
   const cohort = [7, 30].map((days) => ({ days, ...economics?.regressions?.[`window${days}d`] }))
-    .find((window) => window.status === "measured" && window.regressedTasks > 0);
+    .find((window) => window.status === "measured" && window.regressedTasks > 0 && window.matureTasks >= MIN_TREND_SAMPLES);
   if (cohort)
     add("cohortRegression", {
       direction: "worsened", currentValue: cohort.regressedTasks, previousValue: null, denominator: cohort.matureTasks,
@@ -102,7 +103,7 @@ export function detectTrends({ snapshot, evolution, economics, factory, rangePar
       direction: "recurring", currentValue: entry.count, previousValue: null, denominator: entry.count,
       summaryJa: `原因 ${entry.id} が${entry.count}回再発しています。`,
       citations: cite(["cause:" + entry.id, ...(entry.taskIds ?? []).slice(0, 4).map((id) => "task:" + id)]),
-      chartId: "evolution-pyramid", cliEquivalent: "svega pack find-recurring-issues",
+      chartId: "evolution-recurring", cliEquivalent: "svega pack find-recurring-issues",
     }, "#/analytics?section=evolution", "trend:cause:" + entry.id);
   const blockers = factory?.blockers ?? [];
   if (blockers.length > 0)
@@ -153,10 +154,10 @@ export function suggestAskArtifacts(question, { trends = [], rangeQuery = "" } =
 const code = (value) => (typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null);
 
 const TOOLS = {
-  get_trends: (args, data, limit) => detectTrends(data).map((trend) => ({
+  get_trends: (args, data, limit) => detectTrends(data).slice(0, limit).map((trend) => ({
     row: { ...trend, citations: trend.citations.slice(0, limit) }, citations: trend.citations,
   })),
-  get_prevention_pyramid: (args, { evolution }, limit) => (evolution?.pyramid?.layers ?? []).map((layer) => {
+  get_prevention_pyramid: (args, { evolution }, limit) => (evolution?.pyramid?.layers ?? []).slice(0, limit).map((layer) => {
     const { available, count, taskCount, sharePct } = layer;
     const taskIds = (layer.taskIds ?? []).filter(code).slice(0, limit);
     return {
@@ -164,7 +165,7 @@ const TOOLS = {
       citations: ["layer:" + layer.layer, ...taskIds.map((id) => "task:" + id)],
     };
   }),
-  get_recurring_causes: (args, { evolution }, limit) => (evolution?.recurring ?? []).map((cause) => {
+  get_recurring_causes: (args, { evolution }, limit) => (evolution?.recurring ?? []).slice(0, limit).map((cause) => {
     const id = CITATION.test("cause:" + cause.id) ? cause.id : null;
     const taskIds = (cause.taskIds ?? []).filter(code).slice(0, limit);
     return {
@@ -175,14 +176,14 @@ const TOOLS = {
       citations: [id && "cause:" + id, ...taskIds.map((taskId) => "task:" + taskId)],
     };
   }),
-  get_model_economics: (args, { economics }) => (economics?.models ?? []).map(({ model, harness, cohorts, ...totals }) => ({
+  get_model_economics: (args, { economics }, limit) => (economics?.models ?? []).slice(0, limit).map(({ model, harness, cohorts, ...totals }) => ({
     row: {
       model: frameUntrusted(model, 128), harness: frameUntrusted(harness, 64),
       ...Object.fromEntries(Object.entries(totals).filter(([, value]) => value === null || Number.isFinite(value))),
     },
     citations: [],
   })),
-  get_factory_blockers: (args, { factory }) => (factory?.blockers ?? []).map((blocker) => ({
+  get_factory_blockers: (args, { factory }, limit) => (factory?.blockers ?? []).slice(0, limit).map((blocker) => ({
     row: {
       kind: code(blocker.kind), severity: code(blocker.severity), taskId: code(blocker.taskId),
       prNumber: Number.isSafeInteger(blocker.prNumber) ? blocker.prNumber : null, stage: code(blocker.stage),
@@ -192,13 +193,14 @@ const TOOLS = {
   })),
   get_task_evidence: (args, { snapshot }, limit) => (snapshot?.explore?.rows ?? [])
     .filter((task) => args.taskId === undefined || task.id === args.taskId)
+    .slice(0, limit)
     .map((task) => ({
       row: {
         id: code(task.id), stage: code(task.stage), pr: Number.isSafeInteger(task.pr) ? task.pr : null,
         ci: code(task.ci), failures: Number.isSafeInteger(task.failures) ? task.failures : null,
         title: frameUntrusted(task.title),
         gateFailures: (task.lastGate?.failing ?? []).slice(0, limit).map((entry) => frameUntrusted(entry)),
-        notes: (task.history ?? []).map((event) => frameUntrusted(event.noteOriginal || event.note)).filter(Boolean).slice(-limit),
+        notes: (task.history ?? []).slice(-limit * 2).map((event) => frameUntrusted(event.noteOriginal || event.note)).filter(Boolean).slice(-limit),
         stopNote: frameUntrusted(task.stop?.note),
       },
       citations: ["task:" + task.id, task.pr && "pr:" + task.pr],
@@ -207,8 +209,9 @@ const TOOLS = {
 
 export function executeAskTool(toolName, args = {}, datasets = {}) {
   if (!ASK_TOOL_NAMES.includes(toolName)) throw new RangeError("Unknown read-only tool: " + toolName);
-  const limit = Math.min(8, Math.max(1, Number.isSafeInteger(args.limit) ? args.limit : 5));
-  const found = TOOLS[toolName](args, datasets, limit).slice(0, limit);
+  const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  const limit = Math.min(8, Math.max(1, Number.isSafeInteger(safeArgs.limit) ? safeArgs.limit : 5));
+  const found = TOOLS[toolName](safeArgs, datasets, limit);
   return {
     tool: toolName,
     untrustedNotice: UNTRUSTED_DATA_INSTRUCTION,

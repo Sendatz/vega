@@ -9,6 +9,7 @@ export const DEFAULT_REPO_SETTINGS = Object.freeze({
   ciWorkflowName: "CI",
   ciBranch: "main",
   defaultStep: "auto",
+  notificationsEnabled: false,
 });
 
 const text = (name, max) => (value) => {
@@ -34,6 +35,10 @@ const SLO_FIELDS = {
   windowDays: integer("slo.windowDays", 1, 90),
 };
 const FIELDS = {
+  notificationsEnabled: (value) => {
+    if (typeof value !== "boolean") throw new RangeError("Invalid notificationsEnabled");
+    return value;
+  },
   staleMinutes: integer("staleMinutes", 1, 525_600),
   targetMergesPerDay: number("targetMergesPerDay", 0, 1_000_000, { minExclusive: true }),
   ciWorkflowName: text("ciWorkflowName", 100),

@@ -121,3 +121,10 @@ test("proposal drafts require an acceptance test and never auto execute", () => 
     [false, true, null, ["pr:1"], ["src/a.ts"]],
   );
 });
+
+test("cohort trends need enough mature tasks and tools tolerate null args", () => {
+  const window = { status: "measured", regressedTasks: 1, matureTasks: 2, items: [] };
+  assert.deepEqual(detectTrends({ economics: { regressions: { window7d: window } } }), []);
+  assert.equal(detectTrends({ evolution }).find(({ metric }) => metric === "recurringCause").chartId, "evolution-recurring");
+  assert.equal(executeAskTool("get_task_evidence", null, datasets).rows.length, 1);
+});

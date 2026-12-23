@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { validateAskArtifacts } from "./ask-tools.mjs";
 import { conversationBodyLimit, validPrompt } from "./conversation.mjs";
 import { serialized, writeJsonFile } from "./json-store.mjs";
 
@@ -17,8 +18,16 @@ const fields = (value, required, optional = []) =>
   required.every((key) => Object.hasOwn(value, key)) &&
   Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
 
+const validArtifacts = (artifacts) => artifacts !== null && typeof artifacts === "object" &&
+  JSON.stringify(validateAskArtifacts({
+    chartId: artifacts.chart?.id, chartSummaryJa: artifacts.chart?.summaryJa,
+    savedViewLabelJa: artifacts.savedView?.labelJa, savedViewHref: artifacts.savedView?.href,
+    cliCommand: artifacts.cliEquivalent,
+  })) === JSON.stringify(artifacts);
+
 function validTurn(turn) {
-  return fields(turn, ["question", "answer", "sources"], ["prUnavailable", "truncated"]) &&
+  return fields(turn, ["question", "answer", "sources"], ["prUnavailable", "truncated", "artifacts"]) &&
+    (!Object.hasOwn(turn, "artifacts") || validArtifacts(turn.artifacts)) &&
     validPrompt(turn.question) && text(turn.answer, 64000) &&
     Array.isArray(turn.sources) && turn.sources.length <= 256 &&
     turn.sources.every((source) => text(source, 512)) &&
