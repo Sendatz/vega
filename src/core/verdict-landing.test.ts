@@ -87,7 +87,8 @@ test('refuses to carry a patch-ID collision caused by Python whitespace or execu
 
   await git('checkout', '--detach', baseSha);
   await chmod(join(repo, name), 0o755);
-  await git('commit', '-am', 'make file executable');
+  await git('update-index', '--cacheinfo', `100755,${(await git('rev-parse', `HEAD:${name}`)).trim()},${name}`);
+  await git('commit', '-m', 'make file executable');
   const executableBase = (await git('rev-parse', 'HEAD')).trim();
   const executableHead = await commit({ [name]: target });
   const variations = [[executableBase, executableHead]];
