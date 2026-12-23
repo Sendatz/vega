@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { copyTemplateDirSync } from '../core/cache.js';
-import { isSystemGitActive, isUnsafeWindowsName } from '../core/git.js';
+import { isSystemGitActive, isUnsafeWindowsEntry } from '../core/git.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 
 export interface Candidate {
@@ -1123,7 +1123,7 @@ function throwDiskCollision(ownerBuf: Buffer, otherBuf: Buffer): never {
   throw new Error(`Cannot materialize the candidate: ${names.join(' and ')} are one file on this disk`);
 }
 
-function tryMaterializeSmallCandidate(
+export function tryMaterializeSmallCandidate(
   directory: string,
   objectFormat: 'sha1' | 'sha256',
   candidateTreeSha: string,
@@ -1166,7 +1166,7 @@ function tryMaterializeSmallCandidate(
       const exactKey = nameBytes.toString('latin1');
       if (seenExact.has(exactKey)) return false;
       seenExact.add(exactKey);
-      if (isUnsafeWindowsName(exactKey)) return false;
+      if (isUnsafeWindowsEntry(exactKey, mode)) return false;
       const lower = exactKey.toLowerCase();
       if (exactKey === '.' || exactKey === '..' || lower === '.git' || lower === '.gitignore' || lower === '.gitattributes') {
         return false;

@@ -13,8 +13,7 @@ export function withAmbientEnv<T>(env: NodeJS.ProcessEnv, run: () => T): T {
 
 export function pathCandidates(rawPath: string, name: string): readonly string[] {
   if (process.platform !== 'win32') return rawPath.split(delimiter).filter(Boolean).map((dir) => join(dir, name));
-  return rawPath.split(';').flatMap((part) => (part.startsWith('/') ? part.split(':') : part)).filter(Boolean)
-    .flatMap((dir) => ['.exe', '.cmd', '.bat', ''].map((ext) => `${dir}/${name}${ext}`));
+  return rawPath.split(';').flatMap((part) => (part.startsWith('/') ? part.split(':') : part)).filter(Boolean).flatMap((dir) => ['.exe', '.cmd', '.bat', ''].map((ext) => `${dir}/${name}${ext}`));
 }
 
 const receiptSigningKeys = new Set([

@@ -12,7 +12,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { writeTextAtomic } from './cache.js';
-import { isUnsafeWindowsName } from './git.js';
+import { isUnsafeWindowsEntry } from './git.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { ambientEnv, pathCandidates, withoutReceiptSigningKeys } from './signing-env.js';
@@ -718,7 +718,7 @@ export async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: 
       if (posix.isAbsolute(cleaned) || cleaned === '..' || cleaned.startsWith('../')) {
         throw new Error('Archive entry escapes the policy pack directory');
       }
-      if (cleaned.split('/').some(isUnsafeWindowsName)) return undefined;
+      if (cleaned.split('/').some((part) => isUnsafeWindowsEntry(part))) return undefined;
       entries.push({ relPath: cleaned, isDir, exec: (tarMode & 0o111) !== 0, data: entryBytes });
     }
     offset = nextOffset;

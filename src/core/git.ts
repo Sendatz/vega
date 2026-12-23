@@ -1899,9 +1899,8 @@ function readLinkTarget(path: string): Buffer {
   return process.platform === 'win32' ? Buffer.from(readlinkSync(path).replaceAll('\\', '/')) : readlinkSync(path, 'buffer');
 }
 
-export function isUnsafeWindowsName(name: string): boolean {
-  return process.platform === 'win32'
-    && /[\\~:*?"<>|\x00-\x1f]|[. ]$|^(?:\.git|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name);
+export function isUnsafeWindowsEntry(name: string, mode = ''): boolean {
+  return process.platform === 'win32' && (mode === '120000' || /[\\~:*?"<>|\x00-\x1f]|[. ]$|^(?:\.git|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name));
 }
 
 function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {
@@ -1911,10 +1910,6 @@ function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {
 function needsWindowsAttributes(dirs: { readonly gitDir: string; readonly commonDir: string }, worktreeRoot: string, targets: readonly string[], tracked: readonly string[] = []): boolean {
   return process.platform === 'win32' && (!inspectWorktreeConfigSafetySync(dirs, ambientEnv(), true).safeForCleanCheck
     || tracked.some((path) => basename(path) === '.gitattributes') || targets.some((path) => hasAttributesAbove(worktreeRoot, path)));
-}
-
-function needsCrlfConversion(payload: Buffer, dirs: { readonly gitDir: string; readonly commonDir: string }, worktreeRoot: string, relPath = ''): boolean {
-  return payload[0] === 0x62 && payload.includes(0x0d) && needsWindowsAttributes(dirs, worktreeRoot, [relPath]);
 }
 
 function computeDiskTreeOid(dirPath: string, prefix: string, isRoot: boolean, state: DiskTreeWalkState): Buffer | null {
@@ -3401,6 +3396,17 @@ export function isSimpleValidBranchName(branch: string): boolean {
 }
 
 export async function tryAddLinkedWorktreeInProcess(
+  repoRoot: string, worktreePath: string, branchName: string | null, baseSha: string, options?: { readonly existingBranch?: boolean },
+): Promise<boolean> {
+  const created: string[] = [];
+  return addLinkedWorktree(created, repoRoot, worktreePath, branchName, baseSha, options).catch(() => {
+    for (const path of created.filter((entry) => existsSync(entry))) rmSync(path, { recursive: true, force: true });
+    return false;
+  });
+}
+
+async function addLinkedWorktree(
+  created: string[],
   repoRoot: string,
   worktreePath: string,
   branchName: string | null,
@@ -3421,6 +3427,7 @@ export async function tryAddLinkedWorktreeInProcess(
   if (hasPackedRefsTurnSync(dirs.commonDir)) return false;
   const localCfg = await readFile(join(dirs.commonDir, 'config'), 'utf8').catch(() => '');
   if (localCfg === '' || unsafeLocalTreeConfig.test(localCfg)) return false;
+  if (needsWindowsAttributes(dirs, repoRoot, [])) return false;
   const records = await tryListWorktreeRecordsFast(repoRoot);
   if (records === undefined) return false;
   const branchRef = branchName === null ? null : `refs/heads/${branchName}`;
@@ -3473,7 +3480,7 @@ export async function tryAddLinkedWorktreeInProcess(
       }
       const name = nameBytes.toString('utf8');
       if (name.includes('\ufffd') || name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-      if (isUnsafeWindowsName(name)) return false;
+      if (isUnsafeWindowsEntry(name, mode)) return false;
       const lower = name.toLowerCase();
       if (seenLower.has(lower)) return false;
       seenLower.add(lower);
@@ -3513,12 +3520,13 @@ export async function tryAddLinkedWorktreeInProcess(
     adminId = `${rawBaseId}-${suffix++}`;
   }
   const wtAdmin = join(wtBase, adminId);
+  mkdirSync(worktreePath);
+  created.push(worktreePath, wtAdmin, ...(refFilePath === null || options?.existingBranch === true ? [] : [refFilePath]));
   if (refFilePath !== null && options?.existingBranch !== true) {
     mkdirSync(dirname(refFilePath), { recursive: true });
     writeFileSync(refFilePath, `${targetCommitSha}\n`);
   }
   mkdirSync(wtAdmin, { recursive: true });
-  mkdirSync(worktreePath, { recursive: true });
   writeFileSync(join(wtAdmin, 'gitdir'), `${join(worktreePath, '.git')}\n`);
   writeFileSync(join(wtAdmin, 'commondir'), '../..\n');
   writeFileSync(join(wtAdmin, 'HEAD'), branchRef === null ? `${targetCommitSha}\n` : `ref: ${branchRef}\n`);
@@ -4069,7 +4077,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   } = { filesSeen: 0, aborted: false, payloads: [], indexFiles: [] };
   const rootOid = collectDiskCommitTreeSync(worktreeRoot, '', true, repoFmt, state);
   if (state.aborted || rootOid === null) return undefined;
-  if (state.payloads.some((payload) => needsCrlfConversion(payload, dirs, worktreeRoot))) return undefined;
+  if (needsWindowsAttributes(dirs, worktreeRoot, [], [...(readWindowsTrackedModes(worktreeRoot)?.keys() ?? [])])) return undefined;
   if (options.onlyTracked === true) {
     if (existingIndexEntries === undefined) return undefined;
     for (const file of state.indexFiles) {
@@ -6067,7 +6075,7 @@ function tryFastCheckoutOrSwitchSync(
     const seenLower = new Set<string>();
     for (const [name, entry] of map) {
       if (name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-      if (isUnsafeWindowsName(name)) return false;
+      if (isUnsafeWindowsEntry(name)) return false;
       const lower = name.toLowerCase();
       if (seenLower.has(lower)) return false;
       seenLower.add(lower);
@@ -6183,6 +6191,7 @@ function tryAddLinkedWorktreeSync(
   let localCfg = '';
   try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return false; }
   if (localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || unsafeLocalTreeConfig.test(localCfg)) return false;
+  if (needsWindowsAttributes(dirs, repoRoot, [])) return false;
   const branchRef = branchName === null ? null : `refs/heads/${branchName}`;
   const refFilePath = branchRef === null ? null : join(dirs.commonDir, branchRef);
   if (refFilePath !== null && lstatSync(refFilePath, { throwIfNoEntry: false }) !== undefined) return false;
@@ -6238,7 +6247,7 @@ function tryAddLinkedWorktreeSync(
       }
       const name = nameBytes.toString('utf8');
       if (name.includes('\ufffd') || name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-      if (isUnsafeWindowsName(name)) return false;
+      if (isUnsafeWindowsEntry(name, mode)) return false;
       const lower = name.toLowerCase();
       if (seenLower.has(lower)) return false;
       seenLower.add(lower);
@@ -6269,6 +6278,7 @@ function tryAddLinkedWorktreeSync(
   };
   if (!walk(treeSha, '')) return false;
   pendingFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+  const created: string[] = [];
   try {
     mkdirSync(wtBase, { recursive: true });
     const rawBaseId = basename(worktreePath).replace(/[^A-Za-z0-9._-]+/g, '-') || 'wt';
@@ -6278,6 +6288,7 @@ function tryAddLinkedWorktreeSync(
       adminId = `${rawBaseId}-${suffix++}`;
     }
     const wtAdmin = join(wtBase, adminId);
+    created.push(worktreePath, wtAdmin, ...(refFilePath === null ? [] : [refFilePath]));
     if (refFilePath !== null) {
       mkdirSync(dirname(refFilePath), { recursive: true });
       writeFileSync(refFilePath, `${baseSha}\n`);
@@ -6326,6 +6337,7 @@ function tryAddLinkedWorktreeSync(
     writeFileSync(join(wtAdmin, 'index'), Buffer.concat([body, trailer]));
     return true;
   } catch {
+    for (const path of created.filter((entry) => existsSync(entry))) rmSync(path, { recursive: true, force: true });
     return false;
   }
 }
@@ -7514,7 +7526,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
         const seenLower = new Set<string>();
         for (const [name, entry] of map) {
           if (name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-          if (isUnsafeWindowsName(name)) return false;
+          if (isUnsafeWindowsEntry(name)) return false;
           const lower = name.toLowerCase();
           if (seenLower.has(lower)) return false;
           seenLower.add(lower);
@@ -8585,6 +8597,7 @@ function tryCommitAllTrackedGeneralSync(
   let existing: GeneralIndexEntry[] | undefined;
   try { existing = parseGeneralDircV2Index(readFileSync(indexPath), repoFmt); } catch { return undefined; }
   if (existing === undefined || existing.some((e) => e.stage !== 0)) return undefined;
+  if (needsWindowsAttributes(dirs, worktreeRoot, existing.map((e) => e.path), existing.map((e) => e.path))) return undefined;
   const nextEntries: GeneralIndexEntry[] = [];
   const payloads: Buffer[] = [];
   for (const item of existing) {
@@ -8593,7 +8606,7 @@ function tryCommitAllTrackedGeneralSync(
     const st = lstatSync(full, { throwIfNoEntry: false });
     if (st === undefined) continue;
     const hashed = hashDiskItemSync(full, repoFmt, item.mode, st);
-    if (hashed === undefined || needsCrlfConversion(hashed.payload, dirs, worktreeRoot, item.path)) return undefined;
+    if (hashed === undefined) return undefined;
     payloads.push(hashed.payload);
     nextEntries.push({
       path: item.path,
@@ -8625,7 +8638,7 @@ function flattenLooseGeneralTreeSync(
     const map = parseLooseTreeMapInDirs(objectsDirs, oid, true, true);
     if (map === undefined) return false;
     for (const [name, entry] of map) {
-      if (isUnsafeWindowsName(name) || (process.platform === 'win32' && name === '.gitattributes')) return false;
+      if (isUnsafeWindowsEntry(name) || (process.platform === 'win32' && name === '.gitattributes')) return false;
       const full = prefix === '' ? name : `${prefix}/${name}`;
       if (entry.mode === '040000') {
         if (!walk(entry.oid, full)) return false;
@@ -9209,6 +9222,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
     if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') return undefined;
   }
 
+  if (needsWindowsAttributes(dirs, worktreeRoot, [], rawEntries.map((e) => e.path))) return undefined;
   const stageZero = new Map<string, GeneralIndexEntry>();
   const conflictStages = new Map<string, Map<1 | 2 | 3, GeneralIndexEntry>>();
   for (const e of rawEntries) {
@@ -9254,7 +9268,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
         if (aborted) return;
       } else if (st.isFile() || st.isSymbolicLink()) {
         const hashed = hashDiskItemSync(full, repoFmt, (stageZero.get(rel) ?? conflictStages.get(rel)?.get(2))?.mode, st);
-        if (hashed === undefined || needsCrlfConversion(hashed.payload, dirs, worktreeRoot, rel)) { aborted = true; return; }
+        if (hashed === undefined) { aborted = true; return; }
         diskFiles.set(rel, { mode: hashed.mode, oid: hashed.oid });
       } else if (st.isSocket()) {
         continue;
@@ -9597,7 +9611,7 @@ function tryExtendedAddSync(
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
     }
-    if (hasAttributesAbove(worktreeRoot, cleaned)) return undefined;
+    if (hasAttributesAbove(worktreeRoot, cleaned) || needsWindowsAttributes(dirs, worktreeRoot, [], existing.map((e) => e.path))) return undefined;
     stageTarget(cleaned);
     if (aborted) return undefined;
   }
