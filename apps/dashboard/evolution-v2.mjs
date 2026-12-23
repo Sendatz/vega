@@ -19,12 +19,13 @@ const subjectPr = /\(#(\d+)\)\s*$/;
 const scopeSplit = /\bscope[- ]split\b|--scope-decision\s+split/i;
 const notRun = /\(execution not-run\)/i;
 const worktreeChanged = /^The worktree changed during the gate\.?$/i;
+const nothingExercised = /^Nothing exercised this change\./i;
 const trustRefused = /\b(?:requires? (?:repository trust|trust approval)|repository trust approval is required|not approved by repository trust)\b/i;
 const gateClaim = /^repeat gate started\.?$/i;
 const gatePatterns = {
   types: /^(?:tsc|typecheck|vue-tsc|pyright|mypy|sorbet):|\bTS\d{3,5}\b/i,
-  "static-rules": /^(?:policy|depcruise|dependency-cruiser|pattern|suppression|custom|eslint|lint|guard|audit-architecture|js-syntax|biome|oxlint|ruff|clippy|golangci-lint|rubocop|tflint|dart-analyze|flutter-analyze):/i,
-  "runtime-checks": /^(?:test|repro|verify|contract|playwright)(?::|\b)|^(?:jest|vitest|node-test|pytest|cargo-test|go-test|flutter-test):|\b(?:AssertionError|ERR_ASSERTION|BUDGET EXCEEDED)\b/i,
+  "static-rules": /^(?:policy|depcruise|dependency-cruiser|pattern|suppression|custom|eslint|lint|guard|audit-architecture|js-syntax|biome|oxlint|ruff|clippy|golangci-lint|rubocop|terraform|tflint|dart-analyze|flutter|flutter-analyze):/i,
+  "runtime-checks": /^(?:test|repro|verify|contract|playwright)(?::|\b)|^(?:jest|vitest|node-test|generic-test|test-budget|pytest|cargo-test|go-test|flutter-test):|\b(?:AssertionError|ERR_ASSERTION|BUDGET EXCEEDED)\b/i,
   "formal-models": /^(?:model|check-model|formal):|\b(?:quint|apalache)\b/i,
 };
 const typeCause = /(?:^|[^a-z])(?:typ(?:es?|ed|ing)|schemas?)(?![a-z])/i;
@@ -92,7 +93,8 @@ function correctionsIn(commits) {
 
 function readGate(note) {
   const clauses = String(note ?? "").split(/;\s*/).map((clause) => clause.trim()).filter(Boolean);
-  const checks = clauses.filter((clause) => !worktreeChanged.test(clause) && !trustRefused.test(clause));
+  const checks = clauses.filter((clause) =>
+    ![worktreeChanged, nothingExercised, trustRefused].some((abort) => abort.test(clause)));
   const executed = checks.filter((clause) => !notRun.test(clause));
   const layers = MECHANICAL.filter((layer) => executed.some((clause) => gatePatterns[layer].test(clause)));
   return { layers, operational: checks.length < clauses.length, unclassified: !layers.length && executed.length > 0 };

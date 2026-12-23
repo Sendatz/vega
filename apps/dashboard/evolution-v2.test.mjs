@@ -129,6 +129,7 @@ test("operational aborts and unexplained gate failures never become a defect lay
   const untrusted = "requires repository trust. Review the repository and run svega trust approve.";
   assert.deepEqual(summaryOf("depcruise: .dependency-cruiser.cjs " + untrusted), [0, 1, 1, 0]);
   assert.deepEqual(summaryOf("vue-tsc: vue-tsc " + untrusted + "; test:unit (exit 1)"), [1, 1, 1, 0]);
+  assert.deepEqual(summaryOf("Nothing exercised this change. Run svega pack generate."), [0, 1, 1, 0]);
   assert.deepEqual(summaryOf("disk is full"), [0, 1, 0, 1]);
   assert.deepEqual(summaryOf("test:unit (execution not-run)"), [0, 1, 0, 0]);
   assert.deepEqual(summaryOf("policy: 1 blocking findings; test:unit (execution not-run)"), [1, 1, 0, 0]);
@@ -172,6 +173,34 @@ test("gate failures from every supported stack reach the layer of their tool", (
         [layer(result, name).count, result.pyramid.summary.mechanicalCatches, result.pyramid.summary.unclassifiedGateCatches],
         [1, 1, 0], prefix,
       );
+    }
+});
+
+test("every gate tool and proof prefix reaches exactly one mechanical layer", () => {
+  const prefixes = {
+    types: ["tsc", "vue-tsc"],
+    "static-rules": [
+      "js-syntax", "eslint", "policy", "suppression", "pattern", "depcruise", "flutter", "terraform", "custom",
+    ],
+    "runtime-checks": ["jest", "vitest", "node-test", "generic-test", "test-budget", "test:unit", "repro"],
+    "formal-models": ["model:spec"],
+  };
+  const failures = Object.values(prefixes).flat().map((prefix) => gate(prefix + ": 3 blocking findings"));
+  const result = build({
+    records: [task("task-1", [...failures, event("verdict", "in-progress", "wrong total")])],
+  });
+  assert.deepEqual(counts(result), {
+    design: 0, types: 2, "static-rules": 9, "runtime-checks": 7, "formal-models": 1, review: 1, production: 0,
+  });
+  const { failedGateRuns, mechanicalCatches, shiftLeftPct, operationalAborts, unclassifiedGateCatches } = result.pyramid.summary;
+  assert.deepEqual(
+    { failedGateRuns, mechanicalCatches, shiftLeftPct, operationalAborts, unclassifiedGateCatches },
+    { failedGateRuns: 19, mechanicalCatches: 19, shiftLeftPct: 95, operationalAborts: 0, unclassifiedGateCatches: 0 },
+  );
+  for (const [name, own] of Object.entries(prefixes))
+    for (const prefix of own) {
+      const single = build({ records: [task("task-1", [gate(prefix + ": 3 blocking findings")])] });
+      assert.deepEqual([layer(single, name).count, single.pyramid.summary.mechanicalCatches], [1, 1], prefix);
     }
 });
 
