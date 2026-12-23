@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import type test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { cachedRealGitPath, evalSimpleGhShimInProcess, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { evalSimpleGhShimInProcess, initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 import { defaultWorkStorePath } from './core/work.js';
@@ -133,15 +133,14 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
   const ghBin = join(root, 'gh-bin');
   for (const dir of [home, bin, temp, ghBin]) mkdirSync(dir);
 
-  symlinkSync(cachedRealGitPath(), join(bin, 'git'));
-  symlinkSync(process.execPath, join(bin, 'node'));
+  const tools = linkHostTools(bin);
   const env: NodeJS.ProcessEnv = {
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
     TMPDIR: temp,
-    PATH: bin,
+    ...tools,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
   };
@@ -170,7 +169,7 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
     await run(args, env);
   };
 
-  const probeEnv: NodeJS.ProcessEnv = { ...env, PATH: `${ghBin}:${bin}` };
+  const probeEnv: NodeJS.ProcessEnv = { ...env, PATH: `${ghBin}${delimiter}${env.PATH}` };
   symlinkSync(getSharedModelTraceGhShim(), join(ghBin, 'gh'));
   const checkMergeAction = (stdout: string) => (JSON.parse(stdout) as { readonly impact?: { readonly action: string } }).impact?.action;
   let numericProjectionChecked = options?.checkGhProjection !== true;

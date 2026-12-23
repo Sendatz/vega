@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type test from 'node:test';
-import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
@@ -87,10 +87,8 @@ export async function reviewedTask(t: test.TestContext, overlap = false) {
   const bin = join(root, 'bin');
   const origin = join(root, 'origin.git');
   for (const dir of [repo, home, bin]) mkdirSync(dir);
-  symlinkSync(process.execPath, join(bin, 'node'));
-  symlinkSync(cachedRealGitPath(), join(bin, 'git'));
   const env: NodeJS.ProcessEnv = {
-    PATH: bin,
+    ...linkHostTools(bin),
     TMPDIR: root,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
@@ -126,7 +124,7 @@ export async function reviewedTask(t: test.TestContext, overlap = false) {
   writeFileSync(join(repo, '.git', 'refs', 'remotes', 'origin', 'HEAD'), 'ref: refs/remotes/origin/main\n');
   writeFileSync(
     join(repo, '.git', 'config'),
-    `${readFileSync(join(repo, '.git', 'config'), 'utf8')}[remote "origin"]\n\turl = ${origin}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n`,
+    `${readFileSync(join(repo, '.git', 'config'), 'utf8')}[remote "origin"]\n\turl = ${origin.replaceAll('\\', '/')}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n`,
   );
   const run = (...args: string[]): Promise<Run> =>
     runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 90_000 });

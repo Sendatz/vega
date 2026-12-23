@@ -100,7 +100,7 @@ test('absolute links through either root spelling share one hop budget', async (
   assert.equal(namesFile('hop-9'), true);
 });
 
-test('a symlink target is walked component by component under either root spelling', async (t) => {
+test('a symlink target is walked component by component under either root spelling', { skip: process.platform === 'win32' }, async (t) => {
   const { root, outside } = await cacheFixture(t);
   const alias = join(outside, 'alias');
   symlinkSync(root, alias);

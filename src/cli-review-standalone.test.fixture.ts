@@ -142,7 +142,7 @@ export async function standaloneFixture(t: TestContext) {
   const offline = envWithoutGh(fx.env, fx.root);
   const env = {
     ...offline, SVEGA_TEST_GH_NUMBER: numberPath, SVEGA_TEST_GH_BRANCH: branchPath, SVEGA_TEST_GH_LOG: logPath,
-    PATH: [bin, join(fx.root, 'no-gh-bin'), dirname(process.execPath)].join(delimiter) };
+    PATH: [bin, offline.PATH, dirname(process.execPath)].join(delimiter) };
 
   const run = (...args: string[]) => fx.run(args, { env });
   const succeed = async (...args: string[]) => {

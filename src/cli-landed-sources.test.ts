@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,7 +10,7 @@ import type { PackRegistration, TrustStore } from './types.js';
 const pin = 'a'.repeat(64);
 
 function fixture(): { readonly sourceRoot: string; readonly landed: string; readonly outside: string; readonly store: TrustStore; cleanup: () => void } {
-  const base = mkdtempSync(join(tmpdir(), 'svega-landed-sources-'));
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-landed-sources-')));
   const sourceRoot = join(base, 'source');
   const landed = join(base, 'landed');
   const outside = join(base, 'outside');

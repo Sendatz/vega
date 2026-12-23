@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -62,10 +62,41 @@ export function cachedRealGitPath(): string {
   return cachedGitBinary;
 }
 
+export function linkHostTools(bin: string): NodeJS.ProcessEnv {
+  if (process.platform === 'win32') {
+    return { PATH: [bin, dirname(process.execPath), dirname(cachedRealGitPath())].join(delimiter), ComSpec: process.env.ComSpec };
+  }
+  symlinkSync(process.execPath, join(bin, 'node'));
+  symlinkSync(cachedRealGitPath(), join(bin, 'git'));
+  return { PATH: bin };
+}
+
 export function shellScript(command: string, args: readonly string[]): string | undefined {
   if (command === '/bin/sh' || command === 'sh') return args.length === 2 && args[0] === '-c' ? args[1] : undefined;
   if (!/(?:^|[\\/])cmd(?:\.exe)?$/i.test(command) || args.at(-2) !== '/c') return undefined;
   return args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1');
+}
+
+export function svegaBinary(t: { after(fn: () => void): void }, home: string): string {
+  const script = join(process.cwd(), 'bin', 'svega');
+  if (process.platform !== 'win32') return script;
+  const preload = join(home, 'svega-preload.cjs');
+  writeFileSync(preload, `const { basename } = require('node:path');
+if (basename(process.execPath) === 'svega.exe') {
+  const env = { ...process.env, NODE_OPTIONS: '' };
+  const argv = [${JSON.stringify(script)}, basename(process.argv[1]), ...process.argv.slice(2)];
+  process.exit(require('node:child_process').spawnSync(${JSON.stringify(process.execPath)}, argv, { env, stdio: 'inherit' }).status ?? 1);
+}
+`);
+  const binary = join(home, 'svega.exe');
+  copyFileSync(process.execPath, binary);
+  const previous = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`;
+  t.after(() => {
+    if (previous === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previous;
+  });
+  return binary;
 }
 
 const cleanTemplateGitEnv: NodeJS.ProcessEnv = {
@@ -84,7 +115,7 @@ export function initEmptyMainGitRepo(
   user = { name: 'Test User', email: 'test@example.com' },
 ): void {
   if (
-    (process.platform === 'darwin' || process.platform === 'linux')
+    ['darwin', 'linux', 'win32'].includes(process.platform)
     && !/[\r\n]/.test(user.name)
     && !/[\r\n]/.test(user.email)
   ) {
@@ -93,7 +124,7 @@ export function initEmptyMainGitRepo(
       mkdirSync(join(dotGit, sub), { recursive: true });
     }
     writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
-    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : process.platform === 'win32' ? '\tignorecase = true\n' : '';
     writeFileSync(
       join(dotGit, 'config'),
       `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\tname = ${user.name}\n\temail = ${user.email}\n`,
@@ -331,7 +362,7 @@ function tryEvalSimpleGhShimOnPath(
   explicitBinDir?: string,
 ): WorkExecResult | undefined {
   const rawPath = explicitBinDir ?? options.env.PATH;
-  if (!rawPath || process.platform === 'win32') return undefined;
+  if (!rawPath) return undefined;
   for (const dir of explicitBinDir !== undefined ? [explicitBinDir] : rawPath.split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, 'gh');
@@ -339,7 +370,7 @@ function tryEvalSimpleGhShimOnPath(
     if (text === undefined) {
       const st = statSync(candidate, { throwIfNoEntry: false });
       if (st === undefined) continue;
-      if (!st.isFile() || st.size > 8192 || (st.mode & 0o111) === 0) return undefined;
+      if (!st.isFile() || st.size > 8192 || (process.platform !== 'win32' && (st.mode & 0o111) === 0)) return undefined;
       try { text = readFileSync(candidate, 'utf8'); } catch { return undefined; }
       if (text !== '#!/bin/sh\nexit 1\n' && (
         text.includes('read -r branch < "$root_dir/branch"')
@@ -1383,10 +1414,11 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
     const simpleGh = tryEvalSimpleGhShimOnPath(args, execOptions);
     if (simpleGh !== undefined) return immediateWorkExecResult(simpleGh);
   }
-  if ((command === '/bin/sh' || command === 'sh') && args.length === 2 && args[0] === '-c' && args[1] !== undefined) {
-    const shRes = tryEvalSimpleShellProbe(args[1], execOptions);
+  const script = shellScript(command, args);
+  if (script !== undefined) {
+    const shRes = tryEvalSimpleShellProbe(script, execOptions);
     if (shRes !== undefined) return immediateWorkExecResult(shRes);
-    const words = parseSimpleShellWords(args[1]);
+    const words = parseSimpleShellWords(script);
     if (words !== undefined && words[0] !== undefined) {
       const first = words[0];
       if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(execOptions.env.PATH))) {
