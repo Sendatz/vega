@@ -24,13 +24,16 @@ function buildReviewPrompt(input: ScopeReviewTriggerInput, budget: ScopeBudgetRe
     ...budget.reasons.map((reason) => `- ${reason}`),
     'Changed files:',
     ...input.changedFiles.map((file) => `- ${file}`),
-    'Return either `approve` (a coherent single-responsibility change) or `split` (bundled unrelated responsibilities, with a suggested split).',
+    'Default to `split` whenever this diff can be staged into smaller sequential slices (for example: pure domain or aggregation logic + unit tests first, then CLI/API/UI wiring + integration tests), even when all files serve one feature.',
+    'Return either `approve` (only when the diff is an indivisible atomic change that cannot be staged into smaller verifiable slices without breaking existing contracts) or `split` (when it bundles multiple concerns or can be staged into smaller slices, with a suggested split).',
   ].join('\n');
 }
 
 export function evaluateScopeReviewTrigger(input: ScopeReviewTriggerInput): ScopeReviewTriggerVerdict {
   const budget = evaluateTaskScope(input);
   if (budget.verdict === 'pass') return { action: 'pass', budget };
-  if (budget.outOfScopeFiles.length > 0) return { action: 'block', budget };
+  if (budget.outOfScopeFiles.length > 0 || budget.hardLineBudgetExceeded === true || budget.retryBudgetBlocked === true) {
+    return { action: 'block', budget };
+  }
   return { action: 'needs-ai-scope-review', budget, prompt: buildReviewPrompt(input, budget) };
 }
