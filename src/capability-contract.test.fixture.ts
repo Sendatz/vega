@@ -27,7 +27,7 @@ export function fixture(t: TestContext, parent = tmpdir()) {
   mkdirSync(home);
   const env = {
     PATH: process.env.PATH, HOME: home, USERPROFILE: home, SVEGA_CACHE_DIR: cache,
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
+    GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
   };
   initCommittedGitRepo(repo, {}, 'Initial commit');
   const git = (...args: string[]) => (tryExecGitSyncInProcess(repo, args, env) ?? execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' })).trim();

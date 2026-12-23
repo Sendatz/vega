@@ -10962,8 +10962,7 @@ export function tryQueryGitCommonDirSync(
   env: NodeJS.ProcessEnv,
 ): { readonly ok: true; readonly stdout: string } | { readonly ok: false } | undefined {
   if (
-    process.platform === 'win32'
-    || args.length !== 3
+    args.length !== 3
     || args[0] !== 'rev-parse'
     || args[1] !== '--path-format=absolute'
     || args[2] !== '--git-common-dir'

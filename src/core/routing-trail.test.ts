@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { link, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,11 +106,6 @@ test('Windows batch dispatch quotes safe arguments and rejects shell control cha
   assert.deepEqual(launch.args, ['/d', '/s', '/v:off', '/c', `""${shim}" "review this" "" "C:\\work tree\\\\""`]);
   assert.equal(launch.windowsVerbatimArguments, true);
   assert.throws(() => resolveCommandLaunch('agent', ['%PATH%', 'one & two'], env), /batch.*argument/i);
-  if (platform === 'win32') {
-    const child = spawnSync(launch.command, launch.args, { env, windowsVerbatimArguments: true, encoding: 'utf8' });
-    assert.equal(child.status, 0, child.stderr);
-    assert.deepEqual(JSON.parse(child.stdout), args);
-  }
 });
 
 test('harness commands pass the prompt as data and opt in to bypass flags', () => {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { fixture } from './adapters.test.fixture.js';
+import { svegaBinary } from '../cli-test-runner.test.fixture.js';
 import { installHarnesses } from './harness-installer.js';
 import { generateScheduleArtifact } from './schedules.js';
 
@@ -28,7 +29,7 @@ test('generated OpenCode plugin exports v2 default definition and preserves v1 S
     await writeFile(join(bundle, 'skills', name, 'SKILL.md'), `# ${name}\n`);
   }
 
-  const svegaBin = join(process.cwd(), 'bin', 'svega');
+  const svegaBin = svegaBinary(t, home);
   await installHarnesses({
     homeDir: home,
     env: { XDG_CONFIG_HOME: join(home, '.config') },
@@ -37,8 +38,8 @@ test('generated OpenCode plugin exports v2 default definition and preserves v1 S
     svegaBin,
   });
 
-  const openCodePluginPath = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
-  const imported: unknown = await import(`${pathToFileURL(openCodePluginPath).href}?t=${Date.now()}`);
+  const plugin = join(home, '.config', 'opencode', 'plugins', 'svega-safety.js');
+  const imported: unknown = await import(`${pathToFileURL(plugin).href}?t=${Date.now()}`);
   assert.equal(typeof imported, 'object');
   assert.ok(imported !== null);
 
@@ -66,19 +67,19 @@ test('generated OpenCode plugin exports v2 default definition and preserves v1 S
   assert.equal(mod.default?.id, 'svega-safety');
   assert.equal(typeof mod.default?.setup, 'function');
 
-  let registeredName: string | undefined;
+  let hook: string | undefined;
   let executeBefore: ((event: { readonly tool: string; readonly input: unknown }) => void) | undefined;
   await mod.default?.setup?.({
     location: { directory: process.cwd() },
     tool: {
       hook(name, handler) {
-        registeredName = name;
+        hook = name;
         executeBefore = handler;
       },
     },
   });
 
-  assert.equal(registeredName, 'execute.before');
+  assert.equal(hook, 'execute.before');
   assert.equal(typeof executeBefore, 'function');
 
   assert.throws(() => {
