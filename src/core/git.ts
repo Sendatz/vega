@@ -1912,6 +1912,13 @@ function needsWindowsAttributes(dirs: { readonly gitDir: string; readonly common
     || tracked.some((path) => basename(path) === '.gitattributes') || targets.some((path) => hasAttributesAbove(worktreeRoot, path)));
 }
 
+function isUnsafeWindowsWorktree(cwd: string): boolean {
+  const dirs = resolveLocalGitDirsSync(cwd);
+  const modes = readWindowsTrackedModes(cwd);
+  return process.platform === 'win32' && (dirs === undefined || modes === undefined || needsWindowsAttributes(dirs, cwd, [...modes.keys()], [...modes.keys()])
+    || [...modes].some(([path, mode]) => mode === 0o120000 || path.split('/').some((name) => isUnsafeWindowsEntry(name))));
+}
+
 function computeDiskTreeOid(dirPath: string, prefix: string, isRoot: boolean, state: DiskTreeWalkState): Buffer | null {
   let entries;
   try {
@@ -3036,10 +3043,7 @@ function resolveGitBinaryInfo(rawPath: string | undefined): { readonly candidate
   scheduleSyncTurnGitCacheClear();
   for (const candidate of pathCandidates(rawPath, 'git')) {
     const st = statSync(candidate, { throwIfNoEntry: false });
-    if (process.platform === 'win32' && st === undefined && initialSystemGitInfo !== undefined && trustedSystemGitDirs.has(dirname(candidate))) {
-      syncTurnGitBinaryCache.set(rawPath, initialSystemGitInfo);
-      return initialSystemGitInfo;
-    }
+    if (process.platform === 'win32' && st === undefined && initialSystemGitInfo !== undefined && trustedSystemGitDirs.has(dirname(candidate))) return initialSystemGitInfo;
     if (st?.isFile() && (process.platform === 'win32' || (st.mode & 0o111) !== 0)) {
       const cached = gitRealpathMemo.get(candidate);
       if (cached !== undefined && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs) {
@@ -5045,10 +5049,10 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
         mkdirSync(join(dotGit, dir), { recursive: true });
       }
       writeFileSync(join(dotGit, 'HEAD'), `ref: refs/heads/${branch}\n`);
-      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : process.platform === 'win32' ? '\tignorecase = true\n' : '';
+      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
       writeFileSync(
         join(dotGit, 'config'),
-        `[core]\n\trepositoryformatversion = 0\n\tfilemode = ${process.platform !== 'win32'}\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}`,
+        `[core]\n\trepositoryformatversion = 0\n\tfilemode = ${process.platform === 'win32' ? 'false\n\tignorecase = true' : 'true'}\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}`,
       );
       return quiet ? '' : `Initialized empty Git repository in ${realpathSync(dotGit)}/\n`;
     } catch {
@@ -6796,14 +6800,14 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
         mkdirSync(join(dotGit, dir), { recursive: true });
       }
       writeFileSync(join(dotGit, 'HEAD'), `ref: refs/heads/${branch}\n`);
-      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : process.platform === 'win32' ? '\tignorecase = true\n' : '';
+      const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
       const repoVer = objectFormat === 'sha256' ? '1' : '0';
       const extLines = objectFormat === 'sha256' ? '[extensions]\n\tobjectformat = sha256\n' : '';
       writeFileSync(
         join(dotGit, 'config'),
         bare
-          ? `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = ${process.platform !== 'win32'}\n\tbare = true\n${darwinLines}${extLines}`
-          : `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = ${process.platform !== 'win32'}\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}${extLines}`,
+          ? `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = ${process.platform === 'win32' ? 'false\n\tignorecase = true' : 'true'}\n\tbare = true\n${darwinLines}${extLines}`
+          : `[core]\n\trepositoryformatversion = ${repoVer}\n\tfilemode = ${process.platform === 'win32' ? 'false\n\tignorecase = true' : 'true'}\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}${extLines}`,
       );
       clearSyncTurnGitCache();
       return quiet ? '' : `Initialized empty Git repository in ${realpathSync(dotGit)}/\n`;
@@ -9842,8 +9846,10 @@ function tryExecExtendedWave8GitSubcommandSync(
   },
 ): string | undefined {
   const sub = rest[0];
+  if (/^(?:mv|merge|cherry-pick|rebase|rm|clean)$/.test(sub ?? '') && isUnsafeWindowsWorktree(cwd)) return undefined;
 
   if (sub === 'hash-object' && rest.includes('-w')) {
+    if (process.platform === 'win32' && !rest.includes('--no-filters')) return undefined;
     const fileArgs = rest.slice(1).filter((a) => a !== '-w' && a !== '--no-filters' && a !== '--');
     if (fileArgs.length !== 1 || fileArgs[0] === undefined || fileArgs[0].startsWith('-')) return undefined;
     const dirs = resolveLocalGitDirsSync(cwd);
@@ -9968,7 +9974,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (
       srcRel.startsWith('/') || dstRel.startsWith('/')
       || srcRel.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git')
-      || dstRel.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git')
+      || dstRel.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git' || isUnsafeWindowsEntry(s))
     ) return undefined;
     const dirs = resolveLocalGitDirsSync(cwd);
     if (dirs === undefined || statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
@@ -9988,10 +9994,10 @@ function tryExecExtendedWave8GitSubcommandSync(
     const srcEntry = existing.find((e) => e.path === srcRel);
     if (srcEntry === undefined || existing.some((e) => e.path === dstRel)) return undefined;
     try {
+      const hashed = hashDiskItemSync(srcFull, repoFmt, srcEntry.mode);
+      if (hashed?.mode !== srcEntry.mode || !hashed.oid.equals(srcEntry.oid)) return undefined;
       mkdirSync(dirname(dstFull), { recursive: true });
       renameSync(srcFull, dstFull);
-      const hashed = hashDiskItemSync(dstFull, repoFmt, srcEntry.mode);
-      if (hashed === undefined) return undefined;
       writeLooseSha1ObjectSync(dirs.commonDir, hashed.payload, repoFmt);
       const next = existing.filter((e) => e.path !== srcRel);
       next.push({
@@ -10167,6 +10173,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const otherSha = tryResolveLooseCommitSync(canonicalCwd, targetArg);
     const objectsDirs = resolveObjectsDirs(dirs.commonDir);
     if (headSha === undefined || otherSha === undefined || objectsDirs === undefined) return undefined;
+    if (tryStatusPorcelainV1SimpleSync(canonicalCwd, false) !== '') return undefined;
     if (!noFf && (noEdit || msg !== undefined)) {
       if (isCleanWorktreeAtHeadSync(canonicalCwd, dirs, headSha, env) === undefined) return undefined;
       if (headSha === otherSha || checkLooseAncestryInDirs(objectsDirs, otherSha, headSha) === true) {
@@ -10184,6 +10191,7 @@ function tryExecExtendedWave8GitSubcommandSync(
         const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, repoFmt);
         const otherFlat = otherTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, otherTreeSha, repoFmt);
         if (headFlat === undefined || otherFlat === undefined) return undefined;
+        if ([...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
         try {
           for (const oldPath of headFlat.keys()) {
             if (!otherFlat.has(oldPath)) {
@@ -10773,6 +10781,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const upTreeSha = readLooseCommitTreeInDirs(objectsDirs, upstreamSha);
     let finalFlat = upTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, upTreeSha, 'sha1');
     if (headFlat === undefined || finalFlat === undefined) return undefined;
+    if ([...finalFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
 
     const ts = Math.floor(Date.now() / 1000);
     let curParentSha = upstreamSha;
