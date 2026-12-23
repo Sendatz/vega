@@ -771,6 +771,7 @@ export interface RatchetedCheckResult {
   readonly execution?: CheckExecutionStatus;
   readonly durationMs: number;
   readonly blocking: readonly GateFinding[];
+  readonly advisoryFindings?: readonly GateFinding[];
   readonly suppressedBaselineCount: number;
   readonly command: string;
   readonly error?: string;
