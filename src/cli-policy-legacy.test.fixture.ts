@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { cachedRealGitPath, initCommittedGitRepo, initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, initEmptyMainGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 import { copyTemplateDirSync, resolveCachePaths } from './core/cache.js';
 import { tryExecGitSyncInProcess, tryRefreshWorktreeIndexStatCacheSync } from './core/git.js';
 import { findingFingerprint } from './core/ratchet.js';
@@ -38,10 +38,8 @@ let sharedPolicyToolsBin: string | undefined;
 function getPolicyToolsBin(): string {
   if (sharedPolicyToolsBin !== undefined) return sharedPolicyToolsBin;
   const dir = mkdtempSync(join(tmpdir(), 'svega-policy-tools-'));
-  symlinkSync(process.execPath, join(dir, 'node'));
-  symlinkSync(cachedRealGitPath(), join(dir, 'git'));
-  sharedPolicyToolsBin = dir;
-  return dir;
+  sharedPolicyToolsBin = linkHostTools(dir).PATH ?? dir;
+  return sharedPolicyToolsBin;
 }
 process.on('exit', () => {
   if (sharedPolicyToolsBin !== undefined) {

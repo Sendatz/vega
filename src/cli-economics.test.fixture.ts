@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 
 import type test from 'node:test';
 
-import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 
 import { tryExecGitSyncInProcess } from './core/git.js';
 
@@ -19,7 +19,7 @@ export const samples = [true, true, true, false].map((passed, index) => ({
 }));
 
 export function setup(t: test.TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-economics-')));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-economics-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'home');
   const configDir = join(home, '.config', 'svega');
@@ -90,7 +90,7 @@ export function setupPureRepo(
     readonly commandExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['commandExecutor'];
   } = {},
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-economics-repo-')));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-economics-repo-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
@@ -106,8 +106,7 @@ export function setupPureRepo(
     strategy: { kind: 'fixed', target: 'strong' },
   }));
   initCommittedGitRepo(repo, { 'search.js': 'export const limit = 1;\n' }, 'init');
-  symlinkSync(cachedRealGitPath(), join(bin, 'git'));
-  symlinkSync(process.execPath, join(bin, 'node'));
+  const tools = linkHostTools(bin);
   linkExitOneShim(join(bin, 'gh'));
   const env: NodeJS.ProcessEnv = {
     HOME: home,
@@ -115,7 +114,7 @@ export function setupPureRepo(
     XDG_CACHE_HOME: join(home, '.cache'),
     SVEGA_CACHE_DIR: join(root, 'cache'),
     TMPDIR: root,
-    PATH: bin,
+    ...tools,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
   };

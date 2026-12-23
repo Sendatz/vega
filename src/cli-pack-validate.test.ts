@@ -90,7 +90,7 @@ test('pack validate resolves both asset fields within the pack regardless of cal
       assert.equal(result.code, 1, result.stdout);
       assert.match(result.stderr, reason);
       for (const detail of ['boundary-rules', field, value, directory]) {
-        assert.ok(result.stderr.includes(detail), result.stderr);
+        assert.ok(result.stderr.includes(detail) || result.stderr.includes(JSON.stringify(detail).slice(1, -1)), result.stderr);
       }
     }
   }

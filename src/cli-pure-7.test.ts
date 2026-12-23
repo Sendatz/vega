@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { CliIO } from './cli-main.js';
 import { fixture, invoke } from './cli-ext.test.fixture.js';
-import { inProcessCliWorkExecutor, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { inProcessCliWorkExecutor, runCliInProcess, shellScript } from './cli-test-runner.test.fixture.js';
 import { configuredUnitTest } from './mission-exercise.test.fixture.js';
 import type { WorkExecutor } from './runners/work.js';
 
@@ -99,7 +99,7 @@ test('mission prepare, gate, and finalize share persistent worktree state', asyn
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Configure unit test');
 
   const workExecutor: WorkExecutor = async (command, cmdArgs, execOptions) => {
-    if ((command === '/bin/sh' || command === 'sh') && cmdArgs[0] === '-c' && cmdArgs[1] === configuredUnitTest) {
+    if (shellScript(command, cmdArgs) === configuredUnitTest) {
       const ok = statSync(join(execOptions.cwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
       const tap = [
         'TAP version 13',
@@ -132,9 +132,7 @@ test('mission prepare, gate, and finalize share persistent worktree state', asyn
     return inProcessCliWorkExecutor(command, cmdArgs, execOptions);
   };
   const commandExecutor: NonNullable<CliIO['commandExecutor']> = async (spec) => {
-    const match = spec.command === 'sh' && spec.args[0] === '-c'
-      ? /^cat "([^"]+)"$/.exec(spec.args[1] ?? '')
-      : null;
+    const match = /^cat "([^"]+)"$/.exec(shellScript(spec.command, spec.args) ?? '');
     assert.ok(match?.[1] !== undefined, `Unexpected mission command: ${spec.command} ${spec.args.join(' ')}`);
     return { exitCode: 0, stdout: readFileSync(resolve(spec.cwd, match[1]), 'utf8'), stderr: '' };
   };
