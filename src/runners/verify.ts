@@ -1,5 +1,5 @@
 import { exec as shell, execFile } from 'node:child_process';
-import { mkdtemp, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -107,7 +107,10 @@ export async function canonicalPath(path: string): Promise<string> {
   } catch (error) {
     const parent = dirname(path);
     if (parent === path || !(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    return join(await canonicalPath(parent), basename(path));
+    const ancestor = await canonicalPath(parent);
+    const belowFile = (await lstat(ancestor).catch(() => undefined))?.isFile();
+    if (belowFile) throw Object.assign(new Error(`ENOTDIR: not a directory, realpath '${path}'`, { cause: error }), { code: 'ENOTDIR' });
+    return join(ancestor, basename(path));
   }
 }
 

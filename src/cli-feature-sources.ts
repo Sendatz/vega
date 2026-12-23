@@ -53,7 +53,7 @@ async function externalLandedRegistration(registration: PackRegistration, source
     throw new Error('Unable to validate a trusted local feature pack source.');
   }
   if (inside(canonicalRoot, canonicalPath)) {
-    return { ...registration, source: `./${relative(canonicalRoot, canonicalPath)}` };
+    return { ...registration, source: `./${relative(canonicalRoot, canonicalPath).replaceAll(sep, '/')}` };
   }
   const relativeFileSource = registration.source.startsWith('file:')
     && !registration.source.startsWith('file://')

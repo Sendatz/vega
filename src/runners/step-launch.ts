@@ -14,7 +14,8 @@ export function launchStep(command: string, cwd: string, env: NodeJS.ProcessEnv)
       cwd,
       env: childEnv,
       shell: true,
-      detached: true,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (child.stdout && child.stderr) return { ok: true, child };

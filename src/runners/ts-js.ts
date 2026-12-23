@@ -134,7 +134,7 @@ function executePackageManager(
   // Expand quoted values once in cmd.exe, with delayed expansion disabled.
   const command = '"' + names.map((name) => `"%${name}%"`).join(' ') + '"';
   const batchEnv = { ...env, ...Object.fromEntries(names.map((name, index) => [name, values[index]])) };
-  return executeFile(windowsEnvironmentValue(env, 'ComSpec') ?? 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true, limits, executor);
+  return executeFile(windowsEnvironmentValue(env, 'ComSpec') || process.env.ComSpec || 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], cwd, batchEnv, true, limits, executor);
 }
 
 function windowsEnvironmentValue(env: NodeJS.ProcessEnv, name: string): string | undefined {

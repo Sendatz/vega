@@ -1,4 +1,5 @@
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, relative, sep } from 'node:path';
+import { pathApiFor } from './core/path-flavor.js';
 import type { PolicyPackEntry } from './core/policy-pack.js';
 import { computeConfigHash } from './core/trust.js';
 import type { PolicyPreset, ResolvedPolicySet } from './types.js';
@@ -8,7 +9,7 @@ function canonicalPackDir(sourceRoot: string, tree: string, packDir: string): st
   const suffix = relative(tree, packDir);
   if (suffix === '') return sourceRoot;
   if (suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) return packDir;
-  return join(sourceRoot, suffix);
+  return pathApiFor(sourceRoot).join(sourceRoot, ...suffix.split(sep));
 }
 
 export function toLandedPolicy(input: {
