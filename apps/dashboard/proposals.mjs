@@ -9,14 +9,20 @@ export const TASK_KINDS = Object.freeze(["change", "bug", "rule"]);
 const HOUR = 3_600_000;
 const LAYERS_BY_STRENGTH = ["review", "design", "runtime-checks", "static-rules", "types", "formal-models"];
 
-const shellQuote = (text) => "'" + String(text).replace(/[\u0000-\u001f\u007f]/g, "").replaceAll("'", "'\\''") + "'";
+// The svega argument parser reads a leading dash as an option even inside shell quotes, and a control character can hide that dash.
+const stripLeadingDashes = (text) => text.replace(/^[\s-]+/, "");
+const cleanOperand = (value, max) => stripLeadingDashes(sanitizeUntrustedText(value, max) ?? "") || null;
 
-export function buildCliHandoff({ title, kind = "change", acceptanceTest }) {
-  return `svega task add ${shellQuote(title)} --${kind === "bug" ? "bug" : "change"} --expected-result ${shellQuote(acceptanceTest)}`;
+function shellOperand(value) {
+  const text = stripLeadingDashes(String(value).replace(/[\u0000-\u001f\u007f]/g, ""));
+  if (!text) throw new RangeError("Handoff operand is empty");
+  return "'" + text.replaceAll("'", "'\\''") + "'";
 }
 
-// The svega argument parser reads a leading dash as an option even inside shell quotes.
-const operand = (value) => (typeof value === "string" ? value.replace(/^[\s-]+/, "") : value);
+export function buildCliHandoff({ title, kind = "change", acceptanceTest }) {
+  return `svega task add ${shellOperand(title)} --${kind === "bug" ? "bug" : "change"} --expected-result ${shellOperand(acceptanceTest)}`;
+}
+
 const isTaskId = (value) => typeof value === "string" && /^task-\d{1,10}$/.test(value);
 const isIso = (value) => typeof value === "string" && Number.isFinite(Date.parse(value));
 
@@ -25,13 +31,13 @@ function parseProposal(input) {
   const files = input?.targetFiles ?? input?.files ?? [];
   const draft = draftHypothesisProposal({
     ...input, files, targetLayer: input?.recommendedLayer ?? input?.targetLayer,
-    acceptanceTest: operand(input?.acceptanceTest),
+    acceptanceTest: cleanOperand(input?.acceptanceTest, 1000),
   });
   if (!draft) throw new RangeError("Proposal requires a hypothesis, a recommended layer and an acceptance test");
   if (draft.files.length !== files.length) throw new RangeError("Invalid targetFiles");
   if (draft.causeId !== causeId) throw new RangeError("Invalid causeId");
   if (kind !== "change" && kind !== "bug") throw new RangeError("Invalid kind");
-  const title = sanitizeUntrustedText(operand(input.title ?? draft.hypothesis), 120);
+  const title = cleanOperand(input.title ?? draft.hypothesis, 120);
   if (!title) throw new RangeError("Invalid title");
   const { hypothesis, acceptanceTest, citations } = draft;
   return { title, kind, hypothesis, acceptanceTest, targetFiles: draft.files, causeId, recommendedLayer: draft.targetLayer, citations };
@@ -111,7 +117,7 @@ export function createProposals({ root, now = () => Date.now() }) {
   };
 }
 
-export function compareProposalRollout(proposal, { records = [], occurrences, regressions = [], windowMs = 7 * 86_400_000, now = Date.now() } = {}) {
+export function compareProposalRollout(proposal, { records = [], occurrences, regressions, windowMs = 7 * 86_400_000, now = Date.now() } = {}) {
   const pending = { mergedAt: null, preCount: null, postCount: null, feedbackLayer: null };
   if (!proposal?.linkedTaskId)
     return { status: "unlinked", ...pending, summaryJa: "未リンク（承認後に svega task add で実行タスクを紐付けるとロールアウト比較が開始されます）" };
@@ -120,8 +126,12 @@ export function compareProposalRollout(proposal, { records = [], occurrences, re
   if (!Number.isFinite(mergedAtMs))
     return { status: "in-flight", taskStage: task?.stage ?? "unknown", ...pending, summaryJa: "ロールアウト待ち（タスク未マージ）" };
   const { causeId } = proposal;
-  const spanMs = Math.min(windowMs, Math.max(HOUR, now - mergedAtMs));
-  const events = occurrences ?? regressions.map((row) => ({ causeId: row.causeId, taskId: row.taskId, at: Date.parse(row.detectedAt) }));
+  const mergedAt = new Date(mergedAtMs).toISOString();
+  if (causeId && !Array.isArray(occurrences) && !Array.isArray(regressions))
+    return { status: "unavailable", ...pending, mergedAt, summaryJa: "回帰データが利用できないため、再発は未測定です。" };
+  const spanMs = Math.min(windowMs, Math.max(0, now - mergedAtMs));
+  const events = Array.isArray(occurrences) ? occurrences
+    : (regressions ?? []).map((row) => ({ causeId: row.causeId, taskId: row.taskId, at: Date.parse(row.detectedAt) }));
   const times = events
     .filter((entry) => causeId && entry.causeId === causeId && !(entry.taskId === task.id && Math.abs(entry.at - mergedAtMs) < 60_000))
     .map(({ at }) => at);
@@ -137,7 +147,7 @@ export function compareProposalRollout(proposal, { records = [], occurrences, re
     holding: "マージ後の再発は記録されていません。",
   };
   return {
-    status, mergedAt: new Date(mergedAtMs).toISOString(), preCount, postCount,
+    status, mergedAt, preCount, postCount,
     feedbackLayer: status === "recurred" ? stronger : null,
     summaryJa: causeId ? counts + conclusion[status] : "原因IDがないため、再発は測定できません。",
   };

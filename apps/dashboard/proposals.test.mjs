@@ -97,6 +97,15 @@ test("handoff text stays inert inside single quotes and never starts with a dash
   const { proposals } = await store(t);
   const { cliHandoff } = await proposals.create({ ...input, title: "--owner", acceptanceTest: "- passes" });
   assert.equal(cliHandoff, "svega task add 'owner' --change --expected-result 'passes'");
+  for (const [hidden, visible] of [["\u0001--help", "help"], ["\u0000 - --branch=evil", "branch=evil"]]) {
+    const operands = { title: hidden, acceptanceTest: hidden };
+    const handoffs = [buildCliHandoff(operands), (await proposals.create({ ...input, ...operands })).cliHandoff];
+    assert.deepEqual(handoffs, Array(2).fill(`svega task add '${visible}' --change --expected-result '${visible}'`));
+  }
+  for (const patch of [{ title: "\u0001---" }, { acceptanceTest: "\u0001---" }]) {
+    assert.throws(() => buildCliHandoff({ title: "a", acceptanceTest: "b", ...patch }), RangeError);
+    await assert.rejects(proposals.create({ ...input, ...patch }), RangeError);
+  }
 });
 
 test("rollout comparison covers every status and escalates one layer on recurrence", () => {
@@ -107,7 +116,8 @@ test("rollout comparison covers every status and escalates one layer on recurren
   assert.equal(compare({ linkedTaskId: null }).status, "unlinked");
   assert.deepEqual([compare({}, { records: [] }).status, compare({}, { records: [] }).taskStage], ["in-flight", "unknown"]);
   assert.equal(compare({}, { records: [{ id: "task-7", stage: "in-review" }] }).taskStage, "in-review");
-  assert.equal(compare({}, { now: T0 + HOUR / 2 }).status, "observing");
+  const observing = compare({}, { now: T0 + HOUR / 2, occurrences: [at(-HOUR / 4), at(-HOUR * 0.75)] });
+  assert.deepEqual([observing.status, observing.preCount, observing.postCount], ["observing", 1, 0]);
   const before = [at(-2 * DAY), at(-1), at(-3 * DAY), at(-1, { causeId: "other" }), at(30_000, { taskId: "task-7" }), at(0)];
   const holding = compare({}, { occurrences: before });
   assert.deepEqual([holding.status, holding.preCount, holding.postCount, holding.feedbackLayer], ["holding", 2, 0, null]);
@@ -118,4 +128,11 @@ test("rollout comparison covers every status and escalates one layer on recurren
   for (const [recommendedLayer, expected] of [["runtime-checks", "static-rules"], ["formal-models", "formal-models"], [undefined, "types"]])
     assert.equal(compare({ recommendedLayer }, { regressions }).feedbackLayer, expected);
   assert.match(compare({ causeId: null }, { regressions }).summaryJa, /測定できません/);
+});
+
+test("rollout comparison without a regression feed is unavailable instead of holding", () => {
+  const mergedAt = new Date(T0).toISOString();
+  const options = { records: [{ id: "task-7", stage: "merged", landing: { mergedAt } }], regressions: null, now: T0 + DAY };
+  assert.deepEqual(compareProposalRollout({ linkedTaskId: "task-7", causeId: "type/id" }, options),
+    { status: "unavailable", mergedAt, preCount: null, postCount: null, feedbackLayer: null, summaryJa: "回帰データが利用できないため、再発は未測定です。" });
 });
