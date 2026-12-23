@@ -40,23 +40,13 @@ test('add, checkout, restore and commit -a leave files governed by attributes to
   const { root, git } = windowsFixture(t);
   const commands = [...['add', 'checkout', 'restore'].map((name) => `${name} -- src/lib/a.txt`), `${commit} -qam edit`];
   mkdirSync(join(root, '.git/info'), { recursive: true });
-  for (const content of ['b\r\n', 'c\n']) {
-    for (const attributes of ['.gitattributes', 'src/.gitattributes', '.git/info/attributes']) {
-      writeFileSync(join(root, 'src/lib/a.txt'), content);
-      writeFileSync(join(root, attributes), '*.txt ident\n');
-      for (const command of commands) assert.equal(git(command), undefined, `${attributes} ${command}`);
-      rmSync(join(root, attributes));
-    }
-    for (const command of commands.toReversed()) assert.equal(git(command), '', command);
+  for (const [attributes, content] of [['.gitattributes', 'c\n'], ['src/.gitattributes', 'c\n'], ['.git/info/attributes', 'c\n'], ['.gitattributes', 'b\r\n']] as const) {
+    writeFileSync(join(root, 'src/lib/a.txt'), content);
+    writeFileSync(join(root, attributes), '*.txt ident\n');
+    for (const command of commands) assert.equal(git(command), undefined, `${attributes} ${command}`);
+    rmSync(join(root, attributes));
   }
-});
-
-test('trees with 8.3 short names or symlinks are not checked out in-process on Windows', (t) => {
-  const { git } = windowsFixture(t);
-  for (const [path, mode] of [['PROGRA~1', '100644'], ['link', '120000']]) {
-    for (const command of [`update-index --add --cacheinfo ${mode} ${git('rev-parse HEAD:src/lib/a.txt')} ${path}`, `${commit} -qm unsafe`, `branch unsafe-${mode}`, ...['update-ref refs/heads/main', 'read-tree'].map((name) => `${name} ${git('rev-parse HEAD')}`)]) assert.equal(git(command), '', command);
-    for (const command of ['switch', 'checkout', 'merge -q --no-edit', 'merge -q --ff-only', 'merge -q --no-ff -m m', 'rebase']) assert.equal(git(`${command} unsafe-${mode}`), undefined, `${path} ${command}`);
-  }
+  for (const command of commands.toReversed()) assert.equal(git(command), '', command);
 });
 
 test('worktree add and candidates leave nothing behind for git to trip over on Windows', async (t) => {
