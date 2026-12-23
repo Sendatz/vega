@@ -7,7 +7,7 @@ import { axisStyle, baseOption, escapeHtml, useChartTheme } from "../charts/them
 import { isStringList, useChartPref } from "../use-chart-pref.js";
 import { axisTime, duration, exactTime, number } from "../format.js";
 
-const edges = [0, 10, 100, 1000, 5000, 15000, 60000, 300000, 900000, 3600000];
+import { bandTime, bandWidths, timingBands, validBandWidth } from "./timing-bands.js";
 const outcomes = {
   preStartCancelled: ["開始前キャンセル", "var(--status-warning)", "triangle"],
   pass: ["成功", "var(--status-positive)", "circle"],
@@ -17,10 +17,6 @@ const outcomes = {
   other: ["その他", "var(--chart-primary)", "roundRect"],
 };
 const asDuration = (ms) => ms < 1000 ? number(ms, " ms", 3) : duration(ms / 60000);
-const bands = edges.map((low, i) => i + 1 < edges.length
-  ? asDuration(low) + " – < " + asDuration(edges[i + 1])
-  : asDuration(low) + " 以上");
-
 const scatterColumns = [
   { key: "at", label: "完了時刻", format: exactTime },
   { key: "durationMs", label: "所要時間 (ms)", num: true },
@@ -37,6 +33,8 @@ const heatColumns = [
 ];
 
 const emptyHidden = [];
+const stackedGridRatio = 0.39;
+const tickHeight = 15;
 const validId = (id) => Number.isSafeInteger(id) && id > 0;
 
 function validRepo(repo) {
@@ -60,7 +58,14 @@ function ActionsLink({ href, children, label }) {
   return href ? <a className="timing-actions-link" href={href} target="_blank" rel="noopener noreferrer" aria-label={label}>{children}</a> : children;
 }
 
-function TimingPlot({ model, repo, jobs, measureLabel, ...props }) {
+function TimingPlot({ model, repo, jobs, measureLabel, height, stacked, ...props }) {
+  const option = useMemo(() => {
+    if (!model.ticks) return model.option;
+    const axisHeight = Math.max(1, stacked ? height * stackedGridRatio : height - 46);
+    const interval = Math.max(0, Math.ceil(model.ticks.length * tickHeight / axisHeight - 0.001) - 1);
+    const labels = (axis) => ({ ...axis, axisLabel: { ...axis.axisLabel, interval } });
+    return { ...model.option, yAxis: stacked ? model.option.yAxis.map(labels) : labels(model.option.yAxis) };
+  }, [model, height, stacked]);
   const viewport = useChartViewport();
   const [selection, setSelection] = useState(null);
   if (selection && (selection.model !== model || selection.repo !== repo)) setSelection(null);
@@ -98,7 +103,7 @@ function TimingPlot({ model, repo, jobs, measureLabel, ...props }) {
     onTouchCancelCapture={() => { touch.current = { blocked: true }; }}
   >
     <div className="timing-canvas">
-      <TimePlot {...props} option={model.option} yValues={model.values} count={model.count}
+      <TimePlot {...props} height={height} stacked={stacked} option={option} yValues={model.values} count={model.count}
         events={repo ? { click: activate } : undefined} />
     </div>
     <Dialog.Root modal={false} open={selection?.repo === repo && selection?.model === model} onOpenChange={(open) => { if (!open) setSelection(null); }}>
@@ -195,7 +200,7 @@ function scatter(groups, label, theme, hidden) {
   };
 }
 
-function heatCells({ samples, os }, buckets, theme, index) {
+function heatCells({ samples, os }, buckets, theme, index, edges, bands) {
   const matches = new Map();
   let peak = 0;
   for (const sample of samples) {
@@ -224,13 +229,23 @@ function heatCells({ samples, os }, buckets, theme, index) {
   };
 }
 
-function heatmap(groups, buckets, label, theme) {
-  const plots = groups.map((group, index) => heatCells(group, buckets, theme, index));
+function heatmap(groups, buckets, label, theme, setting) {
+  const { edges, end, width } = timingBands(groups.flatMap(({ samples }) => samples.map(({ durationMs }) => durationMs)), setting);
+  const bands = edges.map((low, index) => {
+    const high = edges[index + 1] ?? end;
+    return bandTime(low) + (high === Infinity ? " 以上" : " – < " + bandTime(high));
+  });
+  const ticks = edges.map((edge, index) => {
+    const high = edges[index + 1] ?? end;
+    if (width && high - edge > width) return "↕ " + bandTime(edge);
+    return bandTime(edge) + (high === Infinity ? "+" : "");
+  });
+  const plots = groups.map((group, index) => heatCells(group, buckets, theme, index, edges, bands));
   const peak = Math.max(...plots.map((plot) => plot.peak));
   const low = theme.color("color-mix(in srgb, var(--chart-primary) 65%, var(--surface-container-lowest))");
   return {
     matches: ({ value: [x, y], seriesIndex }) => plots[Math.floor(seriesIndex / 2)].matches.get(x * bands.length + y) ?? [],
-    peak, low, rows: plots.flatMap((plot) => plot.rows),
+    peak, low, ticks, width, rows: plots.flatMap((plot) => plot.rows),
     series: plots.flatMap((plot) => plot.series),
     visualMap: { show: false, min: 1, max: Math.max(2, peak), dimension: 2, seriesIndex: plots.map((_, i) => i * 2), inRange: { color: [low, theme.primary] } },
     tooltip: ({ value: [x, y, n], seriesIndex }) => tip(label, [
@@ -245,6 +260,7 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
   const numeric = mode === "scatter";
   const jobs = Boolean(jobOs);
   const [hidden, setHidden] = useChartPref("executionTimingScatter:" + (jobs ? "jobs:" : "overall:") + metric, emptyHidden, isStringList);
+  const [bandSetting, setBandSetting] = useChartPref("executionTimingBands:" + (jobs ? "jobs:" : "overall:") + metric, "auto", validBandWidth);
   const actionsRepo = (jobs || metric === "ci" || metric === "wait") && validRepo(repo) ? repo : null;
   const stacked = jobs && !numeric;
   const title = (jobs ? "CI ジョブの" : "") + label + "の" + (numeric ? "散布図" : "ヒートマップ");
@@ -259,7 +275,7 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
     const from = buckets[0].start;
     const to = buckets.at(-1).end;
     const style = axisStyle(theme);
-    const plot = numeric ? scatter(groups, label, theme, hidden) : heatmap(groups, buckets, label, theme);
+    const plot = numeric ? scatter(groups, label, theme, hidden) : heatmap(groups, buckets, label, theme, bandSetting);
     const timeLabels = { ...style.axisLabel, formatter: (value) => axisTime(Number(value), stepMs, to - from) };
     const base = baseOption(theme);
     const grid = { left: 8, right: 22, top: 16, bottom: 30, outerBoundsMode: "same" };
@@ -269,7 +285,7 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
     };
     const yAxis = numeric
       ? { ...style, type: "value", min: 0, splitLine: { ...style.splitLine, show: true }, axisLabel: { ...style.axisLabel, formatter: asDuration } }
-      : { ...style, type: "category", data: edges.map((edge, i) => asDuration(edge) + (i === edges.length - 1 ? "+" : "")) };
+      : { ...style, type: "category", data: plot.ticks };
     return {
       ...plot,
       missing: groups.filter(({ samples }) => !samples.length).map(({ os }) => os),
@@ -277,7 +293,7 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
       option: {
         ...base,
         grid: stacked ? groups.map((_, i) => ({
-          left: 66, right: 66, top: i ? "53%" : "7%", height: "39%", outerBoundsMode: "none",
+          left: 66, right: 66, top: i ? "53%" : "7%", height: stackedGridRatio * 100 + "%", outerBoundsMode: "none",
         })) : grid,
         xAxis: stacked ? groups.map((_, i) => ({ ...xAxis, gridIndex: i, axisLabel: { ...timeLabels, show: i === 1 } })) : xAxis,
         yAxis: stacked ? groups.map(({ os, samples }, i) => ({
@@ -289,12 +305,21 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
         tooltip: { ...base.tooltip, trigger: "item", formatter: plot.tooltip },
       },
     };
-  }, [data, metric, numeric, label, theme, jobOs, stacked, hidden]);
+  }, [data, metric, numeric, label, theme, jobOs, stacked, hidden, bandSetting]);
 
   const runColumn = { ...scatterColumns[4], format: (id) => <ActionsLink href={actionsRunUrl(actionsRepo, id)} label={"Run " + id}>{id ?? "—"}</ActionsLink> };
   const jobColumn = { key: "jobId", label: "Job", format: (id, sample) => <ActionsLink href={sampleUrl(actionsRepo, sample, true)} label={"Job " + id}>{id ?? "—"}</ActionsLink> };
   return (
-    <ChartFrame id={(jobs ? "execution-timing-jobs-" : "execution-timing-") + mode} title={title} numeric={numeric} height={stacked ? 440 : undefined} minHeight={stacked ? 360 : undefined}
+    <ChartFrame id={(jobs ? "execution-timing-jobs-" : "execution-timing-") + mode} title={title} numeric={numeric} height={stacked ? 440 : undefined} minHeight={!numeric && model ? Math.max(stacked ? 360 : 264, Math.ceil(model.ticks.length * tickHeight / (stacked ? stackedGridRatio : 1) + (stacked ? 0 : 46))) : undefined}
+      controls={!numeric && model && <label className="timing-band-control">
+        所要時間の区切り
+        <select value={bandSetting} onChange={(event) => setBandSetting(event.target.value)}>
+          <option value="auto">自動{bandSetting === "auto" && " · " + number(model.width / 1000, " 秒", 3)}</option>
+          {bandWidths.map((width) => <option value={width} key={width}>{number(Number(width) / 1000, " 秒", 0)}{bandSetting === width && model.width !== Number(width) &&
+            " → " + number(model.width / 1000, " 秒", 3)}</option>)}
+          <option value="legacy">従来</option>
+        </select>
+      </label>}
       empty={!model ? empty ?? label + "の計測はこの期間にありません。" : null}
       columns={numeric ? jobs ? [
         { key: "os", label: "OS" },
@@ -303,7 +328,7 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
         { ...scatterColumns[2], label: stepOutcome ? "ステップ結果" : "ジョブ結果" }, runColumn, jobColumn,
       ] : scatterColumns.map((column) => column.key === "runId" ? runColumn : column) : jobs ? [{ key: "os", label: "OS" }, ...heatColumns.map((column) =>
         column.key === "band" ? { ...column, label: label + "帯" } : column)] : heatColumns} rows={model?.rows} tablePageSize={100}
-      definition={{ text: numeric ? `横軸は${jobs ? "ワークフローの" : ""}完了時刻、縦軸は所要時間です。点は個々の計測を表します。` : "選択した時間区間と所要時間帯ごとの計測件数です。帯の下限を含み、上限は含みません。" }}
+      definition={{ text: numeric ? `横軸は${jobs ? "ワークフローの" : ""}完了時刻、縦軸は所要時間です。点は個々の計測を表します。` : "選択した時間区間と所要時間帯ごとの計測件数です。縦軸は分:秒またはミリ秒で、帯の下限を示します。帯の下限を含み、上限は含みません。↕ は計測のない帯をまとめた範囲です。表示する帯が多い場合は区切りを広げます。" }}
       footer={model && <div className="timing-legend" aria-label={numeric ? "計測結果" : "計測件数の色の凡例"}>
         {actionsRepo && (!numeric || model.series.length > 0) && <span className="secondary">↗ {numeric ? "点" : "セル"}を選択して GitHub Actions を表示</span>}
         {numeric && model.missing.map((os) => <span key={os}>{os} · 計測なし</span>)}
