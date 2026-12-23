@@ -1,5 +1,8 @@
 import { join } from 'node:path';
+import { writeJsonAtomic } from './cache.js';
 import { loadRecords, updateRecords, type Change, type RecordFile } from './intervention-store.js';
+import { releaseLock } from './lock.js';
+import { acquireWorkLockWithRetry } from './work.js';
 
 export { loadRecords, updateRecords, type RecordFile };
 
@@ -52,6 +55,11 @@ function parseStableId(value: string, name: string): string {
   return value;
 }
 
+function parseRuleId(value: string, name: string): string {
+  if (value.trim() === '') throw new Error(`${name} must be non-empty`);
+  return value;
+}
+
 function parseUtc(value: string, name: string): string {
   const time = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(value) ? Date.parse(value) : Number.NaN;
   const normalized = Number.isFinite(time) ? new Date(time).toISOString() : '';
@@ -97,7 +105,7 @@ export function parseBacktestOrigin(input: { readonly at: string; readonly cause
   return { recordedAt: parseUtc(input.at, '--at'), ...optional('causeId', input.causeId, parseStableId, '--cause') };
 }
 
-export function addDetectorBacktest(items: readonly DetectorBacktest[], input: {
+export interface DetectorBacktestInput {
   readonly ruleId: string;
   readonly recordedAt: string;
   readonly passed: boolean;
@@ -108,12 +116,14 @@ export function addDetectorBacktest(items: readonly DetectorBacktest[], input: {
   readonly falsePositives: number;
   readonly falseNegatives: number;
   readonly causeId?: string | undefined;
-}): Change<DetectorBacktest> {
+}
+
+export function addDetectorBacktest(items: readonly DetectorBacktest[], input: DetectorBacktestInput): Change<DetectorBacktest> {
   if (input.promoted && !input.passed) throw new Error('A failed backtest cannot be promoted');
   if (!hasConsistentCounts(input)) throw new Error('Backtest counts must be non-negative integers that add up to the sample count');
   const item: DetectorBacktest = {
     id: nextId('bt', items),
-    ruleId: parseStableId(input.ruleId, '--id'),
+    ruleId: parseRuleId(input.ruleId, '--id'),
     passed: input.passed,
     promoted: input.promoted,
     sampleCount: input.sampleCount,
@@ -143,7 +153,7 @@ export function addStructuralFix(items: readonly StructuralFix[], input: {
     recordedBy: parseText(input.recordedBy, '--by'),
     recordedAt: parseUtc(input.recordedAt, '--at'),
     summary: parseText(input.summary, '--summary'),
-    ...optional('ruleId', input.ruleId, parseStableId, '--rule'),
+    ...optional('ruleId', input.ruleId, parseRuleId, '--rule'),
     ...optional('prNumber', input.pr, parsePrNumber, '--pr'),
     ...optional('commitSha', input.commitSha, parseCommitSha, '--commit'),
   };
@@ -174,7 +184,7 @@ function isIdentified(value: unknown, prefix: string): value is Record<string, u
 }
 
 function isDetectorBacktest(value: unknown): value is DetectorBacktest {
-  return isIdentified(value, 'bt') && parses(value.ruleId, parseStableId) && absentOr(value.causeId, parseStableId)
+  return isIdentified(value, 'bt') && parses(value.ruleId, parseRuleId) && absentOr(value.causeId, parseStableId)
     && typeof value.passed === 'boolean' && typeof value.promoted === 'boolean' && (value.passed || !value.promoted)
     && hasConsistentCounts(value);
 }
@@ -182,7 +192,7 @@ function isDetectorBacktest(value: unknown): value is DetectorBacktest {
 function isStructuralFix(value: unknown): value is StructuralFix {
   return isIdentified(value, 'fix') && parses(value.causeId, parseStableId) && parses(value.layer, parseLayer)
     && parses(value.recordedBy, parseText) && parses(value.summary, parseText)
-    && absentOr(value.ruleId, parseStableId) && isPrNumber(value.prNumber) && absentOr(value.commitSha, parseCommitSha);
+    && absentOr(value.ruleId, parseRuleId) && isPrNumber(value.prNumber) && absentOr(value.commitSha, parseCommitSha);
 }
 
 export function defaultBacktestStorePath(evidenceDir: string): string {
@@ -195,3 +205,21 @@ export function defaultStructuralFixStorePath(evidenceDir: string): string {
 
 export const backtestFile: RecordFile<DetectorBacktest> = { path: defaultBacktestStorePath, isItem: isDetectorBacktest };
 export const structuralFixFile: RecordFile<StructuralFix> = { path: defaultStructuralFixStorePath, isItem: isStructuralFix };
+
+export async function withBacktestRecorder<T>(
+  evidenceDir: string,
+  run: (record: (input: DetectorBacktestInput) => Promise<DetectorBacktest>) => Promise<T>,
+  lockTimeoutMs = 5000,
+): Promise<T> {
+  const lock = await acquireWorkLockWithRetry(evidenceDir, 'work', lockTimeoutMs);
+  try {
+    const existing = (await loadRecords(evidenceDir, backtestFile)).items;
+    return await run(async (input) => {
+      const { items, item } = addDetectorBacktest(existing, input);
+      await writeJsonAtomic(backtestFile.path(evidenceDir), { version: 1, items });
+      return item;
+    });
+  } finally {
+    await releaseLock(lock);
+  }
+}

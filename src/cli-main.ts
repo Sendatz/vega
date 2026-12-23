@@ -27,7 +27,7 @@ import { assertHoldRecordingOptions } from './cli-hold-options.js';
 import { landedIncidents } from './cli-landed-incidents.js';
 import { runTaskRecords, type TaskRecordAction } from './cli-interventions.js';
 import { runPackEvolution, type PackEvolutionAction } from './cli-evolution.js';
-import { addDetectorBacktest, backtestFile, defaultBacktestStorePath, defaultStructuralFixStorePath, loadRecords, parseBacktestOrigin, updateRecords } from './core/evolution-store.js';
+import { addDetectorBacktest, backtestFile, defaultBacktestStorePath, defaultStructuralFixStorePath, loadRecords, parseBacktestOrigin, withBacktestRecorder, type DetectorBacktest, type DetectorBacktestInput } from './core/evolution-store.js';
 import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch } from './cli-features.js';
 import { assertFeatureSources } from './cli-feature-sources.js';
 import { prepareLandedSources } from './cli-feature-sources.js';
@@ -1775,20 +1775,28 @@ async function packSynthRule(args: Invocation): Promise<number> {
   const samples = await loadPatternBacktestSamples(resolve(args.cwd, samplesPath));
   const backtest = backtestPatternRule(rule, samples);
   const evidenceDir = args.flag('no-record') ? undefined : await backtestEvidenceDir(args);
-  const promotion = promoteArg === undefined || !backtest.passed
-    ? undefined
-    : await promoteSynthesizedRule(args, required(promoteArg, '--promote'), rule, samples);
-  const recorded = evidenceDir === undefined ? undefined : await updateRecords(evidenceDir, backtestFile, (items) => addDetectorBacktest(items, {
+  const candidate = {
     ...origin,
     ruleId: rule.id,
     passed: backtest.passed,
-    promoted: promotion?.promoted === true,
+    promoted: promoteArg !== undefined && backtest.passed,
     sampleCount: samples.length,
     truePositives: backtest.truePositives,
     trueNegatives: backtest.trueNegatives,
     falsePositives: backtest.falsePositives,
     falseNegatives: backtest.falseNegatives,
-  }));
+  };
+  addDetectorBacktest([], candidate);
+  const promoteThenRecord = async (record?: (input: DetectorBacktestInput) => Promise<DetectorBacktest>) => {
+    const promotion = promoteArg === undefined || !backtest.passed
+      ? undefined
+      : await promoteSynthesizedRule(args, required(promoteArg, '--promote'), rule, samples);
+    const recorded = await record?.({ ...candidate, promoted: promotion?.promoted === true });
+    return { promotion, recorded };
+  };
+  const { promotion, recorded } = evidenceDir === undefined
+    ? await promoteThenRecord()
+    : await withBacktestRecorder(evidenceDir, promoteThenRecord);
   args.print({ rule, backtest, ...promotion, ...(recorded === undefined ? {} : { recorded }) }, [
     `Backtest ${backtest.passed ? 'passed' : 'failed'} for ${rule.id}: ${backtest.truePositives} true positives, `
       + `${backtest.trueNegatives} true negatives, ${backtest.falsePositives} false positives, ${backtest.falseNegatives} false negatives`,

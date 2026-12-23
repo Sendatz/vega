@@ -73,6 +73,21 @@ test('pack synth-rule refuses bad record input before promoting', async (t) => {
   await refuses(fx, ['pack', 'synth-rule', '--id', 'x', '--pattern', 'x', '--reason', 'x', '--no-record'], /--no-record requires --samples/);
 });
 
+test('pack evolution commands accept every synthesizable rule ID', async (t) => {
+  const fx = makeFixture(t);
+  const pack = createPack(fx);
+  for (const id of ['@team/no-console', 'no console', 'ルール']) {
+    const synth = await json(fx, synthArgs(fx, '--promote', pack).map((arg) => arg === 'no-console' ? id : arg)) as { promoted: boolean; recorded: { ruleId: string } };
+    assert.equal(synth.promoted, true);
+    assert.equal(synth.recorded.ruleId, id);
+    const listed = await json(fx, ['pack', 'backtests', '--rule', id]) as { items: { ruleId: string; promoted: boolean }[] };
+    assert.deepEqual(listed.items.map(({ ruleId, promoted }) => [ruleId, promoted]), [[id, true]]);
+    const linked = await json(fx, ['pack', 'record-fix', '--cause', 'logging/raw', '--layer', 'static-rules', '--by', 'alex', '--summary', 'Rule', '--rule', id]) as { ruleId: string };
+    assert.equal(linked.ruleId, id);
+  }
+  assert.match(readFileSync(join(pack, 'svega-pack.json'), 'utf8'), /@team\/no-console/);
+});
+
 test('pack record-fix records structural fixes and pack fixes filters them', async (t) => {
   const fx = makeFixture(t);
   const path = defaultStructuralFixStorePath(fx.stateDir());

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { acquireLock, releaseLock } from './lock.js';
 import {
   addDetectorBacktest,
   addStructuralFix,
@@ -7,7 +11,9 @@ import {
   defaultBacktestStorePath,
   defaultStructuralFixStorePath,
   EVOLUTION_LAYERS,
+  loadRecords,
   structuralFixFile,
+  withBacktestRecorder,
 } from './evolution-store.js';
 
 const backtest = {
@@ -35,7 +41,7 @@ test('detector backtests reject inconsistent input', () => {
   assert.throws(() => addDetectorBacktest([], { ...backtest, passed: false }), /cannot be promoted/);
   assert.throws(() => addDetectorBacktest([], { ...backtest, sampleCount: 3 }), /add up to the sample count/);
   assert.throws(() => addDetectorBacktest([], { ...backtest, truePositives: -1, trueNegatives: 3 }), /non-negative/);
-  assert.throws(() => addDetectorBacktest([], { ...backtest, ruleId: 'bad id' }), /stable ID/);
+  assert.throws(() => addDetectorBacktest([], { ...backtest, ruleId: ' ' }), /--id must be non-empty/);
   assert.throws(() => addDetectorBacktest([], { ...backtest, causeId: '-x' }), /--cause/);
   assert.throws(() => addDetectorBacktest([], { ...backtest, recordedAt: '2026-02-30T00:00:00Z' }), /ISO-8601/);
   const { item } = addDetectorBacktest([], backtest);
@@ -65,4 +71,29 @@ test('structural fixes reject invalid input', () => {
   for (const broken of [{ id: 'fix-0' }, { layer: 'production' }, { prNumber: 1.5 }, { causeId: undefined }]) {
     assert.equal(structuralFixFile.isItem({ ...item, ...broken }), false);
   }
+});
+
+test('rule IDs are kept verbatim for backtests and structural fixes', () => {
+  for (const ruleId of ['@team/no-console', 'no console', ' padded ', 'ルール']) {
+    const recorded = addDetectorBacktest([], { ...backtest, ruleId }).item;
+    const fixed = addStructuralFix([], { ...fix, ruleId }).item;
+    assert.equal(recorded.ruleId, ruleId);
+    assert.equal(fixed.ruleId, ruleId);
+    assert.equal(backtestFile.isItem(recorded), true);
+    assert.equal(structuralFixFile.isItem(fixed), true);
+  }
+  assert.throws(() => addStructuralFix([], { ...fix, ruleId: ' ' }), /--rule must be non-empty/);
+});
+
+test('a held work lock refuses the backtest recorder before it runs', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'svega-evolution-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let runs = 0;
+  const run = async () => { runs += 1; };
+  const lock = await acquireLock(dir, 'work');
+  await assert.rejects(withBacktestRecorder(dir, run, 0), /Lock work is held/);
+  assert.equal(runs, 0);
+  await releaseLock(lock);
+  const item = await withBacktestRecorder(dir, (record) => record(backtest), 0);
+  assert.deepEqual(await loadRecords(dir, backtestFile), { available: true, items: [item] });
 });
