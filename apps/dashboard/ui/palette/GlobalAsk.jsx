@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ExternalLink, Search, X } from "lucide-react";
 import Chat, { CopyAnswer, VegaMark } from "../Chat.jsx";
@@ -8,12 +8,18 @@ import { providerNames, useIntelligence } from "../Intelligence.jsx";
 import { navigate } from "../url-state.js";
 
 const drafts = ["今の開発状況をまとめて", "改善するなら何から始める？", "CI の状況は？"];
+const chartLabels = {
+  throughput: "スループット", "cycle-distribution": "サイクルタイム分布", "stage-dwell": "工程別滞留", cfd: "累積フロー",
+  "first-pass": "初回合格率", outcomes: "完了内訳", "ci-success": "マージ後 CI と SLO",
+  "economics-models": "モデル別経済性", "economics-regressions": "コホート回帰率", "evolution-pyramid": "7層逆ピラミッド",
+  "evolution-recurring": "再発原因", "evolution-backtests": "検出器バックテスト", "evolution-fixes": "構造的修正の再発監査",
+};
 
 export function AskArtifacts({ artifacts, onOpenView }) {
   const { chart, savedView, cliEquivalent } = artifacts ?? {};
   if (!chart && !savedView && !cliEquivalent) return null;
   return <div className="ask-artifacts">
-    {chart && <p><span className="badge scope">{chart.id}</span> {chart.summaryJa}</p>}
+    {chart && <p><span className="badge scope">{chartLabels[chart.id] ?? chart.id}</span> {chart.summaryJa}</p>}
     {savedView && <button type="button" className="link" onClick={() => onOpenView(savedView.href)}>{savedView.labelJa ?? "保存ビューを開く"}</button>}
     {cliEquivalent && <><code>{cliEquivalent}</code><CopyAnswer answer={cliEquivalent} label="コマンドをコピー" /></>}
   </div>;
@@ -33,6 +39,7 @@ function GlobalConversation({ mode, onModeChange, overview, config, settingsKey 
   });
   const [includeReference, setIncludeReference] = useState(true);
   const [proposal, setProposal] = useState({ open: false, seed: null });
+  const draftKey = useRef(0);
   const range = overview.fresh ? overview.data?.range : null;
   const provider = config?.askProvider;
   const model = config?.askModel;
@@ -64,7 +71,7 @@ function GlobalConversation({ mode, onModeChange, overview, config, settingsKey 
   }
   function draftFrom({ question, artifacts, sources }) {
     setProposal({ open: true, seed: {
-      id: crypto.randomUUID(),
+      id: ++draftKey.current,
       hypothesis: (artifacts?.chart?.summaryJa ?? question).slice(0, 1000),
       causeId: sources.find((source) => source.startsWith("cause:"))?.slice(6),
       citations: sources,

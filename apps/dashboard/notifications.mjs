@@ -13,7 +13,7 @@ function sloItems(slo) {
     return [{
       id: "slo-burn:" + name, severity: exhausted ? "critical" : "warning", kind: "slo-burn",
       titleJa: exhausted ? "SLO のエラーバジェットを使い切りました" : "SLO のエラーバジェットが急速に減っています",
-      detailJa: `対象: ${name}`, href: "#/analytics?section=health",
+      detailJa: `対象: ${name}`, href: "#/analytics?section=ci",
     }];
   });
 }

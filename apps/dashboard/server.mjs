@@ -1,6 +1,6 @@
 import { createConversations, isConversationRoute, serveConversations } from "./conversations.mjs";
 import { conversationBodyLimit } from "./conversation.mjs";
-import { chatContext, chatEnrichment, chatMetrics, chatRange, chatTaskIds, validChat } from "./chat.mjs";
+import { chatContext, chatEnrichment, chatMetrics, chatRange, chatTaskIds, validChat, withCitations } from "./chat.mjs";
 import { taskAskContext, validTaskAsk } from "./task-ask.mjs";
 import { createAI, routeForOperation, validReviewTranslation } from "./ai.mjs";
 import { statusSeries } from "./status.mjs";
@@ -860,7 +860,9 @@ export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) 
             if (!Number.isSafeInteger(seconds) || seconds < 0) return fail(400);
             const snapshot = await collect((range.to - range.from) / 86400000, range, seconds, url.searchParams.get("force") === "1");
             const routed = await collect.ai?.ask?.(q) ?? q;
-            return json({ ...ask(snapshot, routed), ...chatEnrichment(snapshot, range, { question: routed }) });
+            const result = ask(snapshot, routed);
+            const enrichment = chatEnrichment(snapshot, range, { question: routed });
+            return json({ ...result, sources: withCitations(result.sources, enrichment.trends), ...enrichment });
           } catch {
             return fail(503);
           }

@@ -49,7 +49,10 @@ test("validated artifacts and notifications render only what exists", () => {
     chart: { id: "ci-success", summaryJa: "CI の要約" },
     savedView: { labelJa: "CI と SLO", href: "#/analytics?section=ci" }, cliEquivalent: "svega status",
   });
-  assert.match(html, /ci-success.*CI の要約.*CI と SLO.*<code>svega status<\/code>.*コピー/);
+  assert.match(html, /マージ後 CI と SLO.*CI の要約.*CI と SLO.*<code>svega status<\/code>.*コピー/);
+  const chart = (id) => ui.artifacts({ chart: { id, summaryJa: null } });
+  assert.match(chart("throughput"), />スループット</);
+  assert.match(chart("unknown-chart"), />unknown-chart</);
   assert.equal(ui.notices([]), "");
   assert.match(ui.notices([{ id: "n", severity: "critical", titleJa: "保留中", href: "#/tasks" }]), /banner bad.*保留中/);
 });

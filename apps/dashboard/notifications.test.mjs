@@ -24,7 +24,7 @@ test("enabled notifications are severity sorted, linked and bounded", () => {
   ]);
   const { items } = buildNotifications({ ...alerting, enabled: true, now });
   assert.deepEqual(items.map(({ href }) => href), [
-    "#/analytics?section=health", "#/tasks", "#/analytics?section=health", "#/analytics?section=evolution", "#/tasks",
+    "#/analytics?section=ci", "#/tasks", "#/analytics?section=ci", "#/analytics?section=evolution", "#/tasks",
   ]);
   const alerts = Array.from({ length: 30 }, (_, index) => ({ id: "a" + index, exhausted: true }));
   assert.equal(summary({ slo: { alerts } }).length, 20);
