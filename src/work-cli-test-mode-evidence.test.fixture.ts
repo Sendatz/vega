@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
+import { inProcessCliWorkExecutor, shellScript } from './cli-test-runner.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecutor } from './runners/work.js';
 import type { GateFailure, GateProof, WorkStore } from './types.js';
@@ -29,7 +29,7 @@ export const modes = {
 };
 
 const syntaxCheckExecutor: WorkExecutor = markImmediateWorkExecutor((command, args, options) => {
-  const script = command === '/bin/sh' ? args[1] ?? '' : '';
+  const script = shellScript(command, args) ?? '';
   const evaluated = /^node -e "(.*)"$/.exec(script)?.[1];
   if (evaluated !== undefined) {
     return inProcessCliWorkExecutor(process.execPath, ['-e', evaluated.replaceAll('\\\\', '\\')], options);

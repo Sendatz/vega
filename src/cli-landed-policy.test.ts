@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { mergePolicyPacks, type PolicyPackEntry } from './core/policy-pack.js';
 import { computeConfigHash } from './core/trust.js';
 import type { PolicyPreset, ResolvedPolicySet } from './types.js';
 import { toLandedPolicy } from './cli-landed-policy.js';
 
-const sourceRoot = '/repo';
+const sourceRoot = resolve('/repo');
 const trust = ({ packId }: { readonly packId: string }) => packId === 'local';
 
 function entry(packDir: string | undefined, exercise = 'node "${packDir}/run.mjs"'): PolicyPackEntry {
@@ -64,10 +65,10 @@ test('changes the digest when policy meaning changes', () => {
 });
 
 test('canonicalizes only pack directories equal to or contained by the tree', () => {
-  const tree = '/repo/.svega/M1';
+  const tree = join(sourceRoot, '.svega', 'M1');
   const entries = [
     entry(tree),
-    entry(`${tree}/packs/local`),
+    entry(join(tree, 'packs', 'local')),
     entry('/repo/.svega/M10/packs/sibling'),
     entry('/external/packs/remote'),
     entry(undefined),
@@ -85,14 +86,14 @@ test('canonicalizes only pack directories equal to or contained by the tree', ()
 
   assert.equal(policy.policyDigest, computeConfigHash(mergePolicyPacks([
     entry(sourceRoot),
-    entry(`${sourceRoot}/packs/local`),
+    entry(join(sourceRoot, 'packs', 'local')),
     entry('/repo/.svega/M10/packs/sibling'),
     entry('/external/packs/remote'),
     entry(undefined),
   ], { policyPreset: 'standard' })));
   assert.deepEqual(mergedEntries[0]?.map((pack) => pack.packDir), [
     sourceRoot,
-    `${sourceRoot}/packs/local`,
+    join(sourceRoot, 'packs', 'local'),
     '/repo/.svega/M10/packs/sibling',
     '/external/packs/remote',
     undefined,
@@ -104,15 +105,15 @@ test('canonicalizes only pack directories equal to or contained by the tree', ()
 });
 
 test('preserves optional entry metadata and defaults missing verify fields to empty arrays', () => {
-  const tree = '/repo/.svega/M1';
-  const metadata = entry(`${tree}/packs/local`);
+  const tree = join(sourceRoot, '.svega', 'M1');
+  const metadata = entry(join(tree, 'packs', 'local'));
   const empty = entry(undefined);
   const policy = toLandedPolicy(input(tree, [metadata, empty]));
 
   assert.deepEqual(policy.featureMap, resolved([metadata, empty]).verify?.featureMap ?? []);
   assert.deepEqual(policy.drivers, resolved([metadata, empty]).verify?.drivers ?? []);
   assert.equal(policy.policyDigest, computeConfigHash(mergePolicyPacks([
-    entry(`${sourceRoot}/packs/local`), empty,
+    entry(join(sourceRoot, 'packs', 'local')), empty,
   ], { policyPreset: 'standard' })));
   assert.equal(metadata.source, 'file:local');
   assert.equal(metadata.sha256, 'a'.repeat(64));

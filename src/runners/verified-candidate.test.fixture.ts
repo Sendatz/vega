@@ -70,13 +70,13 @@ const repoTemplates = new Map<string, CachedRepoTemplate>();
 function getEmptyRepoGitDir(containerDir: string): string {
   if (emptyRepoGitDir !== undefined) return emptyRepoGitDir;
   const skel = join(containerDir, 'empty-skel');
-  if (process.platform === 'darwin' || process.platform === 'linux') {
+  if (['darwin', 'linux', 'win32'].includes(process.platform)) {
     const dotGit = join(skel, '.git');
     for (const sub of ['objects/info', 'objects/pack', 'refs/heads', 'refs/tags']) {
       mkdirSync(join(dotGit, sub), { recursive: true });
     }
     writeFileSync(join(dotGit, 'HEAD'), 'ref: refs/heads/main\n');
-    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : '';
+    const darwinLines = process.platform === 'darwin' ? '\tignorecase = true\n\tprecomposeunicode = true\n' : process.platform === 'win32' ? '\tignorecase = true\n' : '';
     writeFileSync(
       join(dotGit, 'config'),
       `[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n${darwinLines}[user]\n\temail = test@example.com\n\tname = Test\n`,

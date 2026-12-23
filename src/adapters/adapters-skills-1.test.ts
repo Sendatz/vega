@@ -65,14 +65,15 @@ test('reinstalling hooks upgrades bare-name and duplicated Vega hooks in place w
   const afterClaude = JSON.parse(await readFile(claudeSettings, 'utf8'));
   assert.equal(afterClaude.hooks.PreToolUse.length, 2);
   assert.deepEqual(afterClaude.hooks.PreToolUse[0], userHook);
-  assert.equal(afterClaude.hooks.PreToolUse[1].hooks[0].command, `${bundledBin} hook claude`);
+  const hookCommand = `${/^[\w./-]+$/.test(bundledBin) ? bundledBin : `'${bundledBin}'`} hook claude`;
+  assert.equal(afterClaude.hooks.PreToolUse[1].hooks[0].command, hookCommand);
   assert.ok((await readFile(openCodeHook, 'utf8')).includes(`spawnSync(${JSON.stringify(bundledBin)}`));
 
   await installHarnesses({ ...options, svegaBin: '/opt/alt tools/svega' });
   await installHarnesses(options);
   const afterFlip = JSON.parse(await readFile(claudeSettings, 'utf8'));
   assert.equal(afterFlip.hooks.PreToolUse.length, 2);
-  assert.equal(afterFlip.hooks.PreToolUse[1].hooks[0].command, `${bundledBin} hook claude`);
+  assert.equal(afterFlip.hooks.PreToolUse[1].hooks[0].command, hookCommand);
   assert.equal(inspectHarnessStatuses(options).find(({ harness }) => harness === 'claude')?.hookInstalled, true);
 
   await uninstallHarnesses(options);

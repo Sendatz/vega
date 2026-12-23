@@ -162,12 +162,11 @@ function runGh(args) {
 }
 `;
   if (process.platform === 'win32') {
-    // execFile needs a native executable on Windows. Only the copy named gh.exe runs the fixture.
     copyFileSync(process.execPath, join(bin, 'gh.exe'));
     const preload = join(bin, 'gh.cjs');
     writeFileSync(preload, gh + `
 if (basename(process.execPath).toLowerCase() === 'gh.exe') {
-  runGh(process.argv.slice(1));
+  runGh([basename(process.argv[1]), ...process.argv.slice(2)]);
   process.exit(0);
 }
 `);

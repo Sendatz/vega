@@ -75,7 +75,7 @@ test('dispatches in parallel cache worktrees and escalates a gate failure', { ti
   ]);
   assert.equal(initialWorktrees.size, 2);
   for (const cwd of initialWorktrees) {
-    assert.ok(cwd.startsWith(`${cacheRoot}/worktrees/dispatch/`));
+    assert.ok(cwd.replaceAll('\\', '/').startsWith(`${cacheRoot.replaceAll('\\', '/')}/worktrees/dispatch/`));
     await assert.rejects(readFile(join(cwd, 'tracked.txt')), { code: 'ENOENT' });
   }
   assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');

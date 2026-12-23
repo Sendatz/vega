@@ -78,6 +78,7 @@ test('pack synth-rule --promote tolerates a sibling symlink only for a manifest-
   const { run, synth, write, createPack } = setup(t);
   const pack = createPack('pack');
   chmodSync(pack.manifestPath, 0o640);
+  const expectedMode = lstatSync(pack.manifestPath).mode & 0o7777;
   symlinkSync('svega-pack.json', join(pack.dir, 'current.json'));
   write(passingSamples);
   const before = pack.read();
@@ -86,7 +87,7 @@ test('pack synth-rule --promote tolerates a sibling symlink only for a manifest-
   assert.equal(unregistered.status, 1, unregistered.stdout);
   assert.match(unregistered.stderr, /Unsupported pack entry/);
   assert.equal(pack.read(), before);
-  assert.equal(lstatSync(pack.manifestPath).mode & 0o7777, 0o640);
+  assert.equal(lstatSync(pack.manifestPath).mode & 0o7777, expectedMode);
 
   const registered = await run('register', pack.manifestPath, '--id', 'manifest-pack');
   assert.equal(registered.status, 0, registered.stderr);

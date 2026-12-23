@@ -187,7 +187,7 @@ test('charges unreferenced timers, orphan import setup, worker threads, blocking
       '  sock.on("error", () => {});',
       '  sock.connect(9, "127.0.0.1");',
       '  sock.destroy();',
-      '  spawnSync("/bin/sh", ["-c", `${process.execPath} -e "const t = setTimeout(() => {}, 800); t.unref(); clearTimeout(t);"`]);',
+      '  spawnSync(`"${process.execPath}" -e "const t = setTimeout(() => {}, 800); t.unref(); clearTimeout(t);"`, { shell: true });',
       '});',
       '',
     ].join('\n'),

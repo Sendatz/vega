@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, delimiter } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { resolveRepoStateDir } from './core/cache.js';
@@ -77,23 +77,7 @@ function setup() {
   git(root, 'add', 'landed.txt');
   git(root, 'commit', '-qm', 'landed');
   const landed = git(root, 'rev-parse', 'HEAD');
-  if (process.platform !== 'win32') {
-    symlinkSync(ensureSharedWatchHoldsGhShim(), join(bin, 'gh'));
-  } else {
-    writeFileSync(join(bin, 'gh'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(ghLog)}, JSON.stringify(args) + '\\n');
-if (args[0] === 'pr') {
-  const kind = process.env.SVEGA_PR_KIND;
-  const pr = kind === 'open' ? { state: 'OPEN' } : kind === 'unknown' ? { state: 'WHAT' }
-    : { state: 'MERGED', mergeCommit: { oid: process.env.SVEGA_MERGE_SHA }, ...(kind === 'missing-branch' ? {} : { baseRefName: 'main' }), changedFiles: 1 };
-  process.stdout.write(JSON.stringify(pr));
-} else if (args[0] === 'repo') process.stdout.write(JSON.stringify({ nameWithOwner: 'test/repo' }));
-else if (args[0] === 'api') { process.stderr.write('synthetic private fixture error'); process.exit(1); }
-else process.exit(1);
-`, { mode: 0o700 });
-  }
+  symlinkSync(ensureSharedWatchHoldsGhShim(), join(bin, 'gh'));
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
@@ -105,7 +89,7 @@ else process.exit(1);
     GIT_ATTR_NOSYSTEM: '1',
     GH_CALL_LOG: ghLog,
     SVEGA_MERGE_SHA: landed,
-    PATH: `${nodeBin}:${bin}:${process.env.PATH ?? ''}`,
+    PATH: `${nodeBin}${delimiter}${bin}${delimiter}${process.env.PATH ?? ''}`,
   };
   const run = (...args: string[]) => runCliInProcess(['--cwd', root, '--home', home, ...args], {
     cwd: root, env, timeoutMs: 60_000,

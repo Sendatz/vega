@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import test from 'node:test';
 import { defaultWorkStorePath } from './core/work.js';
 import { lastNonEmptyLine, makeFakeGhDir } from './work-cli-ext.test.fixture.js';
@@ -44,7 +44,7 @@ test('canonical task lifecycle: add, reproduce, run-checks, record-review, check
   assert.match(review.stdout, /task-1  Fix empty search results · Independent review passed/);
 
   const mergedGhBin = makeFakeGhDir(fx.root, 'merged', 'svega/task-1', headSha, trunkSha);
-  const ghEnv = { ...fx.env, PATH: `${mergedGhBin}:${fx.env.PATH ?? ''}` };
+  const ghEnv = { ...fx.env, PATH: `${mergedGhBin}${delimiter}${fx.env.PATH ?? ''}` };
 
   const stackedPreview = await fx.run(['task', 'check-merge', 'task-1', '--stacked'], { env: ghEnv });
   assert.equal(stackedPreview.code, 0, `${stackedPreview.stdout}\n${stackedPreview.stderr}`);

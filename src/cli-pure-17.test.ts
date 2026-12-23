@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { CliIO } from './cli-main.js';
 import { fixture, invoke } from './cli-ext.test.fixture.js';
-import { inProcessCliWorkExecutor, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { inProcessCliWorkExecutor, runCliInProcess, shellScript } from './cli-test-runner.test.fixture.js';
 import { configuredUnitTest } from './mission-exercise.test.fixture.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 import type { WorkExecutor } from './runners/work.js';
@@ -71,7 +71,7 @@ test('mission gate fails a missing planned policy test without invoking the gene
   writeFileSync(fallback, '#!/bin/sh\nprintf "Generic fallback ran\\n"\nexit 7\n', { mode: 0o700 });
 
   const workExecutor: WorkExecutor = async (command, cmdArgs, execOptions) => {
-    if ((command === '/bin/sh' || command === 'sh') && cmdArgs[0] === '-c' && cmdArgs[1] === configuredUnitTest) {
+    if (shellScript(command, cmdArgs) === configuredUnitTest) {
       const ok = statSync(join(execOptions.cwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
       const tap = [
         'TAP version 13',
