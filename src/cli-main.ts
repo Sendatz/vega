@@ -14,7 +14,7 @@ import { checkRemoteVersion, formatRemoteVersionText, type DetectedInstallInfo }
 import { generateScheduleArtifact, isScheduleMode, isScheduleTarget } from './adapters/schedules.js';
 import { ALL_ORCHESTRATORS, createIsolatedWorktree, detectOrchestrators, formatOrchestratorStatusText,
   removeIsolatedWorktree, renderOrchestratorIntegration, resolveExecutionRoute } from './adapters/orchestrators.js';
-import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
+import { createAutoAgentRoutingConfig, formatRoutingPlan, isAgentHarness, loadAgentRoutingConfig, parseRatioSpec, resolveCommandLaunch, resolveShellCommandLaunch, routeJobs, saveAgentRoutingConfig } from './core/agent-router.js';
 import type { AgentJobSpec, AgentTarget, HarnessCommandSpec } from './core/agent-router.js';
 import { createDefaultSvegaConfig, defaultSvegaConfigDir, loadSvegaConfig, resolvePstackConfig, saveSvegaConfig } from './core/config.js';
 import { appendGateLog, appendTestTiming, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
@@ -198,8 +198,9 @@ export interface CliIO {
 
 export function shellInvocation(
   cmd: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env,
-): readonly [string, readonly string[]] {
-  return platform === 'win32' ? [env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmd]] : ['/bin/sh', ['-c', cmd]];
+): readonly [string, readonly string[], { readonly windowsVerbatimArguments?: true }] {
+  const { command, args, ...options } = resolveShellCommandLaunch(cmd, platform, env);
+  return [command, args, options];
 }
 
 const svegaRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -6847,8 +6848,9 @@ async function verify(args: Invocation): Promise<number> {
       executor: async (cmd, cmdArgs, execCwd, execEnv) => {
         const w = args.io.workExecutor;
         if (w === undefined) return { exitCode: 1, stdout: '', stderr: '' };
+        const [shell, shellArgs, shellOptions] = shellInvocation(cmd);
         const res = packConfig?.command !== undefined
-          ? await w(...shellInvocation(cmd), { cwd: execCwd, env: execEnv, timeoutMs: 0 })
+          ? await w(shell, shellArgs, { cwd: execCwd, env: execEnv, timeoutMs: 0, ...shellOptions })
           : await w(cmd, cmdArgs, { cwd: execCwd, env: execEnv, timeoutMs: 0 });
         return { exitCode: res.exitCode ?? 1, stdout: res.stdout.toString('utf8'), stderr: res.stderr.toString('utf8') };
       },
@@ -6889,7 +6891,8 @@ async function contract(args: Invocation): Promise<number> {
       executor: async (cmd, execCwd) => {
         const w = args.io.workExecutor;
         if (w === undefined) throw new Error('missing workExecutor');
-        const res = await w(...shellInvocation(cmd), { cwd: execCwd, env: args.env, timeoutMs: 0 });
+        const [shell, shellArgs, shellOptions] = shellInvocation(cmd);
+        const res = await w(shell, shellArgs, { cwd: execCwd, env: args.env, timeoutMs: 0, ...shellOptions });
         if ((res.exitCode ?? 1) !== 0) {
           throw new Error(res.stderr.toString('utf8').trim() || `Route extractor exited with code ${String(res.exitCode)}`);
         }

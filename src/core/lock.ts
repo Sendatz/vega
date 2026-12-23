@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export interface LockHandle {
@@ -89,7 +89,9 @@ function pidIsAlive(pid: number): boolean {
   }
 }
 
-export async function acquireLock(lockDir: string, name: string): Promise<LockHandle> {
+export async function acquireLock(
+  lockDir: string, name: string, { renameDir = renameSync }: { readonly renameDir?: (from: string, to: string) => void } = {},
+): Promise<LockHandle> {
   if (!name || /[/\\\0]/.test(name)) throw new Error(`Invalid lock name: ${name}`);
   const path = join(lockDir, `${name}.lock`);
   const ownerFile = `${process.pid}-${randomUUID()}.pid`;
@@ -106,16 +108,25 @@ export async function acquireLock(lockDir: string, name: string): Promise<LockHa
     writeFileSync(join(temporary, ownerFile), '');
     for (;;) {
       try {
-        renameSync(temporary, path);
+        renameDir(temporary, path);
         moved = true;
         activeInProcessLocks.add(path);
         bumpInProcessLockEpoch(path);
         return { path, ownerFile };
       } catch (error) {
-        if (!hasCode(error, 'EEXIST', 'ENOTEMPTY')) throw error;
+        const contended = hasCode(error, 'EEXIST', 'ENOTEMPTY')
+          || (hasCode(error, 'EPERM', 'EACCES') && statSync(path, { throwIfNoEntry: false })?.isDirectory() === true);
+        if (!contended) throw error;
       }
       const owner = readLockOwnerSync(path);
-      if (owner === undefined) continue;
+      if (owner === undefined) {
+        try {
+          rmdirSync(path);
+        } catch (error) {
+          if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
+        }
+        continue;
+      }
       if (pidIsAlive(owner.pid)) throw new Error(`Lock ${name} is held by PID ${owner.pid}`);
       await releaseLock(owner);
     }

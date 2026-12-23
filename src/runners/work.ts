@@ -71,7 +71,9 @@ export interface WorkExecResult {
 export type WorkExecutor = (
   command: string,
   args: readonly string[],
-  options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
+  options: {
+    readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly windowsVerbatimArguments?: boolean;
+  },
 ) => Promise<WorkExecResult>;
 
 const IMMEDIATE_WORK_EXEC_RESULT = Symbol.for('svega.immediateWorkExecResult');
@@ -219,7 +221,7 @@ function classifyBareCommandOnPosixPath(command: string, rawPath: string | undef
 export function defaultWorkExecutor(
   command: string,
   args: readonly string[],
-  options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number },
+  options: Parameters<WorkExecutor>[2],
 ): Promise<WorkExecResult> {
   if (command === 'git') {
     const fastGit = tryExecGitResultInProcess(options.cwd, args, options.env);
@@ -303,6 +305,7 @@ export function defaultWorkExecutor(
     const child = spawn(command, [...args], {
       cwd: options.cwd,
       env: options.env,
+      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
