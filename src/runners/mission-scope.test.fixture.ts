@@ -128,7 +128,7 @@ export const reported = (path: string) => process.platform === 'darwin' ? path.n
 
 export async function stage(cwd: string, file: string): Promise<void> {
   await write(cwd, file, 'tracked.txt\n');
-  const blob = (await execGit(cwd, ['hash-object', '-w', 'tracked.txt'])).trim();
+  const blob = (await execGit(cwd, ['hash-object', '-w', '--no-filters', 'tracked.txt'])).trim();
   await execGit(cwd, ['-c', 'core.precomposeunicode=false', 'update-index', '--add', '--cacheinfo', `100644,${blob},${file}`]);
 }
 

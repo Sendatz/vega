@@ -11,6 +11,7 @@ import {
   tryResolveLooseCommit,
 } from '../core/git.js';
 import { discoverModelCatalog, isDangerousVerificationArg, matchCoveredPaths } from '../core/model-catalog.js';
+import { isAbsentFromSystemPathDir } from '../core/path-lookup.js';
 import type {
   FormalDriftStatus,
   FormalModelCatalogEntry,
@@ -329,10 +330,10 @@ export async function resolveExternalQuint(options: {
   for (const rawEntry of pathEntries) {
     const entry = rawEntry.trim();
     if (!entry || !isAbsolute(entry)) continue;
-    const entryReal = await canonicalPath(entry);
     for (const name of names) {
       const candidate = join(entry, name);
-      if (!(await isExecutableFile(candidate))) continue;
+      if (isAbsentFromSystemPathDir(entry, name) || !(await isExecutableFile(candidate))) continue;
+      const entryReal = await canonicalPath(entry);
       const candidateReal = await canonicalPath(candidate);
       if (
         forbiddenRoots.some((root) => isInsideDir(root, entryReal) || isInsideDir(root, candidateReal))

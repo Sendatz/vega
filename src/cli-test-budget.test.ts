@@ -26,6 +26,7 @@ async function setupRepo(t: TestContext, files: Readonly<Record<string, string>>
     SVEGA_CACHE_DIR: cache,
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
     NODE_TEST_CONTEXT: undefined,
   };
   return { root, repo, home, cache, baseSha, env };

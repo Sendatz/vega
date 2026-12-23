@@ -142,6 +142,7 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
     TMPDIR: temp,
     ...tools,
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ATTR_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
   };
 

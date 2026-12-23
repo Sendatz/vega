@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { isAbsentFromSystemPathDir } from './path-lookup.js';
 
 export type AgentHarness = 'claude' | 'codex' | 'opencode' | 'cursor' | 'build' | 'gemini' | 'devin';
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh';
@@ -173,13 +174,15 @@ export function resolveExecutable(
   const suffixes = windows && !extname(command)
     ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter((ext) => /^\.[\w-]+$/.test(ext))
     : [''];
-  const search = /[/\\]/.test(command)
+  const explicitPath = /[/\\]/.test(command);
+  const search = explicitPath
     ? [resolve(command)]
     : searchPath.split(windows ? ';' : delimiter).filter(Boolean)
       .map((dir) => resolve(windows ? dir.replace(/^"(.*)"$/, '$1') : dir, command));
   for (const base of search) {
     for (const suffix of suffixes) {
       const file = base + suffix;
+      if (!explicitPath && isAbsentFromSystemPathDir(dirname(file), basename(file))) continue;
       try {
         accessSync(file, windows ? constants.F_OK : constants.X_OK);
         if (statSync(file).isFile()) return file;
