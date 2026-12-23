@@ -2537,7 +2537,7 @@ function executableOriginTrust(
   }
   if (parsed.kind !== 'file') return { trusted: true };
   const containedPath = containmentRoot === sourceRoot ? parsed.path : entry.packDir;
-  return !isInside(containmentRoot, realpathSync(containedPath)) || repo.trust.status === 'trusted'
+  return !isInside(realpathSync.native(containmentRoot), realpathSync.native(containedPath)) || repo.trust.status === 'trusted'
     ? { trusted: true }
     : { trusted: false, fix: 'svega trust approve' };
 }
@@ -3027,6 +3027,10 @@ async function autopilotState(
   return { root, roots, repoCommonDir, evidenceDir, ledger, legacy };
 }
 
+async function isSameDirectory(left: string, right: string): Promise<boolean> {
+  return left === right || await realpath(left) === await realpath(right);
+}
+
 async function gitCommonDir(root: string): Promise<string> {
   const localDirs = await resolveLocalGitDirs(root);
   if (localDirs !== undefined) return localDirs.commonDir;
@@ -3188,7 +3192,7 @@ async function missionVerdictDefaults(args: Invocation, root: string, repoCommon
   const jobId = required(args.value('job-id'), '--job-id');
   const cacheRoot = await prospectivePath(resolve(resolveCacheRoot(args.env)));
   const run = await loadPreparedMissionRun(cacheRoot, runId);
-  if (await gitCommonDir(run.repoRoot) !== repoCommonDir) throw new Error('Mission run belongs to a different repository');
+  if (!await isSameDirectory(await gitCommonDir(run.repoRoot), repoCommonDir)) throw new Error('Mission run belongs to a different repository');
   const index = run.jobs.findIndex((job) => job.jobId === jobId);
   const job = run.jobs[index];
   if (job === undefined) throw new Error(`Mission job not found: ${jobId}`);
@@ -4249,7 +4253,7 @@ async function resolveExternalWorkBinding(
     tryResolveSymbolicRef(worktreePath, 'HEAD').then((sym) =>
       sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
   ]);
-  if (repoCommon !== wtCommon) {
+  if (!await isSameDirectory(repoCommon, wtCommon)) {
     throw new Error(`Worktree belongs to a different repository: ${requestedWorktree}`);
   }
   const ref = symbolic.trimEnd();
@@ -4704,7 +4708,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
       return refuse(`Bound worktree for ${displayId} was moved or redirected: ${preItem.binding.worktreeRoot}`);
     }
     const wtCommon = await gitCommonDir(validatedWorktree);
-    if (wtCommon !== state.repoCommonDir) {
+    if (!await isSameDirectory(wtCommon, state.repoCommonDir)) {
       return refuse(`Bound worktree for ${displayId} belongs to a different repository.`);
     }
   } catch {
@@ -5569,7 +5573,7 @@ async function assertExceptionTargetCurrent(
   ]);
   const dirty = fastClean === true ? ''
     : await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']);
-  if (topLevel !== worktreeRoot || commonDir !== repoCommonDir || branchRef.trimEnd() !== `refs/heads/${branch}`) {
+  if (topLevel !== worktreeRoot || !await isSameDirectory(commonDir, repoCommonDir) || branchRef.trimEnd() !== `refs/heads/${branch}`) {
     throw new Error(`Bound worktree for ${displayId} is not on branch ${branch}.`);
   }
   if (dirty.trim().length > 0) throw new Error(`Bound worktree for ${displayId} has uncommitted or untracked changes.`);
@@ -6635,7 +6639,7 @@ async function recordTestTiming(args: Invocation, repo: Repository, result: Test
   const status = execution.status === 'failure' && result.status === 'pass' ? 'fail' : result.status;
   const timestamp = new Date().toISOString();
   const evidenceDir = await prospectivePath(resolveRepoStateDir(await gitCommonDir(repo.root), args.env));
-  if (!isInside(realpathSync(resolveCacheRoot(args.env)), evidenceDir)) return;
+  if (!isInside(realpathSync.native(resolveCacheRoot(args.env)), evidenceDir)) return;
   await assertOutsideWorktree(repo.root, evidenceDir);
   let ancestor = evidenceDir;
   while (statSync(ancestor, { throwIfNoEntry: false }) === undefined) ancestor = dirname(ancestor);

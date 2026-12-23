@@ -206,7 +206,7 @@ export function resolveShellCommandLaunch(
 ): CommandLaunch {
   if (platform !== 'win32') return { command: '/bin/sh', args: ['-c', command] };
   return {
-    command: env.ComSpec || env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', '"' + command + '"'],
+    command: env.ComSpec || env.COMSPEC || process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', '"' + command + '"'],
     windowsVerbatimArguments: true,
   };
 }

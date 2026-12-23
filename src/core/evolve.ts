@@ -456,8 +456,12 @@ function* unfencedLines(text: string): Iterable<readonly [number, string]> {
   }
 }
 
+function rootPrefixAt(text: string, worktreeRoot: string, start = 0): string {
+  return [sep, '/'].map((separator) => worktreeRoot + separator).find((prefix) => text.startsWith(prefix, start)) ?? '';
+}
+
 function guardedPath(path: string, policy: ResolvedPolicySet, worktreeRoot: string): string | undefined {
-  const rootLength = path.startsWith(`${worktreeRoot}${sep}`) ? worktreeRoot.length + sep.length : 0;
+  const rootLength = rootPrefixAt(path, worktreeRoot).length;
   const wildcard = /[*?\[]/.exec(path.slice(rootLength));
   if (wildcard === null) {
     const verdict = evaluateWritePath(path, policy, worktreeRoot);
@@ -483,10 +487,9 @@ function enforcementForProhibition(line: string, policy: ResolvedPolicySet, work
   const directives = body.replace(/^(?:add|use|insert)\s+/i, '').replaceAll('\x60', '').split(/\s*(?:,|\band\b|\bor\b)\s*/);
   if (directives.every((item) => item !== '' && suppressionDirective.exec(item)?.[0] === item)) return 'svega suppression audit';
   const verb = /^(?:edit|modify|touch|change|write (?:to|in))\s+(?:files?\s+(?:under|in)\s+)?/i.exec(body)?.[0] ?? '';
-  const rootPrefix = `${worktreeRoot}${sep}`;
   const quoted = body.startsWith('\x60', verb.length);
   const rootStart = verb.length + Number(quoted);
-  const literalRoot = verb !== '' && body.startsWith(rootPrefix, rootStart) ? rootPrefix : '';
+  const literalRoot = verb === '' ? '' : rootPrefixAt(body, worktreeRoot, rootStart);
   const prose = literalRoot === '' ? body : body.slice(0, rootStart) + body.slice(rootStart + literalRoot.length);
   if (/\s(?:and|or|if|unless|without|except|when|until|before|after|because|but)\s|[;&|]/i.test(prose)) return undefined;
 

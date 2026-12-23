@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { isAbsolute, normalize } from 'node:path';
 import type { WorkItem, WorkStore, WorkSplitFields } from '../types.js';
+import { pathApiFor } from './path-flavor.js';
 import { scopeTargetKey } from './scope-decision.js';
 import { latestScopeDecision, allocateWorkId, createWork, isOpenWorkItem, isWorkStore, resolveWorkItem } from './work.js';
 import type { NewWork } from './work.js';
@@ -18,6 +18,10 @@ function normalized(value: string): string {
   return value.trim();
 }
 
+function normalizedWorktree(worktreeRoot: string): string {
+  return pathApiFor(worktreeRoot).normalize(worktreeRoot);
+}
+
 function validBranch(branch: string): boolean {
   if (branch !== branch.trim() || branch.length === 0 || branch === '@' || branch.startsWith('-')
     || branch.includes('..') || branch.includes('@{') || /[\u0000-\u0020\u007f~^:?*[\\]/u.test(branch)) return false;
@@ -30,8 +34,8 @@ function validChild(input: NewWork): boolean {
     && nonblank(input.title) && nonblank(input.contract) && nonblank(input.ownerId)
     && (input.model === undefined || nonblank(input.model))
     && (input.binding.ownership === 'vega' || input.binding.ownership === 'external')
-    && isAbsolute(input.binding.worktreeRoot)
-    && normalize(input.binding.worktreeRoot) === input.binding.worktreeRoot
+    && pathApiFor(input.binding.worktreeRoot).isAbsolute(input.binding.worktreeRoot)
+    && normalizedWorktree(input.binding.worktreeRoot) === input.binding.worktreeRoot
     && validBranch(input.binding.branch)
     && nonblank(input.binding.baseRef) && input.binding.baseRef === input.binding.baseRef.trim()
     && nonblank(input.binding.baseSha) && input.binding.baseSha === input.binding.baseSha.trim();
@@ -54,11 +58,11 @@ function validateBindings(store: WorkStore, parent: WorkItem, children: readonly
   const branches = new Set<string>();
   const occupied = store.items.filter((item) => item.id === parent.id || (item.id !== parent.id && isOpenWorkItem(item)));
   for (const item of occupied) {
-    worktrees.add(normalize(item.binding.worktreeRoot));
+    worktrees.add(normalizedWorktree(item.binding.worktreeRoot));
     branches.add(item.binding.branch);
   }
   for (const child of children) {
-    const worktree = normalize(child.binding.worktreeRoot);
+    const worktree = normalizedWorktree(child.binding.worktreeRoot);
     const branch = child.binding.branch;
     if (worktrees.has(worktree) || branches.has(branch)) throw new Error('Split children require distinct worktrees and branches.');
     worktrees.add(worktree);

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { StepOutcome } from './service-outcome.js';
 import { launchStep } from './step-launch.js';
@@ -17,11 +18,31 @@ function isErrno(error: unknown, code: string): boolean {
 
 function killGroup(pid: number | undefined): void {
   if (pid === undefined) return;
+  if (process.platform === 'win32') {
+    killTree(pid);
+    return;
+  }
   try {
     process.kill(-pid, 'SIGKILL');
   } catch (error) {
     if (!isErrno(error, 'ESRCH') && !isErrno(error, 'EPERM')) throw error;
   }
+}
+
+function killTree(pid: number): void {
+  spawnSync('taskkill', ['/pid', String(pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true });
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch (error) {
+    if (!isErrno(error, 'ESRCH') && !isErrno(error, 'EPERM') && !isErrno(error, 'EINVAL')) throw error;
+  }
+}
+
+export function settledExit(
+  code: number | null, signal: NodeJS.Signals | null, killRequested: boolean, platform = process.platform,
+): Pick<StepOutcome, 'signal'> & { readonly exitCode: number | null } {
+  if (platform !== 'win32' || !killRequested || signal !== null || code !== 1) return { exitCode: code, signal };
+  return { exitCode: null, signal: 'SIGKILL' };
 }
 
 function diagnosticField(error: NodeJS.ErrnoException, field: 'message' | 'code'): string {
@@ -83,7 +104,7 @@ export function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, 
   child.on('exit', () => {
     exited = true;
     clearTimeout(timer);
-    killGroup(child.pid);
+    if (process.platform !== 'win32') killGroup(child.pid);
     drain = setTimeout(() => {
       child.stdout.destroy();
       child.stderr.destroy();
@@ -99,14 +120,15 @@ export function startStep(command: string, cwd: string, env: NodeJS.ProcessEnv, 
       clearTimeout(timer);
       clearTimeout(drain);
       exited = true;
+      const exit = settledExit(code, signal, cause !== 'running');
       resolveDone(freezeOutcome({
         evidence: {
-          command, exitCode: launchError === '' ? code : null, timedOut: launchError === '' && cause === 'timeout',
+          command, exitCode: launchError === '' ? exit.exitCode : null, timedOut: launchError === '' && cause === 'timeout',
           stdoutSha256: stdoutHash.digest('hex'), stderrSha256: stderrHash.digest('hex'),
         },
         tail: `${tail}${launchError}`.slice(-TAIL_BYTES),
-        signal,
-        stoppedByRunner: cause === 'stop' && signal === 'SIGKILL',
+        signal: exit.signal,
+        stoppedByRunner: cause === 'stop' && exit.signal === 'SIGKILL',
       }));
     });
   });

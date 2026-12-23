@@ -10,6 +10,7 @@ import { ArchitecturePolicyError, parseArchitecturePolicySpec } from './architec
 import { isStaticCheckTool } from './check-evidence.js';
 import { normalizeRepoRelativePath } from './model-catalog.js';
 import { normalizeFeaturePath } from './feature-map.js';
+import { pathApiFor } from './path-flavor.js';
 
 export const PACK_LAYER_ORDER: readonly PackLayer[] = ['core', 'personal', 'org', 'team', 'product', 'project', 'repo'];
 
@@ -825,6 +826,7 @@ export function resolvePackPath(value: string, packDir?: string): string {
   if (packDir === undefined) return value;
   const directory = resolve(packDir);
   const expanded = expandPackVars(value, directory);
+  if (pathApiFor(expanded) === win32) return win32.normalize(expanded);
   return isAbsolute(expanded) || win32.isAbsolute(expanded) ? expanded : resolve(directory, expanded);
 }
 

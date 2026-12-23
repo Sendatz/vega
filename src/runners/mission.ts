@@ -425,13 +425,11 @@ async function resolveExternalJobWorktree(
     resolveLocalGitDirs(worktreePath),
     tryResolveSymbolicRef(worktreePath, 'HEAD'),
   ]);
+  const canonicalCommonDir = async (root: string, dirs: typeof fastRepoDirs) => realpath(dirs?.commonDir
+    ?? (await execGit(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trimEnd());
   const [repoCommon, jobCommon, ref] = await Promise.all([
-    fastRepoDirs !== undefined
-      ? Promise.resolve(fastRepoDirs.commonDir)
-      : execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then((v) => realpath(v.trimEnd())),
-    fastJobDirs !== undefined
-      ? Promise.resolve(fastJobDirs.commonDir)
-      : execGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then((v) => realpath(v.trimEnd())),
+    canonicalCommonDir(repoRoot, fastRepoDirs),
+    canonicalCommonDir(worktreePath, fastJobDirs),
     fastBranch === null
       ? Promise.resolve('')
       : typeof fastBranch === 'string'
@@ -789,7 +787,7 @@ function runTrustedGateCommand(options: MissionGateOptions, trustStatus: TrustSt
     return Promise.resolve({ id, status: 'blocked', summary: 'Repository trust approval is required for this command.' });
   }
   const shellCommand = process.platform === 'win32'
-    ? { command: 'cmd.exe', args: ['/d', '/s', '/c', command], cwd }
+    ? { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', command], cwd }
     : { command: 'sh', args: ['-c', command], cwd };
   return runGateCommand(options.executor ?? executeCommand, id, shellCommand);
 }
