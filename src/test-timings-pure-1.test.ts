@@ -6,7 +6,7 @@ import { passingTest, registerModes, timings } from './test-timings.test.fixture
 import type { WorkItem } from './types.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 
-test('standalone and task tests append private timings in one repository cache', async (t) => {
+test('standalone and task tests append private timings in one repository cache', { skip: process.platform === 'win32' && 'timing logs require O_NOFOLLOW' }, async (t) => {
   const fx = makeFixture(t, {
     'package.json': '{"type":"module"}',
     'app.js': 'export const value = 1;\n',

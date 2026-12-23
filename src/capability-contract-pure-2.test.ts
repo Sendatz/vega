@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
 import { test } from 'node:test';
@@ -29,7 +29,7 @@ test('verify dry-run uses a config bundled with a pack', async (t) => {
       && 'configPath' in report && typeof report.configPath === 'string'
       && 'artifactDir' in report && typeof report.artifactDir === 'string', preview);
     assert.equal(basename(report.configPath), 'browser.config.mjs');
-    assert.match(relative(join(cache, 'packs'), report.configPath), /^(?!\.\.)/);
+    assert.match(relative(realpathSync.native(join(cache, 'packs')), realpathSync.native(report.configPath)), /^(?!\.\.)/);
     assert.equal(readFileSync(report.configPath, 'utf8'), config);
     assert.equal(report.command, `playwright test --config ${quoted(report.configPath)} --output ${
       quoted(report.artifactDir)} --reporter=json --update-snapshots=none -- smoke`);

@@ -10,7 +10,7 @@ import { defaultWorkStorePath } from './core/work.js';
 
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
-import { lastNonEmptyLine, makeFakeGhDir } from './work-cli-ext.test.fixture.js';
+import { lastNonEmptyLine, makeFakeGhDir, withPath } from './work-cli-ext.test.fixture.js';
 
 test('checks 9, 10, 11, 13, 14, 15, 18, 19, 20, 21, 22: full bug lifecycle, stale gate, ledger, landing confirmation, offline status', async (t) => {
   const fx = makeFixture(t, { 'buggy.js': 'export const ok = false;\n' });
@@ -71,7 +71,7 @@ test('checks 9, 10, 11, 13, 14, 15, 18, 19, 20, 21, 22: full bug lifecycle, stal
 
   const gatePass = await fx.run(['work', 'gate', 'task-2'], { env: offlineEnv });
   assert.equal(gatePass.code, 0, `${gatePass.stdout}\n${gatePass.stderr}`);
-  assert.match(gatePass.stdout, /Independent reviewer instructions — paste into a fresh agent that is not ana:\n\nRead .+skills\/svega\/worker\.md before anything else\./);
+  assert.match(gatePass.stdout, /Independent reviewer instructions — paste into a fresh agent that is not ana:\n\nRead .+skills[\\/]svega[\\/]worker\.md before anything else\./);
   assert.ok(gatePass.stdout.includes('task-2  Real bug'));
   assert.ok(gatePass.stdout.includes(headSha));
   assert.ok(gatePass.stdout.includes('svega task record-review task-2 --pass '));
@@ -140,7 +140,7 @@ test('checks 9, 10, 11, 13, 14, 15, 18, 19, 20, 21, 22: full bug lifecycle, stal
   assert.equal(ledgerRecords.find((r) => r.prRef === 'work:task-2')?.patchId, t2Verified.verdict.patchId);
 
   const openGhBin = makeFakeGhDir(fx.root, 'open-after-merge', 'svega/task-2', finalHeadSha, trunkSha);
-  const openEnv = { ...fx.env, PATH: `${openGhBin}:${fx.env.PATH ?? ''}` };
+  const openEnv = withPath(fx.env, openGhBin);
   const landUnconfirmed = await fx.run(['work', 'land', 'task-2', '--merge'], { env: openEnv });
   assert.equal(landUnconfirmed.code, 1);
   assert.match(lastNonEmptyLine(landUnconfirmed.stdout), /^next: /);
@@ -148,7 +148,7 @@ test('checks 9, 10, 11, 13, 14, 15, 18, 19, 20, 21, 22: full bug lifecycle, stal
   assert.equal(storeStillVerified.items.find((i: { id: string }) => i.id === 'task-2').stage, 'review-passed');
 
   const mergedGhBin = makeFakeGhDir(fx.root, 'merged', 'svega/task-2', finalHeadSha, trunkSha);
-  const mergedEnv = { ...fx.env, PATH: `${mergedGhBin}:${fx.env.PATH ?? ''}` };
+  const mergedEnv = withPath(fx.env, mergedGhBin);
   const landCheck = await fx.run(['work', 'land', 'task-2'], { env: mergedEnv });
   assert.equal(landCheck.code, 0, landCheck.stdout);
   assert.match(lastNonEmptyLine(landCheck.stdout), /^next: svega task merge task-2/);

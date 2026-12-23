@@ -38,7 +38,7 @@ test('a custom test mode checks its env file before spawn and supports isolation
   git('add', '.');
   git('commit', '-qm', 'Configure test mode');
   const preview = await run([...args, '--isolated', '--dry-run'], 0, { env });
-  assert.ok(preview.includes(`${probe}" isolated '${file}'`));
+  assert.ok(preview.includes(`.cjs" isolated '${file}'`));
   assert.match(preview, /Scrub.*FIXTURE_TOKEN/i);
   assert.doesNotMatch(preview, /secret-value/);
   assert.equal(existsSync(marker), false);

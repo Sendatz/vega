@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 import { test } from 'node:test';
 import { fixture, invoke } from './cli-ext.test.fixture.js';
 
@@ -23,7 +23,7 @@ test('init records an absolute svega path in hooks and stays idempotent across r
   const claudeCommand: string = claude.hooks.PreToolUse[0].hooks[0].command;
   assert.ok(claudeCommand.endsWith(' hook claude'), claudeCommand);
   assert.notEqual(claudeCommand, 'svega hook claude');
-  assert.ok(claudeCommand.startsWith('/') || claudeCommand.startsWith("'/"), claudeCommand);
+  assert.ok(isAbsolute(claudeCommand.replace(/^'/, '')), claudeCommand);
 
   const custom = await invoke('init', '--svega-bin', '/opt/custom bin/svega', ...options);
   assert.equal(custom.code, 0, custom.stderr);

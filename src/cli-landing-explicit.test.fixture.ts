@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type test from 'node:test';
-import { cachedRealGitPath, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
 import { defaultWorkStorePath } from './core/work.js';
@@ -78,10 +78,10 @@ export async function reviewedTask(t: test.TestContext) {
   const toolBin = join(root, 'tools');
   const origin = join(root, 'origin.git');
   for (const dir of [repo, home, bin, toolBin]) mkdirSync(dir);
-  symlinkSync(process.execPath, join(toolBin, 'node'));
-  symlinkSync(cachedRealGitPath(), join(toolBin, 'git'));
+  const tools = linkHostTools(toolBin);
   const env: NodeJS.ProcessEnv = {
-    PATH: `${bin}${delimiter}${toolBin}`,
+    ...tools,
+    PATH: `${bin}${delimiter}${tools.PATH}`,
     TMPDIR: root,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
@@ -131,7 +131,12 @@ else
   printf "TAP version 13\\n# Subtest: value\\nnot ok 1 - value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  failureType: 'testCodeFailure'\\n  error: 'unexpected value'\\n  code: 'ERR_ASSERTION'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
   exit 1
 fi`;
-  await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', '/bin/sh', '-c', valueTapProbe);
+  if (process.platform !== 'win32') {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', '/bin/sh', '-c', valueTapProbe);
+  } else {
+    await succeed('task', 'reproduce', 'task-1', '--accept-passing-base', '--', process.execPath, '--test-reporter=tap', '--input-type=module', '-e',
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import * as lib from './lib.mjs'; test('value', () => { assert.equal(typeof lib.value, 'function'); assert.ok([1, 2].includes(lib.value())); });");
+  }
   write(worktree, 'lib.mjs', lib(2));
   write(worktree, 'lib.test.mjs', libTest);
   if (tryCommitAllLooseSync(worktree, { message: 'change value' }) === undefined) {

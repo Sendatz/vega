@@ -15,7 +15,7 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 import { tryExecGitSyncInProcess } from './core/git.js';
 
 export function fixture(t: TestContext, parent = tmpdir()) {
-  const root = realpathSync(mkdtempSync(join(parent, 'svega-capabilities-')));
+  const root = realpathSync.native(mkdtempSync(join(parent, 'svega-capabilities-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   const home = join(root, 'home');
