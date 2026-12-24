@@ -15,6 +15,7 @@ const projection = '{total_count,check_runs:[.check_runs[] | {id,head_sha,name,s
 interface SetupOptions {
   readonly apiError?: string;
   readonly totalCount?: number;
+  readonly parents?: readonly string[];
   readonly job?: object;
   readonly annotations?: readonly (readonly object[])[];
   readonly prError?: string;
@@ -104,7 +105,6 @@ function setup(t: test.TestContext, pr: object, pages: readonly (readonly object
   if (options.apiError !== undefined) writeFileSync(join(bin, 'api.err'), options.apiError);
   let nextId = 1;
   const projLines: string[] = [];
-  const rawLines: string[] = [];
   for (const page of pages) {
     const checkRuns = page.map((item) => {
       const rec = item as Record<string, unknown>;
@@ -118,10 +118,9 @@ function setup(t: test.TestContext, pr: object, pages: readonly (readonly object
       };
     });
     projLines.push(JSON.stringify({ total_count: totalCount, check_runs: checkRuns }) + '\n');
-    rawLines.push(JSON.stringify(page) + '\n');
   }
   writeFileSync(join(bin, 'commits.proj.out'), projLines.join(''));
-  writeFileSync(join(bin, 'commits.raw.out'), rawLines.join(''));
+  writeFileSync(join(bin, 'commits.raw.out'), JSON.stringify({ sha: mergeSha, parents: options.parents ?? ['b'.repeat(40)] }) + '\n');
   writeFileSync(join(bin, 'job.out'), JSON.stringify(job));
   writeFileSync(join(bin, 'ann.out'), JSON.stringify(annotations));
   symlinkSync(ensureSharedWatchGhShim(), join(bin, 'gh'));
@@ -427,4 +426,27 @@ test('closed PRs retain the open pending report and exit code', async (t) => {
     ['pr', 'view', '42', '--json', 'state,mergeCommit,baseRefName,changedFiles'],
   ]);
   watch.assertReadOnly();
+});
+
+test('merge commit landings report the same verified or withheld revert with and without a feature recheck', async (t) => {
+  const failing = [[{ ...passed, conclusion: 'failure' }]];
+  const parents = ['b'.repeat(40), 'c'.repeat(40)];
+  const known = setup(t, { ...merged, headRefOid: 'c'.repeat(40) }, failing, { parents });
+  const unknown = setup(t, { ...merged, headRefOid: 'd'.repeat(40) }, failing, { parents });
+  for (const flags of [[], ['--recheck-features']]) {
+    const verified = await known.run('42', ...flags, '--json');
+    assert.equal(verified.code, 1);
+    assert.deepEqual(JSON.parse(verified.stdout).verdict.revertCommand, ['git', 'revert', '--no-edit', '-m', '1', mergeSha]);
+
+    const withheld = await unknown.run('42', ...flags, '--json');
+    assert.equal(withheld.code, 1);
+    const { verdict } = JSON.parse(withheld.stdout);
+    assert.equal(verdict.status, 'revert-recommended');
+    assert.equal(verdict.revertCommand, undefined);
+    const text = await unknown.run('42', ...flags);
+    assert.equal(text.code, 1);
+    assert.match(text.stdout, /revert command withheld/);
+    assert.doesNotMatch(text.stdout, /git revert|Revert:/);
+  }
+  assert.match((await known.run('42')).stdout, new RegExp(`^Revert: git revert --no-edit -m 1 ${mergeSha}$`, 'm'));
 });

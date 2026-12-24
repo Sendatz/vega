@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readCheckRuns, readLanding, type Gh, type Landing } from './cli-post-merge.js';
-import type { PostMergeCheckRun } from './core/post-merge-watch.js';
+import { readCheckRuns, readLanding, verifyRevertCommand, type Gh, type Landing } from './cli-post-merge.js';
+import { evaluatePostMergeWatch, type PostMergeCheckRun } from './core/post-merge-watch.js';
 
 const sha = 'ab'.repeat(20);
 const merged = { state: 'MERGED', mergeCommit: { oid: sha }, baseRefName: 'main', changedFiles: 3 };
@@ -263,4 +263,64 @@ test('no step proof and assigned runner evidence preserve only the helper proof'
     problems: [],
   });
   assert.deepEqual(assigned.calls, [repoArgs, apiArgs, ['api', 'repos/test-org/repo.v2_1/actions/jobs/987']]);
+});
+
+const base = 'b'.repeat(40);
+const head = 'c'.repeat(40);
+const parentsArgs = ['api', `repos/test-org/repo.v2_1/commits/${sha}`, '--jq', '{sha,parents:[.parents[].sha]}'];
+const headArgs = ['pr', 'view', '42', '--json', 'headRefOid'];
+const commit = (parents: unknown, id: unknown = sha) => JSON.stringify({ sha: id, parents }) + '\n';
+const verdictFor = (conclusion: string, releaseChecks: readonly string[] = []) => evaluatePostMergeWatch({
+  mergeCommitSha: sha, prNumber: 42, branch: 'main', releaseChecks,
+  checks: [{ name: 'build', status: conclusion === 'pending' ? 'queued' : 'completed', conclusion: conclusion === 'pending' ? null : conclusion }],
+});
+
+test('a one-parent landing keeps the plain revert command without reading the pull request head', async () => {
+  const { gh, calls } = github(repo, commit([base]));
+  const verdict = verdictFor('failure');
+  assert.deepEqual(await verifyRevertCommand(gh, 42, sha, verdict), verdict);
+  assert.deepEqual(verdict.revertCommand, ['git', 'revert', '--no-edit', sha]);
+  assert.deepEqual(calls, [repoArgs, parentsArgs]);
+});
+
+test('a merge of the pull request head reverts against the first parent', async () => {
+  const { gh, calls } = github(repo, commit([base, head]), JSON.stringify({ headRefOid: head }));
+  const verdict = verdictFor('failure');
+  assert.deepEqual(await verifyRevertCommand(gh, 42, sha, verdict), {
+    ...verdict, revertCommand: ['git', 'revert', '--no-edit', '-m', '1', sha],
+  });
+  assert.deepEqual(calls, [repoArgs, parentsArgs, headArgs]);
+});
+
+test('unverified parents withhold the revert command, keep the failure and hide GitHub output', async () => {
+  const pr = JSON.stringify({ headRefOid: head });
+  const leak = 'diagnostic-sentinel';
+  const cases: readonly (readonly (string | Error)[])[] = [
+    [new Error(leak)], [leak], [JSON.stringify({ nameWithOwner: `../${leak}` })],
+    [repo, new Error(leak)], [repo, ''], [repo, leak], [repo, '[]'], [repo, commit([base]) + commit([base])],
+    [repo, commit([base], base)], [repo, commit([base], sha.slice(0, 12))], [repo, commit(undefined)], [repo, commit(base)],
+    [repo, commit([])], [repo, commit([leak])], [repo, commit([null])], [repo, commit([{ sha: base }])],
+    [repo, commit([base.slice(0, 12)])], [repo, commit(['b'.repeat(64)])], [repo, commit([sha])],
+    [repo, commit([base, head, 'd'.repeat(40)]), pr], [repo, commit([base, leak]), pr],
+    [repo, commit([head, head]), pr], [repo, commit([sha, head]), pr], [repo, commit([head, base]), pr],
+    [repo, commit([base, head]), new Error(leak)], [repo, commit([base, head]), leak],
+    [repo, commit([base, head]), '{}'], [repo, commit([base, head]), JSON.stringify({ headRefOid: 'd'.repeat(40) })],
+  ];
+  const verdict = verdictFor('failure');
+  const { revertCommand, ...advice } = verdict;
+  assert.ok(revertCommand);
+  for (const responses of cases) {
+    const result = await verifyRevertCommand(github(...responses).gh, 42, sha, verdict);
+    assert.deepEqual(result, {
+      ...advice, summary: `${verdict.summary}; revert command withheld: the merge commit's parents could not be verified, review it manually`,
+    }, String(responses.at(-1)));
+  }
+});
+
+test('verdicts without a revert command make no parent reads', async () => {
+  for (const verdict of [verdictFor('success'), verdictFor('pending'), verdictFor('failure', ['build'])]) {
+    const { gh, calls } = github();
+    assert.equal(await verifyRevertCommand(gh, 42, sha, verdict), verdict);
+    assert.deepEqual(calls, []);
+  }
 });

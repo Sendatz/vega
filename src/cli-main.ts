@@ -87,7 +87,7 @@ import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, inspectPac
 import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch } from './core/post-merge-watch.js';
 import type { LandedChecks } from './core/post-merge-watch.js';
-import { readCheckRuns, readLanding } from './cli-post-merge.js';
+import { readCheckRuns, readLanding, verifyRevertCommand } from './cli-post-merge.js';
 import { recheckLandedFeatures } from './runners/post-merge-recheck.js';
 import type { LandedPolicy, LandedRecheck } from './runners/post-merge-recheck.js';
 import { checkCandidateTestBudget, issueCandidateTestBudget } from './runners/test-budget-candidate.js';
@@ -3768,14 +3768,15 @@ async function watchPostMerge(args: Invocation): Promise<number> {
       ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
       ...(releaseChecks.length > 0 ? { releaseChecks } : {}),
     }, problems, changedConfiguration ? changedFeatures : features);
+    const landedVerdict = await verifyRevertCommand(gh, prNumber, mergeCommitSha, assessed.verdict);
     const result = {
-      prNumber, mergeCommitSha, branch, verdict: assessed.verdict, ci: assessed.ci, release: assessed.release,
+      prNumber, mergeCommitSha, branch, verdict: landedVerdict, ci: assessed.ci, release: assessed.release,
       features: changedConfiguration ? changedFeatures : features, healthy: assessed.healthy && !changedConfiguration,
       problems: changedConfiguration ? ['Repository configuration changed since it was approved.', ...assessed.problems] : assessed.problems,
     };
     const featureReasons = result.features.reasons.length > 0 ? ` Feature reasons: ${result.features.reasons.join('; ')}.` : '';
     const lookupReasons = result.problems.length > 0 ? ` ${result.problems.join('; ')}.` : '';
-    const summary = `${assessed.verdict.summary}${featureReasons}${lookupReasons}`;
+    const summary = `${landedVerdict.summary}${featureReasons}${lookupReasons}`;
     const stored = await record({ ci: assessed.ci, release: assessed.release, features: result.features });
     const recordingFailed = printWithHolds(result, summary, stored, result.healthy);
     return recordingFailed ? 1 : changedConfiguration ? 1 : assessed.exitCode;
@@ -3785,7 +3786,7 @@ async function watchPostMerge(args: Invocation): Promise<number> {
     ...(expectedChecks.length > 0 ? { expectedChecks } : {}),
     ...(releaseChecks.length > 0 ? { releaseChecks } : {}),
   });
-  const reportedVerdict = problems.length === 0 ? verdict : {
+  const reportedVerdict = problems.length === 0 ? await verifyRevertCommand(gh, prNumber, mergeCommitSha, verdict) : {
     ...verdict,
     status: 'pending' as const,
     summary: `PR #${prNumber} on ${branch}: check lookup incomplete; verify GitHub access and check again.`,

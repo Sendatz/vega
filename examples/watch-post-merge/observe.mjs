@@ -9,8 +9,10 @@ import ts from 'typescript';
 const prNumber = 90;
 const mergeSha = 'a'.repeat(40);
 const repoName = 'fixture/repo';
-const checkRunsEndpoint = `repos/${repoName}/commits/${mergeSha}/check-runs`;
-const checkRunsProjection = '[.check_runs[] | {name, status, conclusion}]';
+const commitEndpoint = `repos/${repoName}/commits/${mergeSha}`;
+const parentsProjection = '{sha,parents:[.parents[].sha]}';
+const checkRunsEndpoint = `${commitEndpoint}/check-runs?filter=latest&per_page=100`;
+const checkRunsProjection = '{total_count,check_runs:[.check_runs[] | {id,head_sha,name,status,conclusion,details_url}]}';
 const completed = (name, conclusion) => ({ name, status: 'completed', conclusion });
 const build = completed('build', 'success');
 const expectBuild = ['--expected-check', 'build'];
@@ -92,7 +94,7 @@ const { checks } = JSON.parse(fs.readFileSync(${JSON.stringify(data)}, 'utf8'));
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
 const reject = () => { process.stderr.write('unexpected gh call: ' + args.join(' ')); process.exit(1); };
 const views = {
-  'pr view': { positionals: ['${prNumber}'], fields: { state: 'MERGED', mergeCommit: { oid: '${mergeSha}' }, baseRefName: 'main' } },
+  'pr view': { positionals: ['${prNumber}'], fields: { state: 'MERGED', mergeCommit: { oid: '${mergeSha}' }, baseRefName: 'main', changedFiles: 1 } },
   'repo view': { positionals: [], fields: { nameWithOwner: '${repoName}' } },
 };
 const view = views[args.slice(0, 2).join(' ')];
@@ -105,15 +107,12 @@ if (view) {
   if (!exact || !requested.every((field) => Object.hasOwn(view.fields, field))) reject();
   process.stdout.write(JSON.stringify(Object.fromEntries(requested.map((field) => [field, view.fields[field]]))));
 } else {
-  const rest = args.slice(1);
-  const jqAt = rest.indexOf('--jq');
-  const jq = jqAt < 0 ? undefined : rest.splice(jqAt, 2)[1];
-  const expected = args[0] === 'api' && rest.length === 2 && rest.includes('--paginate') && rest.includes('${checkRunsEndpoint}')
-    && (jqAt < 0 || jq === '${checkRunsProjection}');
-  if (!expected) reject();
-  const page = { total_count: checks.length, check_runs: checks.map((check, index) => ({ id: index + 1, head_sha: '${mergeSha}', ...check })) };
-  const projected = () => page.check_runs.map(({ name, status, conclusion }) => ({ name, status, conclusion }));
-  process.stdout.write(JSON.stringify(jqAt < 0 ? page : projected()) + '\\n');
+  const call = JSON.stringify(args);
+  const page = { total_count: checks.length, check_runs: checks.map((check, index) => ({ id: index + 1, head_sha: '${mergeSha}', ...check, details_url: null })) };
+  const commit = { sha: '${mergeSha}', parents: ['${'b'.repeat(40)}'] };
+  if (call === JSON.stringify(['api', '--paginate', '${checkRunsEndpoint}', '--jq', '${checkRunsProjection}'])) process.stdout.write(JSON.stringify(page) + '\\n');
+  else if (call === JSON.stringify(['api', '${commitEndpoint}', '--jq', '${parentsProjection}'])) process.stdout.write(JSON.stringify(commit) + '\\n');
+  else reject();
 }
 `);
   writeFileSync(join(bin, 'gh'), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`, { mode: 0o755 });

@@ -140,6 +140,8 @@ svega pr list-holds --json
 ```
 
 Ordinary `svega pr watch-post-merge <pr>` is **read-only**. It reads the PR and check runs with `gh`.
+When it recommends a revert, it also reads the merge commit's parents. A merge of the PR head gets `git revert --no-edit -m 1 <sha>`.
+If the parents cannot be verified, the failure stays and the report asks for manual review instead of printing a command.
 It never reverts, deploys or writes holds. Repeat `--expected-check` for required CI and `--release-check` for separate release checks.
 Keep the two lists disjoint. Without expected names the recheck assesses observed non-release checks. An empty set cannot prove CI.
 
