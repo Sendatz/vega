@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test, { after, before, describe, type TestContext } from 'node:test';
@@ -8,9 +7,8 @@ import type { VerifyDriverSpec } from '../types.js';
 import { runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
 import { enterFeatureDriverGitEnv, leaveFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
 import { fastReadinessClock, featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
-import type { ReadinessClock } from './feature-ready.js';
 
-type Service = Pick<VerifyDriverSpec, 'diagnose' | 'teardown' | 'timeoutMs'> & { readonly start: string };
+type Service = Pick<VerifyDriverSpec, 'diagnose' | 'teardown'> & { readonly start: string };
 type Scenario = 'cli' | 'change' | 'baseline' | 'web' | 'unready';
 
 const recordPid = 'echo "$$" > "$SERVICE_PID"';
@@ -25,35 +23,9 @@ const gone = '! kill -0 "$(cat "$SERVICE_PID")" 2>/dev/null';
 const exercise = `printf '{"retry":%s}' "$(tr -cd 0-9 < src/old/pay.ts)" > "$SVEGA_OBSERVED_JSON"`;
 const signalled = 'Service exited with a signal.';
 const earlyZero = 'Service exited before teardown; the start command must stay in the foreground.';
-const served = '"$(dirname "$SERVICE_PID")/served"';
-const clientReady = '"$SVEGA_TMP_DIR/client.ready"';
-const clientRequest = '"$SVEGA_TMP_DIR/client.request"';
-const clientExit = '"$SVEGA_TMP_DIR/client.exit"';
-const teardownPreload = [
-  "import { existsSync } from 'node:fs';",
-  "import { writeFile } from 'node:fs/promises';",
-  "import { setTimeout as delay } from 'node:timers/promises';",
-  "let ready = false;",
-  "while (!ready) {",
-  "  try { const response = await fetch(`http://127.0.0.1:${process.env.SVEGA_PORT}/health`); await response.arrayBuffer(); ready = response.ok; } catch {}",
-  "  if (!ready) { if (!existsSync(process.env.SERVICE_PID)) process.exit(1); await delay(5); }",
-  "}",
-  "await writeFile(`${process.env.SVEGA_TMP_DIR}/client.ready`, 'ready');",
-  "while (!existsSync(`${process.env.SVEGA_TMP_DIR}/client.request`)) await delay(5);",
-].join(' ');
-const preloadOption = `--import=data:text/javascript,${encodeURIComponent(teardownPreload)}`;
-const failsOnceServed = `if [ -s "$SVEGA_TMP_DIR/service.pid" ] && [ -e ${clientReady} ]; then if [ -e ${served} ]; then sleep 5; fi; touch ${served}; fi; exit 1`;
-
-function deadlinePassesOnceServed(serviceDir: string): ReadinessClock {
-  let now = 0;
-  return {
-    now: () => now,
-    sleep: async (ms) => {
-      if (existsSync(join(serviceDir, 'served'))) now += ms * 10;
-      else await delay(ms);
-    },
-  };
-}
+const driverTimeoutMs = 10_000;
+const realServer = `${guardServer}; ${recordPid}; exec ${fixtureCommand('serve')}`;
+const healthyThenRefused = `${fixtureCommand('probe')} || exit 2; exit 1`;
 
 function endsOnClose(command: string) {
   return {
@@ -102,7 +74,7 @@ async function verifyShutdown(file: string): Promise<number | undefined> {
 }
 
 async function runOne(
-  t: TestContext, scenario: Scenario, service: Service, clockFor?: (serviceDir: string) => ReadinessClock,
+  t: TestContext, scenario: Scenario, service: Service, readinessClock = fastReadinessClock,
   waitForEarlyExit = false,
 ) {
   const before = scenario === 'baseline';
@@ -115,7 +87,7 @@ async function runOne(
     ? (before ? `${exercise}; grep -q 'retry = 5' src/old/pay.ts || exit 1` : exercise)
     : fixtureCommand(scenario === 'unready' ? 'web' : 'cli');
   const driver: VerifyDriverSpec = {
-    id: 'd', kind: web ? 'web' : retry ? 'custom' : 'api', timeoutMs: 10_000,
+    id: 'd', kind: web ? 'web' : retry ? 'custom' : 'api', timeoutMs: driverTimeoutMs,
     exercise: waitForEarlyExit ? `until [ -s "$SERVICE_PID" ] && ${gone}; do sleep 0.01; done; ${command}` : command,
     envTemplate: { SERVICE_PID: pidFile, ...(before ? { SVEGA_BEFORE_JSON: '{"retry":3}' } : {}) },
     ...service,
@@ -127,7 +99,7 @@ async function runOne(
     featureMap: [{ id: 'f', driverId: 'd', coveredFiles: ['src/old'], required: true, scenario: retry ? 'retries five times' : 'answer' }],
     drivers: [driver], authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
     expected: { f: retry ? '{"retry":5}' : '{"answer":"42"}' },
-    readinessClock: clockFor === undefined ? fastReadinessClock : clockFor(dirname(pidFile)),
+    readinessClock,
   }).finally(async () => { pid = await verifyShutdown(pidFile); });
   const [feature] = report.features;
   assert.equal(report.features.length, 1);
@@ -143,6 +115,8 @@ async function runOne(
     if (service.diagnose !== undefined) assert.equal(steps.diagnose?.exitCode, 0);
     assert.equal(steps.exercise?.exitCode, before ? 1 : 0);
     assert.deepEqual(feature.observed, retry ? { retry: before ? 3 : 5 } : { answer: '42' });
+  } else {
+    assert.equal(Number(await readFile(join(feature.workdir, 'tmp', 'service.closed'), 'utf8')), pid);
   }
   return feature;
 }
@@ -167,7 +141,7 @@ after(leaveFeatureDriverGitEnv);
 
 test('failed teardown fails the feature and still reaps the service', async (t) => {
   const feature = await runOne(t, 'web', {
-    start: `${guardServer}; ${recordPid}; exec ${fixtureCommand('serve')}`,
+    start: realServer,
     diagnose: fixtureCommand('probe'), teardown: 'exit 7',
   });
   assert.equal(feature.status, 'fail');
@@ -177,39 +151,17 @@ test('failed teardown fails the feature and still reaps the service', async (t) 
 });
 
 test('a service that never becomes ready fails diagnosis and is torn down', async (t) => {
-  const start = `${guardServer}
-${fixtureCommand('serve')} &
-service_pid=$!
-echo "$service_pid" > "$SERVICE_PID"
-(
-  NODE_OPTIONS="$NODE_OPTIONS ${preloadOption}" \
-  ${fixtureCommand('teardown')}
-  client_result=$?
-  printf '%s\n' "$client_result" > "$SVEGA_TMP_DIR/client.exit.tmp" &&\
-    mv "$SVEGA_TMP_DIR/client.exit.tmp" ${clientExit} || exit 1
-  exit "$client_result"
-) > "$SVEGA_TMP_DIR/client.log" 2>&1 &
-client_pid=$!
-wait "$service_pid"
-service_status=$?
-wait "$client_pid"
-client_status=$?
-if [ "$service_status" -ne 0 ]; then exit "$service_status"; fi
-exit "$client_status"`;
-  const teardown = `touch ${clientRequest}
-while [ ! -s ${clientExit} ]; do
-  test -s "$SERVICE_PID" || exit 1
-  sleep 0.01
-done
-client_result=$(cat ${clientExit}) || exit 1
-case "$client_result" in
-  ''|*[!0-9]*) exit 1 ;;
-esac
-exit "$client_result"`;
+  let now = 0;
   const feature = await runOne(t, 'unready', {
-    start,
-    diagnose: failsOnceServed, timeoutMs: 600, teardown,
-  }, deadlinePassesOnceServed);
+    start: realServer, diagnose: healthyThenRefused, teardown: fixtureCommand('teardown'),
+  }, {
+    now: () => now,
+    sleep: () => {
+      now += driverTimeoutMs;
+      return Promise.resolve();
+    },
+  });
+  assert.equal(now, driverTimeoutMs);
   assert.equal(feature.status, 'fail');
   assert.deepEqual(feature.reasons, ['Diagnose failed: the probe produced no output.']);
   assert.equal(feature.steps.diagnose?.exitCode, 1);
