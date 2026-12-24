@@ -61,7 +61,7 @@ svega check                  # 現在の変更に静的チェックを実行
 
 ### ワーカーの起動方法を選ぶ
 
-今回の作業でワーカーをどう起動するかは `/svega` に伝えます。スキルは選択を `svega context --worker-launch auto|direct|orca --json` に渡します。有効なのはその呼び出しだけで、`context` はエージェントを起動しません。
+今回の作業でワーカーをどう起動するかは `/svega` に伝えます。スキルは選択を `svega context` に渡します。direct の場合は `svega context --worker-launch direct --json` を実行します。Orca を選ぶ指定は `--worker-launch orca` です。`--worker-launch auto` は既定値で、指定なしと同じです。選択が有効なのはその呼び出しだけで、`context` はエージェントを起動しません。
 
 - **`auto`**（指定なし）: 既定の起動方法です。
 - **`orca`**: 使用中または利用可能な Orca を使い、なければエラーになります。ワーカーの作成と追跡は Orca が行います。
@@ -71,10 +71,10 @@ svega check                  # 現在の変更に静的チェックを実行
 /svega この作業は direct のワーカーを使って。検索結果が0件のときの表示を直して。
 ```
 
-Claude Code の direct ワーカーは、依頼内容を標準入力から読みます。実行中の権限確認には回答できません。権限確認の回避は指定しないでください。
+Claude Code の direct ワーカーは、依頼内容を標準入力から読みます。`MODEL_ID` には省略しない正確なモデル ID を設定します。`REQUEST_FILE` には、コーディネーターが作業ツリーの外に書いた信頼できる依頼ファイルを設定します。実行中の権限確認には回答できません。権限確認の回避は指定しないでください。
 
 ```sh
-claude -p --model <full-model-id> --output-format json --no-session-persistence < <request-file>
+claude -p --model "${MODEL_ID:?}" --output-format json --no-session-persistence < "${REQUEST_FILE:?}"
 ```
 
 `--worker-launch` には、このオプションに対応したバージョンの CLI が必要です。`svega context --help` で確認してください。
