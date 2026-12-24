@@ -195,3 +195,18 @@ test('L20 a passing status context counts as a required check', async () => {
   assert.equal(result.status, 'merged', result.reason);
   assert.equal(merges(), 1);
 });
+
+test('a rejected merge request for another PR leaves PR 42 open until the pinned retry', async () => {
+  const github = fakeGitHub({ rollup: green });
+  const merge = (pr: string) => github.executor('gh', ['pr', 'merge', pr, '--squash', '--match-head-commit', HEAD], { cwd: 'fixture' });
+  const state = async (): Promise<unknown> => {
+    const view = await github.executor('gh', ['pr', 'view', '42', '--json', PREFLIGHT], { cwd: 'fixture' });
+    const body: unknown = JSON.parse(view.stdout);
+    assert.ok(typeof body === 'object' && body !== null && 'state' in body);
+    return body.state;
+  };
+  await assert.rejects(merge('43'), /unexpected gh pr merge 43 /);
+  assert.equal(await state(), 'OPEN');
+  await merge('42');
+  assert.equal(await state(), 'MERGED');
+});
