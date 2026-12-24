@@ -110,6 +110,8 @@ svega test --mode unit         # 名前付きのテストを実行（隔離設�
 svega test-ui                  # 設定した Playwright や独自の画面確認を実行
 ```
 
+`test-ui` は 30 分（1800000 ミリ秒）でコマンドを停止します。上限を変えるには、ルールセットまたは `.svega.json` の `verify.timeoutMs` に正の整数を指定します。タイムアウトは、その後コマンドが終了コード 0 で終了してもエラーです。切り離された子プロセスの後始末は保証しません。
+
 `filePatternChecks` はシェルを起動せずプロセス内でファイル内容を照合します。`debugger;` のような文字列指定はコメント内も含めて一致を検出し、既定では変更行の指摘だけを対象にします。
 
 ### `shared-rules-locked` — 上書きできない共通ルールあり
@@ -333,6 +335,8 @@ svega task check-merge task-1
 svega task merge task-1
 svega task status
 ```
+
+既定は squash マージです。レビュー済みコミットの SHA を対象ブランチの履歴に残すには、`svega task check-merge <id> --merge-commit` で確認してから、`svega task merge <id> --merge-commit` でマージコミットを作成します。使えるのは、人が立ち会う通常（full）のマージだけです。`--auto-merge`、`--merge-queue`、`--risk-auto`、`--stacked`、`--mode stack` との併用は拒否します。対象ブランチがマージキューを必須にしている場合や、キューがないと確認できない場合も `task merge` は停止します。GitHub がマージコミットを拒否しても、別のマージ方式には切り替えません。
 
 ### 非nullアサーション1件をタスク単位で承認する
 

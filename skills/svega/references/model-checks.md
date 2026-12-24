@@ -99,6 +99,8 @@ Never set `syncedCommitSha` to the hash of the commit that writes the anchor its
    - For external rule set models, draft the updated bytes and have the owner review the diff and approve the checksum update separately. Remember that `svega pack sync --update-all-checksums` updates all registered packs; inspect every pending diff before approving.
 4. Rerun `svega task run-checks <id>` with the effective approved pack before recording the independent review.
 
+A squash merge leaves commit A out of trunk history. Keep source commit A in place (with repository-owned models, separate from model-only commit B) and land with `svega task merge <id> --merge-commit` (see `references/cli.md` for limits). After landing, fetch the target branch, run `git merge-base --is-ancestor <commit A> origin/<trunk>` and require exit code 0. Then rerun `svega check-model --spec <id> --verify-mutants` on the landed trunk.
+
 Never weaken an invariant, lower bounds, delete a mutant, shrink `coveredFiles`, demote `requiredModelChecks`, or edit the expected result to silence a counterexample. Any change to the business rule requires explicit rule-change review.
 
 ## 5. Independent reviewer checklist
