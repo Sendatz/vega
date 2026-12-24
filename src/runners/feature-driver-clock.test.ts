@@ -5,14 +5,14 @@ import test from 'node:test';
 import { runFeatureDrivers } from './feature-driver.js';
 import type { ReadinessClock } from './feature-ready.js';
 import { featureDriverFixture } from './feature-driver.test.fixture.js';
+import { setupFeatureDriverCoreEnv } from './feature-driver-core.test.fixture.js';
 
-for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_NOSYSTEM = '1';
-process.env.GIT_ATTR_NOSYSTEM = '1';
+setupFeatureDriverCoreEnv();
 
-function quoted(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
+const start = `"${process.execPath}" -e "setInterval(Object, 1000)"`;
+
+function probe(log: string, then: string): string {
+  return `"${process.execPath}" -e "const f=require('fs'),p=process.argv[1];f.appendFileSync(p,'probe\\n');${then}" "${log}"`;
 }
 
 test('feature drivers take readiness time from an injected clock', async (t) => {
@@ -32,8 +32,8 @@ test('feature drivers take readiness time from an injected clock', async (t) => 
     ...fixture,
     featureMap: [{ id: 'f', driverId: 'd', coveredFiles: ['src/old'], required: true, scenario: 'answer' }],
     drivers: [{
-      id: 'd', kind: 'api', timeoutMs: 600, start: 'exec sleep 30', exercise: 'exit 0',
-      diagnose: `echo probe >> ${quoted(probes)}; exit 1`,
+      id: 'd', kind: 'api', timeoutMs: 900, start, exercise: 'exit 0',
+      diagnose: probe(probes, 'process.exit(1)'),
     }],
     authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
     expected: { f: '{"answer":"42"}' },
@@ -58,8 +58,8 @@ test('feature drivers keep the monotonic readiness clock when none is injected',
     ...fixture,
     featureMap: [{ id: 'f', driverId: 'd', coveredFiles: ['src/old'], required: true, scenario: 'answer' }],
     drivers: [{
-      id: 'd', kind: 'api', timeoutMs: 10_000, start: 'exec sleep 30', exercise: 'exit 0',
-      diagnose: `echo probe >> ${quoted(probes)}; test -e ${quoted(`${probes}.seen`)} && exit 0; touch ${quoted(`${probes}.seen`)}; exit 1`,
+      id: 'd', kind: 'api', timeoutMs: 10_000, start, exercise: 'exit 0',
+      diagnose: probe(probes, "if(!f.existsSync(p+'.seen')){f.writeFileSync(p+'.seen','');process.exit(1)}"),
     }],
     authorization: { trust: 'trusted', approvedDriverIds: ['d'] },
     expected: { f: '{"answer":"42"}' },
