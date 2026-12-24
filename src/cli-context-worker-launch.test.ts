@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs, { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runCli } from './cli-main.js';
 import { fixture, isolatedCliEnv } from './cli-pure.test.fixture.js';
@@ -22,7 +22,7 @@ function hideHostOrca(t: TestContext, shim: string): void {
 
 function setup(t: TestContext) {
   const { cwd, home, root } = fixture(t);
-  const shim = join(root, 'bin', 'orca');
+  const shim = join(root, 'bin', process.platform === 'win32' ? 'orca.EXE' : 'orca');
   hideHostOrca(t, shim);
   const run = async (argv: readonly string[], extra: NodeJS.ProcessEnv = {}) => {
     const env = { ...isolatedCliEnv, ...extra };
@@ -42,7 +42,7 @@ function setup(t: TestContext) {
     mkdirSync(join(root, 'bin'));
     writeFileSync(shim, '');
     chmodSync(shim, 0o755);
-    return { ORCA_CLI_COMMAND: shim };
+    return { PATH: `${join(root, 'bin')}${delimiter}${isolatedCliEnv.PATH}`, PATHEXT: '.EXE' };
   };
   return { run, context, installOrca };
 }
@@ -69,9 +69,13 @@ test('context --worker-launch orca requires Orca and auto keeps the default rout
   assert.equal(absent.code, 1);
   assert.equal(absent.stdout, '');
   assert.match(absent.stderr, /workerLaunch 'orca' requires/);
-  assert.equal((await context(['--worker-launch=orca'], activeOrca)).execution.orchestrator, 'orca');
+  const active = (await context(['--worker-launch=orca'], activeOrca)).execution;
+  assert.equal(active.orchestrator, 'orca');
+  assert.equal(active.activeSession, true);
   const installed = installOrca();
-  assert.equal((await context(['--worker-launch', 'orca'], installed)).execution.orchestrator, 'orca');
+  const inactive = (await context(['--worker-launch', 'orca'], installed)).execution;
+  assert.equal(inactive.orchestrator, 'orca');
+  assert.equal(inactive.activeSession, false);
   for (const env of [{}, installed, activeOrca]) {
     assert.deepEqual((await context(['--worker-launch', 'auto'], env)).execution, (await context([], env)).execution);
   }
