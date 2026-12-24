@@ -48,6 +48,41 @@ test('detects tests disabled by suites, modifiers, options, and runtime skips', 
   }
 });
 
+test('detects runnable tests disabled by a textual skip or todo reason', async (t) => {
+  const { repo, commit } = await fixture(t);
+  const options = [
+    "{ skip: 'why' }", "{ todo: '' }", "{ 'skip': \"why\" }", '{ todo: `why` }', '{ skip: `why ${reason}` }',
+    "{ skip: ('why' as string) }", "{ todo: 'why' satisfies string }", "{ skip: <string>'why' }",
+    "{ todo: 'why'! }", '{ skip: true as const }', '{ todo: (true) }',
+  ];
+  const source = (values: string[]): string => [
+    ...values.map((value, index) => `test('case-${index}', ${value}, () => {});`),
+    `describe('group', ${values[0]}, () => { it('suite-member', () => {}); });`,
+  ].join('\n');
+  const base = await commit({ 'lib.test.ts': source(options.map(() => '{}')) });
+  await commit({ 'lib.test.ts': source(options) });
+  const [finding] = await detectGateLoosening(repo, base);
+  assert.equal(finding?.kind, 'deleted-test');
+  for (const name of [...options.map((_, index) => `case-${index}`), 'suite-member']) {
+    assert.ok(finding?.detail.includes(name), name);
+  }
+});
+
+test('ignores options without evidence of disabling and unchanged textual skips', async (t) => {
+  const { repo, commit } = await fixture(t);
+  const source = (values: string[]): string => [
+    "test('already skipped', { skip: 'why' }, () => {});",
+    ...values.map((value, index) => `test('case-${index}', ${value}, () => {});`),
+  ].join('\n');
+  const options = [
+    '{ skip: false }', '{ todo: undefined }', '{ skip: false as const }', "{ reason: 'why' }",
+    "{ skip: process.platform === 'win32' }", '{ todo: reason }', "{ skip: flag ? 'why' : false }",
+  ];
+  const base = await commit({ 'lib.test.ts': source(options.map(() => '{}')) });
+  await commit({ 'lib.test.ts': source(options) });
+  assert.deepEqual(await detectGateLoosening(repo, base), []);
+});
+
 test('detects changes to npm scripts delegated from package.json check while ignoring metadata', async (t) => {
   const { repo, commit } = await fixture(t);
   const base = await commit({

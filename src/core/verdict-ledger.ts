@@ -357,10 +357,18 @@ function hasRuntimeSkip(tsCompiler: TypeScriptCompiler, callback: ts.ArrowFuncti
 const disabledTestModifiers = new Set(['skip', 'todo', 'only']);
 const testFunctions = new Set(['test', 'it', 'describe', 'suite']);
 
+function isDisablingLiteral(tsCompiler: TypeScriptCompiler, value: ts.Expression): boolean {
+  if (tsCompiler.isParenthesizedExpression(value) || tsCompiler.isAsExpression(value) || tsCompiler.isSatisfiesExpression(value)
+    || tsCompiler.isTypeAssertionExpression(value) || tsCompiler.isNonNullExpression(value)) {
+    return isDisablingLiteral(tsCompiler, value.expression);
+  }
+  return value.kind === tsCompiler.SyntaxKind.TrueKeyword || tsCompiler.isStringLiteralLike(value) || tsCompiler.isTemplateExpression(value);
+}
+
 function testOptionsDisable(tsCompiler: TypeScriptCompiler, argument: ts.Expression): boolean {
   return tsCompiler.isObjectLiteralExpression(argument) && argument.properties.some((property) =>
     tsCompiler.isPropertyAssignment(property) && ['skip', 'todo'].includes(propertyName(tsCompiler, property.name) ?? '')
-    && property.initializer.kind === tsCompiler.SyntaxKind.TrueKeyword);
+    && isDisablingLiteral(tsCompiler, property.initializer));
 }
 
 function testCases(tsCompiler: TypeScriptCompiler, path: string, contents: string): { runnable: string[]; disabled: string[] } {
