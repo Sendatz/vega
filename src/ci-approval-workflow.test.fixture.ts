@@ -140,12 +140,19 @@ async function githubFixture(
     const url = new URL(request.url ?? '/', 'http://localhost');
     if (request.method === 'GET' && request.headers.authorization === 'Bearer fixture') {
       const body = responses.get(url.pathname);
-      if (body) return response.end(body);
+      if (body) {
+        response.end(body);
+        return;
+      }
       const contents = `${prefix}/contents/`;
       if (url.pathname.startsWith(contents) && url.searchParams.get('ref') === merge) {
         const text = files.get(url.pathname.slice(contents.length));
-        if (text === undefined) return response.writeHead(404).end();
-        return response.end(JSON.stringify({ type: 'file', content: Buffer.from(text).toString('base64') }));
+        if (text === undefined) {
+          response.writeHead(404).end();
+          return;
+        }
+        response.end(JSON.stringify({ type: 'file', content: Buffer.from(text).toString('base64') }));
+        return;
       }
     }
     response.writeHead(403).end();
