@@ -12,7 +12,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { CustomResolverConfig, PackRegistration, PolicyPackManifest } from '../types.js';
 import { resolveCommandLaunch, resolveExecutable } from './agent-router.js';
 import { writeTextAtomic } from './cache.js';
-import { execGit, isUnsafeWindowsEntry, readWindowsTrackedModes } from './git.js';
+import { execGit, isUnsafeWindowsEntry, isUnsafeWindowsFilename, readWindowsTrackedModes } from './git.js';
 import { inspectFormalDirectoryAssets } from './model-catalog.js';
 import { resolvePackPath, validatePolicyPack } from './policy-pack.js';
 import { ambientEnv, pathCandidates, withoutReceiptSigningKeys } from './signing-env.js';
@@ -761,6 +761,22 @@ export async function tryUnpackSimpleTarGzInProcess(archivePath: string, stage: 
   return extracted;
 }
 
+function decodeTarOctalEscapes(name: string): string {
+  return name.replace(/(?:\\[0-3][0-7]{2})+/g, (escaped) =>
+    Buffer.from(escaped.slice(1).split('\\').map((octal) => Number.parseInt(octal, 8))).toString('utf8'));
+}
+
+export function assertSafeTarListing(listing: string): void {
+  const names = listing.split(/\r?\n/);
+  if (names.some((name) => posix.isAbsolute(name) || name.split('/').includes('..'))) {
+    throw new Error('Archive entry escapes the policy pack directory');
+  }
+  if (process.platform !== 'win32') return;
+  const unsafe = names.find((name) => decodeTarOctalEscapes(name).split(/[\\/]/)
+    .some((segment) => segment !== '.' && isUnsafeWindowsFilename(segment)));
+  if (unsafe !== undefined) throw new Error(`Archive entry name is unsafe on Windows: ${JSON.stringify(unsafe)}`);
+}
+
 async function unpackTar(path: string, stage: string): Promise<string> {
   let extracted = await tryUnpackSimpleTarGzInProcess(path, stage);
   if (extracted === undefined) {
@@ -769,9 +785,7 @@ async function unpackTar(path: string, stage: string): Promise<string> {
       throw new Error('Unsupported archive entry; policy packs may contain only regular files and directories');
     }
     const { stdout: names } = await exec('tar', ['-tzf', path], tarOptions);
-    if (names.split('\n').some((name) => posix.isAbsolute(name) || name.split('/').includes('..'))) {
-      throw new Error('Archive entry escapes the policy pack directory');
-    }
+    assertSafeTarListing(names);
     extracted = join(stage, 'extracted');
     await mkdir(extracted, { mode: 0o700 });
     await exec('tar', ['-xzf', path, '-C', extracted, '--no-same-owner', '--no-same-permissions'], tarOptions);

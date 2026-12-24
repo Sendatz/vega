@@ -30,6 +30,10 @@ const immutableSystemPathDirs: ReadonlySet<string> = (() => {
   return dirs;
 })();
 
+export function collectEnvPathValues(env: NodeJS.ProcessEnv): readonly string[] {
+  return Object.entries(env).flatMap(([key, value]) => key.toUpperCase() === 'PATH' && value !== undefined ? [value] : []);
+}
+
 export function isImmutableSystemPathDir(directory: string): boolean {
   return immutableSystemPathDirs.has(directory);
 }
