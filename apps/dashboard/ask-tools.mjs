@@ -4,13 +4,14 @@ export const ALLOWED_CHARTS = [
   "throughput", "cycle-distribution", "stage-dwell", "cfd", "first-pass", "outcomes", "ci-success",
   "economics-models", "economics-regressions",
   "evolution-pyramid", "evolution-recurring", "evolution-backtests", "evolution-fixes",
+  "repos-compare",
 ];
 export const ALLOWED_CLI_COMMANDS = [
   "svega status", "svega task status", "svega task next --json", "svega run-summary",
   "svega pack find-recurring-issues", "svega pack backtests", "svega pack fixes", "svega task regressions",
   "svega task intervention list", "svega agents economics", "svega pr list-holds --json",
 ];
-export const ASK_TOOL_NAMES = ["get_trends", "get_prevention_pyramid", "get_recurring_causes", "get_model_economics", "get_factory_blockers", "get_task_evidence"];
+export const ASK_TOOL_NAMES = ["get_trends", "get_prevention_pyramid", "get_recurring_causes", "get_model_economics", "get_factory_blockers", "get_task_evidence", "compare_repositories"];
 
 const CITATION = /^(?:task:[a-z0-9_-]{1,128}|pr:[1-9]\d*|cause:[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}|layer:(?:design|types|static-rules|runtime-checks|formal-models|review|production))$/i;
 const TARGET_LAYERS = ["design", "types", "static-rules", "runtime-checks", "formal-models", "review"];
@@ -126,6 +127,7 @@ export function validateAskArtifacts({ chartId, chartSummaryJa, savedViewLabelJa
 }
 
 const TOPICS = [
+  [/(?:リポジトリ|プロジェクト)(?:間の?|同士)?[をの]?比較|横断比較|(?:multi.?|compar\w*.{0,16})repo(?:s|sitor\w*)?\b/i, "repos-compare", "repos", "リポジトリ比較", "svega status"],
   [/\bci\b|\bslo\b/i, "ci-success", "ci", "CI と SLO", "svega pr list-holds --json"],
   [/初回|レビュー|品質|first.?pass|review|quality/i, "first-pass", "quality", "品質", "svega run-summary"],
   [/回帰|regression/i, "economics-regressions", "economics", "経済性・介入", "svega task regressions"],
@@ -153,6 +155,9 @@ export function suggestAskArtifacts(question, { trends = [], rangeQuery = "" } =
 
 const code = (value) => (typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null);
 
+const measured = (values) => Object.fromEntries(Object.entries(values ?? {})
+  .filter(([, value]) => value === null || Number.isFinite(value)));
+
 const TOOLS = {
   get_trends: (args, data, limit) => detectTrends(data).slice(0, limit).map((trend) => ({
     row: { ...trend, citations: trend.citations.slice(0, limit) }, citations: trend.citations,
@@ -179,7 +184,7 @@ const TOOLS = {
   get_model_economics: (args, { economics }, limit) => (economics?.models ?? []).slice(0, limit).map(({ model, harness, cohorts, ...totals }) => ({
     row: {
       model: frameUntrusted(model, 128), harness: frameUntrusted(harness, 64),
-      ...Object.fromEntries(Object.entries(totals).filter(([, value]) => value === null || Number.isFinite(value))),
+      ...measured(totals),
     },
     citations: [],
   })),
@@ -205,6 +210,13 @@ const TOOLS = {
       },
       citations: ["task:" + task.id, task.pr && "pr:" + task.pr],
     })),
+  compare_repositories: (args, { repoComparison }, limit) => (repoComparison?.repos ?? []).slice(0, limit).map((entry) => ({
+    row: {
+      repo: frameUntrusted(entry.repo, 128), id: code(entry.id),
+      nativeSettingsDiffers: entry.nativeSettingsDiffers === true, ...measured(entry.metrics),
+    },
+    citations: [],
+  })),
 };
 
 export function executeAskTool(toolName, args = {}, datasets = {}) {

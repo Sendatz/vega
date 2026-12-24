@@ -99,10 +99,12 @@ export function chatEnrichment(snapshot, range, { question } = {}) {
   const trends = detectTrends({ snapshot, rangeParams: rangeQuery });
   return { trends, artifacts: suggestAskArtifacts(question, { trends, rangeQuery }) };
 }
+export const comparesRepos = ({ question, turns }) => [question, ...turns.map((turn) => turn.question)]
+  .some((text) => suggestAskArtifacts(text).chart?.id === "repos-compare");
 export const withCitations = (sources, trends) =>
   [...new Set([...sources, ...trends.flatMap((trend) => trend.citations)])].slice(0, 24);
 
-export function chatContext(snapshot, range, { question, turns, engine }) {
+export function chatContext(snapshot, range, { question, turns, engine }, { repoComparison } = {}) {
   const apple = engine === "apple";
   const limit = apple ? 2 : 8;
   const rows = snapshot.explore?.rows ?? [];
@@ -124,6 +126,10 @@ export function chatContext(snapshot, range, { question, turns, engine }) {
     trends: trends.slice(0, 5),
     toolObservations: executeAskTool("get_task_evidence",
       { limit: apple ? 2 : 4, ...(selected[0] ? { taskId: selected[0] } : {}) }, { snapshot }).rows,
+    ...(repoComparison && { repositoryComparison: {
+      normalization: repoComparison.normalization, total: repoComparison.repos.length,
+      rows: executeAskTool("compare_repositories", { limit: apple ? 4 : 8 }, { repoComparison }).rows,
+    } }),
     ...(apple && { verifiedBrief: `${range.label}。 ${ask(snapshot, "今どんな感じ？").answer}` +
       (Number.isFinite(snapshot.current?.cycle) ? ` タスク作成からマージまでの中央値は ${snapshot.current.cycle} 分です。` : "") }),
     coverage: { source: snapshot.source, observedAt: snapshot.updatedAt, warnings: snapshot.warnings?.length ?? 0 },

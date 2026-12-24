@@ -13,6 +13,7 @@ const chartLabels = {
   "first-pass": "初回合格率", outcomes: "完了内訳", "ci-success": "マージ後 CI と SLO",
   "economics-models": "モデル別経済性", "economics-regressions": "コホート回帰率", "evolution-pyramid": "7層逆ピラミッド",
   "evolution-recurring": "再発原因", "evolution-backtests": "検出器バックテスト", "evolution-fixes": "構造的修正の再発監査",
+  "repos-compare": "リポジトリ比較",
 };
 
 export function AskArtifacts({ artifacts, onOpenView }) {

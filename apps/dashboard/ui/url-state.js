@@ -77,6 +77,7 @@ export const sections = {
   compare: "比較",
   economics: "経済性・介入",
   evolution: "防御層と進化",
+  repos: "リポジトリ比較",
 };
 
 const redirectViews = {
