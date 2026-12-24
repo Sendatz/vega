@@ -2986,6 +2986,7 @@ export async function tryListWorkingChangedFilesFast(worktreeRoot: string): Prom
 }
 
 export async function computeModelTriggerPaths(worktreeRoot: string, baseSha: string): Promise<readonly string[]> {
+  clearSyncTurnGitCache();
   if (/^[0-9a-f]{40}$/.test(baseSha)) {
     const [headSha, inspected] = await Promise.all([
       tryResolveLooseCommit(worktreeRoot, 'HEAD'),
@@ -3020,21 +3021,32 @@ export async function computeModelTriggerPaths(worktreeRoot: string, baseSha: st
       }
     }
   }
+  return readModelTriggerPaths(worktreeRoot, baseSha, (args) => execGit(worktreeRoot, args));
+}
+
+async function isUnbornHead(worktreeRoot: string, readGit: (args: readonly string[]) => Promise<string>): Promise<boolean> {
+  const dirs = resolveLocalGitDirsSync(worktreeRoot);
+  const branchRef = await tryResolveSymbolicRef(worktreeRoot);
+  if (dirs === undefined || typeof branchRef !== 'string' || !tryCheckGitRefFormat(branchRef)) return false;
+  if (statSync(join(dirs.commonDir, branchRef), { throwIfNoEntry: false })?.isFile()) return false;
+  return (await readGit(['for-each-ref', '--format=%(refname)', '--', branchRef])) === '';
+}
+
+export async function readModelTriggerPaths(
+  worktreeRoot: string,
+  baseSha: string,
+  readGit: (args: readonly string[]) => Promise<string>,
+): Promise<readonly string[]> {
   const nameDiff = ['-c', 'diff.autoRefreshIndex=false', 'diff', '--name-only', '--no-renames', '--no-ext-diff', '-z'];
-  const [committed, staged, unstaged, untracked] = await Promise.all([
-    execGit(worktreeRoot, [...nameDiff, `${baseSha}..HEAD`, '--']).catch(() => ''),
-    execGit(worktreeRoot, [...nameDiff, '--cached', 'HEAD', '--']).catch(() => ''),
-    execGit(worktreeRoot, [...nameDiff, '--']).catch(() => ''),
-    execGit(worktreeRoot, ['ls-files', '--others', '--exclude-standard', '-z']).catch(() => ''),
-  ]);
-  return [
-    ...new Set([
-      ...committed.split('\0').filter(Boolean),
-      ...staged.split('\0').filter(Boolean),
-      ...unstaged.split('\0').filter(Boolean),
-      ...untracked.split('\0').filter(Boolean),
-    ]),
-  ].sort();
+  const headQueries = await isUnbornHead(worktreeRoot, readGit)
+    ? [[...nameDiff, '--cached', baseSha, '--']]
+    : [[...nameDiff, `${baseSha}..HEAD`, '--'], [...nameDiff, '--cached', 'HEAD', '--']];
+  const outputs = await Promise.all([
+    ...headQueries,
+    [...nameDiff, '--'],
+    ['ls-files', '--others', '--exclude-standard', '-z'],
+  ].map((args) => readGit(args)));
+  return [...new Set(outputs.flatMap((output) => output.split('\0').filter(Boolean)))].sort();
 }
 
 const trustedSystemGitDirs: ReadonlySet<string> = new Set(['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin']);
