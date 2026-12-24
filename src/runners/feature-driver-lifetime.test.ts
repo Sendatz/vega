@@ -1,26 +1,18 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import test, { after, before, describe, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { VerifyDriverSpec } from '../types.js';
 import { runFeatureDrivers } from './feature-driver.js';
 import { enterFeatureDriverGitEnv, leaveFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
-import { expireWhenReady, signal } from './feature-driver-lifetime.test.fixture.js';
+import { expireWhenReady, isAlive, readPid, signal } from './feature-driver-lifetime.test.fixture.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
 type Role = 'leader' | 'service' | 'child' | 'holder';
 
-async function readPid(dir: string, role: Role): Promise<number | undefined> {
-  try {
-    const pid = Number(await readFile(join(dir, role + '.pid'), 'utf8'));
-    assert.ok(Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid);
-    return pid;
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
-    throw error;
-  }
+function isPresent(role: Role, pid: number): boolean {
+  return role === 'leader' ? signal(pid, 0) : isAlive(pid);
 }
 
 async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, roles: readonly Role[], limit?: number) {
@@ -47,7 +39,7 @@ async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, role
       const pid = await readPid(pidDir, role);
       assert.ok(pid, `missing ${role} pid`);
       seen.add(pid);
-      const alive = signal(pid, 0);
+      const alive = isPresent(role, pid);
       if (!alive) pending.delete(role);
       assert.equal(alive, role === 'holder', `unexpected liveness of ${role} ${pid}`);
     }
@@ -58,7 +50,7 @@ async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, role
       const pid = await readPid(pidDir, role);
       if (pid === undefined || !signal(pid, 'SIGKILL')) return;
       const deadline = performance.now() + 2_000;
-      while (signal(pid, 0)) {
+      while (isPresent(role, pid)) {
         assert.ok(performance.now() < deadline, `${role} ${pid} survived cleanup`);
         await delay(10);
       }
