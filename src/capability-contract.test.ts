@@ -7,18 +7,13 @@ import { fixture, quote } from './capability-contract.test.fixture.js';
 test('a custom test mode checks its env file before spawn and supports isolation and scrubbing', async (t) => {
   const { root, repo, cache, git, run } = fixture(t);
   const marker = join(root, 'spawned');
-  const probe = join(repo, 'probe.cjs');
   const file = join(repo, 'test file.txt');
-  writeFileSync(probe, `
-    require('node:fs').writeFileSync(${JSON.stringify(marker)}, '');
-    process.stdout.write(JSON.stringify([process.argv[2], process.argv[3], process.env.FIXTURE_TOKEN ?? 'scrubbed']));
-  `);
-  const command = `"${process.execPath}" "\${packDir}/probe.cjs"`;
+  writeFileSync(join(repo, 'probe.cjs'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '');
+    process.stdout.write(JSON.stringify([process.argv[2], process.argv[3], process.env.FIXTURE_TOKEN ?? 'scrubbed']));`);
+  const node = `"${process.execPath}" "\${packDir}/probe.cjs"`;
   writeFileSync(join(repo, '.svega.json'), JSON.stringify({ tests: { 'migration-check': {
-    command: `${command} default`, isolatedCommand: `${command} isolated`,
-    scrubEnv: ['FIXTURE_TOKEN'], requireEnvFile: { path: '.env.test', equals: { MODE: 'test' } },
-    readOnlyWorktree: true,
-  } } }));
+    command: `${node} default`, isolatedCommand: `${node} isolated`,
+    scrubEnv: ['FIXTURE_TOKEN'], requireEnvFile: { path: '.env.test', equals: { MODE: 'test' } }, readOnlyWorktree: true } } }));
   writeFileSync(file, '');
   const envFile = join(repo, '.env.test');
   writeFileSync(envFile, 'MODE=production\n');
@@ -29,6 +24,7 @@ test('a custom test mode checks its env file before spawn and supports isolation
   assert.match(await run([...args, '--isolated', '--json'], 1, { env }), /does not match the required value/);
   assert.equal(existsSync(marker), false);
   assert.equal(existsSync(cache), false);
+  t.mock.timers.enable({apis:['setTimeout']});
 
   writeFileSync(envFile, 'MODE=test\n');
   git('add', '.');

@@ -7,6 +7,7 @@ import { runGenericTest } from './generic.js';
 import { mapBounded } from './test-evidence.test.fixture.js';
 
 async function fixture(t: test.TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const root = resolveCacheRoot();
   await ensureDir(root);
   const dir = mkdtempSync(join(root, 'svega-generic-entry-'));
@@ -15,15 +16,15 @@ async function fixture(t: test.TestContext) {
   mkdirSync(join(worktreeRoot, 'checks'), { recursive: true });
   writeFileSync(join(worktreeRoot, 'checks', 'load'), '');
   writeFileSync(join(worktreeRoot, 'checks', 'real.cjs'), "require('node:test')('/health', () => {})");
-  return { worktreeRoot, cacheRoot: join(dir, 'cache') };
+  return { worktreeRoot, cacheRoot: join(dir, 'cache'), mode: 'unit', trustStatus: 'trusted' } as const;
 }
 const node = JSON.stringify(process.execPath);
 test('generic tests never count an empty extensionless Node entry as execution', async (t) => {
-  const { worktreeRoot, cacheRoot } = await fixture(t);
+  const options = await fixture(t);
   await Promise.all(['tap', 'spec'].map(async (reporter) => {
     const run = async (args: string, file?: string) => {
       const r = await runGenericTest({
-        worktreeRoot, cacheRoot, mode: 'unit', trustStatus: 'trusted',
+        ...options,
         spec: { command: `${node} --test --test-reporter=${reporter} ${args}` },
         ...(file === undefined ? {} : { file }),
       });
@@ -38,7 +39,8 @@ test('generic tests never count an empty extensionless Node entry as execution',
 });
 
 test('keeps the whitespace in a Node entry name before resolving it', async (t) => {
-  const { worktreeRoot, cacheRoot } = await fixture(t);
+  const options = await fixture(t);
+  const { worktreeRoot } = options;
   const entries = ['smoke ', ' lead', ' both ', 'two  spaces', 'tab\there', 'end\t', '\tstart', 'a#b '];
   for (const entry of entries) writeFileSync(join(worktreeRoot, entry), '');
   writeFileSync(join(worktreeRoot, 'skip.cjs'), "require('node:test').skip(' later ')");
@@ -48,7 +50,7 @@ test('keeps the whitespace in a Node entry name before resolving it', async (t) 
     const run = async (...args: readonly string[]) => {
       const q = args.map((a) => `'${a}'`).join(' ');
       const r = await runGenericTest({
-        worktreeRoot, cacheRoot, mode: 'unit', trustStatus: 'trusted',
+        ...options,
         spec: { command: `${node} --test --test-reporter=${rep} ${q}` },
       });
       assert.equal(r.exitCode, 0, r.stderr);
