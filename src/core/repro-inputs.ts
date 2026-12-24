@@ -17,6 +17,8 @@ export interface ReproInputPlan extends ReproTarget {
 }
 
 const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_PATH_LENGTH = 1024;
+const MAX_COMPONENT_LENGTH = 255;
 const MANIFEST_KEYS = [
   'version', 'baseSha', 'headSha', 'command', 'isolated', 'implementation', 'helper', 'regression', 'acceptance',
 ];
@@ -60,8 +62,12 @@ function readCommand(value: unknown): readonly string[] | undefined {
   return items.every(isArgument) && items[0] !== undefined && items[0] !== '' ? items : undefined;
 }
 
+function isSafeComponent(part: string): boolean {
+  return part.length <= MAX_COMPONENT_LENGTH && PATH_COMPONENT.test(part) && !WINDOWS_DEVICE.test(part);
+}
+
 function isSafePath(path: string): boolean {
-  return path.endsWith('.mjs') && path.split('/').every((part) => PATH_COMPONENT.test(part) && !WINDOWS_DEVICE.test(part));
+  return path.length <= MAX_PATH_LENGTH && path.endsWith('.mjs') && path.split('/').every(isSafeComponent);
 }
 
 function readFields(path: unknown, sha256: unknown): ReproInputPlan['helper'] | undefined {
@@ -82,19 +88,18 @@ function readTest(value: unknown): ReproInputPlan['regression'] | undefined {
   return name !== '' && name === name.trim() && !LINE_OR_CONTROL.test(name) ? { ...file, name } : undefined;
 }
 
-function isAmbiguous(paths: readonly string[]): boolean {
-  const seen = new Map<string, { readonly spelling: string; readonly isFile: boolean }>();
-  for (const path of paths) {
-    const parts = path.split('/');
-    for (let depth = 1; depth <= parts.length; depth += 1) {
-      const spelling = parts.slice(0, depth).join('/');
-      const isFile = depth === parts.length;
-      const earlier = seen.get(spelling.toLowerCase());
-      if (earlier && (isFile || earlier.isFile || earlier.spelling !== spelling)) return true;
-      seen.set(spelling.toLowerCase(), { spelling, isFile });
-    }
+function collides(left: readonly string[], right: readonly string[]): boolean {
+  for (const [depth, part] of left.entries()) {
+    const other = right[depth];
+    if (other === undefined || part.toLowerCase() !== other.toLowerCase()) return false;
+    if (part !== other || depth === left.length - 1 || depth === right.length - 1) return true;
   }
   return false;
+}
+
+function isAmbiguous(paths: readonly string[]): boolean {
+  const split = paths.map((path) => path.split('/'));
+  return split.some((left, index) => split.slice(index + 1).some((right) => collides(left, right)));
 }
 
 export function planReproInputs(

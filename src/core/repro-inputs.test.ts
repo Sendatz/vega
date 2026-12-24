@@ -121,6 +121,40 @@ test('holds on paths outside the portable .mjs subset', () => {
   expectAll('file-invalid', unsafe.map((path) => ({ helper: { ...helper, path } })));
 });
 
+test('bounds each path and component, both limits inclusive', () => {
+  const deep = `${'d'.repeat(255)}/`.repeat(3);
+  const accepted = [
+    `${deep}e/${'f'.repeat(250)}.mjs`,
+    `${'f'.repeat(251)}.mjs`,
+    `${'d'.repeat(255)}/h.mjs`,
+  ];
+  for (const path of accepted) assert.equal(outcome(encode({ helper: { ...helper, path } })), 'ready', path);
+  const overlong = [
+    `${deep}e/${'f'.repeat(251)}.mjs`,
+    `${'f'.repeat(252)}.mjs`,
+    `${'d'.repeat(256)}/h.mjs`,
+    `${'A/'.repeat(2048)}x.mjs`,
+  ];
+  expectAll('file-invalid', overlong.map((path) => ({ helper: { ...helper, path } })));
+});
+
+test('accepts shared ancestors and holds on collisions below them', () => {
+  const shared = `${'Dir/'.repeat(200)}`;
+  const nested = {
+    implementation: { ...implementation, path: `${shared}calc.mjs` },
+    helper: { ...helper, path: `${shared}helper.mjs` },
+    regression: { ...regression, path: `${shared}spec/calc.test.mjs` },
+    acceptance: { ...acceptance, path: `${shared}spec/signed.test.mjs` },
+  };
+  assert.equal(outcome(encode(nested)), 'ready');
+  const colliding = [
+    `${shared}calc.mjs`, `${shared}CALC.mjs`, `${shared}calc.mjs/helper.mjs`,
+    `${shared}Spec/helper.mjs`, `d${shared.slice(1)}helper.mjs`,
+  ];
+  expectAll('paths-ambiguous', colliding.map((path) => ({ ...nested, helper: { ...helper, path } })));
+  expectAll('paths-ambiguous', [{ implementation: { ...implementation, path: `${helper.path}/calc.mjs` } }]);
+});
+
 test('holds on ambiguous paths or test names', () => {
   const colliding = [
     'calc.mjs', 'CALC.mjs', 'calc.mjs/helper.mjs', 'spec/Calc.test.mjs', 'Spec/helper.mjs',
