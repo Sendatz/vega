@@ -123,6 +123,7 @@ export async function reviewedTask(
     tryResolveLooseHeadSync(worktree) ?? git(worktree, 'rev-parse', 'HEAD'),
     tryResolveLooseHeadSync(repo) ?? git(repo, 'rev-parse', 'main'),
   );
+  writeFileSync(join(bin, 'gh-queue-absence'), '');
 
   const ghCalls = () => existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [];
   env.SVEGA_PR_HEAD_SHA = tryResolveLooseHeadSync(worktree) ?? git(worktree, 'rev-parse', 'HEAD');

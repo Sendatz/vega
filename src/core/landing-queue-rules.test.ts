@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { executeReviewedLanding, executeSafeLanding, type LandingExecutor, type SafeLandingInput } from './landing.js';
 import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
-import { requiredCiFixture } from './required-ci.test.fixture.js';
+import { repositoryQueueFixture, requiredCiFixture } from './required-ci.test.fixture.js';
 
 const HEAD = 'a'.repeat(40);
 const TRUNK = 'b'.repeat(40);
@@ -35,6 +35,8 @@ function fakeGitHub(mergeQueue: boolean, initial: Remote) {
       }];
     }
     if (args.some((arg) => arg.includes('mergeQueueEntry'))) return ['entry', {}];
+    const absence = repositoryQueueFixture(args, { repo: 'owner/repo', branch: 'main', trunk: TRUNK });
+    if (absence !== undefined) return ['queue', absence];
     const policy = requiredCiFixture(args, { repo: 'owner/repo', branch: 'main', trunk: TRUNK, head: HEAD });
     assert.notEqual(policy, undefined, `unexpected gh ${args.join(' ')}`);
     if (args[1]?.includes('/rules/')) return ['rules', remote.rules];
@@ -93,7 +95,8 @@ for (const [name, mergeQueue, before, during] of accepted) {
     const { result, events, writes } = await landReviewed(mergeQueue, { rules: before }, { rules: during });
     assert.equal(result.status, mergeQueue ? 'pending-auto-merge' : 'merged', result.reason);
     assert.deepEqual(writes, [['pr', 'merge', '42', '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', HEAD]]);
-    assert.deepEqual(events, [...PREFLIGHT, ...REREAD, 'local', 'merge', 'pr', ...(mergeQueue ? ['entry'] : [])]);
+    const reread = mergeQueue ? REREAD : REREAD.toSpliced(-1, 0, 'queue');
+    assert.deepEqual(events, [...PREFLIGHT, ...reread, 'local', 'merge', 'pr', ...(mergeQueue ? ['entry'] : [])]);
   });
 }
 

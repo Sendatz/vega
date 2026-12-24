@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { executeReviewedLanding, executeSafeLanding, type LandingExecutor, type SafeLandingInput } from './landing.js';
 import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
-import { requiredCiFixture } from './required-ci.test.fixture.js';
+import { repositoryQueueFixture, requiredCiFixture } from './required-ci.test.fixture.js';
 
 const HEAD = 'a'.repeat(40);
 const TRUNK = 'b'.repeat(40);
@@ -29,6 +29,10 @@ function fakeGitHub(mergeQueue: boolean, initial: unknown) {
     }
     if (args[1] === 'repos/owner/repo/git/ref/heads/main') return ['ref', { object: { sha: TRUNK } }];
     if (args.some((arg) => arg.includes('mergeQueueEntry'))) return ['entry', {}];
+    const absence = repositoryQueueFixture(args, {
+      repo: 'owner/repo', branch: 'main', trunk: TRUNK, ...(initial === LINKED ? { host: 'github.com' } : {}),
+    });
+    if (absence !== undefined) return ['queue', absence];
     const policy = requiredCiFixture(args, { repo: 'owner/repo', branch: 'main', trunk: TRUNK, head: HEAD, conclusion });
     assert.notEqual(policy, undefined, `unexpected gh ${args.join(' ')}`);
     if (args[1]?.includes('/rules/')) return ['rules', [[{ type: 'deletion' }]]];
@@ -113,7 +117,8 @@ for (const mergeQueue of [false, true]) {
       const { result, writes, afterConfirm } = await landReviewed(mergeQueue, before, during);
       assert.equal(result.status, mergeQueue ? 'pending-auto-merge' : 'merged', result.reason);
       assert.equal(writes.length, 1);
-      assert.deepEqual(afterConfirm.slice(0, afterConfirm.indexOf('merge')), ['branch', 'rules', 'ci', 'repo', 'pr', 'local']);
+      assert.deepEqual(afterConfirm.slice(0, afterConfirm.indexOf('merge')),
+        ['branch', 'rules', 'ci', 'repo', ...(mergeQueue ? [] : ['queue']), 'pr', 'local']);
     });
   }
 
