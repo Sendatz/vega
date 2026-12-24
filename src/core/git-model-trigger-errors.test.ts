@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -110,6 +110,27 @@ test('computeModelTriggerPaths keeps the in-process result and rejects an unread
     writeFileSync(join(root, 'tracked.ts'), 'two\n');
     writeFileSync(join(root, 'added.ts'), 'new\n');
     assert.deepEqual(await computeModelTriggerPaths(root, head), ['added.ts', 'tracked.ts']);
+    rmSync(join(root, '.git'), { recursive: true });
+    writeFileSync(join(root, '.git'), 'not a gitfile\n');
+    await assert.rejects(computeModelTriggerPaths(root, head), { code: 128, stderr: /invalid gitfile format/ });
+  });
+});
+
+test('computeModelTriggerPaths does not reuse repository state cached before .git was replaced', async (t) => {
+  const outer = realpathSync(mkdtempSync(join(tmpdir(), 'svega-model-trigger-')));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  const root = join(outer, 'repo');
+  const index = join(outer, 'index');
+  mkdirSync(root);
+  const head = withAmbientEnv(gitEnv, () => {
+    assert.notEqual(tryExecGitSyncInProcess(root, ['init', '-q', '-b', 'main']), undefined);
+    writeFileSync(join(root, 'tracked.ts'), 'one\n');
+    return tryCommitAllLooseSync(root, { message: 'fixture' });
+  });
+  assert.ok(head !== undefined);
+  copyFileSync(join(root, '.git', 'index'), index);
+  await withAmbientEnv({ ...gitEnv, GIT_INDEX_FILE: index }, async () => {
+    assert.deepEqual(await computeModelTriggerPaths(root, head), []);
     rmSync(join(root, '.git'), { recursive: true });
     writeFileSync(join(root, '.git'), 'not a gitfile\n');
     await assert.rejects(computeModelTriggerPaths(root, head), { code: 128, stderr: /invalid gitfile format/ });

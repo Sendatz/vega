@@ -2986,6 +2986,7 @@ export async function tryListWorkingChangedFilesFast(worktreeRoot: string): Prom
 }
 
 export async function computeModelTriggerPaths(worktreeRoot: string, baseSha: string): Promise<readonly string[]> {
+  clearSyncTurnGitCache();
   if (/^[0-9a-f]{40}$/.test(baseSha)) {
     const [headSha, inspected] = await Promise.all([
       tryResolveLooseCommit(worktreeRoot, 'HEAD'),
