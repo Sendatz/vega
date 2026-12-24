@@ -3,6 +3,7 @@ import { CardLayoutEditor, CardTitle, useCardLayout } from "../components/CardLa
 import { ExecutionTiming } from "./ExecutionTiming.jsx";
 import { EconomicsSection } from "./EconomicsSection.jsx";
 import { EvolutionSection } from "./EvolutionSection.jsx";
+import { ReposCompareSection } from "./ReposCompareSection.jsx";
 import { automaticStep } from "./timing-period.js";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
@@ -311,6 +312,7 @@ const cardGroups = {
   evolution: { title: sections.evolution, cards: {
     pyramid: "逆ピラミッド防御層帰属", recurring: "再発修正と推奨防御層", backtests: "検出器バックテストと誤検知", fixes: "構造的修正の定着",
   } },
+  repos: { title: sections.repos, cards: { table: "リポジトリ別の比較" } },
 };
 
 export default function Analytics({ overview }) {
@@ -319,7 +321,7 @@ export default function Analytics({ overview }) {
   const [open, setOpen] = useState(() => {
     const saved = getObjectPref("analyticsSections");
     return Object.fromEntries(Object.keys(sections).map((key) =>
-      [key, isBoolean(saved[key]) ? saved[key] : key !== "compare"]));
+      [key, isBoolean(saved[key]) ? saved[key] : !["compare", "repos"].includes(key)]));
   });
   const focus = app.params.get("section");
   const focusedSection = focus === "timing" ? "ci" : focus;
@@ -515,6 +517,9 @@ export default function Analytics({ overview }) {
         </Section>
         <Section id="evolution" title={sections.evolution} open={open.evolution} onToggle={() => toggle("evolution")}>
           <EvolutionSection evolution={evolution} layout={layout} />
+        </Section>
+        <Section id="repos" title={sections.repos} open={open.repos} onToggle={() => toggle("repos")}>
+          <ReposCompareSection base={base} layout={layout} />
         </Section>
       </div>
     </ChartSyncProvider>

@@ -1,6 +1,6 @@
 import { createConversations, isConversationRoute, serveConversations } from "./conversations.mjs";
 import { conversationBodyLimit } from "./conversation.mjs";
-import { chatContext, chatEnrichment, chatMetrics, chatRange, chatTaskIds, validChat, withCitations } from "./chat.mjs";
+import { chatContext, chatEnrichment, chatMetrics, chatRange, chatTaskIds, comparesRepos, validChat, withCitations } from "./chat.mjs";
 import { taskAskContext, validTaskAsk } from "./task-ask.mjs";
 import { createAI, routeForOperation, validReviewTranslation } from "./ai.mjs";
 import { statusSeries } from "./status.mjs";
@@ -26,12 +26,12 @@ import { selectEvidence } from "./explore.mjs";
 import { enrichRows, flowItems, seriesSources } from "./series-v2.mjs";
 import { indexEvidence, overview, ask } from "./metrics.mjs";
 import { serveRepoIndex, serveV2, serveV2Write, isV2Write } from "./api-v2.mjs";
-import { createRepoRegistry, repoPaths } from "./multi-repo.mjs";
+import { compareRepos, createRepoRegistry, repoPaths } from "./multi-repo.mjs";
 import { createOrcaReader } from "./factory.mjs";
 import { parseGitHistory } from "./evolution-v2.mjs";
 import { evidenceStamp, liveEvents } from "./live-events.mjs";
 import { fileStamp, readJsonFile } from "./json-store.mjs";
-import { createRepoSettings } from "./repo-settings.mjs";
+import { createRepoSettings, DEFAULT_REPO_SETTINGS } from "./repo-settings.mjs";
 import { createAnnotations } from "./annotations.mjs";
 import { createProposals } from "./proposals.mjs";
 import { validateAskArtifacts } from "./ask-tools.mjs";
@@ -879,7 +879,11 @@ export function dashboard(source, { allowedOrigins, prometheus = false } = {}) {
               const result = chatMetrics(snapshot, range, input);
               return await sendAsk(req, res, async () => result.answer, null, reference(result), json, fail, true);
             }
-            const result = chatContext(snapshot, range, input);
+            const repoComparison = comparesRepos(input) ? await compareRepos(registry.entries, {
+              from: range.from, to: range.to, staleMinutes: DEFAULT_REPO_SETTINGS.staleMinutes,
+              sloWindowDays: DEFAULT_REPO_SETTINGS.slo.windowDays, sloTarget: DEFAULT_REPO_SETTINGS.slo.ciTarget,
+            }, Date.now()) : undefined;
+            const result = chatContext(snapshot, range, input, { repoComparison });
             return await sendAsk(req, res, model, result.request, reference(result), json, fail, true);
           }
           const q = url.searchParams.get("q")?.trim() ?? "";

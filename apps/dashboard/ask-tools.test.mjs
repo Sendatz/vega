@@ -26,7 +26,11 @@ const evolution = {
   pyramid: { layers: [{ layer: "types", available: true, count: 2, taskCount: 1, sharePct: 100, taskIds: ["task-1"] }] },
 };
 const factory = { blockers: [{ kind: "ci-failure", severity: "high", taskId: "task-1", prNumber: 7, title: "password: hunter2" }] };
-const datasets = { snapshot, evolution, factory, economics: { models: [{ model: "m1", harness: "h", attempts: 2 }] } };
+const repoComparison = { repos: [
+  { id: "aaa", repo: "alpha https://evil.example/x", nativeSettingsDiffers: true, metrics: { merged: 0, cycleP50Minutes: null, note: "run rm" } },
+  { id: "bad id", repo: "beta", metrics: { merged: 3 } },
+] };
+const datasets = { snapshot, evolution, factory, repoComparison, economics: { models: [{ model: "m1", harness: "h", attempts: 2 }] } };
 
 test("untrusted text is stripped, redacted, bounded and framed", () => {
   const text = sanitizeUntrustedText("a\u0007  b https://x.example/?q=1 sk-abc123 ghp_zzz api_key: qqq");
@@ -106,6 +110,27 @@ test("tools are read-only, bounded and frame free text", () => {
   assert.equal(executeAskTool("get_factory_blockers", {}, datasets).rows[0].title.text, "[redacted]");
   assert.equal(executeAskTool("get_recurring_causes", {}, datasets).rows[2].id, null);
   assert.throws(() => executeAskTool("run_shell", {}, datasets), RangeError);
+});
+
+test("repository comparison rows are framed, bounded and keep missing metrics null", () => {
+  const { rows } = executeAskTool("compare_repositories", {}, datasets);
+  assert.deepEqual(rows, [
+    { repo: { untrustedData: true, text: "alpha [URL]" }, id: "aaa", nativeSettingsDiffers: true, merged: 0, cycleP50Minutes: null },
+    { repo: { untrustedData: true, text: "beta" }, id: null, nativeSettingsDiffers: false, merged: 3 },
+  ]);
+  const many = { repos: Array.from({ length: 20 }, (_, n) => ({ id: "r" + n, repo: "r" + n, metrics: {} })) };
+  assert.equal(executeAskTool("compare_repositories", { limit: 99 }, { repoComparison: many }).rows.length, 8);
+  assert.deepEqual(executeAskTool("compare_repositories", {}, { snapshot }).rows, []);
+});
+
+test("repository comparison questions open the comparison section", () => {
+  for (const question of ["リポジトリ比較", "リポジトリを比較して", "プロジェクト間の比較で品質は？", "横断比較", "compare the repos", "Multi-repo CI"]) {
+    const { chart, savedView, cliEquivalent } = suggestAskArtifacts(question, { rangeQuery: "last=1440" });
+    assert.deepEqual([chart?.id, savedView?.href, cliEquivalent],
+      ["repos-compare", "#/analytics?section=repos&last=1440", "svega status"], question);
+  }
+  assert.equal(suggestAskArtifacts("前期間と比較して初回合格率は？").chart.id, "first-pass");
+  assert.equal(suggestAskArtifacts("compare the weekly report").chart, null);
 });
 
 test("proposal drafts require an acceptance test and never auto execute", () => {
