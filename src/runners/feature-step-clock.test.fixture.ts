@@ -20,6 +20,7 @@ export const HELD_PIPES = `
 `;
 
 export function virtualClock(t: TestContext) {
+  const before = handles();
   let now = 0;
   t.mock.method(performance, 'now', () => now);
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -38,24 +39,23 @@ export function virtualClock(t: TestContext) {
     if (token !== undefined) pending.delete(token);
     cancel(token);
   });
-  t.after(() => { assert.equal(pending.size, 0, 'step timers left unreleased'); });
   return {
     pass: (ms: number): void => { now += ms; },
     advance: (ms: number): void => {
       now += ms;
       t.mock.timers.tick(ms);
     },
+    settled: async (): Promise<void> => {
+      await setImmediate();
+      await setImmediate();
+      assert.deepEqual(handles(), before);
+      assert.equal(pending.size, 0, 'step timers left unreleased');
+    },
   };
 }
 
-export function handles(): string[] {
+function handles(): string[] {
   return process.getActiveResourcesInfo().filter((name) => /Process|Pipe|Timeout/.test(name)).sort();
-}
-
-export async function settled(before: string[]): Promise<void> {
-  await setImmediate();
-  await setImmediate();
-  assert.deepEqual(handles(), before);
 }
 
 function firstLine(child: ChildProcess, stdout: Readable): Promise<string> {
