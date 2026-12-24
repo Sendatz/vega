@@ -191,7 +191,7 @@ test('only the first acquire checks a filesystem type, and only for the boot ID'
   }
 });
 
-test('acquire records local storage and hides a masked boot ID', async (context) => {
+test('acquire records a verified boot ID and hides a masked one', async (context) => {
   for (const [host, claim] of [[on(EXT4), `${DOMAIN} 700`], [on(EXT4, TMPFS), 'v1 - pid:[1] time:[1] 700']] as const) {
     const held = await acquireLock(lockDirectory(context), 'job', { owners: synthetic(host) });
     assert.equal(readFileSync(join(held.path, held.ownerFile), 'utf8'), claim);
@@ -206,27 +206,35 @@ test('acquire never reads /proc on other platforms', async (context) => {
   await releaseLock(held);
 });
 
-for (const phase of ['liveness probe', 'start time read', 'storage check'] as const) {
+const PHASES = ['boot ID filesystem probe', 'liveness probe', 'start time read'] as const;
+for (const phase of PHASES) {
   test(`a new owner that replaces the lock during the ${phase} keeps it`, async (context) => {
     const locks = lockDirectory(context);
     const path = plant(locks, CLAIM);
+    const reached: string[] = [];
     let replaced = false;
-    const replace = (): void => {
+    const reach = (current: typeof phase): void => {
       if (replaced) return;
+      reached.push(current);
+      if (current !== phase) return;
       replaced = true;
       rmSync(path, { recursive: true });
       plant(locks, CLAIM, NEXT_OWNER_FILE);
     };
     const owners = synthetic({
       alive(pid) {
-        if (phase === 'liveness probe') replace();
+        reach('liveness probe');
         return pid !== OWNER || phase !== 'liveness probe';
       },
-      onRead(file) { if (file === `/proc/${OWNER}/stat`) replace(); },
-      fsType(file) { if (phase === 'storage check') replace(); return on(NFS).fsType(file); },
+      onRead(file) { if (file === `/proc/${OWNER}/stat`) reach('start time read'); },
+      fsType(file) {
+        if (file === '/proc/sys/kernel/random/boot_id') reach('boot ID filesystem probe');
+        return on(NFS).fsType(file);
+      },
     });
     await assert.rejects(acquireLock(locks, 'job', { owners }), { message: `Lock job is held by PID ${OWNER + 1}` });
     assert.equal(replaced, true);
+    assert.deepEqual(reached, PHASES.slice(0, PHASES.indexOf(phase) + 1));
     assert.deepEqual(readdirSync(path), [NEXT_OWNER_FILE]);
   });
 }
