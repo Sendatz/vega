@@ -7,7 +7,7 @@ import {
   type ReplayDetector, type ReplayExample,
 } from './correction-evidence.js';
 import { discoverRepoConventions } from './extensions.js';
-import { execGit, tryDiffTreeSingleCommitFiles, tryListWorktreeFilesFast, tryReadLinearLooseHistory, tryResolveLooseCommit } from './git.js';
+import { execGit, type ExecGitOptions, tryDiffTreeSingleCommitFiles, tryListWorktreeFilesFast, tryReadLinearLooseHistory, tryResolveLooseCommit } from './git.js';
 import { evaluateBashCommand, evaluateWritePath } from './guard-engine.js';
 import { resolveOutcomeDir } from './outcome-trail.js';
 import { assertPolicyPackCapabilities, matchesProtectedPath, validatePolicyPack } from './policy-pack.js';
@@ -297,15 +297,10 @@ function detectorsFor(rules: readonly MistakeRule[]): ReplayDetector[] {
   });
 }
 
-async function trackedFiles(worktreeRoot: string): Promise<readonly string[]> {
+async function trackedFiles(worktreeRoot: string, git?: ExecGitOptions): Promise<readonly string[]> {
   const fast = await tryListWorktreeFilesFast(worktreeRoot, 'tracked');
   if (fast !== undefined) return fast;
-  try {
-    return (await execGit(worktreeRoot, ['ls-files', '-z'])).split('\0').filter(Boolean);
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && typeof error.code === 'number') return [];
-    throw error;
-  }
+  return (await execGit(worktreeRoot, ['ls-files', '-z'], git)).split('\0').filter(Boolean);
 }
 
 function replayCoverage(
@@ -321,9 +316,9 @@ function replayCoverage(
 }
 
 async function buildCauses(
-  worktreeRoot: string, evidence: readonly CorrectionEvidence[], minOccurrences: number,
+  worktreeRoot: string, evidence: readonly CorrectionEvidence[], minOccurrences: number, git?: ExecGitOptions,
 ): Promise<readonly RecurringCause[]> {
-  const tracked = await trackedFiles(worktreeRoot);
+  const tracked = await trackedFiles(worktreeRoot, git);
   const corrected = new Set(evidence.flatMap(({ files }) => files));
   const structured = groupByInvariant(evidence, minOccurrences).map((cause) => {
     const entries = evidence.filter(({ invariant }) => invariant === cause.invariant);
@@ -530,14 +525,16 @@ export async function auditRedundantProse({
 }
 
 export async function buildEvolveReport({
-  policy, now = new Date(), ...options
-}: MineOptions & { readonly policy: ResolvedPolicySet; readonly now?: Date }): Promise<EvolveReport> {
+  policy, now = new Date(), git, ...options
+}: MineOptions & {
+  readonly policy: ResolvedPolicySet; readonly now?: Date; readonly git?: ExecGitOptions;
+}): Promise<EvolveReport> {
   const repoRoot = options.worktreeRoot;
   const generatedAt = now.toISOString();
   const [{ evidence, minOccurrences, ...scan }, proseAudit] = await Promise.all([
     scanMistakes(options), auditRedundantProse({ worktreeRoot: repoRoot, policy }),
   ]);
-  const causes = await buildCauses(repoRoot, evidence, minOccurrences);
+  const causes = await buildCauses(repoRoot, evidence, minOccurrences, git);
   return { repoRoot, ...scan, causes, proseAudit, generatedAt };
 }
 
