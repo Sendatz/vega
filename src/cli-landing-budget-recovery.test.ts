@@ -20,8 +20,13 @@ const missing: RecoveryInput = {
   prNumber: 42, reviewRef: '42', target: TASK, cwd: CWD, patch: { baseSha: BASE, headSha: HEAD }, trunkSha: TRUNK,
 };
 
-function request(flags: readonly string[] = [], trunk?: string, commits: Readonly<Record<string, string>> = {}) {
-  return { flag: (name: string) => flags.includes(name), value: (name: string) => name === 'trunk' ? trunk : commits[name] };
+function request(
+  flags: readonly string[] = [], trunk?: string, commits: Readonly<Record<string, string>> = {}, homeOverride?: string,
+) {
+  return {
+    flag: (name: string) => flags.includes(name), value: (name: string) => name === 'trunk' ? trunk : commits[name],
+    ...(homeOverride === undefined ? {} : { homeOverride }),
+  };
 }
 
 function verifyArgs(trunk: string): readonly string[] {
@@ -105,6 +110,35 @@ test('an unsafe trunk is replaced by its commit and the text never shows the wor
     assert.deepEqual(recovery.budgetRecovery, { cwd: CWD, verify: verifyArgs(TRUNK), check: [...TASK, '--trunk', TRUNK] });
     assert.equal(recovery.next.includes(CWD), false);
     assert.doesNotMatch(recovery.next, /[$;\n]|--merge|fresh|record-review/u);
+  }
+});
+
+const HOME = '/tmp/other home/it\'s $(id); --merge "x"';
+const HOME_ADVICE = ', adding --home with this run\'s absolute home directory to both commands';
+
+test('an explicit home is replayed by both recovery commands and stays out of the text', () => {
+  for (const target of [PR, TASK]) {
+    const verify = verifyArgs('main');
+    const check = [...target, '--merge-commit', '--trunk', 'main'];
+    assert.deepEqual(landingBudgetRecovery(request(['merge-commit'], 'main', {}, HOME), { ...missing, target }), {
+      budgetRecovery: { cwd: CWD, verify: [...verify, '--home', HOME], check: [...check, '--home', HOME] },
+      next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}${HOME_ADVICE}`,
+    });
+  }
+});
+
+test('a late budget refusal replays the explicit home in both recovery commands', async () => {
+  const budgetCurrent: LocalStateCheck = async () => false;
+  const result = await landAfterCi(budgetCurrent);
+  for (const target of [PR, TASK]) {
+    const recovery = landingBudgetRecovery(request([], undefined, {}, HOME), {
+      ...missing, budget: { kind: 'valid', budgetCurrent }, result, target,
+    });
+    assert.deepEqual(recovery?.budgetRecovery, {
+      cwd: CWD, verify: [...verifyArgs(TRUNK), '--home', HOME], check: [...target, '--home', HOME],
+    });
+    assert.equal(recovery?.next,
+      `From the reviewed worktree, run svega ${verifyArgs(TRUNK).join(' ')}, then run svega ${target.join(' ')}${HOME_ADVICE}`);
   }
 });
 
