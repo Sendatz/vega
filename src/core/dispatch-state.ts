@@ -243,6 +243,16 @@ function replaceRequest(state: DispatchState, next: DispatchRequest): DispatchSt
   return freezeState({ ...state, requests: state.requests.map((request) => request.requestId === next.requestId ? next : request) });
 }
 
+function requireFullCheckSlot(state: DispatchState, requestId: string): void {
+  const checks = state.requests.filter((request) => request.stage === 'full-check');
+  const holder = checks.find((request) => request.status === 'issued' || request.status === 'unknown' || request.status === 'confirmed')
+    ?? checks.find((request) => request.status === 'reserved');
+  if (holder === undefined || holder.requestId === requestId) return;
+  const remedy = holder.status === 'reserved' ? 'finish it, or expire it once its deadline passes,'
+    : holder.status === 'confirmed' ? 'complete it' : 'confirm and complete it';
+  throw new Error(`Full-check slot is held by ${holder.taskId} (${holder.status}); ${remedy} before retrying`);
+}
+
 function advanceReserve(state: DispatchState, action: Extract<DispatchAction, { kind: 'reserve' }>): DispatchState {
   const existing = state.requests.find((request) => request.requestId === action.requestId);
   if (existing !== undefined) {
@@ -255,6 +265,7 @@ function advanceReserve(state: DispatchState, action: Extract<DispatchAction, { 
     && (request.status === 'reserved' || request.status === 'issued' || request.status === 'unknown' || request.status === 'confirmed')
     || request.taskId === action.taskId && request.status === 'completed'
       && request.stage === action.stage && request.observedHead === action.observedHead)) fail();
+  if (action.stage === 'full-check') requireFullCheckSlot(state, action.requestId);
   const next: DispatchRequest = {
     requestId: action.requestId,
     taskId: action.taskId,
@@ -270,6 +281,7 @@ function advanceRequest(state: DispatchState, action: Exclude<DispatchAction, { 
   const current = findRequest(state, action.requestId);
   if (action.kind === 'issue') {
     if (current.status !== 'reserved' || action.now >= current.expiresAt) fail();
+    if (current.stage === 'full-check') requireFullCheckSlot(state, current.requestId);
     return replaceRequest(state, { ...current, status: 'issued' });
   }
   if (action.kind === 'expire') {
