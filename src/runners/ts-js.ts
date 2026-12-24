@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { Script } from 'node:vm';
 import type ts from 'typescript';
 import { ensureDir, readJsonIfExists, resolveCacheRoot, writeJsonAtomic } from '../core/cache.js';
-import { parseDepcruiseJson, parseTscOutput } from '../core/finding-parsers.js';
+import { parseFindings, parseTscOutput } from '../core/finding-parsers.js';
 import { execGit, tryListWorktreeFilesFast } from '../core/git.js';
 import { ambientEnv } from '../core/signing-env.js';
 import { dependencyCruiserConfigs, detectPackageManager, isInferredWorkspaceRoots } from '../core/stack-detector.js';
@@ -411,11 +411,15 @@ export async function runTsJsDepcruise(options: TsJsCheckOptions): Promise<RawCh
       ...(targets.length === 0 ? ['.'] : targets.map((target) => findingPath(root, target) || '.'))];
     command = displayCommand(process.execPath, args);
     const output = await executeFile(process.execPath, args, root, undefined, false, undefined, options.executor);
-    findings = parseDepcruiseJson(output.stdout, root);
+    const parsed = parseFindings('depcruise-json', {
+      stdout: output.stdout, stderr: '', exitCode: output.exitCode, command: 'dependency-cruiser', tool: 'depcruise', worktreeRoot: root,
+    });
+    findings = [...parsed.findings];
     error = output.error;
     if (error === undefined && findings.length === 0 && (output.exitCode !== 0 || !hasDepcruiseReport(output.stdout))) {
       error = `dependency-cruiser did not produce a usable report (exit ${output.exitCode}). ${output.stderr.trim()}`.trim();
     }
+    error ??= parsed.error;
   } catch (cause) {
     error = messageOf(cause);
   }
