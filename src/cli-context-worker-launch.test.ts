@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs, { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { basename, delimiter, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runCli } from './cli-main.js';
 import { fixture, isolatedCliEnv } from './cli-pure.test.fixture.js';
@@ -9,12 +9,13 @@ import { withAmbientEnv } from './core/signing-env.js';
 
 function hideHostOrca(t: TestContext, shim: string): void {
   const { accessSync, statSync } = fs;
+  const hidden = (path: string) => /^orca(\.[^.]+)?$/i.test(basename(path)) && path !== shim;
   t.mock.method(fs, 'accessSync', (path: string, mode?: number) => {
-    if (basename(path) === 'orca' && path !== shim) throw new Error('hidden');
+    if (hidden(path)) throw new Error('hidden');
     accessSync(path, mode);
   });
   t.mock.method(fs, 'statSync', (path: string, options?: fs.StatSyncOptions) =>
-    basename(path) === 'Orca.app' ? undefined : statSync(path, options));
+    hidden(path) ? undefined : statSync(path, options));
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 }
@@ -24,7 +25,7 @@ function setup(t: TestContext) {
   const shim = join(root, 'bin', 'orca');
   hideHostOrca(t, shim);
   const run = async (argv: readonly string[], extra: NodeJS.ProcessEnv = {}) => {
-    const env = { ...isolatedCliEnv, PATH: `${join(root, 'bin')}${delimiter}${isolatedCliEnv.PATH}`, ...extra };
+    const env = { ...isolatedCliEnv, ...extra };
     let stdout = '';
     let stderr = '';
     const code = await withAmbientEnv(env, () => runCli([...argv, '--cwd', cwd, '--home', home], {
@@ -41,6 +42,7 @@ function setup(t: TestContext) {
     mkdirSync(join(root, 'bin'));
     writeFileSync(shim, '');
     chmodSync(shim, 0o755);
+    return { ORCA_CLI_COMMAND: shim };
   };
   return { run, context, installOrca };
 }
@@ -68,9 +70,9 @@ test('context --worker-launch orca requires Orca and auto keeps the default rout
   assert.equal(absent.stdout, '');
   assert.match(absent.stderr, /workerLaunch 'orca' requires/);
   assert.equal((await context(['--worker-launch=orca'], activeOrca)).execution.orchestrator, 'orca');
-  installOrca();
-  assert.equal((await context(['--worker-launch', 'orca'])).execution.orchestrator, 'orca');
-  for (const env of [{}, activeOrca]) {
+  const installed = installOrca();
+  assert.equal((await context(['--worker-launch', 'orca'], installed)).execution.orchestrator, 'orca');
+  for (const env of [{}, installed, activeOrca]) {
     assert.deepEqual((await context(['--worker-launch', 'auto'], env)).execution, (await context([], env)).execution);
   }
 });
