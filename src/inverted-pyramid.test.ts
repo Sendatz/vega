@@ -9,7 +9,7 @@ import { landingEnvironment, landingFeature } from './cli-landing.test.fixture.j
 import { linkNodeExecutable } from './cli-test-runner.test.fixture.js';
 import { dispatchAgentJobs } from './runners/agent-dispatch.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
-import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
+import { fixture, ghFixture, recordArgs } from './inverted-pyramid-gh.test.fixture.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -81,7 +81,7 @@ test('Windows npm packs use the installed JavaScript CLI and keep the pack spec 
 });
 
 test('land checks trunk overlap and requires a confirmed read-back for a full merge', async (t) => {
-  const { root, env, git, cli, json, commit } = fixture(t);
+  const { root, env, git, cli, json, commit } = ghFixture(t);
   Object.assign(env, landingEnvironment());
   commit('.svega.json', JSON.stringify({ verify: landingFeature(['shared.txt', 'shared.test.js'], 'shared.test.js') }), 'Configure verification');
   await json(['trust', 'approve']);
