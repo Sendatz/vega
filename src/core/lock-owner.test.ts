@@ -159,6 +159,15 @@ test('an owner whose evidence cannot be read is never gone', () => {
   }
 });
 
+test('only a live lock with our own PID and claim is held without reading process status or a start time', () => {
+  for (const [pid, claim, gone, reads] of [[process.pid, `${DOMAIN} 700`, false, 0], [process.pid, CLAIM, true, 2], [OWNER, `${DOMAIN} 700`, true, 2]] as const) {
+    let counted = 0;
+    const proc = { [`${process.pid}/stat`]: stat(process.pid, '700') };
+    const owners = synthetic({ proc, onRead(path) { if (/\/(?:status|\d+\/stat)$/.test(path)) counted += 1; } });
+    assert.deepEqual([owners.isGone(pid, () => claim), counted], [gone, reads]);
+  }
+});
+
 test('acquire records its owner and caches the identity only once it is valid', async (context) => {
   const locks = lockDirectory(context);
   let ready = false;

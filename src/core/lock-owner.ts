@@ -45,8 +45,7 @@ interface OwnerClaim {
 }
 
 function parseClaim(text: string): OwnerClaim | undefined {
-  const match = /^(v1 (?:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|-) pid:\[\d+\] (?:time:\[\d+\]|-)) (0|[1-9]\d*)$/.exec(text);
-  const [, domain, bootId, startTicks] = match ?? [];
+  const [, domain, bootId, startTicks] = /^(v1 (?:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|-) pid:\[\d+\] (?:time:\[\d+\]|-)) (0|[1-9]\d*)$/.exec(text) ?? [];
   return domain === undefined || startTicks === undefined ? undefined : { text, domain, bootId, startTicks };
 }
 
@@ -92,10 +91,7 @@ function procMapsOwnPids(host: OwnerHost): boolean {
 
 export function createLockOwners(host: OwnerHost = systemHost): LockOwners {
   let cached: OwnerClaim | undefined;
-  const ownClaim = (): OwnerClaim | undefined => {
-    if (host.platform === 'linux') cached ??= readOwnClaim(host);
-    return cached;
-  };
+  const ownClaim = (): OwnerClaim | undefined => (cached ??= host.platform === 'linux' ? readOwnClaim(host) : undefined);
   return {
     evidence: () => ownClaim()?.text ?? '',
     isGone(pid, readEvidence) {
@@ -107,7 +103,7 @@ export function createLockOwners(host: OwnerHost = systemHost): LockOwners {
       const claim = evidence === undefined ? undefined : parseClaim(evidence);
       if (own?.bootId === undefined || claim?.domain !== own.domain) return false;
       if (!alive) return true;
-      if (!procMapsOwnPids(host)) return false;
+      if ((pid === host.pid && evidence === own.text) || !procMapsOwnPids(host)) return false;
       const current = parseStat(attempt(() => host.read(`/proc/${pid}/stat`)) ?? '');
       return current?.pid === String(pid) && current.startTicks !== claim.startTicks;
     },
