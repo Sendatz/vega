@@ -83,8 +83,12 @@ export function landingBudgetRecovery(request: LandingRequest, {
   const verify = [
     'pr', 'verify-budget', '--pr', String(prNumber), '--base', patch.baseSha, '--head', patch.headSha, '--trunk', trunkRef,
   ];
+  const isPr = target[0] === 'pr';
   const check = [
-    ...target, ...(request.flag('merge-commit') ? ['--merge-commit'] : []), ...(trunk === undefined ? [] : ['--trunk', trunkRef]),
+    ...target,
+    ...(isPr && request.value('base') !== undefined ? ['--base', patch.baseSha] : []),
+    ...(isPr && request.value('head') !== undefined ? ['--head', patch.headSha] : []),
+    ...(request.flag('merge-commit') ? ['--merge-commit'] : []), ...(trunk === undefined ? [] : ['--trunk', trunkRef]),
   ];
   return {
     budgetRecovery: { cwd, verify, check },

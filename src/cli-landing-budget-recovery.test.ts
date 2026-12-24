@@ -20,8 +20,8 @@ const missing: RecoveryInput = {
   prNumber: 42, reviewRef: '42', target: TASK, cwd: CWD, patch: { baseSha: BASE, headSha: HEAD }, trunkSha: TRUNK,
 };
 
-function request(flags: readonly string[] = [], trunk?: string) {
-  return { flag: (name: string) => flags.includes(name), value: (name: string) => name === 'trunk' ? trunk : undefined };
+function request(flags: readonly string[] = [], trunk?: string, commits: Readonly<Record<string, string>> = {}) {
+  return { flag: (name: string) => flags.includes(name), value: (name: string) => name === 'trunk' ? trunk : commits[name] };
 }
 
 function verifyArgs(trunk: string): readonly string[] {
@@ -65,6 +65,37 @@ test('a missing budget receipt leads to pinned verification and a repeat of the 
       next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}`,
     });
   }
+});
+
+test('a PR follow-up check keeps explicit commits as their evaluated SHAs', () => {
+  const cases: readonly (readonly [Readonly<Record<string, string>>, readonly string[]])[] = [
+    [{ head: HEAD }, ['--head', HEAD]],
+    [{ head: 'a$(id)' }, ['--head', HEAD]],
+    [{ base: 'main~1' }, ['--base', BASE]],
+    [{ base: 'origin/main', head: 'feature' }, ['--base', BASE, '--head', HEAD]],
+  ];
+  for (const [commits, pinned] of cases) {
+    const verify = verifyArgs('main');
+    const check = [...PR, ...pinned, '--merge-commit', '--trunk', 'main'];
+    assert.deepEqual(landingBudgetRecovery(request(['merge-commit'], 'main', commits), { ...missing, target: PR }), {
+      budgetRecovery: { cwd: CWD, verify, check },
+      next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}`,
+    });
+  }
+});
+
+test('a task follow-up check never receives commit options', () => {
+  const recovery = landingBudgetRecovery(request([], 'main', { base: 'main~1', head: 'feature' }), missing);
+  assert.deepEqual(recovery?.budgetRecovery.check, [...TASK, '--trunk', 'main']);
+});
+
+test('a late budget refusal keeps the explicit PR head in the follow-up check', async () => {
+  const result = await landAfterCi(async () => false);
+  const recovery = landingBudgetRecovery(request([], undefined, { head: 'feature' }), {
+    ...missing, budget: { kind: 'valid', budgetCurrent: async () => false }, result, target: PR,
+  });
+  assert.deepEqual(recovery?.budgetRecovery.check, [...PR, '--head', HEAD]);
+  assert.ok(recovery?.next.endsWith(`then run svega ${PR.join(' ')} --head ${HEAD}`));
 });
 
 test('an unsafe trunk is replaced by its commit and the text never shows the worktree path', () => {
