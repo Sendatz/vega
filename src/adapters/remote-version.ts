@@ -8,6 +8,7 @@ import {
   tryResolveLooseCommit,
   tryResolveSymbolicRef,
 } from '../core/git.js';
+import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type {
   InstallMethod,
   RemoteChannel,
@@ -68,12 +69,16 @@ function readJsonFile(path: string): Record<string, unknown> | undefined {
   }
 }
 
+export function gitReadOnlyEnv(): NodeJS.ProcessEnv {
+  return { ...withoutReceiptSigningKeys(ambientEnv()), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
+}
+
 async function runGitReadOnly(cwd: string, args: readonly string[]): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
       timeout: 2_000,
       maxBuffer: 256 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+      env: gitReadOnlyEnv(),
     });
     return stdout.trim();
   } catch {
@@ -122,7 +127,10 @@ function inspectNpmMetadata(svegaRoot: string, pkg: Record<string, unknown>): De
   return undefined;
 }
 
-export async function detectInstallMethod(svegaRoot: string): Promise<DetectedInstallInfo> {
+export async function detectInstallMethod(
+  svegaRoot: string,
+  readGit: typeof runGitReadOnly = runGitReadOnly,
+): Promise<DetectedInstallInfo> {
   const root = resolve(svegaRoot);
   const pkg = readJsonFile(join(root, 'package.json'));
   if (pkg === undefined || pkg.name !== '@sendatz/vega') {
@@ -136,32 +144,24 @@ export async function detectInstallMethod(svegaRoot: string): Promise<DetectedIn
       tryResolveSymbolicRef(root, 'HEAD'),
       tryIsWorktreeCleanAtHead(root),
     ]);
-    let fastOrigin = readRemoteOriginUrlSync(root);
-    if (fastOrigin === undefined && gitMarker.isDirectory()) {
-      try {
-        const cfg = readFileSync(join(root, '.git', 'config'), 'utf8');
-        if (!/\[(?:include|includeIf)\b/i.test(cfg) && !/\[remote\s+"origin"\]/i.test(cfg)) {
-          fastOrigin = '';
-        }
-      } catch {}
-    }
+    const fastOrigin = readRemoteOriginUrlSync(root);
     const [headSha, branch, originUrl, statusOut] = await Promise.all([
       typeof fastHead === 'string'
         ? Promise.resolve(fastHead)
         : fastHead === null
           ? Promise.resolve(undefined)
-          : runGitReadOnly(root, ['rev-parse', '--verify', 'HEAD']),
+          : readGit(root, ['rev-parse', '--verify', 'HEAD']),
       fastSym === null
         ? Promise.resolve('HEAD')
         : typeof fastSym === 'string' && fastSym.startsWith('refs/heads/')
           ? Promise.resolve(fastSym.slice('refs/heads/'.length))
-          : runGitReadOnly(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
+          : readGit(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
       fastOrigin !== undefined
         ? Promise.resolve(fastOrigin === '' ? undefined : fastOrigin)
-        : runGitReadOnly(root, ['config', '--get', 'remote.origin.url']),
+        : readGit(root, ['config', '--get', 'remote.origin.url']),
       typeof fastClean === 'boolean'
         ? Promise.resolve(fastClean ? '' : 'M')
-        : runGitReadOnly(root, ['status', '--porcelain']),
+        : readGit(root, ['status', '--porcelain']),
     ]);
     if (headSha !== undefined && SHA40_PATTERN.test(headSha)) {
       const hasNonOfficialRemote = originUrl !== undefined
