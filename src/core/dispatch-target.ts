@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path';
 import type { WorkItem } from '../types.js';
 import { loadWorkStore } from './work.js';
 import type { DispatchRequest } from './dispatch-state.js';
+import { blockingGateDisplayIds } from './gate-admission.js';
 import { execGit, gitWorktreeRoot, resolveLocalGitDirs, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryResolveLooseCommit, tryResolveSymbolicRef } from './git.js';
 
 const TASK_ID = /^task-[1-9][0-9]*$/u;
@@ -65,6 +66,12 @@ export async function verifyDispatchTarget(repoRoot: string, storePath: string, 
   const item = matches[0];
   if (item === undefined || item.activeRun !== undefined) reject('task has an active run or missing target');
   if (!stageAllowed(item, request)) reject('task stage does not allow this dispatch');
+  if (request.stage === 'full-check') {
+    const blockers = blockingGateDisplayIds(store, request.taskId);
+    if (blockers.length > 0) {
+      reject(`full-check capacity is in use by ${blockers.join(', ')}; retry after the active gate finishes`);
+    }
+  }
   if (!isAbsolute(item.binding.worktreeRoot)) reject('registered task worktree path must be absolute');
 
   let canonicalRepo: string;
