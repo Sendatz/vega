@@ -2,7 +2,7 @@ import type { AgentTarget } from './core/agent-router.js';
 import type { ActualModelSummary, ModelEconomicsSummary } from './core/routing-economics.js';
 
 export function averageCostText({ averageCostUsd, costSampleCount, totalRuns }: ModelEconomicsSummary): string {
-  if (costSampleCount === 0) return 'unknown';
+  if (averageCostUsd === null) return 'unknown';
   const average = averageCostUsd.toFixed(4);
   return costSampleCount === totalRuns ? average : `${average} (partial: ${costSampleCount}/${totalRuns} priced)`;
 }
