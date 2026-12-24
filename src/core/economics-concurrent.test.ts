@@ -32,11 +32,11 @@ function runChild(args: readonly string[]): Promise<{ readonly code: number | nu
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
     child.once('error', reject);
-    child.once('exit', (code, signal) => resolve({ code, output, signal }));
+    child.once('close', (code, signal) => resolve({ code, output, signal }));
   });
 }
 
-const childWriter = `
+const writer = `
   const [{ recordMeasuredCost }] = await Promise.all([import(process.argv[1])]);
   await recordMeasuredCost(process.argv[2], {
     runId: 'shared-run', jobId: 'shared-job', attempt: 1, costUsd: Number(process.argv[3]),
@@ -49,7 +49,7 @@ test('same-value measured costs from separate processes record one charge', asyn
   await appendModelRunSample(file, sample('shared-run', 'shared-job', 1));
   const moduleUrl = new URL('./economics-store.js', import.meta.url).href;
 
-  const outcomes = await Promise.all(Array.from({ length: 4 }, () => runChild([childWriter, moduleUrl, file, '0'])));
+  const outcomes = await Promise.all(Array.from({ length: 4 }, () => runChild([writer, moduleUrl, file, '0'])));
 
   assert.deepStrictEqual(outcomes.map(({ code }) => code), [0, 0, 0, 0]);
   assert.deepStrictEqual((await readModelRunSamples(file)).map(({ costUsd }) => costUsd), [undefined, 0]);
@@ -62,7 +62,7 @@ test('different concurrent measured costs commit only one value and preserve byt
   const moduleUrl = new URL('./economics-store.js', import.meta.url).href;
 
   const outcomes = await Promise.all([0.01, 0.02, 0.03, 0.04].map((cost) =>
-    runChild([childWriter, moduleUrl, file, String(cost)])));
+    runChild([writer, moduleUrl, file, String(cost)])));
   const content = await readFile(file, 'utf8');
   const costs = (await readModelRunSamples(file)).map(({ costUsd }) => costUsd);
 
