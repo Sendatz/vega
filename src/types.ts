@@ -818,6 +818,8 @@ export interface TestRunOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly budgetPlan?: TestBudgetPlan;
   readonly impact?: TestImpactSelection;
+  readonly trustStatus?: TrustStatus;
+  readonly trustFix?: string;
 }
 
 export interface TestRunResult {

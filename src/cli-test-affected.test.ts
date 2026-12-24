@@ -10,6 +10,12 @@ import { createTestBudgetReceipt, verifyTestBudgetReceipt } from './core/test-bu
 import { runObservedNodeTestPlan } from './runners/test-budget-node.js';
 import type { TestBudgetModeReceipt, TestBudgetPlan } from './types.js';
 
+const unitBudget: TestBudgetPlan['budget'] = {
+  adapter: 'node-test',
+  require: { cases: 'observed', spawnAttempts: 'observed', realTimerRequests: 'observed' },
+  unit: { cases: 16, sourceBytes: 65_536, spawnAttempts: 0, realTimerRequests: 0 },
+};
+
 async function invokeCliJson(argv: readonly string[], cwd: string, home: string, cacheDir: string) {
   let out = '';
   let err = '';
@@ -42,20 +48,7 @@ async function createCliAffectedFixture(t: TestContext) {
       testBudget: {
         version: 1,
         modes: {
-          unit: {
-            adapter: 'node-test',
-            require: {
-              cases: 'observed',
-              spawnAttempts: 'observed',
-              realTimerRequests: 'observed',
-            },
-            unit: {
-              cases: 16,
-              sourceBytes: 65_536,
-              spawnAttempts: 0,
-              realTimerRequests: 0,
-            },
-          },
+          unit: unitBudget,
         },
       },
     }),
@@ -84,6 +77,9 @@ async function createCliAffectedFixture(t: TestContext) {
 
 test('svega test --affected handles empty diff without fake execution proof, runs exact affected subset, and rejects invalid flag combinations', async (t) => {
   const { repo, home, cache } = await createCliAffectedFixture(t);
+
+  const approval = await invokeCliJson(['trust', 'approve', '--json'], repo, home, cache);
+  assert.equal(approval.code, 0, approval.err || approval.out);
 
   const badCombo = await invokeCliJson(['test', '--mode', 'unit', '--affected', '--file', 'src/alpha.test.mjs', '--json'], repo, home, cache);
   assert.notEqual(badCombo.code, 0);
@@ -195,20 +191,7 @@ test('runObservedNodeTestPlan produces bit-for-bit identical budget verdicts and
     mode: 'unit',
     explicit: true,
     baseSha,
-    budget: {
-      adapter: 'node-test',
-      require: {
-        cases: 'observed',
-        spawnAttempts: 'observed',
-        realTimerRequests: 'observed',
-      },
-      unit: {
-        cases: 16,
-        sourceBytes: 65_536,
-        spawnAttempts: 0,
-        realTimerRequests: 0,
-      },
-    },
+    budget: unitBudget,
   };
 
   const serialScratch = join(cache, 'serial');
