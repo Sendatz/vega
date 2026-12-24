@@ -336,7 +336,7 @@ svega task merge task-1
 svega task status
 ```
 
-The default is a squash merge. To keep the reviewed commit SHA in the target branch history, create a merge commit with `svega task check-merge <id> --merge-commit`, then `svega task merge <id> --merge-commit`. This works only for an attended full merge. Vega refuses `--auto-merge`, `--merge-queue`, `--risk-auto`, `--stacked` and `--mode stack`. `task merge` also stops when the target branch requires a merge queue or Vega cannot confirm that it has none. If GitHub rejects the merge commit, Vega does not fall back to another method.
+The default is a squash merge. To keep the reviewed commit SHA in the target branch history, first check eligibility with `svega task check-merge <id> --merge-commit`, then create the merge commit with `svega task merge <id> --merge-commit`. This works only for an attended full merge. Vega refuses `--auto-merge`, `--merge-queue`, `--risk-auto`, `--stacked` and `--mode stack`. `task merge` also stops when the target branch requires a merge queue or Vega cannot confirm that it has none. If GitHub rejects the merge commit, Vega does not fall back to another method.
 
 ### Approve one non-null assertion for one task
 
