@@ -9,11 +9,14 @@ import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js'
 import { checkReviewedCandidate } from './cli-features.js';
 import { initEmptyMainGitRepo } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
+import { candidateVerdict } from './core/candidate-verdict.js';
 import type { EvaluatedTrunkImpact, LandingExecutor } from './core/landing.js';
 import { isLandingPrView, isLandingRepoView } from './core/landing-view.test.fixture.js';
 import type { RequiredCheckList } from './core/required-ci.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
+import { computeConfigHash } from './core/trust.js';
+import type { VerdictRecord } from './types.js';
 
 const HEAD = '2b240d5683fdb06e5a3198f8aeb6c77878389e58';
 const TRUNK = 'b'.repeat(40);
@@ -52,17 +55,17 @@ const lowRisk: LandingRiskVerdict = {
 const requiredChecks: RequiredCheckList = { kind: 'names', names: ['unit'] };
 const greenRollup = [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }];
 
-function fakeGitHub() {
+function fakeGitHub(trunk = TRUNK) {
   const calls: string[][] = [];
   let writes = 0;
   const executor: LandingExecutor = async (command, args) => {
     assert.equal(command, 'gh');
     calls.push([...args]);
-    const requiredCi = requiredCiFixture(args, { repo: APP, branch: 'main', head: HEAD, trunk: TRUNK });
+    const requiredCi = requiredCiFixture(args, { repo: APP, branch: 'main', head: HEAD, trunk });
     if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
     if (isLandingRepoView(args)) {
       return { stdout: JSON.stringify({
-        defaultBranchRef: { name: 'main', target: { oid: TRUNK } },
+        defaultBranchRef: { name: 'main', target: { oid: trunk } },
         nameWithOwner: APP,
       }) };
     }
@@ -70,13 +73,13 @@ function fakeGitHub() {
       writes += 1;
       return { stdout: '' };
     }
-    if (isLandingPrView(args, 42, ['before', 'rollup', 'after'])) {
+    if (isLandingPrView(args, 42, ['before', 'rollup', 'after', 'auto'])) {
       return { stdout: JSON.stringify({
         state: writes > 0 ? 'MERGED' : 'OPEN',
         mergedAt: writes > 0 ? '2026-12-15T00:00:00Z' : null,
         baseRefName: 'main',
         headRefOid: HEAD,
-        baseRefOid: TRUNK,
+        baseRefOid: trunk,
         mergeCommit: writes > 0 ? { oid: MERGED } : null,
         statusCheckRollup: greenRollup,
       }) };
@@ -155,8 +158,9 @@ async function queueFixture(t: test.TestContext) {
   const tree = writeLooseObject(root, 'tree', Buffer.alloc(0));
   const trunk = writeCommitTree(root, tree, [], 'trunk');
   writeFileSync(join(root, '.git', 'refs', 'heads', 'main'), `${trunk}\n`);
+  const group = writeCommitTree(root, tree, [trunk], 'queue group');
   const invalidGroup = writeCommitTree(root, tree, [], 'queue group without the trunk parent');
-  return { root, trunk, tree, invalidGroup };
+  return { root, trunk, tree, group, invalidGroup };
 }
 
 test('manual check returns the impact object untouched and never reads a candidate', async () => {
@@ -487,13 +491,58 @@ test('positive direct unattended merge prepares at the evaluated refs and writes
   }));
   assert.deepEqual(outcome.impact, impact);
   assert.equal(outcome.result?.status, 'merged', outcome.result?.reason);
-  assert.equal(reads, 2);
+  assert.equal(reads, 3);
   assert.equal(github.writes(), 1);
   const writeIndex = events.indexOf('write');
   assert.equal(events[0], 'candidate');
   assert.ok(writeIndex > 0);
-  assert.equal(events.slice(0, writeIndex).filter((event) => event === 'candidate').length, 2);
+  assert.equal(events.slice(0, writeIndex).filter((event) => event === 'candidate').length, 3);
   const mergeCall = github.calls.find((args) => args[0] === 'pr' && args[1] === 'merge');
   assert.deepEqual(mergeCall, ['pr', 'merge', '42', '--squash', '--match-head-commit', HEAD]);
   assert.equal(github.calls.some((args) => args.join(' ') === 'pr view 42 --json state,mergedAt,baseRefName,headRefOid,baseRefOid,statusCheckRollup'), true);
 });
+
+function review(decision: VerdictRecord['decision']): VerdictRecord {
+  return {
+    prRef: '42', headSha: HEAD, baseSha: TRUNK, patchId: 'patch', ownerId: 'builder', verifierId: 'reviewer', decision,
+    summary: 'Reviewed', liveEvidence: ['observed'], gateSummary: 'ok', gateLoosening: [], recordedAt: '2026-01-02T00:00:00.000Z',
+  };
+}
+
+for (const mergeQueue of [false, true]) {
+  for (const [name, late, writes] of [
+    ['a fail verdict is recorded', 'fail', 0], ['the review is withdrawn', undefined, 0], ['the review stays the same', 'pass', 1],
+  ] as const) {
+    test(`${mergeQueue ? 'queued' : 'direct'} landing sends ${writes === 0 ? 'no merge' : 'one merge'} when ${name} during the last remote read`, async (t) => {
+      const queue = await queueFixture(t);
+      const github = fakeGitHub(queue.trunk);
+      let ledger: readonly VerdictRecord[] = [review('pass')];
+      let reads = 0;
+      let lateReads = 0;
+      const executor: LandingExecutor = async (...call) => {
+        const response = await github.executor(...call);
+        const [, args] = call;
+        if (reads === 2 && github.writes() === 0 && args[0] === 'pr' && args[1] === 'view') {
+          lateReads += 1;
+          ledger = late === undefined ? [] : [review(late)];
+        }
+        return response;
+      };
+      const outcome = await runCliLanding(inputFor(executor, {
+        repoRoot: queue.root, mergeQueue, riskAutoOnly: true, riskVerdict: lowRisk,
+        impact: { ...impact, evaluatedRefs: { head: HEAD, trunk: queue.trunk } },
+        env: { SVEGA_MERGE_GROUP_SHA: queue.group, SVEGA_MERGE_GROUP_BASE_SHA: queue.trunk },
+        readCandidate: async () => {
+          reads += 1;
+          const record = candidateVerdict(ledger, [], 42, HEAD);
+          if (record?.decision !== 'pass') throw new Error('secret review detail');
+          return { ...eligible, candidateTreeSha: queue.tree, confirmationDigest: computeConfigHash(record) };
+        },
+      }));
+      assert.deepEqual({ reads, lateReads, writes: github.writes() }, { reads: 3, lateReads: 1, writes }, outcome.result?.reason);
+      assert.equal(outcome.result?.status, writes === 0 ? 'blocked' : 'merged');
+      assert.equal(outcome.impact.action, writes === 0 ? 'blocked-no-verdict' : 'merge');
+      assert.equal(JSON.stringify(outcome).includes('secret'), false);
+    });
+  }
+}

@@ -270,6 +270,7 @@ export async function checkReviewedCandidate(
     ownerId: prepared.options.ownerId,
     verifierId: prepared.options.verifierId,
     review: record,
+    holds: snapshot,
     ...(budgetPolicy?.testBudget === undefined ? {} : { testBudgetDigest: verification.testBudgetDigest ?? '' }),
   });
   return {

@@ -12,6 +12,8 @@ import { fixture, spawns, untrusted, type Feature } from './runners/verified-can
 
 import { issueReviewedCandidate } from './cli-features.js';
 
+import { recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
+
 import { bugItem, checkout, hasReceipt, patchFor, reloadRequest, request, reviewedCandidateChecker, signedRecord, workItem } from './cli-verify-features.test.fixture.js';
 
 test('reviewed candidate reload throws on dirty or ambiguous reviews before loading and propagates loader failures', async () => {
@@ -72,4 +74,22 @@ test('rejects an invalid signature, untrusted driver, and same-PR bug without be
   assert.equal(loads, 1);
   assert.equal((await spawns(value.spawnLog)).length, 0);
   assert.equal(await hasReceipt(options), false);
+});
+
+test('confirmation digest is stable until any hold is recorded or resolved', async () => {
+  const checkReviewedCandidate = await reviewedCandidateChecker();
+  const value = await fixture();
+  await checkout(value.root, 'reviewed-topic');
+  const { options } = value;
+  const input = request(options, await signedRecord(value.root, options.baseSha, options.headSha));
+  const digest = async () => (await checkReviewedCandidate(reloadRequest(input),
+    async (selected) => ({ ...(await patchFor(options, selected)), protectedPaths: [] }))).confirmationDigest;
+  const initial = await digest();
+  assert.equal(await digest(), initial);
+  const hold = await recordAutomationHold(input.holdDir, {
+    revision: options.headSha, policyDigest: 'a'.repeat(64), featureId: 'unrelated', reason: 'ci',
+  });
+  const held = await digest();
+  await resolveAutomationHold(input.holdDir, hold.id, 'operator', 'fixed');
+  assert.equal(new Set([initial, held, await digest()]).size, 3);
 });
