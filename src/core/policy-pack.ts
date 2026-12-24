@@ -348,6 +348,7 @@ const capabilityFields = {
     config: nonEmpty,
     command: nonEmpty,
     env: envVars,
+    timeoutMs: positiveInteger,
     targets: verifyTargetList,
     surfaces: verifyTargetList,
     drivers: verifyDriverList,
@@ -1182,6 +1183,7 @@ export function mergePolicyPacks(
         ...(verify.config === undefined ? {} : { config: asset(verify.config) }),
         ...(verify.command === undefined ? {} : { command: expand(verify.command) }),
         ...(verify.env === undefined ? {} : { env: verify.env }),
+        ...(verify.timeoutMs === undefined ? {} : { timeoutMs: verify.timeoutMs }),
         ...(() => {
           const targets = mergeVerifyTargets(resolved.verify?.targets, verify.targets);
           return targets === undefined ? {} : { targets };
@@ -1267,6 +1269,7 @@ export function formatPolicyExplainText(resolved: ResolvedPolicySet): string {
     verify.config && describe(`config ${verify.config}`, verify),
     verify.command && describe(`command ${verify.command}`, verify),
     verify.env && describe(`env ${Object.keys(verify.env).join(', ')}`, verify),
+    verify.timeoutMs === undefined ? undefined : describe(`timeoutMs ${verify.timeoutMs}`, verify),
     ...(verify.targets ?? []).map((target) => {
       const parts = [
         `target ${target.kind}`,

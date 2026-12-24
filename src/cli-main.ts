@@ -6937,14 +6937,14 @@ async function verify(args: Invocation): Promise<number> {
     ...(configPath === undefined ? {} : { configPath }),
     ...(specFilter === undefined ? {} : { specFilter }),
     ...(args.io.workExecutor === undefined ? {} : {
-      executor: async (cmd, cmdArgs, execCwd, execEnv) => {
+      executor: async (cmd, cmdArgs, execCwd, execEnv, timeoutMs) => {
         const w = args.io.workExecutor;
         if (w === undefined) return { exitCode: 1, stdout: '', stderr: '' };
         const [shell, shellArgs, shellOptions] = shellInvocation(cmd);
         const res = packConfig?.command !== undefined
-          ? await w(shell, shellArgs, { cwd: execCwd, env: execEnv, timeoutMs: 0, ...shellOptions })
-          : await w(cmd, cmdArgs, { cwd: execCwd, env: execEnv, timeoutMs: 0 });
-        return { exitCode: res.exitCode ?? 1, stdout: res.stdout.toString('utf8'), stderr: res.stderr.toString('utf8') };
+          ? await w(shell, shellArgs, { cwd: execCwd, env: execEnv, timeoutMs, ...shellOptions })
+          : await w(cmd, cmdArgs, { cwd: execCwd, env: execEnv, timeoutMs });
+        return { exitCode: res.exitCode ?? 1, timedOut: res.timedOut, stdout: res.stdout.toString('utf8'), stderr: res.stderr.toString('utf8') };
       },
     }),
   });

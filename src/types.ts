@@ -385,6 +385,7 @@ export interface VerifyPackConfig {
   readonly config?: string;
   readonly command?: string;
   readonly env?: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
   readonly targets?: readonly VerifyTarget[];
   readonly drivers?: readonly VerifyDriverSpec[];
   readonly featureMap?: readonly FeatureMapEntry[];
