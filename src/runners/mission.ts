@@ -25,8 +25,9 @@ import { isDocumentationOnly } from '../core/risk-policy.js';
 import { evaluateTaskScope } from '../core/scope-budget.js';
 import { ambientEnv } from '../core/signing-env.js';
 import { partitionTaskWaves } from '../core/task-wave-planner.js';
-import type { GateReport, PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestExecutionEvidence, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
+import type { GateReport, PackOrigin, PstackState, ResolvedPolicySet, SkillExtensionDefinition, TestExecutionEvidence, TestExecutionStatus, TestRunMode, TestRunResult, TrustStatus, WithOrigin, WorkflowHookDefinition } from '../types.js';
 import { readMissionTestReport, type MissionTestReading } from './mission-test-report.js';
+import { classifyTestExecution } from './test-evidence.js';
 import { withoutReceiptSigningKeys } from './generic.js';
 
 export type MissionExecutionMode = 'harness-native' | 'orchestrator-native' | 'headless';
@@ -793,19 +794,30 @@ function isTestDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-function hasExecutionCounts(value: unknown): value is TestExecutionEvidence {
-  if (!isRecord(value) || value.status !== 'success') return false;
+function hasExecutionCounts(value: unknown, status: TestExecutionStatus): value is TestExecutionEvidence {
+  if (!isRecord(value) || value.status !== status) return false;
   return TEST_COUNT_KEYS.every((key) => isTestCount(value[key]));
 }
 
-function isCompleteStructuredTestResult(value: unknown, expectedMode: string): boolean {
+function isCompleteStructuredTestResult(
+  value: unknown, expectedMode: string, executionStatus: TestExecutionStatus = 'success',
+): value is Record<string, unknown> & Pick<TestRunResult, 'stdout' | 'stderr' | 'execution'> {
   if (!isRecord(value) || value.mode !== expectedMode || value.status !== 'pass'
     || (value.tool !== 'jest' && value.tool !== 'vitest' && value.tool !== 'node-test' && value.tool !== 'generic-test')
     || !isTestDuration(value.durationMs)
     || typeof value.command !== 'string' || value.command.trim() === ''
     || value.exitCode !== 0
     || typeof value.stdout !== 'string' || typeof value.stderr !== 'string') return false;
-  return hasExecutionCounts(value.execution);
+  return hasExecutionCounts(value.execution, executionStatus);
+}
+
+function isProvenSkippedResult(record: unknown, expectedMode: string, reading: MissionTestReading, cwd: string): boolean {
+  if (reading.kind !== 'rejected' || reading.reason !== 'not-proven'
+    || !isCompleteStructuredTestResult(record, expectedMode, 'skipped')) return false;
+  const { stdout, stderr, execution: claimed } = record;
+  const parsed = classifyTestExecution({ stdout, stderr, exitCode: 0, workspace: { cwd, root: cwd } });
+  return parsed.status === 'skipped' && parsed.format === claimed?.format
+    && TEST_COUNT_KEYS.every((key) => parsed[key] === claimed?.[key]);
 }
 
 function testFailureReason(reading: MissionTestReading): string {
@@ -845,14 +857,16 @@ function testGateCheck(
     : false;
   const validStructured = !structured || isCompleteStructuredTestResult(record, command.mode);
   const passed = result.exitCode === 0 && successful && validStructured;
+  const failureSummary = (): string => {
+    if (isProvenSkippedResult(record, command.mode, reading, cwd)) return 'Test execution evidence was not proven (skipped).';
+    return validStructured
+      ? `Test execution evidence was not proven (${testFailureReason(reading)}).`
+      : 'Test execution metadata was incomplete or invalid.';
+  };
   return {
     id: 'test', status: passed ? 'pass' : 'fail', command: invocation,
     exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr,
-    ...(passed || result.exitCode !== 0 ? {} : {
-      summary: validStructured
-        ? `Test execution evidence was not proven (${testFailureReason(reading)}).`
-        : 'Test execution metadata was incomplete or invalid.',
-    }),
+    ...(passed || result.exitCode !== 0 ? {} : { summary: failureSummary() }),
   };
 }
 
