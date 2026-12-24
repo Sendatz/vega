@@ -366,7 +366,7 @@ Approval alone does not pass the check. A third person, neither the owner nor th
 ## Verified Changes
 
 1. **Verify the candidate.** After independent review, run `svega pr verify-features --pr <n> --by <reviewer>` against the target branch. Inspect `eligible` and `reasons` with `svega pr check-features --pr <n> --mode shadow --json`. Require `--mode enforce` before unattended landing.
-2. **Check admission.** Supply `SVEGA_PR_NUMBER` and `SVEGA_PR_HEAD_SHA` from trusted CI. Allow unattended merges only for low-risk candidates with current proof, passing required CI and no applicable holds.
+2. **Check admission.** Supply `SVEGA_PR_NUMBER` and `SVEGA_PR_HEAD_SHA` from trusted CI. Allow unattended merges only for low-risk candidates with current proof, passing required CI and no applicable holds. Vega does not yet enforce feature opt-in when the effective feature map is empty and `testBudget` is set. Such a candidate can be eligible on a budget receipt alone, which does not prove behavior. Check the [budget-only admission gap](docs/architecture/verified-changes.md#budget-only-admission-gap) before unattended use.
 3. **Watch the merge.** `svega pr watch-post-merge <pr>` is read-only. Add both `--recheck-features --record-holds` to record failures or missing proof. Inspect `svega pr list-holds` and use `svega pr resolve-hold` with fresh evidence in `--recheck-ref`.
 
 See the [Verified Changes operator guide](docs/architecture/verified-changes.md) for CI setup, merge queues and hold scope.

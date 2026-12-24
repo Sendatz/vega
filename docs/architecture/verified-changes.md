@@ -102,7 +102,7 @@ Use the same PR, `--trunk <ref>` and unattended flag for preview and execution. 
 A manual preview without an unattended flag cannot authorize automation.
 
 1. Exclude `--stacked` and `--mode stack` up front. The legacy `svega land merge` defaults to stack, so specify `--mode full`. Require mergeable trunk impact and a `low` risk tier with decision `auto-merge`. Stop on medium, high, manual review or block.
-2. Require the trusted event, current independent review, signed candidate proof, opted-in coverage and any configured test budget. Check `svega pr list-holds --json`. Active `*` and `@release` holds block every unattended candidate. A feature hold blocks candidates requiring that feature.
+2. Require the trusted event, current independent review, signed candidate proof, opted-in coverage and any configured test budget. This is the operating rule. Vega does not enforce feature coverage for [budget-only candidates](#budget-only-admission-gap). Check `svega pr list-holds --json`. Active `*` and `@release` holds block every unattended candidate. A feature hold blocks candidates requiring that feature.
 3. Before **any remote write**, confirm the live PR head and target branch still match the evaluated commits. Require successful checks for the exact head. Missing, pending, failed, unreadable or otherwise unproven required CI blocks the write. Reconfirm the candidate and holds before sending the request. A preview or dry run grants no later permission.
 
 ### Verify the merge group
@@ -130,6 +130,30 @@ svega pr check-merge --pr "$SVEGA_PR_NUMBER" --merge-queue --trunk "$trunk"
 
 Stop on any mismatch. Rebuild proof on a new base. Route a group with additional unverified changes to manual review.
 A queued request still needs [post-merge observation](#watch-the-merge-and-record-holds).
+
+### Budget-only admission gap
+
+Vega currently treats a candidate as budget-only when the effective `verify.featureMap` is empty and `testBudget` is configured.
+A low-risk candidate with `auto-merge` risk and a valid signed budget receipt can then be eligible without an opted-in feature,
+after review, signing, hold and sampling checks. The merge commands still apply their CI and live-state checks, including for queued requests.
+
+- `SVEGA_UNATTENDED_FEATURES` does not protect this path. If set, it is validated and `SVEGA_AUDIT_PERCENT` is required, but its names are not matched.
+- `SVEGA_AUDIT_PERCENT` defaults to 0 here only when `SVEGA_UNATTENDED_FEATURES` is also unset.
+- Global `*` and `@release` holds still block. Feature holds do not, because no feature is required.
+- A budget receipt covers configured test budgets. It does not prove the requested behavior.
+
+Before relying on unattended landing:
+
+1. Pause every job that requests unattended writes, including queued ones. Cancel auto-merge or dequeue requests GitHub already accepted.
+2. Map every touched path to a `required: true` feature with a trusted driver, and opt in each required feature explicitly.
+   `svega doctor --base <base>` reports coverage gaps without running drivers. It does not check `required` or the opt-in list.
+3. To compare the old and new policy, use a disposable runner with separate Vega state and a review for each policy.
+   Set `SVEGA_AUDIT_PERCENT=100` there and run only `verify-features` and `check-features --mode shadow`. Run no merge command.
+   An otherwise eligible candidate reports `sampled-for-review`. This setting affects only processes that receive it.
+   It changes proof inputs: feature proof binds it, while a budget receipt does not but the landing confirmation does.
+4. Issue fresh independent review and proof under the final policy and settings. Recheck holds and required CI before resuming.
+
+See the [admission code](../../src/cli-features.ts) and [budget-only sampling test](../../src/cli-budget-only-sampling.test.ts).
 
 ## Watch the merge and record holds
 
