@@ -8,7 +8,9 @@ import { classifyTestExecution } from './test-evidence.js';
 
 // npm run-script prints this banner to stdout only, with "> " before every line of a multi-line script.
 const BANNER = /^(\r?\n)> [^\r\n]+\1(?:> [^\r\n]*\1)+\1/;
-const SCRIPT_COMMAND = /^(?:t|tst?|test?|start|runScript|run(?:-\w*)?|rum|urn?)$/;
+const SCRIPT_COMMAND = /^(?:t|tst?|test?|start|rum|urn?|run(?:-(?:s(?:c(?:r(?:i(?:pt?)?)?)?)?)?)?)$/;
+// npm reads a flag it does not know as a boolean, so only a listed flag takes the next argument.
+const VALUE_FLAG = /^--?(?:prefix|C|workspace|w|loglevel|userconfig|globalconfig|registry|reg|cache|script-shell|node-options|location|L|include|omit)$/;
 
 const NODE_REPORT_LINES = [
   /^ *# (?:suites|cancelled|duration_ms) \d/m,
@@ -20,11 +22,22 @@ const NODE_REPORT_LINES = [
   /^ +[✔✖] \S.* \(\d+\.\d+ms\)/m,
 ];
 
+// The first operand is the command. npm also reads camelCase as kebab-case.
+function npmSubcommand(args: readonly string[]): string {
+  let index = 0;
+  while (/^-./.test(args[index] ?? '')) {
+    const flag = args[index] ?? '';
+    index += 1;
+    if (/^-{2,}$/.test(flag)) break;
+    const value = args[index] ?? '';
+    if (VALUE_FLAG.test(flag) ? !value.startsWith('-') : value === 'true' || value === 'false') index += 1;
+  }
+  return (args[index] ?? '').replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+}
+
 export function isNpmScriptRepro(command: readonly string[]): boolean {
   const [executable = '', ...args] = command;
-  const separator = args.indexOf('--');
-  return /^npm(?:\.(?:cmd|exe|ps1))?$/i.test(basename(executable))
-    && args.slice(0, separator === -1 ? args.length : separator).some((arg) => SCRIPT_COMMAND.test(arg));
+  return /^npm(?:\.(?:cmd|exe|ps1))?$/i.test(basename(executable)) && SCRIPT_COMMAND.test(npmSubcommand(args));
 }
 
 export function withoutNpmBanner(stdout: string): string {
