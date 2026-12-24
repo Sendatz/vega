@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { installFakeGh, tryRunInstalledFakeGhInProcess } from './cli-landing.test.fixture.js';
+import { installFakeGh } from './cli-landing-install.test.fixture.js';
+import { tryRunInstalledFakeGhInProcess } from './cli-landing.test.fixture.js';
 
 const trunk = '1'.repeat(40);
 const head = '2'.repeat(40);
