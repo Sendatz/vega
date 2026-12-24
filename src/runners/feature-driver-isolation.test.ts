@@ -7,6 +7,7 @@ import { resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
 import type { VerifyDriverSpec } from '../types.js';
 import { runFeatureDrivers } from './feature-driver.js';
+import { isAlive, signal } from './feature-driver-lifetime.test.fixture.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
 for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
@@ -114,7 +115,7 @@ test('a step that fails to launch is reported once and leaves no service or tree
   for (const file of ['service.pid', 'child.pid']) {
     const pid = Number(await readFile(join(workdir, 'tmp', file), 'utf8'));
     assert.ok(Number.isSafeInteger(pid) && pid > 1);
-    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    assert.ok(file === 'child.pid' ? !isAlive(pid) : !signal(pid, 0));
     pids.add(pid);
   }
   assert.equal(pids.size, 2);

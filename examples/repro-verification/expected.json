@@ -1,0 +1,11 @@
+[
+  { "id": 1, "failed": [] },
+  { "id": 2, "failed": [] },
+  { "id": 3, "failed": ["regression", "acceptance"] },
+  { "id": 4, "failed": ["regression", "acceptance"] },
+  { "id": 5, "failed": ["regression", "acceptance"] },
+  { "id": 6, "failed": [] },
+  { "id": 7, "failed": ["acceptance"] },
+  { "id": 8, "failed": [] },
+  { "id": 9, "failed": ["regression"] }
+]

@@ -129,6 +129,9 @@ export async function matchRecordedFailure(input: NodeReproMatchInput): Promise<
   if (!isNpmRepro(input.recorded.command)) return undefined;
   const baseline = await readReproBaseline(input.artifactsDir, input.attempt, input.recorded);
   if (baseline === undefined) return false;
-  if (!hasNodeTestEvidence(baseline.stdout) && !hasNodeTestEvidence(baseline.stderr)) return 'not-node';
+  if (!hasNodeTestEvidence(baseline.stdout) && !hasNodeTestEvidence(baseline.stderr)) {
+    const rerunHasNodeTest = [input.rerun.stdout, input.rerun.stderr].some((bytes) => hasNodeTestEvidence(bytes.toString('utf8')));
+    return rerunHasNodeTest ? false : 'not-node';
+  }
   return passesRecordedFailures(input, baseline, (stdout) => npmStdoutReport(input.recorded.command, stdout), npmReproTargets);
 }

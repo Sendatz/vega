@@ -1,28 +1,25 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { environment, makeMergedObsPoolFixture } from './cli-task-observation-pool.test.fixture.js';
-import { inProcessCliWorkExecutor, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { githubExecutor, makeMergedObsPoolFixture } from './cli-task-observation-pool.test.fixture.js';
+import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
-import { immediateWorkExecResult, markImmediateWorkExecutor } from './runners/work.js';
+import { markImmediateWorkExecutor } from './runners/work.js';
 
 test('task status and next do not record a local merge with multiple open tasks and hanging gh', async (t) => {
   const fx = await makeMergedObsPoolFixture(t);
   const storePath = defaultWorkStorePath(fx.stateDir());
-  const env = environment(fx, 'hanging');
+  const env = fx.env;
+  const github = githubExecutor(fx, 'hanging');
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   let seenHangs = 0;
   const hangingExecutor = markImmediateWorkExecutor((cmd, args, opts) => {
-    if (cmd === 'gh' && args[0] === 'repo' && args[1] === 'view') {
-      const out = Buffer.from('{"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}', 'utf8');
-      return immediateWorkExecResult({ exitCode: 0, signal: null, timedOut: false, stdout: out, stderr: Buffer.alloc(0), durationMs: 0 });
-    }
     if (cmd === 'gh' && args[0] === 'api' && args[1] === 'graphql') {
       seenHangs += 1;
       queueMicrotask(() => t.mock.timers.tick(5_100));
       return new Promise(() => {});
     }
-    return inProcessCliWorkExecutor(cmd, args, opts);
+    return github(cmd, args, opts);
   });
 
   const next = await runCliInProcess(['--cwd', fx.repo, '--home', fx.home, 'task', 'next', '--json'], {

@@ -35,9 +35,6 @@ export function fixtureCommand(mode: 'serve' | 'probe' | 'web' | 'api' | 'cli' |
     if (mode === 'cli') {
       return 'test -n "$SVEGA_DB_PATH" && test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && printf "42\\n" > "$SVEGA_DB_PATH" && printf \'{"db":"%s","port":"%s"}\' "$SVEGA_DB_PATH" "$SVEGA_PORT" > "$SVEGA_EVIDENCE_DIR/env.json" && printf \'{"answer":"42"}\' > "$SVEGA_EVIDENCE_DIR/observed.json"';
     }
-    if (mode === 'probe') {
-      return 'test -n "$SVEGA_PORT" && curl -fsS "http://127.0.0.1:$SVEGA_PORT/health" >/dev/null';
-    }
     if (mode === 'api') {
       return 'test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && curl -fsS "http://127.0.0.1:$SVEGA_PORT/api/total" > "$SVEGA_EVIDENCE_DIR/api.json" && cp "$SVEGA_EVIDENCE_DIR/api.json" "$SVEGA_EVIDENCE_DIR/observed.json"';
     }
@@ -45,7 +42,8 @@ export function fixtureCommand(mode: 'serve' | 'probe' | 'web' | 'api' | 'cli' |
       return 'test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && html="$(curl -fsS "http://127.0.0.1:$SVEGA_PORT/")" && printf "%s" "$html" > "$SVEGA_EVIDENCE_DIR/page.html" && title="$(printf "%s" "$html" | sed -n "s/.*<title>\\([^<]*\\)<\\/title>.*/\\1/p")" && st="$(printf "%s" "$html" | sed -n "s/.*<h1 id=\\"status\\">\\([^<]*\\)<\\/h1>.*/\\1/p")" && printf \'{"title":"%s","status":"%s"}\' "$title" "$st" > "$SVEGA_EVIDENCE_DIR/observed.json"';
     }
   }
-  return `${quote(process.execPath)} ${quote(script)} ${mode}`;
+  const command = `${quote(process.execPath)} ${quote(script)} ${mode}`;
+  return mode === 'serve' && process.platform !== 'win32' ? `exec ${command}` : command;
 }
 
 interface CachedDriverRepoTemplate {

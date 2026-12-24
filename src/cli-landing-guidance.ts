@@ -1,8 +1,11 @@
+import type { LandingBudget } from './cli-landing-budget.js';
+import type { SafeLandingResult } from './core/landing.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 
 interface LandingRequest {
   readonly flag: (name: string) => boolean;
   readonly value: (name: string) => string | undefined;
+  readonly homeOverride?: string;
 }
 
 interface LandingRecoveryInput {
@@ -13,7 +16,25 @@ interface LandingRecoveryInput {
   readonly risk: LandingRiskVerdict | undefined;
 }
 
-const landingModes = ['merge-commit', 'risk-auto', 'auto-merge', 'merge-queue'] as const;
+interface BudgetRecoveryInput {
+  readonly budget: LandingBudget | undefined;
+  readonly result: SafeLandingResult | undefined;
+  readonly mode: 'full' | 'stack';
+  readonly prNumber: number;
+  readonly reviewRef: string;
+  readonly target: readonly string[];
+  readonly cwd: string;
+  readonly patch: { readonly baseSha: string; readonly headSha: string };
+  readonly trunkSha: string;
+}
+
+export interface BudgetRecovery {
+  readonly budgetRecovery: { readonly cwd: string; readonly verify: readonly string[]; readonly check: readonly string[] };
+  readonly next: string;
+}
+
+const unattendedModes = ['risk-auto', 'auto-merge', 'merge-queue'] as const;
+const landingModes = ['merge-commit', ...unattendedModes] as const;
 
 export function isCommandSafeRef(ref: string): boolean {
   return /^[A-Za-z0-9_][A-Za-z0-9_./@-]*$/.test(ref);
@@ -49,6 +70,42 @@ export function stackedPreviewAdvice(request: LandingRequest, target: string): s
   const command = unresolvedCheckCommand(request, `${target} --stacked`);
   return command === undefined ? 'Preview a dependent PR with a check that uses --stacked.'
     : `Preview a dependent PR with: ${command}`;
+}
+
+export function landingBudgetRecovery(request: LandingRequest, {
+  budget, result, mode, prNumber, reviewRef, target, cwd, patch, trunkSha,
+}: BudgetRecoveryInput): BudgetRecovery | undefined {
+  const receiptOnly = budget?.kind === 'blocked' ? budget.receiptOnly
+    : result?.status === 'blocked' && result.blocker === 'test-budget-receipt';
+  if (!receiptOnly || mode !== 'full' || unattendedModes.some((name) => request.flag(name))) return undefined;
+  if (!(prNumber > 0) || reviewRef.replace(/^#/, '') !== String(prNumber)) return undefined;
+  const trunk = request.value('trunk');
+  const trunkRef = trunk !== undefined && isCommandSafeRef(trunk) ? trunk : trunkSha;
+  const verify = [
+    'pr', 'verify-budget', '--pr', String(prNumber), '--base', patch.baseSha, '--head', patch.headSha, '--trunk', trunkRef,
+  ];
+  const isPr = target[0] === 'pr';
+  const check = [
+    ...target,
+    ...(isPr && request.value('base') !== undefined ? ['--base', patch.baseSha] : []),
+    ...(isPr && request.value('head') !== undefined ? ['--head', patch.headSha] : []),
+    ...(request.flag('merge-commit') ? ['--merge-commit'] : []), ...(trunk === undefined ? [] : ['--trunk', trunkRef]),
+  ];
+  const home = request.homeOverride === undefined ? [] : ['--home', request.homeOverride];
+  const homeAdvice = home.length === 0 ? ''
+    : ', adding --home with this run\'s absolute home directory to both commands';
+  return {
+    budgetRecovery: { cwd, verify: [...verify, ...home], check: [...check, ...home] },
+    next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}${homeAdvice}`,
+  };
+}
+
+export function landingResultForDisplay(
+  request: LandingRequest, result: SafeLandingResult, recovery: BudgetRecovery | undefined,
+): SafeLandingResult {
+  if (request.homeOverride === undefined || recovery === undefined) return result;
+  if (result.status !== 'blocked' || result.blocker !== 'test-budget-receipt') return result;
+  return { ...result, reason: 'The candidate test-budget receipt is no longer valid or could not be read after required CI.' };
 }
 
 export function landingRecovery(request: LandingRequest, { prNumber, target, trunkSha, mode, risk }: LandingRecoveryInput): string {
