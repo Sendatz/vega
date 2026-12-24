@@ -1,22 +1,23 @@
-import { exec as shell, execFile } from 'node:child_process';
 import { lstat, mkdtemp, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
 import { ensureDir } from '../core/cache.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 import { playwrightConfigs } from '../core/stack-detector.js';
 import type { CachePaths, TrustStatus, VerifyPackConfig } from '../types.js';
+import { runBounded, type BoundedHost } from './bounded-command.js';
 import { isInside } from './generic.js';
+import { MISSION_PROCESS_LIMITS } from './ts-js.js';
 
-type Executor = (command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) => Promise<{
+type Executor = (
+  command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
+) => Promise<{
   readonly exitCode: number;
+  readonly timedOut?: boolean;
   readonly stdout: string;
   readonly stderr: string;
 }>;
 
-const exec = promisify(execFile);
-const execShell = promisify(shell);
 export { playwrightConfigs };
 
 function findLocalCli(cwd: string): string | undefined {
@@ -33,23 +34,19 @@ function findLocalCli(cwd: string): string | undefined {
 }
 
 async function execute(
-  command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, custom: boolean, repositoryTrusted: boolean,
+  command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
+  custom: boolean, repositoryTrusted: boolean, host?: BoundedHost,
 ): ReturnType<Executor> {
   const localCli = !custom && repositoryTrusted ? findLocalCli(cwd) : undefined;
-  const options = { cwd, env, maxBuffer: 16 * 1024 * 1024 };
-  try {
-    const result = custom ? await execShell(command, options) : await exec(
-      localCli === undefined ? command : process.execPath, localCli === undefined ? args : [localCli, ...args], options,
-    );
-    return { exitCode: 0, ...result };
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && typeof error.code === 'number'
-      && 'stdout' in error && typeof error.stdout === 'string'
-      && 'stderr' in error && typeof error.stderr === 'string') {
-      return { exitCode: error.code, stdout: error.stdout, stderr: error.stderr };
-    }
-    throw error;
-  }
+  const options = { cwd, env, timeoutMs, maxBuffer: 16 * 1024 * 1024 };
+  const result = await runBounded(custom ? { command, ...options } : {
+    command: localCli === undefined ? command : process.execPath,
+    args: localCli === undefined ? args : [localCli, ...args],
+    ...options,
+  }, host);
+  if (result.stopped === undefined) return result;
+  const missing = result.stopped === 'launch' && result.failure.includes('(ENOENT)');
+  throw Object.assign(new Error(result.failure), missing ? { code: 'ENOENT' } : {});
 }
 
 interface VerifyPlan {
@@ -133,6 +130,7 @@ export async function runUiVerify(options: {
   readonly specFilter?: string;
   readonly dryRun?: boolean;
   readonly executor?: Executor;
+  readonly host?: BoundedHost;
 }): Promise<VerifyReport> {
   let plan: VerifyPlan | undefined;
   const custom = options.packConfig?.command;
@@ -174,8 +172,11 @@ export async function runUiVerify(options: {
     });
     const start = Date.now();
     const command = custom ?? 'playwright';
-    const result = await (options.executor === undefined ? execute(command, run.args, cwd, env, custom !== undefined, repositoryTrusted)
-      : options.executor(command, run.args, cwd, env));
+    const timeoutMs = options.packConfig?.timeoutMs ?? MISSION_PROCESS_LIMITS.timeout;
+    const { timedOut, ...result } = await (options.executor === undefined
+      ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, options.host)
+      : options.executor(command, run.args, cwd, env, timeoutMs));
+    if (timedOut) throw new Error(`Timed out after ${timeoutMs}ms`);
     return { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
   } catch (error) {
     const missing = custom === undefined && plan !== undefined && error instanceof Error && 'code' in error && error.code === 'ENOENT';
