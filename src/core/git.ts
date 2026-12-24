@@ -1625,7 +1625,30 @@ export async function gitWorktreeRoot(cwd: string): Promise<string> {
   return (await execGit(cwd, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '');
 }
 
-let cachedSysCfgHasOrigin: boolean | undefined;
+function configMayAffectOrigin(path: string): boolean {
+  if (path === '' || path === '/dev/null') return false;
+  if (!isAbsolute(path)) return true;
+  try {
+    return !statSync(path).isFile() || /origin|include|insteadOf/i.test(readFileSync(path, 'utf8'));
+  } catch (err) {
+    return !(err instanceof Error && 'code' in err && (err.code === 'ENOENT' || err.code === 'ENOTDIR'));
+  }
+}
+
+function sharedConfigMayAffectOrigin(env: NodeJS.ProcessEnv, homeDir: string): boolean {
+  if (env.GIT_CONFIG) return true;
+  const systemPaths = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '')
+    ? []
+    : env.GIT_CONFIG_SYSTEM !== undefined
+      ? [env.GIT_CONFIG_SYSTEM]
+      : [systemGitConfigPath(), '/usr/local/etc/gitconfig', '/opt/homebrew/etc/gitconfig'];
+  const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
+    ? [env.GIT_CONFIG_GLOBAL]
+    : [...new Set([homeDir, env.HOME ?? homeDir])].flatMap((home) => [
+      join(home, '.gitconfig'), join(env.XDG_CONFIG_HOME || join(home, '.config'), 'git', 'config'),
+    ]);
+  return [...systemPaths, ...globalPaths].some(configMayAffectOrigin);
+}
 
 function parsePlainLocalOrigin(localCfg: string): string | undefined {
   if (/include|worktreeConfig/i.test(localCfg)) return undefined;
@@ -1634,9 +1657,9 @@ function parsePlainLocalOrigin(localCfg: string): string | undefined {
   for (const rawLine of localCfg.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (trimmed === '' || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
-    const sec = /^\[([^\]]+)\]$/.exec(trimmed);
-    if (sec?.[1] !== undefined) {
-      const header = sec[1].trim();
+    if (trimmed.startsWith('[')) {
+      const header = /^\[([^\]\\]+)\]$/.exec(trimmed)?.[1]?.trim();
+      if (header === undefined) return undefined;
       inOrigin = /^remote\s+"origin"$/i.test(header);
       if (!inOrigin && /origin/i.test(header)) return undefined;
       continue;
@@ -1682,67 +1705,25 @@ export function readRemoteOriginUrlSync(worktreeRoot: string, homeOverride?: str
   }
   const parsed = parsePlainLocalOrigin(localCfg);
   if (parsed === undefined) return undefined;
-  const home = homeOverride ?? env.HOME ?? homedir();
-  const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
-    ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
-    : [join(home, '.gitconfig'), join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'config')];
-  for (const gp of globalPaths) {
-    let g = '';
-    try { g = readFileSync(gp, 'utf8'); } catch {}
-    if (!g) continue;
-    if (/origin/i.test(g)) return undefined;
-    if (parsed !== '' && /include|insteadOf/i.test(g)) return undefined;
-  }
-  return parsed;
+  return sharedConfigMayAffectOrigin(env, homeOverride ?? env.HOME ?? homedir()) ? undefined : parsed;
 }
 
 export async function readRemoteOriginUrlFast(
   worktreeRoot: string,
   homeDir: string,
   env: NodeJS.ProcessEnv = ambientEnv(),
+  options?: ExecGitOptions,
 ): Promise<string> {
-  if (hasBenignGitConfigEnv(env)) {
-    let sysHasOrigin = false;
-    if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
-      if (env.GIT_CONFIG_SYSTEM !== undefined) {
-        if (env.GIT_CONFIG_SYSTEM !== '/dev/null' && env.GIT_CONFIG_SYSTEM !== '') {
-          let sys = '';
-          try { sys = readFileSync(env.GIT_CONFIG_SYSTEM, 'utf8'); } catch {}
-          sysHasOrigin = /origin|include|insteadOf/i.test(sys);
-        }
-      } else {
-        if (cachedSysCfgHasOrigin === undefined) {
-          let sys = '';
-          try { sys = readFileSync(systemGitConfigPath(), 'utf8'); } catch {}
-          cachedSysCfgHasOrigin = /origin|include|insteadOf/i.test(sys);
-        }
-        sysHasOrigin = cachedSysCfgHasOrigin;
-      }
-    }
-    if (!sysHasOrigin) {
+  const gitEnv = env.HOME === undefined ? { ...env, HOME: homeDir } : env;
+  return withAmbientEnv(gitEnv, async () => {
+    if (hasBenignGitConfigEnv(gitEnv) && !sharedConfigMayAffectOrigin(gitEnv, homeDir)) {
       const dirs = await resolveLocalGitDirs(worktreeRoot);
-      if (dirs !== undefined) {
-        const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
-        if (localCfg !== '') {
-          const parsed = parsePlainLocalOrigin(localCfg);
-          if (parsed !== undefined) {
-            const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
-              ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
-              : [join(homeDir, '.gitconfig'), join(env.XDG_CONFIG_HOME ?? join(homeDir, '.config'), 'git', 'config')];
-            const globals = globalPaths.map((p) => {
-              if (!statSync(p, { throwIfNoEntry: false })?.isFile()) return '';
-              try { return readFileSync(p, 'utf8'); } catch { return ''; }
-            });
-            const safeGlobals = parsed === ''
-              ? globals.every((cfg) => !/origin/i.test(cfg))
-              : globals.every((cfg) => !/origin|include|insteadOf/i.test(cfg));
-            if (safeGlobals) return parsed;
-          }
-        }
-      }
+      const localCfg = dirs === undefined ? '' : getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+      const parsed = localCfg === '' ? undefined : parsePlainLocalOrigin(localCfg);
+      if (parsed !== undefined) return parsed;
     }
-  }
-  return execGit(worktreeRoot, ['config', '--get', 'remote.origin.url']).then((value) => value.trim()).catch(() => '');
+    return execGit(worktreeRoot, ['config', '--get', 'remote.origin.url'], options).then((value) => value.trim()).catch(() => '');
+  });
 }
 
 export async function gitPrimaryRepoRoot(repoRoot: string): Promise<string | undefined> {
