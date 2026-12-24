@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
-import { reviewed } from './cli-admission.test.fixture.js';
+import { land, pr, reviewed, task, work } from './cli-admission.test.fixture.js';
 import { recordAutomationHold } from './core/automation-hold.js';
 import { loadVerdictLedger, recordVerdict } from './core/verdict-ledger.js';
 import { loadWorkStore } from './core/work.js';
-
-const pr = ['pr', 'merge', '--pr', '#42', '--risk-auto'];
-const land = ['land', 'merge', '--pr', '42', '--mode', 'full', '--merge-queue'];
-const task = ['task', 'check-merge', 'task-1', '--risk-auto'];
-const work = ['work', 'land', 'task-1', '--merge', '--auto-merge'];
 
 test('landing rechecks receipt and work state after required CI and honors feature and release holds', async (t) => {
   const s = await reviewed(t);
@@ -43,7 +38,7 @@ test('landing rechecks receipt and work state after required CI and honors featu
 
 test('a direct or second linked rejection overrides task approval on both entry points', async (t) => {
   const s = await reviewed(t);
-  await s.issue();
+  await s.sampled();
   const [approval] = await loadVerdictLedger(s.ledger);
   assert.ok(approval);
   assert.equal(approval.prRef, 'work:task-1');

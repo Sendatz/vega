@@ -12,6 +12,11 @@ import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
+export const pr = ['pr', 'merge', '--pr', '#42', '--risk-auto'];
+export const land = ['land', 'merge', '--pr', '42', '--mode', 'full', '--merge-queue'];
+export const task = ['task', 'check-merge', 'task-1', '--risk-auto'];
+export const work = ['work', 'land', 'task-1', '--merge', '--auto-merge'];
+
 interface AdmissionTemplate {
   readonly root: string;
   readonly relWorktree: string;
@@ -212,9 +217,26 @@ export async function reviewed(t: test.TestContext) {
     assert.equal(readFileSync(writes, 'utf8'), `pr merge 42 --squash ${queue ? '--auto ' : ''}--match-head-commit ${head}\n`);
     for (const path of [writes, log, join(bin, 'queued')]) rmSync(path, { force: true });
   };
+  const sampled = async () => {
+    const audit = { SVEGA_AUDIT_PERCENT: '100' };
+    const issued = await run(['pr', 'verify-features', '--pr', '42', '--by', 'reviewer', '--json'], audit);
+    assert.equal(issued.code, 0);
+    const shadow = await run(['pr', 'check-features', '--pr', '42', '--mode', 'shadow', '--json'], audit);
+    const { valid, reasons } = JSON.parse(shadow.stdout) as { valid: boolean; reasons: string[] };
+    assert.deepEqual({ valid, reasons }, { valid: true, reasons: ['sampled-for-review'] });
+    for (const args of [pr, land, task, work, ['task', 'merge', 'task-1', '--risk-auto'], ['pr', 'check-merge', '--pr', '42', '--merge-queue']]) {
+      await refused(args, audit);
+    }
+    await issue();
+    const before = readFileSync(store);
+    for (const [args, queue] of [[pr, false], [land, true], [['task', 'merge', 'task-1', '--auto-merge'], true], [work, true]] as const) {
+      await landed([...args], queue);
+      writeFileSync(store, before);
+    }
+  };
   const driverRuns = () => readdirSync(join(cacheDir, 'runs')).filter((name) => name.startsWith('feature-driver-')).length;
   return {
-    run, refused, landed, issue, head, trunk, driverRuns, store,
+    run, refused, sampled, landed, issue, head, trunk, driverRuns, store,
     holdDir: automationHoldDir(stateDir), ledger: defaultVerdictLedgerPath({ evidenceDir: stateDir }),
   };
 }
