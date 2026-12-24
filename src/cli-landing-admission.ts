@@ -5,6 +5,7 @@ import {
   mergeCommitBlockedReason,
   type CandidateConfirmation,
   type EvaluatedTrunkImpact,
+  type LocalStateCheck,
   type SafeLandingInput,
   type SafeLandingResult,
 } from './core/landing.js';
@@ -17,6 +18,7 @@ export interface CliLandingInput extends SafeLandingInput {
   readonly action: 'check' | 'merge';
   readonly env: NodeJS.ProcessEnv;
   readonly readCandidate: Parameters<typeof prepareLandingConfirmation>[0]['readCandidate'];
+  readonly budgetCurrent?: LocalStateCheck;
 }
 
 export interface CliLandingOutcome {
@@ -103,7 +105,7 @@ function landingInput({
 export async function runCliLanding(input: CliLandingInput): Promise<CliLandingOutcome> {
   const {
     repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, mergeCommit, riskAutoOnly, riskVerdict, requiredChecks,
-    action, env, readCandidate,
+    action, env, readCandidate, budgetCurrent,
   } = input;
   const includeResult = action !== 'check';
 
@@ -126,7 +128,7 @@ export async function runCliLanding(input: CliLandingInput): Promise<CliLandingO
       riskAutoOnly,
       ...(riskVerdict === undefined ? {} : { riskVerdict }),
       ...(requiredChecks === undefined ? {} : { requiredChecks }),
-    }));
+    }), budgetCurrent);
     return { impact, result };
   }
 

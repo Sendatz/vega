@@ -56,13 +56,14 @@ import {
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js';
+import { assessLandingBudget } from './cli-landing-budget.js';
 import {
   isCommandSafeRef, landingCheckCommand, landingMergeCommand, landingRecovery, stackedPreviewAdvice, unresolvedCheckCommand,
 } from './cli-landing-guidance.js';
 import { candidateVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
-import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason } from './core/landing.js';
+import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason, type LocalStateCheck } from './core/landing.js';
 import { blockingGateDisplayIds } from './core/gate-admission.js';
 import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
@@ -3528,7 +3529,7 @@ function landingFlags(args: Invocation) {
 function runLanding(
   args: Invocation,
   state: Awaited<ReturnType<typeof autopilotState>>,
-  input: Pick<CliLandingInput, 'prNumber' | 'action' | 'mode' | 'impact' | 'riskVerdict'>,
+  input: Pick<CliLandingInput, 'prNumber' | 'action' | 'mode' | 'impact' | 'riskVerdict' | 'budgetCurrent'>,
   taskId?: string,
 ) {
   const { root, evidenceDir } = state;
@@ -3626,6 +3627,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     }
     : evaluated;
   let risk: LandingRiskVerdict | undefined;
+  let budgetCurrent: LocalStateCheck | undefined;
   if (unattended || (mode === 'full' && assessed.action === 'merge' && previous !== undefined)) {
     const repo = patchRepo;
     const resolved = patchResolved;
@@ -3636,7 +3638,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     if (mode === 'full' && assessed.action === 'merge' && previous !== undefined && resolved.policy.testBudget !== undefined) {
       const auth = verdictAuthPolicy(args.env);
       const signingKey = auth.verifierSigningKey ?? auth.signingKey;
-      const budgetCheck = await checkCandidateTestBudget({
+      const budget = await assessLandingBudget({
         repoRoot: root,
         cacheRoot: resolveCacheRoot(args.env),
         baseSha: patch.baseSha,
@@ -3650,17 +3652,16 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
         isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
         env: args.env,
       });
-      if (!budgetCheck.valid) {
-        assessed = {
-          ...assessed,
-          action: 'blocked-no-verdict',
-          reasons: [...assessed.reasons, `Candidate test-budget receipt required: ${budgetCheck.reasons.join(' ')}`],
-        };
+      if (budget.kind === 'valid') {
+        budgetCurrent = budget.budgetCurrent;
+      } else {
+        assessed = { ...assessed, action: 'blocked-no-verdict', reasons: [...assessed.reasons, budget.reason] };
       }
     }
   }
   const { impact, result } = await runLanding(args, state, {
     action, mode, prNumber, impact: assessed, ...(risk === undefined ? {} : { riskVerdict: risk }),
+    ...(budgetCurrent === undefined ? {} : { budgetCurrent }),
   });
   const checkTarget = `pr check-merge --pr ${prNumber}`;
   const next = unattended && (impact.action !== 'merge' || result?.status === 'blocked')
@@ -5777,10 +5778,11 @@ async function assessWorkLanding(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
+  let budgetCurrent: LocalStateCheck | undefined;
   if (mode === 'full' && impact.action === 'merge' && previous !== undefined && wtResolved.policy.testBudget !== undefined) {
     const auth = verdictAuthPolicy(args.env);
     const signingKey = auth.verifierSigningKey ?? auth.signingKey;
-    const budgetCheck = await checkCandidateTestBudget({
+    const budget = await assessLandingBudget({
       repoRoot: worktreeRoot,
       cacheRoot: resolveCacheRoot(args.env),
       baseSha: patch.baseSha,
@@ -5794,12 +5796,10 @@ async function assessWorkLanding(
       isTrusted: (origin) => isExecutableOriginTrusted(origin, wtRepo, wtResolved),
       env: args.env,
     });
-    if (!budgetCheck.valid) {
-      impact = {
-        ...impact,
-        action: 'blocked-no-verdict',
-        reasons: [...impact.reasons, `Candidate test-budget receipt required: ${budgetCheck.reasons.join(' ')}`],
-      };
+    if (budget.kind === 'valid') {
+      budgetCurrent = budget.budgetCurrent;
+    } else {
+      impact = { ...impact, action: 'blocked-no-verdict', reasons: [...impact.reasons, budget.reason] };
     }
   }
   const riskVerdict = await assessPatchRisk({
@@ -5807,7 +5807,7 @@ async function assessWorkLanding(
     protectedPaths: wtResolved.policy.protectedPaths,
   });
   const excepted = item.gate.exception !== undefined || previous?.exception !== undefined;
-  return { patch, impact, trunk, riskVerdict: excepted ? manualExceptionRisk(riskVerdict) : riskVerdict };
+  return { patch, impact, trunk, budgetCurrent, riskVerdict: excepted ? manualExceptionRisk(riskVerdict) : riskVerdict };
 }
 
 function manualExceptionRisk(riskVerdict: LandingRiskVerdict): LandingRiskVerdict {
@@ -5918,10 +5918,11 @@ async function workLand(
     return 1;
   }
 
-  const { patch, impact: assessed, riskVerdict, trunk } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode,
+  const { patch, impact: assessed, riskVerdict, trunk, budgetCurrent } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode,
     unattended ? { items: reconciledStore.items, prNumber } : undefined);
   const { impact, result } = await runLanding(args, { ...state, root: worktreeRoot }, {
     prNumber, mode, impact: assessed, action: doMerge ? 'merge' : 'check', riskVerdict,
+    ...(budgetCurrent === undefined ? {} : { budgetCurrent }),
   }, item.id);
   const checkCommand = landingCheckCommand(args, checkTarget, trunk);
   const baseMismatch = diagnosePinnedBaseMismatch(item, patch, impact, mode);

@@ -14,6 +14,7 @@ import {
   computeBaselineObservationCacheKey, computePortableTestBudgetPolicyDigest, createTestBudgetReceipt,
   readCachedBaselineObservation, readStoredTestBudgetReceipt, testBudgetReceiptFilePath,
   verifyTestBudgetReceipt, writeCachedBaselineObservation, writeStoredTestBudgetReceipt,
+  type TestBudgetReceiptVerification,
 } from '../core/test-budget-receipt.js';
 import {
   collectRevisionTestInventory, collectWorkingTreeTestInventory, type TestInventorySnapshot,
@@ -445,6 +446,25 @@ export async function issueCandidateTestBudget(
   }
 }
 
+export async function verifyStoredCandidateTestBudget(
+  options: CandidateTestBudgetOptions,
+  candidateTreeSha: string,
+): Promise<TestBudgetReceiptVerification> {
+  const stored = await readStoredTestBudgetReceipt(resolve(options.cacheRoot), options.headSha, candidateTreeSha);
+  return verifyTestBudgetReceipt(stored, {
+    baseSha: options.baseSha,
+    headSha: options.headSha,
+    trunkSha: options.trunkSha,
+    candidateTreeSha,
+    policyDigest: computePortableTestBudgetPolicyDigest(options.policy),
+    ownerId: options.ownerId,
+    verifierId: options.verifierId,
+    requiredModes: resolveEffectiveModeBudgets(options.policy, options.policy.policyPreset),
+    ...(options.signingKey === undefined ? {} : { signingKey: options.signingKey }),
+    ...(options.requireSignature === undefined ? {} : { requireSignature: options.requireSignature }),
+  });
+}
+
 export async function checkCandidateTestBudget(
   options: CandidateTestBudgetOptions,
 ): Promise<CandidateTestBudgetResult> {
@@ -454,7 +474,6 @@ export async function checkCandidateTestBudget(
     return { valid: false, candidateTreeSha: '', policyDigest, reasons: identityErrors, baselineCacheHits: [] };
   }
 
-  const requiredModes = resolveEffectiveModeBudgets(options.policy, options.policy.policyPreset);
   const cacheRoot = resolve(options.cacheRoot);
 
   try {
@@ -466,19 +485,7 @@ export async function checkCandidateTestBudget(
       trunkSha: options.trunkSha,
     }, async (candidate): Promise<CandidateTestBudgetResult> => {
       const candidateTreeSha = candidate.candidateTreeSha;
-      const stored = await readStoredTestBudgetReceipt(cacheRoot, options.headSha, candidateTreeSha);
-      const verification = verifyTestBudgetReceipt(stored, {
-        baseSha: options.baseSha,
-        headSha: options.headSha,
-        trunkSha: options.trunkSha,
-        candidateTreeSha,
-        policyDigest,
-        ownerId: options.ownerId,
-        verifierId: options.verifierId,
-        requiredModes,
-        ...(options.signingKey === undefined ? {} : { signingKey: options.signingKey }),
-        ...(options.requireSignature === undefined ? {} : { requireSignature: options.requireSignature }),
-      });
+      const verification = await verifyStoredCandidateTestBudget(options, candidateTreeSha);
 
       if (!verification.valid) {
         return {
