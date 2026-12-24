@@ -125,6 +125,66 @@
       "title": "CI ワークフロー開始までの時間（7日間）",
       "type": "timeseries",
       "targets": [{ "expr": "vega_timing_duration_seconds{kind=\"wait\",window=\"7d\"}", "legendFormat": "{{percentile}}", "refId": "A" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "showPoints": "auto", "spanNulls": false } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 38 },
+      "id": 12,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "title": "未解決の自動化ホールド",
+      "type": "timeseries",
+      "targets": [{ "expr": "vega_active_automation_holds", "legendFormat": "holds", "refId": "A" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percent", "custom": { "drawStyle": "line", "showPoints": "auto", "spanNulls": false } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 38 },
+      "id": 13,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "title": "人手介入率",
+      "type": "timeseries",
+      "targets": [{ "expr": "vega_human_intervention_rate_percent", "legendFormat": "{{window}}", "refId": "A" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percent", "custom": { "drawStyle": "line", "showPoints": "auto", "spanNulls": false } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 46 },
+      "id": 14,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "title": "回帰率（成熟コホート）",
+      "type": "timeseries",
+      "targets": [{ "expr": "vega_regression_rate_percent", "legendFormat": "{{cohort}}", "refId": "A" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "custom": { "drawStyle": "line", "showPoints": "auto", "spanNulls": false } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 46 },
+      "id": 15,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "title": "成功あたりコストと失敗コスト（7日間）",
+      "type": "timeseries",
+      "targets": [{ "expr": "vega_cost_per_success_usd{window=\"7d\"}", "legendFormat": "成功あたり", "refId": "A" }, { "expr": "vega_failed_retry_cost_usd{window=\"7d\"}", "legendFormat": "失敗分", "refId": "B" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percent", "custom": { "drawStyle": "line", "showPoints": "auto", "spanNulls": false } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 54 },
+      "id": 16,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "title": "シフトレフト率",
+      "type": "timeseries",
+      "targets": [{ "expr": "vega_shift_left_rate_percent", "legendFormat": "{{window}}", "refId": "A" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "showPoints": "auto", "spanNulls": false } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 54 },
+      "id": 17,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "title": "防御層ごとの検出数（7日間）",
+      "type": "timeseries",
+      "targets": [{ "expr": "vega_defense_catches{window=\"7d\"}", "legendFormat": "{{layer}}", "refId": "A" }]
     }
   ],
   "refresh": "30s",
@@ -136,6 +196,6 @@
   "timezone": "browser",
   "title": "Vega デリバリー",
   "uid": "vega-delivery",
-  "version": 2,
+  "version": 3,
   "weekStart": ""
 }
