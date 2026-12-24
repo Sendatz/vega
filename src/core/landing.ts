@@ -218,7 +218,7 @@ export type CandidateConfirmation = (target: {
 export type LocalStateCheck = () => Promise<boolean>;
 
 type LandingConfirmation =
-  | { readonly kind: 'manual' }
+  | { readonly kind: 'manual'; readonly budgetCurrent: LocalStateCheck | undefined }
   | { readonly kind: 'reviewed'; readonly confirm: CandidateConfirmation; readonly localStateUnchanged: LocalStateCheck };
 
 const reviewedConfirmationBlockedReason = 'Reviewed landing requires explicit confirmation of the pinned merge target.';
@@ -229,6 +229,14 @@ export const mergeCommitBlockedReason = '--merge-commit requires an attended ful
   + 'Remove --auto-merge, --merge-queue, --risk-auto, --stacked and --mode stack.';
 
 const expiredExceptionReason = 'Policy exception is expired or has an invalid expiry. A fresh review is required.';
+
+async function isConfirmed(check: LocalStateCheck): Promise<boolean> {
+  try {
+    return await check() === true;
+  } catch {
+    return false;
+  }
+}
 
 function isUnexpired(expiresAt: string): boolean {
   const time = Date.parse(expiresAt);
@@ -379,8 +387,8 @@ async function confirmedTargetBlock(target: ReadTargetRequiredCiInput, pr: strin
   return suppliedCiBlock(requiredChecks, statusCheckRollup, headSha) ?? queueBlock;
 }
 
-export async function executeSafeLanding(input: SafeLandingInput): Promise<SafeLandingResult> {
-  return executeLanding(input, { kind: 'manual' });
+export async function executeSafeLanding(input: SafeLandingInput, budgetCurrent?: LocalStateCheck): Promise<SafeLandingResult> {
+  return executeLanding(input, { kind: 'manual', budgetCurrent });
 }
 
 export async function executeReviewedLanding(input: SafeLandingInput, confirm: CandidateConfirmation,
@@ -502,6 +510,13 @@ async function executeLanding({
       if (changed !== undefined) return { status: 'blocked', reason: changed };
       const unchanged = await approval.localStateUnchanged().catch(() => false);
       if (unchanged !== true) return { status: 'blocked', reason: localStateBlockedReason };
+    }
+    if (approval.kind === 'manual' && approval.budgetCurrent !== undefined && !await isConfirmed(approval.budgetCurrent)) {
+      return {
+        status: 'blocked',
+        reason: 'The candidate test-budget receipt is no longer valid or could not be read after required CI. '
+          + `Run svega pr verify-budget --pr ${prNumber}, then try landing again.`,
+      };
     }
     if (exceptionExpiresAt !== undefined && !isUnexpired(exceptionExpiresAt)) {
       return { status: 'blocked', reason: expiredExceptionReason };
