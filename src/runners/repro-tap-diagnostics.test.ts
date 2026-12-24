@@ -110,6 +110,40 @@ test('matches a red to green transition whichever run has diagnostics', () => {
   }
 });
 
+test('holds when any one run prints a summary look-alike between its point and plan', () => {
+  const summary = '# tests 1';
+  const valid = {
+    regressionName: target,
+    acceptanceName: other,
+    before: observed(target, 'fail', []),
+    regression: observed(target, 'pass', []),
+    acceptance: observed(other, 'pass', []),
+  };
+  for (const [role, name, status] of [
+    ['before', target, 'fail'],
+    ['regression', target, 'pass'],
+    ['regression', target, 'fail'],
+    ['acceptance', other, 'pass'],
+    ['acceptance', other, 'fail'],
+  ] as const) {
+    const label = `${role} ${status}`;
+    const assess = (notes: readonly string[]) => {
+      const run = observed(name, status, notes);
+      const lines = run.stdout.split('\n');
+      const afterPoint = lines.indexOf('  ...') + 1;
+      assert.deepEqual(
+        lines.slice(afterPoint, afterPoint + notes.length + 2),
+        [...notes.map((note) => `# ${note}`), '1..1', summary],
+        label,
+      );
+      return assessReproResults({ ...valid, [role]: run });
+    };
+    const expected = role === 'before' || status === 'pass' ? { kind: 'pass' } : { kind: 'fail', failed: [role] };
+    for (const notes of [[], [prose, json]]) assert.deepEqual(assess(notes), expected, label);
+    assert.equal(assess(['tests 1']).kind, 'hold', label);
+  }
+});
+
 test('accepts ordinary text that only resembles a structural row', () => {
   for (const note of [
     'okay rows kept', 'not okay yet', 'failure was expected', 'subtests retained', '1 row retained', '  indented prose',
