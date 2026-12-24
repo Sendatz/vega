@@ -53,14 +53,16 @@ test('recognizes npm script commands, one leading banner, and Node evidence', ()
     assert.equal(isNpmScriptRepro(command), true, command.join(' '));
   }
   for (const line of ['-- test', '-- start', 'runS repro', 'runSc repro', 'run-sc repro', '--prefix app test', '--prefix=app run repro',
-    '-w pkg test', '--workspace pkg test', '--loglevel error test', '--silent test', '--workspaces true test', 'test -- args']) {
+    '-w pkg test', '--workspace pkg test', '--loglevel error test', '--silent test', '--workspaces true test', 'test -- args',
+    '--logl error test', '-gw pkg test', '--otp 1 test', '--silent true test', '--offline test', '--prefix=install test']) {
     assert.equal(isNpmScriptRepro(['npm', ...line.split(' ')]), true, line);
   }
   for (const command of [[], ['npm'], ['npm', 'install'], ['npm', 'exec', '--', 'test'], ['pnpm', 'test'], ['npx', 'test'], ['node', 'npm', 'test']]) {
     assert.equal(isNpmScriptRepro(command), false, command.join(' '));
   }
   for (const line of ['install start', 'i start', 'install runScript', 'exec start', 'i test', 'run-x', '--prefix test install', 'view pkg test',
-    'install -- test', '-- install test', '--prefix app']) {
+    'install -- test', '-- install test', '--prefix app',
+    '--silent install start', '--loglevel error exec start', '--offline i test', '--otp install start', '--silent true view test']) {
     assert.equal(isNpmScriptRepro(['npm', ...line.split(' ')]), false, line);
   }
   assert.equal(withoutNpmBanner('\n> test\n> one\n> two\n\nbody\n'), 'body\n');

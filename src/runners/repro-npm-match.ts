@@ -8,9 +8,10 @@ import { classifyTestExecution } from './test-evidence.js';
 
 // npm run-script prints this banner to stdout only, with "> " before every line of a multi-line script.
 const BANNER = /^(\r?\n)> [^\r\n]+\1(?:> [^\r\n]*\1)+\1/;
-const SCRIPT_COMMAND = /^(?:t|tst?|test?|start|rum|urn?|run(?:-(?:s(?:c(?:r(?:i(?:pt?)?)?)?)?)?)?)$/;
-// npm reads a flag it does not know as a boolean, so only a listed flag takes the next argument.
+const SCRIPT_COMMAND = /^(?:t|tst?|test?|start|rum|urn?)$/;
+const CLEAR_VERB = /^(?:i|install|ci|add|exec|x|view|info|show)$/;
 const VALUE_FLAG = /^--?(?:prefix|C|workspace|w|loglevel|userconfig|globalconfig|registry|reg|cache|script-shell|node-options|location|L|include|omit)$/;
+const BOOLEAN_FLAG = /^--(?:silent|offline)$/;
 
 const NODE_REPORT_LINES = [
   /^ *# (?:suites|cancelled|duration_ms) \d/m,
@@ -22,22 +23,39 @@ const NODE_REPORT_LINES = [
   /^ +[✔✖] \S.* \(\d+\.\d+ms\)/m,
 ];
 
-// The first operand is the command. npm also reads camelCase as kebab-case.
-function npmSubcommand(args: readonly string[]): string {
-  let index = 0;
-  while (/^-./.test(args[index] ?? '')) {
-    const flag = args[index] ?? '';
-    index += 1;
-    if (/^-{2,}$/.test(flag)) break;
-    const value = args[index] ?? '';
-    if (VALUE_FLAG.test(flag) ? !value.startsWith('-') : value === 'true' || value === 'false') index += 1;
+// npm also reads camelCase as kebab-case.
+function kebabCase(arg: string): string {
+  return arg.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+}
+
+function isScriptVerb(arg: string): boolean {
+  const verb = kebabCase(arg);
+  return SCRIPT_COMMAND.test(verb) || verb.startsWith('run') && 'run-script'.startsWith(verb);
+}
+
+// Which flags take a value differs between npm versions, so the word after an unlisted flag may be its value or the
+// command. A script command in either position is accepted, and the stored report then has to prove a Node failure.
+function mayRunNpmScript(args: readonly string[]): boolean {
+  let mayBeValue = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? '';
+    if (!/^-./.test(arg)) {
+      if (isScriptVerb(arg)) return true;
+      if (!mayBeValue || CLEAR_VERB.test(kebabCase(arg))) return false;
+      mayBeValue = false;
+      continue;
+    }
+    if (/^-{2,}$/.test(arg)) return isScriptVerb(args[index + 1] ?? '');
+    const next = args[index + 1] ?? '';
+    mayBeValue = !arg.includes('=') && !VALUE_FLAG.test(arg) && !BOOLEAN_FLAG.test(arg);
+    if (VALUE_FLAG.test(arg) ? !next.startsWith('-') : BOOLEAN_FLAG.test(arg) && (next === 'true' || next === 'false')) index += 1;
   }
-  return (args[index] ?? '').replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+  return false;
 }
 
 export function isNpmScriptRepro(command: readonly string[]): boolean {
   const [executable = '', ...args] = command;
-  return /^npm(?:\.(?:cmd|exe|ps1))?$/i.test(basename(executable)) && SCRIPT_COMMAND.test(npmSubcommand(args));
+  return /^npm(?:\.(?:cmd|exe|ps1))?$/i.test(basename(executable)) && mayRunNpmScript(args);
 }
 
 export function withoutNpmBanner(stdout: string): string {
