@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join, relative, sep } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { ensureDir, prospectivePath, resolveCacheRoot } from '../../dist/core/cache.js';
@@ -27,8 +27,14 @@ const gitSafety = ['core.hooksPath=/dev/null', 'commit.gpgSign=false', 'gc.auto=
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
 function isInside(parent, child) {
-  const path = relative(parent, child);
-  return path !== '..' && !path.startsWith(`..${sep}`);
+  const { dev, ino } = statSync(parent, { bigint: true });
+  for (let path = child; ; path = dirname(path)) {
+    if (existsSync(path)) {
+      const found = statSync(path, { bigint: true });
+      if (found.dev === dev && found.ino === ino) return true;
+    }
+    if (path === dirname(path)) return false;
+  }
 }
 
 function createEnvironment(root) {
