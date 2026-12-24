@@ -168,6 +168,32 @@ test('rejects missing, duplicate, actively claimed, terminal and malformed task 
   await assert.rejects(verify(fx.repoRoot, fx.storePath, { ...fx.request, status: 'unknown' }));
 });
 
+test('rejects a full check while another live gate holds the slot', async (t) => {
+  const fx = await fixture(t);
+  const { items } = JSON.parse(await readFile(fx.storePath, 'utf8')) as { readonly items: WorkItem[] };
+  const [item] = items;
+  assert.ok(item);
+  const other = createWork({ title: 'other gate', kind: 'change', ownerId: 'builder', binding: item.binding }, 'task-2', time);
+  const activeRun = { kind: 'gate', pid: process.pid, token: 'token', startedAt: time } as const;
+  const statuses = ['reserved', 'issued'] as const;
+  await saveStore(fx.storePath, [item, { ...other, activeRun }]);
+  for (const status of statuses) {
+    await verify(fx.repoRoot, fx.storePath, { ...fx.request, status });
+    await assert.rejects(verify(fx.repoRoot, fx.storePath, { ...fx.request, status, stage: 'full-check' }), {
+      message: 'Dispatch target verification failed: full-check capacity is in use by task-2; retry after the active gate finishes',
+    });
+  }
+  const permitted = [
+    other,
+    { ...other, activeRun: { ...activeRun, kind: 'repro' } },
+    { ...other, activeRun, stage: 'stopped', stoppedFrom: 'created', stop: { reason: 'user-requested-stop', note: '', at: time } },
+  ];
+  for (const second of permitted) {
+    await saveStore(fx.storePath, [item, second]);
+    for (const status of statuses) await verify(fx.repoRoot, fx.storePath, { ...fx.request, status, stage: 'full-check' });
+  }
+});
+
 test('accepts the allowed builder, check, and review stages', async (t) => {
   const fx = await fixture(t);
   const { items } = JSON.parse(await readFile(fx.storePath, 'utf8')) as { readonly items: import('../types.js').WorkItem[] };
