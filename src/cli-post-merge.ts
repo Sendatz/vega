@@ -39,13 +39,17 @@ function commitSha(value: unknown): string | undefined {
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return inlineText(error instanceof Error ? error.message : String(error));
+}
+
+function inlineText(value: string): string {
+  return value.replace(/[\p{Cc}\p{Cf}]/gu, ' ');
 }
 
 function parseCheckRun(value: unknown, sha: string): ParsedCheckRun | undefined {
   if (!isRecord(value) || typeof value.id !== 'number' || !Number.isSafeInteger(value.id) || value.id <= 0 ||
     value.head_sha !== sha || typeof value.name !== 'string' || value.name.trim() === '' || value.name.trim() !== value.name ||
-    /\p{Cc}/u.test(value.name) || typeof value.status !== 'string' ||
+    /[\p{Cc}\p{Cf}]/u.test(value.name) || typeof value.status !== 'string' ||
     !(value.conclusion === null || typeof value.conclusion === 'string')) return undefined;
 
   const status = value.status === 'waiting' || value.status === 'requested' || value.status === 'pending'
@@ -92,7 +96,7 @@ export async function readLanding(gh: Gh, prNumber: number): Promise<Landing> {
     const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'state,mergeCommit,baseRefName,changedFiles'));
     if (!isRecord(pr) || typeof pr.state !== 'string') return { kind: 'unknown', reason: 'GitHub returned a malformed pull request.' };
     if (pr.state === 'OPEN' || pr.state === 'CLOSED') return { kind: 'open', state: pr.state };
-    if (pr.state !== 'MERGED') return { kind: 'unknown', reason: `GitHub returned an unknown pull request state: ${pr.state}` };
+    if (pr.state !== 'MERGED') return { kind: 'unknown', reason: `GitHub returned an unknown pull request state: ${inlineText(pr.state)}` };
     const mergeCommitSha = isRecord(pr.mergeCommit) ? commitSha(pr.mergeCommit.oid) : undefined;
     if (mergeCommitSha === undefined) {
       return { kind: 'unknown', reason: 'GitHub reports a merged pull request without a valid merge commit.' };
@@ -100,7 +104,8 @@ export async function readLanding(gh: Gh, prNumber: number): Promise<Landing> {
     const { baseRefName, changedFiles } = pr;
     return {
       kind: 'merged', mergeCommitSha,
-      branch: typeof baseRefName === 'string' && baseRefName.trim() !== '' ? baseRefName : undefined,
+      branch: typeof baseRefName === 'string' && baseRefName.trim() !== '' && inlineText(baseRefName) === baseRefName
+        ? baseRefName : undefined,
       changedFiles: typeof changedFiles === 'number' && Number.isSafeInteger(changedFiles) && changedFiles >= 0 ? changedFiles : undefined,
     };
   } catch (error) {
