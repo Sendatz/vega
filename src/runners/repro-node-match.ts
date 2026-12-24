@@ -3,7 +3,7 @@ import { basename } from 'node:path/win32';
 import type { ReproProof, TestExecutionEvidence } from '../types.js';
 import { nodeReproMode } from '../core/repro-node-mode.js';
 import { readReproBaseline } from './repro-baseline-report.js';
-import { hasNodeTestEvidence, isNpmScriptRepro, npmReportText, npmReproTargets } from './repro-npm-match.js';
+import { hasNodeTestEvidence, isNpmRepro, npmReportText, npmReproTargets } from './repro-npm-match.js';
 import { nodeReproSpecTargets } from './repro-spec-targets.js';
 import { nodeReproTapTargets } from './repro-tap-targets.js';
 import { workspaceFiles } from './report-files.js';
@@ -117,7 +117,7 @@ export async function matchesNodeRepro(input: NodeReproMatchInput): Promise<bool
 
 export async function matchRecordedFailure(input: NodeReproMatchInput): Promise<RecordedFailureMatch | undefined> {
   if (isNodeTestRepro(input.recorded.command)) return matchesNodeRepro(input);
-  if (!isNpmScriptRepro(input.recorded.command)) return undefined;
+  if (!isNpmRepro(input.recorded.command)) return undefined;
   const baseline = await readReproBaseline(input.artifactsDir, input.attempt, input.recorded);
   if (baseline === undefined) return false;
   if (!hasNodeTestEvidence(baseline.stdout) && !hasNodeTestEvidence(baseline.stderr)) return 'not-node';

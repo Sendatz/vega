@@ -166,7 +166,8 @@ test('runWorkGate requires a recorded failure decision for npm script repros and
       ...match,
     }),
   });
-  for (const command of [['npm', 'test'], ['npm', 'start'], ['npm', 'runScript', 'repro'], ['C:\\nodejs\\npm.cmd', 'run', 'repro']]) {
+  for (const command of [['npm', 'test'], ['npm', 'start'], ['npm', 'runScript', 'repro'], ['C:\\nodejs\\npm.cmd', 'run', 'repro'],
+    ['npm', '--tag', 'install', 'test'], ['npm', '--user-agent', 'view', 'test'], ['npm', '--silent', 'install-test']]) {
     for (const match of [{ matchedFailure: false }, {}]) {
       const blocked = await gate(command, match);
       assert.equal(blocked.passed ? 'passed' : blocked.reason, 'repro: assertion mismatch');
@@ -174,6 +175,14 @@ test('runWorkGate requires a recorded failure decision for npm script repros and
     assert.equal((await gate(command, { matchedFailure: true })).passed, true);
   }
   assert.equal((await gate(['npm', 'run', 'repro'], { matchedFailure: 'not-node' })).passed, true);
+  for (const command of [['npm', 'install-test'], ['npm', 'install']]) {
+    const blocked = await gate(command, { matchedFailure: false });
+    assert.equal(blocked.passed ? 'passed' : blocked.reason, 'repro: assertion mismatch');
+    for (const match of [{ matchedFailure: true }, { matchedFailure: 'not-node' as const }, {}]) {
+      assert.equal((await gate(command, match)).passed, true);
+    }
+  }
+  assert.equal((await gate(['npm', '--silent', 'install'], { matchedFailure: 'not-node' })).passed, true);
   assert.equal((await gate(['node', '--test', 'bug.test.js'], { matchedFailure: 'not-node' })).passed, false);
   const exited = await gate(['npm', 'test'], { matchedFailure: false }, 1);
   assert.equal(exited.passed ? 'passed' : exited.reason, 'repro: exited 1 (expected 0)');

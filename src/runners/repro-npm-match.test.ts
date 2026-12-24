@@ -76,7 +76,7 @@ test('npm repros pass only when every recorded Node failure passes', async () =>
   const crlf = (text: string) => text.replaceAll('\n', '\r\n');
   const runs: readonly (readonly [readonly string[], (text: string) => string])[] = [
     [['npm', 'test'], (text) => banner + text], [['npm', 'start'], (text) => text],
-    [['npm', 'runScript', 'repro'], (text) => crlf(banner + text)], [['npm', 'test'], (text) => crlf(banner) + text],
+    [['npm', 'runScript', 'repro'], (text) => crlf(banner + text)], [['npm', 'install-test'], (text) => crlf(banner) + text],
   ];
   for (const report of [tap, spec]) {
     for (const [command, wrap] of runs) {
@@ -160,6 +160,10 @@ test('non-Node npm scripts are reported as not Node and other commands keep thei
   for (const stdout of ['', plain, `${plain}broken\n`, `\n> fixture@1.0.0 test\n> jest\n\n${jest(1)}`, ' Tests  1 failed (1)\n', tape, nodeTap, '  ✔ mocha row (45ms)\n  1) bug\n']) {
     assert.equal(await match({ stdout }, { stdout: '' }, { rerun: { stdoutTruncated: true } }), 'not-node');
   }
+  const install = { command: ['npm', 'install'] };
+  assert.equal(await match({ stdout: '' }, { stdout: '' }, install), 'not-node');
+  assert.equal(await match({ stdout: '' }, { stdout: '' }, { ...install, readAttempt: 10_000 }), false);
+  assert.equal(await match({ stdout: '' }, { stdout: '' }, { ...install, recorded: { stdoutDigest: '0'.repeat(64) } }), false);
   const direct = { command: ['node', '--test', 'bug.test.mjs'] };
   assert.equal(await match({ stdout: tap(red) }, { stdout: tap(green) }, direct), true);
   assert.equal(await match({ stdout: banner + tap(red) }, { stdout: banner + tap(green) }, direct), false);

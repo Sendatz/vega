@@ -50,7 +50,7 @@ import { reproProofGap } from '../core/repro-proof.js';
 import type { ReproRerun } from '../core/repro-proof.js';
 import { failedTestNames } from './failed-test-names.js';
 import { withoutReceiptSigningKeys } from './generic.js';
-import { isNpmScriptRepro } from './repro-npm-match.js';
+import { isNpmRepro, isNpmScriptRepro } from './repro-npm-match.js';
 import { classifyTestExecution } from './test-evidence.js';
 
 export const MAX_CAPTURE_BYTES = 1024 * 1024;
@@ -448,6 +448,15 @@ export async function writeReproArtifacts(
   return { stdoutPath, stderrPath };
 }
 
+function recordedFailureUnproven(command: readonly string[], matched: RecordedFailureMatch | undefined): boolean {
+  if (matched === true) return false;
+  if (isNpmRepro(command)) {
+    return matched === false
+      || matched === undefined && (isNpmScriptRepro(command) || command[1]?.startsWith('-') === true);
+  }
+  return /^node(?:\.exe)?$/.test(basename(command[0] ?? '')) && nodeReproMode(command.slice(1)) === 'test';
+}
+
 export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutcome> {
   const ranAt = options.now ?? new Date().toISOString();
   const beforeTree = await options.snapshot();
@@ -513,11 +522,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push('repro: base');
     } else if (gap !== undefined) {
       failing.push(`repro: ${gap}`);
-    } else if (options.item.kind === 'bug'
-      && reproResult.matchedFailure !== true
-      && (isNpmScriptRepro(recordedRepro.command) ? reproResult.matchedFailure !== 'not-node'
-        : /^node(?:\.exe)?$/.test(basename(recordedRepro.command[0] ?? ''))
-          && nodeReproMode(recordedRepro.command.slice(1)) === 'test')) {
+    } else if (options.item.kind === 'bug' && recordedFailureUnproven(recordedRepro.command, reproResult.matchedFailure)) {
       failing.push('repro: assertion mismatch');
     }
   }
