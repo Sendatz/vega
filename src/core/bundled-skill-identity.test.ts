@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -106,16 +106,29 @@ test('missing, empty, linked, or non-regular bundle entries return null', async 
   rmSync(join(root, 'skills', BUNDLED_SKILLS[0], 'linked-dir'));
 
   if (process.platform === 'win32') return;
-  const socketPath = join(root, 'skills', BUNDLED_SKILLS[0], 'socket');
+  const socketDir = mkdtempSync(join(root, 'skills', BUNDLED_SKILLS[0], 'p'.repeat(110)));
+  const socketPath = join(socketDir, 'socket');
   const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(socketPath, resolve);
-  });
-  assert.equal(await measureBundledSkills(root), null);
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => error === undefined ? resolve() : reject(error));
-  });
+  const cwd = process.cwd();
+  try {
+    process.chdir(socketDir);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen('socket', resolve);
+    });
+    assert.ok(lstatSync(socketPath).isSocket());
+    assert.equal(await measureBundledSkills(root), null);
+  } finally {
+    try {
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => error === undefined ? resolve() : reject(error));
+        });
+      }
+    } finally {
+      process.chdir(cwd);
+    }
+  }
 });
 
 test('missing skill directories and skills root return null', async (t) => {
