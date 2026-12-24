@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { statSync, watch } from 'node:fs';
+import { appendFileSync, statSync, watch } from 'node:fs';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -24,10 +24,10 @@ async function writeEvidence(name, body) {
 
 const observe = (value) => writeEvidence('observed.json', JSON.stringify(value));
 
-const readyFile = () => join(env('SVEGA_TMP_DIR'), 'service.ready');
+const serviceFile = (name) => join(env('SVEGA_TMP_DIR'), `service.${name}`);
 
-async function listenerReady() {
-  const file = readyFile();
+async function serviceReported(name) {
+  const file = serviceFile(name);
   await appendFile(file, '');
   // macOS arms a file watch in the next poll phase and a directory watch at no observable point,
   // so watch the file and let one full poll phase pass before checking its size.
@@ -56,12 +56,13 @@ const modes = {
     });
     await mkdir(env('SVEGA_TMP_DIR'), { recursive: true });
     await writeFile(join(env('SVEGA_TMP_DIR'), 'service.pid'), String(process.pid));
+    server.once('close', () => appendFileSync(serviceFile('closed'), String(process.pid)));
     server.listen(Number(env('SVEGA_PORT')), '127.0.0.1');
     await once(server, 'listening');
-    await appendFile(readyFile(), 'ready');
+    await appendFile(serviceFile('ready'), 'ready');
   },
   async probe() {
-    await listenerReady();
+    await serviceReported('ready');
     const response = await fetch(`${base()}/health`);
     await response.arrayBuffer();
     if (!response.ok) throw new Error(`health returned ${response.status}`);
@@ -87,6 +88,7 @@ const modes = {
   },
   async teardown() {
     await fetch(`${base()}/shutdown`);
+    await serviceReported('closed');
   },
 };
 
