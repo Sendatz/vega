@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { request } from "node:http";
-import { readFile } from "node:fs/promises";
-import { dashboard } from "./server.mjs";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { collector, dashboard } from "./server.mjs";
 import { buildPrometheusMetrics, renderPrometheusMetrics } from "./prometheus.mjs";
 
 const MINUTE = 60_000;
@@ -196,4 +201,115 @@ test("Grafana charts each 7-day timing series in seconds without filling gaps", 
     assert.equal(panel.fieldConfig.defaults.custom.spanNulls, false);
     assert.equal(panel.targets[0].legendFormat, "{{percentile}}");
   }
+});
+
+function phaseInput() {
+  const input = fixtureInput();
+  const day = 1440;
+  input.records.push({
+    id: "task-old", createdAt: iso(20 * day), updatedAt: iso(10 * day), stage: "merged",
+    landing: { mergedAt: iso(10 * day) },
+  });
+  input.records[1].history.push(
+    { at: iso(100), from: "in-progress", to: "in-progress", cause: "gate", note: "tsc: TS2322" },
+    { at: iso(90), from: "in-progress", to: "in-progress", cause: "verdict" },
+  );
+  input.samples = [
+    { runId: "task-merged", jobId: "test", attempt: 1, passed: true, timestamp: iso(90), costUsd: 3 },
+    { runId: "task-open", jobId: "test", attempt: 1, passed: false, timestamp: iso(80), costUsd: 1 },
+  ];
+  input.economics = {
+    executions: [],
+    interventions: [{ id: "i1", taskId: "task-open", startedAt: iso(70), endedAt: iso(40) }],
+    regressions: [{ taskId: "task-old", detectedAt: iso(9 * day) }],
+  };
+  input.holds = [{ id: "held" }, { id: "done", resolvedAt: iso(1) }];
+  return input;
+}
+
+test("Prometheus exports hold, economics and defense gauges from local evidence", () => {
+  const body = renderPrometheusMetrics(buildPrometheusMetrics(phaseInput()));
+  for (const line of [
+    "automation_hold_active 1",
+    "active_automation_holds 1",
+    'human_intervention_tasks{window="1d"} 1',
+    'human_intervention_minutes{window="1d"} 30',
+    'human_intervention_rate_percent{window="1d"} 50',
+    'regression_mature_tasks{cohort="7d"} 1',
+    'regression_rate_percent{cohort="7d"} 100',
+    'regression_mature_tasks{cohort="30d"} 0',
+    'cost_per_success_usd{window="1d"} 4',
+    'failed_retry_cost_usd{window="1d"} 1',
+    'shift_left_rate_percent{window="1d"} 50',
+    'defense_catches{layer="types",window="1d"} 1',
+    'defense_catches{layer="review",window="1d"} 1',
+    'metrics_source_available{source="holds"} 1',
+    'metrics_source_available{source="executions"} 1',
+  ]) assert.ok(body.includes("vega_" + line + "\n"), line);
+  assert.doesNotMatch(body, /regression_rate_percent\{cohort="30d"|layer="production"|task-old|held/);
+});
+
+test("Prometheus omits unmeasured and unreadable phase gauges instead of reporting zero", () => {
+  const phase = /vega_(automation_hold|active_automation|human_intervention|regression_|cost_per|failed_retry|shift_left|defense_)/;
+  const missing = renderPrometheusMetrics(buildPrometheusMetrics({
+    now,
+    economics: {
+      executions: [], interventions: [], regressions: [],
+      availability: { executions: false, interventions: false, regressions: false },
+    },
+  }));
+  assert.doesNotMatch(missing, phase);
+  for (const source of ["holds", "executions", "interventions", "regressions"])
+    assert.match(missing, new RegExp(`source="${source}"\\} 0\n`));
+  const input = phaseInput();
+  input.samples[1].costUsd = undefined;
+  input.records[1].history = [];
+  input.economics.interventions[0].endedAt = undefined;
+  const body = renderPrometheusMetrics(buildPrometheusMetrics(input));
+  assert.match(body, /vega_human_intervention_tasks\{window="1d"\} 1\n/);
+  assert.doesNotMatch(body, /intervention_minutes|cost_per_success_usd\{|failed_retry_cost_usd\{|shift_left_rate_percent\{/);
+});
+
+test("GET /metrics reads holds from local evidence and a warm scrape launches no subprocess", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "prometheus-holds-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  execFileSync("git", ["init", "--quiet", repo]);
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd: repo });
+  const key = createHash("sha256").update(await realpath(join(repo, ".git"))).digest("hex").slice(0, 12);
+  const evidence = join(root, "repos", key, "evidence");
+  await mkdir(evidence, { recursive: true });
+  const collect = await collector(repo, { PATH: process.env.PATH, SVEGA_CACHE_DIR: root, VEGA_OFFLINE: "1", VEGA_TRANSLATE: "0" });
+  const base = await listen(t, dashboard(collect, { prometheus: true }));
+  const scrape = async () => (await fetch(base + "/metrics")).text();
+
+  const missing = await scrape();
+  assert.match(missing, /source="holds"\} 0\n/);
+  assert.doesNotMatch(missing, /automation_hold/);
+
+  const holds = join(evidence, "automation", "holds");
+  await mkdir(holds, { recursive: true });
+  assert.match(await scrape(), /vega_active_automation_holds 0\n/);
+  await writeFile(join(holds, "a".repeat(64) + ".json"), JSON.stringify({ reason: "private" }));
+  assert.match(await scrape(), /vega_active_automation_holds 1\n/);
+
+  let launches = 0;
+  const count = () => launches++;
+  subscribe("child_process", count);
+  t.after(() => unsubscribe("child_process", count));
+  assert.match(await scrape(), /vega_automation_hold_active 1\n/);
+  assert.equal(launches, 0);
+  const probe = spawn("git", ["--version"], { stdio: "ignore" });
+  await once(probe, "close");
+  assert.equal(launches, 1);
+
+  await writeFile(join(evidence, "work.json"), JSON.stringify({ items: [] }));
+  await writeFile(join(evidence, "interventions.json"), JSON.stringify({ version: 1, items: [] }));
+  const fed = await scrape();
+  assert.match(fed, /source="interventions"\} 1\n/);
+  assert.match(fed, /vega_human_intervention_tasks\{window="1d"\} 0\n/);
+  assert.doesNotMatch(fed, /vega_regression_|vega_cost_per_success/);
+
+  await writeFile(join(evidence, "holds.json"), "{broken");
+  assert.match(await scrape(), /source="holds"\} 0\n/);
 });

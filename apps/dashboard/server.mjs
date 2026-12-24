@@ -650,8 +650,24 @@ export async function collector(cwd, env = process.env) {
     )?.fetched ?? local;
     const [stamps, translations] = await Promise.all([evidenceStamps(), fileStamp(translationCachePath(root))]);
     const stamp = [...stamps, translations].join("|") + "|" + (cached.syncedAt ?? "-");
-    const [data, timingHandle] = await Promise.all([
-      loadDataset({ fetched: cached, stamp, now }, true), readTimings(),
+    const absent = (error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    };
+    const readHeld = async () => {
+      const [legacy, names] = await Promise.all([
+        readFile(holdsPath, "utf8").then((body) => {
+          const value = JSON.parse(body);
+          if (!Array.isArray(Array.isArray(value) ? value : value.items ?? value.holds)) throw new Error("Invalid holds");
+          return value;
+        }, absent),
+        readdir(holdDir).catch(absent),
+        readdir(resolutionDir).catch(absent),
+      ]);
+      return legacy || names ? (await readHolds()).items : null;
+    };
+    const [data, timingHandle, holds] = await Promise.all([
+      loadDataset({ fetched: cached, stamp, now }, true), readTimings(), readHeld().catch(() => null),
     ]);
     const timings = await timingHandle.load();
     return {
@@ -666,6 +682,8 @@ export async function collector(cwd, env = process.env) {
       sources: data.sources,
       staleMinutes: (await repoSettings.get()).staleMinutes,
       availability: data.availability,
+      economics: data.economics,
+      holds,
       truncatedFeeds: {
         prs: cached.truncatedFeeds?.prs === true,
         runs: cached.truncatedFeeds?.runs === true,

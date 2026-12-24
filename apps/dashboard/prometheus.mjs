@@ -1,3 +1,5 @@
+import { buildEconomics } from "./economics-v2.mjs";
+import { buildEvolution } from "./evolution-v2.mjs";
 import { selectEvidence } from "./explore.mjs";
 import { indexEvidence } from "./metrics.mjs";
 import { buildLive, enrichRows, seriesSources } from "./series-v2.mjs";
@@ -17,6 +19,35 @@ const time = (value) => (typeof value === "number" ? value : Date.parse(value));
 const valid = (value) => Number.isFinite(value) && value >= 0;
 const catalog = new Map(METRICS_CATALOG.map((metric) => [metric.id, metric]));
 
+const sum = (values) => values.reduce((total, value) => total + value, 0);
+const dollars = (value) => Number(value.toFixed(4));
+
+function costs(models) {
+  if (!models.length) return { perSuccess: null, failed: null };
+  const successes = sum(models.map((row) => row.successfulOutcomes));
+  const priced = models.every((row) => row.totalUsd !== null);
+  return {
+    perSuccess: priced && successes ? dollars(sum(models.map((row) => row.totalUsd)) / successes) : null,
+    failed: models.every((row) => row.failedUsd !== null) ? dollars(sum(models.map((row) => row.failedUsd))) : null,
+  };
+}
+
+function intervention({ interventions }) {
+  const unmeasured = interventions.openCount > 0 && interventions.closedCount === 0;
+  return {
+    tasks: interventions.intervenedTasks,
+    minutes: unmeasured ? null : interventions.totalMinutes,
+    rate: interventions.interventionRate,
+  };
+}
+
+function defense({ pyramid }) {
+  return {
+    shiftLeft: pyramid.summary.shiftLeftPct,
+    layers: pyramid.layers.filter(({ layer }) => layer !== "production"),
+  };
+}
+
 export function buildPrometheusMetrics({
   records = [],
   samples = [],
@@ -31,6 +62,8 @@ export function buildPrometheusMetrics({
   availability = {},
   truncatedFeeds = {},
   githubSyncedAt = null,
+  economics = {},
+  holds = null,
 } = {}) {
   if (!Number.isFinite(now)) throw new RangeError("Invalid snapshot time");
   const resolvedIndex = index ?? indexEvidence(records, samples, prs, runs);
@@ -46,6 +79,19 @@ export function buildPrometheusMetrics({
     reviews: availability.reviews ?? false,
     github: githubAvailable && !truncated.prs && !truncated.runs,
   };
+  for (const name of ["interventions", "regressions", "executions"])
+    available[name] = availability[name] ?? economics.availability?.[name] ?? Array.isArray(economics[name]);
+  available.holds = availability.holds ?? Array.isArray(holds);
+  const economicsFor = (from) => buildEconomics({
+    ...economics,
+    records,
+    rows: selectEvidence({ rows: resolvedRows, attempts: [] }, from, now, now).rows,
+    samples,
+    availability: available,
+    from,
+    to: now,
+    observedNow: now,
+  });
   const mergesAvailable = !truncated.prs && (available.tasks || Array.isArray(prs));
   const windows = prometheusWindows.map(({ label, ms }) => {
     const from = now - ms;
@@ -58,6 +104,7 @@ export function buildPrometheusMetrics({
     const cycle = percentiles(cycles);
     const trials = (resolvedSources.trial ?? []).filter((event) => within(event.t));
     const passed = trials.filter((event) => event.ok).length;
+    const spend = economicsFor(from);
     const ciCount = (status) => merges.filter((event) => event.ci === status).length;
     const success = ciCount("success");
     const failed = ciCount("failure");
@@ -78,6 +125,11 @@ export function buildPrometheusMetrics({
     return {
       label,
       timings,
+      intervention: available.tasks && available.interventions ? intervention(spend) : null,
+      cost: available.executions && available.reviews ? costs(spend.models) : null,
+      defense: available.tasks
+        ? defense(buildEvolution({ records, availability: { tasks: true }, from, to: now }))
+        : null,
       merged: mergesAvailable ? merges.length : null,
       mergesPerDay: mergesAvailable ? Number(((merges.length * DAY) / ms).toFixed(3)) : null,
       cycleSeconds: mergesAvailable && cycle.count
@@ -102,6 +154,10 @@ export function buildPrometheusMetrics({
     staleMinutes,
     availability: available,
     githubSyncedAt,
+    holds: available.holds ? (holds ?? []).filter((hold) => !hold.resolved && !hold.resolvedAt).length : null,
+    regressions: available.tasks && available.regressions
+      ? economicsFor(now - prometheusWindows.at(-1).ms).regressions
+      : null,
     live: available.tasks
       ? buildLive({
           rows: selectEvidence({ rows: resolvedRows, attempts: [] }, 0, now, now).rows,
@@ -225,6 +281,32 @@ export function renderPrometheusMetrics(snapshot) {
       { value: p50, labels: { kind: labels.kind, percentile: "p50", window: labels.window } },
       { value: p95, labels: { kind: labels.kind, percentile: "p95", window: labels.window } },
     ]));
+  if (snapshot.holds !== null) {
+    gauge(lines, "vega_automation_hold_active", "1 when at least one automation hold is unresolved, otherwise 0.", [
+      { value: Math.min(snapshot.holds, 1) },
+    ]);
+    gauge(lines, "vega_active_automation_holds", "Count of unresolved automation holds.", [{ value: snapshot.holds }]);
+  }
+  for (const [name, group, field, copy] of [
+    ["vega_human_intervention_tasks", "intervention", "tasks", "Count of tasks with human intervention."],
+    ["vega_human_intervention_minutes", "intervention", "minutes", "Measured minutes of ended human interventions."],
+    ["vega_human_intervention_rate_percent", "intervention", "rate", "Percentage of tasks with human intervention."],
+    ["vega_cost_per_success_usd", "cost", "perSuccess", "Recorded cost in USD per successful outcome, only with complete cost coverage."],
+    ["vega_failed_retry_cost_usd", "cost", "failed", "Recorded cost in USD of attempts that did not pass, only when all of them are priced."],
+    ["vega_shift_left_rate_percent", "defense", "shiftLeft", "Percentage of pre-merge catches made by design or mechanical layers."],
+  ])
+    gauge(lines, name, rollingCopy(copy),
+      windows.map((window) => ({ value: window[group]?.[field], labels: { window: window.label } })));
+  gauge(lines, "vega_defense_catches", rollingCopy("Catches attributed to each pre-merge defense layer by task history."),
+    windows.flatMap((window) => (window.defense?.layers ?? []).map(({ layer, count }) =>
+      ({ value: count, labels: { layer, window: window.label } }))));
+  const cohorts = [["7d", snapshot.regressions?.window7d], ["30d", snapshot.regressions?.window30d]];
+  for (const [name, field, copy] of [
+    ["vega_regression_mature_tasks", "matureTasks", "Merged tasks old enough to judge for regressions"],
+    ["vega_regression_rate_percent", "rate", "Percentage of mature merged tasks with a regression"],
+  ])
+    gauge(lines, name, copy + " within the cohort period, over the 30-day lookback ending at the snapshot time.",
+      cohorts.map(([cohort, result]) => ({ value: result?.[field], labels: { cohort } })));
   const syncedAt = Date.parse(snapshot.githubSyncedAt);
   gauge(lines, "vega_github_sync_timestamp_seconds", "Unix timestamp of the cached GitHub synchronization used by this snapshot, in seconds.", [
     { value: snapshot.availability.github && Number.isFinite(syncedAt) ? Math.floor(syncedAt / 1000) : null },
