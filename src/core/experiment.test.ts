@@ -208,3 +208,19 @@ test('parseExperiment and compareExperiment require the same matched four cohort
     assert.throws(() => compareExperiment({ trials }), error, `compareExperiment: ${label}`);
   }
 });
+
+test('low and reference tiers must use different models', () => {
+  const tiered = (low: string, reference: string): Json[] =>
+    fourArms().map((row) => ({ ...row, model: row['priceTier'] === 'low' ? low : reference }));
+  const error = /mismatched experiment: low and reference tiers must use different models/;
+  for (const [low, reference] of [['m', 'm'], ['m', ' m\t'], [' m', 'm\n']] as const) {
+    const trials = tiered(low, reference);
+    assert.throws(() => parseExperiment({ trials }), error);
+    assert.throws(() => compareExperiment({ trials }), error);
+    assert.throws(() => summarizeExperiment({ trials }), error);
+  }
+  assert.equal(compareExperiment({ trials: tiered('m', 'M') }).pairedTrials, 1);
+  assert.equal(summarizeExperiment({ trials: tiered('m', 'm').slice(0, 2) }).arms.length, 2);
+  assert.equal(summarizeExperiment({ trials: tiered('m', 'm').slice(2) }).arms.length, 2);
+  assert.throws(() => compareExperiment({ trials: tiered('m', 'm').slice(1) }), /missing arm low\/legacy/);
+});

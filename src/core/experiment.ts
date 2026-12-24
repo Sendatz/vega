@@ -262,6 +262,15 @@ function summarize(matched: MatchedExperiment): ExperimentComparison {
   return { ...matched, arms: matched.arms.map((arm) => summarizeArm(arm.priceTier, arm.gate, arm.trials)) };
 }
 
+function requireDistinctTierModels({ arms }: MatchedExperiment): void {
+  const modelOf = (tier: PriceTier): string | undefined =>
+    arms.find((arm) => arm.priceTier === tier)?.trials[0]?.model.trim();
+  const low = modelOf('low');
+  if (low !== undefined && low === modelOf('reference')) {
+    throw new Error('mismatched experiment: low and reference tiers must use different models');
+  }
+}
+
 function matchFourArms(trials: readonly ExperimentTrial[]): MatchedExperiment {
   const matched = matchArms(trials);
   for (const [priceTier, gate] of armOrder) {
@@ -269,6 +278,7 @@ function matchFourArms(trials: readonly ExperimentTrial[]): MatchedExperiment {
       throw new Error(`mismatched experiment: missing arm ${priceTier}/${gate}`);
     }
   }
+  requireDistinctTierModels(matched);
   return matched;
 }
 
@@ -279,7 +289,9 @@ export function parseExperiment(input: unknown): Experiment {
 }
 
 export function summarizeExperiment(input: unknown): ExperimentComparison {
-  return summarize(matchArms(decodeRows(input).trials));
+  const matched = matchArms(decodeRows(input).trials);
+  requireDistinctTierModels(matched);
+  return summarize(matched);
 }
 
 export function compareExperiment(input: unknown): ExperimentComparison {
