@@ -5,10 +5,19 @@ type ReviewLink = Pick<WorkItem, 'id' | 'pr'> & {
   readonly verdict?: Pick<WorkVerdictRef, 'prRef' | 'headSha'>;
 };
 
+export function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictRecord | undefined {
+  const exact = records.find((record) => record.prRef === prRef);
+  if (exact !== undefined && exact.retired === undefined) return exact;
+  const alias = verdictPrKey(prRef);
+  const matches = records.filter((record) => verdictPrKey(record.prRef) === alias);
+  return matches.find(({ retired }) => retired === undefined) ?? exact ?? matches[0];
+}
+
 export function candidateVerdict(
-  records: readonly VerdictRecord[], items: readonly ReviewLink[], prNumber: number, headSha: string,
+  ledger: readonly VerdictRecord[], items: readonly ReviewLink[], prNumber: number, headSha: string,
 ): VerdictRecord | undefined {
   const pr = String(prNumber);
+  const records = ledger.filter(({ retired }) => retired === undefined);
   const direct = records.filter((record) => verdictPrKey(record.prRef) === pr);
   const linked = items.flatMap((item) => {
     const { verdict } = item;

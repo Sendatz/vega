@@ -61,7 +61,7 @@ import {
   isCommandSafeRef, landingBudgetRecovery, landingCheckCommand, landingMergeCommand, landingRecovery, landingResultForDisplay,
   stackedPreviewAdvice, unresolvedCheckCommand,
 } from './cli-landing-guidance.js';
-import { candidateVerdict } from './core/candidate-verdict.js';
+import { candidateVerdict, findVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason } from './core/landing.js';
@@ -3258,12 +3258,6 @@ function verdictMeasurements(args: Invocation, missionJobKey?: string) {
     ...(cost === undefined ? {} : { estimatedCostUsd: amount(cost, '--cost') }),
     ...(missionJobKey === undefined ? {} : { missionJobKey }),
   } };
-}
-
-function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictRecord | undefined {
-  const alias = verdictPrKey(prRef);
-  return records.find((record) => record.prRef === prRef)
-    ?? records.find((record) => verdictPrKey(record.prRef) === alias);
 }
 
 function verdictAuthPolicy(env: NodeJS.ProcessEnv): VerdictAuthPolicy {
