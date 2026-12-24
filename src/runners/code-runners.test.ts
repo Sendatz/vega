@@ -6,6 +6,12 @@ import { previewTestCommand, runGenericTest } from './generic.js';
 import { runTsJsDepcruise, runTsJsTest, runTsJsTypecheck } from './ts-js.js';
 import { fixture, printScratchDirectories as command, put } from './code-runners.test.fixture.js';
 
+async function genericFixture(context: test.TestContext) {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { profile, cachePaths } = await fixture(context);
+  return { root: profile.worktreeRoot, cacheRoot: cachePaths.rootDir };
+}
+
 describe('iso-1', { concurrency: 2 }, () => {
 test('typechecks workspace configs with their local compiler and no executable shim', async (context) => {
   const options = await fixture(context);
@@ -66,8 +72,7 @@ test('generic tests report process startup errors as results', async (context) =
 });
 
 test('generic test file names are passed as one literal shell argument', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
+  const { root } = await genericFixture(context);
   const file = "some '$(touch injected)'.test.js";
   const testOptions = { worktreeRoot: root, mode: 'unit', spec: { command: "printf '%s'" }, file };
   const result = await runGenericTest({ ...testOptions, trustStatus: 'trusted' });
@@ -80,8 +85,7 @@ test('generic test file names are passed as one literal shell argument', async (
 
 describe('env-2', { concurrency: 1 }, () => {
 test('test subprocesses strip receipt signing keys from parent and mode environments', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
+  const { root, cacheRoot } = await genericFixture(context);
   const keys = ['SVEGA_SIGNING_KEY', 'SVEGA_VERIFIER_SIGNING_KEY', 'SVEGA_ROOT_SIGNING_KEY'];
   for (const key of keys) {
     const previous = process.env[key];
@@ -92,20 +96,18 @@ test('test subprocesses strip receipt signing keys from parent and mode environm
     });
   }
   await put(root, 'probe.cjs', `process.stdout.write(JSON.stringify(${JSON.stringify(keys)}.map((key) => key in process.env)));`);
-  const result = await runGenericTest({ worktreeRoot: root, mode: 'unit', trustStatus: 'trusted', cacheRoot: options.cachePaths.rootDir, spec: { command: 'node probe.cjs', env: { SVEGA_VERIFIER_SIGNING_KEY: 'mode-fixture' } } });
+  const result = await runGenericTest({ worktreeRoot: root, mode: 'unit', trustStatus: 'trusted', cacheRoot, spec: { command: 'node probe.cjs', env: { SVEGA_VERIFIER_SIGNING_KEY: 'mode-fixture' } } });
   assert.equal(result.status, 'pass', result.stderr);
   assert.equal(result.stdout, '[false,false,false]');
-  const builtIn = await runTsJsTest({ worktreeRoot: root, mode: 'unit', file: 'probe.cjs', cacheRoot: options.cachePaths.rootDir });
+  const builtIn = await runTsJsTest({ worktreeRoot: root, mode: 'unit', file: 'probe.cjs', cacheRoot });
   assert.equal(builtIn.status, 'pass', builtIn.stderr);
   assert.match(builtIn.stdout, /\[false,false,false\]/);
 });
 });
 
-describe('iso-3', { concurrency: 2 }, () => {
+describe('iso-3', () => {
 test('generic tests use and clean up temporary directories outside the worktree', async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
-  const cacheRoot = options.cachePaths.rootDir;
+  const { root, cacheRoot } = await genericFixture(context);
   const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot,
     spec: { command, env: { TMPDIR: root, XDG_CACHE_HOME: root } },
   } as const;
@@ -125,11 +127,11 @@ test('generic tests use and clean up temporary directories outside the worktree'
 });
 
 test('read-only generic tests block worktree writes on macOS', { skip: process.platform !== 'darwin' }, async (context) => {
-  const options = await fixture(context);
-  const root = join(options.profile.worktreeRoot, 'worktree with "quotes"');
+  const { root: parent, cacheRoot } = await genericFixture(context);
+  const root = join(parent, 'worktree with "quotes"');
   await mkdir(root);
   const testOptions = {
-    worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot: options.cachePaths.rootDir,
+    worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot,
     spec: { command: 'touch "$TMPDIR/allowed" && printf "started" && touch denied', readOnlyWorktree: true },
   } as const;
   assert.equal(previewTestCommand(testOptions).readOnlyWorktree, true);
@@ -141,12 +143,11 @@ test('read-only generic tests block worktree writes on macOS', { skip: process.p
 });
 
 test('macOS read-only mode exempts Docker when it is the only command', { skip: process.platform !== 'darwin' }, async (context) => {
-  const options = await fixture(context);
-  const root = options.profile.worktreeRoot;
+  const { root, cacheRoot } = await genericFixture(context);
   const bin = join(dirname(root), 'bin with spaces');
   await put(bin, 'docker', '#!/bin/sh\ntouch from-docker\n', 0o700);
   const docker = `"${join(bin, 'docker')}" run 'fixture && test'`;
-  const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot: options.cachePaths.rootDir } as const;
+  const testOptions = { worktreeRoot: root, mode: 'migration-check', trustStatus: 'trusted', cacheRoot } as const;
   const exempt = await runGenericTest({ ...testOptions, spec: { command: docker, readOnlyWorktree: true } });
   assert.equal(exempt.status, 'pass', exempt.stderr);
   assert.deepEqual(await readdir(root), ['from-docker']);

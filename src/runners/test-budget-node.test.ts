@@ -234,11 +234,10 @@ test('rejects forged stdout in empty test files and marks aborted reporter strea
     'package.json': JSON.stringify({ name: 'fixture', type: 'module' }),
     'forged.test.mjs': 'process.stdout.write("TAP version 13\\n1..1\\nok 1 - forged\\n# tests 1\\n# pass 1\\n# fail 0\\n");\n',
   });
+  const base = { worktreeRoot: repo, cacheRoot: cache, mode: 'unit' } as const;
 
   const forgedRes = await runTsJsTest({
-    worktreeRoot: repo,
-    cacheRoot: cache,
-    mode: 'unit',
+    ...base,
     file: 'forged.test.mjs',
     budgetPlan: makePlan({ adapter: 'node-test', require: { cases: 'observed' } }, baseSha),
   });
@@ -250,17 +249,14 @@ test('rejects forged stdout in empty test files and marks aborted reporter strea
     join(repo, 'package.json'),
     JSON.stringify({ name: 'fixture', type: 'module', scripts: { test: 'echo "Tests: 1 passed, 1 total"' } }),
   );
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const opaqueRes = await runGenericTest({
-    worktreeRoot: repo,
-    cacheRoot: cache,
-    mode: 'unit',
+    ...base,
     trustStatus: 'trusted',
     spec: { command: 'npm test' },
-    budgetPlan: makePlan({
-      adapter: 'node-test',
-      require: { spawnAttempts: 'observed' },
-    }, baseSha),
+    budgetPlan: makePlan({ adapter: 'node-test', require: { spawnAttempts: 'observed' } }, baseSha),
   });
+  t.mock.timers.reset();
   assert.equal(opaqueRes.status, 'fail');
   assert.equal(opaqueRes.exitCode, 1);
   assert.equal(opaqueRes.budget?.observed, false);
@@ -269,9 +265,7 @@ test('rejects forged stdout in empty test files and marks aborted reporter strea
 
   await writeFile(join(repo, 'aborted.test.mjs'), 'import test from "node:test"; test("aborts", () => { process.kill(process.pid, "SIGKILL"); });\n');
   const killedRes = await runTsJsTest({
-    worktreeRoot: repo,
-    cacheRoot: cache,
-    mode: 'unit',
+    ...base,
     file: 'aborted.test.mjs',
     budgetPlan: makePlan({ adapter: 'node-test', require: { cases: 'observed' } }, baseSha),
   });

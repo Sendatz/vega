@@ -1,4 +1,3 @@
-import { exec, execFile, type ExecFileException } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -12,6 +11,7 @@ import type {
   CheckExecutionStatus, CustomCheckDefinition, EnvFileAssertion, RawCheckOutput, StaticCheckOptions, TestRunOptions, TestRunResult,
   TrustStatus,
 } from '../types.js';
+import { runBounded, type BoundedHost } from './bounded-command.js';
 import { classifyTestExecution } from './test-evidence.js';
 import { regularNodeSpec } from './direct-node-spec.js';
 import { runObservedNodeTestPlan } from './test-budget-node.js';
@@ -35,6 +35,9 @@ export type GenericCommandExecutor = (
   readonly timedOut?: boolean;
 }>;
 
+const DEFAULT_DEADLINE_MS = 1_800_000;
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
 interface ShellResult {
   readonly exitCode: number;
   readonly stdout: string;
@@ -42,14 +45,15 @@ interface ShellResult {
   readonly failure?: string;
 }
 
-function runShell(command: string, cwd: string, options: {
+async function runShell(command: string, cwd: string, options: {
   readonly timeoutMs?: number | undefined;
   readonly env?: NodeJS.ProcessEnv;
   readonly sandboxProfile?: string;
   readonly directNode?: { readonly executable: string; readonly args: readonly string[] };
   readonly executor?: GenericCommandExecutor;
+  readonly host?: BoundedHost | undefined;
 } = {}): Promise<ShellResult> {
-  const { timeoutMs, env = ambientEnv(), sandboxProfile, directNode, executor } = options;
+  const { timeoutMs, env = ambientEnv(), sandboxProfile, directNode, executor, host } = options;
   if (executor !== undefined && sandboxProfile === undefined) {
     const cleanEnv = withoutReceiptSigningKeys({ ...env, NODE_TEST_CONTEXT: undefined });
     const execOpts = { cwd, env: cleanEnv, timeoutMs: timeoutMs ?? 0 };
@@ -79,29 +83,23 @@ function runShell(command: string, cwd: string, options: {
       }),
     );
   }
-  return new Promise<ShellResult>((resolve) => {
-    const spawnOptions = {
-      cwd,
-      maxBuffer: 16 * 1024 * 1024,
-      env: withoutReceiptSigningKeys({ ...env, NODE_TEST_CONTEXT: undefined }),
-      ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
-    };
-    const collect = (error: ExecFileException | null, stdout: string, stderr: string) => {
-      const code = error?.code;
-      if (error !== null && typeof code !== 'number') {
-        resolve({ exitCode: 1, stdout, stderr, failure: error.message });
-      } else {
-        resolve({ exitCode: typeof code === 'number' ? code : 0, stdout, stderr });
-      }
-    };
-    if (directNode !== undefined) {
-      if (sandboxProfile === undefined) execFile(directNode.executable, [...directNode.args], spawnOptions, collect);
-      else execFile('/usr/bin/sandbox-exec', ['-p', sandboxProfile, directNode.executable, ...directNode.args], spawnOptions, collect);
-    } else if (sandboxProfile === undefined) exec(command, spawnOptions, collect);
-    else execFile('/usr/bin/sandbox-exec', ['-p', sandboxProfile, '/bin/sh', '-c', command], spawnOptions, collect);
-  }).catch((error: unknown) => ({
-    exitCode: 1, stdout: '', stderr: '', failure: error instanceof Error ? error.message : String(error),
-  }));
+  if (command.includes('\0')) {
+    return { exitCode: 1, stdout: '', stderr: '', failure: 'Command must be a string without null bytes' };
+  }
+  const direct = directNode === undefined ? undefined : [directNode.executable, ...directNode.args];
+  const launch = sandboxProfile === undefined
+    ? { command: directNode?.executable ?? command, ...(directNode === undefined ? {} : { args: directNode.args }) }
+    : { command: '/usr/bin/sandbox-exec', args: ['-p', sandboxProfile, ...(direct ?? ['/bin/sh', '-c', command])] };
+  const { exitCode, stdout, stderr, failure } = await runBounded({
+    ...launch,
+    cwd,
+    env: withoutReceiptSigningKeys({ ...env, NODE_TEST_CONTEXT: undefined }),
+    timeoutMs: timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : DEFAULT_DEADLINE_MS,
+    maxBuffer: MAX_OUTPUT_BYTES,
+  }, host);
+  return exitCode === null
+    ? { exitCode: 1, stdout, stderr: '', failure: [failure, stderr].filter(Boolean).join('\n') }
+    : { exitCode, stdout, stderr };
 }
 
 export function isInside(root: string, path: string): boolean {
@@ -131,6 +129,7 @@ async function runCustomCheck(
   worktreeRoot: string,
   env?: NodeJS.ProcessEnv,
   executor?: GenericCommandExecutor,
+  host?: BoundedHost,
 ): Promise<RawCheckOutput> {
   const { command, timeoutMs, tool = 'custom', ratchetMode = 'baseline-fingerprint' } = check;
   const start = performance.now();
@@ -145,6 +144,7 @@ async function runCustomCheck(
     const { root, path: cwd } = await resolveWorktreePath(worktreeRoot, check.cwd ?? '.');
     const { exitCode, stdout, stderr, failure } = await runShell(command, cwd, {
       timeoutMs,
+      host,
       ...(env === undefined ? {} : { env }),
       ...(executor === undefined ? {} : { executor }),
     });
@@ -171,6 +171,7 @@ export async function runGenericCustomChecks(
     readonly trustStatus: TrustStatus;
     readonly trustFix?: string;
     readonly executor?: GenericCommandExecutor;
+    readonly host?: BoundedHost;
   },
 ): Promise<readonly RawCheckOutput[]> {
   const checks = options.policy?.checks ?? [];
@@ -183,7 +184,7 @@ export async function runGenericCustomChecks(
   }
   const results: RawCheckOutput[] = [];
   for (const check of checks) {
-    results.push(await runCustomCheck(check, options.profile.worktreeRoot, options.env, options.executor));
+    results.push(await runCustomCheck(check, options.profile.worktreeRoot, options.env, options.executor, options.host));
   }
   return results;
 }
@@ -258,6 +259,7 @@ export async function runGenericTest(options: TestRunOptions & {
   readonly trustFix?: string;
   readonly dryRun?: boolean;
   readonly executor?: GenericCommandExecutor;
+  readonly host?: BoundedHost;
 }): Promise<TestRunResult> {
   const start = performance.now();
   const { mode, spec, worktreeRoot } = options;
@@ -330,6 +332,7 @@ export async function runGenericTest(options: TestRunOptions & {
       const { exitCode, stdout, stderr, failure } = await runShell(command, worktreeRoot, {
         ...sandbox,
         env: runEnv,
+        host: options.host,
         ...(directNode === undefined ? {} : { directNode }),
         ...(options.executor === undefined ? {} : { executor: options.executor }),
       });

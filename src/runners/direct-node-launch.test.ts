@@ -11,6 +11,7 @@ const script = 'check.cjs';
 const nodeCommand = `'${process.execPath}' '--test' '--test-reporter=spec' '${multiline}' '${script}'`;
 
 async function fixture(context: test.TestContext) {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
   const rootPath = resolveCacheRoot();
   await ensureDir(rootPath);
   const root = await mkdtemp(join(rootPath, 'svega-direct-node-launch-'));
@@ -29,7 +30,7 @@ function run(
   worktreeRoot: string,
   cacheRoot: string,
   command: string,
-  extra: { readonly isolated?: boolean; readonly isolatedCommand?: string; readonly trustStatus?: 'trusted' | 'untrusted'; readonly dryRun?: boolean; readonly file?: string; readonly env?: Readonly<Record<string, string>>; readonly readOnlyWorktree?: boolean } = {},
+  extra: { isolated?: boolean; isolatedCommand?: string; trustStatus?: 'trusted' | 'untrusted'; dryRun?: boolean; file?: string; env?: Readonly<Record<string, string>>; readOnlyWorktree?: boolean } = {},
 ) {
   const { isolatedCommand, env, readOnlyWorktree, ...options } = extra;
   return runGenericTest({
@@ -39,7 +40,7 @@ function run(
   });
 }
 
-describe('direct-node-launch', { concurrency: 2 }, () => {
+describe('direct-node-launch', () => {
 test('runs the selected normal or isolated literal Node pair directly', async (t) => {
   const { worktreeRoot: wt, cacheRoot, marker } = await fixture(t);
   const [normal, isolated] = await Promise.all([
