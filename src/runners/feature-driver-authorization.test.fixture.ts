@@ -39,6 +39,7 @@ export function enterFeatureDriverGitEnv(): void {
 }
 
 export function leaveFeatureDriverGitEnv(): void {
+  if (savedGitEnv.size === 0) return;
   for (const name of Object.keys(process.env)) {
     if (name.startsWith('GIT_') && !savedGitEnv.has(name)) delete process.env[name];
   }

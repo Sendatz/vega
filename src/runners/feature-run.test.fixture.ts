@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { delimiter, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
@@ -10,10 +10,6 @@ export function setupFeatureRunEnv(): void {
   process.env.GIT_CONFIG_GLOBAL = '/dev/null';
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   process.env.GIT_ATTR_NOSYSTEM = '1';
-  const nodeBin = dirname(process.execPath);
-  if (!(process.env.PATH ?? '').startsWith(`${nodeBin}${delimiter}`)) {
-    process.env.PATH = [nodeBin, process.env.PATH].join(delimiter);
-  }
 }
 
 export const entry: FeatureMapEntry = {

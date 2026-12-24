@@ -84,6 +84,11 @@ async function getShortTmpBase(): Promise<string> {
 export async function mission(t: TestContext, { jobIds = ['fix'], base = [], prepare, budget, build }: Mission) {
   const directory = await mkdtemp(join(await getShortTmpBase(), 'ms-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
+  const configHome = process.env['XDG_CONFIG_HOME'];
+  t.after(() => {
+    if (configHome === undefined) delete process.env['XDG_CONFIG_HOME'];
+    else process.env['XDG_CONFIG_HOME'] = configHome;
+  });
   process.env['XDG_CONFIG_HOME'] = join(directory, 'config');
   const repoRoot = join(directory, 'repo');
   copyTemplateDirSync(getScopeBaseTemplate(), repoRoot);

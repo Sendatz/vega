@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { resolveCacheRoot } from '../core/cache.js';
 import { execGit } from '../core/git.js';
@@ -12,7 +12,6 @@ import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixt
 for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
 const gitEnv = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' };
 Object.assign(process.env, gitEnv);
-process.env.PATH = [dirname(process.execPath), process.env.PATH].join(delimiter);
 
 const changed = 'Driver modified the target worktree checkout under test.';
 const checkTree = `

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { tryExecGitSyncInProcess } from '../core/git.js';
@@ -12,13 +12,9 @@ import type { FeatureDriverOptions, FeatureDriverReport } from './feature-driver
 
 export function setupFeatureDriverCoreEnv(): void {
   for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-  process.env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  process.env.GIT_CONFIG_GLOBAL = '/dev/null';
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   process.env.GIT_ATTR_NOSYSTEM = '1';
-  const nodeBin = dirname(process.execPath);
-  if (!(process.env.PATH ?? '').startsWith(`${nodeBin}${delimiter}`)) {
-    process.env.PATH = [nodeBin, process.env.PATH].join(delimiter);
-  }
 }
 
 const driverSource = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
