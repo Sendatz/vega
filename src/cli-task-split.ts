@@ -34,7 +34,7 @@ export interface TaskSplitPorts<TWorktree extends IsolatedSplitWorktree = Isolat
   readonly now?: () => string;
 }
 
-const DISALLOWED_FLAGS = ['bug', 'change', 'pass', 'pass-with-notes', 'pass-notes', 'fail', 'accept-passing-base', 'allow-pass', 'stacked', 'auto-merge', 'merge', 'merge-queue', 'risk-auto', 'dry-run'] as const;
+const DISALLOWED_FLAGS = ['bug', 'change', 'pass', 'pass-with-notes', 'pass-notes', 'fail', 'accept-passing-base', 'allow-pass', 'stacked', 'auto-merge', 'merge', 'merge-commit', 'merge-queue', 'risk-auto', 'dry-run'] as const;
 const DISALLOWED_OPTIONS = ['expected-result', 'contract', 'owner', 'model', 'harness', 'branch', 'worktree', 'timeout-ms', 'test-mode', 'max-diff-lines', 'hard-max-diff-lines', 'by', 'summary', 'finding', 'proof', 'expires-at', 'scope-target', 'scope-decision', 'scope-reason', 'mode', 'trunk', 'reason', 'note', 'tasks'] as const;
 
 function findItemOrThrow(store: WorkStore, rawId: string): WorkItem {

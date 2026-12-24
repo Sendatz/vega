@@ -202,6 +202,7 @@ export interface SafeLandingInput {
   readonly executor?: LandingExecutor;
   readonly dryRun?: boolean;
   readonly mergeQueue?: boolean;
+  readonly mergeCommit?: boolean;
   readonly riskAutoOnly?: boolean;
   readonly riskVerdict?: LandingRiskVerdict;
   readonly requiredChecks?: RequiredCheckList;
@@ -219,6 +220,9 @@ type LandingConfirmation =
   | { readonly kind: 'reviewed'; readonly confirm: CandidateConfirmation };
 
 const reviewedConfirmationBlockedReason = 'Reviewed landing requires explicit confirmation of the pinned merge target.';
+
+export const mergeCommitBlockedReason = '--merge-commit requires an attended full merge. '
+  + 'Remove --auto-merge, --merge-queue, --risk-auto, --stacked and --mode stack.';
 
 const expiredExceptionReason = 'Policy exception is expired or has an invalid expiry. A fresh review is required.';
 
@@ -319,8 +323,11 @@ export async function executeReviewedLanding(input: SafeLandingInput, confirm: C
 
 async function executeLanding({
   repoRoot, prNumber, mode, impact, executor = defaultLandingExecutor, dryRun = false, mergeQueue = false,
-  riskAutoOnly = false, riskVerdict, requiredChecks,
+  mergeCommit = false, riskAutoOnly = false, riskVerdict, requiredChecks,
 }: SafeLandingInput, approval: LandingConfirmation): Promise<SafeLandingResult> {
+  if (mergeCommit && (mode === 'stack' || mergeQueue || riskAutoOnly || approval.kind === 'reviewed')) {
+    return { status: 'blocked', reason: mergeCommitBlockedReason };
+  }
   if (impact.action === 'blocked-no-verdict' || impact.action === 'blocked-unverified-loosening') {
     return { status: 'blocked', reason: impact.reasons.join(' ') };
   }
@@ -357,7 +364,8 @@ async function executeLanding({
     if (!isUnexpired(exceptionExpiresAt)) return { status: 'blocked', reason: expiredExceptionReason };
   }
   if (dryRun) {
-    const action = mergeQueue ? 'request an automatic squash merge for' : 'squash merge';
+    const attended = mergeCommit ? 'create a merge commit for' : 'squash merge';
+    const action = mergeQueue ? 'request an automatic squash merge for' : attended;
     return { status: 'dry-run', reason: `Would ${action} PR #${prNumber} and verify GitHub's response.` };
   }
 
@@ -409,7 +417,7 @@ async function executeLanding({
     if (liveCi.status !== 'passed' && liveCi.status !== 'none-required') {
       return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${liveCi.status}. Read CI again before landing.` };
     }
-    if (exceptionExpiresAt !== undefined) {
+    if (exceptionExpiresAt !== undefined || mergeCommit) {
       const confirmedQueue = queue !== 'absent' ? queue : await readRepositoryQueue(repoRoot, executor, {
         nameWithOwner, url, branch: trunk, trunkSha: evaluatedTrunk,
       }).catch((): QueueAnswer => 'unknown');
@@ -417,6 +425,9 @@ async function executeLanding({
         const unknownCause = queue === 'absent'
           ? `GitHub did not confirm that ${trunk} has no merge queue` : `merge queue rules for ${trunk} are unknown`;
         const cause = confirmedQueue === 'required' ? `${trunk} requires a merge queue` : unknownCause;
+        if (exceptionExpiresAt === undefined) {
+          return { status: 'blocked', reason: `--merge-commit allows only a direct merge, but ${cause}. A merge queue chooses its own merge method.` };
+        }
         return { status: 'blocked', reason: `Policy exception allows only a direct manual landing, but ${cause}. Fix the finding, then run fresh checks and review without the exception.` };
       }
     }
@@ -433,13 +444,13 @@ async function executeLanding({
     if (exceptionExpiresAt !== undefined && !isUnexpired(exceptionExpiresAt)) {
       return { status: 'blocked', reason: expiredExceptionReason };
     }
-    const merge = ['pr', 'merge', pr, '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', evaluatedHead];
+    const merge = ['pr', 'merge', pr, mergeCommit ? '--merge' : '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', evaluatedHead];
     await executor('gh', merge, { cwd: repoRoot });
-    const { state, mergedAt, baseRefName, headRefOid, mergeCommit, autoMergeRequest } = await githubJson(
+    const { state, mergedAt, baseRefName, headRefOid, mergeCommit: landed, autoMergeRequest } = await githubJson(
       repoRoot, executor, ['pr', 'view', pr, '--json', viewFields],
     );
     if (state === 'MERGED' && baseRefName === trunk && headRefOid === evaluatedHead
-      && isMergeTimestamp(mergedAt) && isGitHubObject(mergeCommit) && isCommitSha(mergeCommit.oid)) {
+      && isMergeTimestamp(mergedAt) && isGitHubObject(landed) && isCommitSha(landed.oid)) {
       return { status: 'merged', reason: `GitHub confirmed that PR #${pr} merged into ${trunk}.`, mergedAt, baseRefName };
     }
     if (mergeQueue && state === 'OPEN' && baseRefName === trunk && headRefOid === evaluatedHead) {
