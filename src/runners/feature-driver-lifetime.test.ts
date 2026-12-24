@@ -7,18 +7,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { VerifyDriverSpec } from '../types.js';
 import { runFeatureDrivers } from './feature-driver.js';
 import { enterFeatureDriverGitEnv, leaveFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
+import { expireWhenReady, signal } from './feature-driver-lifetime.test.fixture.js';
 import { featureDriverFixture, fixtureCommand } from './feature-driver.test.fixture.js';
 
 type Role = 'leader' | 'service' | 'child' | 'holder';
-
-function signal(pid: number, value: 0 | 'SIGKILL'): boolean {
-  try {
-    return process.kill(pid, value);
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return false;
-    throw error;
-  }
-}
 
 async function readPid(dir: string, role: Role): Promise<number | undefined> {
   try {
@@ -31,18 +23,19 @@ async function readPid(dir: string, role: Role): Promise<number | undefined> {
   }
 }
 
-async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, roles: readonly Role[]) {
+async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, roles: readonly Role[], limit?: number) {
   const started = performance.now();
   const options = await featureDriverFixture(t);
   const pidDir = dirname(options.repoRoot);
   const envTemplate = { PID_DIR: pidDir, FIXTURE_NODE: process.execPath };
   const pending = new Set(roles);
   try {
-    const report = await runFeatureDrivers({
+    const run = () => runFeatureDrivers({
       ...options,
       featureMap: options.featureMap.filter((entry) => entry.id === 'pay-cli'),
       drivers: [{ ...driver, id: 'cli', envTemplate }],
     });
+    const report = await (limit === undefined ? run() : expireWhenReady(t, run, pidDir, roles, limit));
     const elapsed = performance.now() - started;
     assert.ok(elapsed < 20_000, `driver took ${elapsed}ms`);
     assert.equal(report.features.length, 1);
@@ -73,7 +66,7 @@ async function runOne(t: TestContext, driver: Omit<VerifyDriverSpec, 'id'>, role
   }
 }
 
-describe('feature driver lifetime', { concurrency: 3 }, () => {
+describe('feature driver lifetime', () => {
 before(enterFeatureDriverGitEnv);
 after(leaveFeatureDriverGitEnv);
 
@@ -81,13 +74,14 @@ test('a hung exercise is bounded and its process group is killed', async (t) => 
   const feature = await runOne(t, {
     kind: 'custom', timeoutMs: 120,
     exercise: 'echo $$ > "$PID_DIR/leader.pid"; sleep 60 & echo $! > "$PID_DIR/child.pid"; wait',
-  }, ['leader', 'child']);
+  }, ['leader', 'child'], 120);
   assert.equal(feature.status, 'fail');
   assert.deepEqual(feature.reasons, ['Exercise exceeded 120ms.']);
   assert.equal(feature.steps.exercise?.timedOut, true);
   assert.equal(feature.steps.exercise.exitCode, null);
 });
 
+describe('real clock', { concurrency: 3 }, () => {
 async function failedTeardown(t: TestContext, teardown: string) {
   const feature = await runOne(t, {
     kind: 'api', exercise: fixtureCommand('cli'), teardown, timeoutMs: 5_000,
@@ -149,5 +143,6 @@ test('a timely exit stays successful while another process holds the output', as
   assert.equal(feature.steps.exercise.timedOut, false);
   assert.equal(feature.status, 'pass', JSON.stringify(feature.reasons));
   assert.deepEqual(feature.observed, { answer: '42' });
+});
 });
 });
