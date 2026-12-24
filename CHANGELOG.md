@@ -4,6 +4,24 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-24
+
+### Added
+
+- Prometheus `/metrics` Phase 3-6 gauges and Grafana panels in the local Vega Dashboard (source repository): `vega_automation_hold_active`, `vega_active_automation_holds`, `vega_human_intervention_*`, mature-cohort `vega_regression_*`, `vega_cost_per_success_usd`, `vega_failed_retry_cost_usd`, `vega_shift_left_rate_percent`, `vega_defense_catches`, and `vega_metrics_source_available` for `interventions`, `regressions`, `executions` and `holds`. Absent feeds are omitted instead of reported as `0` (#857).
+- Multi-repository selection and cross-project comparison in the local Vega Dashboard (source repository): `--repos` / `VEGA_REPOS`, `GET /api/v2/repos`, `?repo=<id>` request scoping with `404` on unknown IDs and per-URL ETags, `GET /api/v2/repos/compare` with a shared window, `staleMinutes` and SLO settings and a `nativeSettingsDiffers` flag, and a TopBar repository switcher (#863).
+
+### Changed
+
+- `formal-concurrency.test.js`, `feature-driver-clock.test.js` and `feature-driver.test.js` now run on `windows-latest` CI, after `defaultFormalExecutor` started resolving Windows `.cmd` shims through `resolveCommandLaunch` (#862).
+
+### Fixed
+
+- The remote batch CI rollup treats completed `NEUTRAL` and `SKIPPED` check runs as non-failing, and `cli-post-merge` strips or rejects Unicode bidi and control/format characters (#858).
+- Policy Pack `blockedCommands` now apply recursively to nested shell invocations (`sh -c`, `bash -lc`, wrappers and command chains), and `scripts/release-audit.mjs` rejects NUL-byte content evasion and non-regular tarball entries such as symlinks, hardlinks and special files (#860).
+- Windows command lookup checks every `PATH`-cased environment key in mixed environments, and unsafe-filename guards for Git and pack archives reject `CONIN$`, `CONOUT$`, device stems with trailing spaces or dots, and superscript `COM¹`-`³` / `LPT¹`-`³` (#859).
+- Windows lock acquisition and release retry transient `EPERM`, `EACCES` and `EBUSY` directory contention a bounded number of times without masking permanent filesystem errors, and repeated `process.platform` overrides in unit tests restore the original platform (#861).
+
 ## [0.5.1] - 2026-12-24
 
 ### Added
