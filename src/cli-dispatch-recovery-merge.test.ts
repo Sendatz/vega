@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
   hostStartCount, invokeTask, parseSuccess, readHostEntries, seedCompletedDispatchRecovery, type DispatchRead,
 } from './cli-dispatch-recovery.test.fixture.js';
-import { installFakeGh } from './cli-landing.test.fixture.js';
+import { installFakeGh } from './cli-landing-install.test.fixture.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import type { WorkItem } from './types.js';

@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
-import { installFakeGh, landingEnvironment } from './cli-landing.test.fixture.js';
+import { installFakeGh } from './cli-landing-install.test.fixture.js';
+import { landingEnvironment } from './cli-landing.test.fixture.js';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { envWithoutGh } from './work-cli.test.fixture.js';

@@ -4,7 +4,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { basename, delimiter, join, relative } from 'node:path';
 import type test from 'node:test';
 import { automationHoldDir } from './cli-feature-decision.js';
-import { installFakeGh, landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
+import { installFakeGh } from './cli-landing-install.test.fixture.js';
+import { landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
 import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { copyDirSync, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultVerdictLedgerPath } from './core/verdict-ledger.js';

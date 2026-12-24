@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { runCliLanding } from './cli-landing-admission.js';
-import { installFakeGh } from './cli-landing.test.fixture.js';
+import { installFakeGh } from './cli-landing-install.test.fixture.js';
 import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { markImmediateWorkExecutor } from './runners/work.js';

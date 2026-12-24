@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
   isCommandSafeRef, landingCheckCommand, landingMergeCommand, landingRecovery, stackedPreviewAdvice, unresolvedCheckCommand,
 } from './cli-landing-guidance.js';
-import { installFakeGh } from './cli-landing.test.fixture.js';
+import { installFakeGh } from './cli-landing-install.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 

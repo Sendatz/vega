@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { installFakeGh } from './cli-landing.test.fixture.js';
+import { installFakeGh } from './cli-landing-install.test.fixture.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { loadVerdictLedger, recordVerdict } from './core/verdict-ledger.js';
