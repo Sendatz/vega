@@ -35,9 +35,6 @@ export function fixtureCommand(mode: 'serve' | 'probe' | 'web' | 'api' | 'cli' |
     if (mode === 'cli') {
       return 'test -n "$SVEGA_DB_PATH" && test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && printf "42\\n" > "$SVEGA_DB_PATH" && printf \'{"db":"%s","port":"%s"}\' "$SVEGA_DB_PATH" "$SVEGA_PORT" > "$SVEGA_EVIDENCE_DIR/env.json" && printf \'{"answer":"42"}\' > "$SVEGA_EVIDENCE_DIR/observed.json"';
     }
-    if (mode === 'probe') {
-      return 'test -n "$SVEGA_PORT" && curl -fsS "http://127.0.0.1:$SVEGA_PORT/health" >/dev/null';
-    }
     if (mode === 'api') {
       return 'test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && curl -fsS "http://127.0.0.1:$SVEGA_PORT/api/total" > "$SVEGA_EVIDENCE_DIR/api.json" && cp "$SVEGA_EVIDENCE_DIR/api.json" "$SVEGA_EVIDENCE_DIR/observed.json"';
     }
