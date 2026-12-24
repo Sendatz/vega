@@ -1899,8 +1899,12 @@ function readLinkTarget(path: string): Buffer {
   return process.platform === 'win32' ? Buffer.from(readlinkSync(path).replaceAll('\\', '/')) : readlinkSync(path, 'buffer');
 }
 
+export function isUnsafeWindowsFilename(name: string): boolean {
+  return /[\\~:*?"<>|\x00-\x1f]|[. ]$|^(?:\.git|con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[\d\u00b9\u00b2\u00b3])[. ]*(?:\.|$)/i.test(name);
+}
+
 export function isUnsafeWindowsEntry(name: string, mode = ''): boolean {
-  return process.platform === 'win32' && (mode === '120000' || /[\\~:*?"<>|\x00-\x1f]|[. ]$|^(?:\.git|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name));
+  return process.platform === 'win32' && (mode === '120000' || isUnsafeWindowsFilename(name));
 }
 
 function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {

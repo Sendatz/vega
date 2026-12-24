@@ -31,7 +31,7 @@ import {
 import { evaluateBashCommand } from '../core/guard-engine.js';
 import { evaluateTrunkImpact } from '../core/landing.js';
 import { rejectedLinkedWorkChangeReason } from '../core/review-history.js';
-import { isAbsentFromSystemPathDir } from '../core/path-lookup.js';
+import { collectEnvPathValues, isAbsentFromSystemPathDir } from '../core/path-lookup.js';
 import { reproExercises } from '../core/repro-exercise.js';
 import { isDocumentationOnly } from '../core/risk-policy.js';
 import { ambientEnv, withAmbientEnv } from '../core/signing-env.js';
@@ -202,10 +202,10 @@ const emptySha256 = sha256Hex(Buffer.alloc(0));
 
 export function isBareCommandMissingOnWindows(command: string, cwd: string, env: NodeJS.ProcessEnv): boolean {
   if (!/^[\w.-]+$/.test(command)) return false;
-  const rawPath = Object.entries(env).find(([key, value]) => key.toUpperCase() === 'PATH' && value !== undefined)?.[1];
-  if (rawPath === undefined) return false;
+  const pathValues = collectEnvPathValues(env);
+  if (pathValues.length === 0) return false;
   const names = [...(command.includes('.') ? [command] : []), `${command}.com`, `${command}.exe`];
-  return ![cwd, ...rawPath.split(delimiter).filter(Boolean)].some((dir) => {
+  return ![cwd, ...pathValues.flatMap((raw) => raw.split(delimiter).filter(Boolean))].some((dir) => {
     const directory = resolvePath(cwd, dir.replace(/^"(.*)"$/, '$1'));
     return names.some((name) => !isAbsentFromSystemPathDir(directory, name)
       && lstatSync(join(directory, name), { throwIfNoEntry: false }) !== undefined);
