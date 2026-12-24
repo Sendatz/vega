@@ -1021,8 +1021,8 @@ const opts = parseCliArgs(process.argv.slice(2));
 const fullInventory = await discoverInventory();
 const isFullRun = !opts.changed && opts.files.length === 0;
 
-if (isFullRun && !fullInventory.includes(phase5File)) {
-  process.stderr.write(`required test file is missing: ${phase5File}\n`);
+if (opts.files.length === 0 && !fullInventory.includes(phase5File)) {
+  process.stderr.write(`required test file is missing: ${phase5File}\nRun "npm run build" to compile the tests first.\n`);
   process.exit(1);
 }
 

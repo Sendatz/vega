@@ -30,15 +30,19 @@ const testOnly = [
 ];
 const outside = ['dist/cli.d.ts', 'node_modules/dependency/index.ts', 'scripts/tool.ts'];
 
-function createProject(t: TestContext): string {
-  const root = mkdtempSync(join(tmpdir(), 'svega-package-build-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const config of ['tsconfig.json', 'tsconfig.pack.json']) copyFileSync(projectFile(config), join(root, config));
-  for (const file of [...shipped, ...testOnly, ...outside]) {
+function writeEmptyFiles(root: string, files: readonly string[]): void {
+  for (const file of files) {
     const path = join(root, file);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, '');
   }
+}
+
+function createProject(t: TestContext): string {
+  const root = mkdtempSync(join(tmpdir(), 'svega-package-build-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const config of ['tsconfig.json', 'tsconfig.pack.json']) copyFileSync(projectFile(config), join(root, config));
+  writeEmptyFiles(root, [...shipped, ...testOnly, ...outside]);
   return root;
 }
 
@@ -71,6 +75,24 @@ test('the package build keeps every development compiler option', (t) => {
   const pack = parseConfig(root, 'tsconfig.pack.json').options;
   assert.equal(pack.strict, true);
   assert.deepEqual({ ...pack, configFilePath: undefined }, { ...full, configFilePath: undefined });
+});
+
+test('packing clean or production-only output compiles only shipped modules', async (t) => {
+  const { prepackScript } = await import(projectFile('scripts/prepack.mjs').href);
+  const root = createProject(t);
+  rmSync(join(root, 'dist'), { recursive: true });
+  assert.equal(prepackScript(root), 'build:pack');
+  writeEmptyFiles(root, ['dist/cli.js', 'dist/core/test-budget.js', 'dist/core/nested/deep/test.js']);
+  assert.equal(prepackScript(root), 'build:pack');
+});
+
+test('packing over built tests runs the full development build', async (t) => {
+  const { prepackScript } = await import(projectFile('scripts/prepack.mjs').href);
+  for (const file of ['dist/cli.test.js', 'dist/core/nested/deep/new-module.test.js']) {
+    const root = createProject(t);
+    writeEmptyFiles(root, ['dist/cli.js', file]);
+    assert.equal(prepackScript(root), 'build', file);
+  }
 });
 
 test('the package build differs from the development build only in its compiler project', () => {
