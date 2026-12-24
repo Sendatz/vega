@@ -42,7 +42,8 @@ export function fixtureCommand(mode: 'serve' | 'probe' | 'web' | 'api' | 'cli' |
       return 'test -n "$SVEGA_PORT" && test -n "$SVEGA_EVIDENCE_DIR" && mkdir -p "$SVEGA_EVIDENCE_DIR" && html="$(curl -fsS "http://127.0.0.1:$SVEGA_PORT/")" && printf "%s" "$html" > "$SVEGA_EVIDENCE_DIR/page.html" && title="$(printf "%s" "$html" | sed -n "s/.*<title>\\([^<]*\\)<\\/title>.*/\\1/p")" && st="$(printf "%s" "$html" | sed -n "s/.*<h1 id=\\"status\\">\\([^<]*\\)<\\/h1>.*/\\1/p")" && printf \'{"title":"%s","status":"%s"}\' "$title" "$st" > "$SVEGA_EVIDENCE_DIR/observed.json"';
     }
   }
-  return `${quote(process.execPath)} ${quote(script)} ${mode}`;
+  const command = `${quote(process.execPath)} ${quote(script)} ${mode}`;
+  return mode === 'serve' && process.platform !== 'win32' ? `exec ${command}` : command;
 }
 
 interface CachedDriverRepoTemplate {
