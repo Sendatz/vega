@@ -240,7 +240,7 @@ export async function serveV2({ req, res, url, collect, now }) {
         .update(
           [
             handle.stamp,
-            url.pathname + url.search,
+            req.url,
             jobs ? [range.from, range.to].join("/") : relative || route === "economics" ? Math.floor(now / 60_000) : "",
             JSON.stringify(settings),
             JSON.stringify(factory) ?? "",

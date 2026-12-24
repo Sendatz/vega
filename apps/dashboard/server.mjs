@@ -827,7 +827,7 @@ export function dashboard(source, { allowedOrigins, prometheus = false } = {}) {
       const selected = isScoped ? registry.select(url.searchParams) : registry.entries[0];
       if (!selected) return fail(404);
       const { collect } = selected;
-      if (isConversationRoute(url.pathname) && url.searchParams.has("repo")) url.searchParams.delete("repo");
+      if (isScoped && url.searchParams.has("repo")) url.searchParams.delete("repo");
       if (isConversationRoute(url.pathname))
         return await serveConversations({ req, res, url, service: collect.conversations, origin, readJson });
       if (url.pathname.startsWith("/api/v2/") && isV2Write(req.method, url.pathname))

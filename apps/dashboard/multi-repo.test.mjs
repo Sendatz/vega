@@ -101,6 +101,28 @@ test("an unknown or repeated repository is 404 on every scoped route", async (t)
   assert.equal((await get("/api/v2/repo-settings")).staleMinutes, 1440);
 });
 
+test("a selected repository scopes chat and ETags while the repository index ignores it", async (t) => {
+  const { a, b, send } = await fixture(t);
+  const range = `?from=${Date.now() - 24 * HOUR}&to=${Date.now()}&repo=`;
+  const chat = (id) => send("/api/ask" + range + id, "POST", { engine: "metrics", question: "マージ数は？", turns: [] });
+  for (const [id, own, other] of [[b.id, /1 ?件/, /2 ?件/], [a.id, /2 ?件/, /1 ?件/]]) {
+    const response = await chat(id);
+    assert.equal(response.status, 200);
+    const { answer } = await response.json();
+    assert.match(answer, own);
+    assert.doesNotMatch(answer, other);
+  }
+  assert.equal((await chat("bogus")).status, 404);
+  const empty = (id) => ({ id, repo: "same", collect: { v2: async () => ({ stamp: "", load: async () => ({ timingSamples: [], timingWarnings: [] }) }) } });
+  const twins = await serve(t, createRepoRegistry([empty("one"), empty("two")]));
+  const [one, again, two] = await Promise.all(["one", "one", "two"].map(async (id) => (await twins.send("/api/v2/timings" + range + id)).headers.get("etag")));
+  assert.ok(one);
+  assert.equal(again, one);
+  assert.notEqual(two, one);
+  for (const path of ["/api/v2/repos?", "/api/v2/repos/compare?days=7&"])
+    assert.equal((await send(path + "repo=" + b.id)).status, 200, path);
+});
+
 test("comparison applies one definition to every repository and never turns missing data into zero", async (t) => {
   const { a, b, c, get, send } = await fixture(t);
   await send("/api/v2/repo-settings?repo=" + b.id, "POST", { staleMinutes: 10_000, slo: { windowDays: 30 } });
