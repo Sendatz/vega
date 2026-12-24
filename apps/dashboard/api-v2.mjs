@@ -10,6 +10,7 @@ import { AnnotationLimitError } from "./annotations.mjs";
 import { DEFAULT_REPO_SETTINGS } from "./repo-settings.mjs";
 import { compareProposalRollout } from "./proposals.mjs";
 import { buildNotifications } from "./notifications.mjs";
+import { compareRepos } from "./multi-repo.mjs";
 import {
   buildDistribution,
   buildEvents,
@@ -167,6 +168,22 @@ async function serveNotifications(res, collect, now) {
     evolution: buildEvolution({ ...evolutionInput(ctx), from: now - days * DAY, to: now }),
     now,
   }));
+}
+
+export async function serveRepoIndex({ res, url, registry, now }) {
+  if (url.pathname === "/api/v2/repos") return sendJson(res, 200, registry.describe());
+  const params = url.searchParams;
+  try {
+    const staleMinutes = numeric(params, "staleMinutes", 1440, { min: 1, max: 525_600 });
+    const sloWindowDays = numeric(params, "windowDays", 7, { min: 1, max: 90 });
+    const sloTarget = Number(params.get("target") ?? 99);
+    if (!(sloTarget > 0 && sloTarget <= 100)) throw new RangeError("Invalid target");
+    const normalization = { ...parseRange(params, now), staleMinutes, sloWindowDays, sloTarget };
+    return sendJson(res, 200, await compareRepos(registry.entries, normalization, now));
+  } catch (error) {
+    if (error instanceof RangeError) return res.writeHead(400).end();
+    throw error;
+  }
 }
 
 export async function serveV2({ req, res, url, collect, now }) {

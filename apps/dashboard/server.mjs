@@ -25,7 +25,8 @@ import { pathToFileURL } from "node:url";
 import { selectEvidence } from "./explore.mjs";
 import { enrichRows, flowItems, seriesSources } from "./series-v2.mjs";
 import { indexEvidence, overview, ask } from "./metrics.mjs";
-import { serveV2, serveV2Write, isV2Write } from "./api-v2.mjs";
+import { serveRepoIndex, serveV2, serveV2Write, isV2Write } from "./api-v2.mjs";
+import { createRepoRegistry, repoPaths } from "./multi-repo.mjs";
 import { createOrcaReader } from "./factory.mjs";
 import { parseGitHistory } from "./evolution-v2.mjs";
 import { evidenceStamp, liveEvents } from "./live-events.mjs";
@@ -460,7 +461,7 @@ export async function collector(cwd, env = process.env) {
     }));
     const index = indexEvidence(records, samples, prs, runs, closed);
     return {
-      records, samples, prs, runs, syncedAt, warnings, missing, index, views: new Map(),
+      records, samples, prs, runs, syncedAt, warnings, missing, index, truncatedFeeds, views: new Map(),
       enriched: { rows: enrichRows(index.rows, records, index.recordById), attempts: index.attempts },
       sources: seriesSources(records, samples, prs, runs, index),
       lifecycles: flowItems(records),
@@ -606,6 +607,7 @@ export async function collector(cwd, env = process.env) {
           views.set(id, {
             records, samples, prs, runs, sources, lifecycles, verdicts, economics, evolution,
             recordById: index.recordById,
+            truncatedFeeds: data.truncatedFeeds,
             now: prepared.now,
             get rows() { return evidence().rows; },
             get enrichedRows() { return this.rows; },
@@ -697,6 +699,9 @@ export async function collector(cwd, env = process.env) {
     ]);
     return { dispatch, holds, interventions, orca };
   };
+  collect.id = key;
+  collect.repo = repo;
+  collect.checkout = checkout;
   collect.repoSettings = repoSettings;
   collect.conversations = createConversations({ root: repoRoot });
   collect.annotations = createAnnotations({ root: repoRoot });
@@ -789,10 +794,11 @@ async function sendAsk(req, res, send, request, metadata, json, fail, chat = fal
   }
 }
 
-export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) {
-  const subscribe = collect.liveStamp && liveEvents(collect.liveStamp);
+export function dashboard(source, { allowedOrigins, prometheus = false } = {}) {
+  const registry = source.select ? source : createRepoRegistry(source);
+  const streams = new Map(registry.entries.map(({ id, collect }) => [id, collect.liveStamp && liveEvents(collect.liveStamp)]));
   const extraOrigins = parseAllowedOrigins(allowedOrigins);
-  const withTaskAsk = (settings) => collect.ai.prepareTaskAsk
+  const withTaskAsk = (collect, settings) => collect.ai.prepareTaskAsk
     ? { ...settings, taskAsk: { apple: collect.ai.taskAskApple } }
     : settings;
   return createServer(async (req, res) => {
@@ -816,6 +822,12 @@ export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) 
         .end(JSON.stringify(data));
     try {
       const url = new URL(req.url, origin);
+      const isRepoIndex = /^\/api\/v2\/repos(?:\/compare)?$/.test(url.pathname);
+      const isScoped = !isRepoIndex && /^\/(?:api\/|metrics$)/.test(url.pathname);
+      const selected = isScoped ? registry.select(url.searchParams) : registry.entries[0];
+      if (!selected) return fail(404);
+      const { collect } = selected;
+      if (isConversationRoute(url.pathname) && url.searchParams.has("repo")) url.searchParams.delete("repo");
       if (isConversationRoute(url.pathname))
         return await serveConversations({ req, res, url, service: collect.conversations, origin, readJson });
       if (url.pathname.startsWith("/api/v2/") && isV2Write(req.method, url.pathname))
@@ -837,7 +849,7 @@ export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) 
         }
         if (url.pathname === "/api/settings") {
           try {
-            return json(withTaskAsk(await collect.ai.save(input)));
+            return json(withTaskAsk(collect, await collect.ai.save(input)));
           } catch {
             return fail(400);
           }
@@ -936,9 +948,11 @@ export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) 
         }
       }
       if (req.method !== "GET") return fail(405);
+      if (isRepoIndex) return await serveRepoIndex({ res, url, registry, now: Date.now() });
       if (url.pathname === "/api/v2/stream") {
         if (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")
           return fail(403);
+        const subscribe = streams.get(selected.id);
         return subscribe ? subscribe(res) : fail(404);
       }
       if (url.pathname === "/metrics" && prometheus && typeof collect.prometheus === "function") {
@@ -948,7 +962,7 @@ export function dashboard(collect, { allowedOrigins, prometheus = false } = {}) 
           .end(body);
       }
       if (url.pathname === "/api/settings")
-        return json(withTaskAsk(await collect.ai.settings()));
+        return json(withTaskAsk(collect, await collect.ai.settings()));
       if (url.pathname === "/api/pr") {
         const number = url.searchParams.get("number");
         if (!/^[1-9]\d{0,9}$/.test(number)) return fail(400);
@@ -1005,8 +1019,11 @@ if (
   pathToFileURL(process.argv[1]).href === import.meta.url
 ) {
   const port = Number(process.env.PORT ?? 4310);
-  const collect = await collector(process.argv[2] ?? process.cwd(), { VEGA_SWR: "1", ...process.env });
-  dashboard(collect, {
+  const [primary, ...others] = repoPaths(process.argv.slice(2), process.env, process.cwd());
+  const open = (path) => collector(path, { VEGA_SWR: "1", ...process.env });
+  const skip = (path) => () => void process.stderr.write("Vega · skipped " + path + " (cannot read it as a Git repository)\n");
+  const extra = others.map((path) => open(path).catch(skip(path)));
+  dashboard([await open(primary), ...await Promise.all(extra)].filter(Boolean), {
     allowedOrigins: process.env.VEGA_ALLOWED_ORIGIN,
     prometheus: process.env.VEGA_PROMETHEUS === "1",
   }).listen(port, host, () =>

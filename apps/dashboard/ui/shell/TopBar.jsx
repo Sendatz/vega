@@ -53,6 +53,17 @@ export function DisplayMenu() {
   );
 }
 
+function RepoSwitcher() {
+  const { repoId, repos, defaultRepoId, setRepo } = useApp();
+  const value = repoId ?? defaultRepoId;
+  return (
+    <select aria-label="リポジトリ" value={value} onChange={(event) => setRepo(event.target.value)} style={{ minWidth: 0, maxWidth: 240 }}>
+      {!repos.some(({ id }) => id === value) && <option value={value} disabled>不明なリポジトリ</option>}
+      {repos.map(({ id, repo, root }) => <option key={id} value={id}>{repos.filter((other) => other.repo === repo).length > 1 ? repo + " · " + root : repo}</option>)}
+    </select>
+  );
+}
+
 export default function TopBar({ repo, onPalette }) {
   const app = useApp();
   return (
@@ -64,10 +75,10 @@ export default function TopBar({ repo, onPalette }) {
         </svg>
         <span className="brand-name">Vega</span>
       </a>
-      <span className="repo-badge" title={repo}>
+      {app.repos?.length > 1 ? <RepoSwitcher /> : <span className="repo-badge" title={repo}>
         <BookMarked size={14} aria-hidden="true" />
         <span>{repo ?? "…"}</span>
-      </span>
+      </span>}
       <nav aria-label="メインナビゲーション" className="primary-tabs">
         {mainScreens.map((key) => (
           <a
