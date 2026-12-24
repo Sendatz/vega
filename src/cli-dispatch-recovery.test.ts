@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   appendHostEntry, candidateFor, hostStartCount, invokePlan, invokeTask, ledgerFor, parseSuccess,
-  readHostEntries, roundSnapshot, type CliResult, type DispatchRead, type DispatchWrite,
+  readHostEntries, roundSnapshot, type CliResult, type DispatchRead, type DispatchWrite, type HostEntry,
 } from './cli-dispatch-recovery.test.fixture.js';
 import { defaultDispatchPath } from './core/dispatch-store.js';
 import type { NextRoundPlan } from './core/next-plan.js';
@@ -12,6 +12,25 @@ import type { NoticeState } from './core/notice-state.js';
 import type { PrWatchTarget } from './core/pr-watch-plan.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import { makeFixture } from './work-cli.test.fixture.js';
+
+function simulatedHost(requestId: string, append: (entry: HostEntry) => void) {
+  const receipt = `receipt-${requestId}`;
+  return (result: CliResult) => {
+    if (result.code !== 0 || !(JSON.parse(result.stdout) as DispatchWrite).changed) return;
+    append({ action: 'start', requestId, receipt });
+    append({ action: 'receipt', requestId, receipt });
+  };
+}
+
+test('simulated host starts only for a successful changed issue', () => {
+  const entries: HostEntry[] = [];
+  const host = simulatedHost('request', (entry) => entries.push(entry));
+  host({ code: 1, stdout: '', stderr: 'refused' });
+  host({ code: 0, stdout: JSON.stringify({ changed: false }), stderr: '' });
+  assert.deepEqual(entries, []);
+  host({ code: 0, stdout: JSON.stringify({ changed: true }), stderr: '' });
+  assert.deepEqual(entries.map(({ action }) => action), ['start', 'receipt']);
+});
 
 test('lost dispatch response survives supervisor handoff without a duplicate host start', async (t) => {
   const fx = makeFixture(t);
@@ -76,17 +95,24 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   const invokeAction = (raw: string) => invokeTask(fx, ['task', 'dispatch', '--action=-', '--json'], raw);
   const action = (kind: string, fields: Readonly<Record<string, unknown>> = {}, actor = owner, epoch = generation) =>
     JSON.stringify({ kind, repo, owner: actor, generation: epoch, ...fields });
-  const succeeded = async (raw: string, expectedChanged: boolean) => {
-    const output = parseSuccess<DispatchWrite>(await invokeAction(raw));
+  const accepted = (result: CliResult, expectedChanged: boolean) => {
+    const output = parseSuccess<DispatchWrite>(result);
     assert.equal(output.repo, repo);
     assert.equal(output.changed, expectedChanged);
     owner = output.state.owner;
     generation = output.state.generation;
     return output;
   };
+  const succeeded = async (raw: string, expectedChanged: boolean) => accepted(await invokeAction(raw), expectedChanged);
 
   const requestId = 'recovery-request';
   const receipt = `receipt-${requestId}`;
+  const host = simulatedHost(requestId, (entry) => appendHostEntry(hostLog, entry));
+  const issue = async (raw = action('issue', { requestId })) => {
+    const result = await invokeAction(raw);
+    host(result);
+    return result;
+  };
   const expiresAt = Date.now() + 60_000;
   const reservation = action('reserve', {
     requestId,
@@ -101,12 +127,15 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   assert.equal(replayed.state.generation, 1);
   assert.equal(hostStartCount(hostLog), 0);
 
-  const issued = await succeeded(action('issue', { requestId }), true);
-  if (issued.changed) {
-    appendHostEntry(hostLog, { action: 'start', requestId, receipt });
-    appendHostEntry(hostLog, { action: 'receipt', requestId, receipt });
-  }
+  accepted(await issue(), true);
   assert.equal(hostStartCount(hostLog), 1);
+  const issuedBytes = readFileSync(dispatchPath);
+  const retried = await issue();
+  assert.equal(hostStartCount(hostLog), 1);
+  assert.equal(retried.code, 1);
+  assert.equal(retried.stdout, '');
+  assert.notEqual(retried.stderr, '');
+  assert.deepEqual(readFileSync(dispatchPath), issuedBytes);
   const uncertain = await succeeded(action('uncertain', { requestId }), true);
   assert.equal(uncertain.state.requests.find((request) => request.requestId === requestId)?.status, 'unknown');
 
@@ -132,7 +161,12 @@ test('lost dispatch response survives supervisor handoff without a duplicate hos
   };
 
   expectPreservedFailure(await invokeAction(action('confirm', { requestId, receipt }, ownerA, 1)));
-  expectPreservedFailure(await invokeAction(action('issue', { requestId })));
+  const staleIssue = await issue(action('issue', { requestId }, ownerA, 1));
+  assert.equal(hostStartCount(hostLog), 1);
+  expectPreservedFailure(staleIssue);
+  const takeoverIssue = await issue();
+  assert.equal(hostStartCount(hostLog), 1);
+  expectPreservedFailure(takeoverIssue);
   expectPreservedFailure(await invokeAction(action('reserve', {
     requestId: `${requestId}-duplicate`,
     taskId: readyTask.id,
