@@ -1,7 +1,9 @@
 import type {
   GuardVerdict, LandingAction, ResolvedPolicySet, VerdictAuthPolicy, VerdictRecord, WorkItem,
 } from '../types.js';
-import { execGit, tryIsLooseCommitAncestor, tryResolveLooseCommit, tryResolveSymbolicRef } from './git.js';
+import {
+  execGit, tryCheckGitRefFormat, tryIsLooseCommitAncestor, tryResolveLooseCommit, tryResolveSymbolicRef,
+} from './git.js';
 import type { LandingIntent, PullRequestSelector, PushTarget } from './guard-engine.js';
 import { evaluateTrunkImpact } from './landing.js';
 import { matchesPolicyPattern } from './policy-pack.js';
@@ -89,32 +91,62 @@ async function currentBranchName(repoRoot: string): Promise<string | undefined> 
     .then((out) => out.trim() || undefined, () => undefined);
 }
 
-async function readRemoteHead(repoRoot: string, headRef: string): Promise<string> {
+type GitReader = (args: readonly string[]) => Promise<string>;
+
+async function readRemoteHead(
+  repoRoot: string,
+  headRef: string,
+  readUnknown: () => Promise<string>,
+): Promise<string> {
   const fast = await tryResolveSymbolicRef(repoRoot, headRef);
   if (fast !== undefined) return fast ?? '';
-  return execGit(repoRoot, ['symbolic-ref', '--quiet', headRef]).then((out) => out.trim(), () => '');
+  return readUnknown().then((out) => out.trim(), () => '');
 }
 
-async function resolveTaskBaseBranch(repoRoot: string, baseRef: string): Promise<string> {
+async function inspectExactRef(
+  repoRoot: string,
+  ref: string,
+  readGit: GitReader,
+): Promise<'missing' | 'symbolic' | 'commit'> {
+  const link = await tryResolveSymbolicRef(repoRoot, ref);
+  if (typeof link === 'string') return 'symbolic';
+  const commit = link === null ? await tryResolveLooseCommit(repoRoot, ref) : undefined;
+  if (commit !== undefined) return commit === null ? 'missing' : 'commit';
+  const listing = await readGit([
+    'for-each-ref', '--format=%(refname)\t%(symref)\t%(objecttype)\t%(*objecttype)', '--', ref,
+  ]);
+  const fields = listing.split('\n').map((line) => line.split('\t')).find(([name]) => name === ref);
+  if (fields === undefined) return 'missing';
+  if (fields[1] !== '') return 'symbolic';
+  return fields.includes('commit', 2) ? 'commit' : 'missing';
+}
+
+export async function resolveTaskBaseBranch(
+  repoRoot: string,
+  baseRef: string,
+  readGit: GitReader = (args) => execGit(repoRoot, args),
+): Promise<string> {
   const shorthand = baseRef === 'origin/HEAD';
   const headRef = shorthand ? 'refs/remotes/origin/HEAD' : baseRef;
   const prefix = /^(refs\/remotes\/[^/]+\/)HEAD$/.exec(headRef)?.[1];
   if (prefix === undefined) return normalizeBranchRef(baseRef);
-  if (shorthand && (await refExists(repoRoot, 'refs/heads/origin/HEAD')
-    || await refExists(repoRoot, 'refs/tags/origin/HEAD'))) {
+  if (shorthand && (await inspectExactRef(repoRoot, 'refs/heads/origin/HEAD', readGit) !== 'missing'
+    || await inspectExactRef(repoRoot, 'refs/tags/origin/HEAD', readGit) !== 'missing')) {
     throw new Error('origin/HEAD is ambiguous with a local branch or tag');
   }
-  const target = await readRemoteHead(repoRoot, headRef);
-  const named = target.startsWith(prefix) && !/[~^:]|@\{/.test(target);
-  const nested = named && typeof await tryResolveSymbolicRef(repoRoot, target) === 'string';
-  if (!named || nested || !(await refExists(repoRoot, target))) {
+  const target = await readRemoteHead(repoRoot, headRef,
+    () => readGit(['symbolic-ref', '--quiet', '--no-recurse', headRef]));
+  const named = target.startsWith(prefix) && tryCheckGitRefFormat(target);
+  if (!named || await inspectExactRef(repoRoot, target, readGit) !== 'commit') {
     throw new Error(`${baseRef} does not name one existing remote branch`);
   }
   return target.slice(prefix.length);
 }
 
 async function resolveDefaultBranch(repoRoot: string): Promise<string | undefined> {
-  const sym = await readRemoteHead(repoRoot, 'refs/remotes/origin/HEAD');
+  const headRef = 'refs/remotes/origin/HEAD';
+  const sym = await readRemoteHead(repoRoot, headRef,
+    () => execGit(repoRoot, ['symbolic-ref', '--quiet', headRef]));
   if (sym.startsWith('refs/remotes/origin/')) {
     return sym.slice('refs/remotes/origin/'.length);
   }
