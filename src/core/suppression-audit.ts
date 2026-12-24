@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { ChangedScope, GateFinding, LineRange, RawCheckOutput } from '../types.js';
 
@@ -35,25 +35,35 @@ function scanSuppressions(file: string, source: string, ranges: readonly LineRan
   return findings;
 }
 
+const missingPathCodes: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
+
+function isStrictlyInside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 export async function runSuppressionAudit(
   { worktreeRoot, scope }: { readonly worktreeRoot: string; readonly scope: ChangedScope },
 ): Promise<RawCheckOutput> {
   const start = performance.now();
   const findings: GateFinding[] = [];
   let error: string | undefined;
+  let canonicalRoot: string | undefined;
   for (const [file, ranges] of scope.changedLines) {
     if (ranges.length === 0) continue;
     const path = resolve(worktreeRoot, file);
-    const relativePath = relative(worktreeRoot, path);
-    if (relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) continue;
+    if (!isStrictlyInside(worktreeRoot, path)) continue;
     try {
       if (!lstatSync(path).isFile()) continue;
-      const source = readFileSync(path);
+      canonicalRoot ??= realpathSync.native(worktreeRoot);
+      const canonicalPath = realpathSync.native(path);
+      if (!isStrictlyInside(canonicalRoot, canonicalPath)) continue;
+      const source = readFileSync(canonicalPath);
       if (!source.includes(0)) {
         for (const finding of scanSuppressions(file, source.toString('utf8'), ranges)) findings.push(finding);
       }
     } catch (cause) {
-      if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT') continue;
+      if (cause instanceof Error && 'code' in cause && missingPathCodes.has(cause.code)) continue;
       error = `Unable to read ${file}: ${cause instanceof Error ? cause.message : String(cause)}`;
       break;
     }
