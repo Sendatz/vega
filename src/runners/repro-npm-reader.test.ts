@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { hasNodeTestEvidence, isNpmScriptRepro, npmReportText, npmReproTargets, withoutNpmBanner } from './repro-npm-match.js';
+import { hasNodeTestEvidence, isNpmRepro, isNpmScriptRepro, npmReportText, npmReproTargets, withoutNpmBanner } from './repro-npm-match.js';
 import { banner, bug, jest, posttest, stable, suite, treeSpec, treeTap } from './repro-npm.test.fixture.js';
 import { classifyTestExecution } from './test-evidence.js';
 
@@ -54,7 +54,8 @@ test('recognizes npm script commands, one leading banner, and Node evidence', ()
   }
   for (const line of ['-- test', '-- start', 'runS repro', 'runSc repro', 'run-sc repro', '--prefix app test', '--prefix=app run repro',
     '-w pkg test', '--workspace pkg test', '--loglevel error test', '--silent test', '--workspaces true test', 'test -- args',
-    '--logl error test', '-gw pkg test', '--otp 1 test', '--silent true test', '--offline test', '--prefix=install test']) {
+    '--logl error test', '-gw pkg test', '--otp 1 test', '--silent true test', '--offline test', '--prefix=install test',
+    '--otp install start', '--tag install test', '--user-agent view test']) {
     assert.equal(isNpmScriptRepro(['npm', ...line.split(' ')]), true, line);
   }
   for (const command of [[], ['npm'], ['npm', 'install'], ['npm', 'exec', '--', 'test'], ['pnpm', 'test'], ['npx', 'test'], ['node', 'npm', 'test']]) {
@@ -62,9 +63,11 @@ test('recognizes npm script commands, one leading banner, and Node evidence', ()
   }
   for (const line of ['install start', 'i start', 'install runScript', 'exec start', 'i test', 'run-x', '--prefix test install', 'view pkg test',
     'install -- test', '-- install test', '--prefix app',
-    '--silent install start', '--loglevel error exec start', '--offline i test', '--otp install start', '--silent true view test']) {
+    '--silent install start', '--loglevel error exec start', '--offline i test', '--silent true view test']) {
     assert.equal(isNpmScriptRepro(['npm', ...line.split(' ')]), false, line);
   }
+  assert.equal(isNpmRepro(['npm', 'install']), true);
+  assert.equal(isNpmRepro(['pnpm', 'test']), false);
   assert.equal(withoutNpmBanner('\n> test\n> one\n> two\n\nbody\n'), 'body\n');
   assert.equal(withoutNpmBanner(banner + banner), banner);
   for (const text of ['> quoted\n> text\n\nbody\n', '\n> only one line\n\nbody\n', `log\n${banner}`]) assert.equal(withoutNpmBanner(text), text);

@@ -9,7 +9,6 @@ import { classifyTestExecution } from './test-evidence.js';
 // npm run-script prints this banner to stdout only, with "> " before every line of a multi-line script.
 const BANNER = /^(\r?\n)> [^\r\n]+\1(?:> [^\r\n]*\1)+\1/;
 const SCRIPT_COMMAND = /^(?:t|tst?|test?|start|rum|urn?)$/;
-const CLEAR_VERB = /^(?:i|install|ci|add|exec|x|view|info|show)$/;
 const VALUE_FLAG = /^--?(?:prefix|C|workspace|w|loglevel|userconfig|globalconfig|registry|reg|cache|script-shell|node-options|location|L|include|omit)$/;
 const BOOLEAN_FLAG = /^--(?:silent|offline)$/;
 
@@ -41,7 +40,7 @@ function mayRunNpmScript(args: readonly string[]): boolean {
     const arg = args[index] ?? '';
     if (!/^-./.test(arg)) {
       if (isScriptVerb(arg)) return true;
-      if (!mayBeValue || CLEAR_VERB.test(kebabCase(arg))) return false;
+      if (!mayBeValue) return false;
       mayBeValue = false;
       continue;
     }
@@ -53,9 +52,12 @@ function mayRunNpmScript(args: readonly string[]): boolean {
   return false;
 }
 
+export function isNpmRepro(command: readonly string[]): boolean {
+  return /^npm(?:\.(?:cmd|exe|ps1))?$/i.test(basename(command[0] ?? ''));
+}
+
 export function isNpmScriptRepro(command: readonly string[]): boolean {
-  const [executable = '', ...args] = command;
-  return /^npm(?:\.(?:cmd|exe|ps1))?$/i.test(basename(executable)) && mayRunNpmScript(args);
+  return isNpmRepro(command) && mayRunNpmScript(command.slice(1));
 }
 
 export function withoutNpmBanner(stdout: string): string {
