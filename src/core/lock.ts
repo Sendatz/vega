@@ -62,6 +62,19 @@ function hasCode(error: unknown, ...codes: string[]): boolean {
     && typeof error.code === 'string' && codes.includes(error.code);
 }
 
+const TRANSIENT_CODES = ['EPERM', 'EACCES', 'EBUSY'];
+const MAX_TRANSIENT_RETRIES = 16;
+
+function retryTransient<T>(operation: () => T): T {
+  for (let retries = 0; ; retries += 1) {
+    try {
+      return operation();
+    } catch (error) {
+      if (retries >= MAX_TRANSIENT_RETRIES || !hasCode(error, ...TRANSIENT_CODES)) throw error;
+    }
+  }
+}
+
 function readLockOwnerSync(path: string): (LockHandle & { readonly pid: number }) | undefined {
   try {
     const files = readdirSync(path);
@@ -106,6 +119,11 @@ export async function acquireLock(
   let moved = false;
   try {
     writeFileSync(join(temporary, ownerFile), '');
+    let transientRetries = 0;
+    const countRetry = (error: unknown): void => {
+      if (transientRetries >= MAX_TRANSIENT_RETRIES || !hasCode(error, ...TRANSIENT_CODES)) throw error;
+      transientRetries += 1;
+    };
     for (;;) {
       try {
         renameDir(temporary, path);
@@ -115,15 +133,19 @@ export async function acquireLock(
         return { path, ownerFile };
       } catch (error) {
         const contended = hasCode(error, 'EEXIST', 'ENOTEMPTY')
-          || (hasCode(error, 'EPERM', 'EACCES') && statSync(path, { throwIfNoEntry: false })?.isDirectory() === true);
-        if (!contended) throw error;
+          || (hasCode(error, ...TRANSIENT_CODES)
+            && retryTransient(() => statSync(path, { throwIfNoEntry: false }))?.isDirectory() === true);
+        if (!contended) {
+          countRetry(error);
+          continue;
+        }
       }
-      const owner = readLockOwnerSync(path);
+      const owner = retryTransient(() => readLockOwnerSync(path));
       if (owner === undefined) {
         try {
           rmdirSync(path);
         } catch (error) {
-          if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
+          if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) countRetry(error);
         }
         continue;
       }
@@ -141,7 +163,7 @@ export async function listStaleLocks(lockDir: string): Promise<string[]> {
     for (const entry of readdirSync(lockDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.endsWith('.lock')) continue;
       const path = join(lockDir, entry.name);
-      const owner = readLockOwnerSync(path);
+      const owner = retryTransient(() => readLockOwnerSync(path));
       if (owner === undefined || !pidIsAlive(owner.pid)) stale.push(path);
     }
     return stale.sort();
@@ -151,16 +173,20 @@ export async function listStaleLocks(lockDir: string): Promise<string[]> {
   }
 }
 
-export async function releaseLock({ path, ownerFile }: LockHandle): Promise<void> {
+export async function releaseLock(
+  { path, ownerFile }: LockHandle,
+  { platform = process.platform, removeDir = rmdirSync }: { readonly platform?: NodeJS.Platform; readonly removeDir?: (path: string) => void } = {},
+): Promise<void> {
   try {
-    unlinkSync(join(path, ownerFile));
+    retryTransient(() => unlinkSync(join(path, ownerFile)));
   } catch (error) {
     if (!hasCode(error, 'ENOENT')) throw error;
   }
   try {
-    rmdirSync(path);
+    retryTransient(() => removeDir(path));
   } catch (error) {
-    if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
+    const reclaimable = platform === 'win32' ? TRANSIENT_CODES : ['EBUSY'];
+    if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST', ...reclaimable)) throw error;
   } finally {
     activeInProcessLocks.delete(path);
     bumpInProcessLockEpoch(path);

@@ -17,9 +17,14 @@ const safeNames = [
   'auxiliary.md', 'com.ts', 'COM\u2074', 'my con.txt', '.gitignore', '.github', 'svega-pack.json', '\u8868.md',
 ];
 
+const realPlatform = process.platform;
+const platformRestoringContexts = new WeakSet<TestContext>();
+
 function setPlatform(t: TestContext, value: NodeJS.Platform): void {
-  const { platform } = process;
-  t.after(() => Object.defineProperty(process, 'platform', { value: platform }));
+  if (!platformRestoringContexts.has(t)) {
+    platformRestoringContexts.add(t);
+    t.after(() => Object.defineProperty(process, 'platform', { value: realPlatform }));
+  }
   Object.defineProperty(process, 'platform', { value });
 }
 
@@ -58,4 +63,16 @@ test('pack archives that name Windows devices or streams are refused on Windows 
   }
   setPlatform(t, 'linux');
   assert.doesNotThrow(() => assertSafeTarListing(unsafeEntries.join('\n')));
+});
+
+test('the real platform is restored after a test switches platforms more than once', async (t) => {
+  for (const platforms of [['win32', 'linux'], ['linux', 'win32']] as const) {
+    await t.test(platforms.join(' then '), (subtest) => {
+      for (const platform of platforms) {
+        setPlatform(subtest, platform);
+        assert.equal(process.platform, platform);
+      }
+    });
+    assert.equal(process.platform, realPlatform);
+  }
 });
