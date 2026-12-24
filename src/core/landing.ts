@@ -336,12 +336,28 @@ function reviewedQueueBlock(mergeQueue: boolean, branch: string, before: QueueAn
   return `Reviewed landing cannot merge directly because ${cause}.`;
 }
 
+const repositoryView = ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'];
+
+async function confirmedRepositoryBlock({
+  repoRoot, executor, nameWithOwner, url, branch, trunkSha,
+}: ReadTargetRequiredCiInput): Promise<string | undefined> {
+  const current = await githubJson(repoRoot, executor, repositoryView).catch(() => undefined);
+  if (current === undefined) return 'The repository could not be read after confirmation. Try landing again.';
+  const { defaultBranchRef: ref } = current;
+  const sameBranch = isGitHubObject(ref) && ref.name === branch
+    && (!Object.hasOwn(ref, 'target') || (isGitHubObject(ref.target) && ref.target.oid === trunkSha));
+  if (sameBranch && current.nameWithOwner === nameWithOwner && current.url === url) return undefined;
+  return 'The repository, its default branch or that branch\'s commit changed during confirmation. Evaluate the landing again.';
+}
+
 async function confirmedTargetBlock(target: ReadTargetRequiredCiInput, pr: string, prFields: string,
   requiredChecks: RequiredCheckList | undefined, queueBlock: (live: QueueAnswer) => string | undefined): Promise<string | undefined> {
   const { repoRoot, executor, branch, headSha } = target;
   const { ci, queue } = await readTargetLandingPolicy(target);
   const liveBlock = requiredCiBlock(ci, headSha);
   if (liveBlock !== undefined) return 'reason' in ci ? `${liveBlock} ${ci.reason}` : liveBlock;
+  const repositoryBlock = await confirmedRepositoryBlock(target);
+  if (repositoryBlock !== undefined) return repositoryBlock;
   const current = await githubJson(repoRoot, executor, ['pr', 'view', pr, '--json', prFields]).catch(() => undefined);
   if (current === undefined) return `PR #${pr} could not be read after confirmation. Try landing again.`;
   const { state, mergedAt, baseRefName, headRefOid, statusCheckRollup } = current;
@@ -412,9 +428,7 @@ async function executeLanding({
   const pr = String(prNumber);
   const viewFields = 'state,mergedAt,baseRefName,headRefOid,mergeCommit' + (mergeQueue ? ',autoMergeRequest' : '');
   try {
-    const { defaultBranchRef, nameWithOwner, url } = await githubJson(
-      repoRoot, executor, ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'],
-    );
+    const { defaultBranchRef, nameWithOwner, url } = await githubJson(repoRoot, executor, repositoryView);
     if (!isGitHubObject(defaultBranchRef) || typeof defaultBranchRef.name !== 'string' || !defaultBranchRef.name.trim()) {
       return { status: 'blocked', reason: 'GitHub did not identify the repository default branch.' };
     }

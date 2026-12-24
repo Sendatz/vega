@@ -80,7 +80,7 @@ async function landReviewed(mergeQueue: boolean, before: Remote, during: Remote,
 }
 
 const PREFLIGHT = ['repo', 'pr', 'branch', 'rules', 'ci'];
-const REREAD = ['confirm', 'branch', 'rules', 'ci', 'pr'];
+const REREAD = ['confirm', 'branch', 'rules', 'ci', 'repo', 'pr'];
 
 const accepted: readonly (readonly [string, boolean, unknown, unknown])[] = [
   ['direct reviewed landing merges when no queue is required throughout', false, ABSENT, ABSENT],
