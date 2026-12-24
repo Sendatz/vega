@@ -1336,7 +1336,7 @@ async function withLedgerLock<T>(ledgerPath: string, operation: () => Promise<T>
   for (;;) {
     const epochBefore = readInProcessLockEpoch(lockDir, name);
     const lock = await acquireLock(lockDir, name).catch((error: unknown) => {
-      if (error instanceof Error && / is held by PID \d+$/.test(error.message) && performance.now() < deadline) {
+      if (error instanceof Error && / is held by PID \d+/.test(error.message) && performance.now() < deadline) {
         return undefined;
       }
       throw error;

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createLockOwners, hasCode, type LockOwners } from './lock-owner.js';
+import { createLockOwners, hasCode, type LockOwners, type OwnerState } from './lock-owner.js';
 
 export interface LockHandle {
   readonly path: string;
@@ -88,8 +88,8 @@ function readLockOwnerSync(path: string): (LockHandle & { readonly pid: number }
   }
 }
 
-function ownerIsGone({ path, ownerFile, pid }: LockHandle & { readonly pid: number }, owners: LockOwners): boolean {
-  return owners.isGone(pid, () => {
+function ownerState({ path, ownerFile, pid }: LockHandle & { readonly pid: number }, owners: LockOwners): OwnerState {
+  return owners.stateOf(pid, join(path, ownerFile), () => {
     try {
       return retryTransient(() => readFileSync(join(path, ownerFile), 'utf8'));
     } catch (error) {
@@ -99,8 +99,7 @@ function ownerIsGone({ path, ownerFile, pid }: LockHandle & { readonly pid: numb
 }
 
 export async function acquireLock(
-  lockDir: string, name: string,
-  { renameDir = renameSync, owners = systemOwners }: {
+  lockDir: string, name: string, { renameDir = renameSync, owners = systemOwners }: {
     readonly renameDir?: (from: string, to: string) => void; readonly owners?: LockOwners;
   } = {},
 ): Promise<LockHandle> {
@@ -117,7 +116,7 @@ export async function acquireLock(
   }
   let moved = false;
   try {
-    writeFileSync(join(temporary, ownerFile), owners.evidence());
+    writeFileSync(join(temporary, ownerFile), owners.evidence(temporary));
     let transientRetries = 0;
     const countRetry = (error: unknown): void => {
       if (transientRetries >= MAX_TRANSIENT_RETRIES || !hasCode(error, ...TRANSIENT_CODES)) throw error;
@@ -148,7 +147,13 @@ export async function acquireLock(
         }
         continue;
       }
-      if (!ownerIsGone(owner, owners)) throw new Error(`Lock ${name} is held by PID ${owner.pid}`);
+      const state = ownerState(owner, owners);
+      if (state === 'undecided' && retryTransient(() => readLockOwnerSync(path))?.ownerFile !== owner.ownerFile) continue;
+      if (state !== 'gone') {
+        const recovery = state === 'held' ? '' : ', but this process cannot verify whether that owner still runs. Confirm that no process on '
+          + `any host or container sharing this directory owns the lock, then delete only this file and retry: ${join(path, owner.ownerFile)}`;
+        throw new Error(`Lock ${name} is held by PID ${owner.pid}${recovery}`);
+      }
       await releaseLock(owner);
     }
   } finally {
@@ -163,7 +168,7 @@ export async function listStaleLocks(lockDir: string, owners: LockOwners = syste
       if (!entry.isDirectory() || !entry.name.endsWith('.lock')) continue;
       const path = join(lockDir, entry.name);
       const owner = retryTransient(() => readLockOwnerSync(path));
-      if (owner === undefined || ownerIsGone(owner, owners)) stale.push(path);
+      if (owner === undefined || ownerState(owner, owners) === 'gone') stale.push(path);
     }
     return stale.sort();
   } catch (error) {
