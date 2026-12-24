@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { ensureDir } from '../core/cache.js';
+import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 import { playwrightConfigs } from '../core/stack-detector.js';
 import type { CachePaths, TrustStatus, VerifyPackConfig } from '../types.js';
 import { isInside } from './generic.js';
@@ -159,8 +160,8 @@ export async function runUiVerify(options: {
     const runDir = await mkdtemp(join(evidenceDir, 'playwright-'));
     const run = planRun(target, runDir, options.specFilter);
     plan = run.plan;
-    const env = {
-      ...process.env,
+    const env = withoutReceiptSigningKeys({
+      ...ambientEnv(),
       ...options.packConfig?.env,
       SVEGA_EVIDENCE_DIR: runDir,
       SVEGA_ARTIFACT_DIR: plan.artifactDir,
@@ -170,7 +171,7 @@ export async function runUiVerify(options: {
       PLAYWRIGHT_JSON_OUTPUT_FILE: plan.reportPath,
       PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: join(runDir, 'last-run.json'),
       PLAYWRIGHT_TRANSFORM_CACHE_DIR: join(runDir, 'transform-cache'),
-    };
+    });
     const start = Date.now();
     const command = custom ?? 'playwright';
     const result = await (options.executor === undefined ? execute(command, run.args, cwd, env, custom !== undefined, repositoryTrusted)
