@@ -78,8 +78,9 @@ import { appendOutcomeTrail, buildMorningDigest, formatMorningDigestMarkdown, fo
 import { buildBootstrapManifest, derivePackId, formatBootstrapText, parseBootstrapState, scanRepository, validatePackId } from './core/pack-bootstrap.js';
 import { migratePackManifest } from './core/pack-migrate.js';
 import { promotePolicyPack } from './core/pack-promote.js';
-import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, loadPackRegistry, parsePackSource, readWorktreeDirectoryPack, resolvePackSource,
-  resolvePackSourceReadOnly, resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
+import { bundlePolicyPack, computeDirectorySha256, computeFileSha256, inspectPackAssets, loadPackRegistry, parsePackSource,
+  publishLocalPackSnapshot, readVerifiedPinnedPackManifest, readWorktreeDirectoryPack, resolvePackSource, resolvePackSourceReadOnly,
+  resolvePolicyAsset, savePackRegistry } from './core/pack-sources.js';
 import { runPatternAudit } from './core/pattern-audit.js';
 import { evaluatePostMergeWatch } from './core/post-merge-watch.js';
 import type { LandedChecks } from './core/post-merge-watch.js';
@@ -332,7 +333,8 @@ const commands = {
       + '       svega pack create <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>]\n'
       + '       svega pack register <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust]\n'
       + '       svega pack unregister <id> | validate <path> | show-active | bundle <dir> --out <file.tgz>\n'
-      + '       svega pack sync [--update-all-checksums] [--ttl-seconds <n>]\n'
+      + '       svega pack sync [<pack-id>] [--update-checksum] [--update-all-checksums] [--ttl-seconds <n>]\n'
+      + '       svega pack update <id-or-dir> --from <file|-> [--dry-run] [--force]\n'
       + '       svega pack migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
       + '       svega pack add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
       + '       svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--regex] [--files <glob>] [--suggested-fix <hint>] [--severity <error|warn>] [--ratchet-mode <diff-lines|diff-files|baseline-fingerprint>] [--samples <path> [--promote <pack-dir>] [--cause <cause-id>] [--at <UTC>] [--no-record]]\n'
@@ -347,7 +349,7 @@ const commands = {
     options: {
       scope: option, extends: repeated, out: option, id: option, sha256: option, header: repeated,
       'match-repo': repeated, 'match-org': repeated, trust: flag,
-      'update-all-checksums': flag, force: flag, 'ttl-seconds': option, command: option, write: option,
+      'update-all-checksums': flag, 'update-checksum': flag, from: option, force: flag, 'ttl-seconds': option, command: option, write: option,
       apply: flag, all: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'skip-history': flag, 'no-mine': flag,
       'model-hints': flag,
       to: option, 'include-checks-tests-and-verify': flag, 'keep-executables': flag,
@@ -1060,7 +1062,8 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
     ? await prepareLandedSources({ root, status: repo.trust.status, store: repo.store,
       overlayPacks: overlay?.packs ?? [], registrations }, readOnly.landedSourceRoot)
     : undefined;
-  const resolved = await Promise.all([...registrations, ...local].map(async (registration) => {
+  const failedPinned: { readonly registration: PackRegistration; readonly pinnedManifest: PolicyPackManifest; readonly error: unknown }[] = [];
+  const resolved = (await Promise.all([...registrations, ...local].map(async (registration) => {
     const repoLocal = !registeredIds.has(registration.id);
     if (!repoLocal && registration.sha256 === undefined) throw new Error(`Pack ${registration.id} requires a SHA-256 pin. Run: svega pack sync`);
     const source = mission === undefined || repoLocal ? registration : await missionPackRegistration(registration, mission.source.root);
@@ -1069,17 +1072,30 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
     if (landedRegistrations !== undefined && !repoLocal && landedRegistration === undefined) {
       throw new Error(`Landed pack mapping is missing for ${registration.id}.`);
     }
-    const resolved = directory ?? await (landedRegistration === undefined
-      ? (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions))
-      : resolvePackSourceReadOnly(landedRegistration, sourceOptions));
-    return { ...resolved, registration, repoLocal };
-  }));
-  const matchFiles = files ?? (resolved.some(({ manifest }) => manifest.match?.files?.length)
+    try {
+      const resolved = directory ?? await (landedRegistration === undefined
+        ? (readOnly ? resolvePackSourceReadOnly(source, sourceOptions) : resolvePackSource(source, sourceOptions))
+        : resolvePackSourceReadOnly(landedRegistration, sourceOptions));
+      return [{ ...resolved, registration, repoLocal }];
+    } catch (error) {
+      const pinnedManifest = repoLocal || mission !== undefined || landedRegistrations !== undefined
+        ? undefined
+        : await readVerifiedPinnedPackManifest(source, sourceOptions);
+      if (pinnedManifest === undefined) throw error;
+      failedPinned.push({ registration, pinnedManifest, error });
+      return [];
+    }
+  }))).flat();
+  const matchFiles = files ?? ([...resolved.map(({ manifest }) => manifest), ...failedPinned.map(({ pinnedManifest }) => pinnedManifest)]
+    .some(({ match }) => match?.files?.length)
     ? ((await tryListWorktreeFilesFast(root, 'cached-and-others'))
       ?? (await execGit(root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)) : []);
   const identity = mission?.source ?? { root: repo.identityRoot ?? root, name, org };
   const context = { cwd: identity.root, stack, repoName: identity.name, dependencies, files: matchFiles,
     ...(identity.org === undefined ? {} : { org: identity.org }) };
+  for (const { registration, pinnedManifest, error } of failedPinned) {
+    if (matchesPack(pinnedManifest, context) || (repo.trust.status === 'trusted' && requested.has(registration.id))) throw error;
+  }
   const byId = new Map(resolved.map((entry) => [entry.registration.id, entry]));
   const ordered = new Map<string, typeof resolved[number]>();
   const visiting = new Set<string>();
@@ -1090,6 +1106,9 @@ async function resolvePolicy(args: Invocation, repo: Awaited<ReturnType<typeof r
     visiting.add(id);
     for (const parent of entry.manifest.extends ?? []) {
       if (parent === 'core') continue;
+      const failedParent = failedPinned.find(({ registration }) => registration.id === parent)
+        ?? (byId.has(parent) ? undefined : failedPinned.find(({ pinnedManifest }) => pinnedManifest.id === parent));
+      if (failedParent !== undefined) throw failedParent.error;
       const parentEntry = byId.get(parent) ?? resolved.find(({ manifest }) => manifest.id === parent);
       if (parentEntry === undefined) throw new Error(`Policy pack ${id} extends an unknown pack: ${parent}`);
       include(parentEntry);
@@ -1717,9 +1736,10 @@ async function packAddRule(args: Invocation, operand: string | undefined): Promi
     filePatternChecks: [...existingChecks, rule],
   });
 
-  await assertStatePaths(args, [manifestPath, registryPath]);
+  const { cachePacksDir } = packResolverOptions(args, args.cwd);
+  await assertStatePaths(args, [manifestPath, registryPath, cachePacksDir]);
   await writeJsonAtomic(manifestPath, updated);
-  const sha256 = await computeDirectorySha256(packDir);
+  const { sha256 } = await publishLocalPackSnapshot(packDir, cachePacksDir);
   const now = new Date().toISOString();
   const nextRegistrations = registrations.map((entry) =>
     entry.id === packId ? { ...entry, sha256, lastSyncedAt: now } : entry,
@@ -1961,7 +1981,8 @@ async function applyPackManifestMigration(
   migratedManifest: PolicyPackManifest,
   repoRootPath: string | undefined,
 ): Promise<{ readonly sha256: string; readonly nextRegistrations: readonly PackRegistration[] }> {
-  const pathsToProtect = pins.length === 0 ? [manifestPath] : [manifestPath, registryPath];
+  const { cachePacksDir } = packResolverOptions(args, repoRootPath ?? args.cwd);
+  const pathsToProtect = [manifestPath, cachePacksDir, ...(pins.length === 0 ? [] : [registryPath])];
   await assertStatePaths(args, pathsToProtect);
   if (repoRootPath !== undefined) await assertOutsideAllWorktrees(repoRootPath, ...pathsToProtect);
   if (await isInsideAnyGitWorktree(packDir) || await isInsideAnyGitWorktree(manifestPath)) {
@@ -1980,7 +2001,9 @@ async function applyPackManifestMigration(
     await assertWritableIfExists(manifestPath);
     await writeJsonAtomic(manifestPath, migratedManifest);
     modifiedManifest = true;
-    const sha256 = await computePromotedPackSha256(packDir, manifestPath, pins);
+    const sha256 = pins.length > 0 && pins.every(({ target }) => target === 'manifest')
+      ? await computeFileSha256(manifestPath)
+      : (await publishLocalPackSnapshot(packDir, cachePacksDir)).sha256;
     if (pins.length === 0) {
       return { sha256, nextRegistrations: registrations };
     }
@@ -2199,6 +2222,53 @@ async function packMigrate(args: Invocation, operand: string | undefined): Promi
   return apply && hadError ? 1 : 0;
 }
 
+async function packUpdate(args: Invocation, operand: string | undefined): Promise<number> {
+  const target = required(operand, 'Pack ID or directory');
+  const from = required(args.value('from'), '--from');
+  const root = await repoRoot(args.cwd).catch(() => undefined);
+  const registryPath = join(args.configDir, 'packs.json');
+  const registrations = await loadPackRegistry(registryPath);
+  const registered = registrations.find(({ id }) => id === target);
+  const parsed = registered === undefined ? undefined : parsePackSource(registered.source, root ?? args.cwd);
+  if (parsed !== undefined && parsed.kind !== 'file' && parsed.kind !== 'in-repo') {
+    throw new Error(`Remote pack ${target} cannot be updated in place; update the remote source and run svega pack sync ${target}.`);
+  }
+  const packDir = await realpath(parsed?.path ?? resolve(args.cwd, target));
+  if (!(await lstat(packDir)).isDirectory()) throw new Error(`Pack path must be a local directory: ${packDir}`);
+  const manifestPath = join(packDir, 'svega-pack.json');
+  await assertRegularManifest(manifestPath);
+  if (parsed?.kind === 'in-repo' || await isInsideAnyGitWorktree(packDir)) {
+    throw new Error(`In-repo pack ${target} cannot be rewritten by Vega; edit it in the repository.`);
+  }
+  const pins = await findLocalPackPins(registrations, packDir, manifestPath, root ?? args.cwd);
+  if (!args.flag('force')) {
+    for (const { registration, target: pinned } of pins) {
+      await assertPackMatchesPin(registration, pinned === 'directory' ? packDir : manifestPath);
+    }
+  }
+  const text = from === '-' ? await readStreamText(args.io.stdin ?? process.stdin) : await readFile(resolve(args.cwd, from), 'utf8');
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`--from is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const candidate = validatePolicyPack(json);
+  const expectedId = pins[0]?.registration.id;
+  if (expectedId !== undefined && candidate.id !== expectedId) {
+    throw new Error(`Pack ID ${candidate.id} does not match registered pack ${expectedId}; keep the ID or register a new pack.`);
+  }
+  inspectPackAssets(candidate, packDir, from, pins.some(({ target: pinned }) => pinned === 'manifest'));
+  if (args.flag('dry-run')) {
+    args.print({ dryRun: true, packId: candidate.id, packDir, registered: pins.length > 0 },
+      `Update for pack ${candidate.id} is valid; nothing was written.`);
+    return 0;
+  }
+  const { sha256 } = await applyPackManifestMigration(args, packDir, manifestPath, registryPath, registrations, pins, candidate, root);
+  args.print({ updated: true, packId: candidate.id, packDir, sha256 }, `Updated pack ${candidate.id}\n  sha256: ${sha256}\nnext: svega check`);
+  return 0;
+}
+
 async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
   const [rawAction = defaultAction, operand] = args.positionals;
   const actionMap: Readonly<Record<string, string>> = {
@@ -2216,6 +2286,7 @@ async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
     'show-active': 'explain',
     explain: 'explain',
     migrate: 'migrate',
+    update: 'update',
     'add-pattern-check': 'add-rule',
     'add-rule': 'add-rule',
     'synth-rule': 'synth-rule',
@@ -2242,6 +2313,7 @@ async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
   const registries = () => loadPackRegistry(registryPath);
   if (action === 'bootstrap') return packBootstrap(args);
   if (action === 'migrate') return packMigrate(args, operand);
+  if (action === 'update') return packUpdate(args, operand);
   if (action === 'promote') return packPromote(args, operand);
   if (action === 'add-rule') return packAddRule(args, operand);
   if (action === 'synth-rule') return packSynthRule(args);
@@ -2345,17 +2417,23 @@ async function pack(args: Invocation, defaultAction = 'list'): Promise<number> {
   const entries = await registries();
   const now = new Date().toISOString();
   if (action === 'sync') {
-    const force = args.flag('update-all-checksums') || args.flag('force');
+    if (operand === undefined && args.flag('update-checksum')) {
+      throw new Error('--update-checksum requires a pack ID (or use --update-all-checksums)');
+    }
+    const targets = operand === undefined ? entries : entries.filter(({ id }) => id === operand);
+    if (operand !== undefined && targets.length === 0) throw new Error(`Unknown registered policy pack: ${operand}`);
+    const force = args.flag('update-checksum') || args.flag('update-all-checksums') || args.flag('force');
     const ttl = args.value('ttl-seconds');
     const ttlSeconds = ttl === undefined ? undefined : integer(ttl, '--ttl-seconds');
     const syncOptions = force || ttlSeconds === undefined ? options : { ...options, ttlSeconds };
     const synced: { registration: PackRegistration; fromCache: boolean }[] = [];
-    for (const entry of entries) {
+    for (const entry of targets) {
       const { sha256: pin, ...unpinned } = entry;
       const { sha256, cached, fromCache = cached } = await resolvePackSource(force ? unpinned : entry, syncOptions);
       synced.push({ registration: { ...entry, sha256, lastSyncedAt: now }, fromCache });
     }
-    await savePackRegistry(synced.map(({ registration }) => registration), registryPath);
+    const updated = new Map(targets.map((entry, index) => [entry, synced[index]?.registration]));
+    await savePackRegistry(entries.map((entry) => updated.get(entry) ?? entry), registryPath);
     args.print(synced.map(({ registration, fromCache }) => ({ ...registration, fromCache })), [
       `Synced ${synced.length} policy packs`,
       ...synced.map(({ registration, fromCache }) => `  ${registration.id} — ${fromCache ? 'cache hit' : 'refreshed'}`),

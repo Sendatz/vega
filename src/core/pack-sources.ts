@@ -309,7 +309,7 @@ function inspectFormalDirAsset(manifest: PolicyPackManifest, base: string, sourc
   }
 }
 
-function inspectPackAssets(manifest: PolicyPackManifest, base: string, source: string, manifestOnly = false): void {
+export function inspectPackAssets(manifest: PolicyPackManifest, base: string, source: string, manifestOnly = false): void {
   const config = manifest.verify?.config;
   const assets = [
     ['contract.openApiSpec', manifest.contract?.openApiSpec],
@@ -487,6 +487,23 @@ async function publishSnapshot(cache: string, folder: string, sha256: string): P
     if (await computeDirectorySha256(destination) !== sha256) throw new Error('Cached pack snapshot has changed');
   }
   return destination;
+}
+
+export async function publishLocalPackSnapshot(
+  packDir: string,
+  cachePacksDir: string,
+): Promise<{ readonly sha256: string; readonly snapshotDir: string }> {
+  const cache = await resolveProspectivePath(resolve(cachePacksDir));
+  if (isInside(await realpath(packDir), cache)) throw new Error('Pack cache must be outside the policy pack directory');
+  await mkdir(cache, { recursive: true, mode: 0o700 });
+  const stage = await mkdtemp(join(cache, '.publish-'));
+  try {
+    const folder = join(stage, 'pack');
+    const sha256 = await captureDirectory(packDir, folder);
+    return { sha256, snapshotDir: await publishSnapshot(cache, folder, sha256) };
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 }
 
 type PackPayload = { readonly kind: 'directory' | 'artifact'; readonly path: string };
@@ -957,6 +974,20 @@ async function archiveSnapshot(cache: string, sha256: string): Promise<string> {
     || typeof entry.treeSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.treeSha256)
     || entry.checksum !== archiveTreeChecksum(sha256, entry.treeSha256)) throw new Error('Invalid archive cache entry');
   return verifiedSnapshot(cache, entry.treeSha256);
+}
+
+export async function readVerifiedPinnedPackManifest(
+  registration: PackRegistration,
+  options: Pick<ResolvePackSourceOptions, 'cachePacksDir' | 'worktreeRoot'>,
+): Promise<PolicyPackManifest | undefined> {
+  if (!registration.sha256 || !/^[a-f0-9]{64}$/i.test(registration.sha256)) return undefined;
+  const pin = registration.sha256.toLowerCase();
+  try {
+    const cache = await resolveProspectivePath(resolve(options.cachePacksDir));
+    return await readPackManifest(await verifiedSnapshot(cache, pin).catch(() => archiveSnapshot(cache, pin)));
+  } catch {
+    return undefined;
+  }
 }
 
 async function fetchHttpsPack(
