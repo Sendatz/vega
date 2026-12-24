@@ -59,7 +59,7 @@ import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js'
 import { candidateVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
-import { evaluateTrunkImpact, formatLandingReportText } from './core/landing.js';
+import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason } from './core/landing.js';
 import { blockingGateDisplayIds } from './core/gate-admission.js';
 import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
@@ -407,8 +407,8 @@ const commands = {
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>] [--scope-target <key> --scope-decision <approve|split> --scope-reason <text>]\n'
       + '       svega task split <id> --children <file|-> [--base <ref>]\n'
       + '       svega task approve-exception <id> --finding <id> --by <id> --reason <text> --proof <text> --expires-at <UTC>\n'
-      + '       svega task check-merge <id> [--stacked] [--auto-merge] [--merge-queue] [--risk-auto] [--trunk <ref>]\n'
-      + '       svega task merge <id> [--auto-merge] [--merge-queue] [--risk-auto] [--dry-run] [--trunk <ref>]\n'
+      + '       svega task check-merge <id> [--merge-commit | [--stacked] [--auto-merge] [--merge-queue] [--risk-auto]] [--trunk <ref>]\n'
+      + '       svega task merge <id> [--merge-commit | [--auto-merge] [--merge-queue] [--risk-auto]] [--dry-run] [--trunk <ref>]\n'
       + '       svega task stop <id> --reason <cannot-reproduce|expected-behavior|high-risk|user-requested-stop> [--note <text>]\n'
       + '       svega task status\n'
       + '       svega task next\n'
@@ -428,7 +428,7 @@ const commands = {
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
       finding: option, proof: option, 'expires-at': option,
       'scope-target': option, 'scope-decision': option, 'scope-reason': option,
-      stacked: flag, 'auto-merge': flag, merge: flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag, reason: option, note: option,
+      stacked: flag, 'auto-merge': flag, merge: flag, 'merge-commit': flag, mode: option, trunk: option, 'merge-queue': flag, 'risk-auto': flag, 'dry-run': flag, reason: option, note: option,
       at: option, id: option, outcome: option, cause: option, 'detected-at': option, 'merged-at': option, pr: option,
       'fix-pr': option, 'revert-sha': option,
     },
@@ -3538,7 +3538,7 @@ function runLanding(
   const { prNumber, impact } = input;
   const { mergeQueue, unattended } = landingFlags(args);
   return runCliLanding({
-    ...input, mergeQueue, riskAutoOnly: unattended, repoRoot: root, env: args.env,
+    ...input, mergeQueue, mergeCommit: args.flag('merge-commit'), riskAutoOnly: unattended, repoRoot: root, env: args.env,
     executor: makeGhExecutor(args.env, args.io.workExecutor), dryRun: args.flag('dry-run'),
     readCandidate: async () => {
       const [{ records, legacyRoots }, { items }, headSha, trunk] = await Promise.all([
@@ -5850,6 +5850,9 @@ async function workLand(
   const rawId = required(args.positionals[1], 'Task ID');
   const stacked = args.flag('stacked');
   const { mergeQueue, unattended } = landingFlags(args);
+  const mergeCommit = args.flag('merge-commit');
+  if (mergeCommit && (unattended || stacked || args.value('mode') === 'stack')) throw new Error(mergeCommitBlockedReason);
+  const methodFlag = mergeCommit ? ' --merge-commit' : '';
   if (!unattended && landAction === 'merge' && (stacked || args.value('mode') === 'stack')) {
     throw new Error(`svega task merge does not support --stacked. Preview a dependent PR with: svega task check-merge ${formatTaskDisplayId(rawId)} --stacked`);
   }
@@ -5927,7 +5930,7 @@ async function workLand(
     if (mode === 'full' && impact.action === 'merge') {
       const preview = await previewMergeWithRequiredCi(worktreeRoot, prNumber, impact, args.env, args.io.workExecutor);
       if (preview.hold !== undefined) {
-        const nextLine = `${mergeHoldMessage(preview.hold)}; then run svega task check-merge ${displayId}`;
+        const nextLine = `${mergeHoldMessage(preview.hold)}; then run svega task check-merge ${displayId}${methodFlag}`;
         const report = formatLandingReportText(impact).replace(/^Trunk impact: merge$/m, 'Trunk impact: hold-required-ci');
         args.print({ item, prNumber, impact: preview.impact, risk: riskVerdict, hold: preview.hold, next: nextLine },
           `${report}\nRisk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}\nRequired CI: ${mergeHoldMessage(preview.hold)}\nnext: ${nextLine}`);
@@ -5941,7 +5944,7 @@ async function workLand(
       : mode === 'stack' && impact.action === 'merge'
         ? `merge the parent PR, then run svega task check-merge ${displayId}`
         : impact.action === 'merge'
-          ? `svega task merge ${displayId}`
+          ? `svega task merge ${displayId}${methodFlag}`
           : (next.command ?? next.action);
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
     const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
@@ -8610,6 +8613,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
           { owners: ['run-checks', 'gate'], names: ['max-diff-lines', 'hard-max-diff-lines'] },
           { owners: ['split'], names: ['children'] },
           { owners: ['check-merge', 'merge', 'land'], names: ['dry-run'] },
+          { owners: ['check-merge', 'merge'], names: ['merge-commit'] },
           { owners: ['record-review', 'verdict'], names: ['scope-target', 'scope-decision', 'scope-reason'] },
         ] : [];
     if (singleUse.length > 0) {

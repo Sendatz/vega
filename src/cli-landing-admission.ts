@@ -2,6 +2,7 @@ import { prepareLandingConfirmation } from './cli-landing-confirmation.js';
 import {
   executeReviewedLanding,
   executeSafeLanding,
+  mergeCommitBlockedReason,
   type CandidateConfirmation,
   type EvaluatedTrunkImpact,
   type SafeLandingInput,
@@ -82,7 +83,7 @@ function blockedOutcome(impact: EvaluatedTrunkImpact, reason: string, includeRes
 }
 
 function landingInput({
-  repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, riskAutoOnly, riskVerdict, requiredChecks,
+  repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, mergeCommit, riskAutoOnly, riskVerdict, requiredChecks,
 }: SafeLandingInput): SafeLandingInput {
   return {
     repoRoot,
@@ -92,6 +93,7 @@ function landingInput({
     ...(executor === undefined ? {} : { executor }),
     ...(dryRun === undefined ? {} : { dryRun }),
     ...(mergeQueue === undefined ? {} : { mergeQueue }),
+    ...(mergeCommit === undefined ? {} : { mergeCommit }),
     ...(riskAutoOnly === undefined ? {} : { riskAutoOnly }),
     ...(riskVerdict === undefined ? {} : { riskVerdict }),
     ...(requiredChecks === undefined ? {} : { requiredChecks }),
@@ -100,13 +102,17 @@ function landingInput({
 
 export async function runCliLanding(input: CliLandingInput): Promise<CliLandingOutcome> {
   const {
-    repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, riskAutoOnly, riskVerdict, requiredChecks,
+    repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, mergeCommit, riskAutoOnly, riskVerdict, requiredChecks,
     action, env, readCandidate,
   } = input;
   const includeResult = action !== 'check';
 
   if (typeof mergeQueue !== 'boolean' || typeof riskAutoOnly !== 'boolean' || (action !== 'check' && action !== 'merge')) {
     return blockedOutcome(snapshotImpact(impact), invalidInputReason, includeResult);
+  }
+
+  if (mergeCommit && (mode === 'stack' || mergeQueue || riskAutoOnly)) {
+    return blockedOutcome(snapshotImpact(impact), mergeCommitBlockedReason, includeResult);
   }
 
   if (!mergeQueue && !riskAutoOnly) {
@@ -116,6 +122,7 @@ export async function runCliLanding(input: CliLandingInput): Promise<CliLandingO
       ...(executor === undefined ? {} : { executor }),
       ...(dryRun === undefined ? {} : { dryRun }),
       mergeQueue,
+      ...(mergeCommit === undefined ? {} : { mergeCommit }),
       riskAutoOnly,
       ...(riskVerdict === undefined ? {} : { riskVerdict }),
       ...(requiredChecks === undefined ? {} : { requiredChecks }),
