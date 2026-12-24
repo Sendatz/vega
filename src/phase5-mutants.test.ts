@@ -362,7 +362,7 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   assert.deepEqual([...paths].filter((file) => typeof file === 'string' && /^dist\/(?:\S*\.test\.|\S*\.map$)/.test(file)), []);
   assert.ok([...paths].every((file) => typeof file === 'string'
     && /^(?:bin\/|dist\/|skills\/|LICENSE$|README\.md$|README\.ja\.md$|SECURITY\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$|package\.json$)/.test(file)));
-  assert.equal(record(manifest.scripts).prepack, 'node scripts/prepack.mjs');
+  assert.equal(record(manifest.scripts).prepack, 'npm run build:pack');
 
   const archives = (await readdir(outputDirectory)).filter((file) => file.endsWith('.tgz'));
   assert.equal(archives.length, 1);

@@ -78,20 +78,20 @@ test('the package build keeps every development compiler option', (t) => {
 });
 
 test('packing clean or production-only output compiles only shipped modules', async (t) => {
-  const { prepackScript } = await import(projectFile('scripts/prepack.mjs').href);
+  const { compilerArgs } = await import(projectFile('scripts/prepack.mjs').href);
   const root = createProject(t);
   rmSync(join(root, 'dist'), { recursive: true });
-  assert.equal(prepackScript(root), 'build:pack');
+  assert.deepEqual(compilerArgs(root), ['-p', 'tsconfig.pack.json']);
   writeEmptyFiles(root, ['dist/cli.js', 'dist/core/test-budget.js', 'dist/core/nested/deep/test.js']);
-  assert.equal(prepackScript(root), 'build:pack');
+  assert.deepEqual(compilerArgs(root), ['-p', 'tsconfig.pack.json']);
 });
 
 test('packing over built tests runs the full development build', async (t) => {
-  const { prepackScript } = await import(projectFile('scripts/prepack.mjs').href);
+  const { compilerArgs } = await import(projectFile('scripts/prepack.mjs').href);
   for (const file of ['dist/cli.test.js', 'dist/core/nested/deep/new-module.test.js']) {
     const root = createProject(t);
     writeEmptyFiles(root, ['dist/cli.js', file]);
-    assert.equal(prepackScript(root), 'build', file);
+    assert.deepEqual(compilerArgs(root), [], file);
   }
 });
 
@@ -104,5 +104,5 @@ test('the package build differs from the development build only in its compiler 
   assert.ok(typeof build === 'string' && typeof pack === 'string');
   const steps = build.split(' && ');
   assert.ok(steps.includes('tsc'));
-  assert.deepEqual(pack.split(' && '), steps.map((step) => step === 'tsc' ? 'tsc -p tsconfig.pack.json' : step));
+  assert.deepEqual(pack.split(' && '), steps.map((step) => step === 'tsc' ? 'node scripts/prepack.mjs' : step));
 });
