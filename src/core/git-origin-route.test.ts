@@ -10,13 +10,14 @@ import { ambientEnv } from './signing-env.js';
 
 const benign = '[user]\n\tname = Fixture\n[push]\n\tautoSetupRemote = true\n';
 const identity = 'Fixture <fixture@example.invalid> 1700000000 +0000';
+const gitPath = (path: string): string => path.replaceAll('\\', '/');
 
 function fixture(t: TestContext) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'svega-origin-route-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const work = join(home, 'work');
-  const configured = join(home, 'configured.git');
-  const other = join(home, 'other.git');
+  const configured = gitPath(join(home, 'configured.git'));
+  const other = gitPath(join(home, 'other.git'));
   const write = (name: string, text: string | Buffer): string => {
     const path = join(home, name);
     mkdirSync(dirname(path), { recursive: true });
@@ -106,7 +107,7 @@ test('a shared insteadOf leaves fetch to Git before anything is written', (t) =>
 for (const header of ['include', 'includeIf "gitdir:**"']) {
   test(`a shared [${header}] leaves push and fetch to Git`, (t) => {
     const f = fixture(t);
-    f.write('.gitconfig', `[${header}]\n\tpath = ${f.write('included', f.rewrite)}\n`);
+    f.write('.gitconfig', `[${header}]\n\tpath = ${gitPath(f.write('included', f.rewrite))}\n`);
     assert.deepEqual(f.push(), pushLeftToGit);
     assert.deepEqual(f.fetch(), fetchLeftToGit);
   });
@@ -124,7 +125,7 @@ test('a local push URL in any spelling leaves push to Git', (t) => {
     '\tpushurl\n',
   ]) {
     f.localConfig(extra);
-    assert.deepEqual(f.push(), pushLeftToGit, extra.replaceAll(f.home, ''));
+    assert.deepEqual(f.push(), pushLeftToGit, extra.replaceAll(gitPath(f.home), ''));
   }
 });
 
