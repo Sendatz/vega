@@ -223,4 +223,14 @@ test('low and reference tiers must use different models', () => {
   assert.equal(summarizeExperiment({ trials: tiered('m', 'm').slice(0, 2) }).arms.length, 2);
   assert.equal(summarizeExperiment({ trials: tiered('m', 'm').slice(2) }).arms.length, 2);
   assert.throws(() => compareExperiment({ trials: tiered('m', 'm').slice(1) }), /missing arm low\/legacy/);
+  const preview = (model: string): Json[] =>
+    [trial('reference', 'hardened', { model }), trial('low', 'legacy', { model: 'm' })];
+  for (const model of ['m', ' m\t\n']) {
+    assert.throws(() => summarizeExperiment({ trials: preview(model) }), error);
+    assert.throws(() => compareExperiment({ trials: preview(model) }), /missing arm low\/hardened/);
+  }
+  assert.deepStrictEqual(
+    summarizeExperiment({ trials: preview('M') }).arms.map((arm) => `${arm.priceTier}/${arm.gate}`),
+    ['low/legacy', 'reference/hardened'],
+  );
 });
