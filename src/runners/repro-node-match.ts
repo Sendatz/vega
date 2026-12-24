@@ -3,11 +3,12 @@ import { basename } from 'node:path/win32';
 import type { ReproProof, TestExecutionEvidence } from '../types.js';
 import { nodeReproMode } from '../core/repro-node-mode.js';
 import { readReproBaseline } from './repro-baseline-report.js';
+import { hasNodeTestEvidence, isNpmScriptRepro, npmReportText, npmReproTargets } from './repro-npm-match.js';
 import { nodeReproSpecTargets } from './repro-spec-targets.js';
 import { nodeReproTapTargets } from './repro-tap-targets.js';
 import { workspaceFiles } from './report-files.js';
 import { classifyTestExecution } from './test-evidence.js';
-import type { ReproCommandOutput } from './work.js';
+import type { RecordedFailureMatch, ReproCommandOutput } from './work.js';
 
 interface NodeReproMatchInput {
   readonly recorded: ReproProof;
@@ -17,6 +18,7 @@ interface NodeReproMatchInput {
   readonly cwd: string;
 }
 
+type ReadTargets = typeof nodeReproSpecTargets;
 type Report = { readonly format: 'tap' | 'node-spec'; readonly status: 'success' | 'failure'; readonly names: readonly string[] };
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -33,26 +35,21 @@ function execution(exitCode: number, stdout: string, stderr: string, cwd: string
   return classifyTestExecution({ exitCode, stdout, stderr, workspace: { cwd, root: cwd } });
 }
 
+const directTargets: ReadTargets = (output, evidence, namesFile, workspaceDigest) => evidence.format === 'tap'
+  ? nodeReproTapTargets(output, evidence, namesFile)
+  : nodeReproSpecTargets(output, evidence, namesFile, workspaceDigest);
+
 function report(
   output: string,
   evidence: TestExecutionEvidence,
   cwd: string,
   workspaceDigest: string | undefined,
+  readTargets: ReadTargets,
 ): Report | undefined {
-  const namesFile = workspaceFiles({ cwd, root: cwd });
-  if (evidence.format === 'tap') {
-    const names = nodeReproTapTargets(output, evidence, namesFile);
-    if (names !== undefined && (evidence.status === 'failure' || evidence.status === 'success')) {
-      return { format: 'tap', status: evidence.status, names };
-    }
-  }
-  if (evidence.format === 'node-spec') {
-    const names = nodeReproSpecTargets(output, evidence, namesFile, workspaceDigest);
-    if (names !== undefined && (evidence.status === 'failure' || evidence.status === 'success')) {
-      return { format: 'node-spec', status: evidence.status, names };
-    }
-  }
-  return undefined;
+  const { format, status } = evidence;
+  if (format !== 'tap' && format !== 'node-spec' || status !== 'failure' && status !== 'success') return undefined;
+  const names = readTargets(output, evidence, workspaceFiles({ cwd, root: cwd }), workspaceDigest);
+  return names === undefined ? undefined : { format, status, names };
 }
 
 function oneReport(
@@ -61,11 +58,12 @@ function oneReport(
   exitCode: number,
   cwd: string,
   workspaceDigest: string | undefined,
+  readTargets: ReadTargets,
 ): Report | undefined {
   const stdoutEvidence = execution(exitCode, stdout, '', cwd);
   const stderrEvidence = execution(exitCode, '', stderr, cwd);
-  const stdoutReport = report(stdout, stdoutEvidence, cwd, workspaceDigest);
-  const stderrReport = report(stderr, stderrEvidence, cwd, workspaceDigest);
+  const stdoutReport = report(stdout, stdoutEvidence, cwd, workspaceDigest, readTargets);
+  const stderrReport = report(stderr, stderrEvidence, cwd, workspaceDigest, readTargets);
   if ((stdoutReport === undefined) === (stderrReport === undefined)) return undefined;
   const selected = stdoutReport ?? stderrReport;
   if (selected === undefined) return undefined;
@@ -74,10 +72,13 @@ function oneReport(
   return selected;
 }
 
-export async function matchesNodeRepro(input: NodeReproMatchInput): Promise<boolean> {
-  const { recorded, artifactsDir, attempt, rerun, cwd } = input;
-  if (!isNodeTestRepro(recorded.command)
-    || recorded.expectation !== 'fail'
+function passesRecordedFailures(
+  { recorded, rerun, cwd }: NodeReproMatchInput,
+  baseline: { readonly stdout: string; readonly stderr: string },
+  reportText: (stdout: string) => string,
+  readTargets: ReadTargets,
+): boolean {
+  if (recorded.expectation !== 'fail'
     || !Number.isSafeInteger(recorded.exitCode)
     || recorded.exitCode <= 0 || recorded.exitCode === 126 || recorded.exitCode === 127
     || !Array.isArray(rerun.run.command)
@@ -91,8 +92,6 @@ export async function matchesNodeRepro(input: NodeReproMatchInput): Promise<bool
     || digest(rerun.stdout) !== rerun.run.stdoutDigest
     || digest(rerun.stderr) !== rerun.run.stderrDigest) return false;
 
-  const baseline = await readReproBaseline(artifactsDir, attempt, recorded);
-  if (baseline === undefined) return false;
   let rerunStdout: string;
   let rerunStderr: string;
   try {
@@ -101,11 +100,26 @@ export async function matchesNodeRepro(input: NodeReproMatchInput): Promise<bool
   } catch {
     return false;
   }
-  const before = oneReport(baseline.stdout, baseline.stderr, recorded.exitCode, cwd, recorded.workspaceDigest);
-  const after = oneReport(rerunStdout, rerunStderr, 0, cwd, rerun.run.workspaceDigest);
+  const before = oneReport(reportText(baseline.stdout), baseline.stderr, recorded.exitCode, cwd, recorded.workspaceDigest, readTargets);
+  const after = oneReport(reportText(rerunStdout), rerunStderr, 0, cwd, rerun.run.workspaceDigest, readTargets);
   if (before === undefined || after === undefined
     || before.status !== 'failure' || before.names.length === 0
     || after.status !== 'success' || before.format !== after.format) return false;
   const passed = new Set(after.names);
   return before.names.every((name) => passed.has(name));
+}
+
+export async function matchesNodeRepro(input: NodeReproMatchInput): Promise<boolean> {
+  if (!isNodeTestRepro(input.recorded.command)) return false;
+  const baseline = await readReproBaseline(input.artifactsDir, input.attempt, input.recorded);
+  return baseline !== undefined && passesRecordedFailures(input, baseline, (stdout) => stdout, directTargets);
+}
+
+export async function matchRecordedFailure(input: NodeReproMatchInput): Promise<RecordedFailureMatch | undefined> {
+  if (isNodeTestRepro(input.recorded.command)) return matchesNodeRepro(input);
+  if (!isNpmScriptRepro(input.recorded.command)) return undefined;
+  const baseline = await readReproBaseline(input.artifactsDir, input.attempt, input.recorded);
+  if (baseline === undefined) return false;
+  if (!hasNodeTestEvidence(baseline.stdout) && !hasNodeTestEvidence(baseline.stderr)) return 'not-node';
+  return passesRecordedFailures(input, baseline, npmReportText, npmReproTargets);
 }

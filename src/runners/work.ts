@@ -50,6 +50,7 @@ import { reproProofGap } from '../core/repro-proof.js';
 import type { ReproRerun } from '../core/repro-proof.js';
 import { failedTestNames } from './failed-test-names.js';
 import { withoutReceiptSigningKeys } from './generic.js';
+import { isNpmScriptRepro } from './repro-npm-match.js';
 import { classifyTestExecution } from './test-evidence.js';
 
 export const MAX_CAPTURE_BYTES = 1024 * 1024;
@@ -120,6 +121,8 @@ export interface RunReproOptions {
   readonly executor?: WorkExecutor;
 }
 
+export type RecordedFailureMatch = boolean | 'not-node';
+
 export interface RunWorkGateOptions {
   readonly item: WorkItem;
   readonly headSha: string;
@@ -128,7 +131,7 @@ export interface RunWorkGateOptions {
   readonly check: () => Promise<GateReport & { readonly changedFiles?: readonly string[] }>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout' | 'budget'>>>;
   readonly testModeName?: string;
-  readonly rerunRepro?: () => Promise<ReproRerun & { readonly matchedFailure?: boolean }>;
+  readonly rerunRepro?: () => Promise<ReproRerun & { readonly matchedFailure?: RecordedFailureMatch }>;
   readonly recordedBaseIsAncestor?: boolean;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
@@ -511,9 +514,10 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     } else if (gap !== undefined) {
       failing.push(`repro: ${gap}`);
     } else if (options.item.kind === 'bug'
-      && /^node(?:\.exe)?$/.test(basename(recordedRepro.command[0] ?? ''))
-      && nodeReproMode(recordedRepro.command.slice(1)) === 'test'
-      && reproResult.matchedFailure !== true) {
+      && reproResult.matchedFailure !== true
+      && (isNpmScriptRepro(recordedRepro.command) ? reproResult.matchedFailure !== 'not-node'
+        : /^node(?:\.exe)?$/.test(basename(recordedRepro.command[0] ?? ''))
+          && nodeReproMode(recordedRepro.command.slice(1)) === 'test')) {
       failing.push('repro: assertion mismatch');
     }
   }
