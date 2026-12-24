@@ -49,8 +49,9 @@
     "typecheck": "tsc --noEmit",
     "lint:self": "node scripts/self-gate.mjs",
     "build": "node scripts/build-identity.mjs --preflight && tsc && node scripts/build-identity.mjs",
+    "build:pack": "node scripts/build-identity.mjs --preflight && tsc -p tsconfig.pack.json && node scripts/build-identity.mjs",
     "prepare": "node scripts/prepare.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run build:pack",
     "test": "node scripts/run-tests.mjs",
     "test:changed": "node scripts/run-tests.mjs --changed",
     "check": "npm run typecheck && npm run lint:self && npm run build && npm test"
