@@ -88,7 +88,10 @@ async function executeFile(
       });
       const stdout = typeof res.stdout === 'string' ? res.stdout : res.stdout.toString('utf8');
       const stderr = typeof res.stderr === 'string' ? res.stderr : res.stderr.toString('utf8');
-      if (res.exitCode === null || (res.exitCode === 127 && stderr.startsWith(`spawn ${executable} ENOENT`))) {
+      if (res.timedOut === true) {
+        return { stdout, stderr: '', exitCode: res.exitCode || 1, error: ['command timed out', stderr].filter(Boolean).join('\n') };
+      }
+      if (res.exitCode === null ||(res.exitCode === 127 && stderr.startsWith(`spawn ${executable} ENOENT`))) {
         return { stdout, stderr: '', exitCode: 1, error: stderr || `spawn ${executable} ENOENT` };
       }
       return { stdout, stderr, exitCode: res.exitCode };
