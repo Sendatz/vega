@@ -10,8 +10,8 @@ import {
 import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.js';
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
+import { missingTests, phase5File } from './test-inventory.mjs';
 
-const phase5File = 'dist/phase5-mutants.test.js';
 const unsplitFiles = new Set([
   phase5File,
   'dist/check-tests.test.js',
@@ -362,13 +362,16 @@ function gitChangedFiles(explicitBase) {
   return [...changed];
 }
 
-async function selectAffectedTests(inventory, explicitBase) {
-  let changed;
+function tryGitChangedFiles(explicitBase) {
   try {
-    changed = gitChangedFiles(explicitBase);
+    return gitChangedFiles(explicitBase);
   } catch {
-    return inventory;
+    return undefined;
   }
+}
+
+async function selectAffectedTests(inventory, changed) {
+  if (changed === undefined) return inventory;
   if (changed.length === 0) return [];
   if (changed.some((f) => f === 'package.json' || f.startsWith('tsconfig') || f.startsWith('scripts/'))) {
     return inventory;
@@ -1021,15 +1024,21 @@ const opts = parseCliArgs(process.argv.slice(2));
 const fullInventory = await discoverInventory();
 const isFullRun = !opts.changed && opts.files.length === 0;
 
-if (opts.files.length === 0 && !fullInventory.includes(phase5File)) {
-  process.stderr.write(`required test file is missing: ${phase5File}\nRun "npm run build" to compile the tests first.\n`);
+const explicitFiles = opts.files.map((f) => relative(process.cwd(), resolve(f)).split(sep).join('/'));
+const changedFiles = opts.changed && explicitFiles.length === 0 ? tryGitChangedFiles(opts.base) : undefined;
+const missing = await missingTests(
+  { explicit: explicitFiles, changed: changedFiles ?? [], inventory: fullInventory },
+  process.cwd(),
+);
+if (missing.length > 0) {
+  process.stderr.write(`required test file is missing: ${missing.join(', ')}\nRun "npm run build" to compile the tests first.\n`);
   process.exit(1);
 }
 
-const targetFiles = opts.files.length > 0
-  ? opts.files.map((f) => relative(process.cwd(), resolve(f)).split(sep).join('/'))
+const targetFiles = explicitFiles.length > 0
+  ? explicitFiles
   : opts.changed
-    ? await selectAffectedTests(fullInventory, opts.base)
+    ? await selectAffectedTests(fullInventory, changedFiles)
     : fullInventory;
 
 if (targetFiles.length === 0) {
