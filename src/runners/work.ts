@@ -50,6 +50,7 @@ import { reproProofGap } from '../core/repro-proof.js';
 import type { ReproRerun } from '../core/repro-proof.js';
 import { failedTestNames } from './failed-test-names.js';
 import { withoutReceiptSigningKeys } from './generic.js';
+import { isNpmRepro, isNpmScriptRepro } from './repro-npm-match.js';
 import { classifyTestExecution } from './test-evidence.js';
 
 export const MAX_CAPTURE_BYTES = 1024 * 1024;
@@ -120,6 +121,8 @@ export interface RunReproOptions {
   readonly executor?: WorkExecutor;
 }
 
+export type RecordedFailureMatch = boolean | 'not-node';
+
 export interface RunWorkGateOptions {
   readonly item: WorkItem;
   readonly headSha: string;
@@ -128,7 +131,7 @@ export interface RunWorkGateOptions {
   readonly check: () => Promise<GateReport & { readonly changedFiles?: readonly string[] }>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout' | 'budget'>>>;
   readonly testModeName?: string;
-  readonly rerunRepro?: () => Promise<ReproRerun & { readonly matchedFailure?: boolean }>;
+  readonly rerunRepro?: () => Promise<ReproRerun & { readonly matchedFailure?: RecordedFailureMatch }>;
   readonly recordedBaseIsAncestor?: boolean;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
@@ -445,6 +448,15 @@ export async function writeReproArtifacts(
   return { stdoutPath, stderrPath };
 }
 
+function recordedFailureUnproven(command: readonly string[], matched: RecordedFailureMatch | undefined): boolean {
+  if (matched === true) return false;
+  if (isNpmRepro(command)) {
+    return matched === false
+      || matched === undefined && (isNpmScriptRepro(command) || command[1]?.startsWith('-') === true);
+  }
+  return /^node(?:\.exe)?$/.test(basename(command[0] ?? '')) && nodeReproMode(command.slice(1)) === 'test';
+}
+
 export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutcome> {
   const ranAt = options.now ?? new Date().toISOString();
   const beforeTree = await options.snapshot();
@@ -510,10 +522,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push('repro: base');
     } else if (gap !== undefined) {
       failing.push(`repro: ${gap}`);
-    } else if (options.item.kind === 'bug'
-      && /^node(?:\.exe)?$/.test(basename(recordedRepro.command[0] ?? ''))
-      && nodeReproMode(recordedRepro.command.slice(1)) === 'test'
-      && reproResult.matchedFailure !== true) {
+    } else if (options.item.kind === 'bug' && recordedFailureUnproven(recordedRepro.command, reproResult.matchedFailure)) {
       failing.push('repro: assertion mismatch');
     }
   }

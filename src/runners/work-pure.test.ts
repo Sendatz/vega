@@ -10,6 +10,7 @@ import {
   checkReproCommandGuard,
   observeWork,
   runWorkGate,
+  type RunWorkGateOptions,
   type WorkExecutor,
 } from './work.js';
 
@@ -146,6 +147,46 @@ test('runWorkGate enforces tree snapshot integrity, vacuous gate rejection, and 
     assert.equal(unmatched.passed, false);
     assert.equal(unmatched.reason, 'repro: assertion mismatch');
   }
+});
+
+test('runWorkGate requires a recorded failure decision for npm script repros and keeps other proof failures first', async () => {
+  const run = { exitCode: 0, timedOut: false, stdoutDigest: sha256('green'), stderrDigest: sha256(''), baseSha: BASE_SHA, isolated: false, durationMs: 1 };
+  const gate = (command: readonly string[], match: Pick<Awaited<ReturnType<NonNullable<RunWorkGateOptions['rerunRepro']>>>, 'matchedFailure'>, exitCode = 0) => runWorkGate({
+    item: applyRepro(sampleItem('/tmp/wt'), { ...run, command, exitCode: 1 }, false, T0),
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    policyHash: '1'.repeat(64),
+    snapshot: async () => TREE_SHA,
+    check: async () => ({ stack: 'generic', worktreeRoot: '/tmp/wt', baseSha: BASE_SHA, status: 'pass', totalDurationMs: 1, checks: [] }),
+    rerunRepro: async () => ({
+      run: { ...run, command, exitCode },
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      execution: { status: 'success', format: 'tap', total: 1, passed: 1, failed: 0, skipped: 0, cancelled: 0 },
+      ...match,
+    }),
+  });
+  for (const command of [['npm', 'test'], ['npm', 'start'], ['npm', 'runScript', 'repro'], ['C:\\nodejs\\npm.cmd', 'run', 'repro'],
+    ['npm', '--tag', 'install', 'test'], ['npm', '--user-agent', 'view', 'test'], ['npm', '--silent', 'install-test']]) {
+    for (const match of [{ matchedFailure: false }, {}]) {
+      const blocked = await gate(command, match);
+      assert.equal(blocked.passed ? 'passed' : blocked.reason, 'repro: assertion mismatch');
+    }
+    assert.equal((await gate(command, { matchedFailure: true })).passed, true);
+  }
+  assert.equal((await gate(['npm', 'run', 'repro'], { matchedFailure: 'not-node' })).passed, true);
+  for (const command of [['npm', 'install-test'], ['npm', 'install']]) {
+    const blocked = await gate(command, { matchedFailure: false });
+    assert.equal(blocked.passed ? 'passed' : blocked.reason, 'repro: assertion mismatch');
+    for (const match of [{ matchedFailure: true }, { matchedFailure: 'not-node' as const }, {}]) {
+      assert.equal((await gate(command, match)).passed, true);
+    }
+  }
+  assert.equal((await gate(['npm', '--silent', 'install'], { matchedFailure: 'not-node' })).passed, true);
+  assert.equal((await gate(['node', '--test', 'bug.test.js'], { matchedFailure: 'not-node' })).passed, false);
+  const exited = await gate(['npm', 'test'], { matchedFailure: false }, 1);
+  assert.equal(exited.passed ? 'passed' : exited.reason, 'repro: exited 1 (expected 0)');
+  assert.equal((await gate(['custom-repro'], {})).passed, true);
 });
 
 test('observeWork handles offline gh, no PR, PR states with CI rollup, invalid JSON, and budget exhaustion', async (t) => {

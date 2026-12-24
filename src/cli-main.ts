@@ -163,7 +163,7 @@ import { enforcesArchitecture, parseArchitecturePolicy } from './core/architectu
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, immediateWorkExecResult, isImmediateWorkExecutor, markImmediateWorkExecutor, observeWork, readImmediateWorkExecResult, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
-import { isNodeTestRepro, matchesNodeRepro } from './runners/repro-node-match.js';
+import { matchRecordedFailure } from './runners/repro-node-match.js';
 import type { WorkExecResult, WorkExecutor } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
@@ -5169,15 +5169,15 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
               isolated,
               ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
             });
-            if (claimed.kind !== 'bug' || !isNodeTestRepro(reproProof.command)) return output;
-            const matchedFailure = await matchesNodeRepro({
+            if (claimed.kind !== 'bug') return output;
+            const matchedFailure = await matchRecordedFailure({
               recorded: reproProof,
               artifactsDir: workArtifactsDir(state.evidenceDir, storedId),
               attempt: claimed.reproAttempts,
               rerun: output,
               cwd,
             });
-            return { ...output, matchedFailure };
+            return matchedFailure === undefined ? output : { ...output, matchedFailure };
           };
           if (reproProof.isolated) {
             return withDetachedWorktree(
