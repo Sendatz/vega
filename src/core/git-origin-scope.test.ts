@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { readRemoteOriginUrlFast, readRemoteOriginUrlSync } from './git.js';
+import { execGit, readRemoteOriginUrlFast, readRemoteOriginUrlSync, tryExecGitSyncInProcess } from './git.js';
 import { ambientEnv, withAmbientEnv } from './signing-env.js';
 
 const url = 'https://example.org/team/repo.git';
@@ -124,6 +124,65 @@ test('benign configuration answers without querying Git', async (t) => {
   const withOrigin = fixture(t, origin);
   withOrigin.write('.gitconfig', benign);
   assert.deepEqual(await withOrigin.read(), { sync: url, fast: url, queriedWithEnv: [] });
+});
+
+const exact = `[ReMoTe "origin"]\n\tUrl = ${url}\n\tPromisor = false\n`;
+const upper = '[remote "Origin"]\n\turl = https://example.org/other.git\n\tpromisor = true\n';
+const promisorArgs = ['config', '--get', 'remote.origin.promisor'];
+
+function inProcess<T>(home: string, run: () => T): T {
+  return withAmbientEnv({ HOME: home, GIT_CONFIG_NOSYSTEM: '1', PATH: process.env.PATH ?? '' }, run);
+}
+
+for (const [order, config] of Object.entries({ first: exact + upper, last: upper + exact })) {
+  test(`a differently cased remote listed ${order === 'first' ? 'after' : 'before'} origin adds nothing to origin`, async (t) => {
+    const { home } = fixture(t, config);
+    const repo = join(home, 'repo');
+    await inProcess(home, async () => {
+      assert.equal(await execGit(repo, ['config', '--get-all', 'remote.origin.url']), `${url}\n`);
+      assert.equal(await execGit(repo, promisorArgs), 'false\n');
+      assert.equal(tryExecGitSyncInProcess(repo, promisorArgs), 'false\n');
+    });
+  });
+}
+
+test('a differently cased remote alone is not origin', async (t) => {
+  const { home, read } = fixture(t, upper);
+  const repo = join(home, 'repo');
+  assert.deepEqual(await read(), unknown);
+  await inProcess(home, async () => {
+    await assert.rejects(execGit(repo, ['config', '--get-all', 'remote.origin.url']), { code: 1 });
+    assert.equal(tryExecGitSyncInProcess(repo, promisorArgs), undefined);
+  });
+});
+
+const loose = {
+  'a commented other remote after origin': exact + upper.replace('"]', '"] # note'),
+  'a commented origin after another remote': upper + exact.replace('"]', '"] ; note'),
+  'a commented non-remote section': exact + upper.replace('[remote "Origin"]', '[other] # note'),
+  'a closing bracket inside a quoted name': exact + upper.replace('Origin', 'Origin]test'),
+};
+
+for (const [name, config] of Object.entries(loose)) {
+  test(`${name} cannot inherit origin state in process`, async (t) => {
+    const { home } = fixture(t, config);
+    const repo = join(home, 'repo');
+    inProcess(home, () => {
+      assert.equal(tryExecGitSyncInProcess(repo, ['config', '--get-all', 'remote.origin.url']), undefined);
+      assert.equal(tryExecGitSyncInProcess(repo, promisorArgs), undefined);
+    });
+  });
+}
+
+test('a dotted origin section is left to Git',async (t) => {
+  const { home, read } = fixture(t, `${exact}[remote.Origin]\n\tpromisor = true\n`);
+  assert.deepEqual(await read(), unknown);
+  assert.equal(inProcess(home, () => tryExecGitSyncInProcess(join(home, 'repo'), promisorArgs)), undefined);
+});
+
+test('another named remote keeps the plain origin read in process', async (t) => {
+  const { read } = fixture(t, `${exact}[remote "upstream"]\n\turl = https://example.org/upstream.git\n`);
+  assert.deepEqual(await read(), { sync: url, fast: url, queriedWithEnv: [] });
 });
 
 test('Git confirming that no origin exists yields an empty origin', async (t) => {
