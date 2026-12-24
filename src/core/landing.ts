@@ -248,6 +248,7 @@ function isUnexpired(expiresAt: string): boolean {
 export type SafeLandingResult = {
   readonly status: 'blocked' | 'verified' | 'unconfirmed' | 'dry-run';
   readonly reason: string;
+  readonly blocker?: 'test-budget-receipt';
 } | {
   readonly status: 'merged';
   readonly reason: string;
@@ -511,15 +512,19 @@ async function executeLanding({
       const unchanged = await approval.localStateUnchanged().catch(() => false);
       if (unchanged !== true) return { status: 'blocked', reason: localStateBlockedReason };
     }
-    if (approval.kind === 'manual' && approval.budgetCurrent !== undefined && !await isConfirmed(approval.budgetCurrent)) {
-      return {
-        status: 'blocked',
-        reason: 'The candidate test-budget receipt is no longer valid or could not be read after required CI. '
-          + `Run svega pr verify-budget --pr ${prNumber}, then try landing again.`,
-      };
-    }
+    const budgetInvalid = approval.kind === 'manual' && approval.budgetCurrent !== undefined
+      && !await isConfirmed(approval.budgetCurrent);
     if (exceptionExpiresAt !== undefined && !isUnexpired(exceptionExpiresAt)) {
       return { status: 'blocked', reason: expiredExceptionReason };
+    }
+    if (budgetInvalid) {
+      return {
+        status: 'blocked',
+        blocker: 'test-budget-receipt',
+        reason: 'The candidate test-budget receipt is no longer valid or could not be read after required CI. '
+          + `From the reviewed worktree, run svega pr verify-budget --pr ${prNumber} --head ${evaluatedHead} --trunk ${evaluatedTrunk}, `
+          + 'then check the merge again.',
+      };
     }
     const merge = ['pr', 'merge', pr, mergeCommit ? '--merge' : '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', evaluatedHead];
     await executor('gh', merge, { cwd: repoRoot });

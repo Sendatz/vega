@@ -4,13 +4,16 @@ import {
 } from './runners/test-budget-candidate.js';
 
 export type LandingBudget =
-  | { readonly kind: 'blocked'; readonly reason: string }
+  | { readonly kind: 'blocked'; readonly reason: string; readonly receiptOnly: boolean }
   | { readonly kind: 'valid'; readonly budgetCurrent: LocalStateCheck };
 
 export async function assessLandingBudget(options: CandidateTestBudgetOptions): Promise<LandingBudget> {
   const checked = await checkCandidateTestBudget(options);
   if (!checked.valid) {
-    return { kind: 'blocked', reason: `Candidate test-budget receipt required: ${checked.reasons.join(' ')}` };
+    return {
+      kind: 'blocked', receiptOnly: checked.candidateTreeSha !== '',
+      reason: `Candidate test-budget receipt required: ${checked.reasons.join(' ')}`,
+    };
   }
   return {
     kind: 'valid',

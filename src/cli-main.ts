@@ -56,14 +56,15 @@ import {
 import { detectLandingCommands, evaluateBashCommand, evaluateWritePath } from './core/guard-engine.js';
 import type { PullRequestSelector } from './core/guard-engine.js';
 import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js';
-import { assessLandingBudget } from './cli-landing-budget.js';
+import { assessLandingBudget, type LandingBudget } from './cli-landing-budget.js';
 import {
-  isCommandSafeRef, landingCheckCommand, landingMergeCommand, landingRecovery, stackedPreviewAdvice, unresolvedCheckCommand,
+  isCommandSafeRef, landingBudgetRecovery, landingCheckCommand, landingMergeCommand, landingRecovery, stackedPreviewAdvice,
+  unresolvedCheckCommand,
 } from './cli-landing-guidance.js';
 import { candidateVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
-import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason, type LocalStateCheck } from './core/landing.js';
+import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason } from './core/landing.js';
 import { blockingGateDisplayIds } from './core/gate-admission.js';
 import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
@@ -3627,7 +3628,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     }
     : evaluated;
   let risk: LandingRiskVerdict | undefined;
-  let budgetCurrent: LocalStateCheck | undefined;
+  let budget: LandingBudget | undefined;
   if (unattended || (mode === 'full' && assessed.action === 'merge' && previous !== undefined)) {
     const repo = patchRepo;
     const resolved = patchResolved;
@@ -3638,7 +3639,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     if (mode === 'full' && assessed.action === 'merge' && previous !== undefined && resolved.policy.testBudget !== undefined) {
       const auth = verdictAuthPolicy(args.env);
       const signingKey = auth.verifierSigningKey ?? auth.signingKey;
-      const budget = await assessLandingBudget({
+      budget = await assessLandingBudget({
         repoRoot: root,
         cacheRoot: resolveCacheRoot(args.env),
         baseSha: patch.baseSha,
@@ -3652,21 +3653,23 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
         isTrusted: (origin) => isExecutableOriginTrusted(origin, repo, resolved),
         env: args.env,
       });
-      if (budget.kind === 'valid') {
-        budgetCurrent = budget.budgetCurrent;
-      } else {
+      if (budget.kind === 'blocked') {
         assessed = { ...assessed, action: 'blocked-no-verdict', reasons: [...assessed.reasons, budget.reason] };
       }
     }
   }
   const { impact, result } = await runLanding(args, state, {
     action, mode, prNumber, impact: assessed, ...(risk === undefined ? {} : { riskVerdict: risk }),
-    ...(budgetCurrent === undefined ? {} : { budgetCurrent }),
+    ...(budget?.kind === 'valid' ? { budgetCurrent: budget.budgetCurrent } : {}),
   });
   const checkTarget = `pr check-merge --pr ${prNumber}`;
+  const recovery = landingBudgetRecovery(args, {
+    budget, result, mode, prNumber, reviewRef: prRef, target: ['pr', 'check-merge', '--pr', String(prNumber)],
+    cwd: root, patch, trunkSha: trunk,
+  });
   const next = unattended && (impact.action !== 'merge' || result?.status === 'blocked')
-    ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk }) : undefined;
-  const details = { ...(risk === undefined ? {} : { risk }), ...(next === undefined ? {} : { next }) };
+    ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk }) : recovery?.next;
+  const details = { ...(risk === undefined ? {} : { risk }), ...(next === undefined ? {} : { next }), ...recovery };
   const advice = next === undefined ? '' : `\nnext: ${next}`;
   if (result === undefined) {
     if (mode === 'full' && impact.action === 'merge') {
@@ -5778,11 +5781,11 @@ async function assessWorkLanding(
     authPolicy: verdictAuthPolicy(args.env),
     stackMode: mode === 'stack',
   });
-  let budgetCurrent: LocalStateCheck | undefined;
+  let budget: LandingBudget | undefined;
   if (mode === 'full' && impact.action === 'merge' && previous !== undefined && wtResolved.policy.testBudget !== undefined) {
     const auth = verdictAuthPolicy(args.env);
     const signingKey = auth.verifierSigningKey ?? auth.signingKey;
-    const budget = await assessLandingBudget({
+    budget = await assessLandingBudget({
       repoRoot: worktreeRoot,
       cacheRoot: resolveCacheRoot(args.env),
       baseSha: patch.baseSha,
@@ -5796,9 +5799,7 @@ async function assessWorkLanding(
       isTrusted: (origin) => isExecutableOriginTrusted(origin, wtRepo, wtResolved),
       env: args.env,
     });
-    if (budget.kind === 'valid') {
-      budgetCurrent = budget.budgetCurrent;
-    } else {
+    if (budget.kind === 'blocked') {
       impact = { ...impact, action: 'blocked-no-verdict', reasons: [...impact.reasons, budget.reason] };
     }
   }
@@ -5807,7 +5808,7 @@ async function assessWorkLanding(
     protectedPaths: wtResolved.policy.protectedPaths,
   });
   const excepted = item.gate.exception !== undefined || previous?.exception !== undefined;
-  return { patch, impact, trunk, budgetCurrent, riskVerdict: excepted ? manualExceptionRisk(riskVerdict) : riskVerdict };
+  return { patch, impact, trunk, budget, riskVerdict: excepted ? manualExceptionRisk(riskVerdict) : riskVerdict };
 }
 
 function manualExceptionRisk(riskVerdict: LandingRiskVerdict): LandingRiskVerdict {
@@ -5918,14 +5919,18 @@ async function workLand(
     return 1;
   }
 
-  const { patch, impact: assessed, riskVerdict, trunk, budgetCurrent } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode,
+  const { patch, impact: assessed, riskVerdict, trunk, budget } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode,
     unattended ? { items: reconciledStore.items, prNumber } : undefined);
   const { impact, result } = await runLanding(args, { ...state, root: worktreeRoot }, {
     prNumber, mode, impact: assessed, action: doMerge ? 'merge' : 'check', riskVerdict,
-    ...(budgetCurrent === undefined ? {} : { budgetCurrent }),
+    ...(budget?.kind === 'valid' ? { budgetCurrent: budget.budgetCurrent } : {}),
   }, item.id);
   const checkCommand = landingCheckCommand(args, checkTarget, trunk);
   const baseMismatch = diagnosePinnedBaseMismatch(item, patch, impact, mode);
+  const recovery = baseMismatch !== undefined ? undefined : landingBudgetRecovery(args, {
+    budget, result, mode, prNumber, reviewRef: item.verdict.prRef, target: ['task', 'check-merge', displayId],
+    cwd: worktreeRoot, patch, trunkSha: trunk,
+  });
   const baseMismatchText = baseMismatch === undefined ? ''
     : `\nPinned review base mismatch:\n- Checked base: ${baseMismatch.checkedBaseSha}\n- Landing base: ${baseMismatch.landingBaseSha}\n- Recovery: ${baseMismatch.recovery}`;
 
@@ -5947,6 +5952,8 @@ async function workLand(
     }
     const nextLine = baseMismatch !== undefined
       ? baseMismatch.recovery
+      : recovery !== undefined
+      ? recovery.next
       : unattended && impact.action !== 'merge'
       ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk: riskVerdict })
       : mode === 'stack' && impact.action === 'merge'
@@ -5956,7 +5963,7 @@ async function workLand(
           : next.command === `svega ${checkTarget}` ? checkCommand : (next.command ?? next.action);
     const header = mode === 'stack' && impact.action === 'merge' ? 'Review valid for dependent PR.\n' : '';
     const riskLine = `Risk: ${riskVerdict.tier} (${riskVerdict.decision}) — ${riskVerdict.reasons.join('; ')}`;
-    args.print({ item, prNumber, impact, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), next: nextLine },
+    args.print({ item, prNumber, impact, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), ...recovery, next: nextLine },
       `${header}${formatLandingReportText(impact)}${baseMismatchText}\n${riskLine}\nnext: ${nextLine}`);
     return impact.action === 'merge' ? 0 : 1;
   }
@@ -6041,9 +6048,9 @@ async function workLand(
     return 0;
   }
 
-  const nextLine = baseMismatch?.recovery ?? (unattended && result.status === 'blocked'
+  const nextLine = baseMismatch?.recovery ?? recovery?.next ?? (unattended && result.status === 'blocked'
     ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk: riskVerdict }) : 'svega task status');
-  args.print({ item, impact, result, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), next: nextLine },
+  args.print({ item, impact, result, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), ...recovery, next: nextLine },
     `${formatLandingReportText(impact, result)}${baseMismatchText}\nnext: ${nextLine}`);
   return 1;
 }
