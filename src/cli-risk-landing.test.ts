@@ -16,10 +16,10 @@ test('small change with a test is low risk and merges with --risk-auto', async (
   const report = JSON.parse(preview.stdout);
   assert.equal(report.risk.tier, 'low');
   assert.equal(report.risk.decision, 'auto-merge');
-  assert.equal(report.next, 'svega task merge task-1');
+  assert.equal(report.next, 'svega task merge task-1 --risk-auto');
 
-  const merged = await task.run('task', 'merge', 'task-1', '--risk-auto', '--json');
-  assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
+  const merged = await task.run(...report.next.split(' ').slice(1), '--json');
+  assert.equal(merged.code, 0, merged.stdout + merged.stderr);
   assert.equal(JSON.parse(merged.stdout).risk.decision, 'auto-merge');
   assert.ok(task.ghCalls().includes('pr merge'));
 });
