@@ -7,14 +7,14 @@ import { runCliLanding } from '../cli-landing-admission.js';
 import { readAutomationHoldSnapshot, recordAutomationHold, resolveAutomationHold } from './automation-hold.js';
 import { executeReviewedLanding, executeSafeLanding, type LandingExecutor, type SafeLandingInput } from './landing.js';
 import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
-import { requiredCiFixture } from './required-ci.test.fixture.js';
+import { repositoryQueueFixture, requiredCiFixture } from './required-ci.test.fixture.js';
 import { computeConfigHash } from './trust.js';
 
 const HEAD = 'a'.repeat(40);
 const TRUNK = 'b'.repeat(40);
 const OTHER = 'c'.repeat(40);
 
-type Read = 'repo' | 'branch' | 'rules' | 'ci' | 'pr';
+type Read = 'repo' | 'branch' | 'rules' | 'ci' | 'repo-queue' | 'pr';
 
 interface Remote {
   readonly trunk?: string;
@@ -36,6 +36,7 @@ function readKind(args: readonly string[]): Read {
   if (isLandingRepoView(args)) return 'repo';
   if (isLandingPrView(args, 42, ['before', 'rollup', 'after', 'auto'])) return 'pr';
   if (args[1]?.includes('/rules/')) return 'rules';
+  if (repositoryQueueFixture(args, { repo: 'owner/repo', branch: 'main', trunk: TRUNK }) !== undefined) return 'repo-queue';
   return args[1] === 'graphql' ? 'ci' : 'branch';
 }
 
@@ -48,6 +49,7 @@ function fakeGitHub(mergeQueue: boolean, initial: Remote = {}) {
     const override = remote.answers?.[kind];
     if (override !== undefined) return override;
     if (kind === 'repo') return { defaultBranchRef: { name: 'main', target: { oid: TRUNK } }, nameWithOwner: 'owner/repo' };
+    if (kind === 'repo-queue') return repositoryQueueFixture(args, { repo: 'owner/repo', branch: 'main', trunk: remote.trunk ?? TRUNK });
     if (kind !== 'pr') {
       return requiredCiFixture(args, {
         repo: 'owner/repo', branch: 'main', trunk: remote.trunk ?? TRUNK, head: HEAD, conclusion: remote.conclusion ?? 'SUCCESS',

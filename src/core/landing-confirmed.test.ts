@@ -9,7 +9,7 @@ import {
   type SafeLandingInput,
 } from './landing.js';
 import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
-import { requiredCiFixture } from './required-ci.test.fixture.js';
+import { repositoryQueueFixture, requiredCiFixture } from './required-ci.test.fixture.js';
 
 const HEAD = '2b240d5683fdb06e5a3198f8aeb6c77878389e58';
 const TRUNK = 'b'.repeat(40);
@@ -43,6 +43,7 @@ function eventLabel(args: readonly string[]): string {
   if (args[0] === 'api' && args[1]?.includes('/branches/') === true) return 'branch-read';
   if (args[0] === 'api' && args[1] === 'graphql'
     && args.some(argument => argument.startsWith('query=') && argument.includes('mergeQueueEntry'))) return 'queue-read';
+  if (repositoryQueueFixture(args, { repo: APP, branch: 'main', trunk: TRUNK }) !== undefined) return 'repository-queue-read';
   if (args[0] === 'api' && args[1] === 'graphql') return 'ci-read';
   return args.join(' ');
 }
@@ -57,6 +58,8 @@ function fakeGitHub(mergeQueue: boolean) {
     events.push(eventLabel(args));
     const requiredCi = requiredCiFixture(args, { repo: APP, branch: 'main', head: HEAD, trunk: TRUNK });
     if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+    const repositoryQueue = repositoryQueueFixture(args, { repo: APP, branch: 'main', trunk: TRUNK });
+    if (repositoryQueue !== undefined) return { stdout: JSON.stringify(repositoryQueue) };
     if (isLandingRepoView(args)) {
       return { stdout: JSON.stringify({
         defaultBranchRef: { name: 'main', target: { oid: TRUNK } },
