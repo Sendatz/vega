@@ -103,7 +103,7 @@ for (const [name, claim, host] of reclaimedWhenDead) {
   test(`a dead ${name} is reclaimed`, (context) => assertReclaimed(context, claim, synthetic({ ...host, alive: gone })));
 }
 
-test('a lock from an earlier boot on local storage is reclaimed whether or not its PID is visible', async (context) => {
+test('a lock from an earlier boot on local storage stays held whether or not its PID is visible', async (context) => {
   for (const storage of [EXT4, XFS, BTRFS, F2FS]) {
     for (const claim of [EARLIER_BOOT, `${EARLIER_BOOT} local`]) {
       await assertHeld(context, claim, synthetic(on(storage)));
