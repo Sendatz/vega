@@ -9,11 +9,9 @@ export interface OwnerHost {
   readonly fsType: (path: string) => number;
 }
 
-export type OwnerState = 'gone' | 'held' | 'undecided';
-
 export interface LockOwners {
-  readonly evidence: (directory: string) => string;
-  readonly stateOf: (pid: number, ownerPath: string, readEvidence: () => string | undefined) => OwnerState;
+  readonly evidence: () => string;
+  readonly isGone: (pid: number, readEvidence: () => string | undefined) => boolean;
 }
 
 export function hasCode(error: unknown, ...codes: string[]): boolean {
@@ -39,12 +37,17 @@ const systemHost: OwnerHost = {
   fsType: (path) => statfsSync(path).type,
 };
 
-type OwnerClaim = ReturnType<typeof parseClaim>;
-function parseClaim(text: string) {
-  const match = /^v1 ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|-) (pid:\[\d+\] (?:time:\[\d+\]|-)) (0|[1-9]\d*)( local)?$/.exec(text);
-  const [, boot, namespaces, startTicks, local] = match ?? [];
-  if (boot === undefined || namespaces === undefined || startTicks === undefined) return undefined;
-  return { text, boot, namespaces, startTicks, local: local !== undefined };
+interface OwnerClaim {
+  readonly text: string;
+  readonly domain: string;
+  readonly bootId: string | undefined;
+  readonly startTicks: string;
+}
+
+function parseClaim(text: string): OwnerClaim | undefined {
+  const match = /^(v1 (?:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|-) pid:\[\d+\] (?:time:\[\d+\]|-)) (0|[1-9]\d*)$/.exec(text);
+  const [, domain, bootId, startTicks] = match ?? [];
+  return domain === undefined || startTicks === undefined ? undefined : { text, domain, bootId, startTicks };
 }
 
 function parseStat(stat: string): { readonly pid: string; readonly startTicks: string } | undefined {
@@ -70,15 +73,12 @@ function readTimeNamespace(host: OwnerHost): string {
 }
 
 const BOOT_ID = '/proc/sys/kernel/random/boot_id';
-const UNVERIFIED_BOOT = '-';
 const PROC_FS = 0x9fa0;
-const SINGLE_KERNEL_FS = new Set([/* ext */ 0xef53, /* XFS */ 0x58465342, /* Btrfs */ 0x9123683e, /* F2FS */ 0xf2f52010]);
-const isLocal = (host: OwnerHost, path: string): boolean => attempt(() => SINGLE_KERNEL_FS.has(host.fsType(path))) === true;
 
 // Container managers can mount a private file over boot_id, so only a procfs value identifies the kernel.
-function readOwnClaim(host: OwnerHost): OwnerClaim {
+function readOwnClaim(host: OwnerHost): OwnerClaim | undefined {
   return attempt(() => {
-    const boot = attempt(() => host.fsType(BOOT_ID)) === PROC_FS ? host.read(BOOT_ID).trim() : UNVERIFIED_BOOT;
+    const boot = attempt(() => host.fsType(BOOT_ID)) === PROC_FS ? host.read(BOOT_ID).trim() : '-';
     const namespaces = `${host.link('/proc/self/ns/pid')} ${readTimeNamespace(host)}`;
     return parseClaim(`v1 ${boot} ${namespaces} ${parseStat(host.read('/proc/self/stat'))?.startTicks}`);
   });
@@ -91,31 +91,25 @@ function procMapsOwnPids(host: OwnerHost): boolean {
 }
 
 export function createLockOwners(host: OwnerHost = systemHost): LockOwners {
-  let cached: OwnerClaim;
-  const ownClaim = (): OwnerClaim => {
+  let cached: OwnerClaim | undefined;
+  const ownClaim = (): OwnerClaim | undefined => {
     if (host.platform === 'linux') cached ??= readOwnClaim(host);
     return cached;
   };
   return {
-    evidence(directory) {
-      const own = ownClaim();
-      return own === undefined ? '' : `${own.text}${isLocal(host, directory) ? ' local' : ''}`;
-    },
-    stateOf(pid, ownerPath, readEvidence) {
+    evidence: () => ownClaim()?.text ?? '',
+    isGone(pid, readEvidence) {
       const alive = host.pidIsAlive(pid);
       const own = ownClaim();
+      if (alive && own === undefined) return false;
       const evidence = readEvidence();
-      if (evidence === '') return alive ? 'held' : 'gone';
+      if (evidence === '') return !alive;
       const claim = evidence === undefined ? undefined : parseClaim(evidence);
-      if (own === undefined || claim === undefined) return 'undecided';
-      const goneIfVerified = [own.boot, claim.boot].includes(UNVERIFIED_BOOT) ? 'undecided' : 'gone';
-      // A server or VM host sees local storage while its remote client still runs, so the owner must have seen it too.
-      if (claim.boot !== own.boot) return claim.local && isLocal(host, ownerPath) ? goneIfVerified : 'undecided';
-      if (claim.namespaces !== own.namespaces) return 'undecided';
-      if (!alive) return goneIfVerified;
-      if (!procMapsOwnPids(host)) return 'held';
+      if (own?.bootId === undefined || claim?.domain !== own.domain) return false;
+      if (!alive) return true;
+      if (!procMapsOwnPids(host)) return false;
       const current = parseStat(attempt(() => host.read(`/proc/${pid}/stat`)) ?? '');
-      return current?.pid === String(pid) && current.startTicks !== claim.startTicks ? goneIfVerified : 'held';
+      return current?.pid === String(pid) && current.startTicks !== claim.startTicks;
     },
   };
 }
