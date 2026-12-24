@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { ensureDir, prospectivePath, resolveCacheRoot } from '../../dist/core/cache.js';
@@ -31,20 +31,11 @@ function isInside(parent, child) {
   return path !== '..' && !path.startsWith(`..${sep}`);
 }
 
-function locate(name) {
-  const dirs = [dirname(process.execPath), ...(process.env.PATH ?? '').split(delimiter)];
-  const found = dirs.filter(isAbsolute).map((dir) => join(dir, name)).find((path) => existsSync(path));
-  if (found === undefined) throw new Error(`${name} was not found on PATH`);
-  return realpathSync(found);
-}
-
 function createEnvironment(root) {
-  const [bin, home, tmp] = ['bin', 'home', 'tmp'].map((name) => join(root, name));
-  for (const dir of [bin, home, tmp]) mkdirSync(dir);
-  symlinkSync(process.execPath, join(bin, 'node'));
-  for (const name of ['git', 'npm']) symlinkSync(locate(name), join(bin, name));
+  const [home, tmp] = ['home', 'tmp'].map((name) => join(root, name));
+  for (const dir of [home, tmp]) mkdirSync(dir);
   return {
-    PATH: [bin, '/usr/bin', '/bin'].join(delimiter),
+    PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter),
     HOME: home,
     TMPDIR: tmp,
     LANG: 'C',
@@ -130,7 +121,13 @@ function recordTask(entry, repo, env) {
   if (added.exitCode !== 0) throw new Error('task add failed');
   const { id } = added.item;
   const original = runTask(repo, env, 'reproduce', id, '--json', '--', ...command);
-  if (original.exitCode !== 0 || !original.item?.repro) throw new Error('task reproduce recorded no proof');
+  if (original.exitCode !== 0 || !original.item?.repro) {
+    throw new Error(`task reproduce recorded no proof: ${original.error ?? `exit ${original.exitCode}`}`);
+  }
+  const { stdoutPath, stderrPath } = original.artifacts;
+  if (!readFileSync(stdoutPath, 'utf8').split('\n').includes(`not ok 1 - ${regressionName}`)) {
+    throw new Error(`npm test did not report the original test failure: ${readFileSync(stderrPath, 'utf8').trim()}`);
+  }
   const headSha = commit(entry.after);
   const treeSha = git('rev-parse', 'HEAD^{tree}');
   const checked = runTask(repo, env, 'run-checks', id, '--json');

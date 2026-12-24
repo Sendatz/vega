@@ -6,6 +6,8 @@ This example records nine synthetic calculator changes with the real Vega CLI. I
 
 Use a POSIX system with Node.js 22 or later, npm and Git 2.28 or later. Review this checkout first, because the example runs its code.
 
+The example ignores your `PATH`. It looks for `node`, `npm` and `git` only in the directory of the running Node executable, then `/usr/bin`, then `/bin`. Run `node -p process.execPath` to see that executable. Both npm and Git must be in one of these directories.
+
 1. Run `npm ci` and `npm run build` at the root of the checkout. Build again after any source change.
 2. Run `node examples/repro-verification/observe.mjs` with no arguments.
 
@@ -25,7 +27,7 @@ The command prints one JSON document. It exits 0 only when `matched` is true, 1 
 - `taskPassed` is the result of `svega task run-checks`. It is separate from `kind`, and it is `null` if the case stopped on an error.
 - `runs` holds the exit code and TAP result lines of three separate Node processes: the old code with the old test, the candidate with the old test, and the candidate with the acceptance test.
 - `controls` repeats the check with a missing approval, a stale gate and a stale target. Each must hold with zero source reads and zero test processes.
-- `reason` explains a `hold`. A hold never counts as a pass. If a later Vega version rejects one of these candidates earlier, the row holds and this example needs another review.
+- `reason` explains a `hold`. A hold never counts as a pass. If npm fails before the original test reports its failure, the row holds, even if Vega recorded that exit as a proof. If a later Vega version rejects one of these candidates earlier, the row holds and this example needs another review.
 
 ## What is fixed
 
