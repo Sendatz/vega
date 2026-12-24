@@ -1,7 +1,12 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type {
   GuardVerdict, LandingAction, ResolvedPolicySet, VerdictAuthPolicy, VerdictRecord, WorkItem,
 } from '../types.js';
-import { execGit, tryIsLooseCommitAncestor, tryResolveLooseCommit, tryResolveSymbolicRef } from './git.js';
+import {
+  execGit, resolveLocalGitDirs, tryCheckGitRefFormat, tryIsLooseCommitAncestor, tryResolveLooseCommit,
+  tryResolveSymbolicRef,
+} from './git.js';
 import type { LandingIntent, PullRequestSelector, PushTarget } from './guard-engine.js';
 import { evaluateTrunkImpact } from './landing.js';
 import { matchesPolicyPattern } from './policy-pack.js';
@@ -89,14 +94,79 @@ async function currentBranchName(repoRoot: string): Promise<string | undefined> 
     .then((out) => out.trim() || undefined, () => undefined);
 }
 
+type GitReader = (args: readonly string[]) => Promise<string>;
+
+async function readRemoteHead(
+  repoRoot: string,
+  headRef: string,
+  readUnknown: () => Promise<string>,
+): Promise<string> {
+  const fast = await tryResolveSymbolicRef(repoRoot, headRef);
+  if (fast !== undefined) return fast ?? '';
+  return readUnknown().then((out) => out.trim(), () => '');
+}
+
+async function readExactLooseRef(repoRoot: string, ref: string): Promise<string | null | undefined> {
+  const dirs = await resolveLocalGitDirs(repoRoot);
+  if (dirs === undefined) return undefined;
+  let path = dirs.commonDir;
+  for (const name of ref.split('/')) {
+    if (!(await readdir(path)).includes(name)) {
+      const store = await readdir(dirs.commonDir);
+      const looseOnly = store.includes('refs') && !store.includes('packed-refs') && !store.includes('reftable');
+      return looseOnly ? null : undefined;
+    }
+    path = join(path, name);
+  }
+  return (await readFile(path, 'utf8')).replace(/\r?\n$/, '');
+}
+
+async function inspectExactRef(
+  repoRoot: string,
+  ref: string,
+  readGit: GitReader,
+): Promise<'missing' | 'other' | 'commit'> {
+  const loose = await readExactLooseRef(repoRoot, ref).catch(() => undefined);
+  if (loose === null) return 'missing';
+  if (loose !== undefined) {
+    if (loose.startsWith('ref: ')) return 'other';
+    const commit = await tryResolveLooseCommit(repoRoot, loose);
+    if (commit !== undefined) return commit === loose ? 'commit' : 'other';
+  }
+  const listing = await readGit([
+    'for-each-ref', '--format=%(refname)\t%(symref)\t%(objecttype)', '--', ref,
+  ]);
+  const fields = listing.split('\n').map((line) => line.split('\t')).find(([name]) => name === ref);
+  if (fields === undefined) return 'missing';
+  return fields[1] === '' && fields[2] === 'commit' ? 'commit' : 'other';
+}
+
+export async function resolveTaskBaseBranch(
+  repoRoot: string,
+  baseRef: string,
+  readGit: GitReader = (args) => execGit(repoRoot, args),
+): Promise<string> {
+  const shorthand = baseRef === 'origin/HEAD';
+  const headRef = shorthand ? 'refs/remotes/origin/HEAD' : baseRef;
+  const prefix = /^(refs\/remotes\/[^/]+\/)HEAD$/.exec(headRef)?.[1];
+  if (prefix === undefined) return normalizeBranchRef(baseRef);
+  if (shorthand && (await inspectExactRef(repoRoot, 'refs/heads/origin/HEAD', readGit) !== 'missing'
+    || await inspectExactRef(repoRoot, 'refs/tags/origin/HEAD', readGit) !== 'missing')) {
+    throw new Error('origin/HEAD is ambiguous with a local branch or tag');
+  }
+  const target = await readRemoteHead(repoRoot, headRef,
+    () => readGit(['symbolic-ref', '--quiet', '--no-recurse', headRef]));
+  const named = target.startsWith(prefix) && tryCheckGitRefFormat(target);
+  if (!named || await inspectExactRef(repoRoot, target, readGit) !== 'commit') {
+    throw new Error(`${baseRef} does not name one existing remote branch`);
+  }
+  return target.slice(prefix.length);
+}
+
 async function resolveDefaultBranch(repoRoot: string): Promise<string | undefined> {
-  const fastSym = await tryResolveSymbolicRef(repoRoot, 'refs/remotes/origin/HEAD');
-  const sym = fastSym === null
-    ? ''
-    : typeof fastSym === 'string'
-      ? fastSym
-      : await execGit(repoRoot, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
-        .then((out) => out.trim(), () => '');
+  const headRef = 'refs/remotes/origin/HEAD';
+  const sym = await readRemoteHead(repoRoot, headRef,
+    () => execGit(repoRoot, ['symbolic-ref', '--quiet', headRef]));
   if (sym.startsWith('refs/remotes/origin/')) {
     return sym.slice('refs/remotes/origin/'.length);
   }
@@ -240,7 +310,7 @@ async function evaluatePrMerge(
     pr = {
       number: workItem.pr,
       headBranch: workItem.binding.branch,
-      baseBranch: normalizeBranchRef(workItem.binding.baseRef),
+      baseBranch: await resolveTaskBaseBranch(repoRoot, workItem.binding.baseRef),
     };
   } else {
     pr = await input.resolvePullRequest(intent.selector);

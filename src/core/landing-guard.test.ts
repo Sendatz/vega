@@ -450,6 +450,65 @@ test('evaluateLandingGuard handles every pr-merge action, push cases, and fail-c
   assert.match(timedOut.reason, /Could not verify review evidence: Timed out/);
 });
 
+test('evaluateLandingGuard resolves a task remote default branch before matching landing rules', async (t) => {
+  const { root, git, mainSha } = await gitFixture(t);
+  git('checkout', '-q', '-b', 'feat/retry');
+  await writeFile(join(root, 'feature.ts'), 'export const retry = true;\n');
+  git('add', 'feature.ts');
+  git('commit', '-q', '-m', 'add retry');
+  const review = await makeVerdict(root, 'refs/remotes/origin/main', 'refs/heads/feat/retry');
+  const remoteHead = 'refs/remotes/origin/HEAD';
+  const evaluateBase = async (baseRef: string, rule = makeRule(), reviewed = true, budgetValid = true) => {
+    let budgetCalls = 0;
+    const verdict = await evaluateLandingGuard({
+      intent: { kind: 'pr-merge', selector: { type: 'number', number: 41 } },
+      repoRoot: root, rule, ledger: reviewed ? [review] : [],
+      workItems: [makeWorkItem({ pr: 41, branch: 'feat/retry', baseRef })], policyHash: 'policy-hash-1',
+      resolvePullRequest: async () => undefined, deadlineMs: 5_000,
+      verifyTestBudget: async () => {
+        budgetCalls += 1;
+        return budgetValid ? { valid: true, receiptDigest: 'd'.repeat(64) } : { valid: false, reason: 'stale receipt' };
+      },
+    });
+    return { outcome: [verdict.action, budgetCalls], reason: verdict.action === 'block' ? verdict.reason : '' };
+  };
+
+  for (const baseRef of ['refs/remotes/origin/main', remoteHead, 'origin/HEAD']) {
+    assert.deepEqual((await evaluateBase(baseRef, makeRule(), false)).outcome, ['block', 0], baseRef);
+    assert.deepEqual((await evaluateBase(baseRef, makeRule(), true, false)).outcome, ['block', 1], baseRef);
+    assert.deepEqual((await evaluateBase(baseRef)).outcome, ['allow', 1], baseRef);
+  }
+
+  const releaseRule = makeRule({ branches: ['release/*'] });
+  assert.deepEqual((await evaluateBase(remoteHead, releaseRule, false)).outcome, ['allow', 0]);
+  git('update-ref', 'refs/remotes/origin/release/next', mainSha);
+  git('symbolic-ref', remoteHead, 'refs/remotes/origin/release/next');
+  assert.deepEqual((await evaluateBase(remoteHead, releaseRule, false)).outcome, ['block', 0]);
+  assert.deepEqual((await evaluateBase(remoteHead, makeRule({ branches: ['main'] }), false)).outcome, ['allow', 0]);
+  const slashed = await evaluateBase('refs/remotes/origin/feature/HEAD', makeRule({ branches: ['feature/HEAD'] }));
+  assert.match(slashed.reason, /Could not resolve base branch feature\/HEAD/);
+
+  git('update-ref', 'refs/remotes/upstream/main', mainSha);
+  git('symbolic-ref', 'refs/remotes/origin/alias', 'refs/remotes/origin/main');
+  const headFile = join(root, '.git', remoteHead);
+  for (const target of [
+    'refs/remotes/origin/gone', 'refs/remotes/origin/main~0', 'refs/remotes/origin/alias',
+    'refs/remotes/upstream/main', 'refs/heads/main', remoteHead,
+  ]) {
+    await writeFile(headFile, `ref: ${target}\n`);
+    const broken = await evaluateBase(remoteHead);
+    assert.deepEqual(broken.outcome, ['block', 0], target);
+    assert.match(broken.reason, /does not name one existing remote branch/, target);
+  }
+  await rm(headFile);
+  assert.match((await evaluateBase(remoteHead)).reason, /does not name one existing remote branch/);
+
+  git('symbolic-ref', remoteHead, 'refs/remotes/origin/main');
+  git('update-ref', 'refs/heads/origin/HEAD', mainSha);
+  assert.match((await evaluateBase('origin/HEAD')).reason, /origin\/HEAD is ambiguous/);
+  assert.deepEqual((await evaluateBase(remoteHead)).outcome, ['allow', 1]);
+});
+
 test('evaluateLandingGuard reports rebase-required, hold-third-rebase, and check-merge-result on trunk drift', async (t) => {
   const { root, git } = await gitFixture(t);
   git('checkout', '-q', '-b', 'feat/overlap');
