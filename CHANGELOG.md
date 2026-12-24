@@ -4,6 +4,25 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-24
+
+### Added
+
+- `svega pack update <id-or-dir> --from <file|-> [--dry-run] [--force]` validates candidate manifests and assets, publishes the cache snapshot, writes `svega-pack.json`, and updates the pinned SHA-256 in `packs.json` in one command. `svega pack sync [<pack-id>] [--update-checksum]` refreshes or re-pins a single registered pack (#870).
+- A cross-repository comparison section (`#/analytics?section=repos`) and a read-only `compare_repositories` Ask Vega tool (`repos-compare` topic and chart) in the local Vega Dashboard (source repository) (#867).
+
+### Changed
+
+- `scripts/run-tests.mjs` now checks and restores `process.platform` and `process.env` between test units (`[test-hygiene/global-state]`). `pack-sources.test.js` and case 1 of `generic-entry-evidence.test.js` now run on `windows-latest` CI (#871).
+- `tsconfig.json` now sets `"noImplicitReturns": true`, which brings the `tsconfig-strictness` score of `svega doctor` to `100/100` (#869).
+
+### Fixed
+
+- A Policy Pack that fails to resolve, for example on SHA-256 drift, no longer blocks a repository when the hash-verified snapshot taken at registration proves that the pack does not apply there. Resolution still fails closed when the pack matches the repository, `.svega.json` requests it, an active pack extends it, or it has no verified snapshot (#870).
+- `runTsJsTest` and `svega test` now enforce the Repository Trust boundary. They refuse to run the `package.json` `scripts.test` script or repository-local test binaries when trust is `untrusted` or `changed` (#868).
+- `suppression-audit` now rejects symlinked parent directories that lead outside the canonical worktree root, and `scout` reads each file through a single `O_NOFOLLOW` descriptor (#866).
+- The Terraform runner now limits each subprocess with a default `timeoutMs` of `120_000` ms, removes receipt-signing keys from the environment, and resolves Windows `.cmd` and `.bat` shims. `architecture-function-shape` now emits full 64-hex SHA-256 digests (#865).
+
 ## [0.5.2] - 2026-12-24
 
 ### Added
