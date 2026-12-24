@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, statSync } from 'node:fs';
 import { copyFile, lstat, mkdtemp, open, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { formatAgentFixFeedback } from '../core/agent-fix-feedback.js';
 import { buildHarnessCommand, isAgentEffort, isAgentHarness, routeJobs } from '../core/agent-router.js';
@@ -18,6 +17,7 @@ import {
   tryWriteSnapshotTreeAndIndexInProcess, tryWriteSnapshotTreeInProcess,
 } from '../core/git.js';
 import { acquireLock, releaseLock } from '../core/lock.js';
+import { withQueuedLock } from '../core/lock-queue.js';
 import { appendOutcomeTrail, readOutcomeTrail } from '../core/outcome-trail.js';
 import type { TrailEntry } from '../core/outcome-trail.js';
 import { matchesPolicyPattern } from '../core/policy-pack.js';
@@ -148,22 +148,7 @@ async function withRepositoryWorktrees<T>(cacheRoot: string, repoRoot: string, u
     ? localDirs.commonDir
     : await realpath((await execGit(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trimEnd());
   const name = createHash('sha256').update(commonDir).digest('hex');
-  const deadline = performance.now() + 30_000;
-  let lock;
-  for (;;) {
-    try {
-      lock = await acquireLock(directory, name);
-      break;
-    } catch (error) {
-      if (!(error instanceof Error && error.message.startsWith(`Lock ${name} is held by PID `)) || performance.now() >= deadline) throw error;
-      await delay(25);
-    }
-  }
-  try {
-    return await use();
-  } finally {
-    await releaseLock(lock);
-  }
+  return withQueuedLock(directory, name, use);
 }
 
 function manifestPath(cacheRoot: string, runId: string): string {
