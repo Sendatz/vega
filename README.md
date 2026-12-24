@@ -110,6 +110,8 @@ svega test --mode unit         # run a configured test suite (add --isolated whe
 svega test-ui                  # run configured Playwright or custom UI verification
 ```
 
+`test-ui` stops a command after 30 minutes (1800000 ms). Set `verify.timeoutMs` to a positive integer in a rule set or `.svega.json` to change the limit. A timeout is an error, even if the command then exits 0. Cleanup of detached child processes is not guaranteed.
+
 `filePatternChecks` match file text in-process without running a shell command. Literal patterns such as `debugger;` match anywhere in the target files, including comments, filtered by changed lines by default.
 
 ### `shared-rules-locked` — Includes shared rules that cannot be overridden
@@ -333,6 +335,8 @@ When the pull request is eligible and you explicitly choose to merge it, request
 svega task merge task-1
 svega task status
 ```
+
+The default is a squash merge. To keep the reviewed commit SHA in the target branch history, first check eligibility with `svega task check-merge <id> --merge-commit`, then create the merge commit with `svega task merge <id> --merge-commit`. This works only for an attended full merge. Vega refuses `--auto-merge`, `--merge-queue`, `--risk-auto`, `--stacked` and `--mode stack`. `task merge` also stops when the target branch requires a merge queue or Vega cannot confirm that it has none. If GitHub rejects the merge commit, Vega does not fall back to another method.
 
 ### Approve one non-null assertion for one task
 
