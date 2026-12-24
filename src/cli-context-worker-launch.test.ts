@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs, { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { basename, delimiter, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runCli } from './cli-main.js';
 import { fixture, isolatedCliEnv } from './cli-pure.test.fixture.js';
@@ -25,7 +25,7 @@ function setup(t: TestContext) {
   const shim = join(root, 'bin', process.platform === 'win32' ? 'orca.EXE' : 'orca');
   hideHostOrca(t, shim);
   const run = async (argv: readonly string[], extra: NodeJS.ProcessEnv = {}) => {
-    const env = { ...isolatedCliEnv, ...extra };
+    const env = { ...isolatedCliEnv, PATH: '', PATHEXT: '.EXE', ...extra };
     let stdout = '';
     let stderr = '';
     const code = await withAmbientEnv(env, () => runCli([...argv, '--cwd', cwd, '--home', home], {
@@ -42,7 +42,7 @@ function setup(t: TestContext) {
     mkdirSync(join(root, 'bin'));
     writeFileSync(shim, '');
     chmodSync(shim, 0o755);
-    return { PATH: `${join(root, 'bin')}${delimiter}${isolatedCliEnv.PATH}`, PATHEXT: '.EXE' };
+    return { PATH: join(root, 'bin') };
   };
   return { run, context, installOrca };
 }
