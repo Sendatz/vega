@@ -24,7 +24,7 @@ const exercise = `printf '{"retry":%s}' "$(tr -cd 0-9 < src/old/pay.ts)" > "$SVE
 const signalled = 'Service exited with a signal.';
 const earlyZero = 'Service exited before teardown; the start command must stay in the foreground.';
 const driverTimeoutMs = 10_000;
-const realServer = `${guardServer}; ${recordPid}; exec ${fixtureCommand('serve')}`;
+const realServer = `${guardServer}; ${recordPid}; ${fixtureCommand('serve')}`;
 const healthyThenRefused = `${fixtureCommand('probe')} || exit 2; exit 1`;
 
 function endsOnClose(command: string) {
