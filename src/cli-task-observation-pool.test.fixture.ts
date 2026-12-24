@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type test from 'node:test';
+import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { defaultWorkStorePath } from './core/work.js';
+import { immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecutor } from './runners/work.js';
 import { makeFixture, type RepoFixture } from './work-cli.test.fixture.js';
 
 export type GhBehavior = 'batch' | 'fail' | 'change' | 'unreachable' | 'mismatched' | 'partial'
@@ -12,109 +13,99 @@ export type GhBehavior = 'batch' | 'fail' | 'change' | 'unreachable' | 'mismatch
 
 export const DISCOVERY_FAILURES: readonly string[] = ['absent', 'unreachable', 'logged-out', 'no-remote', 'non-github'];
 
-let sharedObsPoolShimDir: string | undefined;
-const sharedObsPoolShims = new Map<GhBehavior, string>();
-
-function makeFastShellGh(behavior: GhBehavior): string | undefined {
-  if (behavior === 'unreachable') {
-    return '#!/bin/sh\nprintf "error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com\\n" >&2\nexit 1\n';
-  }
-  if (behavior === 'logged-out') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "To get started with GitHub CLI, please run:  gh auth login\\n" >&2; exit 4; fi\nexit 1\n';
-  }
-  if (behavior === 'no-remote') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "no git remotes found\\n" >&2; exit 1; fi\nexit 1\n';
-  }
-  if (behavior === 'non-github') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "none of the git remotes configured for this repository point to a known GitHub host\\n" >&2; exit 1; fi\nexit 1\n';
-  }
-  if (behavior === 'repo-partial') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":"; printf "HTTP 502\\n" >&2; exit 1; fi\nexit 1\n';
-  }
-  if (behavior === 'repo-malformed') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "not json"; exit 0; fi\nexit 1\n';
-  }
-  if (behavior === 'fail') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "offline" >&2; exit 1; fi\nexit 1\n';
-  }
-  if (behavior === 'partial') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com\\n" >&2; exit 1; fi\nexit 1\n';
-  }
-  if (behavior === 'malformed') {
-    return '#!/bin/sh\nif [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf "{\\"nameWithOwner\\":\\"org/repo\\",\\"url\\":\\"https://github.com/org/repo\\"}"; exit 0; fi\nif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then printf "not json"; exit 0; fi\nexit 1\n';
-  }
-  if (behavior === 'hanging') {
-    return '#!/bin/sh\nexit 1\n';
-  }
-  if (behavior === 'batch' || behavior === 'mismatched') {
-    const head = 'a'.repeat(40);
-    return `#!/bin/sh
-PATH="/usr/bin:/bin:\${PATH-}"
-if [ "\${1-}" = "repo" ] && [ "\${2-}" = "view" ]; then
-  printf '{"nameWithOwner":"org/repo","url":"https://github.com/org/repo"}'
-  exit 0
-fi
-if [ "\${1-}" = "api" ] && [ "\${2-}" = "graphql" ]; then
-  printf '{"data":{"repository":{"nameWithOwner":"org/repo"'
-  idx=0
-  for arg in "$@"; do
-    case "$arg" in
-      b[0-9]*=*)
-        br="\${arg#*=}"
-        if [ '${behavior}' = mismatched ] && [ "$br" = 'svega/task-1' ]; then
-          printf ',"q%d":{"nodes":[{"number":5,"state":"MERGED","headRefOid":"${head}","headRefName":"%s","mergedAt":"2026-01-01T00:00:00Z","mergeCommit":{"oid":"${head}"},"isCrossRepository":false,"baseRepository":{"nameWithOwner":"org/repo"},"commits":{"nodes":[{"commit":{"oid":"${head}","statusCheckRollup":null}}]}}],"pageInfo":{"hasNextPage":false}}' "$idx" "$br"
-        else
-          printf ',"q%d":{"nodes":[],"pageInfo":{"hasNextPage":false}}' "$idx"
-        fi
-        idx=$((idx + 1))
-        ;;
-    esac
-  done
-  printf '}}}'
-  exit 0
-fi
-exit 1
-`;
-  }
-  return undefined;
+interface GhReply {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
 }
 
-function getOrCreateSharedObsPoolShim(behavior: GhBehavior, source: string): string {
-  const existing = sharedObsPoolShims.get(behavior);
-  if (existing !== undefined) return existing;
-  if (sharedObsPoolShimDir === undefined) {
-    const dir = mkdtempSync(join(tmpdir(), 'svega-obs-pool-gh-'));
-    sharedObsPoolShimDir = dir;
-    process.once('exit', () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
+interface GhScenario {
+  readonly repo: GhReply;
+  readonly graphql?: (branches: readonly string[]) => GhReply;
+  readonly pr?: GhReply;
+  readonly retitlesTask?: true;
+}
+
+function reply(exitCode: number, stdout = '', stderr = ''): GhReply {
+  return { exitCode, stdout, stderr };
+}
+
+function pullRequests(branches: readonly string[], mergedBranch?: string): GhReply {
+  const head = 'a'.repeat(40);
+  const entries = branches.map((branch, index) => [`q${index}`, {
+    nodes: branch !== mergedBranch ? [] : [{
+      number: 5,
+      state: 'MERGED',
+      headRefOid: head,
+      headRefName: branch,
+      mergedAt: '2026-01-01T00:00:00Z',
+      mergeCommit: { oid: head },
+      isCrossRepository: false,
+      baseRepository: { nameWithOwner: 'org/repo' },
+      commits: { nodes: [{ commit: { oid: head, statusCheckRollup: null } }] },
+    }],
+    pageInfo: { hasNextPage: false },
+  }] as const);
+  return reply(0, JSON.stringify({ data: { repository: { nameWithOwner: 'org/repo', ...Object.fromEntries(entries) } } }));
+}
+
+const REFUSED = reply(1, '', 'unexpected gh call\n');
+const REPO = reply(0, JSON.stringify({ nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' }));
+const OFFLINE = reply(1, '', 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n');
+
+const GH_SCENARIOS: Readonly<Record<GhBehavior, GhScenario>> = {
+  batch: { repo: REPO, graphql: pullRequests },
+  mismatched: { repo: REPO, graphql: (branches) => pullRequests(branches, 'svega/task-1') },
+  change: { repo: REPO, graphql: pullRequests, pr: reply(1), retitlesTask: true },
+  fail: { repo: REPO, graphql: () => reply(1, '', 'offline') },
+  partial: { repo: REPO, graphql: () => OFFLINE },
+  malformed: { repo: REPO, graphql: () => reply(0, 'not json') },
+  unreachable: { repo: OFFLINE, graphql: () => OFFLINE, pr: OFFLINE },
+  'logged-out': { repo: reply(4, '', 'To get started with GitHub CLI, please run:  gh auth login\n') },
+  'no-remote': { repo: reply(1, '', 'no git remotes found\n') },
+  'non-github': { repo: reply(1, '', 'none of the git remotes configured for this repository point to a known GitHub host\n') },
+  'repo-partial': { repo: reply(1, '{"nameWithOwner":', 'HTTP 502\n') },
+  'repo-malformed': { repo: reply(0, 'not json') },
+  hanging: { repo: REPO },
+};
+
+function retitleFirstTask(storePath: string): void {
+  const store = JSON.parse(readFileSync(storePath, 'utf8')) as { items: Array<{ title: string }> };
+  if (store.items[0] !== undefined) store.items[0].title = 'Changed during observation';
+  writeFileSync(storePath, `${JSON.stringify(store, null, 2)}\n`);
+}
+
+export function githubExecutor(
+  fx: RepoFixture,
+  behavior: GhBehavior,
+  onGraphql?: (branches: readonly string[]) => void,
+): WorkExecutor {
+  const scenario = GH_SCENARIOS[behavior];
+  let retitlePending = scenario.retitlesTask === true;
+  return markImmediateWorkExecutor((command, args, options) => {
+    if (command !== 'gh') return inProcessCliWorkExecutor(command, args, options);
+    const request = `${args[0] ?? ''} ${args[1] ?? ''}`;
+    if (retitlePending && (request === 'repo view' || request === 'pr view')) {
+      retitlePending = false;
+      retitleFirstTask(defaultWorkStorePath(fx.stateDir()));
+    }
+    let answer = REFUSED;
+    if (request === 'repo view') answer = scenario.repo;
+    if (request === 'pr view') answer = scenario.pr ?? REFUSED;
+    if (request === 'api graphql') {
+      const branches = args.filter((arg) => /^b\d+=/.test(arg)).map((arg) => arg.slice(arg.indexOf('=') + 1));
+      onGraphql?.(branches);
+      answer = scenario.graphql?.(branches) ?? REFUSED;
+    }
+    return immediateWorkExecResult({
+      exitCode: answer.exitCode,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.from(answer.stdout),
+      stderr: Buffer.from(answer.stderr),
+      durationMs: 0,
     });
-  }
-  const shim = join(sharedObsPoolShimDir, `gh-${behavior}`);
-  writeFileSync(shim, source, { mode: 0o755 });
-  sharedObsPoolShims.set(behavior, shim);
-  return shim;
-}
-
-function makeGh(root: string, storePath: string, behavior: GhBehavior): string {
-  const bin = join(root, `fake-gh-${behavior}`);
-  mkdirSync(bin, { recursive: true });
-  const path = join(bin, 'gh');
-  const shellSource = makeFastShellGh(behavior);
-  if (shellSource !== undefined) {
-    rmSync(path, { force: true });
-    symlinkSync(getOrCreateSharedObsPoolShim(behavior, shellSource), path);
-    return bin;
-  }
-  writeFileSync(join(bin, 'store-path'), `${storePath}\n`);
-  const wrapper = '#!/bin/sh\nSVEGA_GH_BIN=1 # Changed during observation\nexit 1\n';
-  rmSync(path, { force: true });
-  symlinkSync(getOrCreateSharedObsPoolShim('change', wrapper), path);
-  return bin;
-}
-
-export function environment(fx: RepoFixture, behavior: GhBehavior): NodeJS.ProcessEnv {
-  const bin = makeGh(fx.root, defaultWorkStorePath(fx.stateDir()), behavior);
-  return { ...fx.env, PATH: `${bin}${delimiter}${fx.env.PATH ?? ''}` };
+  });
 }
 
 export async function makeMergedObsPoolFixture(t: test.TestContext): Promise<RepoFixture> {
@@ -146,9 +137,9 @@ export async function assertLocalMergeBehavior(
   const merged = DISCOVERY_FAILURES.includes(gh);
   const fx = await makeMergedObsPoolFixture(t);
   const storePath = defaultWorkStorePath(fx.stateDir());
-  const env = gh === 'absent' ? fx.env : environment(fx, gh);
+  const options = gh === 'absent' ? { env: fx.env } : { workExecutor: githubExecutor(fx, gh) };
 
-  const next = await fx.run(['task', 'next', '--json'], { env });
+  const next = await fx.run(['task', 'next', '--json'], options);
   assert.equal(next.code, 0, next.stderr);
   const actions = JSON.parse(next.stdout) as readonly { readonly id: string; readonly actor: string; readonly action: string; readonly command?: string }[];
   assert.ok(actions.some(({ id }) => id === 'task-2'));
@@ -161,7 +152,7 @@ export async function assertLocalMergeBehavior(
     assert.match(held?.action ?? '', /unavailable.*retry/i);
   }
 
-  const status = await fx.run(['task', 'status', '--json'], { env });
+  const status = await fx.run(['task', 'status', '--json'], options);
   assert.equal(status.code, 0, status.stderr);
   const value = JSON.parse(status.stdout) as { readonly remote: { readonly available: boolean } };
   assert.equal(value.remote.available, false);
