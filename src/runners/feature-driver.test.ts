@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
   changedPathsWithPreviousNames, runFeatureBaseline, runFeatureDrivers,
 } from './feature-driver.js';
-import { changedPaths, entry, fixture, setupFeatureDriverCoreEnv } from './feature-driver-core.test.fixture.js';
+import { changedPaths, driverCommand, entry, fixture, setupFeatureDriverCoreEnv } from './feature-driver-core.test.fixture.js';
 
 setupFeatureDriverCoreEnv();
 
@@ -53,7 +53,7 @@ test('a refused feature fails the report without preventing an authorized neighb
 test('an optional malformed observation fails the run and leaves its neighbor isolated in map order', async (t) => {
   const { options, summary, driver, calls } = await fixture(t);
   const malformed = {
-    ...driver, id: 'broken', exercise: 'echo "$SVEGA_FEATURE_ID" >> "$CALLS"; echo "{" > "$SVEGA_OBSERVED_JSON"',
+    ...driver, id: 'broken', exercise: driverCommand('malformed'),
   };
   const { runDir, features, ...result } = await runFeatureDrivers({
     ...options, drivers: [driver, malformed], expected: { setting: 'true', wrong: 'true' },
@@ -77,7 +77,7 @@ test('an optional malformed observation fails the run and leaves its neighbor is
 test('a failed startup retains the probe, teardown and service diagnostics', async (t) => {
   const { options, driver, calls } = await fixture(t);
   const failing = {
-    ...driver, start: 'exit 4', diagnose: 'echo offline >&2; exit 2', teardown: 'echo busy >&2; exit 3',
+    ...driver, start: 'exit 4', diagnose: driverCommand('offline'), teardown: driverCommand('busy'),
   };
   const report = await runFeatureDrivers({ ...options, drivers: [failing] });
   assert.equal(report.status, 'fail');

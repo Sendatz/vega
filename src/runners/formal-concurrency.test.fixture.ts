@@ -14,8 +14,11 @@ export async function fixture(t: TestContext, args: readonly string[] = []) {
     { id: 'model', file: 'model.qnt', invariant: 'safe', args },
   ]));
   const log = join(root, 'calls');
-  const quintBin = join(root, 'quint');
-  await writeFile(quintBin, `#!${process.execPath}
+  const windows = process.platform === 'win32';
+  const script = join(root, windows ? 'quint.mjs' : 'quint');
+  const quintBin = windows ? join(root, 'quint.cmd') : script;
+  if (windows) await writeFile(quintBin, '@ECHO off\r\nSET "_prog=node"\r\n"%_prog%" "%dp0%\\quint.mjs" %*\r\n');
+  await writeFile(script, `#!${process.execPath}
 const argv = process.argv.slice(2);
 process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + '\\n');
 const broken = argv[1].endsWith('.broken.qnt');

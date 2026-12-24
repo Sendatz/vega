@@ -12,13 +12,38 @@ import type { FeatureDriverOptions, FeatureDriverReport } from './feature-driver
 
 export function setupFeatureDriverCoreEnv(): void {
   for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name];
-  process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+  process.env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   process.env.GIT_ATTR_NOSYSTEM = '1';
   const nodeBin = dirname(process.execPath);
   if (!(process.env.PATH ?? '').startsWith(`${nodeBin}${delimiter}`)) {
     process.env.PATH = [nodeBin, process.env.PATH].join(delimiter);
   }
+}
+
+const driverSource = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const { CALLS, SVEGA_FEATURE_ID: id, SVEGA_OBSERVED_JSON: observed } = process.env;
+const fail = (code, reason) => { process.stderr.write(reason + '\\n'); process.exitCode = code; };
+const record = (line) => appendFileSync(CALLS, line + '\\n');
+const modes = {
+  exercise() {
+    record(id);
+    const value = readFileSync('value', 'utf8');
+    writeFileSync(observed, value);
+    if (value !== 'true') fail(1, 'disabled');
+  },
+  malformed() { record(id); writeFileSync(observed, '{\\n'); },
+  teardown: () => record('done ' + id),
+  offline: () => fail(2, 'offline'),
+  busy: () => fail(3, 'busy'),
+};
+modes[process.argv[2]]();
+`;
+
+let driverScript = '';
+
+export function driverCommand(mode: 'exercise' | 'malformed' | 'teardown' | 'offline' | 'busy'): string {
+  return `"${process.execPath}" "${driverScript}" ${mode}`;
 }
 
 export const entry = { id: 'setting', driverId: 'reader', required: true, scenario: 'read setting', coveredFiles: ['value'] };
@@ -35,10 +60,12 @@ function ensureCoreTpl() {
       } catch {}
     });
     const repoDir = join(tplRoot, 'caller');
+    driverScript = join(tplRoot, 'driver.mjs');
+    writeFileSync(driverScript, driverSource);
     const gitEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       GIT_ATTR_NOSYSTEM: '1',
     };
     const git = (...a: string[]) => (tryExecGitSyncInProcess(repoDir, a, gitEnv) ?? execFileSync('git', a, { cwd: repoDir, env: gitEnv, encoding: 'utf8' })).trim();
@@ -70,12 +97,8 @@ export async function fixture(t: TestContext) {
   copyTemplateDirSync(repoDir, repoRoot);
   const driver: VerifyDriverSpec = {
     id: 'reader', kind: 'cli', envTemplate: { CALLS: calls, SVEGA_BEFORE_JSON: 'false' },
-    exercise: `
-      echo "$SVEGA_FEATURE_ID" >> "$CALLS"
-      cat value > "$SVEGA_OBSERVED_JSON"
-      test "$(cat value)" = true || { echo disabled >&2; exit 1; }
-    `,
-    teardown: 'echo "done $SVEGA_FEATURE_ID" >> "$CALLS"',
+    exercise: driverCommand('exercise'),
+    teardown: driverCommand('teardown'),
   };
   const options: FeatureDriverOptions = {
     repoRoot, cacheRoot: join(root, 'run cache'), baseSha: 'main^', headSha: 'main',
