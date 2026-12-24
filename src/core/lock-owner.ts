@@ -1,0 +1,108 @@
+import { readFileSync, readlinkSync } from 'node:fs';
+
+export interface OwnerHost {
+  readonly platform: NodeJS.Platform;
+  readonly pid: number;
+  readonly pidIsAlive: (pid: number) => boolean;
+  readonly read: (path: string) => string;
+  readonly link: (path: string) => string;
+}
+
+export interface LockOwners {
+  readonly evidence: () => string;
+  readonly isGone: (pid: number, readEvidence: () => string | undefined) => boolean;
+}
+
+export function hasCode(error: unknown, ...codes: string[]): boolean {
+  return error instanceof Error && 'code' in error
+    && typeof error.code === 'string' && codes.includes(error.code);
+}
+
+const systemHost: OwnerHost = {
+  platform: process.platform,
+  pid: process.pid,
+  pidIsAlive(pid) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if (hasCode(error, 'ESRCH')) return false;
+      if (hasCode(error, 'EPERM')) return true;
+      throw error;
+    }
+  },
+  read: (path) => readFileSync(path, 'utf8'),
+  link: (path) => readlinkSync(path),
+};
+
+interface OwnerClaim {
+  readonly text: string;
+  readonly domain: string;
+  readonly startTicks: string;
+}
+
+function parseClaim(text: string): OwnerClaim | undefined {
+  const match = /^(v1 [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} pid:\[\d+\] (?:time:\[\d+\]|-)) (0|[1-9]\d*)$/.exec(text);
+  const [, domain, startTicks] = match ?? [];
+  return domain === undefined || startTicks === undefined ? undefined : { text, domain, startTicks };
+}
+
+function parseStat(stat: string): { readonly pid: string; readonly startTicks: string } | undefined {
+  const [, pid, startTicks] = /^(\d+) \(.*\) \S(?: -?\d+){18} (\d+) /s.exec(stat) ?? [];
+  return pid === undefined || startTicks === undefined ? undefined : { pid, startTicks };
+}
+
+function attempt<T>(operation: () => T): T | undefined {
+  try {
+    return operation();
+  } catch {
+    return undefined;
+  }
+}
+
+function readTimeNamespace(host: OwnerHost): string {
+  try {
+    return host.link('/proc/self/ns/time');
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return '-';
+    throw error;
+  }
+}
+
+function readOwnClaim(host: OwnerHost): OwnerClaim | undefined {
+  return attempt(() => {
+    const boot = host.read('/proc/sys/kernel/random/boot_id').trim();
+    const namespaces = `${host.link('/proc/self/ns/pid')} ${readTimeNamespace(host)}`;
+    return parseClaim(`v1 ${boot} ${namespaces} ${parseStat(host.read('/proc/self/stat'))?.startTicks}`);
+  });
+}
+
+// NSpid lists one PID per namespace from the /proc mount inward, so a single entry means /proc uses our PID namespace.
+function procMapsOwnPids(host: OwnerHost): boolean {
+  const status = attempt(() => host.read('/proc/self/status')) ?? '';
+  return /^NSpid:\t(\d+)$/m.exec(status)?.[1] === String(host.pid);
+}
+
+export function createLockOwners(host: OwnerHost = systemHost): LockOwners {
+  let cached: OwnerClaim | undefined;
+  const ownClaim = (): OwnerClaim | undefined => {
+    if (host.platform === 'linux') cached ??= readOwnClaim(host);
+    return cached;
+  };
+  return {
+    evidence: () => ownClaim()?.text ?? '',
+    isGone(pid, readEvidence) {
+      const alive = host.pidIsAlive(pid);
+      const own = ownClaim();
+      if (alive && own === undefined) return false;
+      const evidence = readEvidence();
+      if (evidence === '') return !alive;
+      const claim = evidence === undefined ? undefined : parseClaim(evidence);
+      if (own === undefined || claim?.domain !== own.domain) return false;
+      if (!alive) return true;
+      if (!procMapsOwnPids(host)) return false;
+      const current = parseStat(attempt(() => host.read(`/proc/${pid}/stat`)) ?? '');
+      return current?.pid === String(pid) && current.startTicks !== claim.startTicks;
+    },
+  };
+}

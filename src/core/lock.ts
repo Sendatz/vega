@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createLockOwners, hasCode, type LockOwners } from './lock-owner.js';
 
 export interface LockHandle {
   readonly path: string;
   readonly ownerFile: string;
 }
 
+const systemOwners = createLockOwners();
 const activeInProcessLocks = new Set<string>();
 const inProcessLockEpochs = new Map<string, number>();
 const inProcessLockWaiters = new Map<string, Set<() => void>>();
@@ -57,11 +59,6 @@ export function waitForInProcessLockContention(lockDir: string, name: string): P
   });
 }
 
-function hasCode(error: unknown, ...codes: string[]): boolean {
-  return error instanceof Error && 'code' in error
-    && typeof error.code === 'string' && codes.includes(error.code);
-}
-
 const TRANSIENT_CODES = ['EPERM', 'EACCES', 'EBUSY'];
 const MAX_TRANSIENT_RETRIES = 16;
 
@@ -91,19 +88,21 @@ function readLockOwnerSync(path: string): (LockHandle & { readonly pid: number }
   }
 }
 
-function pidIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (hasCode(error, 'ESRCH')) return false;
-    if (hasCode(error, 'EPERM')) return true;
-    throw error;
-  }
+function ownerIsGone({ path, ownerFile, pid }: LockHandle & { readonly pid: number }, owners: LockOwners): boolean {
+  return owners.isGone(pid, () => {
+    try {
+      return retryTransient(() => readFileSync(join(path, ownerFile), 'utf8'));
+    } catch (error) {
+      return hasCode(error, 'ENOENT') ? '' : undefined;
+    }
+  });
 }
 
 export async function acquireLock(
-  lockDir: string, name: string, { renameDir = renameSync }: { readonly renameDir?: (from: string, to: string) => void } = {},
+  lockDir: string, name: string,
+  { renameDir = renameSync, owners = systemOwners }: {
+    readonly renameDir?: (from: string, to: string) => void; readonly owners?: LockOwners;
+  } = {},
 ): Promise<LockHandle> {
   if (!name || /[/\\\0]/.test(name)) throw new Error(`Invalid lock name: ${name}`);
   const path = join(lockDir, `${name}.lock`);
@@ -118,7 +117,7 @@ export async function acquireLock(
   }
   let moved = false;
   try {
-    writeFileSync(join(temporary, ownerFile), '');
+    writeFileSync(join(temporary, ownerFile), owners.evidence());
     let transientRetries = 0;
     const countRetry = (error: unknown): void => {
       if (transientRetries >= MAX_TRANSIENT_RETRIES || !hasCode(error, ...TRANSIENT_CODES)) throw error;
@@ -149,7 +148,7 @@ export async function acquireLock(
         }
         continue;
       }
-      if (pidIsAlive(owner.pid)) throw new Error(`Lock ${name} is held by PID ${owner.pid}`);
+      if (!ownerIsGone(owner, owners)) throw new Error(`Lock ${name} is held by PID ${owner.pid}`);
       await releaseLock(owner);
     }
   } finally {
@@ -157,14 +156,14 @@ export async function acquireLock(
   }
 }
 
-export async function listStaleLocks(lockDir: string): Promise<string[]> {
+export async function listStaleLocks(lockDir: string, owners: LockOwners = systemOwners): Promise<string[]> {
   try {
     const stale: string[] = [];
     for (const entry of readdirSync(lockDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.endsWith('.lock')) continue;
       const path = join(lockDir, entry.name);
       const owner = retryTransient(() => readLockOwnerSync(path));
-      if (owner === undefined || !pidIsAlive(owner.pid)) stale.push(path);
+      if (owner === undefined || ownerIsGone(owner, owners)) stale.push(path);
     }
     return stale.sort();
   } catch (error) {

@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { createLockOwners, type LockOwners } from './lock-owner.js';
+import { acquireLock, listStaleLocks, releaseLock } from './lock.js';
+
+const OWNER = 4242;
+const BOOT = '11111111-2222-3333-4444-555555555555';
+const DOMAIN = `v1 ${BOOT} pid:[1] time:[1]`;
+const CLAIM = `${DOMAIN} 500`;
+const OWNER_FILE = `${OWNER}-00000000-0000-4000-8000-000000000001.pid`;
+const NEXT_OWNER_FILE = `${OWNER + 1}-00000000-0000-4000-8000-000000000002.pid`;
+
+const stat = (pid: number, start: string, comm = 'node'): string =>
+  `${pid} (${comm}) S ${Array.from({ length: 18 }, () => '1').join(' ')} ${start} 0 0\n`;
+
+interface Synthetic {
+  readonly platform?: NodeJS.Platform;
+  readonly alive?: (pid: number) => boolean;
+  readonly proc?: Readonly<Record<string, string | undefined>>;
+  readonly onRead?: (path: string) => void;
+}
+
+function synthetic({ platform = 'linux', alive = () => true, proc = {}, onRead = () => {} }: Synthetic = {}): LockOwners {
+  const files: Readonly<Record<string, string | undefined>> = {
+    'sys/kernel/random/boot_id': `${BOOT}\n`,
+    'self/ns/pid': 'pid:[1]',
+    'self/ns/time': 'time:[1]',
+    'self/stat': stat(process.pid, '700'),
+    'self/status': `Name:\tnode\nNSpid:\t${process.pid}\nThreads:\t1\n`,
+    [`${OWNER}/stat`]: stat(OWNER, '900'),
+    ...proc,
+  };
+  const read = (path: string): string => {
+    onRead(path);
+    const content = files[path.replace('/proc/', '')];
+    if (content === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    return content;
+  };
+  return createLockOwners({ platform, pid: process.pid, pidIsAlive: alive, read, link: read });
+}
+
+function lockDirectory(context: TestContext): string {
+  const directory = mkdtempSync(join(tmpdir(), 'svega-lock-owner-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function plant(locks: string, claim: string, ownerFile = OWNER_FILE): string {
+  const path = join(locks, 'job.lock');
+  mkdirSync(path);
+  writeFileSync(join(path, ownerFile), claim);
+  return path;
+}
+
+async function assertReclaimed(context: TestContext, claim: string, owners: LockOwners): Promise<void> {
+  const locks = lockDirectory(context);
+  const path = plant(locks, claim);
+  assert.deepEqual(await listStaleLocks(locks, owners), [path]);
+  const held = await acquireLock(locks, 'job', { owners });
+  assert.deepEqual(readdirSync(path), [held.ownerFile]);
+  await releaseLock(held);
+  assert.deepEqual(readdirSync(locks), []);
+}
+
+async function assertHeld(context: TestContext, claim: string, owners: LockOwners): Promise<void> {
+  const locks = lockDirectory(context);
+  const path = plant(locks, claim);
+  assert.deepEqual(await listStaleLocks(locks, owners), []);
+  await assert.rejects(acquireLock(locks, 'job', { owners }), { message: `Lock job is held by PID ${OWNER}` });
+  assert.deepEqual(readdirSync(locks), ['job.lock']);
+  assert.equal(readFileSync(join(path, OWNER_FILE), 'utf8'), claim);
+}
+
+for (const [name, comm] of [['plain', 'node'], ['hostile', 'a) S 1 (b) 9']] as const) {
+  test(`a lock is reclaimed when a process with a ${name} name reused the owner PID`, (context) =>
+    assertReclaimed(context, CLAIM, synthetic({ proc: { [`${OWNER}/stat`]: stat(OWNER, '900', comm) } })));
+}
+
+test('a lock is reclaimed on a kernel without time namespaces when the owner PID was reused', (context) =>
+  assertReclaimed(context, `v1 ${BOOT} pid:[1] - 500`, synthetic({ proc: { 'self/ns/time': undefined } })));
+
+const gone = (): boolean => false;
+const reclaimedWhenDead: readonly (readonly [string, string, Synthetic])[] = [
+  ['versioned owner in this namespace', CLAIM, {}],
+  ['legacy owner on Linux', '', {}],
+  ['legacy owner without /proc', '', { platform: 'darwin' }],
+];
+for (const [name, claim, host] of reclaimedWhenDead) {
+  test(`a dead ${name} is reclaimed`, (context) => assertReclaimed(context, claim, synthetic({ ...host, alive: gone })));
+}
+
+const ownerStat = (content: string | undefined): Synthetic => ({ proc: { [`${OWNER}/stat`]: content } });
+const selfStatus = (content: string): Synthetic => ({ proc: { 'self/status': content } });
+const heldWhileAlive: readonly (readonly [string, string, Synthetic])[] = [
+  ['the recorded owner still runs', CLAIM, ownerStat(stat(OWNER, '500'))],
+  ['an older version wrote it', '', {}],
+  ['the live process is hidden', CLAIM, ownerStat(undefined)],
+  ['the live process status is malformed', CLAIM, ownerStat(`${OWNER} (node) S 1`)],
+  ['the live process status names another PID', CLAIM, ownerStat(stat(OWNER + 1, '900'))],
+  ['/proc belongs to an outer PID namespace', CLAIM, selfStatus(`NSpid:\t9000\t${process.pid}\n`)],
+  ['/proc does not report its PID namespace', CLAIM, selfStatus('Name:\tnode\n')],
+];
+for (const [name, claim, host] of heldWhileAlive) {
+  test(`a lock is held when ${name}`, (context) => assertHeld(context, claim, synthetic(host)));
+}
+
+const heldRegardless: readonly (readonly [string, string, Synthetic])[] = [
+  ['another boot', CLAIM.replace('1111', '9999'), {}],
+  ['another PID namespace', CLAIM.replace('pid:[1]', 'pid:[2]'), {}],
+  ['another time namespace', CLAIM.replace('time:[1]', 'time:[2]'), {}],
+  ['a truncated claim', DOMAIN, {}],
+  ['trailing claim data', `${CLAIM} 1`, {}],
+  ['a non-canonical start', `${DOMAIN} 0500`, {}],
+  ['an unknown claim version', CLAIM.replace('v1', 'v2'), {}],
+  ['an unreadable local boot ID', CLAIM, { proc: { 'sys/kernel/random/boot_id': undefined } }],
+  ['a Linux claim read without /proc', CLAIM, { platform: 'darwin' }],
+];
+for (const [name, claim, host] of heldRegardless) {
+  test(`a lock with ${name} is held whether or not its PID is visible`, async (context) => {
+    await assertHeld(context, claim, synthetic(host));
+    await assertHeld(context, claim, synthetic({ ...host, alive: gone }));
+  });
+}
+
+test('an owner whose evidence cannot be read is never gone', () => {
+  for (const alive of [true, false]) {
+    assert.equal(synthetic({ alive: () => alive }).isGone(OWNER, () => undefined), false);
+  }
+});
+
+test('acquire records its owner and caches the identity only once it is valid', async (context) => {
+  const locks = lockDirectory(context);
+  let ready = false;
+  let reads = 0;
+  const owners = synthetic({ onRead() { reads += 1; if (!ready) throw new Error('not ready'); } });
+  const recorded: string[] = [];
+  const readCounts: number[] = [];
+  for (const nextReady of [false, true, true]) {
+    ready = nextReady;
+    reads = 0;
+    const held = await acquireLock(locks, 'job', { owners });
+    recorded.push(readFileSync(join(held.path, held.ownerFile), 'utf8'));
+    readCounts.push(reads);
+    await releaseLock(held);
+  }
+  assert.deepEqual(recorded, ['', `${DOMAIN} 700`, `${DOMAIN} 700`]);
+  assert.deepEqual(readCounts, [1, 4, 0]);
+});
+
+test('acquire never reads /proc on other platforms', async (context) => {
+  const locks = lockDirectory(context);
+  const owners = synthetic({ platform: 'darwin', onRead() { throw new Error('unexpected read'); } });
+  const held = await acquireLock(locks, 'job', { owners });
+  assert.equal(readFileSync(join(held.path, held.ownerFile), 'utf8'), '');
+  await releaseLock(held);
+});
+
+for (const phase of ['liveness probe', 'start time read'] as const) {
+  test(`a new owner that replaces the lock during the ${phase} keeps it`, async (context) => {
+    const locks = lockDirectory(context);
+    const path = plant(locks, CLAIM);
+    let replaced = false;
+    const replace = (): void => {
+      if (replaced) return;
+      replaced = true;
+      rmSync(path, { recursive: true });
+      plant(locks, CLAIM, NEXT_OWNER_FILE);
+    };
+    const owners = synthetic({
+      alive(pid) {
+        if (phase === 'liveness probe') replace();
+        return pid !== OWNER || phase !== 'liveness probe';
+      },
+      onRead(file) { if (file === `/proc/${OWNER}/stat`) replace(); },
+    });
+    await assert.rejects(acquireLock(locks, 'job', { owners }), { message: `Lock job is held by PID ${OWNER + 1}` });
+    assert.equal(replaced, true);
+    assert.deepEqual(readdirSync(path), [NEXT_OWNER_FILE]);
+  });
+}
