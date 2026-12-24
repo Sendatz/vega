@@ -59,6 +59,26 @@ svega check                  # run static checks on your current changes
 
 On **Claude Code**, **Codex**, **Gemini CLI**, and **Devin CLI**, `svega init` registers a read-only `SessionStart` hook (`svega hook session-start <tool>`). When a repository uses only built-in checks, it prints a one-line setup reminder. When project commands await approval, it points to `svega trust status`. Once configured (or outside Git), it stays quiet unless an upgrade notice applies. Set `SVEGA_SESSION_REMINDER=off` (or the legacy `SVEGA_SESSION_NUDGE=off`) to disable session-start reminders.
 
+### Choose how workers start
+
+Tell `/svega` how to start workers for the current work. The skill passes your choice to `svega context --worker-launch auto|direct|orca --json`. It applies to that invocation only, and `context` starts no agent.
+
+- **`auto`** (no flag): the default route.
+- **`orca`**: uses an active or available Orca, or returns an error. Orca creates and tracks the workers.
+- **`direct`**: only you can choose it. If your coding tool permits, it runs the assigned harness noninteractively in the task's worktree. Orca does not track these workers, a failed run does not fall back to another route, and checks and independent review still apply.
+
+```text
+/svega Use direct workers for this work. Fix the empty search results.
+```
+
+With Claude Code, a direct worker reads its request from stdin. Permission prompts cannot be answered during the run; do not bypass permissions.
+
+```sh
+claude -p --model <full-model-id> --output-format json --no-session-persistence < <request-file>
+```
+
+`--worker-launch` requires a CLI version that supports it. Check `svega context --help`.
+
 ### Upgrading from an older version
 
 Let `/svega` update Vega for you in any coding tool:

@@ -59,6 +59,26 @@ svega check                  # 現在の変更に静的チェックを実行
 
 **Claude Code**・**Codex**・**Gemini CLI**・**Devin CLI** では、`svega init` が読み取り専用の `SessionStart` フック（`svega hook session-start <tool>`）を登録します。標準チェックのみのリポジトリでは設定の案内を 1 行表示し、承認待ちのプロジェクトコマンドがある場合は `svega trust status` を案内します。設定済みのリポジトリや Git 外では、更新の案内が必要な場合を除き何も表示しません。セッション開始時の案内を止めるには `SVEGA_SESSION_REMINDER=off`（互換用の `SVEGA_SESSION_NUDGE=off` も有効）を設定します。
 
+### ワーカーの起動方法を選ぶ
+
+今回の作業でワーカーをどう起動するかは `/svega` に伝えます。スキルは選択を `svega context --worker-launch auto|direct|orca --json` に渡します。有効なのはその呼び出しだけで、`context` はエージェントを起動しません。
+
+- **`auto`**（指定なし）: 既定の起動方法です。
+- **`orca`**: 使用中または利用可能な Orca を使い、なければエラーになります。ワーカーの作成と追跡は Orca が行います。
+- **`direct`**: 選べるのは利用者本人だけです。開発ツールが許可する場合に、割り当てられたハーネスをタスクの作業ツリーで非対話実行します。Orca はこのワーカーを追跡しません。失敗しても別の起動方法には切り替えず、チェックと独立レビューは変わらず必要です。
+
+```text
+/svega この作業は direct のワーカーを使って。検索結果が0件のときの表示を直して。
+```
+
+Claude Code の direct ワーカーは、依頼内容を標準入力から読みます。実行中の権限確認には回答できません。権限確認の回避は指定しないでください。
+
+```sh
+claude -p --model <full-model-id> --output-format json --no-session-persistence < <request-file>
+```
+
+`--worker-launch` には、このオプションに対応したバージョンの CLI が必要です。`svega context --help` で確認してください。
+
 ### 旧バージョンからのアップデート
 
 開発ツール上で `/svega` にそのまま任せると、本体更新から設定移行まで自動で実行します。
