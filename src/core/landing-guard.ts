@@ -89,14 +89,32 @@ async function currentBranchName(repoRoot: string): Promise<string | undefined> 
     .then((out) => out.trim() || undefined, () => undefined);
 }
 
+async function readRemoteHead(repoRoot: string, headRef: string): Promise<string> {
+  const fast = await tryResolveSymbolicRef(repoRoot, headRef);
+  if (fast !== undefined) return fast ?? '';
+  return execGit(repoRoot, ['symbolic-ref', '--quiet', headRef]).then((out) => out.trim(), () => '');
+}
+
+async function resolveTaskBaseBranch(repoRoot: string, baseRef: string): Promise<string> {
+  const shorthand = baseRef === 'origin/HEAD';
+  const headRef = shorthand ? 'refs/remotes/origin/HEAD' : baseRef;
+  const prefix = /^(refs\/remotes\/[^/]+\/)HEAD$/.exec(headRef)?.[1];
+  if (prefix === undefined) return normalizeBranchRef(baseRef);
+  if (shorthand && (await refExists(repoRoot, 'refs/heads/origin/HEAD')
+    || await refExists(repoRoot, 'refs/tags/origin/HEAD'))) {
+    throw new Error('origin/HEAD is ambiguous with a local branch or tag');
+  }
+  const target = await readRemoteHead(repoRoot, headRef);
+  const named = target.startsWith(prefix) && !/[~^:]|@\{/.test(target);
+  const nested = named && typeof await tryResolveSymbolicRef(repoRoot, target) === 'string';
+  if (!named || nested || !(await refExists(repoRoot, target))) {
+    throw new Error(`${baseRef} does not name one existing remote branch`);
+  }
+  return target.slice(prefix.length);
+}
+
 async function resolveDefaultBranch(repoRoot: string): Promise<string | undefined> {
-  const fastSym = await tryResolveSymbolicRef(repoRoot, 'refs/remotes/origin/HEAD');
-  const sym = fastSym === null
-    ? ''
-    : typeof fastSym === 'string'
-      ? fastSym
-      : await execGit(repoRoot, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
-        .then((out) => out.trim(), () => '');
+  const sym = await readRemoteHead(repoRoot, 'refs/remotes/origin/HEAD');
   if (sym.startsWith('refs/remotes/origin/')) {
     return sym.slice('refs/remotes/origin/'.length);
   }
@@ -240,7 +258,7 @@ async function evaluatePrMerge(
     pr = {
       number: workItem.pr,
       headBranch: workItem.binding.branch,
-      baseBranch: normalizeBranchRef(workItem.binding.baseRef),
+      baseBranch: await resolveTaskBaseBranch(repoRoot, workItem.binding.baseRef),
     };
   } else {
     pr = await input.resolvePullRequest(intent.selector);
