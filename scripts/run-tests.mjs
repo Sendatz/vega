@@ -9,6 +9,7 @@ import {
 } from '../dist/core/test-budget-baseline.js';
 import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.js';
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
+import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
 
 const phase5File = 'dist/phase5-mutants.test.js';
 const unsplitFiles = new Set([
@@ -87,7 +88,6 @@ const win32PosixOnlyCases = {
   'dist/check-tests.test.js': ['runs the exact root and nested test inventory with Phase 5 alone first'],
   'dist/ci-approval-required-workflow.test.js': ['workflow outputs for reviewed config'],
   'dist/cli-risk-landing-pure-6.test.js': ['check-merge accepts a tracked filename that is a single space'],
-  'dist/core/pack-sources.test.js': ['pack archive tar processes never inherit verification-only variables or TAR_OPTIONS'],
   'dist/runners/direct-node-launch.test.js': ['runs the selected normal or isolated literal Node pair directly',
     'preserves preview and execution behavior for trimmed, filtered, overridden and missing inputs',
     'keeps untrusted and dry-run commands from launching and reports direct Node failures',
@@ -144,8 +144,7 @@ const win32PosixOnlyCases = {
     'a script suffix inside a real Node spec file name does not hide a genuine test',
     'short repeated summaries in a file name do not prove tests and do not hide independent tests',
     'a full summary inside an unused short file name does not prove the selected multiline file ran tests'],
-  'dist/runners/generic-entry-evidence.test.js': ['generic tests never count an empty extensionless Node entry as execution',
-    'keeps the whitespace in a Node entry name before resolving it'],
+  'dist/runners/generic-entry-evidence.test.js': ['keeps the whitespace in a Node entry name before resolving it'],
   'dist/runners/local-commit.test.js': ['invokes no transport in a sha1 partial clone when Git ignores GIT_NO_LAZY_FETCH',
     'detects the sha1 lazy fetch that would happen without both suppressions',
     'invokes no transport in a sha256 partial clone when Git ignores GIT_NO_LAZY_FETCH',
@@ -499,7 +498,8 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
       {
         cwd: process.cwd(),
         env: {
-          ...process.env,
+          ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
+          GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
           NODE_TEST_CONTEXT: undefined,
           SVEGA_WORKER_COMPILE_CACHE: compileCacheDir,
           SVEGA_WORKER_ROOT: process.cwd(),
@@ -546,7 +546,7 @@ function ensureShardFilterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const filterPath = join(dir, 'lpt-shard-filter-v7.mjs');
+  const filterPath = join(dir, 'lpt-shard-filter-v8.mjs');
   const source = [
     'import { AsyncLocalStorage } from "node:async_hooks";',
     'import * as childProcess from "node:child_process";',
@@ -575,6 +575,8 @@ function ensureShardFilterFile() {
     'delete process.env.SVEGA_WORKER_ROOT;',
     'delete process.env.SVEGA_WORKER_TARGETS;',
     'delete process.env.SVEGA_SHARD_SPEC;',
+    createGlobalStateGuard.toString(),
+    'const globalState = createGlobalStateGuard(process);',
     'if (compileCacheDir && typeof nodeModule.enableCompileCache === "function") {',
     '  try { nodeModule.enableCompileCache(compileCacheDir); } catch {}',
     '}',
@@ -587,6 +589,9 @@ function ensureShardFilterFile() {
     'const urlToRootUnit = new Map();',
     'const urlToExclusiveUnit = new Map();',
     'let loadingUnit = undefined;',
+    'let evaluatingUnit = undefined;',
+    'globalThis.__svegaGlobalState = globalState;',
+    'globalThis.__svegaOwningUnit = (fallback) => unitStore.getStore() || evaluatingUnit || fallback;',
     'globalThis.__svegaUnitStore = unitStore;',
     'globalThis.__svegaUnitEffects = effectsByUnit;',
     'globalThis.__svegaClearLoadingUnit = () => { loadingUnit = undefined; };',
@@ -661,6 +666,16 @@ function ensureShardFilterFile() {
     '  }',
     '}',
     '',
+    'for (const owner of [Object, Reflect]) {',
+    '  const define = owner.defineProperty;',
+    '  owner.defineProperty = function defineProperty(target, prop, descriptor) {',
+    '    if (target === process && prop === "platform") {',
+    '      const { unit, caller } = resolveCurrentUnitAndCaller();',
+    '      globalState.notePlatformWrite(unit, caller);',
+    '    }',
+    '    return define(target, prop, descriptor);',
+    '  };',
+    '}',
     'const reqBuiltin = nodeModule.createRequire(import.meta.url);',
     'const fsMut = reqBuiltin("node:fs");',
     'const fspMut = reqBuiltin("node:fs/promises");',
@@ -852,7 +867,7 @@ function ensureShardFilterFile() {
     '        \'import realTest, { describe as realDescribe, it as realIt, suite as realSuite, before as realBefore, after as realAfter, beforeEach as realBeforeEach, afterEach as realAfterEach, mock, snapshot, assert, run } from "node:test";\',',
     '        `const rel = ${JSON.stringify(rel)}, hasShard = ${JSON.stringify(hasShard)}, mod = ${mod}, remSet = new Set(${JSON.stringify(remSet)});`,',
     '        "const store = globalThis.__svegaUnitStore;",',
-    '        "const clearLoading = globalThis.__svegaClearLoadingUnit;",',
+    '        "const clearLoading = globalThis.__svegaClearLoadingUnit, globalState = globalThis.__svegaGlobalState, owningUnit = globalThis.__svegaOwningUnit;",',
     '        "let idx = 0, depth = 0, active = 0;",',
     '        `const posixOnly = new Set(${JSON.stringify(skipped)});`,',
     '        "function wrapCtx(ctx) {",',
@@ -871,8 +886,9 @@ function ensureShardFilterFile() {
     '        "}",',
     '        "function wrapFn(fn) {",',
     '        \'  if (typeof fn !== "function") return fn;\',',
+    '        "  const owner = owningUnit(rel);",',
     '        "  return function(...a) {",',
-    '        "    clearLoading?.();",',
+    '        "    clearLoading?.(); globalState.enter(owner);",',
     '        "    wrapCtx(a[0]);",',
     '        "    return store.run(rel, () => {",',
     '        "      active++;",',
@@ -884,9 +900,10 @@ function ensureShardFilterFile() {
     '        "    });",',
     '        "  };",',
     '        "}",',
-    '        "function wrapHookFn(fn) {",',
+    '        "function wrapHookFn(fn, runsInsideTests) {",',
     '        \'  if (typeof fn !== "function") return fn;\',',
-    '        "  return function(...a) { clearLoading?.(); wrapCtx(a[0]); return store.run(rel, () => fn.apply(this, a)); };",',
+    '        "  const owner = owningUnit(rel), everyUnit = runsInsideTests && depth === 0;",',
+    '        "  return function(...a) { clearLoading?.(); if (!everyUnit) globalState.enter(owner); wrapCtx(a[0]); return store.run(rel, () => fn.apply(this, a)); };",',
     '        "}",',
     '        "function wrapSuiteFn(fn) {",',
     '        \'  if (typeof fn !== "function") return fn;\',',
@@ -906,15 +923,15 @@ function ensureShardFilterFile() {
     '        "  Object.assign(s, orig);",',
     '        "  return s;",',
     '        "}",',
-    '        "function wrapHookCall(orig) {",',
-    '        "  return function(fn, opts) { return orig(wrapHookFn(fn), opts); };",',
+    '        "function wrapHookCall(orig, runsInsideTests = false) {",',
+    '        "  return function(fn, opts) { return orig(wrapHookFn(fn, runsInsideTests), opts); };",',
     '        "}",',
     '        "const describe = wrapSuiteCall(realDescribe);",',
     '        "const suite = wrapSuiteCall(realSuite);",',
     '        "const before = wrapHookCall(realBefore);",',
     '        "const after = wrapHookCall(realAfter);",',
-    '        "const beforeEach = wrapHookCall(realBeforeEach);",',
-    '        "const afterEach = wrapHookCall(realAfterEach);",',
+    '        "const beforeEach = wrapHookCall(realBeforeEach, true);",',
+    '        "const afterEach = wrapHookCall(realAfterEach, true);",',
     '        "Object.assign(wrapped, realTest);",',
     '        "wrapped.it = wrapped; wrapped.describe = describe; wrapped.suite = suite;",',
     '        "wrapped.before = before; wrapped.after = after; wrapped.beforeEach = beforeEach; wrapped.afterEach = afterEach;",',
@@ -932,6 +949,7 @@ function ensureShardFilterFile() {
     '        urlToRootUnit.set(resolved.url, resRel);',
     '        urlToExclusiveUnit.set(resolved.url, resRel);',
     '        loadingUnit = resRel;',
+    '        if (!parentRoot && !unitStore.getStore()) globalState.enter(evaluatingUnit = resRel);',
     '      } else if (parentRoot) {',
     '        if (!urlToRootUnit.has(resolved.url)) {',
     '          urlToRootUnit.set(resolved.url, parentRoot);',
@@ -958,7 +976,7 @@ function ensureWorkerReporterFile() {
   const cachePath = resolveTimingsCachePath();
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
-  const reporterPath = join(dir, 'lpt-worker-reporter-v6.mjs');
+  const reporterPath = join(dir, 'lpt-worker-reporter-v7.mjs');
   const source = [
     'export default async function* reporter(source) {',
     '  const files = new Map();',
@@ -985,9 +1003,10 @@ function ensureWorkerReporterFile() {
     '      }',
     '    }',
     '  }',
+    '  globalThis.__svegaGlobalState?.settle();',
     '  const cpu = process.cpuUsage();',
     '  const eff = globalThis.__svegaUnitEffects ? [...globalThis.__svegaUnitEffects.entries()] : [];',
-    '  yield JSON.stringify({ pass, fail, cpuUserMs: Math.round(cpu.user / 1000), cpuSysMs: Math.round(cpu.system / 1000), files: [...files.entries()], cases: [...cases.entries()], effects: eff, failures }) + "\\n";',
+    '  yield JSON.stringify({ pass, fail, cpuUserMs: Math.round(cpu.user / 1000), cpuSysMs: Math.round(cpu.system / 1000), files: [...files.entries()], cases: [...cases.entries()], effects: eff, leaks: globalThis.__svegaGlobalState?.leaks ?? [], failures }) + "\\n";',
     '}',
     '',
   ].join('\n');
@@ -1077,6 +1096,7 @@ const measured = new Map();
 const observedCases = new Map();
 const observedEffects = new Map();
 const allFailures = [];
+const globalStateLeaks = new Map();
 let hasWorkerError = false;
 
 function normalizeReportedFile(rawFile) {
@@ -1141,6 +1161,9 @@ for (let i = 0; i < results.length; i++) {
         agg[k] += eff[k] ?? 0;
         if (!agg.first[k] && eff.first?.[k]) agg.first[k] = eff.first[k];
       }
+    }
+    for (const { unit, detail } of parsed.leaks ?? []) {
+      globalStateLeaks.set(unit, (globalStateLeaks.get(unit) ?? new Set()).add(detail));
     }
     for (const failure of parsed.failures ?? []) {
       if (failure.nesting === 0 || !(parsed.failures ?? []).some((f) => f.file === failure.file && f.nesting > failure.nesting)) {
@@ -1309,6 +1332,10 @@ for (const v of budgetViolations) {
   process.stderr.write(`\nFAIL ${v.unitPath}:1 [${v.rule}] — ${v.message}\n  fix: ${v.hint}\n`);
 }
 
+for (const [unit, details] of [...globalStateLeaks].sort(([a], [b]) => a.localeCompare(b))) {
+  process.stderr.write(`\nFAIL ${mapDistToSourceUnit(unit)}:1 [test-hygiene/global-state] — ${[...details].join('; ')}\n  fix: Pass per-call env or platform values, or restore the original in t.after() or a describe-level after().\n`);
+}
+
 if (process.env.SVEGA_TEST_PROFILE === '1') {
   process.stdout.write(`  workers self CPU: user=${(selfUserMs / 1000).toFixed(2)}s sys=${(selfSysMs / 1000).toFixed(2)}s total=${((selfUserMs + selfSysMs) / 1000).toFixed(2)}s\n`);
   const sorted = [...results].sort((a, b) => b.wallMs - a.wallMs);
@@ -1322,6 +1349,6 @@ const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(2);
 process.stdout.write(`Test Run: ${targetFiles.length} files (${concurrency} workers, ${shards.length} shards) in ${elapsedSec}s\n`);
 process.stdout.write(`Tests: ${totalPass} passed, ${totalFail} failed, ${totalPass + totalFail} total\n`);
 
-if (totalFail > 0 || hasWorkerError || budgetViolations.length > 0) {
+if (totalFail > 0 || hasWorkerError || budgetViolations.length > 0 || globalStateLeaks.size > 0) {
   process.exitCode = 1;
 }

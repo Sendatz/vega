@@ -51,7 +51,7 @@ Every new test file and every graduated pure unit must stay within `newUnitDefau
 4. **In-memory transport ports (`networkAttempts: 0`)**: Inject narrow transport/port functions for HTTP, GitHub API, and port reservation rather than binding loopback TCP servers or triggering `dns.lookup('127.0.0.1')`. Keep true subprocess/socket end-to-end tests in explicit driver lanes (`verify.drivers`).
 5. **Narrow leaf imports & isolated environments (`moduleBytes <= 12 MiB`)**:
    - Import the narrowest leaf module under test and mark type imports with `import type`.
-   - Never mutate global `process.env` (such as `process.env.PATH`) inside a test file: `scripts/run-tests.mjs` executes multiple test files concurrently within the same worker process. Pass per-call `env` objects instead, and use `realpathSync` (`/private/tmp/...` on macOS) when overriding `SVEGA_CACHE_DIR`.
+   - Never leave global `process.env` or `process.platform` mutated: `scripts/run-tests.mjs` loads and runs many test files in one worker process, starts it with hermetic `GIT_*` settings, and fails any unit whose changes outlive it with `[test-hygiene/global-state]` before restoring the baseline. A root-level `after()` runs only at the end of the worker, so restore in `t.after()` or a `describe`-level `after()`. Prefer per-call `env` objects, and use `realpathSync` (`/private/tmp/...` on macOS) when overriding `SVEGA_CACHE_DIR`.
    - Run `git add -N <new-file>` before `npm test` so `src/phase5-mutants.test.ts` (`git ls-files` snapshot build) sees newly created tracked candidates, and keep `src/phase5-mutants.test.ts`'s top-level `test()` count aligned with `scripts/run-tests.mjs` 4-core Wave-1 isolation.
 
 ## Repository-specific operational boundaries

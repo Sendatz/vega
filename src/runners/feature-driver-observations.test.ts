@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { delimiter, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
 import { runFeatureBaseline, runFeatureDrivers, type FeatureDriverOptions } from './feature-driver.js';
@@ -10,7 +10,6 @@ import { fastTeardownCommand, featureDriverFixture, fixtureCommand } from './fea
 import { baselineOf, failRetry, oracle, retryOptions } from './feature-retry.test.fixture.js';
 
 enterFeatureDriverGitEnv();
-process.env.PATH = [dirname(process.execPath), process.env.PATH].join(delimiter);
 
 const node = JSON.stringify(process.execPath);
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex');

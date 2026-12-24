@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from '../core/git.js';
@@ -14,7 +14,6 @@ for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_ATTR_NOSYSTEM = '1';
-process.env.PATH = [dirname(process.execPath), process.env.PATH].join(delimiter);
 
 export type Feature = VerifiedCandidateOptions['featureMap'][number];
 export type Driver = VerifiedCandidateOptions['drivers'][number];
